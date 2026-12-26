@@ -2868,7 +2868,6 @@ async fn commit_expiry(
             profile,
             &client,
             None,
-            None,
             stellar_agent_core::timefmt::now_unix_ms().unwrap(),
             stellar_agent_network::policy_state::RECONCILE_BUDGET,
         )

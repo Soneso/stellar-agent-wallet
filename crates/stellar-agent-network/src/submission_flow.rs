@@ -35,7 +35,7 @@ use crate::checked::resolve::{InvalidationStage, invalidate_unconsumed};
 use crate::cross_check::CrossCheckWitness;
 use crate::policy_state::{
     CommittedBatch, DeliveryReport, OperationRecorder, PersistedWindowStore, RECONCILE_BUDGET,
-    ReconcileReport, SubmissionHold, SubmissionObservation, WindowStoreError,
+    ReconcileReport, RecoverySurface, SubmissionHold, SubmissionObservation, WindowStoreError,
     drain_accounting_obligations,
 };
 use crate::signing::envelope_signing::attach_signature_authorized;
@@ -1391,7 +1391,7 @@ async fn reconcile_stages(
     #[cfg(test)]
     RECOVERY_STAGE_TRACE.with_borrow_mut(|trace| trace.push("legacy"));
     let legacy = match window
-        .reconcile_due(profile, client, oracle, receipts, now_ms, RECONCILE_BUDGET)
+        .reconcile_due(profile, client, receipts, now_ms, RECONCILE_BUDGET)
         .await
     {
         Ok(report) => ReconcilePass::Completed(report),
@@ -1428,6 +1428,7 @@ async fn reconcile_stages(
         &writer,
         None,
         false,
+        RecoverySurface::Dispatch,
         committed,
     )
     .await;
@@ -1608,6 +1609,9 @@ pub struct StatusRequest<'a> {
     /// the attempt's run count to one, signs and sends nothing, and refuses a
     /// live lease, an earlier clock and unusable metadata. Defaults to false.
     pub retry_recovery: bool,
+    /// The surface that runs the lookup, which the audit row of a checked
+    /// recovery subject names.
+    pub surface: RecoverySurface,
 }
 
 /// The chain observation and the records after reconciliation and delivery.
@@ -1950,6 +1954,7 @@ async fn status_lookup(
         client,
         oracle,
         retry_recovery,
+        surface,
     } = request;
     let held = window
         .pending_reservations(profile)
@@ -1986,14 +1991,7 @@ async fn status_lookup(
         let now_ms =
             stellar_agent_core::timefmt::now_unix_ms().map_err(StatusFailure::ClockUnavailable)?;
         match window
-            .reconcile_one(
-                profile,
-                client,
-                oracle,
-                Some(&receipts),
-                envelope_hash,
-                now_ms,
-            )
+            .reconcile_one(profile, client, Some(&receipts), envelope_hash, now_ms)
             .await
         {
             Ok(report) if report.receipt_write_failed > 0 => tracing::warn!(
@@ -2045,6 +2043,7 @@ async fn status_lookup(
                 &handle,
                 Some(&hash),
                 retry_recovery,
+                surface,
                 committed,
             )
             .await;
@@ -2805,6 +2804,7 @@ mod tests {
                     client: &self.client,
                     oracle: None,
                     retry_recovery: false,
+                    surface: RecoverySurface::CliStatus,
                 },
                 || Ok(self.approvals_dir.clone()),
                 || Ok(Arc::clone(&self.audit)),

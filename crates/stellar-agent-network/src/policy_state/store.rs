@@ -35,7 +35,6 @@ use stellar_agent_core::redact::describe_json_error;
 use subtle::ConstantTimeEq as _;
 
 use crate::checked::AuthorizationId;
-use crate::endpoint_identity::ReadOracle;
 use crate::policy_state::ledger::{self, WireAuthorization, WireAuthorizationHold};
 use crate::policy_state::lock::WindowStoreLock;
 use crate::policy_state::operations::{
@@ -1111,7 +1110,8 @@ pub struct SubmissionHold {
 /// What one reconciliation pass did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
-    /// Reservations the pass asked the endpoint about.
+    /// Reservations the pass selected. An expired one, and on mainnet every
+    /// one, costs no request.
     pub examined: usize,
     /// RPC calls charged to this pass, including its shared observations.
     pub rpc_calls: usize,
@@ -3693,8 +3693,9 @@ impl PersistedWindowStore {
     /// request here and stands until a committed recovery decision or its
     /// accounting expiry settles it. So does a testnet reservation that
     /// [`ExposureOrigin`](super::ExposureOrigin) classifies as protected or
-    /// ambiguous; such a hold is selected only once its accounting horizon has
-    /// passed, so it never takes an ordinary hold's place in `budget`.
+    /// ambiguous. Such a hold is selected only once its accounting horizon has
+    /// passed, so it never takes another hold's place in `budget` and the
+    /// report does not count it.
     ///
     /// # Errors
     /// See [`WindowStoreError`]. Endpoint failures leave reservations standing.
@@ -3702,14 +3703,10 @@ impl PersistedWindowStore {
         &self,
         profile: &Profile,
         client: &crate::client::StellarRpcClient,
-        oracle: Option<&crate::client::StellarRpcClient>,
         receipts: Option<&ReceiptStore>,
         now_ms: u64,
         budget: usize,
     ) -> Result<ReconcileReport, WindowStoreError> {
-        // Mainnet and protected testnet reservations need a committed recovery
-        // decision for settlement, so this pass never reads the oracle.
-        let _ = oracle;
         self.require_chain_scope(profile, &ChainScope::for_chain(profile.chain_id))?;
         let Some(wire) = self.read_for_inspection(profile)? else {
             return Ok(ReconcileReport::default());
@@ -3724,12 +3721,11 @@ impl PersistedWindowStore {
         // consults it per candidate, and re-reading it each time would cost a
         // lock acquisition and a full parse for every reservation in the file.
         //
-        // A read failure leaves the map empty, which makes the filter below
-        // admit every reservation rather than exclude the ones the endpoint
-        // cannot answer for. That is the safe direction — a pass that examines
-        // too much settles nothing wrongly — but it is silent, so it is
-        // logged: the same unreadable file is what the per-reservation read
-        // below reports too.
+        // A read failure leaves the map empty, so the filter below keeps the
+        // reservations whose receipt would exclude them. That is the safe
+        // direction: a pass that examines too much settles nothing wrongly.
+        // The failure is logged here, and each selected reservation reports
+        // the same unreadable file again.
         let known: HashMap<String, (ReceiptStatus, Option<ReleaseEvidence>)> =
             match receipts.map(ReceiptStore::all) {
                 Some(Ok(all)) => all
@@ -3739,17 +3735,18 @@ impl PersistedWindowStore {
                 Some(Err(e)) => {
                     tracing::debug!(
                         error = %e,
-                        "window reconcile: the receipt store could not be read; the starvation \
-                         filter admits every reservation this pass"
+                        "window reconcile: the receipt store could not be read; no receipt \
+                         excludes a reservation from this pass"
                     );
                     HashMap::new()
                 }
                 None => HashMap::new(),
             };
 
-        // A testnet hold the exposure classification keeps pending is
-        // dropped here unless its accounting horizon has passed, so held
-        // protected or ambiguous exposures never take an ordinary hold's slot.
+        // A mainnet hold, and a testnet hold the exposure classification keeps
+        // pending, is dropped here unless its accounting horizon has passed:
+        // this pass can only expire it, so an unexpired one never takes the
+        // slot of a hold the pass can settle or expire.
         let due: Vec<SubmissionHold> = collect_pending(&wire)?
             .into_iter()
             .filter(|r| now_ms.saturating_sub(r.pending_since_ms) >= RECONCILE_MIN_AGE_MS)
@@ -3763,16 +3760,16 @@ impl PersistedWindowStore {
                                     record.id == r.id && record.status == RecordStatus::Pending
                                 },
                             )
-                            && (r.chain_scope.chain().is_mainnet()
-                                || self
-                                    .classify_exposure(
-                                        Some(&wire),
-                                        profile,
-                                        &r.tx_hash,
-                                        &r.id,
-                                        r.submission_anchor.is_some(),
-                                    )
-                                    .is_ordinary()));
+                            && !r.chain_scope.chain().is_mainnet()
+                            && self
+                                .classify_exposure(
+                                    Some(&wire),
+                                    profile,
+                                    &r.tx_hash,
+                                    &r.id,
+                                    r.submission_anchor.is_some(),
+                                )
+                                .is_ordinary());
                 Ok(eligible.then_some(r))
             })
             .filter_map(|result: Result<Option<_>, WindowStoreError>| result.transpose())
@@ -3815,9 +3812,11 @@ impl PersistedWindowStore {
     /// no window reservation.
     ///
     /// A mainnet reservation, and a testnet one the exposure classification
-    /// keeps, settles no chain answer here, so `oracle` is not read; see
-    /// [`Self::reconcile_due`]. A hold rebuilt from a receipt is classified
-    /// the same way: the receipt never establishes a lower protection.
+    /// keeps, settles no chain answer here and sends no request. It is
+    /// examined because the caller names it, and expires once its accounting
+    /// horizon has passed; see [`Self::reconcile_due`]. A hold rebuilt from a
+    /// receipt is classified the same way: the receipt never establishes a
+    /// lower protection.
     ///
     /// # Errors
     ///
@@ -3826,59 +3825,11 @@ impl PersistedWindowStore {
         &self,
         profile: &Profile,
         client: &crate::client::StellarRpcClient,
-        oracle: Option<&crate::client::StellarRpcClient>,
         receipts: Option<&ReceiptStore>,
         id: &str,
         now_ms: u64,
     ) -> Result<ReconcileReport, WindowStoreError> {
-        let _ = oracle;
-        self.reconcile_one_in(profile, client, receipts, id, ReconcilePass::new(1), now_ms)
-            .await
-    }
-
-    /// Settles one named submission as [`Self::reconcile_one`] does, for a
-    /// caller that already checked the oracle and holds a resource across the
-    /// pass.
-    ///
-    /// A mainnet reservation, and a testnet one the exposure classification
-    /// keeps, settles no chain answer here, so neither `oracle` nor
-    /// `oracle_deadline` bounds a read: the pass sends none for them. Reads of
-    /// an ordinary testnet primary keep their own bounds.
-    ///
-    /// # Errors
-    ///
-    /// See [`WindowStoreError`].
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the arguments of reconcile_one plus the checked oracle's deadline"
-    )]
-    pub async fn reconcile_one_within(
-        &self,
-        profile: &Profile,
-        client: &crate::client::StellarRpcClient,
-        oracle: Option<ReadOracle<'_>>,
-        receipts: Option<&ReceiptStore>,
-        id: &str,
-        now_ms: u64,
-        oracle_deadline: tokio::time::Instant,
-    ) -> Result<ReconcileReport, WindowStoreError> {
-        let _ = (oracle, oracle_deadline);
-        self.reconcile_one_in(profile, client, receipts, id, ReconcilePass::new(1), now_ms)
-            .await
-    }
-
-    /// The single-submission pass of [`Self::reconcile_one`] and
-    /// [`Self::reconcile_one_within`], run with `pass` at the caller's
-    /// `now_ms`.
-    async fn reconcile_one_in(
-        &self,
-        profile: &Profile,
-        client: &crate::client::StellarRpcClient,
-        receipts: Option<&ReceiptStore>,
-        id: &str,
-        mut pass: ReconcilePass,
-        now_ms: u64,
-    ) -> Result<ReconcileReport, WindowStoreError> {
+        let mut pass = ReconcilePass::new(1);
         let scope = ChainScope::for_chain(profile.chain_id);
         self.require_chain_scope(profile, &scope)?;
         let wire = self.read_for_inspection(profile)?;
@@ -3963,6 +3914,9 @@ impl PersistedWindowStore {
     /// Any verifiable store in either build also refuses while an effective
     /// open or claimed authorization remains. Expiry releases unclaimed,
     /// unexposed holds and converts claimed or exposed holds to confirmed spend.
+    /// An invalidated authorization that was never claimed or exposed and links
+    /// no live operation gets its release row first when it records native
+    /// amounts, so it can leave the store.
     /// Nothing persists before both callbacks succeed. A missing file with no
     /// committed generation is a genuine first run and carries no defect.
     ///
@@ -8515,9 +8469,9 @@ pub(super) fn find_or_insert_bucket<'a>(
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-pub(in crate::policy_state) use tests::CLOCK_READS;
-#[cfg(test)]
 pub(crate) use tests::fail_store_writes;
+#[cfg(test)]
+pub(in crate::policy_state) use tests::{CLOCK_READS, INSPECT_ONCE_CALLS};
 #[cfg(test)]
 pub(crate) use tests::{
     COMMIT_FAULT_AFTER_COUNTER, COMMIT_FAULT_AFTER_PREPARED, COMMIT_FAULT_COMPACTION,
@@ -13790,7 +13744,7 @@ mod tests {
             let client = crate::StellarRpcClient::new("http://127.0.0.1:1").unwrap();
             assert!(matches!(
                 store
-                    .reconcile_due(&profile, &client, None, None, now + RECONCILE_MIN_AGE_MS, 1)
+                    .reconcile_due(&profile, &client, None, now + RECONCILE_MIN_AGE_MS, 1)
                     .await,
                 Err(WindowStoreError::AccountingOverflow)
             ));
@@ -19117,7 +19071,7 @@ mod tests {
                 let now = now_ms().unwrap();
 
                 let report = store
-                    .reconcile_one(&profile, &client, None, Some(&receipts), &res.id, now)
+                    .reconcile_one(&profile, &client, Some(&receipts), &res.id, now)
                     .await
                     .unwrap();
 
@@ -19143,7 +19097,7 @@ mod tests {
 
                 fs::write(&receipt_file, &readable).unwrap();
                 let report = store
-                    .reconcile_one(&profile, &client, None, Some(&receipts), &res.id, now)
+                    .reconcile_one(&profile, &client, Some(&receipts), &res.id, now)
                     .await
                     .unwrap();
 
@@ -19216,7 +19170,7 @@ mod tests {
                 let now = now_ms().unwrap();
 
                 let report = store
-                    .reconcile_one(&profile, &client, None, Some(&receipts), &res.id, now)
+                    .reconcile_one(&profile, &client, Some(&receipts), &res.id, now)
                     .await
                     .unwrap();
 
@@ -19243,7 +19197,7 @@ mod tests {
                 corrupt.store(false, std::sync::atomic::Ordering::SeqCst);
                 fs::write(&receipt_file, &readable).unwrap();
                 let report = store
-                    .reconcile_one(&profile, &client, None, Some(&receipts), &res.id, now)
+                    .reconcile_one(&profile, &client, Some(&receipts), &res.id, now)
                     .await
                     .unwrap();
 
@@ -19361,11 +19315,11 @@ mod tests {
         let client = crate::client::StellarRpcClient::new(&server.uri()).unwrap();
 
         let expired = store
-            .reconcile_one(&profile, &client, None, None, &past.id, caller_now)
+            .reconcile_one(&profile, &client, None, &past.id, caller_now)
             .await
             .unwrap();
         let retained = store
-            .reconcile_one(&profile, &client, None, None, &inside.id, caller_now)
+            .reconcile_one(&profile, &client, None, &inside.id, caller_now)
             .await
             .unwrap();
 
@@ -19520,7 +19474,7 @@ mod tests {
         let client = crate::client::StellarRpcClient::new(&server.uri()).unwrap();
 
         let report = store
-            .reconcile_one(&profile, &client, None, None, &hold.id, now)
+            .reconcile_one(&profile, &client, None, &hold.id, now)
             .await
             .unwrap();
 
@@ -22801,7 +22755,7 @@ mod tests {
             ));
             assert!(matches!(
                 store
-                    .reconcile_one(&supplied, &client, None, Some(&receipts), &hold.id, now)
+                    .reconcile_one(&supplied, &client, Some(&receipts), &hold.id, now)
                     .await,
                 Err(WindowStoreError::ChainUnverifiable)
             ));
@@ -25544,7 +25498,7 @@ mod tests {
         pub(in crate::policy_state) static CLOCK_READS: std::cell::Cell<u32> =
             const { std::cell::Cell::new(0) };
         /// How often this thread entered `inspect_once`.
-        static INSPECT_ONCE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(in crate::policy_state) static INSPECT_ONCE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// A test hook run once right before `translate_inspection_miss` classifies a miss.
         static BEFORE_INSPECTION_TRANSLATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -26359,14 +26313,13 @@ mod tests {
             let client = crate::client::StellarRpcClient::new(&server.uri()).unwrap();
             let report = if single {
                 f.store
-                    .reconcile_one(&f.profile, &client, None, None, &hold.id, now_ms().unwrap())
+                    .reconcile_one(&f.profile, &client, None, &hold.id, now_ms().unwrap())
                     .await
             } else {
                 f.store
                     .reconcile_due(
                         &f.profile,
                         &client,
-                        None,
                         None,
                         now_ms().unwrap(),
                         RECONCILE_BUDGET,

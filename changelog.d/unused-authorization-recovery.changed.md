@@ -1,0 +1,2 @@
+- Breaking: the library's `StatusRequest` has the required field `surface` of the new type `RecoverySurface`, which the audit row of a checked recovery names.
+- Breaking: the library's `PersistedWindowStore::reconcile_due` and `reconcile_one` take no oracle client. `reconcile_one_within` is removed; use `reconcile_one`.

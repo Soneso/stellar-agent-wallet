@@ -14,7 +14,9 @@
 //! An open authorization of a holding domain owns one hold per window entry,
 //! keyed by `(authorization id, ordinal)` and kept outside the window's
 //! bucket records. A hold counts against the window from the mint until the
-//! authorization is consumed or expires. Invalidation releases only unclaimed holds.
+//! authorization is consumed or expires. Invalidation releases only unclaimed holds,
+//! and with them the native reservation of an authorization that no committed
+//! exposure names and no live operation links.
 //! An expired claim retains its spend as confirmed records dated at the claim.
 //!
 //! Every hold belongs to exactly one open or claimed authorization; a hold of a settled
@@ -880,7 +882,7 @@ pub(super) fn validate(wire: &WireFile) -> Result<(), WindowStoreError> {
 /// What one expiry sweep changed.
 #[derive(Debug, Default)]
 pub(super) struct SweepOutcome {
-    /// Whether any authorization expired.
+    /// Whether any authorization expired or any invalidated one was released.
     pub(super) swept: bool,
     /// The waiting operations the sweep adopted into `Authorized`.
     pub(super) adopted: Vec<OperationId>,
@@ -890,6 +892,8 @@ pub(super) struct SweepOutcome {
 /// operation audit, under a fresh commit identifier. An authorization that
 /// links a retained operation which has not ended stays untouched, holds
 /// included, until an operation step sweeps it; see [`sweep_expired_with`].
+/// Also releases stored invalidated authorizations; see
+/// [`release_invalidated`]. Returns whether it changed anything.
 pub(super) fn sweep_expired(wire: &mut WireFile, now_ms: u64) -> bool {
     sweep(
         wire,
@@ -910,7 +914,8 @@ pub(super) fn sweep_expired(wire: &mut WireFile, now_ms: u64) -> bool {
 /// operation into `Authorized`. It expires with disposition `unused` and an
 /// `Always` release row of class `proved_unspent` under `commit`.
 /// Claimed or exposed authorizations receive neither disposition nor release
-/// from this sweep. All changes belong to the caller's commit.
+/// from this sweep. It also releases stored invalidated authorizations; see
+/// [`release_invalidated`]. All changes belong to the caller's commit.
 pub(super) fn sweep_expired_with(
     wire: &mut WireFile,
     now_ms: u64,
@@ -930,7 +935,46 @@ enum SweepScope {
     OutsideLiveOperations,
 }
 
+/// Whether no signature can spend `auth` and no live operation still has to
+/// end it: it was never claimed, no authorization in `exposed` is it, and it
+/// links no operation in `live`. A release row makes a record prunable, and a
+/// live `Sending` attempt needs its authorization's record to end.
+fn releasable(auth: &WireAuthorization, exposed: &[AuthorizationId], live: &[OperationId]) -> bool {
+    auth.claimed_ms.is_none()
+        && !exposed.contains(&auth.id)
+        && !auth
+            .operation
+            .is_some_and(|link| live.contains(&link.operation_id))
+}
+
+/// Releases every stored invalidated authorization that is [`releasable`],
+/// has no release row and records its native amounts: it gets disposition
+/// `unused` and an `Always` row of class `proved_unspent` under `commit`.
+/// Returns whether it released any.
+///
+/// A record without amounts keeps counting. A build that does not record a
+/// signing claim records no amounts either, so such a record cannot show that
+/// nothing was signed under it.
+fn release_invalidated(wire: &mut WireFile, commit: CommitId) -> bool {
+    let exposed = operations::exposed_authorizations(wire);
+    let live = operations::live_operations(wire);
+    let mut released = false;
+    for auth in &mut wire.authorizations {
+        if auth.state == AuthorizationState::Invalidated
+            && auth.native_release.is_none()
+            && auth.native_reservation.is_some()
+            && releasable(auth, &exposed, &live)
+        {
+            auth.disposition = Some(Disposition::Unused);
+            auth.native_release = Some(ReleaseRow::always(ReleaseClass::ProvedUnspent, commit));
+            released = true;
+        }
+    }
+    released
+}
+
 fn sweep(wire: &mut WireFile, now_ms: u64, commit: CommitId, scope: SweepScope) -> SweepOutcome {
+    let released = release_invalidated(wire, commit);
     let live = match scope {
         SweepScope::All => Vec::new(),
         SweepScope::OutsideLiveOperations => operations::live_operations(wire),
@@ -990,7 +1034,7 @@ fn sweep(wire: &mut WireFile, now_ms: u64, commit: CommitId, scope: SweepScope) 
     wire.holds
         .retain(|hold| !swept.contains(&hold.authorization_id));
     SweepOutcome {
-        swept: !swept.is_empty(),
+        swept: released || !swept.is_empty(),
         adopted,
     }
 }
@@ -1045,7 +1089,8 @@ pub(super) fn prune_history(wire: &mut WireFile, cutoff: u64, now_ms: u64) {
 /// protected classic authorization, and every record
 /// without a release row that an operation links. It keeps every
 /// value-holding or fee-holding record without a release row, except an
-/// unused one that no operation links and that was never claimed. The other
+/// unused one that no operation links and that was never claimed. It first
+/// releases stored invalidated records; see [`release_invalidated`]. The other
 /// records leave `wire` through
 /// [`operations::remove_authorizations`], so their release bounds raise its
 /// admissible floors. Removing such an unused record clears the native
@@ -1056,8 +1101,9 @@ pub(super) fn prune_history(wire: &mut WireFile, cutoff: u64, now_ms: u64) {
 /// A record linking a retained operation that has not ended stays as it is,
 /// since the reset keeps no operation audit.
 pub(super) fn reset_survivors(wire: &mut WireFile, now_ms: u64) -> Vec<WireAuthorization> {
-    let unresolved = unresolved_classic_ids(wire);
     let commit = CommitId::random();
+    release_invalidated(wire, commit);
+    let unresolved = unresolved_classic_ids(wire);
     let exposed = operations::exposed_authorizations(wire);
     let live = operations::live_operations(wire);
     let serves_live = |auth: &WireAuthorization| {
@@ -2611,10 +2657,13 @@ thread_local! {
 }
 
 impl PersistedWindowStore {
+    /// Takes the window lock for one ledger transition, retrying contention
+    /// with bounded waits. A caller reads the clock after this returns, so its
+    /// deadlines include the wait.
     fn ledger_lock(&self, profile: &Profile) -> Result<WindowStoreLock, WindowStoreError> {
         super::store::ChainScope::for_profile(profile)?;
         self.ensure_parent_dir()?;
-        Ok(WindowStoreLock::acquire_for(
+        Ok(WindowStoreLock::acquire_for_with_retry(
             self.path(),
             &profile.policy_window_state_key_id,
         )?)
@@ -3175,6 +3224,11 @@ impl PersistedWindowStore {
     /// Abandons an open authorization before its signing claim: marks it invalidated with a
     /// bounded `reason`, sets its settlement time, and drops its holds.
     ///
+    /// It also becomes unused with an `Always` release row, so its native
+    /// amounts stop counting. An authorization that a committed exposure names
+    /// keeps counting. One that links a live operation keeps counting until
+    /// that operation's own step releases it.
+    ///
     /// Returns `Ok(false)` for a claimed, settled or expired record; this may still commit
     /// the expiry sweep. A used record is never reopened.
     ///
@@ -3201,6 +3255,8 @@ impl PersistedWindowStore {
         let original = self.read_verified(profile, &key, &gen_entry)?;
         let mut wire = self.retired_successor(&lock, profile, &original)?;
         let swept = sweep_expired(&mut wire, now);
+        let exposed = operations::exposed_authorizations(&wire);
+        let live = operations::live_operations(&wire);
         let auth = wire
             .authorizations
             .iter_mut()
@@ -3212,10 +3268,22 @@ impl PersistedWindowStore {
         // operation, leaves it to that operation's step, which expires it.
         let invalidated = auth.state == AuthorizationState::Open && now < auth.expires_ms;
         if invalidated {
-            auth.state = AuthorizationState::Invalidated;
-            auth.settled_ms = Some(now);
-            auth.invalidation = Some(reason.chars().take(INVALIDATION_REASON_MAX).collect());
-            wire.holds.retain(|hold| hold.authorization_id != id);
+            let reason: String = reason.chars().take(INVALIDATION_REASON_MAX).collect();
+            if releasable(auth, &exposed, &live) {
+                operations::release_unused(
+                    &mut wire,
+                    id,
+                    ReleaseClass::ProvedUnspent,
+                    &reason,
+                    now,
+                    CommitId::random(),
+                );
+            } else {
+                auth.state = AuthorizationState::Invalidated;
+                auth.settled_ms = Some(now);
+                auth.invalidation = Some(reason);
+                wire.holds.retain(|hold| hold.authorization_id != id);
+            }
         }
         if invalidated || swept {
             prune_stale(&mut wire, now)?;
@@ -3271,10 +3339,13 @@ pub(crate) mod tests {
 
     use std::cell::Cell;
     use std::fs;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use crate::policy_state::store::admit;
     use serial_test::serial;
     use stellar_agent_core::policy::pin::Pin;
+    use stellar_agent_core::policy::state_lock::{lock_requests, window_lock_path};
     use stellar_agent_core::policy::v1::criteria::state_store::{
         PolicyStateStore, StateKey, WindowLimit,
     };
@@ -3485,7 +3556,8 @@ pub(crate) mod tests {
         _dir: TempDir,
         pub(crate) profile: Profile,
         pub(crate) store: PersistedWindowStore,
-        clock: TestClockGuard,
+        /// Shared with the lock observer of [`while_locked`].
+        clock: Arc<TestClockGuard>,
         nonces: Cell<u32>,
         /// The consent fixture whose profile [`Self::approve`] records under.
         consent: Option<stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture>,
@@ -3572,7 +3644,7 @@ pub(crate) mod tests {
                 _dir: dir,
                 profile,
                 store,
-                clock: set_now_ms_for_test(T0),
+                clock: Arc::new(set_now_ms_for_test(T0)),
                 nonces: Cell::new(0),
                 consent,
                 _unpublished: unpublished,
@@ -5829,7 +5901,7 @@ pub(crate) mod tests {
                 _dir: TempDir::new().unwrap(),
                 profile: fx.fixture.profile().clone(),
                 store: PersistedWindowStore::at_path(fx.store.path().to_owned()),
-                clock: set_now_ms_for_test(now),
+                clock: Arc::new(set_now_ms_for_test(now)),
                 nonces: Cell::new(0),
                 consent: None,
                 _unpublished: None,
@@ -9586,9 +9658,88 @@ pub(crate) mod tests {
                     .unwrap();
             assert!(
                 matches!(l.mint(&second), Err(WindowStoreError::WriterLocked)),
-                "a mint while another holder keeps the lock refuses without waiting"
+                "a mint refuses once every attempt met the held lock"
             );
         }
+    }
+
+    /// Runs `verb` against a held ledger lock. Before the verb's second
+    /// attempt the clock moves to `released_at` and the lock is released, so
+    /// a verb that reads the clock before it has the lock sees `T0`.
+    fn while_locked<T>(l: &Ledger, released_at: u64, verb: impl FnOnce() -> T) -> T {
+        l.clock.set(T0);
+        let key = &l.profile.policy_window_state_key_id;
+        let held = Mutex::new(Some(
+            WindowStoreLock::acquire_for(l.store.path(), key).unwrap(),
+        ));
+        let lock_path = window_lock_path(l.store.path(), key);
+        let attempts = AtomicU32::new(0);
+        let clock = Arc::clone(&l.clock);
+        let _observed = lock_requests::observe(move |path| {
+            if path == lock_path && attempts.fetch_add(1, Ordering::Relaxed) == 1 {
+                clock.set(released_at);
+                drop(held.lock().unwrap().take());
+            }
+        });
+        verb()
+    }
+
+    /// A lock that is released after the first attempt costs a retry, not the
+    /// call. A lifetime that ends during the wait still refuses.
+    #[test]
+    #[serial(clock)]
+    #[serial]
+    fn a_briefly_held_lock_is_waited_for_and_the_clock_is_read_after_it() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let l = Ledger::new();
+        let request = l.request(tx(1), vec![hold(1)]);
+        let minted = while_locked(&l, T0, || l.mint(&request)).unwrap();
+        while_locked(&l, T0, || l.claim(&request, &minted)).unwrap();
+        while_locked(&l, T0, || {
+            l.consume(&request, &minted, &l.consumption(&request.binding))
+        })
+        .unwrap();
+        let unused = l.mint(&l.request(tx(2), vec![hold(1)])).unwrap();
+        let invalidate = |id| {
+            l.store
+                .invalidate_authorization(&l.profile, id, "abandoned")
+        };
+        assert!(while_locked(&l, T0, || invalidate(unused.id)).unwrap());
+
+        let late = T0 + APPROVAL_MS + 1;
+        let request = l.request(tx(3), vec![hold(1)]);
+        let refused = while_locked(&l, late, || l.mint(&request));
+        assert!(
+            matches!(refused, Err(WindowStoreError::AuthorizationRefused { .. })),
+            "mint: {refused:?}"
+        );
+        l.clock.set(T0);
+        let request = l.request(tx(4), vec![hold(1)]);
+        let minted = l.mint(&request).unwrap();
+        let refused = while_locked(&l, late, || l.claim(&request, &minted));
+        assert!(
+            matches!(refused, Err(WindowStoreError::AuthorizationRefused { .. })),
+            "claim: {refused:?}"
+        );
+        l.clock.set(T0);
+        let request = l.request(tx(5), vec![hold(1)]);
+        let minted = l.mint(&request).unwrap();
+        l.claim(&request, &minted).unwrap();
+        let consumption = l.consumption(&request.binding);
+        let refused = while_locked(&l, late, || l.consume(&request, &minted, &consumption));
+        assert!(
+            matches!(refused, Err(WindowStoreError::AuthorizationRefused { .. })),
+            "consume: {refused:?}"
+        );
+        l.clock.set(T0);
+        let unused = l.mint(&l.request(tx(6), vec![hold(1)])).unwrap();
+        assert!(
+            !while_locked(&l, late, || invalidate(unused.id)).unwrap(),
+            "expiry settles an authorization whose lifetime ended in the wait"
+        );
+        assert_eq!(l.record(unused.id).state, AuthorizationState::Expired);
     }
 
     /// A second handle over the ledger's keyring entry, at a byte copy of its

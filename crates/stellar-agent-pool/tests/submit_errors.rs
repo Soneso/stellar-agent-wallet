@@ -779,7 +779,6 @@ async fn pooled_timeout_is_recorded_and_reconcilable() {
     .reconcile_one(
         &fixture.profile,
         &client,
-        None,
         Some(&fixture.receipts),
         &receipt.envelope_hash,
         1_700_000_002_000,

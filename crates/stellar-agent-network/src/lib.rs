@@ -89,6 +89,7 @@ pub use counterparty::{
     StellarTomlResolver, is_valid_ldh_home_domain, parse_minimal_sep1,
 };
 pub use memo::parse_memo_fields;
+pub use policy_state::RecoverySurface;
 pub use redact::{
     MAX_SERVER_TEXT_CHARS, escape_server_text, quote_server_text, redact_rpc_error,
     redact_url_authority,

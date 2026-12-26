@@ -371,6 +371,7 @@ async fn selection_status(
         client: &clients[0],
         oracle: clients.get(1),
         retry_recovery,
+        surface: RecoverySurface::CliStatus,
     };
     let approval_dir = || -> Result<PathBuf, StateDirError> { Err(StateDirError) };
     let writer = || writer.map_or_else(no_writer, |writer| Ok(Arc::clone(writer)));
@@ -860,14 +861,7 @@ async fn a_stored_recovery_subject_keeps_its_own_hold_ambiguous() {
     let client = StellarRpcClient::new(&server.uri()).unwrap();
     let report = fx
         .store
-        .reconcile_due(
-            &fx.profile,
-            &client,
-            None,
-            None,
-            SELECTION_T0,
-            RECONCILE_BUDGET,
-        )
+        .reconcile_due(&fx.profile, &client, None, SELECTION_T0, RECONCILE_BUDGET)
         .await
         .unwrap();
     assert_eq!(
@@ -880,8 +874,8 @@ async fn a_stored_recovery_subject_keeps_its_own_hold_ambiguous() {
 
 /// The direct reconciliation entries never route a protected or ambiguous
 /// testnet hold through the primary-only pass: `reconcile_one`,
-/// `reconcile_one_within`, `reconcile_due` and a hold rebuilt from its
-/// receipt keep it pending and send no request, for each kind of evidence.
+/// `reconcile_due` and a hold rebuilt from its receipt keep it pending and
+/// send no request, for each kind of evidence.
 /// A hold linked to a standard-origin operation and an unlinked hold in a
 /// window without evidence settle as ordinary, asking the primary once.
 #[tokio::test(flavor = "current_thread")]
@@ -989,35 +983,16 @@ async fn direct_reconciliation_retains_protected_testnet() {
         };
         seed_hold(&fx, &hash, &envelope, 400_000, open_bound());
 
-        for entry in ["one", "within", "due"] {
+        for entry in ["one", "due"] {
             let server = selection_primary().await;
             let client = StellarRpcClient::new(&server.uri()).unwrap();
             let report = match entry {
                 "one" => store
-                    .reconcile_one(&fx.profile, &client, None, None, &envelope, SELECTION_T0)
-                    .await
-                    .unwrap(),
-                "within" => store
-                    .reconcile_one_within(
-                        &fx.profile,
-                        &client,
-                        None,
-                        None,
-                        &envelope,
-                        SELECTION_T0,
-                        tokio::time::Instant::now() + std::time::Duration::from_secs(5),
-                    )
+                    .reconcile_one(&fx.profile, &client, None, &envelope, SELECTION_T0)
                     .await
                     .unwrap(),
                 _ => store
-                    .reconcile_due(
-                        &fx.profile,
-                        &client,
-                        None,
-                        None,
-                        SELECTION_T0,
-                        RECONCILE_BUDGET,
-                    )
+                    .reconcile_due(&fx.profile, &client, None, SELECTION_T0, RECONCILE_BUDGET)
                     .await
                     .unwrap(),
             };
@@ -1060,7 +1035,6 @@ async fn direct_reconciliation_retains_protected_testnet() {
                 .reconcile_one(
                     &fx.profile,
                     &client,
-                    None,
                     Some(&receipts),
                     &rebuilt,
                     SELECTION_T0,
@@ -1081,7 +1055,7 @@ async fn direct_reconciliation_retains_protected_testnet() {
 #[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn kept_holds_leave_the_budget_and_still_expire() {
-    let (_home, _root) = selection_home();
+    let (_home, root) = selection_home();
     let mut fx = testnet_fx("budget", true);
     seed_exposed(
         &mut fx,
@@ -1119,14 +1093,7 @@ async fn kept_holds_leave_the_budget_and_still_expire() {
     let client = StellarRpcClient::new(&server.uri()).unwrap();
     let report = fx
         .store
-        .reconcile_due(
-            &fx.profile,
-            &client,
-            None,
-            None,
-            SELECTION_T0,
-            RECONCILE_BUDGET,
-        )
+        .reconcile_due(&fx.profile, &client, None, SELECTION_T0, RECONCILE_BUDGET)
         .await
         .unwrap();
     assert_eq!(
@@ -1174,19 +1141,12 @@ async fn kept_holds_leave_the_budget_and_still_expire() {
         let client = StellarRpcClient::new(&server.uri()).unwrap();
         let report = if entry == "due" {
             fx.store
-                .reconcile_due(
-                    &fx.profile,
-                    &client,
-                    None,
-                    None,
-                    SELECTION_T0,
-                    RECONCILE_BUDGET,
-                )
+                .reconcile_due(&fx.profile, &client, None, SELECTION_T0, RECONCILE_BUDGET)
                 .await
                 .unwrap()
         } else {
             fx.store
-                .reconcile_one(&fx.profile, &client, None, None, &expiring, SELECTION_T0)
+                .reconcile_one(&fx.profile, &client, None, &expiring, SELECTION_T0)
                 .await
                 .unwrap()
         };
@@ -1206,6 +1166,51 @@ async fn kept_holds_leave_the_budget_and_still_expire() {
         }
         assert!(!pending_ids(&fx).contains(&expiring), "{entry}: {report:?}");
     }
+
+    // On mainnet this pass settles no chain answer, so every unexpired hold
+    // leaves the budget and one pass expires the hold behind them.
+    let fx = Fx::new();
+    for n in 0..RECONCILE_BUDGET {
+        let n = 0x60 + u8::try_from(n).unwrap();
+        seed_hold(
+            &fx,
+            &[n; 32],
+            &format!("{n:02x}").repeat(32),
+            900_000,
+            open_bound(),
+        );
+    }
+    // The unreadable receipt file concerns no selected hold, so the pass
+    // reports no receipt failure.
+    let receipts_dir = root.path().join("unreadable-receipts");
+    let receipts =
+        stellar_agent_core::profile::receipt::ReceiptStore::open_at(&receipts_dir, "budget")
+            .unwrap();
+    std::fs::write(receipts.file_path().unwrap(), b"corrupt").unwrap();
+    assert!(receipts.all().is_err());
+    let server = selection_primary().await;
+    let client = StellarRpcClient::new(&server.uri()).unwrap();
+    let pass = |receipts| {
+        fx.store.reconcile_due(
+            &fx.profile,
+            &client,
+            receipts,
+            SELECTION_T0,
+            RECONCILE_BUDGET,
+        )
+    };
+    let report = pass(Some(&receipts)).await.unwrap();
+    assert_eq!(report.examined, 0, "{report:?}");
+    assert_eq!(report.receipt_write_failed, 0, "{report:?}");
+    assert_eq!(report.receipt_write_error, None, "{report:?}");
+
+    seed_hold(&fx, &[0xe8; 32], &expiring, 400_000, past);
+    let report = pass(None).await.unwrap();
+    assert_eq!(report.examined, 1, "{report:?}");
+    assert_eq!(report.released, 1, "{report:?}");
+    assert_eq!(pending_ids(&fx).len(), RECONCILE_BUDGET, "{report:?}");
+    assert!(!pending_ids(&fx).contains(&expiring), "{report:?}");
+    assert_eq!(lookups(&server).await.1, 0, "mainnet sends no request");
 }
 
 /// The library status facade reads a protected testnet target from its

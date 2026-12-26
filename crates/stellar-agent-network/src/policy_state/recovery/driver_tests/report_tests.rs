@@ -106,6 +106,7 @@ async fn managed_status_uses_cached_result() {
                     client: &client,
                     oracle: None,
                     retry_recovery: false,
+                    surface: RecoverySurface::CliStatus,
                 },
                 || Ok(home.path().join("approvals")),
                 || Ok(Arc::clone(&writer)),
@@ -143,6 +144,7 @@ async fn managed_status_uses_cached_result() {
             client: &client,
             oracle: None,
             retry_recovery: false,
+            surface: RecoverySurface::CliStatus,
         },
         || Ok(home.path().join("approvals")),
         || Ok(Arc::clone(&writer)),
@@ -251,6 +253,7 @@ async fn production_status_and_dispatch_use_outcomes() {
             client: &left,
             oracle: Some(&right),
             retry_recovery: false,
+            surface: RecoverySurface::CliStatus,
         },
         || Ok(home.path().join("approvals")),
         || Ok(Arc::clone(&fx.writer)),
@@ -548,6 +551,7 @@ async fn writer_or_store_refusal_is_visible() {
             client: &client,
             oracle: None,
             retry_recovery: false,
+            surface: RecoverySurface::CliStatus,
         },
         || Ok(home.path().join("approvals")),
         || {
@@ -618,6 +622,7 @@ async fn status(
             client: &left,
             oracle: Some(&right),
             retry_recovery,
+            surface: RecoverySurface::CliStatus,
         },
         || Ok(home.join("approvals")),
         || Ok(Arc::clone(&fx.writer)),
@@ -991,24 +996,8 @@ async fn non_selectable_records_get_no_status_action() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
     let fx = Fixture::new(3, NOW / 1000 + 60);
-    fx.fx.rewrite(|wire| {
-        let records = &mut wire.operations.as_mut().unwrap().records;
-        for (record, state) in records[1..]
-            .iter_mut()
-            .zip([OperationState::Cancelled, OperationState::Expired])
-        {
-            record
-                .history
-                .push(crate::policy_state::operations::HistoryEntry {
-                    from: Some(record.state),
-                    to: state,
-                    at_ms: NOW,
-                    evidence: None,
-                });
-            record.state = state;
-            record.closed_at_ms = Some(NOW);
-        }
-    });
+    fx.close(1, OperationState::Cancelled);
+    fx.close(2, OperationState::Expired);
     let pair = fx.pair([60, 60], NOW, 0).await;
     let report = fx.run(&pair).await.unwrap();
     assert_eq!(report.evaluated, 0);

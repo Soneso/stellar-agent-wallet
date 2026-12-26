@@ -660,6 +660,7 @@ pub(crate) mod tests {
                     client,
                     oracle: None,
                     retry_recovery: false,
+                    surface: crate::RecoverySurface::CliStatus,
                 },
                 || Ok(approvals),
                 || Ok(Arc::clone(&self.writer)),
@@ -2508,7 +2509,6 @@ pub(crate) mod tests {
             .reconcile_due(
                 &rig.fx.profile,
                 &client,
-                None,
                 Some(&rig.receipts),
                 T0,
                 RECONCILE_BUDGET,
@@ -2642,7 +2642,9 @@ pub(crate) mod tests {
                 pass,
                 ReconcilePass::RecoveryFailed {
                     error: RecoveryError::NeedsEvidence(RecoveryFailure {
-                        reason: RecoveryReason::MissingField,
+                        // No oracle is configured, so no field of an answer is
+                        // missing and no retry can supply one.
+                        reason: RecoveryReason::ConfigurationRequired,
                         endpoint: RecoveryEndpoint::Oracle,
                         method: RecoveryMethod::GetNetwork,
                         ledger: None,
@@ -3206,6 +3208,7 @@ pub(crate) mod tests {
                     client: &pair[0].1,
                     oracle: Some(&pair[1].1),
                     retry_recovery: false,
+                    surface: crate::RecoverySurface::CliStatus,
                 },
                 || Ok(approvals),
                 || Ok(Arc::clone(&rig.writer)),

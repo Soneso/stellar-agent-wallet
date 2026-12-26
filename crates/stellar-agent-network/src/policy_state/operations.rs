@@ -71,7 +71,7 @@ use super::ledger::{
     MintedRecord, WireAuthorization,
 };
 use super::notices::{CommittedBatch, CommittedTransition};
-use super::recovery::{CheckedRecoveryDecision, DecidedTransition};
+use super::recovery::{CheckedRecoveryDecision, DecidedTransition, RecoverySurface};
 use super::recovery_run::{RawRecoveryRun, RecoveryRunSnapshot};
 use super::store::{
     ChainScope, ChainTransition, PersistedWindowStore, WireFile, generation_entry_ref, now_ms,
@@ -1732,7 +1732,7 @@ pub(super) fn native_reserved(
 
 /// Releases an unused authorization: it becomes invalidated with disposition
 /// `unused`, its holds go, and it gets an `Always` row of `class`.
-fn release_unused(
+pub(super) fn release_unused(
     wire: &mut WireFile,
     id: AuthorizationId,
     class: ReleaseClass,
@@ -2143,6 +2143,10 @@ pub(super) fn check_mint_lineage(
 struct AuditBatch<'a> {
     request_id: &'a str,
     chain_id: &'static str,
+    /// The surface a checked recovery subject's row names. Only the steps
+    /// that write a recovery run and the test helper `commit_decision` read
+    /// it, and they set it first.
+    surface: RecoverySurface,
     commit: CommitId,
     entries: Vec<AuditEntry>,
     committed: CommittedBatch,
@@ -2406,6 +2410,7 @@ impl WindowSection for Operations {
         let mut audit = AuditBatch {
             request_id: "",
             chain_id: "",
+            surface: RecoverySurface::Dispatch,
             commit: CommitId::random(),
             entries: Vec::new(),
             committed: CommittedBatch::default(),
@@ -4765,6 +4770,7 @@ impl Session<'_> {
         if cancelled {
             record.note_commit(commit)?;
             self.audit.entries.push(checked_subject_audit(
+                self.audit.surface,
                 self.audit.chain_id,
                 self.audit.request_id,
                 &record.id.to_hex(),
@@ -5270,6 +5276,7 @@ impl<'s> Session<'s> {
             audit: AuditBatch {
                 request_id,
                 chain_id: profile.chain_id.caip2_str(),
+                surface: RecoverySurface::Dispatch,
                 commit: CommitId::random(),
                 entries: Vec::new(),
                 committed: CommittedBatch::default(),
@@ -5768,8 +5775,10 @@ impl<'a> OperationRecorder<'a> {
     }
 
     /// Writes owned run metadata with its evidence and optional checked decision.
+    /// `surface` names the caller in the row of a cancelled attempt's decision.
     pub(super) fn write_recovery_run(
         &mut self,
+        surface: RecoverySurface,
         expected: &RecoveryAttempt,
         input: &EvidenceInput,
         run: &super::WireRecoveryRun,
@@ -5780,6 +5789,7 @@ impl<'a> OperationRecorder<'a> {
         )
         .map_err(|_| invalid("recovery run serialization"))?;
         self.run(None, |session| {
+            session.audit.surface = surface;
             let input = EvidenceInput {
                 expected_attempt: Some(expected.clone()),
                 ..input.clone()
@@ -5846,14 +5856,17 @@ impl<'a> OperationRecorder<'a> {
     }
 
     /// Commits a reservation or checked result for an authenticated non-operation subject.
+    /// `surface` names the caller in the subject's audit row.
     pub(super) fn write_detached_recovery(
         &mut self,
+        surface: RecoverySurface,
         generation: u64,
         expected: &DetachedRecovery,
         run: &super::WireRecoveryRun,
         proof: Option<&super::recovery::CheckedSubjectDecision>,
     ) -> Result<(), WindowStoreError> {
         self.run(None, |session| {
+            session.audit.surface = surface;
             if session
                 .wire
                 .detached_recovery
@@ -5918,6 +5931,7 @@ impl<'a> OperationRecorder<'a> {
                 let op_transition = subject.operation.is_some() && proof.transition.is_some();
                 if !op_transition && (proof.transition.is_some() || proof.sequence.is_some()) {
                     session.audit.entries.push(checked_subject_audit(
+                        session.audit.surface,
                         session.audit.chain_id,
                         session.audit.request_id,
                         &stellar_agent_core::hex::encode(&subject.key),
@@ -6161,7 +6175,10 @@ impl<'a> OperationRecorder<'a> {
         &mut self,
         decision: &CheckedRecoveryDecision,
     ) -> Result<CommitId, WindowStoreError> {
-        self.run(None, |session| session.commit_decision(decision))
+        self.run(None, |session| {
+            session.audit.surface = RecoverySurface::Dispatch;
+            session.commit_decision(decision)
+        })
     }
 
     /// Commits the release row of one obligation in one generation, after
@@ -6989,6 +7006,7 @@ fn promote_exposed_sending_record(
 }
 
 fn checked_subject_audit(
+    surface: RecoverySurface,
     chain: &str,
     request: &str,
     subject: &str,
@@ -6997,7 +7015,7 @@ fn checked_subject_audit(
     ledgers: (u32, u32),
 ) -> AuditEntry {
     let mut entry = stellar_agent_core::audit_log::NewToolInvocation::new(
-        "tx status",
+        surface.audit_name(),
         chain,
         Vec::new(),
         PolicyDecision::Allow,
@@ -7026,6 +7044,86 @@ fn classic_selectable(record: &WireOperation, attempt: &WireAttempt) -> bool {
             attempt.exposure.as_ref().map(|exposure| &exposure.identity),
             Some(ExposureIdentity::Classic { .. })
         )
+}
+
+/// The classic attempts of `wire` in start order, each with whether the driver
+/// can select it. `reporting` keeps every retained attempt; otherwise only
+/// selectable ones stay, at most one for a transaction hash and at most
+/// [`MAX_RECOVERY_SELECTION`] without one.
+fn classic_from_window(
+    wire: &WireFile,
+    tx_hash: Option<&[u8; 32]>,
+    reporting: bool,
+) -> Vec<(RecoveryAttempt, bool)> {
+    let mut attempts = Vec::new();
+    for record in records(wire) {
+        if record.kind.is_x402() {
+            continue;
+        }
+        for attempt in &record.attempts {
+            let Some(exposure) = &attempt.exposure else {
+                continue;
+            };
+            let ExposureIdentity::Classic {
+                tx_hash: stored_hash,
+                ..
+            } = &exposure.identity
+            else {
+                continue;
+            };
+            let selectable =
+                classic_selectable(record, attempt) && provenance::is_protected(record.provenance);
+            // A matched release stays selected until a decision resolves it.
+            if (!reporting && !selectable) || tx_hash.is_some_and(|hash| hash != stored_hash) {
+                continue;
+            }
+            let recovery = attempt.recovery.clone().unwrap_or_default();
+            let selected = RecoveryAttempt {
+                operation_id: record.id,
+                attempt_index: attempt.index,
+                exposure: exposure.identity.clone(),
+                started_at_ms: attempt.started_at_ms,
+                send_by_ms: attempt.send_by_ms,
+                pre_exposure_ledger: attempt.pre_exposure_ledger,
+                recovery: recovery.snapshot(),
+                recovery_run: RecoveryRunSnapshot::of(
+                    record.id,
+                    attempt,
+                    attempt_account(wire, attempt).as_deref(),
+                ),
+                sequence_released: attempt.sequence_released.is_some(),
+                reservation_present: wire
+                    .authorizations
+                    .iter()
+                    .any(|auth| auth.id == attempt.authorization_id && auth.reservation.is_some()),
+                generation: wire.generation,
+                account: attempt_account(wire, attempt),
+                sequence_release: attempt.sequence_released.as_ref().map(|released| {
+                    SequenceReleaseInput {
+                        primary_ledger: released.primary_ledger,
+                        witness_ledger: released.witness_ledger,
+                        min_close_time_ms: released.min_close_time_ms,
+                    }
+                }),
+            };
+            attempts.push((selected, selectable));
+        }
+    }
+    attempts.sort_by_key(|(attempt, _)| {
+        (
+            attempt.started_at_ms,
+            attempt.operation_id.to_hex(),
+            attempt.attempt_index,
+        )
+    });
+    if !reporting {
+        attempts.truncate(if tx_hash.is_some() {
+            1
+        } else {
+            MAX_RECOVERY_SELECTION
+        });
+    }
+    attempts
 }
 
 fn attempt_runnable(
@@ -7537,11 +7635,12 @@ impl<'a> OperationStatus<'a> {
             }
         }
         candidates.sort();
-        let mut selected = Vec::new();
-        for (_, _, _, hash) in candidates.into_iter().take(MAX_RECOVERY_SELECTION) {
-            selected.extend(self.outcome_snapshot(Some(&hash))?);
-        }
-        Ok(selected)
+        Ok(candidates
+            .into_iter()
+            .take(MAX_RECOVERY_SELECTION)
+            .flat_map(|(_, _, _, hash)| classic_from_window(&wire, Some(&hash), false))
+            .map(|(attempt, _)| attempt)
+            .collect())
     }
 
     /// Reads selected release markers together, including terminal attempts.
@@ -7606,77 +7705,10 @@ impl<'a> OperationStatus<'a> {
         tx_hash: Option<&[u8; 32]>,
         reporting: bool,
     ) -> Result<Vec<(RecoveryAttempt, bool)>, WindowStoreError> {
-        let Some(wire) = self.read()? else {
-            return Ok(Vec::new());
-        };
-        let mut attempts = Vec::new();
-        for record in records(&wire) {
-            if record.kind.is_x402() {
-                continue;
-            }
-            for attempt in &record.attempts {
-                let Some(exposure) = &attempt.exposure else {
-                    continue;
-                };
-                let ExposureIdentity::Classic {
-                    tx_hash: stored_hash,
-                    ..
-                } = &exposure.identity
-                else {
-                    continue;
-                };
-                let selectable = classic_selectable(record, attempt)
-                    && provenance::is_protected(record.provenance);
-                // A matched release stays selected until a decision resolves it.
-                if (!reporting && !selectable) || tx_hash.is_some_and(|hash| hash != stored_hash) {
-                    continue;
-                }
-                let recovery = attempt.recovery.clone().unwrap_or_default();
-                let selected = RecoveryAttempt {
-                    operation_id: record.id,
-                    attempt_index: attempt.index,
-                    exposure: exposure.identity.clone(),
-                    started_at_ms: attempt.started_at_ms,
-                    send_by_ms: attempt.send_by_ms,
-                    pre_exposure_ledger: attempt.pre_exposure_ledger,
-                    recovery: recovery.snapshot(),
-                    recovery_run: RecoveryRunSnapshot::of(
-                        record.id,
-                        attempt,
-                        attempt_account(&wire, attempt).as_deref(),
-                    ),
-                    sequence_released: attempt.sequence_released.is_some(),
-                    reservation_present: wire.authorizations.iter().any(|auth| {
-                        auth.id == attempt.authorization_id && auth.reservation.is_some()
-                    }),
-                    generation: wire.generation,
-                    account: attempt_account(&wire, attempt),
-                    sequence_release: attempt.sequence_released.as_ref().map(|released| {
-                        SequenceReleaseInput {
-                            primary_ledger: released.primary_ledger,
-                            witness_ledger: released.witness_ledger,
-                            min_close_time_ms: released.min_close_time_ms,
-                        }
-                    }),
-                };
-                attempts.push((selected, selectable));
-            }
-        }
-        attempts.sort_by_key(|(attempt, _)| {
-            (
-                attempt.started_at_ms,
-                attempt.operation_id.to_hex(),
-                attempt.attempt_index,
-            )
-        });
-        if !reporting {
-            attempts.truncate(if tx_hash.is_some() {
-                1
-            } else {
-                MAX_RECOVERY_SELECTION
-            });
-        }
-        Ok(attempts)
+        Ok(self
+            .read()?
+            .map(|wire| classic_from_window(&wire, tx_hash, reporting))
+            .unwrap_or_default())
     }
 
     /// Every committed recovery decision of a retained record: terminal
@@ -7960,6 +7992,20 @@ impl<'a> OperationStatus<'a> {
     }
 }
 
+impl OperationStatus<'_> {
+    /// The verified window for a pair lookup of `fact`. A read error is logged
+    /// with its code and answers like an absent file, so the pair stays held.
+    fn read_for_pair(&self, fact: &str) -> Option<WireFile> {
+        self.read_raw().unwrap_or_else(|error| {
+            tracing::warn!(
+                code = error.submission_code(),
+                "operation store: {fact} could not be read; the pair stays held"
+            );
+            None
+        })
+    }
+}
+
 impl SequenceReleases for OperationStatus<'_> {
     fn pair_released(
         &self,
@@ -7967,20 +8013,21 @@ impl SequenceReleases for OperationStatus<'_> {
         sequence: i64,
         identity: stellar_agent_core::profile::receipt::EnvelopeIdentity,
     ) -> bool {
-        self.read_raw().ok().flatten().is_some_and(|mut wire| {
-            if wire.version < super::store::WIRE_VERSION_PAIR_OWNERSHIP {
-                backfill_pair_releases(&mut wire);
-            }
-            super::ledger::PairReleases {
-                wire: &wire,
-                chain: ChainScope::for_chain(self.profile.chain_id),
-            }
-            .pair_released(source, sequence, identity)
-        })
+        self.read_for_pair("a pair release")
+            .is_some_and(|mut wire| {
+                if wire.version < super::store::WIRE_VERSION_PAIR_OWNERSHIP {
+                    backfill_pair_releases(&mut wire);
+                }
+                super::ledger::PairReleases {
+                    wire: &wire,
+                    chain: ChainScope::for_chain(self.profile.chain_id),
+                }
+                .pair_released(source, sequence, identity)
+            })
     }
 
     fn unsigned_identity(&self, source: &str, sequence: i64, tx_hash: &str) -> Option<[u8; 32]> {
-        let wire = self.read_raw().ok().flatten()?;
+        let wire = self.read_for_pair("an unsigned identity")?;
         super::ledger::PairReleases {
             wire: &wire,
             chain: ChainScope::for_chain(self.profile.chain_id),
@@ -8141,9 +8188,9 @@ pub(crate) mod tests {
     use crate::checked::digest::BindingFacts;
     use crate::checked::types::{AuthorizationDomain, CheckedConsumer};
     use crate::clock::{TestClockGuard, set_now_ms_for_test};
-    use crate::policy_state::ChainScope;
     use crate::policy_state::ledger::{ClaimExpect, DomainBinding, PolicyAuthorityBinding};
     use crate::policy_state::store::{RETENTION_MS, ResetConsent, ResetError};
+    use crate::policy_state::{ChainScope, NativeReservation};
 
     mod ephemeral;
     pub(crate) mod progress;
@@ -8848,7 +8895,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn request(business_id: &str, intent: IntentSlot) -> OpenRequest {
+    pub(crate) fn request(business_id: &str, intent: IntentSlot) -> OpenRequest {
         let kind = match intent {
             IntentSlot::X402 { .. } => OperationKind::X402Payment,
             IntentSlot::Envelope { .. } | IntentSlot::Canonical { .. } => OperationKind::Pay,
@@ -12655,6 +12702,165 @@ pub(crate) mod tests {
         assert!(wire.authorizations.iter().all(|auth| auth.id != minted.id));
     }
 
+    /// What one row of the release table does to an open authorization before
+    /// it is invalidated.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Holder {
+        /// Never claimed, not exposed, linking no operation.
+        Free,
+        /// Claimed for signing.
+        Claimed,
+        /// Named by a committed exposure, without a recorded claim.
+        Exposed,
+        /// Linked to an operation that has not ended.
+        Live,
+        /// Never claimed, without recorded native amounts.
+        NoAmounts,
+    }
+
+    /// Mints one authorization in the state `holder` names and returns it.
+    fn held_authorization(fx: &mut Fx, holder: Holder) -> AuthorizationId {
+        let amounts = Some(NativeReservation {
+            debit_stroops: 25,
+            fee_stroops: 300,
+        });
+        let id = match holder {
+            Holder::Exposed => {
+                let handle = fx.open_new(&request("order-1", canonical(1)));
+                let id = exposed_attempt(fx, &handle, 1, &classic_exposure(1), vec![]);
+                // The exposure alone has to keep the amounts, so neither a
+                // claim nor an operation link does.
+                rewrite_auth(fx, id, |auth| {
+                    auth.state = AuthorizationState::Open;
+                    auth.claimed_ms = None;
+                    auth.operation = None;
+                });
+                id
+            }
+            Holder::Live => {
+                let handle = fx.open_new(&request("order-1", linkable(1)));
+                let linked = linked_mint(fx, &handle, tx(1), fx.fresh_policy(), 1);
+                fx.store
+                    .mint_authorization(&fx.profile, &linked)
+                    .unwrap()
+                    .id
+            }
+            Holder::Free | Holder::Claimed | Holder::NoAmounts => {
+                let request = fx.mint_request(tx(1), fx.policy(), vec![]);
+                let minted = fx.store.mint_authorization(&fx.profile, &request).unwrap();
+                if holder == Holder::Claimed {
+                    fx.claim(&request, &minted);
+                }
+                minted.id
+            }
+        };
+        rewrite_auth(fx, id, |auth| {
+            auth.native_reservation = amounts.filter(|_| holder != Holder::NoAmounts);
+        });
+        id
+    }
+
+    /// Which invalidated authorizations release their native amounts: when
+    /// they are invalidated, and when a later write finds them stored
+    /// without a release row.
+    #[test]
+    #[serial(clock)]
+    #[serial]
+    fn only_an_unspendable_invalidation_releases() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        for (holder, on_invalidation, on_heal) in [
+            (Holder::Free, true, true),
+            (Holder::Claimed, false, false),
+            (Holder::Exposed, false, false),
+            (Holder::Live, false, false),
+            // A stored record without amounts can come from a build that
+            // records no claim, so only a fresh invalidation releases it.
+            (Holder::NoAmounts, true, false),
+        ] {
+            let mut fx = Fx::new();
+            let id = held_authorization(&mut fx, holder);
+            let invalidated = fx
+                .store
+                .invalidate_authorization(&fx.profile, id, "abandoned")
+                .unwrap();
+            assert_eq!(invalidated, holder != Holder::Claimed, "{holder:?}");
+            assert_eq!(
+                fx.auth(id).native_release.map(|release| release.class),
+                on_invalidation.then_some(ReleaseClass::ProvedUnspent),
+                "{holder:?} on invalidation"
+            );
+            assert_eq!(
+                fx.auth(id).disposition == Some(Disposition::Unused),
+                on_invalidation,
+                "{holder:?} on invalidation"
+            );
+
+            // The sweep runs on an image in memory: the store refuses a file
+            // whose invalidated record carries a claim.
+            let mut fx = Fx::new();
+            let id = held_authorization(&mut fx, holder);
+            let mut wire = fx.wire();
+            wire.holds.clear();
+            let index = wire
+                .authorizations
+                .iter()
+                .position(|auth| auth.id == id)
+                .unwrap();
+            let auth = &mut wire.authorizations[index];
+            auth.state = AuthorizationState::Invalidated;
+            auth.settled_ms = Some(T0);
+            auth.invalidation = Some("abandoned".to_owned());
+            assert_eq!(
+                super::super::ledger::sweep_expired(&mut wire, T0),
+                on_heal,
+                "{holder:?} reports its release"
+            );
+            assert_eq!(
+                wire.authorizations[index]
+                    .native_release
+                    .map(|release| release.class),
+                on_heal.then_some(ReleaseClass::ProvedUnspent),
+                "{holder:?} on the next write"
+            );
+        }
+    }
+
+    /// An invalidated authorization of a live `Sending` attempt keeps its
+    /// record past the retention, so the attempt still ends as `NotSent`.
+    #[test]
+    #[serial(clock)]
+    #[serial]
+    fn an_invalidated_sending_attempt_ends_after_the_retention() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fx = Fx::new();
+        let handle = fx.open_new(&request("order-1", canonical(1)));
+        let mint = fx.operation_mint_request(&handle, tx(1), fx.policy(), vec![]);
+        let started = fx.begin_mint(&handle, &mint).unwrap();
+        let id = started.authorization_id;
+        rewrite_auth(&fx, id, |auth| {
+            auth.native_reservation = Some(NativeReservation {
+                debit_stroops: 25,
+                fee_stroops: 300,
+            });
+        });
+        assert!(
+            fx.store
+                .invalidate_authorization(&fx.profile, id, "abandoned")
+                .unwrap()
+        );
+        fx.clock
+            .set(T0 + TERMINAL_RETENTION_MS + RETENTION_MS + APPROVAL_MS + 1);
+        fx.prune_now();
+        assert_eq!(fx.record(handle.id()).state, OperationState::Sending);
+        let now = fx.now();
+        assert_eq!(fx.recorder().expire_due(now).unwrap(), 1);
+        assert_eq!(fx.record(handle.id()).state, OperationState::NotSent);
+    }
+
     /// A waiting record whose waiting expiry passed refuses a new attempt
     /// without a write; adoption through a linked open authorization still
     /// starts one.
@@ -14168,7 +14374,13 @@ pub(crate) mod tests {
                             ledgers: (130, 131),
                         };
                         fx.recorder()
-                            .write_detached_recovery(generation, subject, &run, Some(&proof))
+                            .write_detached_recovery(
+                                RecoverySurface::Dispatch,
+                                generation,
+                                subject,
+                                &run,
+                                Some(&proof),
+                            )
                             .unwrap();
                         let wire = fx.wire();
                         assert!(
@@ -20474,7 +20686,13 @@ pub(crate) mod tests {
         };
         let err = fx
             .recorder()
-            .write_detached_recovery(generation, subject, &run, Some(&proof))
+            .write_detached_recovery(
+                RecoverySurface::Dispatch,
+                generation,
+                subject,
+                &run,
+                Some(&proof),
+            )
             .unwrap_err();
         assert!(
             matches!(&err, WindowStoreError::Invalid { detail } if detail.contains("another signed envelope")),

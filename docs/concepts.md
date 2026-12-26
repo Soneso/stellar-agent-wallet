@@ -359,7 +359,7 @@ Listing and recovery remain available.
 A passing floor needs authenticated coverage: the store accounts for every unreleased native-value or fee obligation.
 The observed balance's ledger number and close time must reach the store's retained minimums; otherwise the check refuses with `account.unread`.
 Retention and reset preserve unreleased obligations.
-Reset releases expired authorizations that were never claimed for signing or exposed, then removes eligible records while preserving coverage.
+Reset releases expired or invalidated authorizations that were never claimed for signing or exposed, then removes eligible records while preserving coverage.
 The first write of the store establishes coverage.
 So does the balance read of a complete payment, claim, trustline or account creation, of an MCP preparation or commit, and of authorized signing, when a floor matches; that operation then refuses with `account.unread`.
 Builds without a signature, sign-only and submit-only runs, and status queries do not establish it.

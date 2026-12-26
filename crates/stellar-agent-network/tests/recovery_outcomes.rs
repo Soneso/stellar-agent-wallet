@@ -771,20 +771,15 @@ async fn recovery_mainnet_legacy_stage_settles_nothing_and_testnet_is_unchanged(
         let primary = endpoint(60, answer.clone()).await;
         let oracle = endpoint(61, answer).await;
         let primary_client = StellarRpcClient::new(&primary.uri()).unwrap();
-        let oracle_client = StellarRpcClient::new(&oracle.uri()).unwrap();
         let report = fx
             .window
-            .reconcile_due(
-                &fx.profile,
-                &primary_client,
-                Some(&oracle_client),
-                None,
-                NOW,
-                RECONCILE_BUDGET,
-            )
+            .reconcile_due(&fx.profile, &primary_client, None, NOW, RECONCILE_BUDGET)
             .await
             .unwrap();
-        assert_eq!(report.kept_pending, 1, "{report:?}");
+        // An unexpired mainnet hold is not selected: this pass can only
+        // expire it, so it takes no budget and the report counts nothing.
+        assert_eq!(report.examined, 0, "{report:?}");
+        assert_eq!(report.kept_pending, 0, "{report:?}");
         assert_eq!(report.confirmed, 0, "{report:?}");
         assert_eq!(report.rpc_calls, 0, "{report:?}");
         assert!(report.settled.is_empty());
@@ -843,7 +838,6 @@ async fn recovery_mainnet_legacy_stage_settles_nothing_and_testnet_is_unchanged(
         .reconcile_due(
             &profile,
             &StellarRpcClient::new(&primary.uri()).unwrap(),
-            None,
             None,
             NOW,
             RECONCILE_BUDGET,

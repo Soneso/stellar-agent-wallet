@@ -194,7 +194,6 @@ async fn an_unusable_destination_is_recorded_as_absent() {
         .reconcile_due(
             &fixture.profile,
             &client,
-            None,
             Some(&fixture.receipts),
             1_000_000,
             1,
@@ -279,7 +278,6 @@ async fn a_crash_between_receipt_and_reservation_keeps_the_destination() {
                 .reconcile_one(
                     &fixture.profile,
                     &client,
-                    None,
                     Some(&fixture.receipts),
                     &held[0].id,
                     1000,

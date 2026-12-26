@@ -50,6 +50,8 @@ const SHARED_REQUESTS: usize = 4;
 const PASS_DURATION: Duration =
     Duration::from_millis(super::recovery_run::RECOVERY_LEASE_DURATION_MS);
 pub(crate) const OBSERVATION_AGE: Duration = Duration::from_secs(5);
+/// Ledgers one `getLedgers` request asks for: recovery decides on one exact
+/// ledger, and a larger page only grows the response toward its size limit.
 const PAGE_SIZE: usize = 1;
 /// HTTP 429 Too Many Requests (RFC 6585 section 4).
 const HTTP_TOO_MANY_REQUESTS: u16 = 429;
@@ -57,6 +59,30 @@ const HTTP_TOO_MANY_REQUESTS: u16 = 429;
 const HTTP_SERVICE_UNAVAILABLE: u16 = 503;
 /// Stellar RPC provider rate-limit error code in the JSON-RPC server error range.
 const RPC_RATE_LIMIT_CODE: i32 = -32001;
+
+/// The caller that runs a recovery pass, as the audit row of a checked
+/// subject names it. A closed set, so no request text reaches that row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoverySurface {
+    /// The CLI `tx status` verb.
+    CliStatus,
+    /// The MCP `stellar_transaction_status` tool.
+    McpStatus,
+    /// The reconciliation pass before a value call.
+    Dispatch,
+}
+
+impl RecoverySurface {
+    /// The tool name the audit row carries.
+    #[must_use]
+    pub(super) fn audit_name(self) -> &'static str {
+        match self {
+            Self::CliStatus => "tx status",
+            Self::McpStatus => "stellar_transaction_status",
+            Self::Dispatch => "reconcile_dispatch",
+        }
+    }
+}
 
 /// The evidence a bounded recovery read cannot obtain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -229,7 +255,7 @@ impl<'a> EndpointPair<'a> {
     ) -> Result<&'a StellarRpcClient, IdentityFailure> {
         let oracle = self.oracle.ok_or_else(|| {
             budget.context(RecoveryEndpoint::Oracle, RecoveryMethod::GetNetwork, None);
-            budget.failed(RecoveryReason::MissingField);
+            budget.failed(RecoveryReason::ConfigurationRequired);
             IdentityFailure::Read
         })?;
         budget.context(RecoveryEndpoint::Primary, RecoveryMethod::GetNetwork, None);
@@ -883,9 +909,11 @@ async fn scan_history(
             let Ok(page) = budget
                 .read(
                     false,
-                    client
-                        .inner
-                        .get_ledgers(LedgerStart::Ledger(scan.next_unread), Some(1), None),
+                    client.inner.get_ledgers(
+                        LedgerStart::Ledger(scan.next_unread),
+                        Some(PAGE_SIZE),
+                        None,
+                    ),
                 )
                 .await
             else {
@@ -946,14 +974,7 @@ fn evaluate(
         oracle.map_or_default(|scan| scan.answer),
     ];
     if let (Some(primary), Some(oracle)) = (primary, oracle) {
-        let mismatch = primary.entries.iter().find_map(|&(ledger, close)| {
-            oracle
-                .entries
-                .iter()
-                .find(|entry| entry.0 == ledger && entry.1 != close)
-                .map(|entry| (ledger, close, entry.1))
-        });
-        if let Some((ledger, left, right)) = mismatch {
+        if let Some((ledger, left, right)) = close_time_mismatch(primary, oracle) {
             answers[0].expiry_ledger = Some(ledger);
             answers[0].close_time = Some(left);
             answers[1].expiry_ledger = Some(ledger);
@@ -978,6 +999,18 @@ fn evaluate(
     .collect();
     input.recovery = Some(update);
     Ok(input)
+}
+
+/// The first ledger both scans read with different close times, as
+/// `(ledger, primary close, oracle close)` in Unix seconds.
+fn close_time_mismatch(primary: &Scan, oracle: &Scan) -> Option<(u32, u64, u64)> {
+    primary.entries.iter().find_map(|&(ledger, close)| {
+        oracle
+            .entries
+            .iter()
+            .find(|entry| entry.0 == ledger && entry.1 != close)
+            .map(|entry| (ledger, close, entry.1))
+    })
 }
 
 /// A pair of independently decoded post-expiry ledgers releases only the sequence.
@@ -2008,6 +2041,8 @@ fn contextual_stop(
 
 struct Driver<'a> {
     requirements: ProtectionRequirements,
+    /// The surface the audit rows of this call name.
+    surface: RecoverySurface,
     store: &'a PersistedWindowStore,
     profile: &'a Profile,
     writer: &'a Arc<Mutex<AuditWriter>>,
@@ -2062,7 +2097,7 @@ impl Driver<'_> {
             &mut *writer,
             uuid::Uuid::new_v4().to_string(),
         );
-        let written = recorder.write_recovery_run(attempt, input, run, decision);
+        let written = recorder.write_recovery_run(self.surface, attempt, input, run, decision);
         committed.append(recorder.take_committed());
         written
     }
@@ -2705,7 +2740,8 @@ fn not_found_covers(observed: &crate::ObservedTransaction, target: Option<u32>) 
     )
 }
 
-/// Runs `recover_outcomes_committed` with `retry = false` and a fresh committed batch.
+/// Runs `recover_outcomes_committed` as [`RecoverySurface::Dispatch`] with
+/// `retry = false` and a fresh committed batch.
 ///
 /// # Errors
 /// Returns the errors of `recover_outcomes_committed`.
@@ -2724,6 +2760,7 @@ pub async fn recover_outcomes(
         writer,
         tx_hash,
         false,
+        RecoverySurface::Dispatch,
         &mut CommittedBatch::default(),
     )
     .await
@@ -2748,7 +2785,8 @@ pub async fn recover_outcomes(
 /// Appends every transition its writes commit to `committed`. Transitions
 /// committed before a later refusal stay there. With `retry`, the
 /// hash-selected attempt may start an explicit run; the untargeted
-/// selection reads only runnable attempts and ignores it.
+/// selection reads only runnable attempts and ignores it. `surface` names
+/// the caller in the audit rows of checked subjects.
 ///
 /// The driver binds no host. Protected recovery requires a `pair` whose
 /// hosts the enablement verified in the same process.
@@ -2762,6 +2800,10 @@ pub async fn recover_outcomes(
 /// them hold a committed decision, and `; native releases: N of M` when
 /// the pass had M release candidates. Releases committed before a refusal
 /// stand.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the pass arguments plus the audited surface and the caller's batch"
+)]
 pub(crate) async fn recover_outcomes_committed(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -2769,9 +2811,14 @@ pub(crate) async fn recover_outcomes_committed(
     writer: &Arc<Mutex<AuditWriter>>,
     tx_hash: Option<&[u8; 32]>,
     retry: bool,
+    surface: RecoverySurface,
     committed: &mut CommittedBatch,
 ) -> Result<RecoveryReport, RecoveryError> {
-    match recover_reported(store, profile, pair, writer, tx_hash, retry, committed).await {
+    match recover_reported(
+        store, profile, pair, writer, tx_hash, retry, surface, committed,
+    )
+    .await
+    {
         Err(error) if error.report().is_none() => {
             let report = RecoveryReport::refused(
                 &OperationStatus::new(store, profile),
@@ -2784,6 +2831,10 @@ pub(crate) async fn recover_outcomes_committed(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the arguments of recover_outcomes_committed"
+)]
 async fn recover_reported(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -2791,6 +2842,7 @@ async fn recover_reported(
     writer: &Arc<Mutex<AuditWriter>>,
     tx_hash: Option<&[u8; 32]>,
     retry: bool,
+    surface: RecoverySurface,
     committed: &mut CommittedBatch,
 ) -> Result<RecoveryReport, RecoveryError> {
     let status = OperationStatus::new(store, profile);
@@ -2808,16 +2860,25 @@ async fn recover_reported(
             &mut *guard,
             uuid::Uuid::new_v4().to_string(),
         );
-        let promoted = recorder.promote_exposed_sending(tx_hash)?;
+        recorder.promote_exposed_sending(tx_hash)?;
         committed.append(recorder.take_committed());
-        let _ = promoted;
     }
     let attempts = status.runnable_snapshot(tx_hash, now_ms)?;
     if attempts.is_empty() && tx_hash.is_some() {
         let (_, subjects) = status.detached_snapshot(tx_hash)?;
         if !subjects.is_empty() {
-            return recover_detached(store, profile, &pair, writer, tx_hash, retry, requirements)
-                .await;
+            return recover_detached(
+                store,
+                profile,
+                &pair,
+                writer,
+                tx_hash,
+                retry,
+                surface,
+                requirements,
+                committed,
+            )
+            .await;
         }
     }
     // An untimed release needs the operator's clear, so it starts no pass.
@@ -2853,6 +2914,7 @@ async fn recover_reported(
     } else {
         let driver = Driver {
             requirements,
+            surface,
             store,
             profile,
             writer,
@@ -2964,9 +3026,12 @@ async fn recover_reported(
 }
 
 /// Uses the common classifiers and run bounds for authenticated claims and orphan exposures.
+/// Appends every transition its writes commit to `committed`, also when a
+/// later step refuses.
 #[allow(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "shared bounded pass over detached recovery subjects"
+    reason = "shared bounded pass over detached recovery subjects with the caller's batch"
 )]
 async fn recover_detached(
     store: &PersistedWindowStore,
@@ -2975,7 +3040,9 @@ async fn recover_detached(
     writer: &Arc<Mutex<AuditWriter>>,
     tx_hash: Option<&[u8; 32]>,
     retry: bool,
+    surface: RecoverySurface,
     requirements: ProtectionRequirements,
+    committed: &mut CommittedBatch,
 ) -> Result<RecoveryReport, RecoveryError> {
     use super::recovery_run::RecoveryRunSnapshot;
     let status = OperationStatus::new(store, profile);
@@ -3065,6 +3132,10 @@ async fn recover_detached(
                     RecoveryAction::TargetedStatus
                 },
             };
+            if reason == RecoveryReason::ConfigurationRequired {
+                entry.class = Some(RecoveryClass::Explicit);
+                entry.earliest_retry_ms = None;
+            }
         }
         Ok(report)
     };
@@ -3109,20 +3180,22 @@ async fn recover_detached(
         stop: None,
         scan: None,
     };
-    let write = |generation,
-                 expected: &super::operations::DetachedRecovery,
-                 run: &WireRecoveryRun,
-                 proof: Option<&CheckedSubjectDecision>| {
+    let mut write = |generation,
+                     expected: &super::operations::DetachedRecovery,
+                     run: &WireRecoveryRun,
+                     proof: Option<&CheckedSubjectDecision>| {
         let mut writer = writer.lock().map_err(|_| WindowStoreError::Invalid {
             detail: "audit writer mutex is poisoned".to_owned(),
         })?;
-        OperationRecorder::new(
+        let mut recorder = OperationRecorder::new(
             store,
             profile,
             &mut *writer,
             uuid::Uuid::new_v4().to_string(),
-        )
-        .write_detached_recovery(generation, expected, run, proof)
+        );
+        let written = recorder.write_detached_recovery(surface, generation, expected, run, proof);
+        committed.append(recorder.take_committed());
+        written
     };
     write(generation, &subject, &run, None)?;
     let (generation, fresh) = status.detached_snapshot(tx_hash)?;
@@ -3188,38 +3261,37 @@ async fn recover_detached(
             answers[1].latest_ledger.unwrap_or(0),
         ),
     };
-    let mut scan_disagreement = false;
+    // An untimed subject has no expiry bound, so its stops name no target.
+    let target = timed.then(|| {
+        primary
+            .report
+            .latest_ledger
+            .min(oracle.report.latest_ledger)
+    });
+    let mut close_times_disagree = false;
     if let OutcomeClass::Decided(transition) = &class {
         proof.transition = Some(transition.clone());
     } else if class == OutcomeClass::Absent
-        && timed
+        && let Some(target) = target
         && owned.sequence_release.is_none()
         && budget.failure.is_none()
         && !primary.stale()
         && !oracle.stale()
-    {
-        let target = primary
-            .report
-            .latest_ledger
-            .min(oracle.report.latest_ledger);
-        if answers
+        && answers
             .iter()
             .all(|answer| answer.latest_ledger.is_some_and(|latest| latest >= target))
-        {
-            let left =
-                history_for_bound(pair.primary, &primary, &mut budget, max_time, true, target)
-                    .await;
-            let right =
-                history_for_bound(oracle_client, &oracle, &mut budget, max_time, false, target)
-                    .await;
-            if let (Ok(Some(left)), Ok(Some(right))) = (left, right) {
-                if let Some(seq) = sequence_from_scans(&left, &right) {
-                    proof.sequence = Some(seq);
-                    proof.digest = answer_digest(&[left.answer, right.answer])?;
-                    proof.ledgers = (seq.primary_ledger, seq.witness_ledger);
-                } else if left.upper.is_some() && right.upper.is_some() {
-                    scan_disagreement = true;
-                }
+    {
+        let left =
+            history_for_bound(pair.primary, &primary, &mut budget, max_time, true, target).await;
+        let right =
+            history_for_bound(oracle_client, &oracle, &mut budget, max_time, false, target).await;
+        if let (Ok(Some(left)), Ok(Some(right))) = (left, right) {
+            if close_time_mismatch(&left, &right).is_some() {
+                close_times_disagree = true;
+            } else if let Some(seq) = sequence_from_scans(&left, &right) {
+                proof.sequence = Some(seq);
+                proof.digest = answer_digest(&[left.answer, right.answer])?;
+                proof.ledgers = (seq.primary_ledger, seq.witness_ledger);
             }
         }
     }
@@ -3228,15 +3300,16 @@ async fn recover_detached(
         run.phase = RecoveryRunPhase::Resolved;
         run.consecutive_stops = 0;
     } else {
-        let (reason, stage) = if matches!(class, OutcomeClass::Disagreement(_)) || scan_disagreement
-        {
+        let (reason, stage) = if matches!(class, OutcomeClass::Disagreement(_)) {
             (RecoveryStopReason::Disagreement, RecoveryStage::Hash)
+        } else if close_times_disagree {
+            (RecoveryStopReason::Disagreement, RecoveryStage::Target)
         } else if budget.failure.is_some() {
             (RecoveryStopReason::MissingField, RecoveryStage::Hash)
         } else if class == OutcomeClass::Absent && !timed {
             (RecoveryStopReason::Untimed, RecoveryStage::Hash)
         } else if class == OutcomeClass::Absent && seq_released_now {
-            (RecoveryStopReason::CoverageRequired, RecoveryStage::Target)
+            (RecoveryStopReason::CoverageRequired, RecoveryStage::Account)
         } else if class == OutcomeClass::Absent && timed {
             (RecoveryStopReason::AwaitingExpiry, RecoveryStage::Target)
         } else {
@@ -3247,7 +3320,7 @@ async fn recover_detached(
             budget.failure,
             reason,
             stage,
-            None,
+            target,
             super::store::now_ms()?,
             run.consecutive_stops,
             max_time,
@@ -3357,7 +3430,7 @@ async fn oracle_latest_ledger(client: &StellarRpcClient, deadline: Instant) -> O
         deadline,
         client
             .inner
-            .get_ledgers(LedgerStart::Ledger(latest.sequence), Some(1), None),
+            .get_ledgers(LedgerStart::Ledger(latest.sequence), Some(PAGE_SIZE), None),
     )
     .await?
     .ok()?;
@@ -5568,7 +5641,13 @@ mod tests {
                     stop: None,
                     scan: None,
                 };
-                recorder.write_recovery_run(attempt, &release_input(attempt), &run, None)
+                recorder.write_recovery_run(
+                    RecoverySurface::Dispatch,
+                    attempt,
+                    &release_input(attempt),
+                    &run,
+                    None,
+                )
             })
             .map_err(|error| progress_context(status, attempts, &[], NOW, error.into()))
     }
@@ -6085,7 +6164,7 @@ mod tests {
             ..EvidenceInput::default()
         };
         fx.recorder()
-            .write_recovery_run(&attempt, &w1, &run, None)
+            .write_recovery_run(RecoverySurface::Dispatch, &attempt, &w1, &run, None)
             .unwrap();
         assert_eq!(fx.wire().last_observation, Some(latest));
         assert!(fx.sink.entries.is_empty());
@@ -6740,7 +6819,6 @@ mod tests {
             .reconcile_due(
                 &fx.profile,
                 &client,
-                Some(&oracle_client),
                 Some(&fx.receipts),
                 NOW,
                 super::super::RECONCILE_BUDGET,
@@ -6820,7 +6898,6 @@ mod tests {
             .reconcile_due(
                 &fx.profile,
                 &client,
-                Some(&oracle_client),
                 Some(&fx.receipts),
                 NOW,
                 super::super::RECONCILE_BUDGET,
@@ -6994,7 +7071,6 @@ mod tests {
                 &fx.profile,
                 &client,
                 None,
-                None,
                 NOW,
                 super::super::RECONCILE_BUDGET,
             )
@@ -7079,6 +7155,7 @@ mod tests {
                 client: &primary_client,
                 oracle: Some(&oracle_client),
                 retry_recovery: false,
+                surface: RecoverySurface::CliStatus,
             },
             || Ok(home.join("approvals")),
             || Ok(Arc::clone(&writer)),
@@ -7155,6 +7232,7 @@ mod tests {
                 client: &primary_client,
                 oracle: Some(&oracle_client),
                 retry_recovery: false,
+                surface: RecoverySurface::CliStatus,
             },
             || Ok(home.join("approvals")),
             || Ok(Arc::clone(&writer)),
@@ -7282,6 +7360,7 @@ mod tests {
                 client: &primary_client,
                 oracle: Some(&oracle_client),
                 retry_recovery: false,
+                surface: RecoverySurface::CliStatus,
             },
             || Ok(home.join("approvals")),
             || {
@@ -7427,6 +7506,7 @@ mod tests {
                     client: &primary_client,
                     oracle: Some(&oracle_client),
                     retry_recovery: false,
+                    surface: RecoverySurface::CliStatus,
                 },
                 || Ok(home.join("approvals")),
                 || Ok(Arc::clone(&writer)),
@@ -7507,6 +7587,7 @@ mod tests {
                 client: &primary_client,
                 oracle: Some(&oracle_client),
                 retry_recovery: false,
+                surface: RecoverySurface::CliStatus,
             },
             || Ok(home.join("approvals")),
             || {
@@ -7608,6 +7689,7 @@ mod tests {
                 client: &client,
                 oracle: None,
                 retry_recovery: false,
+                surface: RecoverySurface::CliStatus,
             },
             || Ok(home.path().join("approvals")),
             || Ok(Arc::clone(&writer)),
@@ -9436,6 +9518,7 @@ mod tests {
                     client: &primary_client,
                     oracle: Some(&oracle_client),
                     retry_recovery: false,
+                    surface: RecoverySurface::CliStatus,
                 },
                 || Ok(home.path().join("approvals")),
                 || Ok(Arc::clone(&writer)),
@@ -9673,7 +9756,28 @@ mod tests {
         }
     }
 
-    fn build_classic_pair(
+    /// A `getTransaction` answer that includes `envelope_xdr` in `ledger`.
+    pub(super) fn ok_tx_json(
+        tx_hash: &[u8; 32],
+        envelope_xdr: &str,
+        result_xdr: &str,
+        ledger: u32,
+        close: u64,
+        success: bool,
+    ) -> serde_json::Value {
+        json!({
+            "status": if success { "SUCCESS" } else { "FAILED" },
+            "ledger": ledger,
+            "createdAt": close.to_string(),
+            "txHash": stellar_agent_core::hex::encode(tx_hash),
+            "envelopeXdr": envelope_xdr,
+            "resultXdr": result_xdr,
+            "latestLedger": ledger + 2,
+            "oldestLedger": 1,
+        })
+    }
+
+    pub(super) fn build_classic_pair(
         source_seed: [u8; 32],
         sequence: i64,
         max_time: u64,
@@ -9779,29 +9883,6 @@ mod tests {
         use stellar_agent_core::profile::receipt::{
             EnvelopeIdentity, ReceiptStatus, SequenceReleases as _,
         };
-        use stellar_agent_network_test_helpers_local::*;
-
-        mod stellar_agent_network_test_helpers_local {
-            pub(super) fn ok_tx_json(
-                tx_hash: &[u8; 32],
-                envelope_xdr: &str,
-                result_xdr: &str,
-                ledger: u32,
-                close: u64,
-                success: bool,
-            ) -> serde_json::Value {
-                serde_json::json!({
-                    "status": if success { "SUCCESS" } else { "FAILED" },
-                    "ledger": ledger,
-                    "createdAt": close.to_string(),
-                    "txHash": stellar_agent_core::hex::encode(tx_hash),
-                    "envelopeXdr": envelope_xdr,
-                    "resultXdr": result_xdr,
-                    "latestLedger": ledger + 2,
-                    "oldestLedger": 1,
-                })
-            }
-        }
 
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -9988,6 +10069,7 @@ mod tests {
                 &writer,
                 Some(&tx_hash),
                 true,
+                RecoverySurface::Dispatch,
                 &mut crate::policy_state::CommittedBatch::default(),
             )
             .await
@@ -10080,6 +10162,7 @@ mod tests {
                 &writer,
                 Some(&tx_hash),
                 true,
+                RecoverySurface::Dispatch,
                 &mut crate::policy_state::CommittedBatch::default(),
             )
             .await
@@ -10212,6 +10295,7 @@ mod tests {
                 &writer,
                 Some(&tx_hash),
                 true,
+                RecoverySurface::Dispatch,
                 &mut crate::policy_state::CommittedBatch::default(),
             )
             .await
@@ -10342,6 +10426,7 @@ mod tests {
                 &writer,
                 Some(&tx_hash),
                 true,
+                RecoverySurface::Dispatch,
                 &mut crate::policy_state::CommittedBatch::default(),
             )
             .await
@@ -10534,6 +10619,7 @@ mod tests {
                     client: &p_client,
                     oracle: Some(&o_client),
                     retry_recovery: true,
+                    surface: RecoverySurface::CliStatus,
                 },
                 || Ok(fx.store.path().parent().unwrap().join("approvals")),
                 || Ok(Arc::clone(&writer)),
@@ -10587,6 +10673,7 @@ mod tests {
                 &writer,
                 Some(&tx_hash),
                 true,
+                RecoverySurface::Dispatch,
                 &mut crate::policy_state::CommittedBatch::default(),
             )
             .await
@@ -10660,6 +10747,7 @@ mod tests {
                     &writer,
                     Some(&tx_hash),
                     true,
+                    RecoverySurface::Dispatch,
                     &mut crate::policy_state::CommittedBatch::default(),
                 )
                 .await
@@ -10971,7 +11059,13 @@ mod tests {
                     ledgers: (301, 301),
                 };
                 fx.recorder()
-                    .write_detached_recovery(generation, &subj, &run, Some(&proof))
+                    .write_detached_recovery(
+                        RecoverySurface::Dispatch,
+                        generation,
+                        &subj,
+                        &run,
+                        Some(&proof),
+                    )
                     .unwrap();
             };
 
@@ -11210,6 +11304,7 @@ mod tests {
             &writer,
             Some(&tx_hash),
             false,
+            RecoverySurface::Dispatch,
             &mut committed,
         )
         .await
@@ -11269,6 +11364,7 @@ mod tests {
             &writer,
             Some(&tx_hash),
             false,
+            RecoverySurface::Dispatch,
             &mut crate::policy_state::CommittedBatch::default(),
         )
         .await
@@ -11611,6 +11707,7 @@ mod tests {
             &writer,
             Some(&tx_hash),
             true,
+            RecoverySurface::Dispatch,
             &mut crate::policy_state::CommittedBatch::default(),
         )
         .await
@@ -11770,6 +11867,7 @@ mod tests {
             &writer,
             Some(&tx_hash),
             true,
+            RecoverySurface::Dispatch,
             &mut crate::policy_state::CommittedBatch::default(),
         )
         .await
@@ -12009,6 +12107,7 @@ mod tests {
             &writer,
             Some(&tx_hash),
             true,
+            RecoverySurface::Dispatch,
             &mut crate::policy_state::CommittedBatch::default(),
         )
         .await
@@ -12187,6 +12286,7 @@ mod tests {
                 &writer,
                 Some(&tx_hash),
                 true,
+                RecoverySurface::Dispatch,
                 &mut crate::policy_state::CommittedBatch::default(),
             )
             .await

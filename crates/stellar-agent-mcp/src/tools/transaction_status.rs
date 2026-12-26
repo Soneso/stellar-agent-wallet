@@ -240,6 +240,7 @@ impl WalletServer {
             client: &client,
             oracle: oracle.as_ref(),
             retry_recovery: args.retry_recovery,
+            surface: stellar_agent_network::RecoverySurface::McpStatus,
         };
         let approval_dir = || self.resolve_approval_dir();
         let looked_up = if settle {

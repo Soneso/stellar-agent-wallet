@@ -9648,14 +9648,7 @@ mod tests {
                 let expired_at = NOW + 1_000_000_000;
                 fx.clock.set(expired_at);
                 fx.window
-                    .reconcile_due(
-                        &fx.profile,
-                        &client,
-                        None,
-                        Some(&fx.receipts),
-                        expired_at,
-                        1,
-                    )
+                    .reconcile_due(&fx.profile, &client, Some(&fx.receipts), expired_at, 1)
                     .await
                     .unwrap();
                 assert_eq!(

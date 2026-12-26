@@ -413,6 +413,7 @@ async fn hash_status(
         client: &client,
         oracle: oracle.as_ref(),
         retry_recovery: args.retry_recovery,
+        surface: stellar_agent_network::RecoverySurface::CliStatus,
     };
     let outcome = if settle {
         submission_flow::transaction_status(request, approval_dir, writer).await

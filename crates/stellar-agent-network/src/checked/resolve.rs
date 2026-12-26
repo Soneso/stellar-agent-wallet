@@ -1181,8 +1181,11 @@ impl InvalidationStage {
     }
 }
 
-/// Invalidates an open authorization before its signing claim and releases its holds.
-/// A claimed authorization keeps them, and the call refuses with `NotOpen`.
+/// Invalidates an open authorization before its signing claim and releases its
+/// holds and its native reservation. An exposed authorization keeps the
+/// reservation, and one that links a live operation keeps it until that
+/// operation's own step. A claimed authorization keeps both, and the call
+/// refuses with `NotOpen`.
 ///
 /// Logs any refusal once at `warn` with the path, precondition, stage, whether
 /// the record was already settled (`NotOpen`), and the wire code.

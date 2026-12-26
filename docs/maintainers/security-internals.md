@@ -2794,7 +2794,9 @@ Soroban consumption records confirmed authorized spend.
 An authorization can link one attempt of a retained, unfinished operation, within that operation's attempt allowance.
 Consumption marks the linked record `used`.
 Expiry marks an unclaimed, unexposed record `unused` and releases its reservation unconditionally (`Always`) as `proved_unspent`.
-Claimed or exposed records receive neither change from the expiry sweep.
+Invalidation does the same, except while the record links a live operation; that operation's own step then releases it.
+Every sweep and reset also releases such invalidated records that have no release row, if they record native amounts.
+Claimed or exposed records receive neither change.
 A release records why: `proved_unspent` means nothing was spent, `settled` means spending settled, `unknown` means an operator cleared an unknown outcome, and `retired_unused` permits reminting unused authority.
 Its bound specifies the first ledger or close time at which release applies, or `Always` for unconditional release.
 It also records the observed ledger and the commit that wrote it.
@@ -2813,7 +2815,7 @@ settled records whose backfill fails remain retained.
 
 Reset preconditions belong to Reset authority under [Persisted window-state store](#persisted-window-state-store).
 After those checks, reset keeps presentable authority and unreleased or unresolved records.
-It sweeps expired, unclaimed, unexposed authorizations to `proved_unspent` before removing eligible records whose authority has ended, preserving live operation links, unreleased links and unresolved protected or ambiguous classic owners.
+It releases unused invalidated authorizations and sweeps expired, unclaimed, unexposed ones to `proved_unspent` before removing eligible records whose authority has ended, preserving live operation links, unreleased links and unresolved protected or ambiguous classic owners.
 The committed reset retains native coverage or establishes it at the successor generation, raising the close-time floor to at least 300 seconds after the store clock when establishing coverage.
 It settles expired capacity holders and preserves claimed or exposed total usage.
 Removing records with bounded release rows raises the retained admissible floors.
@@ -3953,7 +3955,8 @@ A standard Testnet toolset commit keeps the restriction in its own scope through
 Either way, a restricted approval's owed consumption completes after the drop, and grant and installation writers stay refused until then.
 The original grant end caps authorization lifetime and the canonical deadline; retrying never renews it.
 Native SAC reservations use the context's actual passphrase and reject negative native amounts with `policy.accounting_invalid`.
-Invalidation releases only an open, unexpired, unclaimed record's own holds.
+Invalidation releases only an open, unexpired, unclaimed record's own holds and native reservation.
+An exposed record, or one that links a live operation, keeps its native reservation.
 Claimed obligations remain retained, and refused-message cleanup preserves the primary refusal.
 The inherited `store_mismatch` label retains the generic authorization-refusal wire code.
 

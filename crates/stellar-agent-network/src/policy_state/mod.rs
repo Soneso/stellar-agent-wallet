@@ -221,7 +221,7 @@ pub use operations::{EphemeralOperations, OperationProvenance};
 pub use recovery::{
     EndpointPair, RecoveryAction, RecoveryAttemptResult, RecoveryError, RecoveryInclusion,
     RecoveryRefusal, RecoveryReport, RecoveryRequests, RecoveryResult, RecoverySubjectResult,
-    SubmissionObservation, submission_observation,
+    RecoverySurface, SubmissionObservation, submission_observation,
 };
 #[cfg(any(test, feature = "test-helpers"))]
 pub use recovery::{recover_outcomes, recover_sequences};

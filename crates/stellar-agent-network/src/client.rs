@@ -802,7 +802,7 @@ impl StellarRpcClient {
     ///
     /// The `hash` parameter is inserted the way `stellar-rpc-client` inserts
     /// it (64 lowercase hex). Every failure is a jsonrpsee
-    /// [`ClientError`](jsonrpsee_core::ClientError) wrapped as
+    /// [`ClientError`] wrapped as
     /// [`stellar_rpc_client::Error::JsonRpc`]: a transport failure, a JSON-RPC
     /// error object, or a body that does not deserialize (`ParseError`). The
     /// poll loops classify errors with
