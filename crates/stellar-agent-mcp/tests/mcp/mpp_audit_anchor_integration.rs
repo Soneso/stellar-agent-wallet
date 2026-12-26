@@ -284,6 +284,14 @@ fn install_test_nonce_key(byte: u8) {
 /// same challenge would resolve to one authorization and the second commit would
 /// refuse as a replay before reaching anything this test is about.
 fn challenge(round: u8) -> ChallengeInput {
+    challenge_expiring(
+        round,
+        stellar_agent_core::timefmt::now_unix_ms().expect("clock") / 1_000 + 300,
+    )
+}
+
+/// The challenge of `round` that expires at the Unix second `expires_at`.
+fn challenge_expiring(round: u8, expires_at: u64) -> ChallengeInput {
     let request = serde_json::json!({
         "amount": "10000000",
         "currency": CONTRACT,
@@ -301,7 +309,6 @@ fn challenge(round: u8) -> ChallengeInput {
         None,
     )
     .expect("valid request context");
-    let expires_at = stellar_agent_core::timefmt::now_unix_ms().expect("clock") / 1_000 + 300;
     let expires = stellar_agent_core::timefmt::format_rfc3339_utc(
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(expires_at),
     );
@@ -1766,6 +1773,17 @@ async fn authorized_charge(fixture: &MppFixture, name: &str, round: u8) -> serde
     envelope["data"].take()
 }
 
+/// The MPP state that the server of `fixture` uses.
+fn open_state(fixture: &MppFixture, name: &str) -> stellar_agent_mpp::MppAuthorizationStore {
+    stellar_agent_mpp::MppAuthorizationStore::open_for_read(
+        name,
+        &fixture.profile,
+        stellar_agent_core::audit_log::BindingCheck::Enforce,
+    )
+    .expect("state")
+    .expect("a prepare created the state")
+}
+
 /// Calls `tool` once while the audit log is cut off, then again with the log
 /// restored, and returns the stored authorization as the refused call left it.
 async fn refused_then_repeated(
@@ -1785,19 +1803,13 @@ async fn refused_then_repeated(
         crate::proof_rows::business_code(&refused).as_deref(),
         Ok("audit.tip_anchor_mismatch")
     );
-    let record = stellar_agent_mpp::MppAuthorizationStore::open_for_read(
-        name,
-        &fixture.profile,
-        stellar_agent_core::audit_log::BindingCheck::Enforce,
-    )
-    .expect("state")
-    .expect("the commit created the state")
-    .load(
-        arguments["authorization_id"]
-            .as_str()
-            .expect("authorization_id"),
-    )
-    .expect("record");
+    let record = open_state(fixture, name)
+        .load(
+            arguments["authorization_id"]
+                .as_str()
+                .expect("authorization_id"),
+        )
+        .expect("record");
 
     std::fs::write(log, anchored).expect("restore the audit log");
     let repeated = client.request("tools/call", call).await;
@@ -1845,19 +1857,11 @@ async fn mpp_receipt_row_failure_is_answered_and_a_repeat_writes_one_row() {
     assert_eq!(row["claimed_status"], "success");
 }
 
-/// A settlement whose row cannot be written answers the audit code and keeps
-/// its ledger outcome; the repeated call writes the one row.
-#[tokio::test]
-#[serial]
-async fn mpp_settlement_row_failure_is_answered_and_a_repeat_writes_one_row() {
+/// Lets the endpoint report the settlement of the credential in `charge`, an
+/// answer of [`authorized_charge`], and returns the transaction hash.
+async fn serve_settlement(fixture: &MppFixture, charge: &serde_json::Value) -> String {
     use stellar_agent_network::signing::{SoftwareSigningKey, envelope_signing::attach_signature};
 
-    const NAME: &str = "mpp-settlement-row";
-    let fixture = mpp_fixture(NAME, [0xaa; 32], true, |r, _| r).await;
-    let charge = authorized_charge(&fixture, NAME, 18).await;
-    let id = charge["authorization_id"]
-        .as_str()
-        .expect("authorization_id");
     let authorization = charge["credential"]["authorization"]
         .as_str()
         .expect("HTTP credential");
@@ -1887,6 +1891,68 @@ async fn mpp_settlement_row_failure_is_answered_and_a_repeat_writes_one_row() {
         .with_priority(1)
         .mount(&fixture._mock)
         .await;
+    hash
+}
+
+/// The tool stores the settlement of a withheld charge. The endpoint gives each
+/// charge the same nonce, and the second challenge has the expiry of the first,
+/// so the settlement of the first charge also proves the second.
+#[tokio::test]
+#[serial]
+async fn mpp_reconcile_settles_a_withheld_charge() {
+    const NAME: &str = "mpp-settle-withheld";
+    let fixture = mpp_fixture(NAME, [0xac; 32], true, |r, _| r).await;
+    let charge = authorized_charge(&fixture, NAME, 19).await;
+    let hash = serve_settlement(&fixture, &charge).await;
+    let state = open_state(&fixture, NAME);
+    let paid = state
+        .load(
+            charge["authorization_id"]
+                .as_str()
+                .expect("authorization_id"),
+        )
+        .expect("paid record");
+    let input = challenge_expiring(20, paid.expires_at().cast_unsigned());
+    let prepared = prepare(&fixture.server, NAME, input).await;
+    let id = prepared["authorization"]["authorization_id"]
+        .as_str()
+        .expect("authorization_id");
+    let now = paid.updated_at();
+    state.claim_ready(id, now).expect("claim");
+    state
+        .mark_delivery_pending(id, [1; 32], now)
+        .expect("credential built");
+    state.mark_authorized_withheld(id, now).expect("withheld");
+
+    let mut client = crate::proof_rows::ProofClient::connect(fixture.server.clone()).await;
+    let answer = client
+        .request(
+            "tools/call",
+            serde_json::json!({
+                "name": "stellar_mpp_reconcile_transaction",
+                "arguments": {"authorization_id": id, "transaction_hash": hash},
+            }),
+        )
+        .await;
+    assert_ne!(answer["result"]["isError"], true, "{answer}");
+    assert_eq!(
+        state.load(id).expect("record").status(),
+        stellar_agent_mpp::AuthorizationStatus::Settled
+    );
+}
+
+/// A settlement whose row cannot be written answers the audit code and keeps
+/// its ledger outcome; the repeated call writes the one row.
+#[tokio::test]
+#[serial]
+async fn mpp_settlement_row_failure_is_answered_and_a_repeat_writes_one_row() {
+    const NAME: &str = "mpp-settlement-row";
+    let fixture = mpp_fixture(NAME, [0xaa; 32], true, |r, _| r).await;
+    let charge = authorized_charge(&fixture, NAME, 18).await;
+    let id = charge["authorization_id"]
+        .as_str()
+        .expect("authorization_id");
+    let hash = serve_settlement(&fixture, &charge).await;
 
     let record = refused_then_repeated(
         &fixture,

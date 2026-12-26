@@ -123,7 +123,8 @@ impl fmt::Debug for AuthorizationPreview {
 pub struct AuthorizationStatusView {
     /// Opaque durable authorization identifier.
     pub authorization_id: String,
-    /// Current lifecycle status.
+    /// Lifecycle status at the time of the read. An expired charge shows the
+    /// status that closes it, also before a prune stores that.
     pub status: AuthorizationStatus,
     /// Last state update as Unix seconds.
     pub updated_at_unix: i64,
@@ -574,7 +575,9 @@ pub fn open_and_verify_approval(
 /// Fails closed on missing/invalid approval, replay, policy/accounting gate,
 /// signing/re-simulation, state persistence, or delivery-audit failure. The
 /// error is the one that stopped the commit: a transition that fails while
-/// that outcome is saved is logged and does not replace it.
+/// that outcome is saved is logged and does not replace it. A verified ledger
+/// result that is stored while the commit runs closes the record: the commit
+/// then returns `mpp.authorization_replayed` and no credential.
 #[allow(
     clippy::too_many_arguments,
     reason = "security gates are explicit injected boundaries"
@@ -1339,6 +1342,20 @@ mod tests {
             at: i64,
             rpc: &(dyn crate::SponsoredRpc + Send + Sync),
         ) -> (Result<CredentialOutput, MppError>, Vec<WithheldEvent>) {
+            let (result, events, booked) = self.commit_with(binding, at, rpc, || {}).await;
+            assert_eq!(booked, result.is_ok(), "only a signed charge books budget");
+            (result, events)
+        }
+
+        /// Commits as [`Self::commit`] and runs `at_delivery` at the delivery
+        /// gate. Returns also whether the policy booked the charge.
+        async fn commit_with(
+            &self,
+            binding: &AttestationBinding<'_>,
+            at: i64,
+            rpc: &(dyn crate::SponsoredRpc + Send + Sync),
+            at_delivery: impl Fn(),
+        ) -> (Result<CredentialOutput, MppError>, Vec<WithheldEvent>, bool) {
             let open = || open_approvals(&self.approvals);
             let mut booked = false;
             let mut events = Vec::new();
@@ -1356,7 +1373,10 @@ mod tests {
                     booked = true;
                     Ok(())
                 },
-                |_| Ok(()),
+                |_| {
+                    at_delivery();
+                    Ok(())
+                },
                 |event| {
                     open().expect("the store is closed before the withheld row is written");
                     events.push((
@@ -1367,8 +1387,7 @@ mod tests {
                 },
             )
             .await;
-            assert_eq!(booked, result.is_ok(), "only a signed charge books budget");
-            (result, events)
+            (result, events, booked)
         }
     }
 
@@ -1588,6 +1607,64 @@ mod tests {
             "absent_nonce_value_123",
             &[1; 32]
         ));
+    }
+
+    /// The endpoint sees the signed entry before the commit ends, so a ledger
+    /// result can arrive while the commit runs. The commit then returns no
+    /// credential, keeps the settled record, and gives back neither the budget
+    /// nor the approval.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_ledger_result_during_a_commit_ends_it_without_a_credential() {
+        use AuthorizationStatus::{Authorizing, DeliveryPending};
+
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        for (interrupted, stage) in [
+            (Authorizing, "delivery_state"),
+            (DeliveryPending, "final_state"),
+        ] {
+            let charge = ApprovedCharge::new(APPROVAL_TTL_SECS).await;
+            let id = &charge.preview.authorization_id;
+            let saved = || {
+                serde_json::to_value(charge.state.load(id).expect("record")).expect("record JSON")
+            };
+            let settled = Mutex::new(None);
+            let settle = |at: AuthorizationStatus| {
+                if at != interrupted {
+                    return;
+                }
+                assert_eq!(charge.status(), interrupted);
+                let settlement = crate::LedgerOutcome::Settled {
+                    ledger: 1_234,
+                    reconciled_at: charge.now + 1,
+                };
+                charge
+                    .state
+                    .record_ledger_outcome(id, &"a".repeat(64), settlement, charge.now + 1)
+                    .expect("the result is stored");
+                *settled.lock().expect("settled") = Some(saved());
+            };
+            let rpc = SteppedRpc {
+                inner: &charge.rpc,
+                on_ledger_read: &|| {},
+                on_simulation: &|| settle(Authorizing),
+            };
+
+            let (result, events, booked) = charge
+                .commit_with(&binding(), charge.now + 1, &rpc, || settle(DeliveryPending))
+                .await;
+            assert_eq!(
+                result.expect_err("no credential").code(),
+                "mpp.authorization_replayed"
+            );
+            assert!(booked);
+            assert_eq!(events, [(stage, true, true)]);
+            let record = saved();
+            assert_eq!(Some(&record), settled.lock().expect("settled").as_ref());
+            assert_eq!(record["status"], "settled");
+            assert_eq!(record["policy_accounted"], true);
+            assert_eq!(charge.entry().kind.kind_name(), "Consumed");
+        }
     }
 
     /// Preparing a charge removes the expired spent approval of an earlier one.

@@ -2495,17 +2495,13 @@ pub(in crate::commands) mod tests {
         assert_eq!(row["claimed_status"], "success");
     }
 
-    /// A settlement whose row cannot be written answers the audit code and
-    /// keeps its ledger outcome; the repeated command writes the one row.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn cli_settlement_row_failure_is_answered_and_a_repeat_writes_one_row() {
+    /// Lets the endpoint report the settlement of the credential that
+    /// [`authorized_charge`] rendered last, and returns the transaction hash.
+    async fn serve_settlement(case: &StageCase) -> String {
         use stellar_agent_network::signing::{
             SoftwareSigningKey, envelope_signing::attach_signature,
         };
 
-        const NAME: &str = "cli-settlement-row";
-        let (case, state, record) = authorized_charge(NAME, [0x6d; 32], 8).await;
         let rendered = last_rendered();
         let authorization = rendered["data"]["credential"]["authorization"]
             .as_str()
@@ -2534,16 +2530,63 @@ pub(in crate::commands) mod tests {
             .with_priority(1)
             .mount(&case._mock)
             .await;
+        hash
+    }
+
+    /// Runs `mpp settlement reconcile` for `record` with `hash` in a file.
+    async fn reconcile_by_file(
+        case: &StageCase,
+        name: &str,
+        record: &stellar_agent_mpp::AuthorizationRecord,
+        hash: &str,
+    ) -> i32 {
         let reference_file = case._home.path().join("reference.txt");
-        fs::write(&reference_file, &hash).expect("write reference");
+        fs::write(&reference_file, hash).expect("write reference");
+        reconcile(MppReconcileArgs {
+            profile: Some(name.to_owned()),
+            authorization_id: record.authorization_id().to_owned(),
+            reference_stdin: false,
+            reference_file: Some(reference_file),
+        })
+        .await
+    }
+
+    /// The command stores the settlement of an interrupted charge. The
+    /// endpoint gives each charge the same nonce, and the fixed clock the same
+    /// expiry, so the settlement of the first charge also proves the second.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn cli_reconcile_settles_an_interrupted_charge() {
+        const NAME: &str = "cli-settle-interrupted";
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(
+            stellar_agent_network::clock::now_ms().expect("clock"),
+        );
+        let (case, _state, _record) = authorized_charge(NAME, [0x6e; 32], 9).await;
+        let hash = serve_settlement(&case).await;
+        let (state, record) = prepare_charge(&case.profile, NAME, 10, None).await;
+        let (id, now) = (record.authorization_id(), record.updated_at());
+        state.claim_ready(id, now).expect("claim");
+        state.mark_indeterminate(id, now).expect("interrupted");
+
+        assert_eq!(reconcile_by_file(&case, NAME, &record, &hash).await, 0);
+        assert_eq!(last_rendered()["data"]["outcome"], "settled");
+        assert_eq!(
+            state.load(id).expect("record").status(),
+            stellar_agent_mpp::AuthorizationStatus::Settled
+        );
+    }
+
+    /// A settlement whose row cannot be written answers the audit code and
+    /// keeps its ledger outcome; the repeated command writes the one row.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cli_settlement_row_failure_is_answered_and_a_repeat_writes_one_row() {
+        const NAME: &str = "cli-settlement-row";
+        let (case, state, record) = authorized_charge(NAME, [0x6d; 32], 8).await;
+        let hash = serve_settlement(&case).await;
         let refused = refused_then_repeated(&case.profile, &state, &record, async || {
-            reconcile(MppReconcileArgs {
-                profile: Some(NAME.to_owned()),
-                authorization_id: record.authorization_id().to_owned(),
-                reference_stdin: false,
-                reference_file: Some(reference_file.clone()),
-            })
-            .await
+            reconcile_by_file(&case, NAME, &record, &hash).await
         })
         .await;
         assert!(matches!(

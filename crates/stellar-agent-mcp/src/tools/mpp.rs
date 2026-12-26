@@ -572,14 +572,16 @@ impl WalletServer {
     #[tool(
         name = "stellar_mpp_reconcile_transaction",
         description = "Check on the ledger whether a transaction settled an MPP payment, and store \
-            the result. outcome settled: paid. outcome failed: this transaction moved no money, \
-            but the server can still settle the same payment with another one. Make no new payment \
-            then; reconcile the new hash. mpp.reconciliation_unavailable: the wallet could not \
+            the result, also for a payment that is authorized_withheld, indeterminate or \
+            expired_unresolved. outcome settled: paid. outcome failed: this transaction moved no \
+            money, but the server can still settle the same payment with another one. Make no new \
+            payment then; reconcile the new hash. mpp.reconciliation_unavailable: the wallet could not \
             verify settlement, or the stored receipt names another transaction. The outcome stays \
             open: never pay again, ask later, and tell the owner when it stays so. \
-            mpp.authorization_replayed: it is this payment, but the wallet cannot store the \
-            result; ask stellar_transaction_status for the hash. To check other payments, use that \
-            tool too.",
+            mpp.authorization_replayed: the wallet never signed this payment. \
+            mpp.receipt_conflict: the wallet has already stored another result; ask \
+            stellar_mpp_authorization_status. After either one do not pay again and tell the \
+            owner. To check other payments, use stellar_transaction_status.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_mpp_reconcile_transaction(

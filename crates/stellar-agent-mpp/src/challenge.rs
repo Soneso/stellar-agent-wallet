@@ -1505,8 +1505,8 @@ pub(crate) mod tests {
 
     #[test]
     fn http_request_param_carries_a_long_description_within_named_limits() {
-        // A validator-legal request (2 KiB description) encodes far beyond the
-        // former 512-byte token cap; it must parse and validate over HTTP.
+        // A request with the longest description encodes far beyond
+        // `MAX_FIELD_BYTES`, which does not apply to it over HTTP.
         let mut long_request = request();
         long_request["description"] = Value::String("d".repeat(MAX_LONG_FIELD_BYTES));
         let encoded =

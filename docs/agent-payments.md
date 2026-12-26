@@ -239,6 +239,13 @@ interrupted.
 In both cases, inspect status and audit records and reconcile any known
 transaction. Never sign again for the same charge.
 
+Reconciliation stores a verified result for each charge that the wallet may have
+signed. That includes `authorized_withheld` and `indeterminate`, and a signed
+charge that `mpp state prune` closed as `expired_unresolved`. The status then
+reads `settled` or `failed`. A charge that was never signed takes no result and
+returns `mpp.authorization_replayed` with the message "this MPP charge was never
+signed". A result that contradicts the stored one returns `mpp.receipt_conflict`.
+
 Profile refusals include `network.mainnet_write_forbidden` and
 `profile.protected_writes_unavailable`. MPP errors include `mpp.challenge_invalid`,
 `mpp.challenge_ambiguous`, `mpp.challenge_mismatch`, `mpp.challenge_expired`,

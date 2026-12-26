@@ -1,8 +1,8 @@
 //! Strict Machine Payments Protocol support for Stellar payments.
 //!
-//! This crate owns bounded MPP wire parsing, request-context binding, and
-//! credential and receipt encoding. It intentionally does not perform HTTP or
-//! MCP transport on behalf of callers.
+//! This crate owns bounded MPP wire parsing, request-context binding, credential
+//! encoding, the durable state of each authorization, and its reconciliation with
+//! the ledger. It does not perform HTTP or MCP transport on behalf of callers.
 
 pub mod challenge;
 pub mod context;

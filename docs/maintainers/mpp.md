@@ -391,14 +391,30 @@ prepared -> approval_pending -> ready -> authorizing -> delivery_pending -> auth
 prepared ----------------------> ready
 ready -> approval_pending                 (either rule requires approval)
 authorized -> receipt_observed
-authorized|receipt_observed -> settled|failed|expired_unresolved
-failed -> settled                         (a settlement replaces a verified ledger failure)
+authorized|receipt_observed -> expired_unresolved
 prepared|approval_pending|ready -> expired_unresolved
 authorizing -> refused|failed|indeterminate
 delivery_pending -> authorized_withheld
 authorizing (expired) -> indeterminate
 delivery_pending (expired) -> authorized_withheld
 ```
+
+A verified ledger result takes its own steps:
+
+```text
+authorizing|delivery_pending|authorized|receipt_observed -> settled|failed
+authorized_withheld|indeterminate -> settled|failed
+expired_unresolved -> settled|failed      (only with a credential digest)
+failed -> settled                         (a settlement replaces a verified ledger failure)
+```
+
+`AuthorizationRecord::record_ledger_result` alone decides these steps. In each of
+these states a signature of the charge can exist outside the wallet. The other
+states refuse with `mpp.authorization_replayed`, because nothing was signed. A
+charge that was `indeterminate` without a credential digest stays without one
+when it settles. A result that arrives while a commit runs closes the record. The
+commit then returns `mpp.authorization_replayed` and no credential, and the budget
+and the approval stay used.
 
 CLI and MCP preparation record a pending approval if either
 `stellar_mpp_charge_prepare` or `stellar_mpp_charge_commit` requires one
@@ -409,8 +425,8 @@ current state and can still deny an approved request. An exhausted cap returns
 for the server's lifetime.
 
 Terminal states are `settled`, `failed`, `refused`, `expired_unresolved`,
-`authorized_withheld`, and `indeterminate`. No terminal state signs again. Only
-`failed -> settled` leaves one, during reconciliation.
+`authorized_withheld`, and `indeterminate`. No terminal state signs again. Only a
+verified ledger result leaves one.
 
 A process that ends after the claim leaves the charge `authorizing` or
 `delivery_pending`. Its signature cannot be used after the challenge expires.

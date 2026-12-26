@@ -1025,14 +1025,17 @@ impl MppAuthorizationStore {
     }
 
     /// Records the verified ledger outcome of the transaction
-    /// `transaction_hash`.
+    /// `transaction_hash`. [`LedgerOutcome::Unknown`] is no result: it leaves the
+    /// record as it is, also beside a stored result, and returns it.
     ///
     /// # Errors
     ///
     /// Returns `mpp.reconciliation_unavailable` when a recorded receipt names
-    /// another transaction, and `mpp.receipt_conflict` when a contradictory
-    /// verified outcome already exists. A settlement does not contradict a
-    /// verified failure: it replaces the failure, and the record keeps both.
+    /// another transaction, `mpp.authorization_replayed` when the charge was
+    /// never signed, and `mpp.receipt_conflict` for ledger 0 or when a
+    /// contradictory verified outcome already exists. A settlement does not
+    /// contradict a verified failure: it replaces the failure, and the record
+    /// keeps both.
     pub fn record_ledger_outcome(
         &self,
         authorization_id: &str,
@@ -1049,29 +1052,7 @@ impl MppAuthorizationStore {
             {
                 return Err(crate::reconcile::unavailable());
             }
-            if !matches!(record.ledger_outcome(), LedgerOutcome::Unknown) {
-                let same = matches!(
-                    (record.ledger_outcome(), &outcome),
-                    (
-                        LedgerOutcome::Settled { ledger: left, .. },
-                        LedgerOutcome::Settled { ledger: right, .. }
-                    ) | (
-                        LedgerOutcome::Failed { ledger: left, .. },
-                        LedgerOutcome::Failed { ledger: right, .. }
-                    ) if left == right
-                );
-                if same {
-                    return Ok(());
-                }
-                return record.supersede_failure(outcome, now_unix);
-            }
-            let next = match outcome {
-                LedgerOutcome::Unknown => return Ok(()),
-                LedgerOutcome::Settled { .. } => AuthorizationStatus::Settled,
-                LedgerOutcome::Failed { .. } => AuthorizationStatus::Failed,
-            };
-            record.set_ledger_outcome(outcome);
-            record.transition(next, now_unix)
+            record.record_ledger_result(outcome, now_unix)
         })
     }
 

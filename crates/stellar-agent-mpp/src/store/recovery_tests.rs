@@ -78,11 +78,13 @@ impl Fixture {
                         .transition(AuthorizationStatus::Authorized, NOW)
                         .expect("authorized");
                     if status == AuthorizationStatus::Settled {
-                        record.set_ledger_outcome(LedgerOutcome::Settled {
+                        let settlement = LedgerOutcome::Settled {
                             ledger: 7,
                             reconciled_at: NOW,
-                        });
-                        record.transition(status, NOW).expect("settled");
+                        };
+                        record
+                            .record_ledger_result(settlement, NOW)
+                            .expect("settled");
                     }
                 }
             }
