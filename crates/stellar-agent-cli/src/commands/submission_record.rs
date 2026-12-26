@@ -1,8 +1,7 @@
-//! CLI policy loading and output for durable submissions.
+//! Recorders, DeFi submission and error output of the CLI's write verbs.
 //!
-//! The network submission flow owns ordinary recording and reconciliation.
-//! Standard testnet records primary success on the receipt. Protected
-//! receipts stay pending until checked recovery projects the outcome.
+//! [`stellar_agent_network::submission_flow`] owns the recording and the
+//! reconciliation. This module supplies the CLI's policy engine and wording.
 
 use std::sync::Arc;
 use stellar_agent_network::submission_record::record_unavailable;
@@ -40,6 +39,9 @@ pub(crate) use stellar_agent_network::submission_flow::{
     accounting_audit_writer, reconcile_open_reservations,
 };
 
+/// Loads the profile and context of a DeFi verb.
+///
+/// A protected profile is refused here, before the keyring and any request.
 pub(super) fn defi_entry(
     name: Option<&str>,
     secondary_rpc_url: Option<&str>,
@@ -78,8 +80,8 @@ pub(super) fn defi_rpcs(
     Ok((primary, secondary))
 }
 
-/// The policy gate and recorder must see the same debit and tool, even when
-/// a vault guard runs between them.
+/// One DeFi write. The gate and the recorder read the same `tool` and
+/// `effects`, also when a vault guard runs between them.
 pub(super) struct DefiOperation<'a> {
     pub profile: &'a Profile,
     pub profile_name: String,
@@ -91,6 +93,8 @@ pub(super) struct DefiOperation<'a> {
 }
 
 impl DefiOperation<'_> {
+    /// Settles open reservations, then evaluates the policy, so the caps count
+    /// what earlier runs spent. Returns the time that the recorder must use.
     pub(super) async fn evaluate(&self, args: &serde_json::Value) -> Result<u64, Envelope<()>> {
         let now_ms = stellar_agent_core::timefmt::now_unix_ms()
             .map_err(|e| Envelope::err_raw("wallet.clock_error", e.to_string()))?;
@@ -124,6 +128,13 @@ impl DefiOperation<'_> {
         Ok(now_ms)
     }
 
+    /// Signs and submits. The caller must have passed [`Self::evaluate`].
+    ///
+    /// `args` must describe the write whose `effects` were evaluated. The type
+    /// of `args` is erased, so nothing here can compare the two.
+    ///
+    /// The audit writer comes before the signer, so a profile whose writer does
+    /// not open loads no signing key.
     pub(super) async fn submit_defi(
         self,
         args: &(dyn std::any::Any + Send + Sync),
@@ -172,17 +183,15 @@ impl DefiOperation<'_> {
     }
 }
 
-/// The verb this binary names as the way to reconcile a submission whose
-/// outcome is not known.
+/// The command that the output names for a submission with an unknown outcome.
 pub(crate) const RECONCILE_VERB: &str = "stellar-agent tx status";
 
-/// The command that reconciles `tx_hash` under the `resolved` profile.
+/// The `tx status` command for `tx_hash`, for use between backticks in a message.
 ///
-/// A name from the option or the environment variable is always written,
-/// because the variable can change. Without an explicit name the command has
-/// no `--profile`: `tx status` then resolves the same profile, also when no
-/// file stores it, whereas a named profile needs a file. The name is quoted
-/// for a POSIX shell, so a message puts the command between backticks.
+/// A name from the option or the environment is written out, because the variable
+/// can change. The default name is left out: `tx status --profile` needs a profile
+/// file, and without the option it also works on the synthesized profile. The name
+/// is quoted for a POSIX shell.
 pub(crate) fn status_command(resolved: &ResolvedProfileName, tx_hash: &str) -> String {
     let command = format!("{RECONCILE_VERB} {tx_hash}");
     if resolved.source.is_explicit() {
@@ -194,16 +203,16 @@ pub(crate) fn status_command(resolved: &ResolvedProfileName, tx_hash: &str) -> S
 
 /// Builds the recorder for one submission.
 ///
-/// The window entries come from the policy engine's own accounting for this
-/// action, rebuilt from the profile the same way the gate's engine was: the
-/// SAME derivation the gate evaluated and the audit rows carry.
+/// The window entries come from an engine that is rebuilt from the profile, for
+/// the same effects that the gate evaluated.
 ///
 /// # Errors
 ///
-/// Returns `submission.record_unavailable` when the receipt store cannot be
-/// opened, the policy engine cannot be rebuilt, or it cannot account for the
-/// action. All three refuse the submission: a send the wallet cannot record is
-/// one it cannot reconcile, cap, or audit afterwards.
+/// `submission.record_unavailable` when the receipt store does not open, the
+/// engine cannot be rebuilt, or it cannot account for the action. The caller
+/// must not send: a transaction without a record can be neither reconciled nor
+/// counted against a cap. `validation.address_invalid` when a payment names a
+/// destination that the audit row cannot carry.
 pub(super) fn build_recorder(
     record: SubmitRecord<'_>,
 ) -> Result<WalletSubmissionRecorder<'_>, WalletError> {
@@ -220,7 +229,8 @@ pub(super) fn build_recorder(
     })
 }
 
-/// Builds checked count admission from the profile's policy engine.
+/// Sizes the call-count charge of a signing flow that moves no value. Nothing is
+/// counted until the flow takes the returned admission.
 pub(super) fn no_value_admission(
     profile: &Profile,
     profile_name: &str,
@@ -250,20 +260,18 @@ pub(super) fn no_value_admission(
         .map(Arc::new)
 }
 
-/// Prepares the recorder of a checked write under `context`.
+/// Prepares the recorder of a protected write.
 ///
-/// The legs are the evaluation's `effects`; the window entries come from the
-/// authorization at [`PreparedRecorder::bind_authorized`], never from
-/// a rebuilt engine. The audit writer is the one `readiness` verified. The
-/// confirmation entry the approval `authority` names is tombstoned when the
-/// submission settles. `sac_payment` is the contract payment of the envelope
-/// being signed, when it is one.
+/// The recorder is not complete yet. The caller must bind the authorization
+/// with [`PreparedRecorder::bind_authorized`], which supplies the window
+/// entries; no engine is rebuilt for them. An approval's confirmation entry is
+/// tombstoned when the submission settles.
 ///
 /// # Errors
 ///
-/// `submission.record_unavailable` when the receipt store cannot be opened,
-/// the approval authority's directory cannot be resolved, or the clock
-/// cannot be read.
+/// `submission.record_unavailable` when the receipt store does not open, or
+/// the clock or the approval directory cannot be read.
+/// `validation.address_invalid` as for [`build_recorder`].
 #[allow(
     clippy::too_many_arguments,
     reason = "the recorder binds the governing decision and submission proofs"
@@ -317,23 +325,15 @@ pub(crate) fn prepare_checked_recorder<'a>(
     })
 }
 
-/// Builds the profile's settlement oracle for retained checked outcome recovery alongside the primary RPC.
-///
-/// See [`settlement_oracle_in`].
 pub(super) fn settlement_oracle(profile: &Profile) -> Option<StellarRpcClient> {
     settlement_oracle_in(profile, &NetworkContext::from_profile(profile))
 }
 
-/// Renders a submit-path error, attaching the structured detail the three
-/// unknown-outcome codes need.
+/// Renders an error of the submit path.
 ///
-/// `submission.tx_timeout`, `submission.tx_already_submitted` and
-/// `submission.hash_mismatch` all describe a transaction whose outcome only
-/// reconciliation can settle, and the caller needs the full transaction hash
-/// to do it. The message stays redacted; the hash travels as data.
-///
-/// A policy denial from the reservation write renders as this binary's gate
-/// denials do, under `verb`. Every other error renders as a wallet error.
+/// An unknown outcome carries the full transaction hash as data, because the
+/// caller needs it to reconcile. The message stays redacted. A refused
+/// reservation is rendered by [`policy_denial_envelope`].
 pub(crate) fn error_envelope(err: &WalletError, signed_xdr: &str, verb: &str) -> Envelope<()> {
     if let Some(envelope) = policy_denial_envelope(err, verb) {
         return envelope;
@@ -341,12 +341,10 @@ pub(crate) fn error_envelope(err: &WalletError, signed_xdr: &str, verb: &str) ->
     submission_flow::submission_error_envelope(err, signed_xdr, RECONCILE_VERB)
 }
 
-/// The refusal envelope of the operation `verb` that the operator policy
-/// denies for `reason`, under the criterion's own wire code.
+/// Renders a policy denial of `verb` under the code of the criterion.
 ///
-/// The gate, the protected authority and the submit path all report a denial
-/// through it. The message names the cause of an evaluation error, and says
-/// when to repeat an operation that time alone lets pass.
+/// The gate, the protected authority and the submit path share this code and
+/// base message.
 pub(crate) fn denial_envelope(reason: &DenyReason, verb: &str) -> Envelope<()> {
     let end = match reason {
         DenyReason::EvaluationError { detail } => format!(": {detail}"),
@@ -358,13 +356,11 @@ pub(crate) fn denial_envelope(reason: &DenyReason, verb: &str) -> Envelope<()> {
     )
 }
 
-/// The refusal envelope for a policy denial reported by the submit path, or
-/// `None` for every other error.
+/// Renders a policy denial from the submit path, or returns `None` for another
+/// error.
 ///
-/// The spending-window reservation write re-applies the governing criterion's
-/// comparison under its own lock and refuses a submission the window can no
-/// longer admit. That refusal is the same decision the gate makes, so
-/// [`denial_envelope`] reports it too.
+/// The reservation compares the cap again under its own lock, so a run can be
+/// denied here although the gate allowed it.
 pub(crate) fn policy_denial_envelope(err: &WalletError, verb: &str) -> Option<Envelope<()>> {
     let WalletError::PolicyDenied { reason } = err.inner() else {
         return None;
@@ -372,7 +368,8 @@ pub(crate) fn policy_denial_envelope(err: &WalletError, verb: &str) -> Option<En
     Some(denial_envelope(reason, verb).after_signed_request(err.signed_request()))
 }
 
-/// Reads an unresolved submission out of a smart-account error, or `None`.
+/// Returns the submission with an unknown outcome inside a smart-account
+/// error, or `None`.
 pub(super) fn unresolved_from_sa(
     error: &stellar_agent_smart_account::SaError,
 ) -> Option<UnresolvedSubmission<'_>> {
@@ -395,13 +392,6 @@ pub(super) fn unresolved_from_sa(
     }
 }
 
-/// Renders a DeFi submit failure and returns the process exit code.
-///
-/// A policy denial renders as this binary's gate denials do, under `verb`. A
-/// mainnet refusal reports `network.mainnet_write_forbidden`. A signing refusal
-/// keeps its own code, with no transaction to reconcile. An unresolved
-/// submission keeps its `submission.*` code and its `details`; everything else
-/// is reported under `fallback_code`.
 pub(super) fn render_defi_submit_error(
     error: &stellar_agent_defi::adapter::DefiAdapterError,
     verb: &str,
@@ -411,13 +401,10 @@ pub(super) fn render_defi_submit_error(
     1
 }
 
-/// The refusal envelope a DeFi submit failure is reported in.
+/// Renders a DeFi submit failure.
 ///
-/// A policy denial reads as this binary's gate denials read, under `verb`. A
-/// mainnet refusal reports `network.mainnet_write_forbidden`. A signing refusal
-/// keeps its own code, with no transaction to reconcile. An unresolved
-/// submission keeps its `submission.*` code and its `details`; everything else
-/// is reported under `fallback_code`.
+/// A policy denial, a mainnet refusal, a signing refusal and an unknown outcome
+/// keep their own codes. Everything else gets `fallback_code`.
 fn defi_submit_error_envelope(
     error: &stellar_agent_defi::adapter::DefiAdapterError,
     verb: &str,
@@ -448,15 +435,12 @@ fn defi_submit_error_envelope(
     }
 }
 
-/// Renders a submit-path error for a verb whose other submission failures
-/// carry their own wire code.
+/// Renders a submit-path error of a verb that has its own failure code.
 ///
-/// The three unknown-outcome codes are reported unchanged, with their
-/// reconciliation detail: an agent told the submission failed under a
-/// verb-specific code would rebuild and re-submit, which is exactly what a
-/// transaction that may still apply forbids. A policy denial keeps the
-/// criterion's own code, so an agent reads a refused cap as a refused cap.
-/// Everything else keeps `fallback_code`.
+/// An unknown outcome keeps its `submission.*` code. An agent that reads a
+/// plain failure would build and send again, although the transaction may still
+/// apply. A policy denial also keeps its code. Every other error gets
+/// `fallback_code`.
 pub(super) fn error_envelope_with_fallback(
     err: &WalletError,
     signed_xdr: &str,

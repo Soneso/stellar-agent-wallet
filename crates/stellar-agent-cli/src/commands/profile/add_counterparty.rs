@@ -1,39 +1,36 @@
 //! `stellar-agent profile policy add-counterparty` adds one payment recipient
 //! to the policy of a profile.
 //!
-//! The command reads `<state_dir>/policies/<profile>.toml`. A body without a
-//! root `signature` key is a draft; any present `signature` value selects the
-//! signed path, whatever its type.
+//! A policy file with a root `signature` key takes the signed path, whatever
+//! the value of that key is. A file without it is a draft. A damaged signature
+//! thus never lets a signed policy be edited as a draft.
 //!
 //! # Signed path
 //!
-//! The body must verify against the enrolled owner key. The command adds the
-//! recipient, assigns the next sequence, and repeats every check of
-//! `profile sign-policy`. It previews the body it signs on stderr, takes the
-//! authoring guard, and checks again that the file, the profile, the pin, and
-//! the prepared body are unchanged. It prompts for the owner seed on the
-//! terminal and repeats those checks before it signs. It verifies the
-//! rendered text and reloads the profile. Under the policy-state lock it
-//! compares the pin, re-reads the file, advances an existing pin to the
-//! signed body, and replaces the file once.
-//! The lock order is the authoring lock, then the policy-state lock.
-//! Without a terminal it refuses; `profile sign-policy` with `--secret-env`
-//! covers unattended signing.
+//! The installed body must first verify against the enrolled owner key.
+//! Otherwise the new signature would approve an edit that the owner never saw.
+//! The preview summarizes the body that the owner is about to sign.
+//!
+//! The file, the profile and the pin are compared with the previewed state
+//! before the prompt, after it, and before the file is replaced. The owner
+//! therefore signs the body used to compute the preview. The seed comes from a
+//! terminal prompt only. `profile sign-policy --secret-env` serves unattended
+//! signing.
+//!
+//! The locks are taken in this order: the authoring lock, then the policy-state
+//! lock.
 //!
 //! # Draft path
 //!
-//! An unsigned body carries no authority, so the command edits it without a
-//! seed, a keyring read, a pin read, or a terminal. The edited draft keeps its
-//! sequence and gains no `signature`. The next step is `profile sign-policy`.
+//! A draft carries no authority, so it needs no seed, keyring, pin or terminal.
+//! `profile sign-policy` signs it afterwards.
 //!
-//! # Output
+//! # Result
 //!
-//! One JSON envelope on stdout. A listed recipient exits `0` with
-//! `changed = false` and writes nothing. Before the replace the policy file is
-//! unchanged; after it the change is complete. A stdout failure after the
-//! replace exits `1`, and the file then holds the change.
-//! The signed result recomputes its summary at verified authority from the
-//! previewed body, including the effective `contract_transfer_fee_cap`.
+//! A recipient that is already listed exits `0` with `changed = false` and
+//! writes nothing. In that case the pin is not read, so the reported summary is
+//! not compared with it. If stdout fails after the file was replaced, the
+//! command exits `1` although the change is in the file.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -83,28 +80,21 @@ use crate::common::render;
 use crate::common::spending_preview::{SpendingPreview, with_shown_preview};
 use crate::common::tty::{HiddenLine, read_hidden_line, stdin_and_stderr_are_terminals};
 
-/// The code of a policy file or pin that changed after the preview.
 const CHANGED_DURING_EDIT: &str = "profile.policy_changed_during_edit";
-/// The code of a signed edit that cannot prompt for the owner seed.
 const PROMPT_REQUIRED: &str = "profile.policy_owner_prompt_required";
-/// The prompt written to stderr before the hidden seed read.
 const SEED_PROMPT: &str = "Policy owner seed (hidden): ";
-/// The note for a W recipient, without its `Note: ` prefix.
+/// The note for a W recipient. The output adds the `Note: ` prefix.
 const W_NOTE: &str =
     "the wallet does not pay W destinations yet; this entry takes effect when it does.";
-/// The ambiguity hint when the command line gives `--tool`.
 const HINT_WITH_TOOLS: &str = "Add the other payment tools the rule governs with --tool, or run \
                                without --tool to edit with the scope the preview states.";
-/// The ambiguity hint when the command line gives no `--tool`.
 const HINT_WITHOUT_TOOLS: &str =
     "Select one payment tool with --tool to edit only the lists of its rule.";
 
-/// A refusal code and its message.
 type Failure = (&'static str, String);
-/// The signed body, the derived key, the signature, and the digest.
+/// The signed body, the public key, the signature and the digest.
 type Signed = (String, [u8; 32], [u8; 64], [u8; 32]);
 
-/// Arguments for `stellar-agent profile policy add-counterparty`.
 #[derive(Debug, Args)]
 pub(super) struct AddCounterpartyArgs {
     #[arg(long, value_name = "NAME", help = help::PROFILE_REQUIRED)]
@@ -123,7 +113,7 @@ pub(super) struct AddCounterpartyArgs {
     tools: Vec<String>,
 }
 
-/// The seams of the command, each replaceable in tests.
+/// The dependencies that tests replace.
 struct Dependencies<
     'a,
     LoadProfile,
@@ -137,16 +127,14 @@ struct Dependencies<
     load_profile: LoadProfile,
     init_keyring: InitKeyring,
     is_terminal: IsTerminal,
-    /// Serves the first read of the policy file and every re-read.
+    /// Used for the first read and for every later comparison.
     read_policy: ReadPolicy,
     read_seed: ReadSeed,
     sign: Sign,
     write_policy: WritePolicy,
-    /// Receives the preview, the prompt, and the notes.
     stderr: &'a mut dyn Write,
 }
 
-/// Success payload of the envelope.
 #[derive(Debug, Serialize)]
 struct AddCounterpartyData {
     profile: String,
@@ -179,7 +167,9 @@ struct AddCounterpartyData {
     warnings: Vec<String>,
 }
 
-/// What the common start established.
+/// The inputs that the command read at its start.
+///
+/// Every later comparison is made against these values.
 struct Start {
     form: RecipientForm,
     profile: Profile,
@@ -190,10 +180,6 @@ struct Start {
     document: DocumentMut,
 }
 
-/// Runs `stellar-agent profile policy add-counterparty`.
-///
-/// Returns `0` on success and on a listed recipient, `1` on a refusal. A
-/// stdout failure after the replace exits `1` through the shared renderer.
 pub(super) async fn run(args: &AddCounterpartyArgs) -> i32 {
     let mut stderr = io::stderr();
     run_with(
@@ -212,39 +198,34 @@ pub(super) async fn run(args: &AddCounterpartyArgs) -> i32 {
     .await
 }
 
-/// Renders a refusal, with the preview once one is shown, and returns `1`.
 fn refuse(code: &str, message: impl Into<String>, shown: Option<&Value>) -> i32 {
     render_refusal(Envelope::<()>::err_raw(code, message), shown)
 }
 
-/// Renders `refusal`, with the preview once one is shown, and returns `1`.
+/// Renders `refusal`, with the preview once one was shown, and returns `1`.
 fn render_refusal(refusal: Envelope<()>, shown: Option<&Value>) -> i32 {
     render::render_json(&with_shown_preview(refusal, shown));
     1
 }
 
-/// The envelope of a refusal code and message.
 fn raw_refusal((code, message): Failure) -> Envelope<()> {
     Envelope::<()>::err_raw(code, message)
 }
 
-/// The signed path after its checks.
+/// What the checks of the signed path decided.
 enum SignedStep {
-    /// Every target list covers the recipient.
+    /// The policy already allows the recipient for the selected tools.
     Listed(Box<AddCounterpartyData>),
-    /// The edit to sign and the state it rests on.
     Edit(Box<SignedEdit>),
 }
 
-/// The enrolled owner, the edit, and the pin the preview rests on.
+/// The owner, the edit, and the pin at the time of the checks.
 struct SignedEdit {
     enrolled: [u8; 32],
     edited: RecipientAddition,
     pin: PinState,
 }
 
-/// The refusal of a file, pin, or profile that differs from the state the
-/// preview rests on.
 fn changed(detail: &str) -> Envelope<()> {
     Envelope::<()>::err_raw(
         CHANGED_DURING_EDIT,
@@ -252,11 +233,10 @@ fn changed(detail: &str) -> Envelope<()> {
     )
 }
 
-/// Reloads the profile and refuses one whose stored fields differ from the
-/// profile the preparation, the preview, and the signing use.
+/// Refuses when the profile changed since the start.
 ///
-/// The comparison covers every serialized field, so it covers every profile
-/// input of those steps. A load error keeps its own code.
+/// The comparison covers every serialized field, so it includes every profile
+/// value that the preview and the signature depend on.
 fn recheck_profile(
     load_profile: &impl Fn(&str) -> Result<Profile, loader::ProfileLoadError>,
     args: &AddCounterpartyArgs,
@@ -276,7 +256,8 @@ fn recheck_profile(
     }
 }
 
-/// A core refusal with its code and text; an ambiguity gains the hint.
+/// The code and text of a refused edit. An ambiguous one also names the option
+/// that resolves it.
 fn recipient_failure(refusal: &RecipientRefusal, tools_given: bool) -> Failure {
     let mut text = refusal.to_string();
     if refusal.code() == "profile.policy_counterparty_ambiguous" {
@@ -290,7 +271,7 @@ fn recipient_failure(refusal: &RecipientRefusal, tools_given: bool) -> Failure {
     (refusal.code(), text)
 }
 
-/// One `{"rule", "tools", "wildcard"}` object per edited rule.
+/// The edited rules, as shown in the preview and in the result.
 fn edit_scope(scope: &[RuleScope]) -> Value {
     Value::Array(
         scope
@@ -306,7 +287,8 @@ fn edit_scope(scope: &[RuleScope]) -> Value {
     )
 }
 
-/// Whether any rule of `document` carries a `total_budget` criterion.
+/// Whether a rule holds a total budget. The use of such a budget is counted per
+/// policy digest, so an edit starts it again at zero.
 fn has_total_budget(document: &DocumentMut) -> bool {
     document
         .get("rules")
@@ -321,7 +303,11 @@ fn has_total_budget(document: &DocumentMut) -> bool {
         })
 }
 
-/// The refusal of a body below or forking the pin.
+/// Refuses a body that is older than the pin, or that has its sequence with
+/// other content.
+///
+/// The owner signature of such a body is valid. Signing it again would bring
+/// back limits or recipients that the owner has replaced.
 fn sequence_failure(
     state: &PinState,
     sequence: i64,
@@ -354,7 +340,10 @@ fn sequence_failure(
     None
 }
 
-/// The refusal of a pin whose owner differs from the enrolled owner.
+/// Refuses while an owner rotation is incomplete.
+///
+/// The rotation statement covers the digest of the body. Only the previous
+/// owner can sign a new statement, and this command never asks for that seed.
 fn rotation_failure(state: &PinState, enrolled: &[u8; 32], profile_name: &str) -> Option<Failure> {
     match state {
         PinState::Present(pin) if pin.owner() != *enrolled => Some((
@@ -371,7 +360,6 @@ fn rotation_failure(state: &PinState, enrolled: &[u8; 32], profile_name: &str) -
     }
 }
 
-/// The sequence and canonical digest of a verified body.
 fn body_position(document: &DocumentMut, raw: &str) -> Result<(i64, [u8; 32]), Failure> {
     let failure = |e: PolicyError| (e.wire_code(), e.to_string());
     let sequence = stellar_agent_core::policy::v1::verified::sequence(document).map_err(failure)?;
@@ -379,7 +367,6 @@ fn body_position(document: &DocumentMut, raw: &str) -> Result<(i64, [u8; 32]), F
     Ok((sequence, digest(&canonical)))
 }
 
-/// Testable core of [`run`] with every seam injected.
 async fn run_with<LoadProfile, InitKeyring, IsTerminal, ReadPolicy, ReadSeed, Sign, WritePolicy>(
     args: &AddCounterpartyArgs,
     mut deps: Dependencies<
@@ -436,7 +423,6 @@ where
     ) -> Result<Signed, PromptSignError>,
     WritePolicy: FnOnce(&Path, &str) -> io::Result<()>,
 {
-    /// The recipient form, the profile, the paths, and the parsed body.
     fn start(&mut self, args: &AddCounterpartyArgs) -> Result<Start, Envelope<()>> {
         let form = classify_recipient(&args.recipient)
             .map_err(|refusal| raw_refusal(recipient_failure(&refusal, !args.tools.is_empty())))?;
@@ -477,8 +463,11 @@ where
         })
     }
 
-    /// The signed path: verify, edit, prepare, preview, guard, prompt, sign,
-    /// and replace.
+    /// Edits a signed policy and signs the result again.
+    ///
+    /// The printed summary is computed again from the previewed body, now as
+    /// verified. A field that depends on that status, such as the effective
+    /// `contract_transfer_fee_cap`, can therefore differ from the preview.
     async fn signed(mut self, args: &AddCounterpartyArgs, start: Start) -> i32 {
         let SignedEdit {
             enrolled,
@@ -553,7 +542,7 @@ where
             Ok(None) => return unread("the input ended"),
             Err(error) => return unread(&error.to_string()),
         };
-        // The prompt can wait for minutes, so the state is checked again
+        // The prompt can wait for minutes, so the state is compared again
         // before the seed is used.
         if let Err(refusal) = recheck.revalidate(&load_profile, &mut read_policy) {
             return render_refusal(refusal, shown);
@@ -633,8 +622,10 @@ where
         finish(stderr, &data)
     }
 
-    /// The keyring, the signature, the coverage, the pin, and the version
-    /// checks of the signed path. A listed recipient returns its result.
+    /// Verifies the installed body and computes the edit.
+    ///
+    /// A listed recipient returns before the pin is read, because nothing is
+    /// signed then.
     fn signed_checks(
         &mut self,
         args: &AddCounterpartyArgs,
@@ -714,7 +705,10 @@ where
         })))
     }
 
-    /// The draft path: edit, validate, preview, guard, and replace.
+    /// Edits a policy that nobody has signed.
+    ///
+    /// The draft keeps its `sequence` and gets no `signature`, because
+    /// `sign-policy` assigns both.
     fn draft(self, args: &AddCounterpartyArgs, start: &Start) -> i32 {
         let Self {
             load_profile,
@@ -811,8 +805,6 @@ where
     }
 }
 
-/// Runs every signing check of `profile sign-policy` on the edited body and
-/// assigns its sequence.
 fn prepare(start: &Start, body: &str) -> Result<PreparedPolicy, Failure> {
     prepare_policy(
         body,
@@ -823,7 +815,6 @@ fn prepare(start: &Start, body: &str) -> Result<PreparedPolicy, Failure> {
     )
 }
 
-/// Reads the policy file through the seam.
 fn read_file(
     read_policy: &mut impl FnMut(&Path) -> io::Result<String>,
     path: &Path,
@@ -836,7 +827,6 @@ fn read_file(
     })
 }
 
-/// Re-reads the policy file and refuses bytes that differ from `raw`.
 fn reread(
     read_policy: &mut impl FnMut(&Path) -> io::Result<String>,
     path: &Path,
@@ -852,23 +842,22 @@ fn reread(
     }
 }
 
-/// The state a signed edit rests on: the file bytes, the profile, the pin,
-/// and the previewed body.
+/// The state that a signed edit was previewed with.
 struct Recheck<'r> {
     args: &'r AddCounterpartyArgs,
     start: &'r Start,
-    /// The edited body before the sequence is assigned.
+    /// The edited body before a sequence is assigned.
     body: &'r str,
-    /// The pin read before the preview.
     pin: &'r PinState,
-    /// The prepared body the preview states and the owner signs.
+    /// The exact text that the preview describes and the owner signs.
     previewed: &'r str,
 }
 
 impl Recheck<'_> {
-    /// Checks the file bytes, a fresh profile, a fresh pin, and a fresh
-    /// preparation of the edited body against the state the preview rests on.
-    /// A read or load error keeps its own code.
+    /// Refuses when anything the preview depends on has changed.
+    ///
+    /// Preparing the body again also catches a changed enablement nonce, which
+    /// decides whether the body is accepted. A failed read keeps its own code.
     fn revalidate(
         &self,
         load_profile: &impl Fn(&str) -> Result<Profile, loader::ProfileLoadError>,
@@ -888,17 +877,16 @@ impl Recheck<'_> {
         Ok(())
     }
 
-    /// Replaces the policy file with `rendered`, which `owner` signed, after a
-    /// last check of the profile, the pin, and the file bytes, and advances a
-    /// present pin to it first.
+    /// Replaces the policy file with `rendered`, which `owner` signed.
     ///
-    /// The pin comparison, the file check, the pin advance, and the
-    /// replacement run under the policy-state lock, which every pin writer
-    /// takes. The authoring guard is already held, so the lock order is the
-    /// authoring lock, then the policy-state lock. A pin entry in the
-    /// keyring recreates a missing window-state directory and lock file, so
-    /// a directory moved away after the first pin read reads the same pin.
-    /// Without a pin entry or a directory, no lock is taken.
+    /// The last comparison of pin and file, the pin advance and the replacement
+    /// all run under the policy-state lock. Every pin writer takes that lock,
+    /// so no other command can advance the pin in between. The caller already
+    /// holds the authoring lock.
+    ///
+    /// The pin advances before the file is replaced. If the replacement fails,
+    /// the earlier file no longer loads, and the refusal says how to continue.
+    /// [`acquire_publication_lock`] returns no lock when no pin can exist.
     fn publish(
         &self,
         load_profile: &impl Fn(&str) -> Result<Profile, loader::ProfileLoadError>,
@@ -959,7 +947,6 @@ impl Recheck<'_> {
     }
 }
 
-/// Writes the preview line and returns the value it wrote.
 fn preview(
     stderr: &mut dyn Write,
     summary: &SpendingSummary,
@@ -975,7 +962,9 @@ fn preview(
     Ok(shown)
 }
 
-/// Writes the notes the envelope repeats, then renders the envelope.
+/// Writes the notes to stderr and the result to stdout.
+///
+/// A failed note does not fail the command, because the result repeats it.
 fn finish(stderr: &mut dyn Write, data: &AddCounterpartyData) -> i32 {
     let notes = data
         .destination_note
@@ -999,7 +988,6 @@ fn finish(stderr: &mut dyn Write, data: &AddCounterpartyData) -> i32 {
     0
 }
 
-/// The result of a recipient every target list already covers.
 fn listed_data(
     args: &AddCounterpartyArgs,
     start: &Start,
@@ -1032,8 +1020,10 @@ fn listed_data(
     }
 }
 
-/// Checks the signer's body against the preview, renders the signature, and
-/// verifies the rendered text against the enrolled owner.
+/// Adds the signature to the previewed body and verifies the result.
+///
+/// The verification runs before the file is replaced, so a faulty signature
+/// never replaces a policy that loads.
 fn verified_rendering(
     start: &Start,
     previewed: &PreparedPolicy,
@@ -1070,7 +1060,6 @@ fn verified_rendering(
     Ok(rendered)
 }
 
-/// The code and message of a failed signing ceremony.
 fn sign_failure(error: PromptSignError, enrolled: &[u8; 32], profile_name: &str) -> Failure {
     match error {
         PromptSignError::Policy(e) => (e.wire_code(), e.to_string()),

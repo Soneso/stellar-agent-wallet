@@ -1,41 +1,20 @@
-//! SEP-10 Stellar Web Authentication client.
+//! SEP-10 login client: proves control of a Stellar account to a web service.
 //!
-//! Implements the client side of
-//! [SEP-10 Stellar Web Authentication](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0010.md)
-//! version 3.4.1.
+//! The client implements
+//! [SEP-10](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0010.md)
+//! version 3.4.1. The login flows sign with a one-shot key whose account needs
+//! no ledger entry, so no key of the wallet takes part.
 //!
-//! ## What this crate does
+//! [`ephemeral::auth_with_ephemeral_key`] runs the whole login on any network
+//! except mainnet. [`Challenge`] and [`Sep10Session`] hold the validated
+//! challenge and the token.
 //!
-//! - [`Challenge`]: parsed and fully-validated SEP-10 challenge transaction.
-//!   [`Challenge::parse_and_validate`] performs the complete 13-point validation.
-//!   Fail-closed on every check.
-//! - [`Sep10Session`]: JWT session holder with decoded claims (`sub`, `iss`,
-//!   `iat`, `exp`, `client_domain`). [`Sep10Session::parse`] hand-rolls JWT
-//!   segment splitting + base64-url decode + `serde_json` claim extraction.
-//!   The JWT signature is NOT verified because the server-issued JWT is trusted
-//!   via TLS; see [`Sep10Session::parse`] for the rationale.
-//! - [`Sep10Client`] + [`ChallengeRequest`]: async HTTP client:
-//!   [`Sep10Client::fetch_challenge`] GET + [`Sep10Client::submit_signed_challenge`] POST.
-//! - [`ephemeral::auth_with_ephemeral_key`]: per-request ephemeral ed25519
-//!   keypair flow. Generates a fresh `ed25519_dalek::SigningKey` per call via
-//!   `rand_core::OsRng`; the key is zeroized on drop.
+//! # Checked authentication
 //!
-//! ## Module overview
-//!
-//! | Module | Contents |
-//! |---|---|
-//! | [`error`] | [`Sep10Error`] typed error enum + `wire_code()` |
-//! | [`challenge`] | [`Challenge`] type + 13-point validation |
-//! | [`session`] | [`Sep10Session`] JWT holder + claim accessors |
-//! | [`client`] | [`Sep10Client`] HTTP client |
-//! | [`ephemeral`] | per-request ephemeral-key signing flow |
-//!
-//! ## Checked authentication
-//!
-//! [`ephemeral::complete_ephemeral_auth_authorized`] borrows a message-use
-//! receipt for either checked chain in both builds. The `mainnet-write`
-//! feature forwards to core and network. Creating a checked Mainnet context
-//! requires it.
+//! [`ephemeral::prepare_ephemeral_auth`] and
+//! [`ephemeral::complete_ephemeral_auth_authorized`] split the login around an
+//! authorization. They are the only way to sign on mainnet. A mainnet receipt
+//! exists only with the `mainnet-write` feature.
 //!
 //! ```
 //! use stellar_agent_network::{CheckedChain, checked::{CheckedConsumer, message::MessageUseReceipt}};
@@ -50,7 +29,7 @@
 //! }
 //! ```
 //!
-//! Each preparation can sign only once.
+//! The key of a preparation signs at most once.
 //!
 //! ```compile_fail,E0382
 //! # use stellar_agent_network::checked::{CheckedConsumer, message::MessageUseReceipt};
@@ -61,7 +40,7 @@
 //! # }
 //! ```
 //!
-//! The caller must consume the authorization to obtain a receipt.
+//! An authorization that is not consumed gives no receipt.
 //!
 //! ```compile_fail,E0308
 //! # use stellar_agent_network::checked::{CheckedConsumer, authorization::MainnetMessageSignAuthorization};
@@ -71,7 +50,7 @@
 //! # }
 //! ```
 //!
-//! A Mainnet receipt cannot authorize a Testnet completion.
+//! A mainnet receipt cannot authorize a testnet completion.
 //!
 //! ```compile_fail,E0308
 //! # use stellar_agent_network::{Mainnet, Testnet, checked::{CheckedConsumer, message::MessageUseReceipt}};

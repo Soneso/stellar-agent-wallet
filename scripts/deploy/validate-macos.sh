@@ -14,11 +14,10 @@
 # Runs as the operator on a freshly bootstrapped host, also over ssh
 # without a desktop session. It reaches the wallet account only through
 # "sudo -n -u stellar-agent <wrapper>" and reads no secret itself: the
-# wrappers and security prompt on the terminal. Root actions are printed
-# for a separate root terminal; the evidence of each is the wrapper's exit
-# code and refusal reason afterwards. The record directory must not
-# exist; each observation writes one entry file there. The two phases need
-# two invocations with a host reset between them.
+# wrappers and security prompt on the terminal. Root actions are printed for a
+# separate root terminal. The record directory must not exist; each
+# observation writes one entry file there. The two phases need two invocations
+# with a host reset between them.
 #
 # The observations are those of validation-common.sh for macOS:
 # access-lists, designated-requirement, signed-upgrade, dialog-counts, and
@@ -160,11 +159,9 @@ single_cdhash() {
   fi
 }
 
-# Records whether the two installed names hold one executable: both exist
-# as regular files, cmp finds equal bytes, and codesign -dvvv succeeds for
-# each and reports one nonempty CDHash, equal for both. A missing file, a
-# failed or unequal cmp, a failed codesign, or a missing or unequal CDHash
-# records failed. Sets IDENTITY to ok or failed.
+# Records whether the two installed names hold one executable: equal bytes,
+# and one nonempty CDHash that codesign reports for both. Anything else, also
+# a failed command, records failed. Sets IDENTITY to ok or failed.
 binary_identity() {
   local canonical="$PREFIX/bin/stellar-agent" alias="$PREFIX/bin/stellar-agent-mcp" output rc=0 file
   local hash first=""
@@ -279,13 +276,12 @@ observe_platform_write() {
   fi
 }
 
-# Runs "$@", a read attempt of the operator account on the wallet
-# account's keychain, and records its exit code and standard error. With
-# $1 set to keep, the record also holds its standard output; with discard,
-# the output never reaches the record or the terminal. A nonzero exit is a
-# denial only with the denial text in standard error and SIGNER_PRESENT
-# set to yes; a missing item or keychain, or any other error, leaves the
-# result inconclusive. Sets READ_STATUS.
+# Runs command $2..., a read attempt of the operator account on the wallet
+# account's keychain, and records its exit code and standard error. With $1
+# set to keep, the record also holds its standard output; with discard, the
+# output never reaches the record or the terminal. A nonzero exit is a denial
+# only with the denial text in standard error and SIGNER_PRESENT set to yes;
+# any other failure is inconclusive. Sets READ_STATUS.
 read_attempt() {
   local keep=$1 errors output rc=0
   shift
@@ -334,9 +330,7 @@ observe_keyring_denial() {
   esac
 }
 
-# access-lists: the access lists of the wallet's keychain items, read
-# through the wallet account's keychain-access-lists form; the record
-# keeps only the wallet's items.
+# access-lists: the record keeps only the wallet's items of the dump.
 observe_access_lists() {
   local items count
   begin access-lists
@@ -391,6 +385,8 @@ observe_designated_requirement() {
 # signed-upgrade: a guided bootstrap rerun with newly signed binaries
 # changes the installed executable, keeps one executable under both names,
 # and keeps the keychain usable. Both SHA-256 measurements must be valid.
+# This entry assesses the upgraded pair, so the function restores the
+# IDENTITY of the first check for finish.
 observe_signed_upgrade() {
   local before after pair upgraded
   begin signed-upgrade
@@ -420,14 +416,10 @@ observe_signed_upgrade() {
   fi
 }
 
-# dialog-counts: the keychain dialogs of the window from the start of the
-# script to now. Each SecurityAgent event record matches an item-access
-# dialog text, a password dialog text, or neither. The record keeps the
-# matched records. No item-access prompt is ok only when the window shows
-# readable SecurityAgent event records and none of them is redacted.
-# Output without an event record, such as an empty one or the filter
-# banner and column header alone, is inconclusive, and so is a redacted
-# record.
+# dialog-counts: the keychain dialogs from the start of the script to now. An
+# item-access prompt fails the observation. Without one, it is ok only when
+# the log shows readable SecurityAgent event records and none is redacted;
+# otherwise it is inconclusive.
 observe_dialog_counts() {
   local output events ended rc=0 lines readable redacted items passwords others
   begin dialog-counts
@@ -477,8 +469,8 @@ observe_dialog_counts() {
   fi
 }
 
-# no-desktop-session: the wallet account has no GUI login session, so
-# launchctl print gui/<uid> fails.
+# no-desktop-session: the wallet account has no GUI login session. A failed
+# launchctl print counts as no session.
 observe_no_desktop_session() {
   local uid rc=0
   begin no-desktop-session

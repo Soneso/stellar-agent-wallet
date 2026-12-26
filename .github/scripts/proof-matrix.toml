@@ -32,7 +32,6 @@
 # Browser-origin acceptance supporting assertions in both builds, separate from public routes:
 # stellar-agent-cli / test:browser_origin /
 # browser_runner_route_refuses_metadata_before_reading_secrets
-# browser_tls_bundle_requires_the_pinned_pair_and_strict_schema
 # browser_tls_files_are_private_fresh_and_removed
 # browser_runner_listener_refuses_a_port_collision
 # browser_seeded_payment_verifies_canonical_intent_and_releases_writer
@@ -98,7 +97,6 @@
 # stellar-agent-mcp / test:mcp / registry_walk::balance_fee_composition_keeps_output_boundaries
 # stellar-agent-mcp / test:mcp / registry_walk::balance_fee_composition_has_no_surface_donors
 # Registry tests pin adapter order; consolidation-donors.toml pins single owners, delegation and adapter absence.
-# Dispatch snapshots and runtime activation retain their pending delivery cells below.
 #
 # Actual-chain library evidence, separate from the public-route cells below, in both builds:
 # Shared submission tests require loopback.
@@ -120,7 +118,7 @@
 # stellar-agent-network / lib / submit::shared_tests::oracle_failure_with_an_undecodable_result_stays_unknown (both; loopback)
 # stellar-agent-network / lib / submit::shared_tests::oracle_failure_with_a_success_result_stays_unknown (both; loopback)
 # stellar-agent-network / lib / submit::shared_tests::oracle_failure_with_an_inner_success_result_stays_unknown (both; loopback)
-# stellar-agent-network / lib / submit::shared_tests::protected_send_refusal_and_confirmed_failure_keep_exposure (both; loopback)
+# stellar-agent-network / lib / submit::shared_tests::protected_send_refusal_and_confirmed_failure_keep_exposure_and_raise_the_floor (both; loopback)
 # stellar-agent-network / lib / submit::shared_tests::oracle_deadline_and_outcome_keep_original_lease (both; loopback)
 # stellar-agent-network / lib / submit::shared_tests::the_send_deadline_ends_a_late_oracle_identity_and_lookup (both; loopback)
 # stellar-agent-network / lib / submit::shared_tests::oracle_submission_checks_do_not_change_read_capabilities (both; loopback)
@@ -128,7 +126,7 @@
 # stellar-agent-network / lib / submit::tests::authorized::a_failed_confirmation_without_an_oracle_scope_asks_no_oracle (on)
 # stellar-agent-network / lib / submit::tests::authorized::a_failed_confirmation_through_a_refused_oracle_provider_asks_no_oracle (on)
 # stellar-agent-network / test:oracle_outcome_testnet_acceptance / production_verifier_classifies_live_testnet_answers (both; maintainer-run live gate, delegated)
-# Existing Mainnet public entries through the shared verifier, feature-on only:
+# Mainnet public entries through the shared verifier, feature-on only:
 # stellar-agent-cli / bin stellar-agent / commands::pay::tests::protected_full::an_oracle_failure_for_another_hash_times_out_and_stands (on)
 # stellar-agent-cli / bin stellar-agent / commands::pay::tests::protected_full::an_oracle_failure_without_a_usable_result_times_out_and_stands (on)
 # stellar-agent-cli / bin stellar-agent / commands::pay::tests::protected_full::an_oracle_failure_hash_in_any_case_confirms_the_failure (on)
@@ -139,13 +137,13 @@
 # stellar-agent-network / lib / submit::tests::authorized_deadline_milliseconds_do_not_saturate (both)
 # stellar-agent-network / submit_capability / checked_submit_rejects_cross_chain_grants (both; compile diagnostics and positive control)
 # stellar-agent-network / submit_capability / mainnet_off_authority_has_no_constructor (off; compile diagnostics)
-# Ordinary public compatibility evidence, without protected-Testnet activation:
+# Public compatibility evidence:
 # stellar-agent-cli / cli / proof_row_claims::legacy_adapters_preserve_surface_contracts (both; loopback)
-# stellar-agent-cli / bin stellar-agent / commands::pay::tests::protected_full::mainnet_pay_success_echoes_business_id (on; existing Mainnet public runner)
+# stellar-agent-cli / bin stellar-agent / commands::pay::tests::protected_full::mainnet_pay_success_echoes_business_id (on; Mainnet public runner)
 # stellar-agent-mcp / mcp / commit_record_integration::a_reported_sep43_success_keeps_its_pending_row_owed (both; loopback)
 # stellar-agent-mcp / mcp / approval_cap_integration::routed_payment_submission_preserves_bytes_hash_and_recording (both; ordinary routed submission)
 # stellar-agent-mcp / mcp / toolset_sign_payment_gated_integration::permissive_policy_submits_without_payment_consent (both; ordinary caller lease)
-# stellar-agent-mcp / mcp / protected_oracle_required_integration::public_mainnet_payment_uses_shared_submission_and_preserves_receipt_identity (on; existing Mainnet public entry)
+# stellar-agent-mcp / mcp / protected_oracle_required_integration::public_mainnet_payment_uses_shared_submission_and_preserves_receipt_identity (on; Mainnet public entry)
 # stellar-agent-mcp / lib / server::tests::every_mcp_write_has_a_protected_profile_path
 # stellar-agent-cli / cli / profile_halt::every_cli_write_has_a_protected_profile_path
 # Toolset restriction lease supporting evidence, separate from the public revocation cell below.
@@ -170,8 +168,7 @@
 # stellar-agent-mcp / lib / tools::toolsets_mainnet_tests::public_refreshed_toolset_deadline_clips_to_grant_end (on; one lease after the final witness)
 # stellar-agent-mcp / mcp / registry_walk::the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_signer (both; restriction before signing)
 # Shared classic resolution, canonical identity, deadline and atomic-attempt references.
-# These library tests do not activate public protected-Testnet execution or close
-# public delivery, signer, single-use, audit or floor cells below.
+# These library tests prove no public route and close no cell below.
 # stellar-agent-network / lib / checked::resolve::final_tests::classic_resolution_mints_for_checked_chain (both; transport fixture requires loopback)
 # stellar-agent-network / lib / checked::resolve::final_tests::canonical_begin_mints_one_attempt_atomically_on_both_chains (both; transport fixture requires loopback)
 # stellar-agent-network / lib / operation_entry::tests::canonical_rebuild_uses_checked_identity_and_fresh_facts (both)
@@ -180,13 +177,12 @@
 # stellar-agent-network / lib / policy_state::store::tests::submission_anchor_requires_the_checked_subject (both)
 # stellar-agent-network / lib / checked::resolve::deadline_tests::canonical_deadlines_are_strict_and_do_not_saturate (both)
 # stellar-agent-network / lib / operation_entry::tests::canonical_deadlines_are_strict_and_do_not_saturate (both)
-# Checked accounting and store evidence; these tests do not activate public Testnet execution.
+# Checked accounting and store evidence. These library tests prove no public route:
 # stellar-agent-network / lib / checked::resolve::accounting_tests::checked_resolver_accounting_is_available_on_both_chains (both)
 # stellar-agent-network / lib / checked::resolve::accounting_tests::restricted_resolution_binds_inner_and_outer_floors (both)
 # stellar-agent-network / lib / checked::resolve::accounting_tests::shadowed_later_rule_floor_is_neither_read_nor_checked (both)
 # stellar-agent-network / lib / checked::resolve::accounting_tests::outer_floor_with_approval_authority_refuses_like_policy (both)
 # stellar-agent-network / lib / checked::resolve::accounting_tests::resolver_reservations_preserve_classification_and_actual_network (both)
-# stellar-agent-network / lib / checked::resolve::accounting_tests::restriction_binding_requires_exact_chain_scope_and_payment (both)
 # stellar-agent-network / lib / checked::resolve::accounting_tests::resolver_lifetime_and_restriction_ownership_do_not_extend (both)
 # stellar-agent-network / lib / checked::resolve::accounting_tests::composed_floor_rechecks_locked_exposure_atomically (both)
 # stellar-agent-network / lib / checked::resolve::accounting_tests::checked_invalidation_preserves_claims_and_primary_refusal (both)
@@ -194,17 +190,16 @@
 # stellar-agent-network / lib / checked::resolve::accounting_tests::composed_floor_rejects_foreign_scope_and_bad_observation (both)
 # stellar-agent-network / lib / checked::resolve::accounting_tests::restriction_binding_requires_exact_chain_scope_and_payment (both; consumer, action, profile, chain, requirements, destination, asset, amount, end)
 # stellar-agent-network / lib / checked::resolve::accounting_tests::checked_accounting_reporting_preserves_result_and_fields (both)
-# Shared resolver admission.
 # Shared final verification evidence, separate from public execution rows:
 # stellar-agent-network / lib / checked::resolve::final_tests::resolver_final_agreement_refuses_mixed_enablement_and_future_audit (both)
 # stellar-agent-network / lib / checked::resolve::final_tests::resolver_enablement_agreement_binds_every_signed_field (both)
 # stellar-agent-network / lib / checked::resolve::final_tests::resolver_authority_binds_current_scope_receipt_and_operation (both)
 # stellar-agent-network / lib / checked::resolve::final_tests::resolver_intent_approval_keeps_execution_expiry (both)
-# stellar-agent-network / lib / checked::resolve::tests::message_final_agreement_preserves_audit_and_host_order (feature-on)
 # stellar-agent-network / lib / checked::resolve::tests::message_foreign_chain_precedes_policy_kind_and_subject (feature-on)
 # stellar-agent-network / lib / checked::resolve::tests::message_final_agreement_preserves_audit_and_host_order (feature-on; mixed enablement fee cap)
 # stellar-agent-network / lib / checked::resolve::tests::resolver_shared_checks_preserve_routes_order_and_capability_barriers (feature-on; transport fixture requires loopback)
 # stellar-agent-network / lib / checked::resolve::tests::canonical_cases::canonical_resolver_checks_final_agreement_before_begin (feature-on; transport fixture requires loopback)
+# Shared resolver admission:
 # stellar-agent-network / lib / checked::resolve::admission_tests::resolver_descriptor_and_policy_scope_follow_checked_chain (both)
 # stellar-agent-network / lib / checked::resolve::admission_tests::resolver_foreign_protected_policy_refuses_on_same_profile (both)
 # stellar-agent-network / lib / checked::resolve::admission_tests::resolver_local_host_agreement_uses_the_checked_snapshot (both)
@@ -215,7 +210,7 @@
 # stellar-agent-network / lib / checked::resolve::admission_tests::resolver_asset_thresholds_use_the_actual_network (both)
 # stellar-agent-network / lib / checked::resolve::admission_tests::resolver_witness_requires_subject_and_signed_independent_oracle (both; transport fixture requires loopback)
 # stellar-agent-network / lib / checked::resolve::admission_tests::resolver_observed_floor_precedes_permitting_decisions (both; transport fixture requires loopback)
-# Request representation does not activate execution.
+# Request representation:
 # stellar-agent-network / lib / checked::resolve::identity_tests::resolver_requests_carry_checked_chain (both)
 # stellar-agent-network / lib / checked::resolve::identity_tests::resolver_continuation_types_keep_chain_and_ownership (both)
 # stellar-agent-network / lib / checked::resolve::identity_tests::classic_request_identity_rejects_source_and_consumer_substitution (both)
@@ -231,7 +226,7 @@
 # stellar-agent-network / lib / operation_entry::tests::protected_testnet_consent_restart_keeps_one_authority
 # stellar-agent-network / lib / operation_entry::tests::protected_delivery_preserves_refusals
 # These establish actual-chain core verification, persistence and retained inspection.
-# These library tests do not activate CLI/MCP protected-testnet execution.
+# They prove no CLI or MCP route.
 # Actual-chain Soroban intent use and release through the library entries, in both builds.
 # stellar-agent-network / lib / checked::resolve::soroban_tests::soroban_checked_entries_are_chain_typed (both; transport fixture requires loopback)
 # stellar-agent-network / lib / checked::resolve::soroban_tests::intent_evaluation_args_name_the_checked_chain (both)
@@ -244,7 +239,7 @@
 # stellar-agent-network / lib / checked::resolve::soroban_tests::soroban_migration_keeps_public_and_backend_barriers (both)
 #
 # Checked message library evidence in both builds, separate from public execution cells.
-# These tests do not activate public protected-Testnet message or session routes.
+# These tests prove no public message or session route.
 # stellar-agent-network / lib / checked::resolve_message_tests::message_entries_are_checked_chain_typed (both; fixture requires loopback)
 # stellar-agent-network / lib / checked::resolve_message_tests::message_mint_binds_actual_chain_and_scoped_authority (both; fixture requires loopback)
 # stellar-agent-network / lib / checked::resolve_message_tests::message_consume_checks_identity_before_audit_and_cleanup (both; fixture requires loopback)
@@ -268,7 +263,7 @@
 # stellar-agent-network / lib / checked::message::tests::message_challenge_rejects_a_corrupted_header_chain (both; fixture requires loopback)
 #
 # Checked signing-payload library evidence, separate from public execution cells.
-# These tests do not activate public protected-Testnet signing or execution routes.
+# These tests prove no public signing or execution route.
 # stellar-agent-network / lib / checked::authorization::tests::mainnet_marker_remains_empty (feature-off)
 # stellar-agent-network / lib / signing::payload::tests::checked_payload_types_preserve_chain_and_ownership (both; fixture requires loopback)
 # stellar-agent-network / lib / signing::payload::tests::raw_payload_domains_keep_ordered_refusals (both)
@@ -292,7 +287,6 @@
 # stellar-agent-network / lib / checked::resolve::tests::authorization_mainnet_compatibility_contract (feature-on)
 # stellar-agent-network / lib / checked::soroban::tests::mainnet_preimage_address_and_stored_chain_refuse (feature-on)
 # Mainnet operational checks require their transport and storage fixtures.
-# Public-route cells and pending protected execution claims remain unchanged.
 #
 # Local-consent evidence in both builds, separate from transaction-commit cells:
 # approval.mainnet_presence: stellar-agent-approval-ui / lib /
@@ -314,10 +308,6 @@
 # commands::approve::consent_record::tests::protected_local_revocation_survives_switch_and_race
 # commands::approve::gc::tests::protected_testnet_floor_retains_tombstones_after_setting_change
 # These exercise local consent and maintenance, not transaction authorization.
-# Existing CLI pay, MCP pay/pay_commit and toolset pay/pay_commit lifetime cells,
-# audit-before-signing and feature-off transaction-refusal applicability stay unchanged.
-# Public presence, single-use, decision, durable, intent, revocation, audit-before-signing
-# and feature-off claims retain their existing applicability and surface evidence.
 
 # Remote consent admission and transport library coverage in both builds:
 # stellar-agent-core / lib /
@@ -338,8 +328,7 @@
 # remote_live_authorization_keeps_captured_scope
 # protected_remote_transport_uses_signed_authority
 # These cover actual-scope library admission and presence, not protected-testnet
-# CLI provisioning, durable delivery or transaction execution. The existing
-# mainnet consent/commit cells and operator/feature-off exemptions remain unchanged.
+# CLI provisioning, durable delivery or transaction execution.
 
 # Provisioning/consent references, both builds; no transaction execution claim:
 # stellar-agent-cli / test:cli / profile_protections::protected_v1_init_authors_actual_chain_draft
@@ -351,19 +340,17 @@
 # commands::approve::credential::signed_tests::protected_credential_enrollment_exports_only_confirmed_public_key
 # commands::profile::enable_protections::tests::protected_provisioning_cycle_preserves_consent_and_signer_checks
 # stellar-agent-cli / test:cli / presence::signed::protected_cli_remote_consent_delegates_to_signed_admission
-# These compose existing strict publication and durable completion. Operator status,
-# feature-off mainnet and read-only startup retain their
-# existing applicability and references; provisioning grants no execution authority.
+# Provisioning grants no execution authority.
 #
-# D11b library evidence, separate from the public-route cells below:
-# Rule 1: policy_state::ledger::tests::chain_tests::ledger_accounting_uses_actual_chain (both builds).
-# Rule 2: policy_state::ledger::tests::chain_tests::each_chain_claims_and_consumes_holds_once (both builds).
-# Rule 3: policy_state::ledger::tests::chain_tests::each_chain_releases_only_the_proved_obligation (both builds).
-# Rule 6: policy_state::ledger::tests::total_budget::testnet_total_epochs_survive_every_transition (both builds, Testnet only).
-# Rule 3 invalidation: policy_state::ledger::tests::chain_tests::each_chain_invalidation_releases_only_its_holds (both builds).
-# Rule 6 aliases: policy_state::ledger::tests::total_budget::testnet_native_and_classic_contract_total_identity (both builds).
-# Rule 6 hydration: policy_state::ledger::tests::total_budget::testnet_hydration_excludes_only_expired_unclaimed_total_holds (both builds).
-# Rule 6 receipt/overflow: policy_state::operations::tests::budget::total_intent_receipt_and_sum_overflow (both builds).
+# Ledger accounting evidence, stellar-agent-network / lib, separate from the public-route cells below:
+# policy_state::ledger::tests::chain_tests::ledger_accounting_uses_actual_chain (both builds).
+# policy_state::ledger::tests::chain_tests::each_chain_claims_and_consumes_holds_once (both builds).
+# policy_state::ledger::tests::chain_tests::each_chain_releases_only_the_proved_obligation (both builds).
+# policy_state::ledger::tests::total_budget::testnet_total_epochs_survive_every_transition (both builds, Testnet only).
+# policy_state::ledger::tests::chain_tests::each_chain_invalidation_releases_only_its_holds (both builds).
+# policy_state::ledger::tests::total_budget::testnet_native_and_classic_contract_total_identity (both builds).
+# policy_state::ledger::tests::total_budget::testnet_hydration_excludes_only_expired_unclaimed_total_holds (both builds).
+# policy_state::operations::tests::budget::total_intent_receipt_and_sum_overflow (both builds).
 
 # Status, scheduling and receipt selection evidence, separate from the
 # value-row cells below. Public status and clear tests run through CLI run and
@@ -383,7 +370,7 @@
 # stellar-agent-cli / bin:stellar-agent / commands::tx::receipt::tests::committed_ambiguous_clear_resumes_before_endpoint_checks
 # stellar-agent-cli / bin:stellar-agent / commands::tx::receipt::tests::ambiguous_clear_audit_failures_refuse_unchanged
 # stellar-agent-mcp / lib / server::tests::selected_profile_dir_protects_stale_startup_exposures
-# Public, mainnet-write build only (existing gated modules):
+# Public, mainnet-write build only:
 # stellar-agent-cli / bin:stellar-agent / commands::tx::status::tests::settle_path::mainnet_tombstone_status_sends_no_primary_request
 # stellar-agent-cli / bin:stellar-agent / commands::tx::receipt::tests::mainnet_clear::pending_operation_clear_resolves_authenticated_classic_unknown_operations
 # stellar-agent-cli / bin:stellar-agent / commands::tx::receipt::tests::mainnet_clear::an_unheld_untimed_receipt_needs_the_unbounded_acknowledgement
@@ -423,10 +410,10 @@
 # stellar-agent-network / test:network / window_reconcile::success_report_keeps_the_reservation_and_finalizes_the_receipt
 # Recovery targets recovery_transition_one and recovery_outcomes run in both builds.
 # The primary SUCCESS hash check remains open. Under a standard profile the CLI
-# runs no settlement step for a protected target; MCP refuses protected-Testnet
-# target settlement.
-# Maintainer-run targets cover ordinary live
-# status and clear plus fixture inspection only:
+# runs no settlement step for a protected target. MCP settles a protected target
+# only on a protected profile with fresh write evidence.
+# Maintainer-run targets cover ordinary live status and clear plus fixture
+# inspection only:
 # stellar-agent-cli / test:status_receipt_testnet_acceptance (testnet-acceptance)
 # stellar-agent-mcp / test:transaction_status_testnet_acceptance (testnet-acceptance)
 # Neither target covers a protected or oracle-checked live clear.
@@ -434,8 +421,7 @@
 # Offline evidence for the public oracle branch, both builds:
 # stellar-agent-cli / bin:stellar-agent / commands::tx::receipt::tests::public_protected_testnet_clear_enforces_oracle_rules
 
-# D19b1 library evidence
-# Both feature states; these references do not activate public protected writes.
+# Default time bounds of protected classic transactions, both builds unless a line names one:
 # stellar-agent-network / lib / builder::tests::protected_classic_default_bounds_matrix
 # stellar-agent-network / lib / builder::tests::protected_default_clock_failure_is_atomic
 # stellar-agent-network / lib / builder::tests::protected_bounds_keep_actual_network_and_transaction_terms
@@ -468,8 +454,7 @@
 # stellar-agent-mcp / lib / tools::create_account::tests::protection_bounds::preparation_operation_errors_keep_their_wrapper
 # stellar-agent-mcp / lib / tools::trustline::tests::protection_bounds::preparation_operation_errors_keep_their_wrapper
 # stellar-agent-mcp / lib / tools::pay::tests::protection_bounds::preparation_memo_errors_keep_their_wrapper
-# stellar-agent-cli / test:cli / profile_protections::a_write_verb_refuses_on_a_protected_testnet_profile_before_signer_and_rpc
-# stellar-agent-mcp / test:mcp / protections_integration::every_tool_that_is_not_read_only_refuses_on_a_protected_testnet_profile_without_signer_or_rpc
+# stellar-agent-cli / test:cli / profile_protections::protected_writes_check_route_support_before_signer_and_rpc
 # Feature-off entry controls: stellar-agent-cli / bin:stellar-agent /
 # commands::pay::tests::mainnet_rejected_at_run_boundary and commands::claim::tests::mainnet_rejected_at_run_boundary.
 # Feature-on preservation: stellar-agent-mcp / lib / tools::common::tests::mainnet::mainnet_time_bounds_prepare_and_commit_preserve_the_deadline.
@@ -520,7 +505,6 @@ claim = "approval.claim_witnessed_facts"
 rows = ["mcp.pay", "mcp.pay_commit", "mcp.create_account", "mcp.create_account_commit", "mcp.trustline", "mcp.trustline_commit", "cli.pay", "cli.trustline", "cli.accounts_create", "mcp.toolset_pay", "mcp.toolset_pay_commit"]
 not_applicable = "These operations do not claim a balance record."
 
-# Rows: MCP.
 # Read-only rule enumeration is outside this value-tool matrix's row schema.
 # Both builds retain registry_walk, audit_path_discipline and halt_check_discipline.
 # Source admission evidence:
@@ -533,7 +517,6 @@ not_applicable = "These operations do not claim a balance record."
 # stellar-agent-mcp / lib / tools::rules::source_tests::mcp_rule_reads_use_explicit_source_for_every_rpc
 # stellar-agent-mcp / lib / tools::rules::source_tests::mcp_rule_get_honors_profile_scan_bound
 # stellar-agent-mcp / test:mcp / protections_integration::rule_read_router_validates_sources_before_handler_effects
-# These references claim no new write authority.
 # Claim ledger evidence shared by both feature states, with actual testnet identity:
 # stellar-agent-network / lib / account::tests::claim_single_key_read_rejects_wrong_key_and_extra_entries
 # stellar-agent-network / lib / checked::canonical::tests::claim_projection_checks_every_fact
@@ -638,9 +621,8 @@ claim = "sizing.trustline_standard_fee_precedes_source"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.toolset_pay_commit"]
 not_applicable = "These commits check the source and the policy before the fee of a presented envelope. The fee cap still refuses before the nonce is spent and the signing key loads."
 
-# Endpoint evidence preserves all prepare and feature-off applicability below.
-# Protected-testnet public writes stop at admission; helper tests assert the
-# endpoint rules that admitted callers share without claiming runtime support:
+# Endpoint rules that admitted callers share. These helper tests prove no
+# public route:
 # network lib client::tests::requirements_probe_keeps_mainnet_build_refusal_local;
 # network lib client::tests::bounded_identity_entries_observe_deadline_once;
 # network lib client::tests::protected_identity_verdict_binds_chain_protocol_and_digest;
@@ -661,7 +643,10 @@ not_applicable = "These commits check the source and the policy before the fee o
 # MCP lib server::tests::probe_write_endpoint_preserves_absolute_deadline;
 # MCP lib server::tests::ordinary_mainnet_context_retains_endpoint_refusal;
 # MCP lib tools::common::tests::protected_w_payee_protocol_uses_profile_requirements.
-# These helper proofs run in both builds, with `test-hooks` enabled for `bounded_identity_entries_observe_deadline_once` (and transitively via MCP `test-helpers` for `probe_write_endpoint_preserves_absolute_deadline`), and do not replace surface admission cells.
+# They run in both builds and replace no admission cell of a surface.
+# `bounded_identity_entries_observe_deadline_once` needs `test-hooks`;
+# `probe_write_endpoint_preserves_absolute_deadline` gets it through the MCP
+# `test-helpers` feature.
 
 [[row]]
 id = "mcp.pay"
@@ -733,7 +718,7 @@ name = "stellar_x402_authenticated_payment"
 phase = "single"
 source = "crates/stellar-agent-mcp/src/tools/x402_authenticated_payment.rs"
 
-# Rows: CLI. The source is the file whose production code calls the mainnet
+# The source of a CLI row is the file whose production code calls the mainnet
 # write pipeline.
 
 [[row]]
@@ -763,8 +748,6 @@ surface = "cli"
 name = "accounts create"
 phase = "verb"
 source = "crates/stellar-agent-cli/src/commands/accounts/create.rs"
-
-# Excluded: testnet-only value tools.
 
 [[excluded]]
 id = "mcp.dex_trade"
@@ -858,8 +841,6 @@ refusal = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pool::init::tests::resumed_pool_init_refuses_mainnet_before_keyring_and_any_connection" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pool::init::tests::protected_pool_init_rejects_unsupported_endpoint_protocol" },
 ]
-
-# Claims.
 
 [[claim]]
 id = "approval.required_blocks_commit"
@@ -1090,8 +1071,6 @@ statement = "a mainnet approval given at the signed HTTPS origin commits"
 applies = ["commit", "single", "verb"]
 builds = "feature-on"
 
-# Delivery keys.
-
 [[delivery]]
 key = "operation-notification"
 change = "operation-state notifications on MCP"
@@ -1134,8 +1113,6 @@ tests = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_value_verb_refuses_without_a_valid_attestation_before_the_signer", builds = "feature-on" },
 ]
 
-# Cells: approval.single_use.
-
 [[cell]]
 claim = "approval.single_use"
 rows = ["mcp.pay_commit"]
@@ -1158,8 +1135,6 @@ tests = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_value_verb_commits_under_its_approval_once", builds = "feature-on" },
 ]
 
-# Cells: approval.mainnet_presence.
-
 [[cell]]
 claim = "approval.mainnet_presence"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
@@ -1174,9 +1149,6 @@ rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_value_verb_needs_presence_verified_against_the_signed_policy", builds = "feature-on" },
 ]
-
-# Cells: approval.follows_decision, approval.durable and
-# approval.durable_mainnet.
 
 [[cell]]
 claim = "approval.follows_decision"
@@ -1334,8 +1306,6 @@ claim = "approval.payment_authority_end"
 rows = ["mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "cli.claim", "cli.trustline", "cli.accounts_create"]
 not_applicable = "This claim is specific to classic payment consumers."
 
-# Cells: sizing.caps_refuse.
-
 [[claim]]
 id = "approval.payment_recovery"
 family = "approval"
@@ -1442,8 +1412,6 @@ tests = [
 claim = "sizing.caps_refuse"
 rows = ["mcp.claim_commit", "mcp.trustline_commit", "cli.claim", "cli.trustline"]
 not_applicable = "a claim credits the source account and a trustline change moves no value, so these calls have no debit amount for a cap to size"
-
-# Cells: sizing.reserve_refuses.
 
 [[cell]]
 claim = "sizing.reserve_refuses"
@@ -1565,8 +1533,8 @@ tests = [
 ]
 
 # Cells: sizing.accounting_inputs. Classic paths read observed source accounts
-# in both builds. Complete surface/restart evidence and durable no-ID exposure
-# remain integration obligations. x402 on standard testnet lacks observed floor inputs.
+# in both builds. x402 on standard testnet lacks observed floor inputs. The
+# delivery key testnet-floor-no-account-view states what the cells wait for.
 # Partial ref, feature-off, which the checker does
 # not resolve: stellar-agent-cli test:cli
 # proof_row_claims::every_row_sizes_its_second_call_from_persisted_accounting
@@ -1610,8 +1578,6 @@ tests = [
   { package = "stellar-agent-cli", target = "test:cli", name = "proof_row_claims::every_commit_row_settles_its_hold_only_on_outcome_evidence" },
 ]
 
-# Cells: audit.writer_before_signer.
-
 [[cell]]
 claim = "audit.writer_before_signer"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
@@ -1626,8 +1592,6 @@ rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
   { package = "stellar-agent-cli", target = "test:cli", name = "proof_row_claims::every_cli_value_verb_acquires_the_audit_writer_before_the_signing_key" },
 ]
-
-# Cells: audit.writer_before_signer_mainnet.
 
 [[cell]]
 claim = "audit.writer_before_signer_mainnet"
@@ -1722,8 +1686,6 @@ tests = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::proof_row_status_tests::every_cli_row_keeps_its_queued_consent_row_until_the_holder_drains", builds = "feature-on" },
 ]
 
-# Cells: halt.refuses_first.
-
 [[cell]]
 claim = "halt.refuses_first"
 rows = ["mcp.pay", "mcp.pay_commit", "mcp.create_account", "mcp.create_account_commit", "mcp.claim", "mcp.claim_commit", "mcp.trustline", "mcp.trustline_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
@@ -1740,8 +1702,6 @@ tests = [
   { package = "stellar-agent-cli", target = "test:cli", name = "profile_halt::classic_structural_refusal_precedes_halt" },
   { package = "stellar-agent-cli", target = "test:cli", name = "profile_halt::every_check_site_refuses_while_halted_and_proceeds_after_resume" },
 ]
-
-# Cells: feature.off_build_refuses_mainnet.
 
 [[cell]]
 claim = "feature.off_build_refuses_mainnet"
@@ -1911,8 +1871,6 @@ tests = [
   { package = "stellar-agent-cli", target = "test:cli", name = "proof_row_claims::every_sent_row_reconciles_its_receipt_and_hold" },
 ]
 
-# Cells: status.operation_view and status.approval_view.
-
 [[cell]]
 claim = "status.operation_view"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit"]
@@ -1995,8 +1953,6 @@ tests = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::payment_process_lost_response_replays_without_effects", builds = "feature-on" },
 ]
 
-# Cells: notification.committed_transition.
-
 [[cell]]
 claim = "notification.committed_transition"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
@@ -2006,8 +1962,6 @@ pending = "operation-notification"
 claim = "notification.committed_transition"
 rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 not_applicable = "the CLI reports state through its status verb"
-
-# Cells: revocation.refuses_commit.
 
 [[cell]]
 claim = "revocation.refuses_commit"
@@ -2051,8 +2005,6 @@ rows = ["cli.pay", "cli.claim", "cli.trustline", "cli.accounts_create"]
 tests = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::protected_authority_tests::every_value_verb_commits_on_consent_at_the_signed_origin", builds = "feature-on" },
 ]
-
-# Verified toolset payment adapters.
 
 [[claim]]
 id = "sizing.toolset_memo_and_base_reads"
@@ -2855,8 +2807,6 @@ claim = "status.toolset_sequence_unattended_recovery"
 rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit"]
 not_applicable = "This claim covers the admitted toolset payment path."
 
-# Cells: contract recipients.
-
 [[claim]]
 id = "approval.contract_recipient_refused"
 family = "approval"
@@ -2909,8 +2859,6 @@ tests = [
 claim = "approval.contract_recipient_mainnet_first"
 rows = ["mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit", "cli.claim", "cli.trustline", "cli.accounts_create"]
 not_applicable = "These tools take no payment recipient; their destination, if any, is an account ID, which a C contract cannot encode."
-
-# Cells: chain-aware endpoint protocol probes on CLI value verbs.
 
 [[claim]]
 id = "feature.endpoint_protocol_probe"
@@ -3192,8 +3140,6 @@ tests = [
   { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::authorized::empty_recorder_failed_mark_releases_only_its_grant_holds", builds = "feature-on" },
 ]
 
-# Cells: endpoint readiness before effects and safe submission deadlines (#637).
-
 [[claim]]
 id = "status.public_endpoint_readiness_before_effects"
 family = "status"
@@ -3341,8 +3287,6 @@ tests = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::classic_public_send_margin_matrix", builds = "feature-on" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::classic_public_attempt_send_by_matrix", builds = "feature-on" },
 ]
-
-# Cells: checked mainnet receipt finality and pre-sign unresolved-pair exclusion.
 
 [[claim]]
 id = "status.mainnet_checked_receipt_finality"

@@ -1,33 +1,31 @@
-//! Source-order assertions for tests that pin where a call sits inside a
-//! production function.
+//! Assertions on the order of calls in a function of the source code.
 //!
-//! A test reads a source file with `include_str!` and asserts that one call
-//! follows another inside a named function. The scan is textual.
-//! Every assertion helper scans only the named function's own text, from its
-//! signature to its closing brace. A call in a later function does not count.
-//! [`production_half`] returns the text before the first `#[cfg(test)]`, for
-//! callers that need it.
+//! A test reads the source with `include_str!`. The search is textual: it also
+//! finds a call in a comment or a string, and a renamed call is missing. The
+//! source needs line feeds alone as line ends.
+//!
+//! The arguments have the same meaning everywhere. `function` is the start of a
+//! signature, such as `fn run(`, and `file` names the source in failures. Only
+//! the text of [`function_body`] is searched.
 
 #![allow(clippy::panic, reason = "assertion helpers panic to fail the test")]
 
-/// The production half of a source file: the text before its first
-/// `#[cfg(test)]`, or the whole file when it has none.
+/// Returns the text before the first `#[cfg(test)]`, or all of it when there is
+/// none.
+///
+/// The cut can come before production code that follows a test-only item.
 #[must_use]
 pub fn production_half(source: &str) -> &str {
     source.split("#[cfg(test)]").next().unwrap_or(source)
 }
 
-/// Asserts that, inside the function starting at `function`, a call to
-/// `middle` follows the first `first` and precedes the first `last`.
-///
-/// `file` names the source in failure messages. Only the function's own text
-/// is scanned (see [`function_body`]). A call in a later function does not
-/// count.
+/// Asserts that `function` calls `middle` after the first `first` and before the
+/// first `last`.
 ///
 /// # Panics
 ///
-/// When `function`, `first`, or `last` is missing from the function, when no
-/// `middle` follows `first`, or when that `middle` does not precede `last`.
+/// Panics when one of the three or the function is missing, or when the order
+/// differs.
 pub fn assert_called_between(
     file: &str,
     source: &str,
@@ -53,23 +51,17 @@ pub fn assert_called_between(
     );
 }
 
-/// The text of the first function whose signature contains `function`, from
-/// that match through its closing brace.
+/// Returns the first function whose signature contains `function`, from that
+/// match to its closing brace.
 ///
-/// The body ends at the first later line that holds exactly the signature
-/// line's leading whitespace followed by `}` and a line feed. Leading
-/// whitespace is the run of whitespace characters other than a line feed at
-/// the start of the signature line, so `function` may start after a
-/// visibility or other prefix.
-///
-/// `file` names the source in failure messages. The whole of `source` is
-/// searched, so a production function that follows a test-only item is found;
-/// a file's production functions precede its test module, so the first match
-/// of a signature is the production one.
+/// The closing brace is the first later line that holds only `}` with the
+/// indentation of the signature. `function` can start after a prefix such as
+/// `pub(super)`. The production function has to come before a function of a test
+/// module with the same signature.
 ///
 /// # Panics
 ///
-/// When `function` or its closing brace is missing.
+/// Panics when the function or its closing brace is missing.
 #[must_use]
 pub fn function_body<'a>(file: &str, source: &'a str, function: &str) -> &'a str {
     let start = source
@@ -90,17 +82,12 @@ pub fn function_body<'a>(file: &str, source: &'a str, function: &str) -> &'a str
     &source[start..start + end + closing.len()]
 }
 
-/// Asserts that, inside the function starting at `function`, each of `calls`
-/// occurs, and that the first occurrence of each follows the first occurrence
-/// of the one before it.
-///
-/// `file` names the source in failure messages. Only the function's own text
-/// is scanned (see [`function_body`]).
+/// Asserts that `function` contains each of `calls`, first occurrences in this
+/// order.
 ///
 /// # Panics
 ///
-/// When the function or any call is missing, or when two calls are out of
-/// order.
+/// Panics when the function or a call is missing, or when the order differs.
 pub fn assert_calls_in_order(file: &str, source: &str, function: &str, calls: &[&str]) {
     let body = function_body(file, source, function);
     let mut previous: Option<(&str, usize)> = None;
@@ -118,15 +105,11 @@ pub fn assert_calls_in_order(file: &str, source: &str, function: &str, calls: &[
     }
 }
 
-/// Asserts that the function starting at `function` contains none of
-/// `calls`.
-///
-/// `file` names the source in failure messages. Only the function's own text
-/// is scanned (see [`function_body`]).
+/// Asserts that `function` contains none of `calls`.
 ///
 /// # Panics
 ///
-/// When the function is missing or contains one of `calls`.
+/// Panics when the function is missing or contains one of them.
 pub fn assert_not_called(file: &str, source: &str, function: &str, calls: &[&str]) {
     let body = function_body(file, source, function);
     for call in calls {

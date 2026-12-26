@@ -1,49 +1,23 @@
-//! Pattern-based detection of secret material in captured log bytes.
+//! Detection of secret material in captured log output.
 //!
-//! Provides [`assert_no_secret_bytes`], which scans a byte slice for patterns
-//! that indicate secret material leaked into log output. Three detection
-//! strategies are applied in order:
-//!
-//! 1. **Stellar S-strkey detection**: every 56-byte window that starts with
-//!    `S`, overlapping ones included, followed by RFC 4648 base32 decode,
-//!    version-byte check (`0x90`), and CRC-16/XMODEM validation. Produces zero
-//!    false positives on non-Stellar base32 strings.
-//!
-//! 2. **BIP-39 mnemonic heuristic**: scans for 12 consecutive words of the
-//!    English BIP-39 word list, separated by single spaces. Every longer
-//!    mnemonic contains such a run.
-//!
-//! 3. **Sensitive field-name catch-all**: detects
-//!    occurrences of known sensitive field names (`secret`, `private_key`, etc.)
-//!    followed by a value that is not the expected `[REDACTED]` sentinel. It
-//!    also catches text that a caller serialized before logging it.
-//!
-//! Any hit indicates secret material in the captured bytes.
+//! The checks share no code with the wallet's redactor and do not use
+//! `stellar-strkey`. Keep it so: with shared code, an error in the redactor
+//! would also hide the leak from its test.
 
-// `assert_no_secret_bytes` reports a hit by panicking, as assertions do. The
-// `expect` in `mnemonic_re` is on a fixed pattern, which the tests of this
-// module compile.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use crate::bip39_english::BIP39_ENGLISH;
 use regex_lite::Regex;
 use std::sync::OnceLock;
 
-/// The text that replaces a masked value in log output.
 const REDACTED: &str = "[REDACTED]";
 
-/// Words of the shortest BIP-39 mnemonic.
 const SHORTEST_MNEMONIC_WORDS: usize = 12;
 
-// ---------------------------------------------------------------------------
-// Regex compilation — compiled once per process via OnceLock.
-// ---------------------------------------------------------------------------
-
-/// Compiled regex for a run of at least [`SHORTEST_MNEMONIC_WORDS`] lowercase
-/// words separated by single spaces.
+/// Matches a run of at least [`SHORTEST_MNEMONIC_WORDS`] lowercase words.
 ///
 /// The words of the BIP-39 list have 3 to 8 letters. The match extends over the
-/// whole run, so a mnemonic behind other words of the run is part of it.
+/// whole run, so other words before a mnemonic do not hide it.
 fn mnemonic_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -55,15 +29,12 @@ fn mnemonic_re() -> &'static Regex {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Sensitive field names (redact list).
-// ---------------------------------------------------------------------------
-
-/// Field names whose presence in captured output followed by a non-REDACTED
-/// value indicates a secret leak.
+/// The field names whose value must be masked.
 ///
-/// The names are those the wallet's subscriber masks. The scan keeps its own
-/// list, so that a name dropped there is still reported here.
+/// They are the names that the wallet's subscriber masks (`REDACT_NAMES` in the
+/// `observability` module of `stellar-agent-core`). The copy is intended: a name
+/// that is dropped there is still reported here. A name that is added there has
+/// to be added here.
 const SENSITIVE_FIELD_NAMES: &[&str] = &[
     "key",
     "private_key",
@@ -87,19 +58,12 @@ const SENSITIVE_FIELD_NAMES: &[&str] = &[
     "auth_cred",
 ];
 
-// ---------------------------------------------------------------------------
-// Base32 decode — RFC 4648, no padding, uppercase alphabet A-Z and 2-7.
-// ---------------------------------------------------------------------------
-
-/// Encoded length of an S-strkey: its 35 bytes (version, 32-byte seed and
-/// checksum) are 280 bits, at 5 bits per base32 character.
+/// The length of a secret seed strkey: 35 bytes of version, seed, and checksum, at
+/// 5 bits per character.
 const SSTRKEY_LEN: usize = 56;
 
-/// Decodes a base32 string of [`SSTRKEY_LEN`] characters (RFC 4648, A-Z, 2-7,
-/// no padding) into exactly 35 bytes.
-///
-/// Returns `None` if any character is outside the alphabet or if the decoded
-/// length is not 35 bytes.
+/// Decodes [`SSTRKEY_LEN`] bytes of unpadded base32 (RFC 4648), or returns `None`
+/// for a byte outside `A` to `Z` and `2` to `7`.
 fn base32_decode_56(s: &str) -> Option<[u8; 35]> {
     debug_assert_eq!(
         s.len(),
@@ -121,7 +85,7 @@ fn base32_decode_56(s: &str) -> Option<[u8; 35]> {
         let val: u32 = match c {
             b'A'..=b'Z' => u32::from(c - b'A'),
             b'2'..=b'7' => u32::from(c - b'2') + 26,
-            _ => return None, // character outside base32 alphabet
+            _ => return None,
         };
         bit_buf = (bit_buf << 5) | val;
         bits_in_buf += 5;
@@ -136,19 +100,8 @@ fn base32_decode_56(s: &str) -> Option<[u8; 35]> {
     if out_idx == 35 { Some(out) } else { None }
 }
 
-// ---------------------------------------------------------------------------
-// CRC-16/XMODEM — poly 0x1021, init 0x0000, no reflection, XOR-out 0.
-// The checksum is stored in the last 2 bytes of the strkey in little-endian
-// order (verified against the Flutter SDK implementation and test vectors).
-// ---------------------------------------------------------------------------
-
-/// Computes CRC-16/XMODEM over `data`.
-///
-/// Polynomial `0x1021`, initial value `0x0000`, no input/output reflection,
-/// XOR-out `0`. The Stellar network encodes the result in little-endian byte
-/// order in the strkey trailer.
-///
-/// The synthesis helpers in [`crate::testnet_strkeys`] use it as well.
+/// CRC-16/XMODEM: polynomial `0x1021`, initial value 0, no reflection, no final
+/// XOR. A strkey stores it in little-endian order.
 #[must_use]
 pub(crate) fn crc16_xmodem(data: &[u8]) -> u16 {
     let mut crc: u16 = 0x0000;
@@ -165,26 +118,12 @@ pub(crate) fn crc16_xmodem(data: &[u8]) -> u16 {
     crc
 }
 
-// ---------------------------------------------------------------------------
-// S-strkey validation.
-// ---------------------------------------------------------------------------
-
-/// Version byte for `ed25519SecretSeed` strkeys (Stellar strkey spec, SEP-23).
-///
-/// Value: `18 << 3 = 0x90`.  Verified against the JS Stellar SDK source at
-/// `js-stellar-base/src/strkey.js` line 8: `ed25519SecretSeed: 18 << 3`.
+/// The version byte of an Ed25519 secret seed in SEP-23, base32 letter `S`.
 const SSTRKEY_VERSION_BYTE: u8 = 0x90;
 
-/// Returns `true` if `candidate` is a structurally valid Stellar S-strkey.
+/// Whether `candidate` is an Ed25519 secret seed with a correct checksum.
 ///
-/// Validation steps (per Stellar strkey specification / SEP-23):
-/// 1. Decode from RFC 4648 base32 to 35 bytes.
-/// 2. Check that byte 0 equals `0x90` (version byte for `ed25519SecretSeed`).
-/// 3. Verify that the last two bytes (little-endian CRC-16/XMODEM) match the
-///    checksum computed over the first 33 bytes.
-///
-/// The checksum keeps arbitrary 56-character base32 text from counting as a
-/// strkey.
+/// The checksum keeps other base32 text of 56 characters from counting as one.
 fn is_valid_s_strkey(candidate: &str) -> bool {
     let decoded = match base32_decode_56(candidate) {
         Some(d) => d,
@@ -202,28 +141,16 @@ fn is_valid_s_strkey(candidate: &str) -> bool {
     computed_crc == stored_crc
 }
 
-// ---------------------------------------------------------------------------
-// BIP-39 mnemonic detection helpers.
-// ---------------------------------------------------------------------------
-
-/// Returns `true` if every word in `words` is present in [`BIP39_ENGLISH`].
-///
-/// The word list is sorted lexicographically, so binary search is used for
-/// O(log n) per-word lookup.
+/// Whether every word is in [`BIP39_ENGLISH`], which has to be sorted for the
+/// binary search.
 fn all_words_in_bip39(words: &[&str]) -> bool {
     words.iter().all(|w| BIP39_ENGLISH.binary_search(w).is_ok())
 }
 
-// ---------------------------------------------------------------------------
-// Sensitive-field detection.
-// ---------------------------------------------------------------------------
-
-/// Returns the byte offset of every occurrence of `needle` in `haystack`,
-/// ignoring ASCII case.
+/// Returns the byte offset of each `needle` in `haystack`, in any ASCII case.
 ///
-/// `needle` must be non-empty ASCII. An ASCII byte is never part of a
-/// multi-byte UTF-8 character, so each match starts and ends on a char boundary
-/// of a `haystack` that is UTF-8.
+/// `needle` must be non-empty ASCII. ASCII bytes are never part of a longer UTF-8
+/// character, so each match starts and ends on a character boundary.
 fn find_ascii_ci<'a>(haystack: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
     debug_assert!(
         needle.is_ascii(),
@@ -236,20 +163,17 @@ fn find_ascii_ci<'a>(haystack: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item
         .map(|(offset, _)| offset)
 }
 
-/// Returns `Some((field_name, byte_offset))` if `text` contains a sensitive
-/// field name followed by a non-REDACTED value; otherwise returns `None`.
+/// Returns a sensitive field whose value is not masked, with its byte offset.
 ///
-/// Every occurrence of these two patterns is checked for each field name:
+/// The names are searched in the order of [`SENSITIVE_FIELD_NAMES`], so it need not
+/// be the first in the text. Two forms are read, for each name in any ASCII case:
 ///
-/// - JSON format: `"<name>":"<value>"`. A number, boolean, or `null` under such
-///   a name is not checked.
-/// - Key=value format: `<name>=<value>`, as [`key_value`] reads it. A longer
-///   name that ends in `<name>`, such as `monkey` for `key`, matches too.
+/// - `"<name>":"<value>"`. A number, boolean, or `null` is not checked.
+/// - `<name>=<value>`, as [`key_value`] reads it. A longer name that ends in
+///   `<name>`, such as `monkey` for `key`, matches too.
 ///
-/// An empty value is a find in the JSON format and none after `<name>=`, where
+/// An empty value counts in the JSON form. After `<name>=` it does not, because
 /// the text can just end in the name.
-///
-/// The field name matches in any ASCII case.
 fn find_sensitive_field(text: &str) -> Option<(&'static str, usize)> {
     for &field in SENSITIVE_FIELD_NAMES {
         let json_key = format!("\"{field}\":\"");
@@ -286,15 +210,17 @@ fn key_value(text: &str) -> &str {
         .unwrap_or(text)
 }
 
-/// Returns `text` up to the first `end`, or all of it if a cut removed `end`.
+/// Returns `text` up to the first `end`, or all of it when `end` was cut off.
 fn text_before<'a>(text: &'a str, end: &str) -> &'a str {
     text.split_once(end).map_or(text, |(before, _)| before)
 }
 
-/// Returns `captured` as text of the same length, with a `?` for each byte that
-/// is not part of a UTF-8 character. An offset in the text is therefore the
-/// offset in `captured`, which the longer replacement character would shift. The
-/// `?` belongs to no word, field name or separator, so it hides and joins none.
+/// Returns `captured` as text, with a `?` for each byte that is not part of a UTF-8
+/// character.
+///
+/// An offset in the text is therefore also the offset in `captured`; the longer
+/// replacement character of [`String::from_utf8_lossy`] would shift it. A `?` is no
+/// letter and no separator, so it does not join the words beside it.
 fn text_of_same_length(captured: &[u8]) -> String {
     captured
         .utf8_chunks()
@@ -302,37 +228,24 @@ fn text_of_same_length(captured: &[u8]) -> String {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// Public assertion.
-// ---------------------------------------------------------------------------
-
-/// Asserts that `captured` contains no secret material that matches the
-/// never-log patterns.
+/// Asserts that log output holds no secret in one of these forms:
 ///
-/// Three checks are applied:
+/// 1. **Secret seed**: an `S...` strkey with a correct checksum.
+/// 2. **Mnemonic**: 12 consecutive lowercase words of the English BIP-39 list,
+///    separated by single spaces. A longer mnemonic contains such a run.
+/// 3. **Sensitive field**: a name such as `password` or `seed` with a value other
+///    than exactly `[REDACTED]`, written `"name":"value"` or `name=value`.
 ///
-/// 1. **S-strkey**: any 56-byte window that starts with `S`, decodes from
-///    base32 and passes CRC-16/XMODEM validation (version byte `0x90`)
-///    triggers a panic. The windows overlap, so text before a seed cannot hide it.
-///    Non-Stellar base32 strings of the same shape are rejected by the
-///    validation step and do not trigger a panic.
-///
-/// 2. **BIP-39 mnemonic**: any 12 consecutive words of the English BIP-39 word
-///    list, separated by single spaces, trigger a panic.
-///
-/// 3. **Sensitive field name**: any occurrence of a sensitive field name
-///    followed by a string value that is not exactly `[REDACTED]` triggers a
-///    panic. The value may stand in `"` or `\"`. An empty value triggers one as
-///    `"<name>":""`, but not after `<name>=`.
+/// Other forms pass, so assert on them separately. Examples are a seed in hex or
+/// as raw bytes, a `T...` or `X...` strkey, JSON with a space after the colon,
+/// and a field name in color codes. Capture with `with_ansi(false)`.
 ///
 /// # Panics
 ///
-/// Panics on any pattern match, for the first check that finds one. The message
-/// includes the pattern name and the byte offset of the match in `captured`. No
-/// part of the capture is included, to avoid re-emitting secret material in test
-/// output.
+/// Panics on a find, with its form and its byte offset in `captured`. No part of the
+/// capture is in the message, because test output is stored and shared.
 pub fn assert_no_secret_bytes(captured: &[u8]) {
-    // --- Check 1: S-strkey detection ---
+    // The windows overlap, so an `S` in the text before a seed cannot hide it.
     if let Some(offset) = captured.windows(SSTRKEY_LEN).position(|window| {
         window.starts_with(b"S") && std::str::from_utf8(window).is_ok_and(is_valid_s_strkey)
     }) {
@@ -344,14 +257,13 @@ pub fn assert_no_secret_bytes(captured: &[u8]) {
 
     let text = text_of_same_length(captured);
 
-    // --- Check 2: BIP-39 mnemonic detection ---
     for m in mnemonic_re().find_iter(&text) {
         let words: Vec<&str> = m.as_str().split(' ').collect();
         if let Some(first) = words
             .windows(SHORTEST_MNEMONIC_WORDS)
             .position(all_words_in_bip39)
         {
-            // Each word before the mnemonic is followed by one space.
+            // Each word before the mnemonic has one space behind it.
             let offset = m.start() + words[..first].iter().map(|w| w.len() + 1).sum::<usize>();
             panic!(
                 "assert_no_secret_bytes: BIP-39 mnemonic hit at offset {offset}. \
@@ -360,7 +272,6 @@ pub fn assert_no_secret_bytes(captured: &[u8]) {
         }
     }
 
-    // --- Check 3: Sensitive field name detection ---
     if let Some((field, offset)) = find_sensitive_field(&text) {
         panic!(
             "assert_no_secret_bytes: sensitive field name \"{field}\" with non-REDACTED \
@@ -368,10 +279,6 @@ pub fn assert_no_secret_bytes(captured: &[u8]) {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// Unit tests.
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -381,35 +288,24 @@ mod tests {
     };
     use crate::tests::panic_message;
 
-    /// The S-strkey that encodes `seed`.
     fn sstrkey_from_seed(seed: &[u8; 32]) -> String {
         strkey_from_seed(VERSION_PRIVATE_KEY, seed)
     }
 
-    /// The S-strkey that encodes `seed`, with a checksum that does not match.
     fn sstrkey_with_bad_crc(seed: &[u8; 32]) -> String {
         strkey_with_bad_crc(VERSION_PRIVATE_KEY, seed)
     }
 
-    // -------------------------------------------------------------------------
-    // CRC-16/XMODEM known-answer tests.
-    // -------------------------------------------------------------------------
-
     #[test]
     fn crc16_known_answer_empty() {
-        // CRC-16/XMODEM over empty input is 0x0000.
         assert_eq!(crc16_xmodem(&[]), 0x0000);
     }
 
     #[test]
     fn crc16_known_answer_ascii() {
-        // CRC-16/XMODEM("123456789") = 0x31C3 per the canonical test vector.
+        // The check value of CRC-16/XMODEM.
         assert_eq!(crc16_xmodem(b"123456789"), 0x31C3);
     }
-
-    // -------------------------------------------------------------------------
-    // Base32 decode tests.
-    // -------------------------------------------------------------------------
 
     #[test]
     fn base32_decode_valid_sstrkey() {
@@ -423,14 +319,10 @@ mod tests {
 
     #[test]
     fn base32_decode_rejects_invalid_char() {
-        // '1' and '8' are outside the RFC 4648 base32 alphabet (A-Z, 2-7).
+        // `1` and `8` are outside the base32 alphabet.
         let bad = "S1BGWKM3CD4IL47QN6X54N6Y33T3JDNVI6AIJ6CD5IM47HG3IG4O36XC";
         assert!(base32_decode_56(bad).is_none());
     }
-
-    // -------------------------------------------------------------------------
-    // S-strkey validation tests.
-    // -------------------------------------------------------------------------
 
     #[test]
     fn valid_s_strkey_passes() {
@@ -446,8 +338,8 @@ mod tests {
 
     #[test]
     fn wrong_version_byte_rejected() {
-        // A G-strkey has version byte 0x30 (ed25519 public key). The scan
-        // never passes one on, so this reaches the version check directly.
+        // A public key. The scan never passes one on, so this calls the version
+        // check directly.
         let decoded = base32_decode_56("GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL");
         if let Some(d) = decoded {
             assert_ne!(d[0], SSTRKEY_VERSION_BYTE);
@@ -456,10 +348,6 @@ mod tests {
             "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL"
         ));
     }
-
-    // -------------------------------------------------------------------------
-    // assert_no_secret_bytes — S-strkey tests.
-    // -------------------------------------------------------------------------
 
     #[test]
     #[should_panic(expected = "assert_no_secret_bytes: S-strkey hit")]
@@ -477,7 +365,7 @@ mod tests {
 
     #[test]
     fn non_stellar_base32_does_not_panic() {
-        // The scan decodes each of these candidates; its checksum rejects it.
+        // The shape and the version byte are right, so only the checksum rejects it.
         let fake = sstrkey_with_bad_crc(&TESTNET_FIXTURE_SEED);
         for candidates in [fake.clone(), fake.repeat(2)] {
             let log_line = format!("some log text {candidates} more text");
@@ -540,16 +428,9 @@ mod tests {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // assert_no_secret_bytes — BIP-39 mnemonic tests.
-    // -------------------------------------------------------------------------
-
-    // A known 12-word BIP-39 mnemonic (disposable testnet fixture).
-    // Words sourced from the canonical BIP-39 English word list.
-    // This mnemonic does not derive any funded wallet.
+    // Public BIP-39 test mnemonics (zero entropy). Never fund their accounts.
     const TESTNET_FIXTURE_MNEMONIC_12: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
-    // A known 24-word BIP-39 mnemonic (disposable testnet fixture).
     const TESTNET_FIXTURE_MNEMONIC_24: &str = "abandon abandon abandon abandon abandon abandon abandon \
         abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
         abandon abandon abandon abandon abandon art";
@@ -568,7 +449,6 @@ mod tests {
         assert_no_secret_bytes(log_line.as_bytes());
     }
 
-    /// Words before a mnemonic do not hide it, and the offset is its own.
     #[test]
     #[should_panic(expected = "assert_no_secret_bytes: BIP-39 mnemonic hit at offset 10")]
     fn mnemonic_after_other_words_panics() {
@@ -583,8 +463,7 @@ mod tests {
 
     #[test]
     fn non_bip39_words_do_not_panic() {
-        // "the", "and", "but", "not", "for", "are", and "was" are not in the
-        // BIP-39 word list.
+        // The first seven words are not in the BIP-39 list.
         let log_line = b"the and but not for are was abandon ability able about above";
         assert_no_secret_bytes(log_line);
     }
@@ -595,10 +474,6 @@ mod tests {
             b"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon";
         assert_no_secret_bytes(log_line);
     }
-
-    // -------------------------------------------------------------------------
-    // assert_no_secret_bytes — sensitive field name tests.
-    // -------------------------------------------------------------------------
 
     #[test]
     #[should_panic(expected = "assert_no_secret_bytes: sensitive field name")]
@@ -622,16 +497,12 @@ mod tests {
 
     #[test]
     fn account_id_redacted_does_not_panic() {
-        // `account_id` is not on the sensitive field list.
         let log_line = br#"{"fields":{"account_id":"[REDACTED]"}}"#;
         assert_no_secret_bytes(log_line);
     }
 
     #[test]
     fn public_key_g_strkey_does_not_panic() {
-        // A G-strkey is a public key, not a secret.  It does not start with S,
-        // so the S-strkey check cannot fire.  The field name `public_key` is not
-        // in the sensitive field list.
         let log_line =
             br#"{"fields":{"public_key":"GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL"}}"#;
         assert_no_secret_bytes(log_line);
@@ -650,8 +521,7 @@ mod tests {
         assert_no_secret_bytes(log_line);
     }
 
-    /// The value of a field ends at the quote that closes it, and only the mask
-    /// is harmless.
+    /// Only a value that is the mask and nothing else is harmless.
     #[test]
     fn quoted_and_unquoted_field_values_are_read_whole() {
         for (text, is_secret) in [
@@ -675,7 +545,6 @@ mod tests {
         }
     }
 
-    /// A masked value does not hide a later value under the same name.
     #[test]
     fn a_secret_after_a_masked_value_is_found() {
         for (text, offset) in [
@@ -689,10 +558,6 @@ mod tests {
             );
         }
     }
-
-    // -------------------------------------------------------------------------
-    // Robustness: non-ASCII Unicode input.
-    // -------------------------------------------------------------------------
 
     /// `İ` has 2 bytes and its lowercase form 3, so an offset taken from
     /// lowercased text would be wrong here.
@@ -717,10 +582,6 @@ mod tests {
         let log_line = "İstanbul benign log with account=[REDACTED]";
         assert_no_secret_bytes(log_line.as_bytes());
     }
-
-    // -------------------------------------------------------------------------
-    // Smoke test: CaptureWriter + tracing subscriber + benign info!.
-    // -------------------------------------------------------------------------
 
     #[test]
     fn smoke_benign_info_event_passes() {

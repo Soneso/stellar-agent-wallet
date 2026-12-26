@@ -1,13 +1,8 @@
-# Maintenance smoke test for the macOS Developer ID signing and notarization
-# path of release.yml. A build job with no secrets builds one darwin target
-# and hands the unsigned binaries to a signing job. The signing job runs the
-# same checks and the same composite action as the release's sign-macos job,
-# with the fixed version 0.0.0-smoke. It creates no release. With the
-# export_archive input it uploads the signed smoke archive as a workflow
-# artifact, kept for seven days, as the input of the keychain measurement;
-# the archive is a smoke build and never a release. Run it from main after
-# rotating the certificate or the App Store Connect API key, and before the
-# first release that relies on either.
+# Tests the macOS signing and notarization path of release.yml without a
+# release. Run it from main after rotating the certificate or the App Store
+# Connect API key, and before the first release that relies on either.
+# The build job holds no secret. The sign job compiles nothing and signs
+# through the same composite action as the sign-macos job of release.yml.
 name: Notarization smoke
 
 on:
@@ -134,9 +129,6 @@ jobs:
           asc-key-id: ${{ secrets.APPLE_ASC_KEY_ID }}
           asc-issuer-id: ${{ secrets.APPLE_ASC_ISSUER_ID }}
 
-      # The packed archive must hold the release layout and executable
-      # binaries, each signed by a Developer ID Application identity, with
-      # equal bytes under both names.
       - name: Confirm the archive
         env:
           ARCHIVE: ${{ steps.sign.outputs.archive }}
@@ -168,8 +160,7 @@ jobs:
           done
           /usr/bin/cmp "$CHECK/$NAME/stellar-agent" "$CHECK/$NAME/stellar-agent-mcp"
 
-      # The keychain measurement installs this archive; the upload runs only
-      # on request and after the archive passes the checks above.
+      # The keychain measurement installs this archive.
       - name: Export the signed smoke archive
         if: ${{ inputs.export_archive }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

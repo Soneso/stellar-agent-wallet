@@ -1,6 +1,8 @@
-// An eligible inbox page revokes only the nonce its data island names.
-// A revocation whose answer is lost may be recorded: the page says so and keeps
-// the button disabled until a reload. Every other failure enables it again.
+// Revokes the approval that the data island names. At a signed origin the
+// revocation carries a fresh passkey assertion.
+//
+// A revocation whose answer is lost may be recorded, so the button stays
+// disabled until a reload. Every other failure enables it again.
 (function () {
   'use strict';
   var data = JSON.parse(document.getElementById('revoke-data').textContent);

@@ -4,19 +4,16 @@ name: CI
 # changes. A pull request to next that changes only documentation runs just
 # changes, feature-discipline, release-contracts, workflow-selftests, and
 # ci-result. The changes job decides.
-# Known changes without Rust inputs also skip the Rust build and test jobs.
-# Docs-only, no Rust input, and full runs share the ci-result verdict.
+# Known changes to next without Rust inputs skip the jobs that ci-result.py
+# lists in RUST_JOBS. Docs-only, no Rust input, and full runs share the
+# ci-result verdict.
 # Pushes into next use the same classifier; main always runs the full suite.
 # A manual dispatch runs the full suite on the ref it names; the release
 # preflight accepts one on main or on the tag in place of a missing or failed
 # push run.
-# Skill changes into next validate source locally with package-skill.sh --check-source.
-# Release pull requests into main rebuild and check the archive and run preflight.sh --full.
 # Self-tests run when their inputs change on next, and always on main, a
 # dispatch, or an uncertain diff.
-# The suite covers format, lint, rustdoc, offline tests, dependencies, and licenses.
-# Coverage runs in coverage.yml.
-# Live testnet tests run in a separate workflow.
+# Coverage runs in coverage.yml and the live testnet tests in testnet.yml.
 
 on:
   push:
@@ -25,8 +22,8 @@ on:
     branches: [main, next]
   workflow_dispatch:
 
-# Pull request runs cancel their predecessor. Push, schedule, and dispatch
-# runs each have their own group and never cancel one another.
+# A pull request run cancels its predecessor. Each push and dispatch run has a
+# group of its own and cancels no other run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -68,8 +65,7 @@ jobs:
         if: always() && cancelled()
         run: exit 1
 
-  # Proven next diffs select docs-only, Rust inputs, and self-tests; uncertainty runs all.
-  # deploy_macos=false only for proven pull requests into next without deploy inputs.
+  # Classifies the changed files for the conditions of the jobs below.
   changes:
     name: changes
     runs-on: ubuntu-24.04
@@ -103,8 +99,8 @@ jobs:
           python3 .github/scripts/classify-docs-only.py >> "$GITHUB_OUTPUT"
           python3 .github/scripts/classify-self-tests.py >> "$GITHUB_OUTPUT"
 
-  # Rust jobs skip documentation-only changes and changes with no Rust input.
-  # !cancelled() keeps it running when the changes job fails.
+  # A failed changes job can leave its outputs empty. !cancelled() and the
+  # comparisons then let the Rust jobs run, and ci-result fails the run.
   fmt:
     name: fmt
     needs: changes
@@ -136,18 +132,15 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: clippy
-      # stellar-ledger pulls hidapi, which links libudev on Linux for HID device
-      # enumeration. The runner ships pkg-config but not the libudev headers.
+      # stellar-ledger pulls hidapi, which links libudev on Linux. Every Linux
+      # job that compiles the workspace installs its headers.
       - name: Install libudev (Linux hidapi)
         timeout-minutes: 5
         run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' }}
-      # The explicit feature list compile-checks the code behind
-      # the testnet-acceptance features, without executing any test. The
-      # workspace lints declared in the root Cargo.toml deny warnings; -D
-      # warnings turns any remaining warning into a failure.
+      # The feature list compiles the live-test code without running it.
       # --no-default-features keeps mainnet-write off; the binary packages
       # enable it by default.
       - name: Run clippy
@@ -192,17 +185,14 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    # Dropping test-profile debuginfo roughly halves target/ size and link time,
-    # keeping the build closure within the runner's free disk.
+    # Without debug information target/ fits the runner's free disk.
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The smart-account dependency closure (Arkworks, wasmi, soroban-env-host)
-      # plus every compiled test binary is large; reclaim space the build does
-      # not need.
+      # The test binaries and their dependencies need this space.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet
@@ -223,13 +213,9 @@ jobs:
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-nextest@0.9.152
-      # Offline tier only. The enabled features expose the test-only helpers and
-      # fixtures the integration suites depend on; none of them pulls the live
-      # testnet client helpers. The testnet-acceptance / testnet-integration
-      # features stay off and the heavy submit flows are #[ignore]d, so no test
-      # reaches the network. The live tiers stay disabled.
-      # --no-default-features keeps mainnet-write off; the binary packages
-      # enable it by default.
+      # The testnet-acceptance and testnet-integration features stay off: this
+      # run must not reach the network. The binary packages enable
+      # mainnet-write by default, and --no-default-features keeps it off.
       - name: Run the shard tests
         run: cargo nextest run --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --partition count:${{ matrix.shard }}/3 --profile ci
 
@@ -239,17 +225,14 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    # Dropping test-profile debuginfo roughly halves target/ size and link time,
-    # keeping the build closure within the runner's free disk.
+    # Without debug information target/ fits the runner's free disk.
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The smart-account dependency closure (Arkworks, wasmi, soroban-env-host)
-      # plus every compiled test binary is large; reclaim space the build does
-      # not need.
+      # The test binaries and their dependencies need this space.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet
@@ -278,8 +261,9 @@ jobs:
         run: cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance --bin stellar-agent -- commands::pay::tests::protected_testnet_pays_once_after_a_separate_consent --exact
       - name: Check the production test-helper boundary
         run: python3 .github/scripts/check-production-surface.py
-      # stellar-agent-test-support is consumed with a different feature set by
-      # each crate; every set must compile on its own.
+      # The dependents of stellar-agent-test-support select different features.
+      # A workspace build unifies them, so only these builds show a feature that
+      # does not compile alone.
       - name: Check each test-support feature set
         run: |
           cargo check -p stellar-agent-test-support --no-default-features
@@ -301,9 +285,6 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: clippy
-      # stellar-ledger pulls hidapi, which links libudev on Linux for HID
-      # device enumeration. The runner ships pkg-config but not the libudev
-      # headers.
       - name: Install libudev (Linux hidapi)
         timeout-minutes: 5
         run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
@@ -311,10 +292,7 @@ jobs:
         with:
           shared-key: feature-on
           save-if: false
-      # The explicit feature list compile-checks the code behind
-      # the testnet-acceptance features, without executing any test. The
-      # workspace lints declared in the root Cargo.toml deny warnings; -D
-      # warnings turns any remaining warning into a failure.
+      # The feature list compiles the live-test code without running it.
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --features "mainnet-write,$FEATURES_EXCEPT_MAINNET_WRITE" -- -D warnings
 
@@ -356,17 +334,14 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    # Dropping test-profile debuginfo roughly halves target/ size and link
-    # time, keeping the build closure within the runner's free disk.
+    # Without debug information target/ fits the runner's free disk.
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The smart-account dependency closure (Arkworks, wasmi,
-      # soroban-env-host) plus every compiled test binary is large; reclaim
-      # space the build does not need.
+      # The test binaries and their dependencies need this space.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet
@@ -396,17 +371,14 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    # Dropping test-profile debuginfo roughly halves target/ size and link
-    # time, keeping the build closure within the runner's free disk.
+    # Without debug information target/ fits the runner's free disk.
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The smart-account dependency closure (Arkworks, wasmi,
-      # soroban-env-host) plus every compiled test binary is large; reclaim
-      # space the build does not need.
+      # The test binaries and their dependencies need this space.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet
@@ -457,9 +429,10 @@ jobs:
             --require-hashes --only-binary :all: \
             -r .github/scripts/workflow-check-requirements.txt
           "$RUNNER_TEMP/feature-check/bin/python" .github/scripts/check-feature-discipline.py
-      # A pull request into next checks its merge result, and every commit of
-      # a stack that lands change keys; a push into next checks the commits it
-      # adds; every other event checks the checked-out tree.
+      # A pull request into next checks its merge result, and each
+      # first-parent commit of a stack that lands change keys. An unforced
+      # push to the existing next branch checks the first-parent commits it
+      # adds. Every other event checks the checked-out tree.
       - name: Check the consolidation inventory
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -505,9 +478,7 @@ jobs:
           prefix-key: release-shape
           shared-key: release-shape
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/next' }}
-      # The host recipe that preflight's release-shape row runs too: the
-      # release build script for the host target, then the name, version, and marker check of
-      # both binaries.
+      # The release-shape row of preflight.sh runs the same script.
       - name: Build and check the release binaries
         run: bash .github/scripts/release/check-host.sh
 
@@ -591,8 +562,10 @@ jobs:
         run: shellcheck -s bash .github/scripts/release/notes.sh .github/scripts/test-release-notes.sh
       - name: Check the publish tiers
         run: .github/scripts/publish-crates.sh --check
-      # Pull requests into next leave the archive for the release pull request into main to rebuild and verify.
-      # A dispatch has no base ref, so a dispatch on main or on a tag runs the check as a push to main does.
+      # Runs on next leave the archive to the release pull request into main,
+      # which rebuilds and checks it. A contributor checks a skill change for
+      # next locally with package-skill.sh --check-source. A dispatch on main
+      # or on a tag has no base ref and runs the check as a push to main does.
       - name: Check the skill archive
         if: github.base_ref != 'next' && github.ref != 'refs/heads/next'
         run: .github/scripts/package-skill.sh --check
@@ -658,9 +631,8 @@ jobs:
       - name: Self-test shell exit sentinels
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: python3 .github/scripts/test-shell-exit-sentinels.py
-      # The runner image documents no PyYAML for its system Python, so the
-      # structural workflow check runs from a virtual environment with a
-      # hash-pinned PyYAML.
+      # The virtual environment supplies a hash-pinned PyYAML instead of relying
+      # on the runner's system Python.
       - name: Check the workflow structure and the label sync
         run: |
           set -euo pipefail
@@ -704,44 +676,17 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: windows-2025
     timeout-minutes: 90
-    # Three parallel jobs run the Windows checks: windows-storage (this job),
-    # windows-libraries and windows-console. Each job builds every test
-    # selection it runs itself and caches its own target directory; the
-    # rust-cache action adds the job ID to each cache key.
+    # Windows enforces a file lock against every other handle, so an exclusive
+    # lock on the audit log itself would make concurrent readers fail. Opening
+    # a directory as a file fails there too. The suites of the audit-log,
+    # approval, grant and MPP stores therefore also run here.
     #
-    # Dropping test-profile debuginfo shrinks target/ and link time; the
-    # timed runs and their result guards do not read debug symbols.
+    # windows-storage, windows-libraries and windows-console run in parallel.
+    # Each builds its own test selections and has its own target cache, because
+    # rust-cache adds the job ID to the key. They select crates instead of the
+    # workspace to stay within the job limit.
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
-    # Targeted regression coverage for Windows-only local-storage bugs that
-    # ubuntu-24.04 cannot catch:
-    #
-    # 1. Audit-log sidecar-lock design: `AuditWriter` locks a sidecar file
-    #    (`<log>.lock`), never the log file itself. `LockFileEx`'s exclusive
-    #    lock is enforced against I/O issued through any OTHER handle to the
-    #    SAME file, including a second handle opened by the SAME process —
-    #    unlike POSIX advisory locks, which never block a second handle's
-    #    I/O. An exclusive lock on the log file itself would make every concurrent
-    #    reader fail on Windows while a writer is alive; the sidecar design
-    #    keeps the log file lock-free on every platform, so this job runs the
-    #    full `audit_log` module, including the reader suite and rotation.
-    # 2. Parent-directory-fsync fix: `PendingApprovalStore`/`ToolsetGrantStore`
-    #    open the parent directory as a file to fsync it after an atomic
-    #    rename (a POSIX durability idiom) — `std::fs::File::open` on a
-    #    directory path requires `FILE_FLAG_BACKUP_SEMANTICS` on Windows,
-    #    which the stable API does not set, and fails with
-    #    `ERROR_ACCESS_DENIED`. Both stores now skip this step on non-Unix.
-    # 3. MPP authorization state: NamedTempFile replacement, sidecar locking,
-    #    authenticated-record validation, and repeated mutation must preserve
-    #    the same behavior on Windows as on Unix.
-    # 4. Portable network/core regressions: approval recovery, lock-safe reuse,
-    #    counterparty cache clock/overflow bounds, keyring logon-session errors,
-    #    and seam-injected audit/store failures.
-    #
-    # The tests are bounded to the touched crates (not the full workspace
-    # matrix) to keep each job cheap. This job also runs Clippy over the
-    # workspace. All three Windows jobs share one setup and build with the
-    # runner image's MSVC and LLVM toolchains.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -756,17 +701,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: windows-storage
-          # Failing push runs still save the cache, so the next run on the
+          # A failed push run still saves the cache, so the next run on the
           # branch starts warm.
           cache-on-failure: true
           save-if: ${{ github.event_name == 'push' }}
-      # Compilation is unbounded below the job ceiling (a compile progresses
-      # or errors; only cold-cache runs need the headroom). Test EXECUTION is
-      # where a Windows lock deadlock can hang, so every test step runs under
-      # a 10-minute GNU timeout (Git Bash) — a hang costs minutes, not the
-      # rest of the job budget.
-      # Package selections are part of each build configuration: narrowing
-      # them for a timed run can change dependency feature unification.
+      # A lock deadlock can hang a test, so each test run has a 10-minute
+      # timeout. The build before it has only the job limit.
+      # A test run selects the same packages as its build: a narrower selection
+      # can change feature unification and compile again within the timeout.
       - name: Build headless keyring and Windows identity tests (unbounded compile phase)
         shell: bash
         run: cargo test -p stellar-agent-headless-keyring -p stellar-agent-windows-identity --no-default-features --lib --no-run
@@ -837,14 +779,8 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: windows-2025
     timeout-minutes: 90
-    # The second Windows job; its setup, cache policy and test-profile
-    # debuginfo setting match windows-storage.
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
-    # 4. Smart-account wire-code and mock submission-records suites,
-    #    toolsets-runtime lock-safe refusal regressions, and the MCP rule-tool
-    #    and business-entry reopen suites: they exercise the sidecar-lock and
-    #    seam-injected failure paths end-to-end on Windows.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -859,14 +795,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: windows-storage
-          # Failing push runs still save the cache, so the next run on the
+          # A failed push run still saves the cache, so the next run on the
           # branch starts warm.
           cache-on-failure: true
           save-if: ${{ github.event_name == 'push' }}
-      # Compilation is unbounded below the job ceiling; every test step runs
-      # under a 10-minute GNU timeout, as in windows-storage. Package
-      # selections are part of each build configuration: narrowing them for a
-      # timed run can change dependency feature unification.
+      # The timeouts and package selections follow the rules in windows-storage.
       - name: Build smart-account tests (unbounded compile phase)
         shell: bash
         run: cargo test -p stellar-agent-smart-account --no-default-features --lib --test smart_account --no-run
@@ -907,8 +840,6 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: windows-2025
     timeout-minutes: 90
-    # The third Windows job; its setup, cache policy and test-profile
-    # debuginfo setting match windows-storage.
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
@@ -925,28 +856,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: windows-storage
-          # Failing push runs still save the cache, so the next run on the
+          # A failed push run still saves the cache, so the next run on the
           # branch starts warm.
           cache-on-failure: true
           save-if: ${{ github.event_name == 'push' }}
-      # Compilation is unbounded below the job ceiling; every test step runs
-      # under a 10-minute GNU timeout, as in windows-storage. Package
-      # selections are part of each build configuration: narrowing them for a
-      # timed run can change dependency feature unification.
-      # 5. MCP shutdown on Windows console events. Each test starts the
-      #    native stellar-agent executable under its stellar-agent-mcp alias
-      #    in a pseudoconsole of its own. It sends a real Ctrl-Break or closes
-      #    that pseudoconsole, then checks the exit drain. Both feature states
-      #    first build the CLI and MCP tests together, so the executable
-      #    carries the test features of both packages, and run the three
-      #    tests: feature off with --no-default-features, feature on with the
-      #    default set, which carries mainnet-write. The narrowed runs select
-      #    the same two packages and flags. The log check requires all three
-      #    to run and pass. In each state a second run covers the
-      #    pseudoconsole driver: one process test and three environment block
-      #    tests. Portable CLI and MCP regressions (lock-safe snapshots,
-      #    seam-injected audit/store failures, consent child timeout, and
-      #    unrepresentable deadline checks) run against the same two builds.
+      # The timeouts and package selections follow the rules in windows-storage.
+      # 5. MCP shutdown on Windows console events. The tests start the
+      # stellar-agent executable under its stellar-agent-mcp alias. The CLI and
+      # MCP tests are built together, so that executable carries the test
+      # features of both packages.
       - name: MCP binary and console-event tests, feature off (unbounded compile phase)
         shell: bash
         run: |
@@ -1029,8 +947,8 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       - name: Build the platform keyring test
         run: cargo test -p stellar-agent-network --features live-platform-keyring --test keyring_platform --no-run
-      # The round trip is an ignored test, so a run that executes no test
-      # fails on the count check.
+      # A name filter that selects no test still exits 0; the count check fails
+      # such a run.
       - name: Run the platform keyring round trip
         run: |
           set -o pipefail
@@ -1046,8 +964,8 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    # Documentation-only changes skip both legs; otherwise Linux runs, and macOS runs
-    # unless a proven pull request into next changes no deploy input (deletions count).
+    # The macOS leg is left out only for a pull request into next that is proven
+    # to change or delete no deploy input.
     strategy:
       fail-fast: false
       matrix:
@@ -1082,8 +1000,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # cargo machete shells out to cargo metadata, so declare the toolchain
-      # explicitly rather than relying on the runner image default.
+      # cargo machete runs cargo metadata, so the job pins the toolchain.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
@@ -1103,20 +1020,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # cargo deny check resolves the dependency graph via cargo metadata, so
-      # declare the toolchain explicitly rather than relying on the runner image
-      # default.
+      # cargo deny runs cargo metadata, so the job pins the toolchain.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
       - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-deny@0.19.9
-      # The advisories check fetches the RustSec advisory database over the
-      # network at run time, so its result can change between runs of the same
-      # commit when an upstream advisory is published. The license, ban, and
-      # source checks are deterministic from the committed Cargo.lock and
-      # deny.toml.
+      # The advisories check fetches the RustSec database at run time, so two
+      # runs of one commit can differ.
       - name: Check licenses and advisories
         run: cargo deny check
 
@@ -1183,9 +1095,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      # Install hash-pinned PyYAML into a virtual environment like
-      # release-contracts does, and fetch the locked crate graph for
-      # cargo metadata without compiling Rust targets.
+      # The checks below run cargo metadata, which needs the locked crates but
+      # no build.
       - name: Set up Python and fetch the locked graph
         shell: bash
         run: |

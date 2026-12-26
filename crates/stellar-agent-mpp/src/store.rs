@@ -1,4 +1,40 @@
-//! Locked, HMAC-authenticated MPP persistence with committed and intent counters.
+//! The state file of a profile's MPP authorizations.
+//!
+//! The file starts with an HMAC-SHA256 tag, followed by the records as JSON. The
+//! key and two counters are in the keyring. They let the wallet notice a file
+//! that was changed, or replaced by an older copy. An older copy would forget
+//! that a charge was signed.
+//!
+//! # Counters
+//!
+//! Each write gives the file a higher generation, in this order:
+//!
+//! 1. The intent counter reserves the generation.
+//! 2. The new file replaces the old one.
+//! 3. The committed counter takes the generation.
+//!
+//! A file below the committed counter is refused as rolled back. A file above it
+//! is accepted only when the intent counter names its generation; a write that
+//! stopped before step 3 is completed that way. After a stop before step 2, the
+//! old file stays valid and the reserved generation is never used again.
+//!
+//! # Limits of the protection
+//!
+//! Whoever can write to the keyring can undo it, because the key is there too.
+//!
+//! On Unix, a process that can write to the state directory can replace the lock
+//! file at the right moment, and a second writer then gets the lock. The first
+//! writer can still take one step after its last check of the lock file. That step
+//! can cause three losses of replay records:
+//!
+//! - At a counter write, it can lower a counter, and an older file is accepted.
+//! - At the replacement of the file, it can overwrite a newer one. Reads refuse
+//!   the result. A reset carries it, and reports a [`StaleCarry`] only if the
+//!   second writer had already committed its generation.
+//! - At a change of the key, it can make a newer file unreadable. Only a reset
+//!   that discards the records recovers from that.
+//!
+//! Windows does not let the lock file be replaced while it is held.
 
 use std::{
     collections::HashSet,
@@ -37,11 +73,14 @@ type HmacSha256 = Hmac<Sha256>;
 const HMAC_TAG_BYTES: usize = 32;
 const HMAC_DOMAIN: &[u8] = b"stellar-agent-mpp-state:v1\0";
 const STORE_VERSION: u32 = 2;
-/// Largest state file, HMAC tag included. The tag covers the whole body, so a
+/// Most bytes in a state file, with its tag. The tag covers the whole body, so a
 /// read holds the file in memory before it can trust it.
 const MAX_STORE_BYTES: usize = 8 * 1024 * 1024;
+/// Most records that are not in a final state.
 const MAX_ACTIVE_RECORDS: usize = 1_000;
+/// Most records in a file. A prune makes room.
 const MAX_TOTAL_RECORDS: usize = MAX_ACTIVE_RECORDS * 2;
+/// How long after its expiry a final record is kept, in seconds.
 const TERMINAL_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 
 #[derive(Default, Deserialize, Serialize)]
@@ -49,6 +88,8 @@ struct WireStore {
     version: u32,
     #[serde(default)]
     generation: u64,
+    /// The latest expiry of any record that is gone. A challenge that expires no
+    /// later and has no record is refused, because it may have been used.
     #[serde(default, skip_serializing_if = "is_zero")]
     pruned_through: i64,
     records: Vec<AuthorizationRecord>,
@@ -58,62 +99,57 @@ const fn is_zero(value: &i64) -> bool {
     *value == 0
 }
 
-/// Generation pair proving that a carried snapshot predates the last committed
-/// generation.
+/// Shows that a reset carried a file older than the last committed one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StaleCarry {
-    /// Generation of the carried snapshot on disk.
+    /// Generation of the carried file.
     pub carried_generation: u64,
-    /// Committed generation counter observed before the reset.
+    /// Value of the committed counter before the reset.
     pub committed_generation: u64,
 }
 
-/// Outcome of an audited MPP state reset.
+/// What a reset did.
 #[derive(Debug)]
 pub struct MppStateReset {
-    /// Committed generation observed before the reset, or `None` when the
-    /// committed counter was absent or malformed, which only a discarding
-    /// reset accepts.
+    /// The committed counter before the reset, or `None` when it was missing or
+    /// malformed.
     pub discarded_generation: Option<u64>,
-    /// Number of authenticated authorization records retained by the reset.
+    /// How many records the reset kept.
     pub carried_records: usize,
-    /// Generation of the authenticated snapshot the reset carries, or `None`
-    /// when no snapshot authenticates and the reset discards the history.
+    /// Generation of the carried file, or `None` when the reset discarded the
+    /// records.
     pub carried_generation: Option<u64>,
-    /// Present when the carried snapshot is below the committed counter,
-    /// carrying both generations. The counter moves only after its snapshot is
-    /// in place, so a lower file replaced a newer one, through a rollback or a
-    /// stale writer, and the records written after it are lost.
+    /// Set when the carried file is below the committed counter. A newer file was
+    /// then replaced, by a rollback or by a stale writer. The records written after
+    /// the carried file are lost, and the operator must be told.
     pub stale_carry: Option<StaleCarry>,
 }
 
 /// Lets other handles read the lock file.
 #[cfg(windows)]
 const FILE_SHARE_READ: u32 = 0x0000_0001;
-/// Lets other handles write the lock file. The lock omits delete sharing, so
-/// its path cannot be deleted or renamed while the guard holds its handle.
+/// Lets other handles write the lock file. Sharing for deletion is left out, so
+/// nobody can delete or rename the file while it is locked.
 #[cfg(windows)]
 const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-/// Opens a reparse point itself rather than the target it names.
+/// Opens a reparse point itself instead of its target.
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-/// Marks a file or directory that is a reparse point.
+/// Marks a reparse point.
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 struct StoreLock {
-    /// The guard explicitly releases the lock on drop.
     file: HeldFileLock,
     path: PathBuf,
 }
 
 impl StoreLock {
-    /// The pathname must still identify the regular file this guard locks.
+    /// Requires that the lock path still names the locked file. Otherwise another
+    /// process may hold the lock of a new file.
     ///
-    /// A path that is gone or names another file refuses with the
-    /// concurrent-update message, since the next acquisition takes a fresh
-    /// lock. Any other metadata or open failure refuses as unavailable state,
-    /// which a retry does not clear.
+    /// A missing or replaced file gives the error for a concurrent update, because a
+    /// new try takes a new lock.
     fn verify_identity(&self) -> Result<(), MppError> {
         let path_error = |error: std::io::Error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -140,8 +176,7 @@ impl StoreLock {
         #[cfg(windows)]
         {
             use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-            // Delete sharing is denied for the lifetime of the held handle.
-            // Opening the path also refuses inaccessible names and reparse points.
+            // Opening the path also refuses a name that cannot be accessed.
             let opened = OpenOptions::new()
                 .read(true)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -160,18 +195,19 @@ impl StoreLock {
     }
 }
 
-/// A trusted counter entry as the keyring holds it.
+/// A counter as the keyring holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Counter {
     Absent,
     Value(u64),
-    /// Bytes that name no generation. Only a discarding reset, which rotates
-    /// the state key, replaces it.
+    /// A value that is not a number. It is kept, so that a reset replaces only
+    /// what it saw.
     Malformed(Vec<u8>),
 }
 
 impl Counter {
-    /// A missing entry is `Absent`; a keyring access error refuses.
+    /// A missing entry is [`Self::Absent`]. Any other failure of the keyring is an
+    /// error, so that it never looks like a new store.
     fn read(entry_ref: &KeyringEntryRef) -> Result<Self, MppError> {
         let entry = keyring_core::Entry::new(&entry_ref.service, &entry_ref.account)
             .map_err(|_error| MppError::state_unavailable())?;
@@ -200,9 +236,8 @@ impl From<Option<u64>> for Counter {
     }
 }
 
-/// Both counters as a write observed them under the lock before it chose its
-/// generation. Its reservation proceeds only while both still hold exactly
-/// these values.
+/// Both counters as a write saw them under the lock. The write goes on only while
+/// they are unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Observed {
     committed: Counter,
@@ -218,17 +253,21 @@ impl Observed {
     }
 }
 
-/// The generation an adoption publishes its version 1 history at.
+/// The generation of a version 1 file that is taken over.
 const ADOPTED_GENERATION: u64 = 1;
 
-/// Per-profile durable MPP authorization store.
+/// The MPP authorizations of one profile.
+///
+/// A method that changes a record can return an error although the change is
+/// already stored, for example when the last counter write fails. Load the record
+/// again before you act on such an error.
 pub struct MppAuthorizationStore {
     path: PathBuf,
     key: Zeroizing<[u8; 32]>,
     generation_entry: KeyringEntryRef,
     generation_intent_entry: KeyringEntryRef,
     state_key_entry: Option<KeyringEntryRef>,
-    /// The owner coordinates every reload of the state key is compared with.
+    /// The owner key that the state key must not equal.
     owner: Option<OwnerKeyContext>,
 }
 
@@ -243,12 +282,12 @@ impl fmt::Debug for MppAuthorizationStore {
 }
 
 impl MppAuthorizationStore {
-    /// Creates a store handle with an injected key and a trusted generation entry.
+    /// Creates a handle with a given key, without opening the file.
     ///
-    /// The caller must provision the entry to `0` only for a new store and retain
-    /// it across handles and process restarts. Its contents belong in the keyring,
-    /// outside the filesystem containing the state snapshots. The intent counter
-    /// shares its service and appends `-intent` to its account; retain both entries.
+    /// `generation_entry` names the committed counter in the keyring. The caller
+    /// writes `0` there only for a new store, and keeps it and the entry with
+    /// `-intent` for as long as the store exists. This handle does not notice a
+    /// later change of the key.
     #[must_use]
     pub fn at_path(path: PathBuf, key: [u8; 32], generation_entry: KeyringEntryRef) -> Self {
         Self {
@@ -261,12 +300,12 @@ impl MppAuthorizationStore {
         }
     }
 
-    /// Creates a handle under the canonical root with the profile's generation
-    /// entry. The hashed profile name cannot introduce path components.
+    /// Creates a handle for the profile's state file with a given key. The file name
+    /// is a hash, so the profile name cannot lead out of the directory.
     ///
     /// # Errors
     ///
-    /// Returns `mpp.state_unavailable` if the canonical data root is unavailable.
+    /// Returns `mpp.state_unavailable` when the data directory is not known.
     pub fn for_profile(profile_name: &str, key: [u8; 32]) -> Result<Self, MppError> {
         Ok(Self::at_path(
             profile_state_path(profile_name)?,
@@ -275,17 +314,18 @@ impl MppAuthorizationStore {
         ))
     }
 
-    /// Opens and verifies the prepare store, provisioning a key and initial
-    /// generation for a new profile under the store lock.
+    /// Opens the store of a profile, and creates the key and the counter of a new
+    /// one.
     ///
-    /// An advanced counter survives missing state or key material. Verified
-    /// version 1 history is adopted once with a mandatory audit row.
+    /// A key is created only when the keyring shows that none exists, there is no
+    /// state file, and the committed counter is missing or zero. A missing one is
+    /// refused when an intent counter exists. A file of version 1 is taken over
+    /// once, after an audit row. `binding` is the check for that row.
     ///
     /// # Errors
     ///
-    /// Returns `mpp.state_unavailable` for inaccessible or unverifiable state,
-    /// an invalid anchor, or rollback. Only a proven absent key may be minted.
-    /// `binding` is the audit binding check of the adoption row's writer.
+    /// Returns `mpp.state_unavailable` when the state cannot be read or verified,
+    /// was rolled back, or is locked.
     pub fn open_for_prepare(
         profile_name: &str,
         profile: &Profile,
@@ -332,8 +372,7 @@ impl MppAuthorizationStore {
             }
             #[cfg(test)]
             tests::run_hook(&tests::BEFORE_KEY_MINT)?;
-            // The lock path must name the held file immediately before the
-            // key write, as for every other state-key rotation.
+            // Another process could have created a key under a new lock file.
             lock.verify_identity()?;
             rotate_keyring_secret_32(&entry_ref.service, &entry_ref.account).map_err(|error| {
                 tracing::debug!(error = %error, "mpp state key mint failed");
@@ -344,7 +383,7 @@ impl MppAuthorizationStore {
             tracing::debug!(error = %error, "mpp state key load failed");
             MppError::state_unavailable()
         })?;
-        // A freshly minted random key is not compared.
+        // A new random key needs no comparison.
         let owner = OwnerKeyContext::for_profile_name(profile_name);
         if !minted {
             refuse_owner_public_key(store.key.as_slice(), &owner)?;
@@ -355,14 +394,18 @@ impl MppAuthorizationStore {
         Ok(store)
     }
 
-    /// Opens a read handle, returning `Ok(None)` only for provably absent state
-    /// and key material with no advanced generation. Keyring failures refuse.
+    /// Opens the store of a profile that may not have one.
+    ///
+    /// It returns `Ok(None)` only when neither the key nor the state file exists and
+    /// the committed counter is missing or zero. The caller then answers with
+    /// [`absent_state_lookup_error`] or [`absent_state_approval_lookup_error`].
+    ///
+    /// A file of version 1 is taken over as in [`Self::open_for_prepare`].
     ///
     /// # Errors
     ///
-    /// Returns `mpp.state_unavailable` for inaccessible or unverifiable state,
-    /// or an invalid anchor. A missing file with an advanced anchor is rolled back.
-    /// `binding` is the audit binding check of the adoption row's writer.
+    /// Returns `mpp.state_unavailable` when the state cannot be read or verified,
+    /// was rolled back, or is locked.
     pub fn open_for_read(
         profile_name: &str,
         profile: &Profile,
@@ -384,8 +427,6 @@ impl MppAuthorizationStore {
         })
     }
 
-    /// Tests inject a temporary path so unit runs never reach the operator's
-    /// data root.
     fn open_for_read_audited_at(
         path: PathBuf,
         entry_ref: &KeyringEntryRef,
@@ -396,7 +437,7 @@ impl MppAuthorizationStore {
 
         refuse_owner_coordinate(entry_ref)?;
         let mut store = Self::at_path(path, [0; 32], mpp_generation_entry(entry_ref));
-        // The lock also serializes first-read adoption and prepare/reset.
+        // Reading takes the lock too, because it can take over a file.
         let lock = store.acquire_lock()?;
         let generation = load_generation(&store.generation_entry)?;
         if generation.is_some_and(|value| value > 0) && provably_absent(&store.path) {
@@ -433,6 +474,7 @@ impl MppAuthorizationStore {
         })
     }
 
+    /// Verifies the state, and takes over a file that no counter covers yet.
     fn verify_or_adopt(
         &self,
         lock: &StoreLock,
@@ -446,11 +488,9 @@ impl MppAuthorizationStore {
         }
         let mut wire = self.read_authenticated()?;
         let intent = load_intent(&self.generation_intent_entry)?;
-        // Every store holds its counter before its first version 2 snapshot,
-        // except after an adoption or a discarding reset that published under
-        // an absent counter and stopped before its commit: the intent names
-        // that snapshot. That publication commits here; any other version 2
-        // file without its counter proves anchor removal.
+        // Without a committed counter, a version 2 file is valid in one case: a
+        // takeover or a discarding reset stopped before its last step, and the
+        // intent counter names the file. In any other case the counter was removed.
         if wire.version != 1 {
             if intent != Some(wire.generation) {
                 return Err(anchor_error());
@@ -458,13 +498,10 @@ impl MppAuthorizationStore {
             self.commit_generation(lock, &Counter::Absent, wire.generation)?;
             return self.read_verified(lock).map(|_| ());
         }
-        // The initial zero counter means no file has been committed. A version
-        // 1 snapshot therefore enters the protected format at generation one.
-        // An intent of exactly that generation is an adoption interrupted
-        // before its publication, which resumes one generation higher so the
-        // burned generation is not reused. Any other intent cannot be told
-        // apart from anchor removal, so opening refuses and a discarding
-        // reset recovers the store.
+        // An intent of exactly the first generation is a takeover that stopped
+        // before the file was replaced. It goes on one generation higher, so that
+        // the reserved one is not used twice. Any other intent looks the same as a
+        // removed counter.
         let generation = match intent {
             None => ADOPTED_GENERATION,
             Some(ADOPTED_GENERATION) => ADOPTED_GENERATION + 1,
@@ -476,42 +513,36 @@ impl MppAuthorizationStore {
         self.write_atomic(lock, &wire, &Observed::new(None, intent))
     }
 
-    /// Resets MPP state after the caller's operator acknowledgement.
+    /// Makes refused state usable again, after the operator has agreed.
     ///
-    /// Under the store lock the reset reads both counters and the state file
-    /// before it changes anything. A file that authenticates under the
-    /// retained state key is carried: its records survive with unclaimed
-    /// charges closed as expired, and it is published above both counters
-    /// under the same key. A carry needs a valid committed counter and an
-    /// intent that is absent or valid, because only they bound the
-    /// generations the retained key has sealed. The reset discards the
-    /// history only when no snapshot can authenticate: the state key is
-    /// missing, malformed or equal to an owner public key, the file is
-    /// missing, or the file fails its HMAC, parse or validation checks. It
-    /// then rotates the key and publishes an empty snapshot above every valid
-    /// counter, replacing an absent or malformed counter through the same
-    /// guarded writes; the fresh key leaves no earlier snapshot that
-    /// authenticates. The carried snapshot is the one on disk, so a state
-    /// file rolled back before the reset loses the records written after it;
-    /// [`MppStateReset::stale_carry`] reports a rollback the committed counter
-    /// proves. A stale carry and a discard both raise the pruned-expiry
-    /// watermark to the challenge lifetime cap past `now_unix`. Every admitted
-    /// challenge expires within that cap of its prepare and keeps its own
-    /// expiry, so the horizon covers every lost record and a challenge whose
-    /// marker is lost is refused while it can still be live. The audit row
-    /// precedes every mutation.
+    /// A file that verifies under the current key is carried: its records stay, and
+    /// the ones that were never claimed are closed. This needs a valid committed
+    /// counter, and an intent counter that is valid or missing. The key stays, and
+    /// only the counters show which generations it has already signed.
+    ///
+    /// Without such a file, the reset discards the records and creates a new key, so
+    /// that no old file verifies again. This is the case when:
+    ///
+    /// - the key is missing, malformed or equal to an owner public key
+    /// - the file is missing, a symlink, too large or does not verify
+    ///
+    /// Discarded records no longer protect against a replay, and neither do the
+    /// records that a rolled-back file lacks. After a discard, and after a carry
+    /// that sets [`MppStateReset::stale_carry`], every challenge without a record
+    /// is refused if it expires within [`MAX_CHALLENGE_LIFETIME_SECS`] of
+    /// `now_unix`. A lost charge can therefore not be signed again.
+    ///
+    /// The audit row comes before every change. `binding` is the check for that row.
     ///
     /// # Errors
     ///
-    /// Refuses on lock or audit errors, and on every keyring access or I/O
-    /// error while reading the state, without changing anything; a transient
-    /// error never discards history. A file that authenticates while the
-    /// committed counter is absent or malformed, or the intent is malformed,
-    /// refuses before the audit row: only a discarding reset recovers that
-    /// state. A discard interrupted before publication recovers by rerunning
-    /// reset. After publication under a malformed committed counter, recovery
-    /// requires moving the state file out and rerunning reset with explicit
-    /// acknowledgement. `binding` is the reset row's audit binding check.
+    /// Returns `mpp.state_unavailable`. A failure up to the audit row changes
+    /// neither the file nor the keyring. One of them is a file that verifies while
+    /// its counters are unusable; the operator must then move the file away and
+    /// reset again.
+    ///
+    /// After a later failure, run the reset again. If the committed counter was
+    /// malformed and the new file is already in place, move that file away first.
     pub fn reset_for_profile(
         profile_name: &str,
         profile: &Profile,
@@ -576,10 +607,8 @@ impl MppAuthorizationStore {
             carried_generation: carried.as_ref().map(|wire| wire.generation),
             stale_carry,
         };
-        // A record the reset cannot carry belongs to a challenge prepared
-        // before the reset. Admission holds that challenge's own expiry within
-        // the lifetime cap of its prepare, so this horizon covers every lost
-        // record, and a challenge with a later expiry is a different one.
+        // A lost record belongs to a challenge from before the reset, which expires
+        // within the longest lifetime.
         let lost_marker_horizon = now_unix
             .checked_add(MAX_CHALLENGE_LIFETIME_SECS)
             .ok_or_else(MppError::state_unavailable)?;
@@ -610,9 +639,6 @@ impl MppAuthorizationStore {
         .map_err(|_error| MppError::state_unavailable())?;
         #[cfg(test)]
         tests::run_hook(&tests::AFTER_KEY_ROTATION)?;
-        // Valid counters survive key rotation and a partial reset. The guarded
-        // writes replace an absent or malformed counter only while it still
-        // holds what this reset observed.
         store.key = stellar_agent_network::keyring::load_hmac_key_32(key_ref)
             .map_err(|_error| MppError::state_unavailable())?;
         let empty = WireStore {
@@ -625,15 +651,11 @@ impl MppAuthorizationStore {
         Ok(outcome)
     }
 
-    /// Reads the snapshot a reset can carry under the retained state key.
+    /// Reads the file that a reset can carry.
     ///
-    /// `Ok(None)` means no snapshot can authenticate: the key is missing,
-    /// not UTF-8, not a 32-byte key or equal to an owner public key, or the
-    /// file is missing, a symlink, oversized, or fails its HMAC, parse or
-    /// record checks. Every keyring access error and every I/O error refuses,
-    /// as does a path that is not a regular file, which the reset could not
-    /// replace. The file is read before the key, so such a path refuses even
-    /// when the key is missing.
+    /// `Ok(None)` means that none verifies, and the reset may discard the records. A
+    /// failure of the keyring or of the disk is an error instead, so that a passing
+    /// fault never costs the records.
     fn read_for_reset(
         &mut self,
         key_ref: &KeyringEntryRef,
@@ -664,11 +686,17 @@ impl MppAuthorizationStore {
         Ok(self.verify_snapshot(&bytes).ok())
     }
 
-    /// Inserts a prepared record or returns a live, unclaimed match for its challenge.
+    /// Stores a prepared charge. If the challenge already has a stored one that is
+    /// not claimed and not past its expiry, that one is returned instead.
     ///
     /// # Errors
     ///
-    /// Fails closed on replay, capacity, lock, integrity, parse, or I/O errors.
+    /// - `mpp.authorization_replayed` when the challenge was used or its
+    ///   authorization is closed
+    /// - `mpp.challenge_expired` when its authorization expired unused, or when the
+    ///   challenge may belong to a record that is gone
+    /// - `mpp.state_unavailable` when the store is full or fails. A full store needs
+    ///   [`Self::prune`].
     pub fn insert_prepared(
         &self,
         record: AuthorizationRecord,
@@ -679,7 +707,7 @@ impl MppAuthorizationStore {
                 if is_live_unclaimed(existing, now_unix) {
                     return Ok(existing.clone());
                 }
-                // A match that expired before it was claimed was never signed.
+                // It expired before a claim, so it was never signed.
                 if is_unclaimed(existing) {
                     return Err(MppError::new(
                         MppErrorCode::ChallengeExpired,
@@ -704,13 +732,17 @@ impl MppAuthorizationStore {
         })
     }
 
-    /// Finds the preferred record for a challenge, including consumed records.
-    /// Live unclaimed records take precedence; otherwise the newest match wins.
+    /// Finds the authorization of the same challenge, also one that was used. The
+    /// caller must check its state.
+    ///
+    /// One that is not claimed and not past its expiry comes first, and otherwise the
+    /// newest.
     ///
     /// # Errors
     ///
-    /// Returns `mpp.challenge_expired` at or below the pruned-expiry watermark.
-    /// Fails closed on lock, integrity, parse, or I/O errors.
+    /// Returns `mpp.challenge_expired` when none is found and the challenge may
+    /// belong to a record that is gone, and `mpp.state_unavailable` when the store
+    /// fails.
     pub fn find_for_prepare(
         &self,
         record: &AuthorizationRecord,
@@ -721,13 +753,12 @@ impl MppAuthorizationStore {
         Ok(find_prepare_match(&wire, record, now_unix)?.cloned())
     }
 
-    /// Loads one fully verified record.
+    /// Returns the record of an authorization.
     ///
     /// # Errors
     ///
-    /// Returns `mpp.authorization_not_found` when the store holds no record
-    /// under `authorization_id`. Fails closed with `mpp.state_unavailable` for
-    /// a malformed identifier or a store that cannot be read and verified.
+    /// Returns `mpp.authorization_not_found` when there is none, and
+    /// `mpp.state_unavailable` for a malformed identifier or when the store fails.
     pub fn load(&self, authorization_id: &str) -> Result<AuthorizationRecord, MppError> {
         validate_authorization_id(authorization_id)?;
         let lock = self.acquire_lock()?;
@@ -738,11 +769,11 @@ impl MppAuthorizationStore {
             .ok_or_else(MppError::authorization_not_found)
     }
 
-    /// Reads approval states by nonce from one verified snapshot.
+    /// Returns the state of each authorization that has an approval, by its nonce.
     ///
     /// # Errors
     ///
-    /// Returns a state error if the store cannot be read or verified.
+    /// Returns `mpp.state_unavailable` when the store fails.
     pub fn states_by_approval_nonce(
         &self,
     ) -> Result<std::collections::BTreeMap<String, AuthorizationStatus>, MppError> {
@@ -759,14 +790,12 @@ impl MppAuthorizationStore {
             .collect())
     }
 
-    /// Loads the unique authorization attached to a pending approval nonce.
+    /// Returns the authorization that an approval belongs to.
     ///
     /// # Errors
     ///
-    /// Returns `mpp.authorization_not_found` when no record carries the nonce.
-    /// Fails closed with `mpp.state_unavailable` for a malformed nonce, a store
-    /// that cannot be read and verified, or a nonce carried by more than one
-    /// record.
+    /// Returns `mpp.authorization_not_found` when there is none, and
+    /// `mpp.state_unavailable` for a malformed nonce or when the store fails.
     pub fn load_by_approval_nonce(
         &self,
         approval_nonce: &str,
@@ -787,11 +816,12 @@ impl MppAuthorizationStore {
         Ok(record)
     }
 
-    /// Moves a prepared or approval-pending record to ready.
+    /// Makes an authorization ready for a commit. It does not check an approval.
     ///
     /// # Errors
     ///
-    /// Returns a replay/state error for an invalid transition.
+    /// Returns `mpp.authorization_replayed` when its state does not allow this, and
+    /// `mpp.state_unavailable` when the store fails or lacks the record.
     pub fn mark_ready(
         &self,
         authorization_id: &str,
@@ -800,13 +830,12 @@ impl MppAuthorizationStore {
         self.transition(authorization_id, AuthorizationStatus::Ready, now_unix)
     }
 
-    /// Marks a prepared authorization as awaiting approval.
+    /// Attaches an approval to an authorization that is prepared or ready.
     ///
     /// # Errors
     ///
-    /// Returns a replay/state error for an invalid transition, and
-    /// `mpp.state_unavailable` for a malformed nonce or one that another record
-    /// carries.
+    /// Returns the errors of [`Self::mark_ready`], and `mpp.state_unavailable` for a
+    /// malformed nonce or one that another record has.
     pub fn mark_approval_pending(
         &self,
         authorization_id: &str,
@@ -819,11 +848,15 @@ impl MppAuthorizationStore {
         })
     }
 
-    /// Atomically claims a ready record before policy accounting or key access.
+    /// Claims a ready authorization, so that no other commit can.
+    ///
+    /// It does not check an approval. A commit claims before it books the charge or
+    /// reads the key.
     ///
     /// # Errors
     ///
-    /// Returns replay/expiry/state errors when commit cannot safely proceed.
+    /// Returns `mpp.challenge_expired` when too little time remains, and otherwise
+    /// the errors of [`Self::mark_ready`].
     pub fn claim_ready(
         &self,
         authorization_id: &str,
@@ -832,6 +865,8 @@ impl MppAuthorizationStore {
         self.claim(authorization_id, now_unix, None)
     }
 
+    /// Claims an authorization. With `checked`, it must still be the record whose
+    /// approval was verified, and it may still be waiting for that approval.
     pub(crate) fn claim(
         &self,
         authorization_id: &str,
@@ -864,11 +899,12 @@ impl MppAuthorizationStore {
         })
     }
 
-    /// Records conservative policy-window accounting before signing.
+    /// Records that the charge is booked. A commit does this before it signs.
     ///
     /// # Errors
     ///
-    /// Fails unless the record is currently authorizing.
+    /// Returns `mpp.authorization_replayed` when the authorization is not claimed,
+    /// and `mpp.state_unavailable` when the store fails or lacks the record.
     pub fn mark_policy_accounted(
         &self,
         authorization_id: &str,
@@ -882,11 +918,12 @@ impl MppAuthorizationStore {
         })
     }
 
-    /// Records credential construction without storing the credential.
+    /// Records the digest of the credential. The credential itself is never stored,
+    /// because whoever reads it could present it to the payee.
     ///
     /// # Errors
     ///
-    /// Returns a replay/state error for an invalid transition.
+    /// Returns the errors of [`Self::mark_ready`].
     pub fn mark_delivery_pending(
         &self,
         authorization_id: &str,
@@ -899,11 +936,12 @@ impl MppAuthorizationStore {
         })
     }
 
-    /// Marks successful delivery gates before the one-shot result return.
+    /// Records that the credential may be released. Do this before the release, so
+    /// that a crash cannot release it twice.
     ///
     /// # Errors
     ///
-    /// Returns a replay/state error for an invalid transition.
+    /// Returns the errors of [`Self::mark_ready`].
     pub fn mark_authorized(
         &self,
         authorization_id: &str,
@@ -912,12 +950,12 @@ impl MppAuthorizationStore {
         self.transition(authorization_id, AuthorizationStatus::Authorized, now_unix)
     }
 
-    /// Marks a failure after the policy budget may have been booked or key access
-    /// began, which must never be retried.
+    /// Closes a claimed authorization after a failure in which the charge may have
+    /// been booked or the key used.
     ///
     /// # Errors
     ///
-    /// Returns a replay/state error for an invalid transition.
+    /// Returns the errors of [`Self::mark_ready`].
     pub fn mark_indeterminate(
         &self,
         authorization_id: &str,
@@ -930,12 +968,14 @@ impl MppAuthorizationStore {
         )
     }
 
-    /// Marks a claimed authorization as failed before policy accounting and
-    /// signer access.
+    /// Closes a claimed authorization as failed, without a ledger outcome.
+    ///
+    /// Use it only when nothing was booked and nothing signed, because the record
+    /// then refuses a settlement and a failed transaction.
     ///
     /// # Errors
     ///
-    /// Returns a replay/state error for an invalid transition.
+    /// Returns the errors of [`Self::mark_ready`].
     pub fn mark_failed(
         &self,
         authorization_id: &str,
@@ -944,11 +984,12 @@ impl MppAuthorizationStore {
         self.transition(authorization_id, AuthorizationStatus::Failed, now_unix)
     }
 
-    /// Settles a policy refusal that wrote no window usage and constructed no credential.
+    /// Closes a claimed authorization that the policy refused. Use it only when
+    /// nothing was booked.
     ///
     /// # Errors
     ///
-    /// Refuses invalid transitions or unavailable durable state.
+    /// Returns the errors of [`Self::mark_ready`].
     pub fn mark_refused(
         &self,
         authorization_id: &str,
@@ -957,11 +998,11 @@ impl MppAuthorizationStore {
         self.transition(authorization_id, AuthorizationStatus::Refused, now_unix)
     }
 
-    /// Marks a post-credential delivery-gate failure.
+    /// Closes an authorization whose credential exists but was not released.
     ///
     /// # Errors
     ///
-    /// Returns a replay/state error for an invalid transition.
+    /// Returns the errors of [`Self::mark_ready`].
     pub fn mark_authorized_withheld(
         &self,
         authorization_id: &str,
@@ -974,15 +1015,20 @@ impl MppAuthorizationStore {
         )
     }
 
-    /// Records a host receipt digest idempotently without claiming settlement.
+    /// Stores the digests of a receipt. The same receipt can be stored again.
+    ///
+    /// It does not show that the charge was paid. A receipt without a `challengeId`
+    /// fits every authorization, so the host must make sure that it answers this
+    /// charge.
     ///
     /// # Errors
     ///
-    /// Returns `mpp.receipt_conflict` if a different receipt was already stored,
-    /// and `mpp.authorization_not_found` when the store holds no record under
-    /// `authorization_id` (the same answer [`Self::load`] gives, because this
-    /// is the one mutating entry point whose identifier comes straight from the
-    /// caller rather than from a record this store just loaded).
+    /// - `mpp.receipt_conflict` when another receipt is stored or the receipt names
+    ///   another challenge
+    /// - `mpp.authorization_not_found` when there is no such authorization
+    /// - `mpp.authorization_replayed` when no credential was released, or the
+    ///   authorization is closed
+    /// - `mpp.state_unavailable` for a malformed identifier or when the store fails
     pub fn record_receipt(
         &self,
         authorization_id: &str,
@@ -1024,18 +1070,22 @@ impl MppAuthorizationStore {
         )
     }
 
-    /// Records the verified ledger outcome of the transaction
-    /// `transaction_hash`. [`LedgerOutcome::Unknown`] is no result: it leaves the
-    /// record as it is, also beside a stored result, and returns it.
+    /// Stores the outcome of the transaction `transaction_hash`. The caller must
+    /// have verified it.
+    ///
+    /// The same outcome can be stored again, and [`LedgerOutcome::Unknown`] leaves
+    /// the record as it is. A settlement replaces a stored failure, and the record
+    /// keeps both.
     ///
     /// # Errors
     ///
-    /// Returns `mpp.reconciliation_unavailable` when a recorded receipt names
-    /// another transaction, `mpp.authorization_replayed` when the charge was
-    /// never signed, and `mpp.receipt_conflict` for ledger 0 or when a
-    /// contradictory verified outcome already exists. A settlement does not
-    /// contradict a verified failure: it replaces the failure, and the record
-    /// keeps both.
+    /// - `mpp.reconciliation_unavailable` when a stored receipt names another
+    ///   transaction
+    /// - `mpp.authorization_replayed` when the charge was never signed
+    /// - `mpp.receipt_conflict` for ledger 0, or when the stored outcome contradicts
+    ///   `outcome`
+    /// - `mpp.state_unavailable` for a malformed identifier, or when the store fails
+    ///   or lacks the record
     pub fn record_ledger_outcome(
         &self,
         authorization_id: &str,
@@ -1056,13 +1106,17 @@ impl MppAuthorizationStore {
         })
     }
 
-    /// Closes every expired record that is still open, then removes the terminal
-    /// records older than the retention window. Indeterminate records are
-    /// retained for operator diagnosis.
+    /// Closes expired authorizations and removes final ones that expired more than 30
+    /// days ago. Returns how many it removed.
+    ///
+    /// An expired claim is closed too, as if its commit had failed.
+    /// [`AuthorizationStatus::Indeterminate`] stays for the operator. A removed
+    /// challenge is still refused, because the store keeps the latest removed expiry.
+    /// This matters when the clock of the host moved back.
     ///
     /// # Errors
     ///
-    /// Fails closed on lock, integrity, or write errors.
+    /// Returns `mpp.state_unavailable` when the store fails.
     pub fn prune(&self, now_unix: i64) -> Result<usize, MppError> {
         let retained_from = now_unix
             .checked_sub(TERMINAL_RETENTION_SECS)
@@ -1098,16 +1152,10 @@ impl MppAuthorizationStore {
         })
     }
 
-    /// Applies `update` to the record under `authorization_id`, refusing with
-    /// `on_missing` when the store holds no such record.
+    /// Changes one record, or fails with `on_missing` when it does not exist.
     ///
-    /// The refusal is a parameter because the two caller families mean
-    /// different things by a missing record. A caller acting on an identifier
-    /// its user supplied ([`Self::record_receipt`]) is answering a lookup,
-    /// and must answer it the same way every other lookup does. The internal
-    /// lifecycle transitions act on an identifier already loaded by a prior
-    /// store call, so a record missing there is corruption, not a caller
-    /// mistake, and stays `mpp.state_unavailable`.
+    /// An identifier from the user gets the answer of every other lookup. A step of
+    /// a commit has already loaded its record, so a missing one is broken state.
     fn update_record<F>(
         &self,
         authorization_id: &str,
@@ -1129,12 +1177,12 @@ impl MppAuthorizationStore {
         })
     }
 
+    /// Applies `update` and writes the file under one lock. A failed `update` is not
+    /// written. After an error of the write, the change can be stored.
     fn mutate<T, F>(&self, update: F) -> Result<T, MppError>
     where
         F: FnOnce(&mut WireStore) -> Result<T, MppError>,
     {
-        // The store directory is established by lock acquisition, which every
-        // path (read and write) goes through first.
         let lock = self.acquire_lock()?;
         let mut wire = self.read_verified(&lock)?;
         let generation = wire.generation;
@@ -1148,14 +1196,8 @@ impl MppAuthorizationStore {
         Ok(result)
     }
 
-    /// Establishes the store directory, refusing anything at that path that is
-    /// not already a real directory.
-    ///
-    /// The inspection precedes the creation so the refusal is stated here
-    /// rather than inherited from `create_dir_all` reporting `EEXIST` for a
-    /// path that is a symlink or a regular file. Every read verb reaches this
-    /// function, so what it refuses and why should not depend on a platform's
-    /// `mkdir` semantics.
+    /// Creates the directory of the store. A symlink or a file in its place is
+    /// refused on every platform.
     fn ensure_parent(&self) -> Result<(), MppError> {
         let parent = self.path.parent().ok_or_else(MppError::state_unavailable)?;
         match fs::symlink_metadata(parent) {
@@ -1173,19 +1215,15 @@ impl MppAuthorizationStore {
         Ok(())
     }
 
-    /// Takes the exclusive store lock, establishing the store directory first.
+    /// Takes the lock of the store, and creates its directory if it is missing.
     ///
-    /// Reads lock too, so the directory has to exist on a read as well: a key
-    /// is minted before the first record is written, and an interruption
-    /// after minting can leave exactly that state. Refusing a read there
-    /// would report a profile with nothing stored as a store that cannot be
-    /// used, which is the distinction this store owes its callers.
+    /// Reading does this too: a prepare that stopped early can leave a key without a
+    /// directory, and such a store is empty, not broken.
     fn acquire_lock(&self) -> Result<StoreLock, MppError> {
         self.ensure_parent()?;
         let path = sibling_path(&self.path, ".lock");
-        // Anything but a proven absence is inspected before the open: `create`
-        // follows a symlink at the lock path and would otherwise create and
-        // lock the file it points at.
+        // The open below follows a symlink on Unix and would create or lock its
+        // target.
         if !provably_absent(&path) {
             reject_symlink(&path)?;
         }
@@ -1230,6 +1268,10 @@ impl MppAuthorizationStore {
         Ok(lock)
     }
 
+    /// Reads the file and checks it against the committed counter. A handle that
+    /// loaded its key from the keyring also checks that the key is unchanged.
+    ///
+    /// It completes a write that stopped before the committed counter was written.
     fn read_verified(&self, lock: &StoreLock) -> Result<WireStore, MppError> {
         if let Some(key_ref) = &self.state_key_entry {
             let current = stellar_agent_network::keyring::load_hmac_key_32(key_ref)
@@ -1241,9 +1283,8 @@ impl MppAuthorizationStore {
                 return Err(rollback_error());
             }
         }
-        // Only a proven absence reads as an empty store. Any other outcome (a
-        // dangling symlink at the state path included) falls through to the
-        // symlink and metadata checks and fails closed there.
+        // Only a proven absence is an empty store. The checks below refuse the
+        // rest, such as a symlink without a target.
         if provably_absent(&self.path) {
             return match load_generation(&self.generation_entry)? {
                 Some(0) => Ok(WireStore {
@@ -1261,7 +1302,8 @@ impl MppAuthorizationStore {
         if wire.generation < generation {
             return Err(rollback_error());
         }
-        // A version 1 file has generation zero and never exceeds the counter.
+        // A version 1 file has generation 0, so it skips this branch and is refused
+        // below.
         if wire.generation > generation
             && load_intent(&self.generation_intent_entry)? == Some(wire.generation)
         {
@@ -1286,10 +1328,8 @@ impl MppAuthorizationStore {
         self.verify_snapshot(&bytes)
     }
 
-    /// Reads the state file's bytes. `Ok(None)` means the path holds nothing
-    /// a snapshot can come from: it is absent, a symlink, or larger than any
-    /// snapshot. A path that exists but is not a regular file, and every
-    /// metadata or read failure, refuses.
+    /// Reads the bytes of the file. `Ok(None)` means that the path is missing, a
+    /// symlink, or larger than any state file.
     fn read_snapshot_bytes(&self) -> Result<Option<Vec<u8>>, MppError> {
         let metadata = match fs::symlink_metadata(&self.path) {
             Ok(metadata) => metadata,
@@ -1310,7 +1350,7 @@ impl MppAuthorizationStore {
             .map_err(|_error| MppError::state_unavailable())
     }
 
-    /// Checks the HMAC, the format and every record of snapshot `bytes`.
+    /// Checks the tag before anything is parsed.
     fn verify_snapshot(&self, bytes: &[u8]) -> Result<WireStore, MppError> {
         if bytes.len() < HMAC_TAG_BYTES {
             return Err(MppError::state_unavailable());
@@ -1332,13 +1372,11 @@ impl MppAuthorizationStore {
         Ok(wire)
     }
 
-    /// Publishes `wire` as the next snapshot. `expected` holds both counters
-    /// as this write observed them under `lock`. An absent committed counter
-    /// holds only for an adoption or a discarding reset, and a malformed one
-    /// only for a discarding reset.
+    /// Replaces the file in the order that the module header describes.
     ///
-    /// A snapshot the next read would refuse, by its size or by a record, is
-    /// refused before the write reserves its generation.
+    /// `expected` holds the counters that the caller saw under `lock`. A file that
+    /// the next read would refuse is refused before a generation is reserved, so
+    /// the old file stays readable.
     fn write_atomic(
         &self,
         lock: &StoreLock,
@@ -1382,10 +1420,8 @@ impl MppAuthorizationStore {
         self.commit_generation(lock, &expected.committed, wire.generation)
     }
 
-    /// Zero belongs only to an absent anchor with no reserved generation.
-    ///
-    /// A counter that appears during the call refuses with the concurrent-update message;
-    /// a leftover intent is an invalid anchor.
+    /// Writes the first counter of a new store. An intent counter without a committed
+    /// one shows that the committed one was removed.
     fn initialize_generation(&self, lock: &StoreLock) -> Result<(), MppError> {
         #[cfg(test)]
         tests::run_hook(&tests::BEFORE_GENERATION_WRITE)?;
@@ -1398,8 +1434,7 @@ impl MppAuthorizationStore {
         self.write_counter(lock, &self.generation_entry, 0)
     }
 
-    /// A reservation requires both counters to hold exactly what the write
-    /// observed and strictly exceeds every valid one.
+    /// Reserves a generation above both counters, if they are unchanged.
     fn reserve_generation(
         &self,
         lock: &StoreLock,
@@ -1425,7 +1460,8 @@ impl MppAuthorizationStore {
         self.write_counter(lock, &self.generation_intent_entry, proposed)
     }
 
-    /// Completion owns the exact reservation and an authenticated publication.
+    /// Sets the committed counter, if the file and the intent counter have exactly
+    /// this generation.
     fn commit_generation(
         &self,
         lock: &StoreLock,
@@ -1449,11 +1485,11 @@ impl MppAuthorizationStore {
         self.write_counter(lock, &self.generation_entry, proposed)
     }
 
-    /// The only setter of either counter. The caller has validated both
-    /// counters under `lock`; the lock path must name the held file
-    /// immediately before the keyring write. A path that names another file
-    /// after the write means another writer could have run inside that
-    /// window, so the write is reported as unconfirmed.
+    /// Writes a counter. No other function does.
+    ///
+    /// The keyring has no write that depends on the old value, so only the lock
+    /// keeps two writers apart. When the lock file changed during the write, another
+    /// writer may have run, and the write counts as not confirmed.
     fn write_counter(
         &self,
         lock: &StoreLock,
@@ -1486,9 +1522,6 @@ impl MppAuthorizationStore {
     }
 }
 
-/// Writes an MPP state row under the profile's keyed audit writer.
-///
-/// Every failure, a binding refusal included, is `mpp.state_unavailable`.
 fn emit_state_audit(
     profile: &Profile,
     profile_name: &str,
@@ -1517,8 +1550,8 @@ fn load_intent(entry_ref: &KeyringEntryRef) -> Result<Option<u64>, MppError> {
     load_generation(entry_ref)
 }
 
-/// Checks the record count, every record, and that no two records share an
-/// authorization ID, a fingerprint or an approval nonce.
+/// Checks the records of a file. A read and a write use the same checks, so that a
+/// write does not publish a file that the next read refuses.
 fn validate_records(records: &[AuthorizationRecord]) -> Result<(), MppError> {
     if records.len() > MAX_TOTAL_RECORDS {
         return Err(MppError::state_unavailable());
@@ -1549,8 +1582,7 @@ fn is_unclaimed(record: &AuthorizationRecord) -> bool {
     )
 }
 
-/// An unclaimed record whose challenge has not expired at `now_unix`; a
-/// repeated prepare reuses it.
+/// Returns whether a repeated prepare can use the record.
 fn is_live_unclaimed(record: &AuthorizationRecord, now_unix: i64) -> bool {
     is_unclaimed(record) && record.expires_at() >= now_unix
 }
@@ -1604,6 +1636,8 @@ fn write_intent(entry_ref: &KeyringEntryRef, generation: u64) -> Result<(), MppE
     write_generation(entry_ref, generation)
 }
 
+/// Returns whether the keyring shows that there is no key. A failure is an error,
+/// so that no second key replaces one that cannot be read.
 fn key_is_absent(entry_ref: &KeyringEntryRef) -> Result<bool, MppError> {
     let entry = keyring_core::Entry::new(&entry_ref.service, &entry_ref.account)
         .map_err(|_error| MppError::state_unavailable())?;
@@ -1614,7 +1648,7 @@ fn key_is_absent(entry_ref: &KeyringEntryRef) -> Result<bool, MppError> {
     }
 }
 
-/// The label an MPP state-key owner refusal names.
+/// The name of the key in a refusal.
 const MPP_STATE_KEY_FIELD: &str = "mpp_state_key";
 
 /// The profile name the path-injecting test openers compare owner keys under.
@@ -1628,14 +1662,10 @@ const fn owner_key_error() -> MppError {
     )
 }
 
-/// Refuses a state-key coordinate in the owner key namespace, before any
-/// keyring read. The refusal's code is logged; the outward error is
-/// `mpp.state_unavailable`.
+/// Refuses a key entry that belongs to an owner key, before anything is read.
 ///
-/// The production coordinate derives from the profile name through
-/// [`KeyringEntryRef::default_mpp_state_key`], so no profile name reaches the
-/// owner namespace here; the check keeps one rule for every symmetric-key
-/// loader.
+/// The name of a profile cannot lead there today. The check keeps one rule for
+/// every loader of a symmetric key.
 fn refuse_owner_coordinate(entry_ref: &KeyringEntryRef) -> Result<(), MppError> {
     owner_key::refuse_owner_key_coordinate(entry_ref, MPP_STATE_KEY_FIELD).map_err(|error| {
         tracing::warn!(code = %error.code(), "mpp state key refused");
@@ -1643,8 +1673,8 @@ fn refuse_owner_coordinate(entry_ref: &KeyringEntryRef) -> Result<(), MppError> 
     })
 }
 
-/// Refuses a loaded state key equal to the profile's owner public key. An
-/// owner entry that cannot be read refuses as unavailable state.
+/// Refuses a state key that equals the profile's owner public key. A public key
+/// is known, so anyone could compute the tag of a changed file.
 fn refuse_owner_public_key(key: &[u8], owner: &OwnerKeyContext) -> Result<(), MppError> {
     if owner_public_key_matches(key, owner)? {
         return Err(owner_key_error());
@@ -1652,8 +1682,8 @@ fn refuse_owner_public_key(key: &[u8], owner: &OwnerKeyContext) -> Result<(), Mp
     Ok(())
 }
 
-/// Reports whether `key` equals an owner public key of the profile. An owner
-/// entry that cannot be read refuses as unavailable state.
+/// Returns whether the key equals an owner public key. An owner entry that cannot
+/// be read is an error.
 fn owner_public_key_matches(key: &[u8], owner: &OwnerKeyContext) -> Result<bool, MppError> {
     match owner_key::refuse_owner_public_key(key, owner, MPP_STATE_KEY_FIELD) {
         Ok(()) => Ok(false),
@@ -1690,7 +1720,6 @@ const fn anchor_error() -> MppError {
     )
 }
 
-/// A reset cannot carry an authenticated file without trusted counters.
 const fn carry_anchor_error() -> MppError {
     MppError::new(
         MppErrorCode::StateUnavailable,
@@ -1698,7 +1727,6 @@ const fn carry_anchor_error() -> MppError {
     )
 }
 
-/// The lock path stopped naming the held file during a counter write.
 const fn lock_window_error() -> MppError {
     MppError::new(
         MppErrorCode::StateUnavailable,
@@ -1724,13 +1752,11 @@ fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
     result
 }
 
-/// Whether `path` provably holds nothing.
+/// Returns whether nothing exists at `path`.
 ///
-/// True only when the path lookup itself reports `NotFound`. A dangling
-/// symlink, a permission failure, or any other I/O error is not proof of
-/// absence, so every caller treats it as present: reads refuse rather than
-/// report first run or an empty store, and the prepare path refuses to mint a
-/// second key over state it cannot see.
+/// It is `false` for a symlink without a target and for any failure. Otherwise a
+/// state that cannot be seen would count as new, and a second key would be
+/// created.
 fn provably_absent(path: &Path) -> bool {
     matches!(
         fs::symlink_metadata(path),
@@ -1760,14 +1786,10 @@ fn validate_authorization_id(value: &str) -> Result<(), MppError> {
     Ok(())
 }
 
-/// Classifies an authorization-identifier lookup against a profile that has no
-/// MPP state, for the adapters that must answer without a store handle.
+/// Returns the refusal for an identifier when the profile has no store.
 ///
-/// The identifier is validated first, so a malformed one is refused with the
-/// same code it would get from a store that exists. Answering
-/// `mpp.authorization_not_found` for input a real store refuses with
-/// `mpp.state_unavailable` would turn the refusal into a probe for whether the
-/// profile has ever minted MPP state.
+/// A malformed identifier gets the same error as from a store, so the answer does
+/// not show whether one exists.
 #[must_use]
 pub fn absent_state_lookup_error(authorization_id: &str) -> MppError {
     validate_authorization_id(authorization_id)
@@ -1775,7 +1797,7 @@ pub fn absent_state_lookup_error(authorization_id: &str) -> MppError {
         .unwrap_or_else(MppError::authorization_not_found)
 }
 
-/// The approval-nonce counterpart of [`absent_state_lookup_error`].
+/// Does what [`absent_state_lookup_error`] does for an approval nonce.
 #[must_use]
 pub fn absent_state_approval_lookup_error(approval_nonce: &str) -> MppError {
     validate_approval_nonce(approval_nonce)

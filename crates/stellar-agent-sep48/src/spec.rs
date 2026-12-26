@@ -1,54 +1,4 @@
-//! Contract Wasm fetch and SEP-48 spec-section parse.
-//!
-//! # Overview
-//!
-//! This module resolves the Wasm a contract currently runs, fetches the Wasm
-//! bytes from the Stellar RPC layer and parses the embedded `contractspecv0`
-//! custom section into a [`soroban_spec_tools::Spec`] value. Parsed entries are
-//! cached in memory per Wasm hash.
-//!
-//! # Fetch path
-//!
-//! 1. Resolve the contract's executable through
-//!    [`stellar_agent_network::fetch_contract_wasm_hash`]: one
-//!    `getLedgerEntries` for the contract instance, and one more for the
-//!    owner's executable-tag entry when the executable is a CAP-85 external
-//!    reference. The result is the 32-byte hash of the Wasm the contract runs
-//!    now.
-//! 2. On a cache miss for that hash, look up `LedgerKey::ContractCode { hash }`
-//!    to obtain the Wasm bytes, keep only the entry returned under that key,
-//!    and verify that the bytes hash to it.
-//! 3. Parse via `soroban_spec_tools::Spec::from_wasm` (wraps
-//!    `soroban_spec::read::from_wasm`, which reads the `contractspecv0` custom
-//!    section).
-//!
-//! # SEP-48 specification
-//!
-//! The SEP-48 specification ("Wasm Custom Section"): "The contract interface is
-//! stored in one `contractspecv0` Wasm custom section." Each entry is a binary
-//! XDR-encoded `SCSpecEntry` appended with no frame or delimiter.
-//!
-//! # Cache semantics
-//!
-//! `SPEC_CACHE` stores the parsed `Vec<ScSpecEntry>` keyed on the lowercase hex
-//! of the Wasm hash. The code behind a contract can change while the process
-//! runs (an owner repointing an executable tag, or a contract upgrading its own
-//! Wasm), so every call resolves the instance first and only the parsed spec
-//! per hash is cached. Contracts running the same code share one entry and one
-//! code fetch. A code fetch whose bytes do not hash to the requested key is
-//! refused and nothing is cached. The SEP-47 discovery path
-//! ([`crate::discovery`]) resolves and fetches through the same two steps but
-//! parses a different section and does not read this cache.
-//!
-//! Upstream contract specs are treated as trusted: the typed preview is a
-//! non-authoritative display and does not validate spec semantics beyond the
-//! bounded XDR parse.
-//!
-//! # KMP reference
-//!
-//! KMP Stellar SDK `SorobanContractParser.kt`: `parseContractSpec` reads
-//! `contractspecv0` and iterates `SCSpecEntryXdr`, the same section name and
-//! parse loop this module delegates to `soroban_spec_tools`.
+//! Fetches the code that a contract runs and parses the SEP-48 spec in it.
 
 use std::{collections::HashMap, sync::Mutex};
 
@@ -67,26 +17,18 @@ use soroban_spec_tools::Spec;
 
 use crate::error::Sep48Error;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// In-process spec cache (one parsed spec per Wasm hash per process lifetime)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// In-process cache of parsed [`Spec`] entries, keyed on the lowercase hex of
-/// the Wasm hash.
+/// Parsed specs, keyed by the hex of the Wasm hash.
 ///
-/// The cache is process-global but lock-protected. A Wasm hash names immutable
-/// code, so an entry never goes stale; which hash a contract runs is resolved
-/// on every call and is never cached. The cache persists for the lifetime of
-/// the process with no TTL.
+/// A hash names immutable code, so an entry never goes stale. Entries stay for the
+/// life of the process, and their number has no limit.
 static SPEC_CACHE: Mutex<Option<HashMap<String, Vec<stellar_xdr::ScSpecEntry>>>> = Mutex::new(None);
 
 fn with_cache<F, T>(f: F) -> T
 where
     F: FnOnce(&mut HashMap<String, Vec<stellar_xdr::ScSpecEntry>>) -> T,
 {
-    // `Mutex::lock` panics only if the mutex is poisoned (a previous lock-holder
-    // panicked while holding the guard). Re-initialise the cache on poison:
-    // the cache is a plain HashMap with no cross-guard invariants, so this is safe.
+    // No closure leaves the map half changed when it panics, so the map of a
+    // poisoned lock is still good.
     let mut guard = SPEC_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -94,52 +36,31 @@ where
     f(cache)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Constructs the `LedgerKey::ContractCode` key for a Wasm hash.
 fn contract_code_ledger_key(wasm_hash: &[u8; 32]) -> LedgerKey {
     LedgerKey::ContractCode(LedgerKeyContractCode {
         hash: Hash(*wasm_hash),
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public API: fetch_contract_spec
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Fetches the SEP-48 contract spec for the given contract address.
+/// Returns the SEP-48 spec of the code that a contract runs now.
 ///
-/// `client` serves every read; build it from the wallet profile, so it carries
-/// the profile's RPC credential. Every call resolves the Wasm the contract runs
-/// now; the parsed spec is cached per Wasm hash for the lifetime of the process,
-/// so a contract whose code changes (an upgrade, or an external reference whose
-/// owner repoints its tag) returns the spec of its current code.
+/// Build `client` from the wallet profile, so that it carries the profile's RPC
+/// credential.
 ///
-/// # Fetch path
+/// The Wasm hash is resolved on every call, so an upgrade or a repointed external
+/// reference (CAP-85) shows at once. The parsed spec is cached by hash.
 ///
-/// 1. Resolve the Wasm hash the contract runs now through
-///    [`stellar_agent_network::fetch_contract_wasm_hash`] against the endpoint of
-///    `client`: one `getLedgerEntries`, or two for an external reference,
-///    which resolves through its owner's executable-tag entry.
-/// 2. On a cache miss, fetch the Wasm bytes for that hash with one more
-///    `getLedgerEntries` on `LedgerKey::ContractCode` and verify them against
-///    the hash.
-/// 3. Parse via `soroban_spec_tools::Spec::from_wasm`, which reads the
-///    `contractspecv0` Wasm custom section.
+/// One endpoint is consulted. It cannot substitute the code of a hash, but it can
+/// name a wrong hash. The result is therefore for display and must not gate signing.
 ///
 /// # Errors
 ///
-/// - [`Sep48Error::InvalidContractAddress`]: invalid C-strkey.
-/// - [`Sep48Error::RpcCredentialRefused`]: the endpoint answered a
-///   `getLedgerEntries` call with HTTP 401 or 403.
-/// - [`Sep48Error::RpcFetchFailure`]: a `getLedgerEntries` call failed otherwise, the
-///   contract has no Wasm to read (absent, a Stellar Asset Contract, or an
-///   external reference with no live tag entry), or the code entry is missing
-///   or does not match its hash.
-/// - [`Sep48Error::WasmParseFailure`]: Wasm bytes present but spec parse failed.
-/// - [`Sep48Error::SpecSectionMissing`]: no `contractspecv0` section in the Wasm.
+/// - [`Sep48Error::InvalidContractAddress`]: `contract_strkey` is not a C-strkey.
+/// - [`Sep48Error::RpcCredentialRefused`]: the endpoint answered with HTTP 401 or 403.
+/// - [`Sep48Error::RpcFetchFailure`]: a request failed otherwise, the contract has no
+///   Wasm, or the returned code does not match its hash.
+/// - [`Sep48Error::WasmParseFailure`]: the spec does not parse.
+/// - [`Sep48Error::SpecSectionMissing`]: the Wasm has no spec.
 pub async fn fetch_contract_spec(
     client: &StellarRpcClient,
     contract_strkey: &str,
@@ -184,23 +105,10 @@ pub async fn fetch_contract_spec(
     Ok(entries)
 }
 
-/// Resolves the 32-byte hash of the Wasm `contract_strkey` runs now.
+/// Resolves the hash of the Wasm that a contract runs now.
 ///
-/// Delegates to [`fetch_contract_wasm_hash`] with no secondary endpoint: the
-/// typed preview and the SEP-47 discovery result are non-authoritative
-/// displays, so one endpoint is consulted. The profile may carry a secondary
-/// endpoint; it is not used here. An external reference resolves through its
-/// owner's executable-tag entry at the same endpoint.
-///
-/// # Errors
-///
-/// - [`Sep48Error::InvalidContractAddress`]: invalid C-strkey.
-/// - [`Sep48Error::RpcCredentialRefused`]: the endpoint answered the instance
-///   or the tag read with HTTP 401 or 403.
-/// - [`Sep48Error::RpcFetchFailure`]: the contract is absent, is a Stellar
-///   Asset Contract, or is an external reference with no live tag entry; or
-///   the fetch failed otherwise, in which case the reason is the fetch error passed
-///   through [`redact_rpc_error`].
+/// It asks one endpoint, even when the profile names a second one, because the
+/// callers only display the result.
 pub(crate) async fn resolve_wasm_hash(
     client: &StellarRpcClient,
     contract_strkey: &str,
@@ -258,17 +166,6 @@ pub(crate) async fn resolve_wasm_hash(
     }
 }
 
-/// Fetches the Wasm bytes stored under `LedgerKey::ContractCode { hash }`.
-///
-/// Only the returned entry whose own key is the requested key is read, and
-/// its bytes must hash to `wasm_hash`.
-///
-/// # Errors
-///
-/// Returns [`Sep48Error::RpcCredentialRefused`] when the endpoint answers HTTP
-/// 401 or 403, and [`Sep48Error::RpcFetchFailure`] when the `getLedgerEntries`
-/// call fails otherwise (reason through [`redact_rpc_error`]) or the response fails
-/// [`extract_wasm_bytes_from_code_response`].
 pub(crate) async fn fetch_wasm_bytes_by_hash(
     client: &StellarRpcClient,
     wasm_hash: &[u8; 32],
@@ -289,17 +186,10 @@ pub(crate) async fn fetch_wasm_bytes_by_hash(
     extract_wasm_bytes_from_code_response(&code_resp, &code_key, wasm_hash)
 }
 
-/// Extracts the Wasm bytes of the `ContractCode` entry returned under
-/// `code_key` and verifies that they hash to `wasm_hash`.
+/// Returns the code under `code_key` when its bytes hash to `wasm_hash`.
 ///
-/// Returned keys and entry data come from the network and decode under
-/// [`untrusted_decode_limits`]. Entries under any other key are ignored.
-///
-/// # Errors
-///
-/// Returns [`Sep48Error::RpcFetchFailure`] when a returned key does not
-/// decode, no entry is returned under `code_key`, that entry does not decode
-/// or is not a `ContractCode` entry, or its bytes do not hash to `wasm_hash`.
+/// The response is untrusted. The hash check keeps an endpoint from substituting
+/// other code, and entries under other keys are ignored.
 fn extract_wasm_bytes_from_code_response(
     resp: &stellar_agent_network::GetLedgerEntriesResponse,
     code_key: &LedgerKey,

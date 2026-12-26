@@ -4,11 +4,8 @@
 Usage: test-welcome-workflow.py [ROOT] [--mutations | --case NAME ...]
 
 The structure case pins the workflow header, ignoring comments and blank lines.
-The ci case reads .github/workflows/ci.yml. In job workflow-selftests, the step
-"Self-test the workflow structure and the label sync" holds a line that is exactly
-"$RUNNER_TEMP/workflow-check/bin/python" .github/scripts/test-welcome-workflow.py,
-and the next line is the same command with --mutations.
-This uses the Python standard library; actionlint checks the YAML syntax.
+The ci case requires that the CI job workflow-selftests runs this test and then
+its --mutations mode.
 Each behavior case runs the run block under bash with step variables and a
 stub gh on PATH. Cases assert exact calls, comment bodies, exit codes, and
 single-line output. Needs Python 3.11+, bash, and jq.

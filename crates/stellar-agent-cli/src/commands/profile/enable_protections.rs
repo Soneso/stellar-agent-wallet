@@ -1,68 +1,38 @@
-//! Audited installation binding for a named protected profile.
+//! `stellar-agent profile enable-protections` binds a protected profile to this
+//! installation.
 //!
-//! Before it stores a nonce, the ceremony keeps a present policy pin and
-//! otherwise pins the installed policy, which must be a signed v2 policy.
-//! An installation that already holds a nonce but no pin is refused with
-//! `policy.pin_absent`, with and without `--rotate`, before anything is
-//! written: no wallet command establishes the pin of an enabled installation.
+//! The command stores a random nonce in the keyring and writes its hash, the
+//! profile name and the two hosts into the policy file. The owner signs that
+//! file afterwards. A copied policy file therefore authorizes no protected
+//! write on an installation with another nonce.
 //!
-//! Refusals use `profile.enable_protections_profile_flag_required`,
-//! `profile.enable_protections_default_refused`, `profile.enable_protections_not_protected`,
-//! `profile.protected_oracle_required`, `profile.protections_enablement_invalid`
-//! for a merged oracle URL without a host (a stored one fails the profile
-//! load with `profile.enable_protections_precondition`),
-//! `profile.enable_protections_precondition`,
-//! `profile.enable_protections_nonce_exists`, `profile.spending_preview_unwritable`,
-//! `sign_policy.authoring_lock_busy`, `sign_policy.authoring_lock_io`,
-//! `sign_policy.policy_body_invalid` for a policy with a criterion that no
-//! call can meet, and `policy.pin_absent`. The pin
-//! step returns its `policy.*` verification error, such as
-//! `policy.owner_signature_invalid` or `policy.state_lock_busy`.
-//! Strict audit errors retain their own codes.
-//! A process whose keyring backend selection is not the platform keyring is
-//! refused with `network.protected_keyring_backend_unsupported` in every mode
-//! before keyring initialization.
-//! The ceremony requires a usable oracle before it reads keyring entries.
-//! `--state` reads only nonce presence after profile and backend checks.
-//! It exits 0 for enabled, 3 for absent, and 1 for unreadable.
-//! It exposes no nonce bytes or backend error text.
-//! `--check` reports every check as `passed`, `failed`, or `not_evaluated`.
-//! It reads the prerequisite state, keyring entries included, and writes no
-//! nonce, pin, policy change, or audit row. A missing oracle is a failed
-//! check there. Its `spending_summary` states the bounds of the installed signed
-//! body, `verified` when the verified load passed and `unavailable`
-//! otherwise, and `null` when no signed body was read. `--check` and
-//! `--state` write no preview.
-//! `--check` reads the window state authenticated and without writes; a
-//! failed authenticated read fails the `total_budget_usage` check. Its
-//! `total_budget_usage` member lists each signed total-budget bound with its
-//! committed use and remaining amount in decimal stroops. It is `[]` when
-//! the current pinned body has no bound and the usage read succeeds, and
-//! `null` whenever the use is unknown, including a failed usage read such as
-//! a retired digest. The check then explains the reason in `detail` and
-//! includes `code` when available.
+//! # Order of the writes
 //!
-//! The ceremony writes the spending preview to stderr as one JSON line
-//! before its first write: the bounds of the rebound body with
-//! `authority_status = "requires_signature"`. It summarizes the bytes
-//! `sign-policy` signs from the written body, with the sequence signing
-//! assigns against the pin the ceremony leaves. It is `null` only when no
-//! signed policy was read and no policy pin exists; the pin step then
-//! refuses. A pin whose lock file is missing cannot be read and refuses before
-//! the preview with `policy.pin_absent`. The preview's `window_state` says whether spending history is
-//! recorded (`recorded`) or not (`no_history`), read without a lock or a
-//! write. Window state that does not verify refuses before the preview with
-//! the code `--check` reports for it, mostly `policy.window_state_unverifiable`;
-//! this command is no way out of that state. A preview that cannot be
-//! written refuses with `profile.spending_preview_unwritable` and writes
-//! nothing. Every later refusal carries the preview at
-//! `error.details.preview`, and the result repeats `spending_summary` and
-//! `window_state`.
-//! A full binding writes `classic_max_fee_per_op_stroops = 10000` into
-//! `[protections]` or `[mainnet]` when the body states no fee cap, and keeps an authored one.
-//! Every rewrite adds the smallest `cross_check_thresholds` entry for each asset that a
-//! value-moving rule allows without one, and the result lists these assets in
-//! `cross_check_thresholds_added`.
+//! 1. The spending preview goes to stderr. It shows the bounds that the owner
+//!    signs next. If it cannot be written, nothing else is written. It has no
+//!    bounds when neither a policy with a valid signature nor a pin exists.
+//!    Step 2 then refuses.
+//! 2. The installed policy is pinned if no pin exists. It must be a signed
+//!    version 2 policy. An installation with a nonce but no pin is refused,
+//!    with and without `--rotate`: a missing pin could hide a rollback, so no
+//!    wallet command creates it.
+//! 3. The audit row is written. A nonce is thus never stored without a record.
+//! 4. The nonce is stored, and the policy file is rewritten.
+//!
+//! Spending history that does not verify is refused before the preview. This
+//! command is no way out of that state.
+//!
+//! A refusal after the preview carries the preview at `error.details.preview`.
+//!
+//! # Read-only modes
+//!
+//! `--check` and `--state` write no nonce, pin, policy, audit row or preview.
+//! `--state` reports only whether a nonce exists. Its output holds neither the
+//! nonce nor the text of a keyring error.
+//!
+//! In every mode, a keyring backend other than the platform keyring is refused
+//! before the keyring is opened. A headless store file can be replaced by an
+//! older copy together with the audit log, and nothing would detect it.
 
 use super::policy_authoring::{
     acquire, missing_pin_lock_detail, pin_read_failure, read_pin_checked,
@@ -129,19 +99,17 @@ use stellar_agent_network::{
 
 type Failure = (&'static str, String);
 
-/// `window_state` of a profile without a window state file and without its
-/// generation counter: nothing was spent under it.
+/// `window_state` when neither the window state file nor its generation counter
+/// exists.
 const WINDOW_STATE_NO_HISTORY: &str = "no_history";
 
-/// `window_state` of a profile whose window state file is there and verifies.
+/// `window_state` when the window state file exists and verifies.
 const WINDOW_STATE_RECORDED: &str = "recorded";
 
-/// Random byte length of the installation nonce (256-bit preimage for the
-/// SHA-256 `installation_nonce_sha256` binding verified by
-/// `stellar_agent_core::protected::enablement::verify_enablement`).
+/// The nonce length. 32 random bytes keep the nonce from being guessed from the
+/// hash in the policy file.
 const INSTALLATION_NONCE_BYTES: usize = 32;
 
-/// Arguments for `profile enable-protections` (alias `enable-mainnet`).
 #[derive(Debug, Args)]
 pub(crate) struct EnableProtectionsArgs {
     /// Profile to protect; required, and not `default`. `STELLAR_AGENT_PROFILE` is not read.
@@ -153,16 +121,12 @@ pub(crate) struct EnableProtectionsArgs {
     /// Only report whether the protections are on; changes nothing.
     #[arg(long, conflicts_with_all = ["check", "rotate"])]
     state: bool,
-    // Absence of any of `profile`, `endpoint_host` and `oracle_host` causes full binding. Only
-    // legacy mainnet accepts a missing table; protected testnet requires a table with its
-    // matching chain.
     /// Switch them on again with a new installation key. Complete rules keep their endpoints;
     /// incomplete ones get those of the profile.
     #[arg(long)]
     rotate: bool,
 }
 
-/// The outcome of one reported check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Status {
@@ -171,9 +135,10 @@ enum Status {
     NotEvaluated,
 }
 
-/// The oracle check: a protected profile is enabled only with
-/// `oracle_provider_url` and its `providers.oracle` record, the oracle every
-/// protected write requires. Stored and supplied records must agree.
+/// Checks the oracle that every protected write requires.
+///
+/// The profile file and the merged profile must agree on it, so an environment
+/// overlay cannot supply the oracle that the installation is bound to.
 fn oracle_check(name: &str, profile: &Profile, dir: &Path) -> Check {
     let result = verify_enablement_oracle(name, profile, dir);
     Check {
@@ -188,12 +153,15 @@ fn oracle_check(name: &str, profile: &Profile, dir: &Path) -> Check {
     }
 }
 
-/// The host the ceremony stages as `oracle_host` in `[protections]` or `[mainnet]`:
-/// the profile's oracle URL normalized as the endpoint host is.
+/// The host that the policy binds as `oracle_host`.
+///
+/// It is normalized like the endpoint host, because a protected write compares
+/// both in that form.
 ///
 /// # Errors
-/// `profile.protections_enablement_invalid` naming `oracle_host` when the profile
-/// has no oracle URL or the URL has no host.
+///
+/// `profile.protections_enablement_invalid` when the profile has no oracle URL
+/// or the URL has no host.
 fn staged_oracle_host(profile: &Profile) -> Result<String, Failure> {
     profile
         .oracle_provider_url
@@ -213,7 +181,7 @@ struct Check {
     status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
-    /// The stable code of a usage failure.
+    /// Set only for a `total_budget_usage` check that could not report the use.
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'static str>,
 }
@@ -222,10 +190,10 @@ fn precondition(detail: impl Into<String>) -> Failure {
     ("profile.enable_protections_precondition", detail.into())
 }
 
-/// Parses the policy body the enablement binds.
+/// Parses the policy body.
 ///
-/// A body that is not valid TOML is refused by the position of the failure;
-/// the offending line is not repeated.
+/// A syntax error is reported by its position only. The line itself is not
+/// repeated in the output.
 fn parse_policy_body(raw: &str) -> Result<toml_edit::DocumentMut, Failure> {
     raw.parse::<toml_edit::DocumentMut>().map_err(|e| {
         precondition(format!(
@@ -235,8 +203,8 @@ fn parse_policy_body(raw: &str) -> Result<toml_edit::DocumentMut, Failure> {
     })
 }
 
-/// Renders a policy error with its wire code once, whether or not its text
-/// already starts with the code.
+/// The text of a policy error with its wire code in front. Some texts already
+/// start with the code, and it is then not repeated.
 fn policy_failure(error: &PolicyError) -> String {
     let text = error.to_string();
     if text.starts_with(error.wire_code()) {
@@ -246,8 +214,7 @@ fn policy_failure(error: &PolicyError) -> String {
     }
 }
 
-/// Reads the profile's owner public key, telling an absent entry apart from
-/// an unreadable entry and from a value that is not a public key.
+/// Reads the owner public key and tells an absent entry from an unusable one.
 fn read_owner_key(coordinate: &KeyringEntryRef) -> Result<[u8; 32], String> {
     super::key_ops::read_enrolled_owner_pubkey(coordinate).map_err(|error| match error {
         super::key_ops::OwnerKeyReadError::NotEnrolled => "owner key not enrolled".into(),
@@ -276,8 +243,11 @@ const NOT_PROTECTED: (&str, &str) = (
     "enablement requires a protected profile",
 );
 
-/// Checks that `profile` is protected and that the selected keyring
-/// backend is the platform keyring, before any keyring initialization.
+/// Refuses an unprotected profile and a keyring backend that is not the
+/// platform keyring.
+///
+/// Call this before the keyring is initialized, so that a refused backend is
+/// never opened.
 fn check_protected_and_keyring_backend(profile: &Profile) -> Result<(), Failure> {
     if !profile.protection_requirements().is_protected() {
         return Err((NOT_PROTECTED.0, NOT_PROTECTED.1.into()));
@@ -288,7 +258,11 @@ fn check_protected_and_keyring_backend(profile: &Profile) -> Result<(), Failure>
     .map_err(|e| (e.code(), e.to_string()))
 }
 
-/// Admits persisted scope before backend initialization or nonce inspection.
+/// Refuses when the profile file belongs to another profile or asks for other
+/// protections than the loaded profile.
+///
+/// The loaded profile includes environment overlays. The nonce coordinate and
+/// the owner key must come from the profile that is stored under `name`.
 fn admit_stored_scope(name: &str, profile: &Profile, dir: &Path) -> Result<(), Failure> {
     if let Some(error) =
         stellar_agent_core::profile::name::profile_name_mismatch_refusal(profile, name)
@@ -329,7 +303,11 @@ fn admit_stored_scope(name: &str, profile: &Profile, dir: &Path) -> Result<(), F
     Ok(())
 }
 
-/// Checks only persisted configuration and consumed provider records, without RPC.
+/// Refuses when the stored chain, RPC URL or oracle differs from the loaded
+/// profile. It makes no network request.
+///
+/// A full binding takes its hosts from the loaded profile. An overlay must not
+/// put a host into the signed policy that the profile file does not name.
 fn check_stored_configuration(name: &str, profile: &Profile, dir: &Path) -> Result<(), Failure> {
     let stored =
         loader::read_enablement_view_on_disk(name, dir).map_err(|e| precondition(e.to_string()))?;
@@ -341,7 +319,6 @@ fn check_stored_configuration(name: &str, profile: &Profile, dir: &Path) -> Resu
     verify_enablement_oracle(name, profile, dir).map_err(|e| (e.code(), e.to_string()))
 }
 
-/// Runs the ceremony or its read-only inspection and renders a JSON envelope.
 pub(crate) fn run(args: &EnableProtectionsArgs) -> i32 {
     run_with_keyring(
         args,
@@ -349,7 +326,6 @@ pub(crate) fn run(args: &EnableProtectionsArgs) -> i32 {
     )
 }
 
-/// Runs enablement with keyring initialization supplied.
 fn run_with_keyring(
     args: &EnableProtectionsArgs,
     init_keyring: impl FnOnce() -> Result<(), stellar_agent_core::error::WalletError>,
@@ -411,8 +387,6 @@ fn run_with_keyring(
     status
 }
 
-/// The envelope of a refusal, with the spending preview at
-/// `error.details.preview` once one was shown.
 fn failure_envelope(
     code: &str,
     detail: String,
@@ -421,7 +395,8 @@ fn failure_envelope(
     with_shown_preview(Envelope::<()>::err_raw(code, detail), preview)
 }
 
-/// 1 for a refusal, a failed check, or an unreadable nonce; 3 for an absent nonce; 0 otherwise.
+/// The exit status. `3` means that `--state` found no nonce. A failed check and
+/// an unreadable nonce exit `1`, like a refusal.
 fn exit_code(result: &Result<serde_json::Value, Failure>) -> i32 {
     match result {
         Ok(data) if data.get("state").is_some() => match data["state"].as_str() {
@@ -555,8 +530,9 @@ pub(super) fn execute(
                 .join("; "))
         },
     );
-    // The body inspection runs on an empty memory store; the window state is
-    // read separately, authenticated and without writing.
+    // The inspection runs on an empty store and writes nothing. The window state
+    // is read on its own below. Unusable state thus fails only one check of
+    // `--check`, while an enablement refuses it.
     let inspection = owner.map(|owner| {
         inspect_verified_policy(
             &PolicyLoad {
@@ -571,8 +547,6 @@ pub(super) fn execute(
         )
     });
     if args.check {
-        // The installed body's bounds, labeled by the outcome of its
-        // verified load; `null` when no signed body was read.
         let spending_summary = inspected_summary(&inspection, profile);
         checks.extend(inspection_checks(&inspection, name, profile, profile_dir));
         checks.push(oracle_check(name, profile, profile_dir));
@@ -626,10 +600,10 @@ pub(super) fn execute(
         ));
     }
     // The owner signs the rewritten body next, so a body that signing refuses
-    // stops here, before anything is written. Without a nonce, the policy needs a
-    // valid signature before this command pins it. With one, the pin stays, and
-    // signing would refuse a table without its bindings until this command
-    // writes them.
+    // stops here, before anything is written. The advice depends on the nonce.
+    // Without a nonce or pin, this command pins the policy and needs it signed
+    // first. With a nonce, signing refuses a table without its bindings, so this
+    // command must run before the owner signs.
     let rerun = if args.rotate {
         "run this command again with --rotate"
     } else {
@@ -658,9 +632,11 @@ pub(super) fn execute(
         args.rotate,
         profile.protection_requirements(),
     )?;
-    // The audit row and the result name the hosts the written protections table carries: a
-    // rotation of a bound table keeps its signed hosts, and an absent or
-    // non-string field reads as `null`, in the row as an empty string.
+    // A rotation keeps the hosts of a bound table, so the result names the
+    // written hosts and not those of the profile. The audit row records the
+    // endpoint host alone. A missing or non-string host is `null` in the result.
+    // The audit row uses an empty string for a missing or non-string endpoint
+    // host.
     let written_table = protections_item(&rewritten)
         .ok()
         .flatten()
@@ -673,8 +649,6 @@ pub(super) fn execute(
     };
     let (written_endpoint_host, written_oracle_host) =
         (written_host("endpoint_host"), written_host("oracle_host"));
-    // The bounds of the bytes the owner signs next, before the first write:
-    // the rebound body with the sequence signing assigns it.
     let signed_body = inspection
         .is_ok_and(|inspection| inspection.document.is_some())
         .then_some(&body);
@@ -686,6 +660,11 @@ pub(super) fn execute(
         &[("window_state", window_state.into())],
         OutputFormat::Json,
     )?;
+    // The lock comes after the preview, because taking it creates a file and a
+    // preview that cannot be written must leave nothing behind. The policy text,
+    // the nonce presence, the signing sequence and the stored configuration may
+    // have changed since their first read, so they are checked again under the
+    // lock.
     let _authoring = acquire(policy_path)?;
     let current = std::fs::read_to_string(policy_path)
         .map_err(|e| precondition(format!("policy_file: {e}")))?;
@@ -720,10 +699,10 @@ pub(super) fn execute(
         installation_nonce_sha256: digest.clone(),
         rotated: exists,
     };
-    // The audit row precedes the nonce, and the nonce precedes the policy
-    // rewrite. A rewrite that fails after the nonce write leaves a stored
-    // nonce the policy does not name; `--rotate` then binds the policy in
-    // full, with its own audit row first.
+    // The order matters. A failure after the audit row leaves a row without a
+    // nonce. A failure after the nonce leaves a nonce that the policy does not
+    // name. Protected writes then stay refused, and `--rotate` binds the policy
+    // again with its own audit row.
     emit(audit)?;
     #[cfg(test)]
     tests::observe_authoring("nonce", policy_path);
@@ -750,14 +729,12 @@ pub(super) fn execute(
     }))
 }
 
-/// Builds the `next` operator hints for the enablement output.
+/// The steps the operator takes after enablement.
 ///
-/// Each policy hint appears only while its state is missing or invalid in
-/// `body` before the rewrite fills defaults. The threshold hint is left out
-/// when the rewrite added an entry, listed in `thresholds_added`. The
-/// sign-policy hint is always included because enablement rebinds the policy.
-/// The build-feature notice stays present for actual mainnet on builds without
-/// `mainnet-write`.
+/// `body` is the policy before the rewrite. A default that the rewrite set for
+/// `classic_max_fee_per_op_stroops` is thus still listed for review. The step for
+/// the thresholds is left out when the rewrite added an entry, because the result
+/// lists those entries in `cross_check_thresholds_added`.
 fn next_steps(
     name: &str,
     profile: &Profile,
@@ -816,16 +793,16 @@ fn next_steps(
     next
 }
 
-/// Refuses an installation that holds an enablement nonce at `nonce` but no
-/// readable pin, before anything is written. The pin is read without
-/// creating the lock file or its directory. When the lock file is missing
-/// but the pin entry exists, the refusal names the lock file, which a
-/// command that builds the V1 policy engine recreates; only a missing pin
-/// entry prescribes removing the nonce.
+/// Refuses an installation that holds an enablement nonce but no policy pin.
+///
+/// The pin protects against an older signed policy. If it is gone, any signed
+/// policy could take its place, so the operator must first remove the nonce at
+/// `nonce` and enable again. When only the lock file of the window state is
+/// missing, the refusal names that file instead. This check writes nothing.
 ///
 /// # Errors
-/// `policy.pin_absent` naming the missing lock file or the nonce entry to
-/// remove, or the code of the lock or pin read failure.
+///
+/// `policy.pin_absent`, or the code of a failed pin or lock read.
 fn refuse_absent_pin(
     name: &str,
     profile: &Profile,
@@ -851,16 +828,16 @@ fn refuse_absent_pin(
     ))
 }
 
-/// The pinned sequence `sign-policy` reads after this ceremony: that of the
-/// existing pin, which [`ensure_policy_pin`] preserves, or else the sequence
-/// of `signed_body`, the installed policy when its signature was read, which
-/// it pins. `None` without both, when it refuses.
+/// The sequence that `sign-policy` will find pinned after this ceremony.
+///
+/// This is the sequence of the existing pin, or of `signed_body`, the installed
+/// policy with a valid signature, which [`ensure_policy_pin`] is about to pin.
+/// The preview needs it to show the sequence that the owner signs. The outer
+/// `None` means that neither exists, so that [`ensure_policy_pin`] will refuse.
 ///
 /// # Errors
 ///
-/// `policy.pin_absent` for a pin entry whose lock file is missing, since the
-/// pin then exists and its sequence cannot be read, or the code of the lock or
-/// pin read failure.
+/// The refusals of [`read_pin_checked`].
 fn signing_pin(
     name: &str,
     profile: &Profile,
@@ -875,8 +852,7 @@ fn signing_pin(
     }
 }
 
-/// The document `sign-policy` signs from the rebound body `rewritten` when the
-/// installation pins `pin`: the body with the sequence signing assigns.
+/// `rewritten` with the sequence that `sign-policy` will assign for `pin`.
 fn signing_body(
     rewritten: &toml_edit::DocumentMut,
     pin: Option<i64>,
@@ -893,7 +869,6 @@ fn signing_body(
     }
 }
 
-/// The inspected body's bounds with its verified-load authority status.
 fn inspected_summary(
     inspection: &Result<PolicyInspection, String>,
     profile: &Profile,
@@ -910,8 +885,8 @@ fn inspected_summary(
     })
 }
 
-/// The rebound signing body's bounds before publication, when [`signing_pin`]
-/// found the sequence signing builds on.
+/// The bounds that the owner signs next, or `None` when [`signing_pin`] found
+/// neither a pin nor a signed body.
 fn signing_summary(
     rewritten: &toml_edit::DocumentMut,
     preview_pin: Option<Option<i64>>,
@@ -927,9 +902,14 @@ fn signing_summary(
     }
 }
 
-/// Preserves an existing pin or pins a signed v2 body before storing a nonce.
-/// The caller refuses installations with a nonce and no pin.
-/// Provisioning verification repeats that refusal under the lock.
+/// Keeps an existing pin, or pins the installed signed version 2 policy.
+///
+/// The pin must exist before the nonce is stored, because an installation with
+/// a nonce and no pin is refused from then on. The caller has already refused
+/// that state, and [`pin_provisioning_policy`] refuses it again under the lock.
+///
+/// [`pin_provisioning_policy`]:
+/// stellar_agent_core::policy::v1::verified::pin_provisioning_policy
 fn ensure_policy_pin(
     name: &str,
     profile: &Profile,
@@ -977,13 +957,10 @@ fn ensure_policy_pin(
     .map_err(error)
 }
 
-/// The checks a compare-only inspection yields: the verified policy, the pin
-/// it compared against, the installation binding, and every minimum
-/// requirement on the inspected signed document, including when its verified
-/// load fails, in [`protected_minimum::REQUIREMENTS`] order.
+/// The checks that follow from the inspection of the installed policy.
 ///
-/// The pin check fails when the pin could not be read or the comparison
-/// refused. `inspection` is `Err` when the inspection could not run because
+/// The minimum requirements are evaluated even when the policy does not verify,
+/// so the operator sees every problem in one run. `inspection` is `Err` when
 /// the owner key is unusable.
 fn inspection_checks(
     inspection: &Result<PolicyInspection, String>,
@@ -1106,8 +1083,8 @@ fn inspection_checks(
             }
         }
     }
-    // The parsed credential requirement also fails when an empty list has
-    // no canonical form, so this row stays actionable without a document.
+    // An empty credential list has no canonical form, so the inspection returns
+    // no document for it. The row then takes its reason from the load error.
     if let Ok(PolicyInspection {
         verified:
             Err(
@@ -1131,16 +1108,16 @@ fn inspection_checks(
     checks
 }
 
-/// The `total_budget_usage` member of `--check` and its check.
+/// The committed use of each signed total budget, and the check that goes with
+/// it.
 ///
-/// The authenticated window state is read first without a lock, and a failed
-/// read is a failed check. Use is reported only for the verified body whose
-/// digest the inspected pin and the pin read under the shared window lock
-/// both name, and only when that usage read succeeds. The member is then the
-/// rows, or `[]` for a body without a bound. Otherwise the member is `null`;
-/// the check explains the reason in `detail` and includes `code` when
-/// available. It is failed for a failed authenticated read and not evaluated
-/// for every other reason.
+/// The use is reported only for the verified policy that the pin names. Any
+/// other body would show the use of a budget that is not in force. When the use
+/// is unknown, the value is `null`, never an empty list: `[]` means that the
+/// policy has no total budget.
+///
+/// Only window state that cannot be authenticated fails the check. Every other
+/// reason makes it `not_evaluated`.
 fn total_budget_usage(
     window: &PersistedWindowStore,
     profile: &Profile,
@@ -1216,9 +1193,10 @@ fn total_budget_usage(
     }
 }
 
-/// One row per signed bound, with the committed use of its scope and asset
-/// in decimal stroops. Remaining is zero when the use exceeds the bound; this
-/// display floor is not an admission clamp.
+/// One row for each signed bound, with amounts in decimal stroops.
+///
+/// The remaining amount is 0 when the use exceeds the bound. This is for
+/// display only and admits no payment.
 fn usage_rows(bounds: &[TotalBound], usage: &[TotalUsage]) -> serde_json::Value {
     bounds
         .iter()
@@ -1246,10 +1224,11 @@ fn usage_rows(bounds: &[TotalBound], usage: &[TotalUsage]) -> serde_json::Value 
         .into()
 }
 
-/// Whether `table` carries all three installation-binding identity keys.
+/// Whether `table` names a complete installation binding.
 ///
-/// A key counts as present regardless of its value type, so a rotation of a
-/// bound table with a malformed host preserves it instead of overwriting it.
+/// Only the presence of the keys counts. A rotation then keeps a malformed
+/// host, and the later policy check refuses it. Overwriting it would hide the
+/// damage.
 fn is_bound_protections_table(table: &dyn toml_edit::TableLike) -> bool {
     ["profile", "endpoint_host", "oracle_host"]
         .iter()
@@ -1263,7 +1242,11 @@ fn policy_table_error(error: PolicyError) -> Failure {
     }
 }
 
-/// Checks declared scope even when an existing pin makes pin creation unnecessary.
+/// Returns the protections table after a check of its signed chain.
+///
+/// An existing pin skips the check of the body in [`ensure_policy_pin`], so the
+/// chain is checked here on every run. Only a mainnet policy may lack the
+/// table.
 fn validate_protection_table(
     body: &mut toml_edit::DocumentMut,
     requirements: stellar_agent_core::profile::ProtectionRequirements,
@@ -1290,15 +1273,17 @@ fn validate_protection_table(
     Ok(Some(table))
 }
 
-/// Rebinds the installation without changing its declared chain.
+/// Writes the installation binding into a copy of `body`.
 ///
-/// First enablement and incomplete bindings receive the full identity. Rotation
-/// preserves fully bound hosts. Only legacy mainnet may omit the table; protected
-/// testnet requires an explicit matching chain. Existing caps, including zero,
-/// survive; missing caps receive the established provisioning constants.
+/// A first enablement and an incomplete table get the full binding. A rotation
+/// of a complete table replaces the nonce hash and keeps the hosts in the table.
+/// A fee cap in the body is kept, also when it is 0. A missing cap for contract
+/// transfers always gets its default, a missing classic cap only with a full
+/// binding.
 ///
-/// Also returns the assets that received a [`SMALLEST_TOKEN_THRESHOLD`] entry.
-/// Existing entries survive, and an invalid threshold table stays as written.
+/// Each asset of [`protected_minimum::assets_without_threshold`] gets a
+/// [`SMALLEST_TOKEN_THRESHOLD`] entry and is returned. Existing entries are kept,
+/// and an invalid threshold table stays as written.
 fn rewrite_policy(
     body: &toml_edit::DocumentMut,
     name: &str,

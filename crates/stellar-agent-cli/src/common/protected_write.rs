@@ -1,32 +1,32 @@
-//! The steps every classic CLI verb takes on a protected profile from the
-//! signer choice to the submit.
+//! The confirmation, signature and submission of a classic write on a
+//! protected profile.
 //!
-//! [`authorize_and_submit`] takes mainnet and protected testnet through
-//! [`CheckedWriteContext`].
+//! The envelope arrives unsigned: its fee is checked, its policy is evaluated
+//! and its witness is obtained. [`authorize_and_submit`] then takes the same
+//! steps for each verb:
 //!
-//! The envelope arrives unsigned, with its fee checked, its policy evaluated
-//! and its witness obtained. [`authorize_and_submit`] then runs the same order
-//! for all four verbs:
+//! 1. It checks the oracle client and the enrolled signer. The proof reads the
+//!    identity record and never the seed.
+//! 2. It obtains the authority. A rule that requires approval runs the passkey
+//!    ceremony of [`cli_protected_authority`].
+//! 3. It rebuilds the envelope of a canonical record from the stored intent with
+//!    [`rebuild_canonical`], which names the reads that it repeats. Each other
+//!    observation is as old as the build, and a new witness compares it again
+//!    when required. An envelope record keeps its envelope and its witness, and
+//!    only the operational check is repeated.
+//! 4. It repeats the verb's own consent check, writes the waiting consent rows,
+//!    and prepares the audit writer and the recorder.
+//! 5. It mints the authorization and commits the attempt as `Sending`. A crash
+//!    from here on is not mistaken for a run that signed nothing.
+//! 6. It claims the authorization, signs and submits. The seed is read, or the
+//!    Ledger opened, only after the claim, inside the signing call.
 //!
-//! 1. the enrolled signer proof, which reads the identity record and never a
-//!    seed;
-//! 2. decision authority, with passkey confirmation for approval rules;
-//!    an envelope record's summary names the latest ledger from the
-//!    operational check, and a canonical record's shows its stored intent;
-//! 3. for a canonical record, the rebuild of its envelope from the stored
-//!    intent with a fresh sequence, fee, deadline and oracle check;
-//! 4. the second read of the verb's own consent, the consent drain, the audit
-//!    readiness, and the recorder preparation;
-//! 5. the authorization mint and the operation attempt, committed as
-//!    `Sending` before any signature: a canonical record mints inside the
-//!    attempt's begin, an envelope record mints, then begins;
-//! 6. the signer, and then [`sign_and_submit_authorized`].
-//!
-//! No step before the mint touches a seed or a device, and no refusal there
-//! leaves a record. A refusal between the mint and signing invalidates the
-//! open authorization at the stage [`refusal_stage`] selects; signing and
-//! submission refusals clean up inside [`sign_and_submit_authorized`]; and
-//! every refusal renders through [`render_protected_refusal`].
+//! A refusal before the mint leaves no authorization. An operation record and
+//! an approval that exist by then stay, so a later run with the same business
+//! id can continue while they are valid. A refusal between the mint and the
+//! claim attempts to invalidate the authorization, unless the recorder or the
+//! profile does not match it. Once claimed, it is used and is never opened
+//! again. A cleanup that fails is logged and changes no refusal.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -79,26 +79,22 @@ use crate::common::protected_confirm::{
 };
 use crate::common::signer_ceremony::{ProtectedSignerChoice, protected_signer};
 
-/// The message of `network.protected_authorization_refused` when the signature
-/// was withheld.
 const WITHHELD_TEXT: &str =
     "the protected write was refused; the signature was withheld and nothing was sent";
 
-/// The message of `network.protected_authorization_refused` when the submission
-/// was refused after signing.
 const AFTER_SIGNING_TEXT: &str = "the protected write was refused; the submission was refused after signing and nothing was sent";
 
-/// The sentence a refusal under [`RenderStage::SignatureWithheld`] gains.
 const WITHHELD_SENTENCE: &str = "The signature was withheld and nothing was sent.";
 
-/// The wire code whose message [`render_protected_refusal`] replaces.
+/// The refusal of this code has one text for every cause.
+/// [`render_protected_refusal`] replaces it with the text of the stage.
 const AUTHORIZATION_REFUSED: &str = "network.protected_authorization_refused";
 
-/// The sentence the enrolled-signer refusal gains for the Ledger choice.
 const LEDGER_ENROLLMENT_SENTENCE: &str = "A Ledger key cannot be enrolled as the profile's signer: \
                                           profile enroll-signer takes --secret-env only.";
 
-/// Checks retained provenance and delivery before readiness or signing.
+/// Requires that an approval's consent row reached the audit log. Policy
+/// authority has no consent and passes.
 fn consent_delivered(
     profile: &Profile,
     name: &str,
@@ -121,11 +117,6 @@ fn consent_delivered(
     )
 }
 
-/// The directory holding the stored profile files.
-///
-/// # Errors
-///
-/// `internal.unexpected_state` when the directory cannot be determined.
 pub(crate) fn protected_profiles_dir() -> Result<PathBuf, WalletError> {
     stellar_agent_core::profile::schema::default_profile_dir().map_err(|err| {
         WalletError::Internal(InternalError::UnexpectedState {
@@ -134,16 +125,15 @@ pub(crate) fn protected_profiles_dir() -> Result<PathBuf, WalletError> {
     })
 }
 
-/// The structural refusal of `chain` in a build without mainnet writes.
+/// Refuses mainnet in a build without mainnet writes.
 ///
-/// A verb checks it before the signer choice, so such a build reports one
-/// code, `network.mainnet_write_forbidden`, for every mainnet run whatever
-/// signer flags it carries. Testnet passes in both builds.
+/// A verb calls this before it judges the signer flags, so the flags do not
+/// change the answer of such a build.
 pub(crate) fn mainnet_write_build_refusal(chain: Caip2) -> Option<WalletError> {
     mainnet_write_refusal(chain).filter(|_| !stellar_agent_core::build_info::MAINNET_WRITE)
 }
 
-/// The constructor of a chain's checked context.
+/// `NetworkContext::mainnet_write` or `NetworkContext::testnet_write`.
 pub(crate) type SelectContext<C> = fn(
     &Profile,
     &ResolvedProfileName,
@@ -151,20 +141,16 @@ pub(crate) type SelectContext<C> = fn(
     CheckedEndpointFlags,
 ) -> Result<CheckedWriteContext<C>, WalletError>;
 
-/// Builds the write context of the explicitly selected stored profile with
-/// `select`, the constructor of its chain: `NetworkContext::mainnet_write` or
-/// `NetworkContext::testnet_write`.
+/// Builds the write context from the stored profile.
 ///
-/// `profile` is the merged profile the verb loaded. The context holds the
-/// stored profile, read without overlays, and every later step takes its
-/// profile from the context. Every protected verb builds its context here
-/// first, so a stored profile without a usable oracle refuses before any
-/// endpoint read, keyring read, or signature.
+/// `profile` is the merged profile that the verb loaded. The context reads the
+/// file again without overlays. Each later step must take its profile from the
+/// context, so an environment override cannot redirect a protected write.
 ///
 /// # Errors
 ///
 /// The refusals of `select`, and `profile.protected_oracle_required` when the
-/// stored profile names no usable oracle.
+/// profile names no usable oracle. Both come before any request or key.
 pub(crate) fn checked_context<C: CheckedChain>(
     select: SelectContext<C>,
     profile: &Profile,
@@ -177,12 +163,8 @@ pub(crate) fn checked_context<C: CheckedChain>(
     Ok(apply_test_routes(context))
 }
 
-/// Refuses an engine other than V1 on a protected profile: only the V1 engine
-/// yields the verified policy and the enablement the authorization binds.
-///
-/// # Errors
-///
-/// `network.protected_write_refused` naming the profile's engine kind.
+/// Refuses every engine but V1: no other yields the verified policy and the
+/// enablement that the authorization binds.
 pub(crate) fn require_v1_engine<C: CheckedChain>(
     verb: &str,
     context: &CheckedWriteContext<C>,
@@ -206,90 +188,69 @@ pub(crate) fn require_v1_engine<C: CheckedChain>(
     ))
 }
 
-/// Everything [`authorize_and_submit`] takes from the verb.
 pub(crate) struct ProtectedWriteRequest<'a, C: CheckedChain> {
-    /// The validated stored profile and endpoint.
     pub(crate) context: &'a CheckedWriteContext<C>,
-    /// The directory holding the stored profile files.
     pub(crate) profiles_dir: &'a Path,
-    /// The profile of `context` with the input that named it, for the command
-    /// that follows the transaction.
+    /// The profile name of `context` with its source. The source decides whether
+    /// the `tx status` command after the submission names the profile.
     pub(crate) resolved: &'a ResolvedProfileName,
-    /// The verb's name in messages.
     pub(crate) verb: &'static str,
-    /// The policy tool of the consumer.
     pub(crate) tool: &'static str,
-    /// The verb consuming the authorization.
     pub(crate) consumer: ClassicCliConsumer,
-    /// The unsigned envelope, base64.
     pub(crate) unsigned_xdr: &'a str,
-    /// The context's primary client, which served every read.
+    /// The primary client that was probed and served the reads of the build.
     pub(crate) client: &'a StellarRpcClient,
-    /// The budget of the resolver's endpoint probe.
     pub(crate) probe_deadline: Duration,
-    /// The budget of the submission.
     pub(crate) submit_timeout: Duration,
-    /// The source account the enrolled signer must be.
+    /// The account that the enrolled signer must be.
     pub(crate) source: &'a str,
-    /// The flag that supplies the source account.
     pub(crate) source_flag: &'static str,
-    /// The signer the flags chose.
     pub(crate) signer: ProtectedSignerChoice,
-    /// The verified policy and its enablement.
     pub(crate) policy: &'a ProtectedPolicy,
-    /// The policy's verdict and the effects it sized.
     pub(crate) evaluation: &'a ProtectedEvaluation,
-    /// The fee cap the summary shows.
+    /// Per operation, or the total cap of a contract payment.
     pub(crate) effective_cap: u32,
-    /// The independent witness, when one was obtained.
     pub(crate) witness: Option<&'a CrossCheckWitness>,
-    /// What the last operational check before the build observed on
-    /// `client`; its deadline bounds the build's pre-send reads. Pay,
-    /// account creation and claim run that check after reconciliation, the
-    /// policy reload and the operation start; trustline runs its only check
-    /// before them. The submission observation reuses this report, and an
-    /// envelope record's summary names its ledger.
+    /// The operational check that ran before the build. The summary of an
+    /// envelope record shows its ledger. The submission uses a later one.
     pub(crate) ledger: OperationalReport,
-    /// The operation record the run signs under, opened before the
-    /// confirmation; its next attempt opens with the mint and commits
-    /// `Sending` before the signature.
+    /// The record this run signs under. It is opened before the confirmation.
     pub(crate) operation: &'a OperationHandle,
-    /// The inputs that rebuild a canonical record's envelope after the
-    /// confirmation. Without them the run signs `unsigned_xdr`, which the
-    /// resolver refuses for a canonical record.
+    /// What a canonical record needs for its rebuild. A canonical record
+    /// without it is refused by the resolver.
     pub(crate) rebuild: Option<RebuildInputs<'a>>,
-    /// Reads the verb's own consent again between the rebuild and the mint.
+    /// The verb's own consent, read again after the rebuild.
     pub(crate) recheck: Option<&'a ConsentRecheck<'a>>,
 }
 
-/// A checked submission whose primary endpoint reported success.
-/// The receipt remains unresolved until checked status recovery establishes the outcome.
+/// A sent transaction for which the primary endpoint reported success.
+///
+/// Its receipt stays unresolved until checked recovery has established the
+/// outcome.
 #[derive(Debug)]
 pub(crate) struct ProtectedSubmitted {
-    /// The signed envelope that was sent.
     pub(crate) signed_xdr: String,
-    /// What the network answered.
     pub(crate) result: SubmissionResult,
-    /// The rebuild the signed envelope came from, for a canonical record.
+    /// Present when a canonical record was signed.
     rebuilt: Option<CanonicalRebuild>,
 }
 
 impl ProtectedSubmitted {
-    /// The fee per operation of the signed envelope: the rebuild's, else
-    /// `stored`, the fee of the record's envelope.
+    /// The fee of the envelope that was signed. `stored` is the fee of the
+    /// record's envelope, which a rebuild replaces.
     pub(crate) fn fee_per_op_stroops(&self, stored: u32) -> u32 {
         self.rebuilt
             .as_ref()
             .map_or(stored, |rebuilt| rebuilt.fee_per_op_stroops)
     }
 
-    /// The contract payment of the signed envelope. Only a rebuild signs one.
+    /// Present only after a rebuild: no other path signs a contract payment.
     pub(crate) fn sac_payment(&self) -> Option<&VerifiedSacPayment> {
         self.rebuilt.as_ref()?.sac_payment.as_ref()
     }
 
-    /// The oracle outcome bound to the signed envelope: the rebuild's, else
-    /// `stored`, the one bound to the record's envelope.
+    /// The outcome that is bound to the signed envelope. `stored` belongs to
+    /// the record's envelope, which a rebuild replaces.
     pub(crate) fn cross_check<'a>(
         &'a self,
         stored: &'a CrossCheckOutcome,
@@ -300,42 +261,27 @@ impl ProtectedSubmitted {
     }
 }
 
-/// How a refusal from the post-confirmation rebuild or readiness check on is
-/// reported.
+/// How far a run got after the confirmation when it was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RenderStage {
-    /// The refusal came before a signature left the attach.
     SignatureWithheld,
-    /// The submission refused the signed envelope before the send.
     AfterSigning,
 }
 
-/// The step of [`authorize_and_submit`] a refusal came from, from the
-/// post-confirmation rebuild or readiness check on.
+/// The step after the confirmation that refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PipelineStep {
-    /// The consent drain before the signing key loads.
     ConsentDrain,
-    /// The audit readiness proof.
     Readiness,
-    /// The recorder preparation.
     RecorderPreparation,
-    /// The rebuild of a canonical envelope, or the authorization resolver.
+    /// The rebuild, the fresh operational check or the authorization resolver.
     Resolver,
-    /// The operation attempt: after the mint for an envelope record, and
-    /// with the mint for a canonical record.
     Attempt,
-    /// The signer constructor after the mint.
     SignerConstruction,
 }
 
-/// The invalidation stage of a refusal at `step` before
-/// [`sign_and_submit_authorized`].
-///
-/// The steps before the mint invalidate nothing. A refused operation attempt
-/// after an envelope mint means signing was refused. Signer construction
-/// prepares a lazy handle; a failure there means the signer was unavailable.
-/// Every step here withholds the signature.
+/// How to invalidate the authorization that a refusal at `step` leaves open.
+/// `None` means that no authorization exists yet.
 #[must_use]
 fn refusal_stage(step: PipelineStep) -> Option<InvalidationStage> {
     match step {
@@ -348,16 +294,11 @@ fn refusal_stage(step: PipelineStep) -> Option<InvalidationStage> {
     }
 }
 
-/// Renders a protected refusal from the post-confirmation rebuild or readiness
-/// check on.
+/// Says in a refusal whether a signature exists and that nothing was sent.
 ///
-/// `envelope` is the submit path's, so a policy denial keeps its
-/// `policy.deny.*` code and an unknown outcome keeps its details. A
-/// `network.protected_authorization_refused` says whether the signature was
-/// withheld or the submission was refused after signing. Every other code
-/// keeps its message, and under [`RenderStage::SignatureWithheld`] gains the
-/// sentence that nothing was sent; after signing a submit error may concern a
-/// transaction that left, so its message stays.
+/// Policy denials and unknown outcomes keep their codes and details. After the
+/// signature only the general authorization refusal is changed. The text of
+/// another error stays, because its transaction may have been sent.
 #[must_use]
 fn render_protected_refusal(mut envelope: Envelope<()>, stage: RenderStage) -> Envelope<()> {
     if let Some(error) = envelope.error.as_mut() {
@@ -374,7 +315,6 @@ fn render_protected_refusal(mut envelope: Envelope<()>, stage: RenderStage) -> E
     envelope
 }
 
-/// Sets `flag`, the verb's own source flag, on an enrolled-identity refusal.
 fn name_source_flag(mut err: WalletError, flag: &'static str) -> WalletError {
     if let WalletError::Auth(AuthError::EnrolledIdentityUnusable { source_flag, .. }) = &mut err {
         *source_flag = Some(flag);
@@ -382,8 +322,7 @@ fn name_source_flag(mut err: WalletError, flag: &'static str) -> WalletError {
     err
 }
 
-/// The enrolled-signer refusal, with the Ledger sentence for the Ledger
-/// choice.
+/// Tells the operator of a Ledger that its key cannot be enrolled.
 fn enrollment_refusal(err: &WalletError, choice: &ProtectedSignerChoice) -> Envelope<()> {
     let mut envelope = Envelope::<()>::err(err);
     if matches!(choice, ProtectedSignerChoice::Ledger { .. })
@@ -395,12 +334,11 @@ fn enrollment_refusal(err: &WalletError, choice: &ProtectedSignerChoice) -> Enve
     envelope
 }
 
-/// Renders the refusal `err` at `step` with the signature withheld,
-/// invalidating the open authorization `minted` when `refusal_stage` selects a
-/// stage.
+/// Renders a refusal before the signature, and attempts to invalidate the
+/// authorization `minted` when there is one.
 ///
-/// [`invalidate_unconsumed`] logs its own refusal once; this function adds no
-/// log line and always renders the original refusal.
+/// A failed invalidation is logged by [`invalidate_unconsumed`]. The operator
+/// always reads the first refusal.
 fn refused(
     context: &CheckedWriteContext<impl CheckedChain>,
     step: PipelineStep,
@@ -418,23 +356,17 @@ fn refused(
     )
 }
 
-/// Runs a checked write from the signer choice to the submit.
+/// Authorizes, signs and submits a write in the order that the module
+/// describes.
 ///
-/// The enrolled proof and the confirmation run before the rebuild of a
-/// canonical record's envelope, the consent drain, the readiness proof, the
-/// recorder preparation and the mint, and the signer is constructed only
-/// after the mint. The confirmation's challenge is `unsigned_xdr`, the
-/// record's stored envelope; for a canonical record it shows and covers the
-/// stored intent. A canonical record signs the rebuilt envelope, with the
-/// oracle outcome bound to it, and returns the rebuild in
-/// [`ProtectedSubmitted::rebuilt`].
+/// The passkey approves `unsigned_xdr`, or the stored intent of a canonical
+/// record. Such a record signs the rebuilt envelope, so the caller must take
+/// the fee and the witness outcome from [`ProtectedSubmitted`].
 ///
 /// # Errors
 ///
-/// A refusal before the rebuild renders with its own code. From the rebuild
-/// on, every refusal renders through [`render_protected_refusal`]: with the
-/// signature withheld before signing succeeds, and after signing once
-/// [`sign_and_submit_authorized`] reports a signed transaction.
+/// A refusal before the rebuild keeps its own text. A later one says through
+/// [`render_protected_refusal`] whether a signature exists.
 pub(crate) async fn authorize_and_submit<C: CheckedChain>(
     req: ProtectedWriteRequest<'_, C>,
 ) -> Result<ProtectedSubmitted, Envelope<()>>
@@ -478,17 +410,15 @@ where
     let name = context.profile_name();
     let profile = context.profile();
 
-    // The oracle confirms a negative answer of the primary endpoint after the
-    // send. A stored oracle URL off the signed oracle host, or one whose
-    // client cannot be built, is refused here, before anything is confirmed,
-    // recorded or signed. The submit path checks the client against the
-    // grant's signed oracle scope again before any oracle request.
+    // The oracle confirms a negative answer of the primary after the send. An
+    // unusable or unsigned oracle host is refused here, before anything is
+    // confirmed or signed.
     let oracle = context
         .oracle_client(&policy.enablement)
         .map_err(|e| Envelope::<()>::err(&e))?;
 
-    // The enrolled proof reads the identity record, never the seed, and
-    // refuses an unenrolled key before any prompt or pending entry.
+    // Before any prompt, so an operator never confirms a write whose source is
+    // not the enrolled signer. The key itself can still fail to open later.
     let source_key = stellar_strkey::ed25519::PublicKey::from_string(source)
         .map_err(|_| {
             Envelope::<()>::err(&WalletError::Validation(ValidationError::address_argument(
@@ -506,8 +436,8 @@ where
     )
     .map_err(|e| enrollment_refusal(&name_source_flag(e, source_flag), &choice))?;
 
-    // Both decisions require a valid summary. Approval rules present it
-    // during the passkey ceremony, whose store closes before recorder use.
+    // Policy authority needs a valid summary too: an envelope that cannot be
+    // shown is not signed.
     let contract = operation_payment_context(operation);
     let summary = ProtectedWriteSummary::from_envelope(
         unsigned_xdr,
@@ -534,9 +464,6 @@ where
     .await
     .map_err(|r| render_authority_refusal(verb, r))?;
 
-    // A canonical record signs an envelope rebuilt after the confirmation,
-    // so a slow consent leaves no stale sequence, fee, deadline or oracle
-    // observation; the confirmation covered the stored intent.
     let canonical = match rebuild {
         Some(inputs) => preparation_intent(operation, profile, &policy.verified)
             .map_err(|e| refused(context, PipelineStep::Resolver, &e, verb, None))?
@@ -558,8 +485,8 @@ where
                 witness_inputs: inputs.witness_inputs.clone(),
                 thresholds: inputs.thresholds,
                 tool,
-                // A successor also stays inside the record's execution window,
-                // which the first attempt's authority set.
+                // A later attempt must also stay inside the execution window
+                // that the first attempt's authority set.
                 authority_end_ms: match &authority {
                     stellar_agent_network::checked::authority::ProtectedAuthority::Approval(
                         approval,
@@ -577,9 +504,7 @@ where
             (Some(rebuilt), report)
         }
         None => {
-            // Envelope execution acquires a fresh post-consent readiness report
-            // before consent drain, mint, or attempt begin; never reuse the
-            // pre-consent report across a potentially slow ceremony.
+            // The report from before the ceremony can be too old by now.
             let report = stellar_agent_network::operational::operational_check(
                 client,
                 stellar_agent_network::operational::readiness_deadline(),
@@ -660,11 +585,9 @@ where
             None,
         )
     };
-    // The attempt commits `Sending` with its authorization before any
-    // signature, so a crash from here on never reads as a run that signed
-    // nothing. A canonical record's mint, approval consumption and attempt
-    // commit together, so a refused begin leaves no authorization to
-    // invalidate.
+    // A canonical record commits its mint, the use of the approval and the
+    // attempt together. A refused begin therefore leaves nothing to
+    // invalidate. An envelope record mints first.
     let auth = match &canonical {
         Some((handle, _)) => {
             let pending = resolve_canonical_tx_sign(request)
@@ -710,12 +633,10 @@ where
             return Err(envelope);
         }
     };
-    // The oracle bound read runs before the claim and the Ledger opening, which
-    // can both still refuse, and reuses the post-consent readiness report (from
-    // the canonical rebuild or the fresh envelope post-consent check), so the
-    // primary sees no added request. Its deadline leaves the authorization most
-    // of its lifetime. A failed or late oracle read stores no oracle bound and
-    // changes no outcome.
+    // Read before the claim and before the Ledger opens, since both can still
+    // refuse. The report from after the consent serves again, so the primary
+    // gets no extra request. A failed or late read stores no bound and changes
+    // no outcome.
     let observation = stellar_agent_network::policy_state::submission_observation(
         oracle.as_ref(),
         &post_consent_report,
@@ -779,28 +700,22 @@ fn emit_observation_guidance(resolved: &ResolvedProfileName, tx_hash: &str) {
     let _ = writeln!(std::io::stderr(), "{line}");
 }
 
-/// Returns `context` with the test route map of this thread, when a test set
-/// one; production keeps every client on the profile's endpoints.
+// The functions below are seams for tests. A production build does nothing in
+// them, so no test route can change an endpoint.
 #[cfg(not(test))]
 fn apply_test_routes<C: CheckedChain>(context: CheckedWriteContext<C>) -> CheckedWriteContext<C> {
     context
 }
 
-/// Hands the bound recorder to the test seam; production does nothing.
 #[cfg(not(test))]
 fn record_bound_recorder(_recorder: &crate::commands::submission_record::StageMarkedRecorder<'_>) {}
 
-/// Hands the signer kind the verb passes to the submit call to the test
-/// seam; production does nothing.
 #[cfg(not(test))]
 fn record_submission_kind(_kind: stellar_agent_network::SubmissionSignerKind) {}
 
-/// Records primary-observation guidance emitted on stderr for the test seam;
-/// production does nothing beyond printing the line.
 #[cfg(not(test))]
 fn record_observation_guidance(_line: &str) {}
 
-/// The production hook leaves consent delivery unchanged.
 #[cfg(not(test))]
 mod consent_test {
     pub(super) fn run(_profile: &super::Profile, _name: &str, _witness: &super::ApprovalWitness) {}

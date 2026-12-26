@@ -1,4 +1,4 @@
-//! Sponsored transaction credential construction.
+//! Encodes the credential that pays a charge.
 
 use std::fmt;
 
@@ -18,18 +18,19 @@ use crate::{
     limits::{MAX_CREDENTIAL_BYTES, MAX_ENCODED_XDR_BYTES, MAX_XDR_BYTES},
 };
 
-/// Transport-ready credential returned to a trusted host.
+/// The credential for the payee. Whoever holds it can have the transfer
+/// executed until it expires, so never log it.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "transport", rename_all = "snake_case")]
 pub enum CredentialOutput {
-    /// HTTP `Authorization` field value, excluding the field name.
+    /// For the HTTP transport.
     Http {
-        /// Value beginning with the `Payment` authentication scheme.
+        /// The value of the `Authorization` header, starting with `Payment`.
         authorization: String,
     },
-    /// Native MCP credential object for `org.paymentauth/credential`.
+    /// For the MCP transport.
     Mcp {
-        /// Complete native credential object.
+        /// The object for the metadata key `org.paymentauth/credential`.
         credential: Value,
     },
 }
@@ -57,17 +58,17 @@ struct TransactionPayload<'a> {
     transaction: &'a str,
 }
 
-/// Builds the one-shot transport credential for a signed sponsored transaction.
+/// Encodes a signed transaction as the credential for the challenge.
 ///
-/// `payer` must be the classic account that signed the Soroban authorization
-/// entry. `transaction_xdr` is the base64 Stellar transaction envelope; this
-/// function validates its encoding and bounded decoded size but transaction
-/// semantics must already have been inspected by the sponsored orchestrator.
+/// It checks only the encoding and the size of `transaction_xdr`. The caller
+/// must have checked that the transaction pays exactly this challenge, and that
+/// `payer` signed its authorization entry.
 ///
 /// # Errors
 ///
-/// Returns a stable credential or challenge error for an invalid payer, XDR,
-/// serialization failure, or size violation.
+/// Returns `mpp.credential_too_large` when a size limit is exceeded, and
+/// `mpp.challenge_invalid` when `payer` is not a G-strkey or the encoding
+/// fails.
 pub fn build_credential(
     selected: &SelectedChallenge,
     payer: &str,

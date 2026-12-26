@@ -1,54 +1,45 @@
-//! The single-use enrollment code of a signed-origin enrollment.
+//! The single-use enrollment code of a signed-origin ceremony.
 //!
-//! A signed-origin enrollment page is reachable by anyone who can reach the
-//! listener, so the browser first proves that its operator reads the
-//! terminal. The terminal shows eight decimal digits drawn from the OS random
-//! source. The page posts them once to `POST /enroll/code`, and a match opens
-//! the enrollment session.
+//! Anyone who can reach the listener can open its page. The code proves that the
+//! person at the browser also reads the terminal.
 //!
-//! The code lives `min(600 seconds, ceremony timeout)` on the session clock
-//! and admits five attempts. Four wrong codes followed by the right one
-//! succeed. After five wrong codes the sixth attempt exhausts the code,
-//! right or wrong, and ends the ceremony. Expiry ends it as well. A code
-//! that opens a session never matches again.
+//! Five attempts at eight random digits leave a guesser at most 5 chances in
+//! 100,000,000 per ceremony.
 
 use std::time::{Duration, Instant};
 
 use rand_core::{OsRng, RngCore as _};
 use subtle::ConstantTimeEq as _;
 
-/// The number of decimal digits of an enrollment code.
 pub(super) const CODE_DIGITS: usize = 8;
 
-/// The longest lifetime of an enrollment code.
+/// Longest life of a code; a shorter ceremony timeout shortens it.
 const CODE_LIFETIME_MAX: Duration = Duration::from_secs(600);
 
-/// The number of wrong codes an enrollment code tolerates. The attempt
-/// after the last tolerated wrong code exhausts it.
+/// Wrong codes that are tolerated. The attempt after the last one ends the
+/// ceremony, even with the right code.
 const CODE_ATTEMPTS: u32 = 5;
 
-/// The lifetime of the code of a ceremony with `timeout`.
 #[must_use]
 pub(super) fn code_lifetime(timeout: Duration) -> Duration {
     timeout.min(CODE_LIFETIME_MAX)
 }
 
-/// The answer to one submitted code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CodeAttempt {
-    /// The code matches; it is now spent.
+    /// The code matched and is now spent.
     Accepted,
-    /// The code does not match, or the code is already spent.
+    /// The code did not match, or it is already spent.
     Refused,
-    /// The attempt limit is reached; the ceremony ends.
+    /// The attempt limit is reached and the ceremony ends.
     Exhausted,
-    /// The code's lifetime is over; the ceremony ends.
+    /// The code expired and the ceremony ends.
     Expired,
 }
 
-/// One enrollment code and its attempt count.
+/// One enrollment code and its count of wrong attempts.
 ///
-/// `Debug` redacts the digits, so no log line or debug output carries them.
+/// `Debug` hides the digits, so no log line carries them.
 pub(super) struct EnrollmentCode {
     digits: [u8; CODE_DIGITS],
     expires_at: Instant,
@@ -57,8 +48,6 @@ pub(super) struct EnrollmentCode {
 }
 
 impl EnrollmentCode {
-    /// A fresh code from the OS random source, valid from `now` for
-    /// `lifetime`.
     pub(super) fn generate(now: Instant, lifetime: Duration) -> Self {
         let mut digits = [0u8; CODE_DIGITS];
         for digit in &mut digits {
@@ -67,7 +56,6 @@ impl EnrollmentCode {
         Self::from_digits(digits, now + lifetime)
     }
 
-    /// A code with the given ASCII digits and expiry.
     fn from_digits(digits: [u8; CODE_DIGITS], expires_at: Instant) -> Self {
         Self {
             digits,
@@ -77,12 +65,10 @@ impl EnrollmentCode {
         }
     }
 
-    /// The digits, for the terminal.
     pub(super) fn digits(&self) -> &str {
         std::str::from_utf8(&self.digits).unwrap_or_default()
     }
 
-    /// When the code expires.
     pub(super) fn expires_at(&self) -> Instant {
         self.expires_at
     }
@@ -93,10 +79,11 @@ impl EnrollmentCode {
         self.spent
     }
 
-    /// Answers `submitted` at `now`.
+    /// Checks `submitted` at `now`: the expiry first, then the attempt limit,
+    /// then the digits in constant time.
     ///
-    /// Expiry comes first, then the attempt limit, then the comparison,
-    /// which runs in constant time over the eight digits.
+    /// A malformed value counts as a wrong code. An attempt after the code was
+    /// spent does not count.
     pub(super) fn attempt(&mut self, submitted: &str, now: Instant) -> CodeAttempt {
         if now >= self.expires_at {
             return CodeAttempt::Expired;
@@ -124,12 +111,13 @@ impl std::fmt::Debug for EnrollmentCode {
     }
 }
 
-/// One decimal digit, uniform by rejection sampling over OS random bytes.
+/// One uniform decimal digit.
 fn uniform_digit() -> u8 {
     loop {
         let mut byte = [0u8; 1];
         OsRng.fill_bytes(&mut byte);
-        // 250 is the largest multiple of 10 that fits a byte.
+        // A byte of 250 or more is drawn again, because 256 is no multiple of 10
+        // and `%` would favor low digits.
         if byte[0] < 250 {
             return byte[0] % 10;
         }

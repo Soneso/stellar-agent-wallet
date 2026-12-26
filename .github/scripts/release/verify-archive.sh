@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Executes the two binaries from the exact archive that will be distributed.
 # Before anything runs, both names must be regular files with one link each,
-# not symbolic links, and must hold equal bytes. The name, version, and marker check runs
-# under each name.
+# not symbolic links, and must hold equal bytes. The name, version, and marker
+# check runs under each name.
 #
 # Usage: verify-archive.sh <archive-dir> <version> <target> <on|off>
 set -euo pipefail

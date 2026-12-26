@@ -1,39 +1,9 @@
-//! `stellar-agent approve gc`: garbage-collect expired pending approvals.
+//! `approve gc`: removes pending approvals that can no longer be used.
 //!
-//! Opens the pending-approvals store for the specified (or default) profile
-//! and collects expired pending, attested and rejected payloads without evidence.
-//! Consumed tombstones require independent durable evidence, also after expiry.
-//! With `--include-consumed` it also collects proven consumption before expiry.
-//! Each payload counts once.
-//!
-//! Receipts, protected spent records and payment authorization state retain
-//! replay protection independently of the pending file. On standard testnet,
-//! the protected time floor at or past the expiry of a consumed x402 payment,
-//! rule, payment or trustline approval is evidence only when authenticated
-//! inspection finds no retained protected origin or entry evidence.
-//! Consumed tombstones without such evidence remain.
-//!
-//! # Output (JSON envelope)
-//!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "evicted_count": 3
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! # Exit codes
-//!
-//! - `0` on success (zero or more entries evicted).
-//! - `1` when the store cannot be opened (I/O error, locked, no approval dir).
-//!
-//! Part of the wallet-owned approval spine: `approve gc` subcommand.
+//! An expired entry goes without further proof when nobody used it. A consumed entry goes only when
+//! something outside the pending file proves its use, also after its expiry. Otherwise a restored
+//! copy of the file could spend the approval again. See [`add_protected_evidence`] for the accepted
+//! proof.
 
 use clap::Args;
 use serde::Serialize;
@@ -45,7 +15,6 @@ use super::common::{approval_now_unix_ms, open_profile_store, store_profile_name
 use crate::common::help;
 use crate::common::{render, resolve_profile_name};
 
-/// Arguments for `stellar-agent approve gc`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct GcArgs {
@@ -57,27 +26,14 @@ pub(super) struct GcArgs {
     pub include_consumed: bool,
 }
 
-/// Success payload for the `approve gc` JSON envelope.
 #[derive(Debug, Serialize)]
 struct GcData {
-    /// Saved profile for which GC was performed; absent when the name
-    /// resolves to no saved profile.
+    /// Absent when no profile of that name is stored.
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
-    /// Number of collected payloads; consumed tombstones require evidence:
-    /// expired ones, and with `--include-consumed` also consumed ones, each once.
     evicted_count: usize,
 }
 
-/// Runs `stellar-agent approve gc`.
-///
-/// Collects expired pending, attested and rejected payloads without evidence, and
-/// consumed payloads with that evidence when `include_consumed` is set.
-/// Returns `0` on success, `1` if the store cannot be opened.
-///
-/// # Panics
-///
-/// Never panics.
 pub(super) async fn run(args: GcArgs) -> i32 {
     let opened = store_profile_name(args.profile.as_deref()).and_then(|profile_name| {
         let store = open_profile_store(&profile_name)?;
@@ -91,7 +47,7 @@ pub(super) async fn run(args: GcArgs) -> i32 {
         }
     };
 
-    // Independent evidence decides which consumed tombstones may go.
+    // Before the collection, which keeps every consumed entry that has no evidence.
     add_protected_evidence(&mut store, &profile_name);
     let collected = if args.include_consumed {
         store.gc_expired_and_consumed(now_ms)
@@ -117,7 +73,13 @@ pub(super) async fn run(args: GcArgs) -> i32 {
     0
 }
 
-/// Reads independent evidence. Unavailable evidence retains its payloads.
+/// Tells `store` which consumed entries may go.
+///
+/// Accepted are the protected spent record, a consumed durable approval, and an authorized MPP
+/// payment. On standard testnet the protected time floor counts too, see [`floor_refuses_replay`],
+/// but only when the durable records can be read and nothing shows a protected origin.
+///
+/// Evidence that cannot be read keeps its entries. No error is reported.
 fn add_protected_evidence(
     store: &mut stellar_agent_core::approval::PendingApprovalStore,
     name: &str,
@@ -185,10 +147,10 @@ fn add_protected_evidence(
     allow_completed_authorizations(store, &durable.unwrap_or_default(), &mpp_nonces);
 }
 
-/// Whether `entry` is a consumed tombstone whose payload every standard-testnet
-/// consumer refuses: its kind is one whose consumers refuse an expiry at or
-/// below the protected time floor, and its expiry lies there. The floor never
-/// moves back, so a restored copy of the payload stays refused.
+/// Whether the protected time floor alone refuses a second use of the consumed `entry`.
+///
+/// The consumers of these kinds refuse an expiry at or below the floor. The floor never moves back,
+/// so a restored copy of the entry stays refused.
 fn floor_refuses_replay(
     entry: &stellar_agent_core::approval::PendingApproval,
     spent: &stellar_agent_core::approval::SpentSet,
@@ -225,10 +187,6 @@ fn allow_completed_authorizations(
                 .is_some_and(|status| status.allows_approval_collection())
     });
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

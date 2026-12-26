@@ -1,4 +1,6 @@
-//! Testnet-only sponsored MPP charge CLI.
+//! `stellar-agent mpp`: authorizes sponsored MPP payments and records what became of them.
+//!
+//! Every command requires a testnet profile. `charge authorize` also refuses a protected one.
 
 use std::{
     io,
@@ -57,23 +59,20 @@ use crate::common::resolve_profile_name;
 const MAX_INPUT_BYTES: u64 = 128 * 1024;
 /// Upper bound on a prune reason. The help of `--reason-stdin` names this limit.
 const MAX_REASON_BYTES: u64 = 4 * 1024;
-/// Upper bound on the settlement reference input: a Stellar transaction hash
-/// is 64 hex characters, and the bound leaves room for the surrounding
-/// whitespace the command trims. The help of `--reference-stdin` names this
-/// limit.
+// The help of `--reference-stdin` names this limit.
+/// A transaction hash has 64 hex characters. The rest leaves room for whitespace, which the command
+/// trims.
 const MAX_REFERENCE_BYTES: u64 = 128;
 
-// The command names that `render_wallet_error` takes.
+// For [`render_wallet_error`].
 const AUTHORIZE: &str = "mpp charge authorize";
 const STATUS: &str = "mpp authorization status";
 const RECORD_RECEIPT: &str = "mpp receipt record";
 const RECONCILE: &str = "mpp settlement reconcile";
 const PRUNE: &str = "mpp state prune";
 
-/// MPP command group.
 #[derive(Debug, Args)]
 pub(crate) struct MppArgs {
-    /// MPP operation family.
     #[command(subcommand)]
     command: MppCommand,
 }
@@ -124,7 +123,6 @@ enum MppChargeCommand {
     Authorize(MppAuthorizeArgs),
 }
 
-/// Arguments for `mpp charge authorize`.
 #[derive(Debug, Args)]
 #[command(group(
     ArgGroup::new("authorization_source")
@@ -298,7 +296,6 @@ struct MppPruneArgs {
     reason_file: Option<PathBuf>,
 }
 
-/// Dispatches the MPP command group.
 pub(crate) async fn run(args: MppArgs) -> i32 {
     match args.command {
         MppCommand::Charge(group) => match group.command {
@@ -348,8 +345,7 @@ async fn authorize(args: MppAuthorizeArgs) -> i32 {
             stellar_agent_core::audit_log::BindingCheck::Enforce,
         ) {
             Ok(Some(state)) => state,
-            // A profile with no MPP state holds no authorization under any
-            // approval, which is the same answer as a store that holds none.
+            // The same answer as for a store without this approval.
             Ok(None) => return render_error(&absent_state_approval_lookup_error(approval_id)),
             Err(error) => return render_error(&error),
         };
@@ -359,8 +355,8 @@ async fn authorize(args: MppAuthorizeArgs) -> i32 {
         };
         return commit_cli(&context, &profile_name, &profile, &state, &record).await;
     }
-    // First-use key material is created only after validation, a successful
-    // simulation, and the prepare and commit rules.
+    // A new store and its key are created only after the input, the simulation and the policy
+    // passed.
     prepare_and_authorize_without_state(&context, &args, &profile_name, &profile, now_ms).await
 }
 
@@ -470,11 +466,9 @@ async fn prepare_and_authorize_without_state(
 
 /// Commits `record` and prints its credential.
 ///
-/// The checks use the time after the observation of open submissions, which
-/// waits for the network. The commit reads the clock again right before it
-/// starts, because a key store call before it can wait for a person. An older
-/// time would let an expired approval pass and the signature outlive the
-/// challenge.
+/// The clock is read again after each wait: after the network answered about open submissions, and
+/// right before the commit, because the keyring can wait for a person. An older time would let an
+/// expired approval pass and the signature outlive the challenge.
 async fn commit_cli(
     context: &NetworkContext,
     profile_name: &str,
@@ -535,15 +529,14 @@ async fn commit_cli(
     ) {
         return render_error(&error);
     }
-    // The approval has been read. Acquiring the keyed writer drains the audit
-    // outbox at open, so a consent row `stellar-agent approve` queued for this
-    // charge is in the log before the signing key loads, unless the drain
-    // defers the batch. Fail closed: a refused drain stops the signing.
+    // After the approval was read. Opening the keyed writer also drains the outbox. The consent row
+    // that `approve` queued for this charge is then in the log before the key signs, unless the
+    // drain defers it. A refused drain stops the signing.
     if let Err(error) = drain_consent_rows_before_signing(profile, profile_name) {
         return render_wallet_error(AUTHORIZE, &error);
     }
-    // The identity record must serve this profile before the lazy handle can
-    // read the seed at the signing call. MPP runs on testnet only.
+    // The signer reads the seed only when it signs. So the enrolled identity is checked first, or a
+    // seed of another profile could sign.
     if let Err(error) =
         stellar_agent_network::keyring::read_and_check_signer_binding(profile_name, profile, None)
     {
@@ -615,8 +608,7 @@ fn status(args: &MppStatusArgs) -> i32 {
         stellar_agent_core::audit_log::BindingCheck::Enforce,
     ) {
         Ok(Some(state)) => state,
-        // A profile that has never prepared a charge holds no authorization
-        // under any identifier, the store's own answer for an unknown one.
+        // The same answer as for an unknown id in an existing store.
         Ok(None) => return render_error(&absent_state_lookup_error(&args.authorization_id)),
         Err(error) => return render_error(&error),
     };
@@ -828,10 +820,8 @@ fn prune(args: &MppPruneArgs) -> i32 {
     ) {
         return render_wallet_error(PRUNE, &error);
     }
-    // The maintenance request is recorded before the outcome is known, so the
-    // audit trail carries the operator's reason whether or not there was
-    // anything to prune. A profile with no MPP state prunes nothing, which is
-    // the same result as pruning a store holding no removable record.
+    // The request is in the log before the prune starts, so the reason is recorded even when there
+    // is nothing to prune or the prune fails.
     let pruned = match state {
         Some(state) => match state.prune((now_ms / 1_000).cast_signed()) {
             Ok(pruned) => pruned,
@@ -900,16 +890,10 @@ fn policy_descriptor(context: &NetworkContext, tool_name: &'static str) -> ToolD
     descriptor
 }
 
-/// Why MPP could not obtain a usable profile.
-///
-/// A failure of the profile step is about the operator's configuration and not
-/// about MPP state, so it keeps its own cause instead of
-/// `MppError::state_unavailable()`. A profile file that is a copy of another
-/// profile needs another remedy than an MPP store that cannot be used.
+/// Why there is no usable profile. This stays separate from `mpp.state_unavailable`, because the
+/// operator must fix the profile and not the MPP state.
 enum MppProfileError {
-    /// The profile could not be loaded, or names a different profile.
     Access(ProfileAccessError),
-    /// The profile loaded but does not target testnet.
     Network(MppError),
 }
 
@@ -929,11 +913,8 @@ fn testnet_context(profile: &Profile) -> Result<NetworkContext, MppProfileError>
     Ok(context)
 }
 
-/// Renders an [`MppProfileError`] and returns the CLI exit code.
-///
-/// The access arm keeps the profile subsystem's own wire code (including
-/// `profile.name_mismatch`), so an agent can tell a mistyped or copied profile
-/// apart from an MPP state failure.
+/// Prints the refusal and returns the exit code. A failed load keeps its profile code, such as
+/// `profile.name_mismatch`.
 fn render_profile_error(error: &MppProfileError) -> i32 {
     match error {
         MppProfileError::Access(e) => {
@@ -955,11 +936,8 @@ fn read_authorize_input(args: &MppAuthorizeArgs) -> Result<ChallengeInput, MppEr
     })
 }
 
-/// Reads the input source the parser selected: `file` when given, and
-/// otherwise stdin.
-///
-/// Each input's required argument group admits exactly one of its stdin flag
-/// and its file flag, so an absent file means the stdin flag was given.
+/// Reads `file`, or stdin without one. The argument group admits exactly one source, so a missing
+/// file means that the stdin flag was given.
 fn read_selected_input(file: Option<&Path>, limit: u64) -> Result<Vec<u8>, MppError> {
     match file {
         Some(path) => bounded_input(read_regular_file(path, FinalLink::Refuse, limit)),
@@ -967,9 +945,6 @@ fn read_selected_input(file: Option<&Path>, limit: u64) -> Result<Vec<u8>, MppEr
     }
 }
 
-/// Names the MPP refusals of a bounded read: a longer input is
-/// `mpp.input_too_large`, and an input that cannot be read is
-/// `mpp.input_unreadable`.
 fn bounded_input<E>(read: Result<Option<Vec<u8>>, E>) -> Result<Vec<u8>, MppError> {
     read.map_err(|_| MppError::input_unreadable())?
         .ok_or_else(MppError::input_too_large)
@@ -980,13 +955,11 @@ fn render_error(error: &MppError) -> i32 {
     1
 }
 
-/// Loads the attestation key the MPP approval check verifies against.
+/// Loads the key that authenticates approvals.
 ///
-/// A coordinate that names a policy pin, an owner key or the installation's
-/// key is refused before the read, and a key equal to the owner public key of
-/// `profile` selected as `profile_name` after decoding. The caller renders
-/// every failure as the uniform approval refusal, so these refusals are logged
-/// here with their code.
+/// Its keyring place must not be reserved for another key. The key must not be the owner's public
+/// key, which is no secret: anyone could then forge an approval. The caller reports every failure
+/// as the same approval refusal, so these refusals are logged here with their code.
 fn load_mpp_attestation_key(
     profile: &stellar_agent_core::profile::schema::Profile,
     profile_name: &str,
@@ -1015,9 +988,7 @@ fn load_mpp_attestation_key(
     Ok(key)
 }
 
-/// Renders policy, audit, clock, key store and argument refusals with their
-/// wallet code and diagnostic. A policy refusal starts with the name of
-/// `command`.
+/// Prints a refusal with its wallet code. A policy refusal starts with the name of `command`.
 fn render_wallet_error(command: &str, error: &WalletError) -> i32 {
     render_json(&crate::commands::submission_record::error_envelope(
         error, "", command,
@@ -1037,17 +1008,6 @@ const fn reconciliation_error() -> MppError {
 }
 
 impl MppArgs {
-    /// The profile name this invocation operates on, as the selected subcommand
-    /// resolves it.
-    ///
-    /// `None` means the subcommand supplied no name, so
-    /// [`resolve_profile_name`] falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
-    /// subcommand itself performs. The startup advisory consumes this so it scans
-    /// the audit log of the profile the command uses.
-    ///
-    /// `mpp state prune` takes a required `--profile`, so its arm is always
-    /// `Some`.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.command {
             MppCommand::Charge(g) => match &g.command {

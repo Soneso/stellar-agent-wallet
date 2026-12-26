@@ -1,9 +1,8 @@
-//! FIFO fixtures for the readers of files another process can plant.
+//! FIFOs at paths that the wallet reads, for tests that a reader never waits.
 //!
-//! An open of a FIFO waits for a writer, so a FIFO at a path the wallet reads
-//! must never stall the reader. Creating one runs `mkfifo`.
+//! Opening a FIFO to read waits for a writer. A process that can plant one there
+//! could therefore stall the wallet.
 
-// A fixture that cannot be planted or released fails the test that uses it.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::fs::OpenOptions;
@@ -13,15 +12,15 @@ use std::path::Path;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
-/// The time [`run_without_waiting`] gives a call. A call that does not wait
-/// returns within milliseconds; the rest is for a loaded test host.
+/// The time limit of [`run_without_waiting`]. A call that does not wait needs
+/// milliseconds; the rest is for a loaded host.
 const READ_LIMIT: Duration = Duration::from_secs(5);
 
-/// Creates a FIFO at `path`.
+/// Creates a FIFO at `path` with the program `mkfifo`.
 ///
 /// # Panics
 ///
-/// When `mkfifo` cannot run or fails.
+/// Panics when `mkfifo` cannot run or fails.
 pub fn make_fifo(path: &Path) {
     let status = std::process::Command::new("mkfifo")
         .arg(path)
@@ -34,23 +33,20 @@ pub fn make_fifo(path: &Path) {
     );
 }
 
-/// Opens the FIFO at `path` for writing without waiting and closes it again,
-/// which releases a reader blocked opening or reading it.
-///
-/// With no reader the nonblocking open fails with `ENXIO`, which is ignored:
-/// there is nothing to release. The call never blocks.
+/// Releases a reader that waits at the FIFO at `path`. Without a reader, it does
+/// nothing. It never waits.
 ///
 /// # Panics
 ///
-/// When the open fails for another reason.
+/// Panics when the FIFO cannot be opened for another reason, such as a missing
+/// file.
 pub fn release_fifo(path: &Path) {
     if let Err(e) = try_release_fifo(path) {
         panic!("releasing the FIFO at {} failed: {e}", path.display());
     }
 }
 
-/// Does the work of [`release_fifo`] and returns the failure of the open, for
-/// a caller that has a failure of its own to report.
+/// [`release_fifo`] for a caller that has a failure of its own to report.
 fn try_release_fifo(path: &Path) -> io::Result<()> {
     match OpenOptions::new()
         .write(true)
@@ -63,12 +59,12 @@ fn try_release_fifo(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Creates a FIFO at `path`, runs `read` on another thread, and returns what
-/// it returned.
+/// Creates a FIFO at `path` and returns the result of `read`, as
+/// [`run_without_waiting`] does.
 ///
 /// # Panics
 ///
-/// When `read` waits for a writer, or panics itself.
+/// Panics as [`make_fifo`] and [`run_without_waiting`] do.
 pub fn read_planted_fifo<T: Send + 'static>(
     path: &Path,
     read: impl FnOnce() -> T + Send + 'static,
@@ -77,14 +73,17 @@ pub fn read_planted_fifo<T: Send + 'static>(
     run_without_waiting(path, read)
 }
 
-/// Runs `call` on another thread and returns what it returned.
+/// Runs `call` on another thread, returns its result, and fails if it takes
+/// longer than five seconds.
 ///
-/// For a test that plants something other than a FIFO at `path`, or plants it
-/// only while `call` runs; [`read_planted_fifo`] serves the others.
+/// Use it when the test plants the FIFO at `path` itself, for example while
+/// `call` runs. [`read_planted_fifo`] serves the other cases.
 ///
 /// # Panics
 ///
-/// When `call` waits for a writer of a FIFO at `path`, or panics itself.
+/// Panics when `call` panics, and after five seconds. The message then blames the
+/// FIFO, whatever `call` was doing, and adds the error when the FIFO cannot be
+/// released. The thread of `call` is not joined in that case.
 pub fn run_without_waiting<T: Send + 'static>(
     path: &Path,
     call: impl FnOnce() -> T + Send + 'static,
@@ -92,7 +91,6 @@ pub fn run_without_waiting<T: Send + 'static>(
     run_within(READ_LIMIT, path, call)
 }
 
-/// Does the work of [`run_without_waiting`] with `limit` as the time for `call`.
 fn run_within<T: Send + 'static>(
     limit: Duration,
     path: &Path,
@@ -107,7 +105,7 @@ fn run_within<T: Send + 'static>(
             caller.join().unwrap();
             result
         }
-        // The thread dropped its sender without sending: it panicked.
+        // The sender dropped without a result, so `call` panicked.
         Err(RecvTimeoutError::Disconnected) => match caller.join() {
             Err(panic) => std::panic::resume_unwind(panic),
             Ok(()) => panic!("the call ended without reporting"),
@@ -130,7 +128,6 @@ mod tests {
     use super::*;
     use crate::tests::panic_message;
 
-    /// The message of a call that is still running when its limit ends.
     fn time_limit_message(path: &Path) -> String {
         let (release, released) = channel::<()>();
         let message = panic_message(|| {

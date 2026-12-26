@@ -1,16 +1,18 @@
-// Stellar Agent Wallet, remote-approval passkey enrollment helper page.
+// Page script of the remote approval server's passkey enrollment page.
 //
-// Same-origin, no build step. Served ungated at GET /static/enroll.js: like
-// the login ceremony, enrollment must run before any session exists. Runs
-// navigator.credentials.create() against THIS origin's rp_id (read from the
-// #enroll-data island; a browser accepts the page host or a registrable suffix
-// of it as rp_id, but this listener answers only at its configured host and
-// port, and that host is the rp_id) and displays the resulting credential
-// id, SEC1-uncompressed public key, and a best-effort seeded sign count for
-// manual entry into the loopback-only `approve operator enroll` CLI command.
-// The island also holds the profile name, already quoted as one shell word.
-// This page persists nothing: no route of the remote-approval server accepts
-// a new credential.
+// It creates a passkey for the rp_id of the #enroll-data island and shows the
+// credential ID, the public key, and a sign count. The operator passes them to
+// `approve operator enroll` on the wallet host. The page sends and stores
+// nothing: no route of the server accepts a new credential.
+//
+// The island also holds the profile name for that command, already quoted as
+// one shell word.
+//
+// The page needs no session, because enrollment comes before any session.
+//
+// A browser accepts the page host or a parent domain of it as rp_id. The
+// listener answers only at its configured host and port, and that host is the
+// rp_id.
 
 (function () {
   "use strict";
@@ -43,23 +45,20 @@
     }
   }
 
-  // Extracts the uncompressed SEC1 EC point (65 bytes: 0x04 || X || Y) from a
-  // P-256 SubjectPublicKeyInfo DER blob, as returned by
-  // PublicKeyCredential.response.getPublicKey(). A P-256 SPKI's ASN.1 header
-  // (the algorithm identifier for id-ecPublicKey + the prime256v1 OID) is
-  // fixed-length, so the raw point is always exactly the LAST 65 bytes.
+  // Returns the uncompressed SEC1 point (65 bytes: 0x04 || X || Y) of a P-256
+  // SubjectPublicKeyInfo DER blob, as getPublicKey() returns it. The ASN.1
+  // header of a P-256 key has a fixed length and the point follows it, so the
+  // point is the last 65 bytes.
   function sec1FromSpki(spkiBuf) {
     var bytes = new Uint8Array(spkiBuf);
     return bytes.slice(bytes.length - 65);
   }
 
-  // Extracts the 32-bit big-endian signature counter from authenticatorData
-  // bytes [33..37) (rp_id_hash (0..32) + flags (32) + counter (33..37)),
-  // the same offsets stellar-agent-approval-remote::verify reads at
-  // assertion time. Returns 0 ("counter unsupported", per WebAuthn Level 2)
-  // when the browser lacks getAuthenticatorData() rather than parsing the
-  // CBOR attestationObject client-side; the seed is best-effort by design
-  // (see OperatorApprovalCredential::sign_count rustdoc).
+  // Returns the signature counter, the big-endian 32-bit value at bytes 33 to
+  // 36 of the authenticator data, after the RP ID hash (32) and the flags (1).
+  // Returns 0, the value of an authenticator without a counter, when the
+  // browser lacks getAuthenticatorData(). The seed is best-effort by design;
+  // OperatorApprovalCredential::sign_count states the effect.
   function extractSignCount(response) {
     if (typeof response.getAuthenticatorData !== "function") {
       return 0;
@@ -77,9 +76,10 @@
     );
   }
 
-  // Sets the operator-visible status line and the page's ceremony state.
-  // `state` is one of "busy", "ok", "error"; the stylesheet turns it into the
-  // pill's colour and the brand mark's face. Writes are textContent only.
+  // Sets the status line and the page's ceremony state, one of "busy", "ok",
+  // and "error". The text goes in as textContent, never as markup. The
+  // stylesheet turns the state into the pill's color and the brand mark's
+  // face.
   function setStatus(text, state) {
     var el = document.getElementById("status");
     if (el) {

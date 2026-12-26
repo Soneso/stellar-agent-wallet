@@ -1,4 +1,12 @@
-//! Sponsored Stellar charge preparation and authorization construction.
+//! Prepares and signs a transfer whose fee the payee pays.
+//!
+//! The wallet signs only the authorization entry of one token transfer, never a
+//! transaction. The transaction has a placeholder as its source, and the payee's
+//! server puts in its own account.
+//!
+//! Before it returns the credential, the wallet simulates the transfer again
+//! with the signed entry. The configured RPC endpoint therefore sees a signed
+//! payment and must be trusted.
 
 use std::{fmt, time::Instant};
 
@@ -47,15 +55,17 @@ use crate::{
     },
 };
 
-/// RPC boundary used by the sponsored MPP flow.
+/// Simulates the transactions of a charge.
 #[async_trait]
 pub trait SponsoredRpc: Send + Sync {
-    /// Simulates a transaction envelope without submitting it.
+    /// Simulates a transaction without submitting it. The transaction of a commit
+    /// holds the signed authorization entry.
     ///
     /// # Errors
     ///
     /// Returns `network.rpc_credential_refused` when the endpoint refuses the
-    /// credential, and a bounded, redacted simulation error otherwise.
+    /// credential, and `mpp.simulation_failed` otherwise. The text holds nothing
+    /// from the endpoint.
     async fn simulate(
         &self,
         envelope: &TransactionEnvelope,
@@ -69,14 +79,14 @@ pub trait SponsoredRpc: Send + Sync {
     async fn latest_ledger(&self) -> Result<u32, MppError>;
 }
 
-/// Production [`SponsoredRpc`] backed by the wallet's Stellar RPC client.
+/// Simulates through the RPC endpoint of the profile.
 pub struct StellarSponsoredRpc {
     client: StellarRpcClient,
 }
 
 impl StellarSponsoredRpc {
-    /// Wraps `client`. The caller builds it from the wallet profile, so it
-    /// carries the profile's RPC credential.
+    /// Uses `client`, which the caller must build from the wallet profile, so that
+    /// it carries the profile's RPC credential.
     #[must_use]
     pub const fn new(client: StellarRpcClient) -> Self {
         Self { client }
@@ -104,8 +114,7 @@ impl SponsoredRpc for StellarSponsoredRpc {
     }
 }
 
-/// Prepared sponsored transaction artifact. It contains no signature and is
-/// intentionally redacted from `Debug`.
+/// A simulated charge without a signature.
 #[derive(Clone)]
 pub struct PreparedSponsoredCharge {
     selected: SelectedChallenge,
@@ -139,31 +148,32 @@ impl StoredPreparedCharge {
 }
 
 impl PreparedSponsoredCharge {
-    /// Returns the validated challenge and charge terms.
+    /// Returns the challenge that the charge pays.
     #[must_use]
     pub const fn selected(&self) -> &SelectedChallenge {
         &self.selected
     }
 
-    /// Returns the payer G-strkey.
+    /// Returns the G-strkey of the payer.
     #[must_use]
     pub fn payer(&self) -> &str {
         &self.payer
     }
 
-    /// Returns the prepared-artifact SHA-256 digest.
+    /// Returns the digest of the challenge, the payer, the call, the entry, the
+    /// ledger and the fee. An approval binds it.
     #[must_use]
     pub const fn artifact_hash(&self) -> &[u8; 32] {
         &self.artifact_hash
     }
 
-    /// Returns the ledger observed during initial simulation.
+    /// Returns the latest ledger that the simulation reported.
     #[must_use]
     pub const fn latest_ledger(&self) -> u32 {
         self.latest_ledger
     }
 
-    /// Returns the bounded total simulated transaction fee in stroops.
+    /// Returns the simulated fee in stroops, which the payee pays.
     #[must_use]
     pub const fn simulated_fee_stroops(&self) -> u32 {
         self.simulated_fee_stroops
@@ -194,9 +204,6 @@ impl PreparedSponsoredCharge {
             return Err(simulation_error());
         }
         stored.selected.context().validate()?;
-        // The stored artifact is HMAC-authenticated before it reaches this
-        // decode; the workspace bounded-decode convention still applies as
-        // defense-in-depth.
         let invoke: InvokeContractArgs = decode_bounded_xdr(&stored.invoke_xdr)?;
         let auth_entry: SorobanAuthorizationEntry = decode_bounded_xdr(&stored.auth_entry_xdr)?;
         let payer = payer_sc_address(&stored.payer)?;
@@ -236,16 +243,20 @@ impl fmt::Debug for PreparedSponsoredCharge {
     }
 }
 
-/// Simulates and validates an unsigned sponsored SEP-41 transfer.
+/// Simulates the unsigned transfer and checks the answer.
 ///
-/// This function has no signer parameter and therefore cannot request a
-/// signature. The caller supplies the already selected payer identity.
+/// It takes no signer, so it cannot sign. The simulation must return exactly one
+/// authorization entry: the payer's, unsigned, for this transfer and without a
+/// nested call.
 ///
 /// # Errors
 ///
-/// Returns a stable MPP error if the profile is not testnet, the payer or terms
-/// are invalid, simulation fails, or simulation does not return exactly the
-/// expected single payer authorization entry.
+/// - `mpp.network_forbidden` for a network other than testnet, before any
+///   request
+/// - `mpp.challenge_invalid` when `payer` is not a G-strkey
+/// - `network.rpc_credential_refused` when the endpoint refuses the credential
+/// - `mpp.simulation_failed` when the simulation fails otherwise or its answer
+///   breaks a check
 pub async fn prepare_sponsored(
     selected: SelectedChallenge,
     payer: &str,
@@ -315,20 +326,26 @@ pub async fn prepare_sponsored(
     })
 }
 
-/// Signs, re-simulates, locally inspects, and returns the one-shot sponsored
-/// MPP credential.
+/// Signs the charge, simulates it with the signed entry and returns the
+/// credential.
 ///
-/// The prepared artifact is consumed so a single in-process caller cannot
-/// accidentally commit it twice. Cross-process replay protection is provided
-/// by the authorization store at the service boundary.
-///
-/// The caller refuses a protected profile before this call.
+/// The caller must refuse a protected profile and claim the charge in the
+/// store first. This function does not see whether another process signed the
+/// same charge.
 ///
 /// # Errors
 ///
-/// Returns a stable MPP error on expiry, a failed read of the latest ledger,
-/// signer mismatch, signing failure, re-simulation failure or mutation, final
-/// envelope invariant failure, or credential construction failure.
+/// - `mpp.network_forbidden` for a network other than testnet
+/// - `mpp.challenge_expired` when too little time remains
+/// - `mpp.signing_failed` when the signer is not the payer or does not sign
+/// - `network.rpc_credential_refused` when the endpoint refuses the credential
+/// - `mpp.simulation_failed` when the read of the latest ledger, the second
+///   simulation or a check fails otherwise
+/// - `mpp.credential_too_large` or `mpp.challenge_invalid` when the credential
+///   cannot be encoded
+///
+/// After the signed entry may have left the wallet, the error names its
+/// expiration ledger.
 pub async fn commit_sponsored(
     prepared: PreparedSponsoredCharge,
     now_unix: i64,
@@ -359,9 +376,11 @@ pub(crate) struct LedgerRead {
     remaining_secs: i64,
 }
 
-/// Reads the ledger from which the signature of `prepared` counts its
-/// lifetime. A challenge that is too close to its expiry at `now_unix` refuses
-/// without a request, and one that becomes so during the read refuses after it.
+/// Reads the latest ledger, and how much of the challenge lifetime is left after
+/// the read.
+///
+/// A challenge that is too close to its expiry is refused, at `now_unix` without
+/// a request and otherwise after the read.
 ///
 /// # Errors
 ///
@@ -401,27 +420,21 @@ pub(crate) async fn latest_ledger_for_commit(
     })
 }
 
-/// Which side of the signed re-simulation send a [`commit_sponsored`] error
-/// came from.
-///
-/// The sign call is the first boundary and the send is the second. The
-/// `MppError` itself keeps its static code and message; the stage travels
-/// beside it.
+/// How far a commit got before it failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommitStage {
-    /// Before the sign call. The signing key was not used: the signer's
-    /// `public_key()` returns cached bytes.
+    /// Before the signing call. The secret key was not used.
     PreSigning,
-    /// From the sign call to just before the send. The key was used and the
-    /// signed entry has not left the wallet.
+    /// From the signing call until the second simulation is sent. The signed entry
+    /// is still in the wallet.
     Signing,
-    /// At or after the send, a transport error included. The signed entry
-    /// reached, or may have reached, the configured RPC.
+    /// The second simulation was sent, or sending it failed. The endpoint may have
+    /// the signed entry.
     Resimulation,
 }
 
 impl CommitStage {
-    /// The `failure_stage` label the withheld row records.
+    /// The value of `failure_stage` in the audit row.
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::PreSigning => "pre_signing",
@@ -430,23 +443,22 @@ impl CommitStage {
         }
     }
 
-    /// Whether the signing key had been used when the error arose.
+    /// Whether the secret key may have been used.
     pub(crate) fn key_access_began(self) -> bool {
         !matches!(self, Self::PreSigning)
     }
 }
 
-/// Tags an error with the stage it arose in.
 fn at(stage: CommitStage) -> impl FnOnce(MppError) -> (MppError, CommitStage) {
     move |error| (error, stage)
 }
 
-/// [`commit_sponsored`] after its ledger read, returning each error with the
-/// [`CommitStage`] it arose in.
+/// Does what [`commit_sponsored`] does after its ledger read, and tells how far a
+/// failed commit got.
 ///
-/// `read` comes from [`latest_ledger_for_commit`]. The signature counts its
-/// lifetime from this ledger, or from the ledger of the preparation when that
-/// one is later, because an endpoint can lag behind its own earlier answer.
+/// `read` comes from [`latest_ledger_for_commit`]. The lifetime of the signature
+/// counts from its ledger, or from the ledger of the preparation when that one is
+/// later. An endpoint can lag behind its own earlier answer.
 pub(crate) async fn commit_sponsored_staged(
     mut prepared: PreparedSponsoredCharge,
     read: LedgerRead,
@@ -456,7 +468,6 @@ pub(crate) async fn commit_sponsored_staged(
 ) -> Result<(CredentialOutput, stellar_agent_core::error::SignedRequest), (MppError, CommitStage)> {
     use CommitStage::{PreSigning, Resimulation, Signing};
 
-    // ── Before the sign call ─────────────────────────────────────────────────
     require_testnet(network_passphrase).map_err(at(PreSigning))?;
     let signer_key = signer
         .public_key()
@@ -491,7 +502,6 @@ pub(crate) async fn commit_sponsored_staged(
         .to_xdr_base64(Limits::none())
         .map_err(|_error| (MppError::signing_failed(), PreSigning))?;
 
-    // ── From the sign call to just before the send ───────────────────────────
     let signature =
         sign_soroban_auth_entry(&preimage_xdr, signer, &signer_key, network_passphrase, None)
             .await
@@ -531,9 +541,8 @@ pub(crate) async fn commit_sponsored_staged(
     )
     .map_err(at(Signing))?;
 
-    // ── At and after the send ────────────────────────────────────────────────
-    // Every error from here on, a transport error included, follows a request
-    // that carried the signed entry or may have.
+    // From here on, the endpoint may have the signed entry, also when the request
+    // fails.
     let mut request = stellar_agent_core::error::SignedRequest {
         ledger: Some(expiration_ledger),
         envelope_hash: None,
@@ -547,7 +556,6 @@ pub(crate) async fn commit_sponsored_staged(
     }
 }
 
-/// The send of the signed re-simulation and everything after it.
 async fn finish_after_send(
     prepared: PreparedSponsoredCharge,
     rpc: &(dyn SponsoredRpc + Send + Sync),
@@ -628,14 +636,13 @@ fn invoke_operation(
     }
 }
 
-// Stored artifacts expose base64 XDR fields; each decode applies the workspace
-// bounded limits.
+/// Decodes XDR of a stored charge within limits, although the store checked the
+/// record's HMAC before.
 fn decode_bounded_xdr<T: ReadXdr>(encoded: &str) -> Result<T, MppError> {
     T::from_xdr_base64(encoded, untrusted_decode_limits(encoded.len()))
         .map_err(|_error| simulation_error())
 }
 
-/// The checked fees and transaction data of either simulation.
 fn simulated_resources(
     response: &SimulateTransactionResponse,
 ) -> Result<SimulatedResources, MppError> {
@@ -662,6 +669,7 @@ fn validate_simulation_response(response: &SimulateTransactionResponse) -> Resul
     Ok(())
 }
 
+/// Requires that the second simulation returned the signed entry or none.
 fn validate_resimulation_auth(
     response: &SimulateTransactionResponse,
     expected: &[SorobanAuthorizationEntry],
@@ -676,6 +684,8 @@ fn validate_resimulation_auth(
     Ok(())
 }
 
+/// Requires the payer's unsigned entry for exactly this transfer. The approval
+/// and the policy know nothing of a nested call.
 fn validate_auth_entry(
     entry: &SorobanAuthorizationEntry,
     payer: &ScAddress,
@@ -695,6 +705,8 @@ fn validate_auth_entry(
     Ok(())
 }
 
+/// Checks that the transaction holds only the transfer, and has no memo and no
+/// signature.
 fn inspect_envelope(
     envelope: &TransactionEnvelope,
     invoke: &InvokeContractArgs,
@@ -773,6 +785,8 @@ pub(crate) fn update_length_prefixed(hash: &mut Sha256, value: &[u8]) {
     hash.update(value);
 }
 
+/// Builds the signature value of a classic account. The network requires the map
+/// keys in this order.
 fn account_signature_scval(key: &[u8; 32], signature: &[u8; 64]) -> Result<ScVal, MppError> {
     let public_key = ScMapEntry {
         key: symbol("public_key")?,
@@ -844,14 +858,13 @@ fn recipient_sc_address(value: &str) -> Result<ScAddress, MppError> {
     }
 }
 
-// Rounds DOWN so the signed authorization entry expires no later than the
-// challenge under the nominal ledger close time; the entry expiry is the
-// only wallet-imposed bound once the server rebuilds the outer transaction.
-// The minimum of one ledger keeps a usable window; the 30-second minimum
-// challenge lifetime guarantees at least six nominal ledgers remain.
-//
-// The endpoint supplies `latest_ledger`, so a sum past the ledger range
-// refuses rather than signing an entry that never expires.
+/// Computes the last ledger at which the signed entry is valid.
+///
+/// It rounds down to whole ledgers, with a minimum of one. After the payee has
+/// rebuilt the transaction, this is the only time limit that the wallet set.
+///
+/// An overflow is refused, because `latest_ledger` comes from the endpoint and a
+/// saturated value would never expire.
 fn compute_expiration_ledger(latest_ledger: u32, remaining_seconds: i64) -> Result<u32, MppError> {
     let seconds = u64::try_from(remaining_seconds).map_err(|_error| simulation_error())?;
     let ledgers = (seconds / u64::from(ESTIMATED_LEDGER_CLOSE_SECONDS)).max(1);

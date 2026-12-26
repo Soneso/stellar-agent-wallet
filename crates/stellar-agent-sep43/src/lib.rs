@@ -5,6 +5,9 @@
 //! caller, so no check at submission applies to it. They therefore refuse a
 //! mainnet or protected profile before they ask the signer for anything.
 //!
+//! This crate evaluates no policy. The caller has to do so before it asks for a
+//! signature.
+//!
 //! # Checked authorizations
 //!
 //! [`signing::sign_soroban_auth_entry_authorized`] signs for Testnet and Mainnet

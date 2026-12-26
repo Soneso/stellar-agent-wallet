@@ -1,24 +1,15 @@
-//! The one place the CLI turns a profile's `[served_pages]` block into the
-//! identity its HTTP listeners render.
+//! The identity that the served pages show.
 //!
-//! Every command that serves operator-facing pages (the approval inbox, the
-//! interactive operator enrollment, the credential enrollment and signed
-//! approval pages, the passkey registration and the protected-consent
-//! presence ceremony) resolves the identity here, so a profile that configures a name
-//! gets it on every surface and one that configures nothing gets neutral
-//! pages everywhere.
+//! Every command that serves pages takes it from [`page_identity_for`], so a configured name
+//! appears on all of them.
 
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_loopback_http::brand::PageIdentity;
 
-/// The identity `profile`'s served pages announce.
+/// The name and mark that the pages of `profile` show.
 ///
-/// A profile with no `[served_pages]` block, or one whose `display_name` is
-/// absent or empty, yields [`PageIdentity::neutral`]: a plain page title, no
-/// name, and no project mark. Absent configuration never falls back to the
-/// project's own identity: this wallet is a self-hosted runtime, and a
-/// third-party deployment must not serve the project's name and mark as if
-/// they were its own.
+/// Without configuration the pages are neutral. They never fall back to this project's name or mark,
+/// because another party can run this wallet and must not appear as the project.
 #[must_use]
 pub(crate) fn page_identity_for(profile: &Profile) -> PageIdentity {
     profile

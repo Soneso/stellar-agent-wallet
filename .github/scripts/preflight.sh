@@ -8,8 +8,9 @@
 #                 default is upstream/next, or origin/next when upstream/next
 #                 is missing or an ancestor of origin/next, or next when
 #                 neither exists.
-#   --full        Selects every gate, with workspace Cargo commands. The
-#                 doctest rows need --no-suites.
+#   --full        Selects every gate with workspace Cargo commands, except
+#                 the doctest rows, which need --no-suites. shellcheck-changed
+#                 needs a changed shell script.
 #   --quick       Selects nine checks with workspace commands, without a diff
 #                 or merge base. Cannot combine with --full or --base.
 #   --no-suites   Selects doctest and feature-on:doctest in place of test
@@ -42,9 +43,6 @@
 # Outside --quick, a docs path outside the surface scope adds no gates beyond
 # the three always gates. Directory scopes also apply to Markdown files. A path under interop/
 # adds no gate of its own; the interop harnesses run under --full.
-# select_for_path holds the triggers, and plan_surface_self_test the trigger
-# of the surface scope. Every trigger of workflow-invariants also selects the
-# self-test of check-workflow-invariants.py, through select_invariant_gates.
 # A gate that several triggers select runs once, at its registry position.
 #
 # Clippy, rustdoc, and tests select the owning packages and their direct
@@ -54,22 +52,19 @@
 # Unowned paths, including root manifests, the lockfile, the toolchain, and
 # deleted members, select workspace commands. Tests use the declared subset
 # of the offline features; clippy and rustdoc use every declared feature
-# except mainnet-write. Feature-on rows add mainnet-write only when a
-# selected package declares it. Off rows pass --no-default-features;
-# feature-on rows keep the default features. Doctest rows list only the
-# selected packages with a library target, a [lib] table or a src/lib.rs
-# without autolib = false, and take their features from those packages alone;
-# a selection without such a package selects no doctest row.
+# except default and mainnet-write. Feature-on rows add mainnet-write only
+# when a selected package declares it. Doctest rows list only the selected
+# packages with a library target.
 #
 # A selected gate whose tool or Python module is missing is unavailable: its
 # row names the requirement and an install hint, and the later gates still
 # run. A failing gate does not stop the later gates either.
 #
-# Exit codes: 0 when every selected gate ran and passed, and 1 when a gate
-# failed or was unavailable. Exit code 2 means a usage error, a missing
-# prerequisite, a base without a merge base, an unreadable workspace
-# manifest, or, without --full or --quick, a check-install-surface.py that Python cannot
-# load.
+# Exit codes: 0 when every selected gate ran and passed, or when --list printed
+# the selection, and 1 when a gate failed or was unavailable. Exit code 2 means
+# a usage error, a missing prerequisite, a base without a merge base, an
+# unreadable workspace manifest, or, without --full or --quick, a
+# check-install-surface.py that Python cannot load.
 #
 # Needs bash 3.2 or later, git, python3 3.11 or later (for tomllib), awk,
 # grep, sed, sort, uniq, and mktemp. The Python blocks use the standard
@@ -97,13 +92,10 @@ usage() {
   exit 2
 }
 
-# Prints the gate registry, one record per line with six tab-separated
-# fields: id, command, requirements, and the workflow, job, and step name of
-# the CI step the gate mirrors. Requirements are comma-separated and checked
-# in order. A "-" requirement means none, and a "-" CI step means the gate
-# mirrors none. test-preflight.sh checks every named step against the
-# workflows. The line order is the order of --list, of the run, and of the
-# table.
+# Prints the gate registry in run order, one record per line with six
+# tab-separated fields: id, command, comma-separated requirements, and the
+# workflow, job, and step name of the CI step the gate mirrors. A "-" means
+# none. test-preflight.sh checks every named step against the workflows.
 registry_records() {
   local FEATURES_EXCEPT_MAINNET_WRITE quoted_base
   # The resolved base enters a command that execute_gate evals, so it is
@@ -224,9 +216,7 @@ EOF
 }
 
 # Loads the id, command, and requirements of each registry record into
-# REG_ID, REG_CMD, and REG_REQ. A per-package run replaces the workspace
-# clippy, rustdoc, test, and doctest commands. The planner appends the operands of
-# the shellcheck-changed command.
+# REG_ID, REG_CMD, and REG_REQ.
 load_registry() {
   local id command requirements records
   records=$(registry_records) || die "cannot read workspace manifests"
@@ -497,9 +487,9 @@ select_invariant_gates() {
   select_gate self-test:test-check-workflow-invariants.py
 }
 
-# Selects the gates that a change to path $1 triggers. Records a Rust path in
-# $SCRATCH/rust for the package planner, and an existing shell script in
-# $SCRATCH/shell as an operand of the shellcheck-changed gate.
+# Selects the gates that a change to path $1 triggers, and records Rust paths
+# in $SCRATCH/rust and existing shell scripts in $SCRATCH/shell. Add each script
+# that a self-test sources, runs or copies to the trigger of that self-test.
 select_for_path() {
   local path=$1
   case "$path" in
@@ -643,11 +633,9 @@ PY
   fi
 }
 
-# Replaces clippy, rustdoc, test, and doctest commands with per-package
-# commands when every changed Rust path belongs to a workspace member, and
-# sets LIBRARY_DOCTESTS to 0 when no selected package has a library target.
-# Selects the production boundary proof and Friendbot tests when their
-# packages or the workspace apply.
+# Selects the Rust gates. Their commands name packages when every changed Rust
+# path belongs to a workspace member. LIBRARY_DOCTESTS becomes 0 when no
+# selected package has a library target.
 plan_rust_gates() {
   local clippy rustdoc command production_surface test_support on_clippy on_doc on_test doctest on_doctest
   # Any planner failure, an unexpected exception included, exits 2.
@@ -713,13 +701,11 @@ def owner(path):
     return names.get(max(containing, key=len)) if containing else None
 
 
-# The output has ten lines: clippy, rustdoc, and test commands; two
-# fixed-command test flags; feature-on clippy, rustdoc, and test commands;
-# then the doctest and feature-on doctest commands. The flags are 1 when
-# applicable, else 0, ordered as the production boundary proof and
-# test-support Friendbot tests. Empty command lines retain the workspace
-# commands; empty doctest lines after a test command mean that no selected
-# package has a library target.
+# The output has ten lines: clippy, rustdoc, and test commands; the flags of
+# the production boundary proof and the Friendbot tests; feature-on clippy,
+# rustdoc, and test commands; both doctest commands. An empty command line
+# retains the workspace command. Empty doctest lines after a test command mean
+# that no selected package has a library target.
 owners = []
 for path in changed:
     name = owner(path)
@@ -941,10 +927,8 @@ plan() {
 }
 
 # Applies test suite mode $1 to the positions in SELECTED. With --no-suites
-# (1), test and feature-on:test become their doctest rows, which need a
-# selected library target, and the Friendbot unit tests, the coverage runs,
-# and their floor checks leave the selection. Without it (0), the doctest rows
-# leave the selection, since both test rows already run the doctests.
+# (1), doctest rows replace the test rows, and the Friendbot and coverage rows
+# go. Without it (0), the doctest rows go, since the test rows run doctests.
 apply_suite_mode() {
   local position id kept=""
   for position in $SELECTED; do
@@ -1080,8 +1064,8 @@ missing_requirement() {
 }
 
 # Runs the gate at registry position $1 and returns its exit code. The
-# commands are registry literals or planner output that shlex.quote renders,
-# so eval runs them as written.
+# commands are registry literals, the base that %q quotes, or planner output
+# that shlex quotes, so eval runs them as written.
 execute_gate() {
   if [ "${REG_ID[$1]}" = shellcheck-changed ]; then
     "${SHELLCHECK_ARGV[@]}"

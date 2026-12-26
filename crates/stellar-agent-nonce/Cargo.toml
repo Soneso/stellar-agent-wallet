@@ -21,7 +21,6 @@ test-helpers = []
 [dependencies]
 stellar-agent-core = { workspace = true }
 stellar-agent-network = { workspace = true }
-# Direct keyring access for Entry::new / get_password / set_password.
 keyring-core = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
@@ -36,7 +35,6 @@ tracing = { workspace = true }
 stellar-agent-network = { path = "../stellar-agent-network", features = ["test-helpers"] }
 stellar-agent-test-support = { path = "../stellar-agent-test-support" }
 serial_test = { workspace = true }
-# The headless store whose held lock `load_key` reports.
 stellar-agent-headless-keyring = { path = "../stellar-agent-headless-keyring", features = ["test-helpers"] }
 tempfile = { workspace = true }
 stellar-agent-nonce = { path = ".", features = ["test-helpers"] }

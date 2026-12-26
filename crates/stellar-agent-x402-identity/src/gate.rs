@@ -1,75 +1,27 @@
-//! Counterparty-identity pre-payment gate for x402 Exact Stellar payments.
+//! Verifies the counterparty of an x402 payment before the payment is built.
 //!
-//! # What this module does
+//! # Steps
 //!
-//! Provides [`resolve_and_verify_counterparty`], the SEP-10 counterparty-identity
-//! gate that MUST run and succeed BEFORE any x402 payment is constructed.
+//! 1. Fetch `https://<home_domain>/.well-known/stellar.toml`.
+//! 2. Read `WEB_AUTH_ENDPOINT` and `SIGNING_KEY` from it.
+//! 3. Require that the endpoint's host is the home domain or a subdomain of it.
+//! 4. Sign in there with a new ephemeral key through SEP-10, and check that the
+//!    server's challenge is signed with `SIGNING_KEY`.
 //!
-//! The gate performs five steps in order:
+//! Step 3 stops a `stellar.toml` from sending the wallet's requests to a host
+//! outside the home domain that the operator named.
 //!
-//! 1. Fetch `https://<home_domain>/.well-known/stellar.toml` via
-//!    [`stellar_agent_network::counterparty::fetch::fetch_stellar_toml`], which
-//!    builds its own no-redirect + HTTPS-only + no-decompression client
-//!    internally.
-//! 2. Parse the body via
-//!    [`stellar_agent_network::counterparty::parse_minimal_sep1`].
-//! 3. Extract `WEB_AUTH_ENDPOINT` (→ [`IdentityError::WebAuthEndpointMissing`])
-//!    and `SIGNING_KEY` (→ [`IdentityError::SigningKeyMissing`]).
-//! 4. Assert `WEB_AUTH_ENDPOINT` host is `home_domain` or a subdomain, the
-//!    **SSRF same-domain bind** (→ [`IdentityError::WebAuthEndpointHostMismatch`]).
-//! 5. Run the SEP-10 ephemeral-key challenge/response via
-//!    [`stellar_agent_sep10::ephemeral::auth_with_ephemeral_key`] →
-//!    `Sep10Session` (→ [`IdentityError::Sep10AuthFailed`] on any failure).
+//! # What the caller must do
 //!
-//! Any failure in steps 1–5 returns an [`IdentityError`] and **aborts before
-//! any x402 payment is constructed**.  No `PaymentPayload`, no SAC transfer
-//! auth-entry, no nonce is generated on failure.
+//! Run the gate before the payment is built, and build no payment when it
+//! returns an error.
 //!
-//! # No-redirect guarantee
+//! # Two entry functions
 //!
-//! The production path fetches stellar.toml via
-//! [`stellar_agent_network::counterparty::fetch::fetch_stellar_toml`], which
-//! builds its own client configured with `redirect::Policy::none()`,
-//! `https_only(true)`, `no_gzip()`, `no_brotli()`, `no_deflate()`, and
-//! additionally rejects any 3xx at the status layer.  The gate does NOT accept a
-//! caller-supplied `reqwest::Client` for the production toml fetch, removing the
-//! foot-gun where a caller could supply an auto-follow client that silently
-//! follows a 3xx to an attacker-chosen host.
-//!
-//! The SEP-10 client (`Sep10Client`) follows no redirect either. It takes only
-//! an HTTPS endpoint on a public domain, and refuses a host name that resolves
-//! to a private or reserved address.
-//!
-//! # SSRF same-domain bind
-//!
-//! The `WEB_AUTH_ENDPOINT` host is validated against `home_domain` using a
-//! same-domain bind:
-//!
-//! ```text
-//! host == home_domain || host.ends_with(&format!(".{home_domain}"))
-//! ```
-//!
-//! The LEADING DOT prevents `evil-home_domain.com` from matching `home_domain.com`.
-//! The `home_domain` itself is validated as a public FQDN (≥2 labels, not an IP,
-//! valid LDH) BEFORE building the suffix pattern, providing defense-in-depth
-//! against degenerate domains (e.g. `""` → `"."` that matches any host).
-//!
-//! # Checked authorization
-//!
-//! The entries above refuse the mainnet passphrase before any request.
-//! [`resolve_and_verify_counterparty_authorized`] checks the same domain and
-//! endpoint. It validates the SEP-10 challenge for the checked chain and
-//! consumes a message authorization before signing. It returns the receipt
-//! with the verified session. Both builds accept a checked testnet context.
-//! A mainnet context requires `mainnet-write`.
-//!
-//! # Abort-before-payment contract
-//!
-//! This function is the ONLY entry into the x402 identity gate.  Callers MUST
-//! NOT call `stellar_agent_x402::exact::create_payment` if this function returns
-//! `Err(...)`.  The gate is designed to be structurally incapable of partial
-//! success; every error path returns before any payment-construction state is
-//! created.
+//! [`resolve_and_verify_counterparty`] refuses mainnet.
+//! [`resolve_and_verify_counterparty_authorized`] needs the proofs of a
+//! protected profile. It consumes one authorization for the challenge before it
+//! signs, and accepts mainnet only with the feature `mainnet-write`.
 
 use tracing::{debug, warn};
 use url::Url;
@@ -101,83 +53,35 @@ use stellar_agent_sep10::{Sep10Client, Sep10Error};
 
 use crate::error::{IdentityError, authority_hint};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// VerifiedCounterpartySession
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Verified counterparty session produced by a successful identity gate run.
+/// The result of a successful check of the counterparty.
 ///
-/// Contains the SEP-10 JWT Bearer token ready to include as the
-/// `Authorization: Bearer <jwt>` HTTP companion header alongside the
-/// `PAYMENT-SIGNATURE` header.
+/// It shows that the server controls the home domain's signing key. It does not
+/// show that the payee of a payment belongs to that domain.
 ///
-/// The JWT is the **HTTP-layer identity companion** to the x402 payment.  It is
-/// NOT embedded in the Soroban transaction XDR, the SAC auth-entry, or the
-/// payment memo; the x402 wire format (`ExactStellarPayloadV2 = { transaction }`)
-/// has no identity slot.  The payer (wallet) returns both to the MCP host:
-///
-/// - `PAYMENT-SIGNATURE` header ← the x402 `PaymentPayload` (from `create_payment`)
-/// - `Authorization: Bearer <jwt>` ← `VerifiedCounterpartySession.jwt` (from this fn)
+/// The ephemeral key of the sign-in is dropped afterwards and never stored.
 pub struct VerifiedCounterpartySession {
-    /// The SEP-10 JWT Bearer token.
+    /// The SEP-10 token, for an `Authorization: Bearer` header.
     ///
-    /// This is the `Authorization: Bearer <jwt>` value to include alongside
-    /// the `PAYMENT-SIGNATURE` header in the HTTP request to the x402-protected
-    /// resource.
-    ///
-    /// # Security
-    ///
-    /// NEVER log this value.  JWT material must not appear in structured logs,
-    /// error messages, or trace spans.  The field is intentionally not
-    /// `Debug`-printed in a way that exposes content.
+    /// It is a credential: never log it. Its signature is not verified. The wallet
+    /// trusts it because it came over HTTPS from the bound endpoint.
     pub jwt: String,
 
-    /// The `sub` (subject) claim from the SEP-10 JWT.
-    ///
-    /// This is the G-strkey of the ephemeral account used for the SEP-10
-    /// challenge.  The ephemeral key is not the payment signer and is not
-    /// persisted beyond this session.
+    /// The `sub` claim: the G-strkey of the ephemeral account, which is not the
+    /// payer.
     pub sub: String,
 
-    /// The operator-supplied home domain, echoed back for operator display.
-    ///
-    /// Surfaced in the MCP tool output so the operator can inspect which domain
-    /// was verified before approving the payment.
+    /// The home domain that the caller passed.
     pub home_domain: String,
 
-    /// The verified home-domain's self-declared `ACCOUNTS` list from
-    /// `stellar.toml`.
+    /// The `ACCOUNTS` strings of the `stellar.toml`, unchecked.
     ///
-    /// These are the raw `ACCOUNTS` strings as declared in the home domain's
-    /// `stellar.toml` (not re-validated as G-strkeys by this crate).  The list
-    /// is populated from
-    /// [`stellar_agent_network::counterparty::parser::MinimalSep1::accounts`]
-    /// after a successful parse.
-    ///
-    /// # Semantics
-    ///
-    /// - **Non-empty**: the verified domain declared at least one account.
-    ///   Comparing `payTo` against this list gives a best-effort anchoring
-    ///   signal.
-    /// - **Empty**: the domain's `stellar.toml` omitted the `ACCOUNTS` field
-    ///   or declared an empty array.  Anchoring is "unknown", because absence does
-    ///   NOT mean the destination is unowned by the domain; SEP-1 `ACCOUNTS`
-    ///   does not reliably enumerate SAC payment destinations.
-    ///
-    /// # Security
-    ///
-    /// These strings are publicly declared by the home domain in a
-    /// publicly-readable `stellar.toml`.  They are NOT secret.  They MAY be
-    /// shown in operator-facing output.
+    /// An empty list means unknown, not that the domain disowns a payee: SEP-1
+    /// does not require a domain to list every account that receives payments.
     pub accounts: Vec<String>,
 }
 
 impl std::fmt::Debug for VerifiedCounterpartySession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // jwt: first-8-last-8 redaction (JWT material must not appear in logs
-        // or debug output).
-        // accounts: G-strkeys are public per SEP-1; rendered as count to keep
-        // debug output stable regardless of how many entries the domain declares.
         f.debug_struct("VerifiedCounterpartySession")
             .field("jwt", &redact_jwt_for_debug(&self.jwt))
             .field("sub", &self.sub)
@@ -187,19 +91,15 @@ impl std::fmt::Debug for VerifiedCounterpartySession {
     }
 }
 
-/// Characters revealed at each end of a JWT in `Debug` output.
+/// Characters shown at each end of a token in `Debug` output.
 const JWT_DEBUG_EDGE_CHARS: usize = 8;
 
-/// Maximum JWT length (in characters) that is fully redacted in `Debug` output
-/// so the hidden middle is always strictly longer than the `2 * JWT_DEBUG_EDGE_CHARS`
-/// (16) revealed characters (`4 * JWT_DEBUG_EDGE_CHARS = 32`).
+/// A token of at most this many characters is hidden completely, so the hidden
+/// part of any other is longer than the shown part.
 const JWT_DEBUG_MIN_LEN: usize = JWT_DEBUG_EDGE_CHARS * 4;
 
 fn redact_jwt_for_debug(jwt: &str) -> String {
-    // chars()-based slicing so `Debug` never panics on a non-ASCII value. The
-    // first-8-last-8 form is shown only when the hidden middle is strictly
-    // larger than the 16 revealed characters; values of 32 characters or fewer
-    // are fully redacted so a short token never reveals most of itself.
+    // Slicing by characters cannot panic on a value that is not ASCII.
     let char_count = jwt.chars().count();
     if char_count <= JWT_DEBUG_MIN_LEN {
         return "<redacted>".to_owned();
@@ -216,87 +116,30 @@ fn redact_jwt_for_debug(jwt: &str) -> String {
     format!("{first}...{last}")
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// resolve_and_verify_counterparty (production entry point)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Runs the SEP-10 counterparty-identity gate for an x402 payment.
+/// Verifies the counterparty for a testnet payment.
 ///
-/// Resolves `home_domain` → `stellar.toml` → `WEB_AUTH_ENDPOINT` + `SIGNING_KEY`
-/// → SSRF same-domain bind → ephemeral SEP-10 challenge/response → JWT.
+/// `home_domain` must come from the operator. It must be lowercase and is
+/// checked before any request.
 ///
-/// Any failure **aborts before any x402 payment is constructed**, so no
-/// `PaymentPayload` or SAC auth-entry is built on an error return.
-///
-/// # Client construction
-///
-/// The stellar.toml fetch goes through
-/// [`stellar_agent_network::counterparty::fetch::fetch_stellar_toml`], which
-/// builds a per-request HTTPS-only, no-redirect, no-decompression client
-/// pinned to egress-filtered addresses (a DNS-rebinding + SSRF egress defense).
-/// The gate does NOT accept a caller-supplied `reqwest::Client`, preventing a
-/// silent 3xx-follow to an attacker-chosen host.  The SEP-10 client is also
-/// built internally with `https_only(true)`.
-///
-/// # Arguments
-///
-/// - `home_domain`: the operator-supplied home domain for the x402-protected
-///   resource.  Must be a valid lowercase LDH public FQDN; an invalid domain
-///   returns [`IdentityError::HomeDomainInvalid`] before any network I/O.
-/// - `network_passphrase`: Stellar network passphrase; passed to the
-///   [`Sep10Client`] for challenge validation and signature-payload construction.
-///
-/// # Return
-///
-/// [`VerifiedCounterpartySession`] on success:
-/// - `jwt`: the SEP-10 Bearer token, ready for `Authorization: Bearer <jwt>`.
-/// - `sub`: the G-strkey of the ephemeral account (for operator display).
-/// - `home_domain`: echoed from the input for operator display.
-/// - `accounts`: the raw `ACCOUNTS` strings from the home domain's
-///   `stellar.toml`; empty when the field is absent.
+/// The function builds its own HTTP clients. A client from the caller could
+/// follow a redirect to a host that an attacker chose. [`fetch_stellar_toml`] and
+/// [`Sep10Client`] refuse redirects. Both refuse private addresses and pin the
+/// checked ones, as
+/// [`build_checked_client`](stellar_agent_network::counterparty::fetch::build_checked_client)
+/// explains.
 ///
 /// # Errors
 ///
-/// - [`IdentityError::HomeDomainInvalid`]: `home_domain` fails LDH / ASCII /
-///   length validation (caller-input error; no I/O attempted).
-/// - [`IdentityError::HomeDomainUnresolvable`]: HTTPS GET to `stellar.toml`
-///   failed (DNS, TCP, TLS, redirect, or non-2xx response).
-/// - [`IdentityError::TomlFetchFailed`]: `stellar.toml` body could not be
-///   parsed as valid SEP-1 TOML.
-/// - [`IdentityError::WebAuthEndpointMissing`]: `WEB_AUTH_ENDPOINT` is absent
-///   from the parsed `stellar.toml`.
-/// - [`IdentityError::SigningKeyMissing`]: `SIGNING_KEY` is absent from the
-///   parsed `stellar.toml`.
-/// - [`IdentityError::WebAuthEndpointHostMismatch`]: the `WEB_AUTH_ENDPOINT`
-///   host is not `home_domain` or a subdomain of it (SSRF same-domain bind
-///   rejected).
-/// - [`IdentityError::Sep10AuthFailed`]: the SEP-10 challenge/response cycle
-///   failed (server signature mismatch, HTTP error, JWT parse failure, etc.).
-/// - [`IdentityError::MainnetSigningForbidden`]: `network_passphrase` is the
-///   mainnet passphrase; nothing is fetched. A mainnet counterparty is
-///   verified through `resolve_and_verify_counterparty_authorized`
-///   with a checked mainnet context.
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_x402_identity::gate::resolve_and_verify_counterparty;
-///
-/// # async fn example() -> Result<(), stellar_agent_x402_identity::IdentityError> {
-/// let session = resolve_and_verify_counterparty(
-///     "testanchor.stellar.org",
-///     "Test SDF Network ; September 2015",
-/// ).await?;
-/// // Use session.jwt as Authorization: Bearer <jwt>
-/// assert!(!session.jwt.is_empty());
-/// assert_eq!(session.home_domain, "testanchor.stellar.org");
-/// # Ok(())
-/// # }
-/// ```
+/// - [`IdentityError::MainnetSigningForbidden`] for the mainnet passphrase,
+///   before any request
+/// - [`IdentityError::HomeDomainInvalid`]
+/// - [`IdentityError::HomeDomainUnresolvable`] when the `stellar.toml` cannot be
+///   fetched
+/// - [`IdentityError::TomlFetchFailed`] when it cannot be parsed
+/// - [`IdentityError::WebAuthEndpointMissing`]
+/// - [`IdentityError::SigningKeyMissing`]
+/// - [`IdentityError::WebAuthEndpointHostMismatch`]
+/// - [`IdentityError::Sep10AuthFailed`] when the sign-in fails
 pub async fn resolve_and_verify_counterparty(
     home_domain: &str,
     network_passphrase: &str,
@@ -304,16 +147,9 @@ pub async fn resolve_and_verify_counterparty(
     if network_passphrase == MAINNET_PASSPHRASE {
         return Err(mainnet_signing_forbidden());
     }
-    // The production path fetches stellar.toml via `fetch_stellar_toml`, which
-    // builds its own no-redirect / HTTPS-only client internally; no caller-side
-    // client is needed.
     let resolved = resolve_web_auth(home_domain).await?;
     complete_gate(home_domain, resolved, Sep10Client::new(network_passphrase)).await
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Test seam (only available under test or test-helpers feature)
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Bundled transport overrides for the test-seam gate entries.
 #[cfg(any(test, feature = "test-helpers"))]
@@ -384,12 +220,7 @@ pub async fn resolve_and_verify_counterparty_at(
     complete_gate(home_domain, resolved, sep10_client).await
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// complete_gate (shared implementation)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Runs the SEP-10 ephemeral-key challenge/response with the resolved endpoint
-/// and client for the entries that never sign on mainnet.
+/// Signs in at the resolved endpoint without a checked authorization.
 async fn complete_gate(
     home_domain: &str,
     resolved: ResolvedWebAuth,
@@ -403,7 +234,6 @@ async fn complete_gate(
         "x402-identity: starting SEP-10 ephemeral auth",
     );
 
-    // The SEP-10 exchange runs the documented steps of auth_with_ephemeral_key.
     let session = auth_with_ephemeral_key(
         &sep10_client,
         &web_auth_endpoint,
@@ -416,7 +246,6 @@ async fn complete_gate(
 
     debug!(
         home_domain = %home_domain,
-        // The session JWT is never logged.
         "x402-identity: SEP-10 auth succeeded; JWT obtained",
     );
 
@@ -424,35 +253,22 @@ async fn complete_gate(
         jwt: session.jwt.clone(),
         sub: session.sub.clone(),
         home_domain: home_domain.to_owned(),
-        // The verified domain's declared accounts, for the payTo anchoring
-        // checks; empty when the stellar.toml omits ACCOUNTS.
         accounts: resolved.accounts,
     })
 }
 
-/// The web auth endpoint, server signing key and declared accounts that the
-/// stellar.toml of a home domain names, after the same-domain bind.
+/// The values of a `stellar.toml` whose endpoint is bound to the home domain.
 struct ResolvedWebAuth {
-    /// The endpoint the SEP-10 requests go to: the TOML's
-    /// `WEB_AUTH_ENDPOINT`, or the test seam's override after the bind.
     web_auth_endpoint: String,
-    /// The TOML's `SIGNING_KEY`.
     signing_key: String,
-    /// The TOML's `ACCOUNTS`.
     accounts: Vec<String>,
 }
 
-/// Fetches and parses the stellar.toml of `home_domain`, reads
-/// `WEB_AUTH_ENDPOINT` and `SIGNING_KEY`, and binds the endpoint to the home
+/// Fetches the `stellar.toml` of `home_domain` and binds its endpoint to that
 /// domain.
-///
-/// Synthesizes `https://{home_domain}/.well-known/stellar.toml` and validates
-/// `home_domain` as a valid LDH FQDN first.
 async fn resolve_web_auth(home_domain: &str) -> Result<ResolvedWebAuth, IdentityError> {
-    // Production path: validate home_domain as LDH FQDN, then use
-    // fetch_stellar_toml (which enforces HTTPS + no-redirect + cap). The
-    // validation runs before the authority exists, so no event below
-    // holds a refused domain.
+    // The check comes before the first log event, so that no event holds a
+    // refused domain.
     validate_home_domain(home_domain).map_err(|e| match e {
         CounterpartyError::HomeDomainInvalid { detail } => {
             IdentityError::HomeDomainInvalid { detail }
@@ -476,20 +292,14 @@ async fn resolve_web_auth(home_domain: &str) -> Result<ResolvedWebAuth, Identity
     Ok(resolved)
 }
 
-/// The refusal for the stellar.toml at `authority` whose fetch failed with
-/// `error`.
 fn fetch_refusal(authority: &str, error: &CounterpartyError) -> IdentityError {
     match error {
-        // FetchFailed = network / HTTP error → reachability failure.
         CounterpartyError::FetchFailed { .. } => IdentityError::HomeDomainUnresolvable {
             authority: authority.to_owned(),
             reason: error.quoted_cause(),
         },
-        // Forward-compatibility fallback: `CounterpartyError` is
-        // `#[non_exhaustive]`. `resolve_web_auth` validates the domain first,
-        // so `fetch_stellar_toml` only produces `FetchFailed` here; any
-        // other variant maps to a fetch failure with a fixed reason, so no
-        // text of an unknown variant is relayed.
+        // The error enum is not exhaustive. The fixed text keeps the text of an
+        // unknown variant out of the answer.
         _ => IdentityError::TomlFetchFailed {
             authority: authority.to_owned(),
             reason: "unexpected stellar.toml failure".to_owned(),
@@ -554,17 +364,13 @@ async fn resolve_web_auth_at(
     Ok(resolved)
 }
 
-/// Parses `body` as SEP-1 TOML and extracts `WEB_AUTH_ENDPOINT`, `SIGNING_KEY`,
-/// and `ACCOUNTS`.
 fn parse_web_auth_toml(
     home_domain: &str,
     body: &str,
     toml_authority: &str,
 ) -> Result<ResolvedWebAuth, IdentityError> {
-    // Every parse error goes through the same quote: a TOML syntax error
-    // carries only its line and column, and the other variants name the field
-    // or the rule a value breaks without the value. The quote escapes and
-    // bounds the text all the same, so the reason stays safe to render.
+    // The parser's text can come from the server. The quote escapes and bounds
+    // it.
     let sep1 = parse_minimal_sep1(body).map_err(|e| {
         warn!(authority = %toml_authority, "x402-identity: stellar.toml parse failed");
         IdentityError::TomlFetchFailed {
@@ -596,28 +402,23 @@ fn parse_web_auth_toml(
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Authorized counterparty verification
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// These inputs authorize the SEP-10 challenge for an authenticated payment.
-/// The authority must cover both the payment intent and the home domain.
+/// The proofs that authorize the sign-in of an authenticated payment.
 pub struct CheckedIdentityInputs<'a, C: CheckedChain = Mainnet> {
-    /// The operation whose approval authorizes the message mint.
+    /// The operation whose approval authorizes the sign-in.
     pub approval_operation: Option<stellar_agent_network::policy_state::OperationId>,
-    /// The checked context supplies the SEP-10 passphrase.
+    /// The checked context. It fixes the chain.
     pub context: &'a CheckedWriteContext<C>,
-    /// The authenticated payment intent the authority covers.
+    /// The intent of the payment.
     pub intent: &'a SorobanIntent<'a>,
-    /// The verified policy must cover the checked chain.
+    /// The verified policy for the same chain.
     pub policy: &'a VerifiedPolicy,
     /// The verified enablement.
     pub enablement: &'a EnablementRecord,
-    /// The authority of the authenticated payment.
+    /// The authority. It must cover both the payment intent and the home domain.
     pub authority: &'a ProtectedAuthority<'a>,
-    /// The audit readiness, consumed by the message resolution.
+    /// The proof that the audit log is ready.
     pub audit: AuditReadiness,
-    /// The window store holding the authorization ledger.
+    /// The store that holds the authorizations.
     pub store: &'a PersistedWindowStore,
 }
 
@@ -629,15 +430,17 @@ impl<C: CheckedChain> std::fmt::Debug for CheckedIdentityInputs<'_, C> {
     }
 }
 
-/// This session includes the receipt for the consumed message authorization.
-/// Call [`Self::into_parts`] and pass the receipt to the payment on the same chain.
+/// A verified session with the receipt of the used authorization.
+///
+/// Pass the receipt to the payment on the same chain. An authenticated payment
+/// is refused without it.
 pub struct CheckedCounterpartySession<C: CheckedChain = Mainnet> {
     session: VerifiedCounterpartySession,
     receipt: MessageUseReceipt<C>,
 }
 
 impl<C: CheckedChain> CheckedCounterpartySession<C> {
-    /// The verified session and the message receipt.
+    /// Returns the session and the receipt.
     #[must_use]
     pub fn into_parts(self) -> (VerifiedCounterpartySession, MessageUseReceipt<C>) {
         (self.session, self.receipt)
@@ -653,54 +456,30 @@ impl<C: CheckedChain> std::fmt::Debug for CheckedCounterpartySession<C> {
     }
 }
 
-/// This function verifies the counterparty on the checked chain.
-/// It consumes the message authorization before signing the SEP-10 challenge.
+/// Verifies the counterparty for a payment of a protected profile.
 ///
-/// The steps run in this order:
+/// A challenge for another account or with a memo is refused before anything is
+/// authorized. One authorization for exactly this challenge is then resolved
+/// with [`resolve_message_sign`] and consumed with [`consume_message_sign`]
+/// before the challenge is signed.
 ///
-/// 1. Fetch the stellar.toml of `home_domain` over the production fetch.
-/// 2. Parse it and read `WEB_AUTH_ENDPOINT` and `SIGNING_KEY`.
-/// 3. Bind the endpoint to the home domain.
-/// 4. Derive the web auth domain from the endpoint with
-///    [`web_auth_domain_for_endpoint`].
-/// 5. Build the SEP-10 client on the context's passphrase.
-/// 6. Prepare the ephemeral authentication with [`prepare_ephemeral_auth`],
-///    which refuses a challenge for another account or with a memo before
-///    anything is authorized.
-/// 7. Refuse a challenge that left its time bounds since its fetch.
-/// 8. Resolve the message authorization of the prepared message facts for
-///    the authenticated payment with [`resolve_message_sign`].
-/// 9. Consume it with [`consume_message_sign`].
-/// 10. Sign and submit the challenge with
-///     [`complete_ephemeral_auth_authorized`] under the receipt, which checks
-///     the challenge's time bounds again before the signature.
+/// A challenge outside its time bounds is refused before the authorization and
+/// again before the signature. The first check keeps an expired challenge from
+/// using up the approval.
 ///
-/// The Message authorization is consumed before the SEP-10 signature.
-///
-/// A failure before step 8 leaves the authorization ledger untouched and the
-/// approval unspent. A refused resolution writes no record. A refused
-/// consume bypasses cleanup for profile, chain, claim-store and unknown-record
-/// refusals. Other refusals attempt invalidation; settled records stay settled
-/// and legitimate expiry maintenance may commit. Cleanup failure preserves the
-/// primary refusal and an open record's original expiry. A failure
-/// at step 10 leaves the record `Used`: the approval is spent and the
-/// operator approves again.
-///
-/// The ordinary entries refuse a mainnet passphrase in every build.
+/// After the authorization is consumed, a failure leaves it spent. A payment that
+/// needs an approval must then be approved again. A failure before the
+/// authorization is resolved spends nothing. [`consume_message_sign`] says which
+/// refusals of the consumption close the authorization.
 ///
 /// # Errors
 ///
-/// - Every [`IdentityError`] of [`resolve_and_verify_counterparty`] for the
-///   resolution, the bind and the SEP-10 exchange.
-/// - [`IdentityError::ProtectedAuthorizationRefused`] when the message
-///   authorization is refused at its resolution or consume, the authorization
-///   clock is unavailable, or the completion refuses before its submission.
-/// - [`IdentityError::MainnetSigningForbidden`] when the authorization
-///   reports `FeatureDisabled`, which maps to the signing refusal.
-///
-/// # Panics
-///
-/// Never panics.
+/// - the errors of [`resolve_and_verify_counterparty`]
+/// - [`IdentityError::ProtectedAuthorizationRefused`] when the authorization is
+///   refused, also at the signature, or the host clock cannot be read; no signed
+///   challenge was sent
+/// - [`IdentityError::MainnetSigningForbidden`] for a mainnet context in a build
+///   without `mainnet-write`
 pub async fn resolve_and_verify_counterparty_authorized<C: CheckedChain>(
     home_domain: &str,
     inputs: CheckedIdentityInputs<'_, C>,
@@ -747,7 +526,6 @@ pub async fn resolve_and_verify_counterparty_authorized_at<C: CheckedChain>(
     complete_authorized_gate(home_domain, resolved, client, inputs).await
 }
 
-/// This function completes authentication after discovery through `stellar.toml`.
 async fn complete_authorized_gate<C: CheckedChain>(
     home_domain: &str,
     resolved: ResolvedWebAuth,
@@ -808,7 +586,6 @@ async fn complete_authorized_gate<C: CheckedChain>(
 
     debug!(
         home_domain = %home_domain,
-        // The session JWT is never logged.
         "x402-identity: authorized SEP-10 auth succeeded; JWT obtained",
     );
 
@@ -823,22 +600,14 @@ async fn complete_authorized_gate<C: CheckedChain>(
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Signing and authorization errors
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The refusal of an entry that never signs on mainnet.
 fn mainnet_signing_forbidden() -> IdentityError {
     IdentityError::MainnetSigningForbidden {
         detail: MAINNET_SIGNING_REFUSAL_DETAIL.to_owned(),
     }
 }
 
-/// The [`IdentityError`] of a failed SEP-10 step against `web_auth_endpoint`.
-///
-/// The two mainnet errors keep their meaning; every other error is a failed
-/// SEP-10 exchange, logged at warn and reported with
-/// [`sep10_failure_reason`].
+/// Maps a failed SEP-10 step, and keeps the two refusals that are not a failed
+/// exchange.
 fn sep10_identity_error(
     error: &Sep10Error,
     web_auth_endpoint: &str,
@@ -848,7 +617,6 @@ fn sep10_identity_error(
         Sep10Error::MainnetSigningForbidden { .. } => mainnet_signing_forbidden(),
         Sep10Error::ProtectedAuthorizationRefused => IdentityError::ProtectedAuthorizationRefused,
         other => {
-            // The reason quotes the failure and names the endpoint by host and port.
             warn!(
                 authority = %authority_hint(web_auth_endpoint),
                 home_domain = %home_domain,
@@ -866,31 +634,20 @@ fn sep10_identity_error(
     }
 }
 
-/// The [`IdentityError`] of a refused message authorization.
-///
-/// `FeatureDisabled` maps to the signing refusal. A refused precondition,
-/// already logged where it was refused, is the generic refusal, which names
-/// none; a policy denial, which the message resolver never returns, is
-/// refused the same way.
 fn authorization_identity_error(error: &CheckedAuthorizationError) -> IdentityError {
     match error {
         CheckedAuthorizationError::FeatureDisabled => mainnet_signing_forbidden(),
-        // Refused, PolicyDenied, and any later variant fail closed.
+        // The precondition that failed is only in the log, so that the answer does not
+        // tell which one it was.
         _ => IdentityError::ProtectedAuthorizationRefused,
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SEP-10 failure reason
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The [`IdentityError::Sep10AuthFailed`] reason for a failed SEP-10 exchange
-/// with `web_auth_endpoint`.
+/// Describes a failed exchange without a path, a query or token text.
 ///
-/// A [`Sep10Error::JwtParseError`] can carry decoded token text, so it gets a
-/// fixed text. Every other variant is quoted with [`quote_server_text`], which
-/// escapes and bounds whatever server text a challenge check names. Both end
-/// with the endpoint's host and port, never its path or query.
+/// [`Sep10Error::JwtParseError`] can hold decoded token text, so it gets a fixed
+/// text. Any other error is escaped and bounded, because it can quote the
+/// server.
 fn sep10_failure_reason(error: &Sep10Error, web_auth_endpoint: &str) -> String {
     let failure = match error {
         Sep10Error::JwtParseError { .. } => {
@@ -903,10 +660,6 @@ fn sep10_failure_reason(error: &Sep10Error, web_auth_endpoint: &str) -> String {
         authority_hint(web_auth_endpoint)
     )
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// SSRF same-domain bind helper
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Strips the port from a host-or-host:port string.
 ///
@@ -929,28 +682,14 @@ fn strip_port(host_and_maybe_port: &str) -> &str {
     host_and_maybe_port
 }
 
-/// Validates that `web_auth_endpoint` host is `home_domain` or a subdomain.
+/// Requires that the endpoint's host is `home_domain` or a subdomain of it.
 ///
-/// The `WEB_AUTH_ENDPOINT` is resolved from `stellar.toml`, which is
-/// attacker-influenced; a malicious operator could set `WEB_AUTH_ENDPOINT` to
-/// an arbitrary host.  The bind prevents SSRF by requiring the endpoint host
-/// to be the same registrable domain as `home_domain` or a subdomain.
+/// The endpoint comes from the `stellar.toml`, so without this check the server
+/// could send the wallet's requests to any host. An endpoint without a readable
+/// host is refused with the same error.
 ///
-/// # Bind logic
-///
-/// Delegates to
-/// [`stellar_agent_network::counterparty::validation::is_same_domain_or_subdomain`],
-/// which requires a leading-dot subdomain match when `home_domain` is a public
-/// FQDN and falls back to an exact host match otherwise.
-///
-/// # Errors
-///
-/// - [`IdentityError::WebAuthEndpointHostMismatch`] when the host does not
-///   match (including when the URL is unparseable or has no host).
-///
-/// # Panics
-///
-/// Never panics.
+/// A home domain that is not a public name, such as a single label, has no
+/// subdomains here: [`is_same_domain_or_subdomain`] then needs an equal host.
 fn validate_web_auth_endpoint_host(
     web_auth_endpoint: &str,
     home_domain: &str,
@@ -976,7 +715,7 @@ fn validate_web_auth_endpoint_host_against(
             home_domain: home_domain.to_owned(),
         })?;
 
-    // Strip trailing dot (RFC 1034 fully-qualified form) before comparison.
+    // A host may end in a dot, which names the same host.
     let host = strip_trailing_dot(host);
 
     if !is_same_domain_or_subdomain(host, bind_host) {
@@ -988,10 +727,6 @@ fn validate_web_auth_endpoint_host_against(
 
     Ok(())
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

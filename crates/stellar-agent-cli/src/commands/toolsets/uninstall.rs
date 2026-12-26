@@ -1,13 +1,7 @@
-//! `toolsets uninstall` subcommand.
+//! `toolsets uninstall`: removes an installed toolset.
 //!
-//! Uninstalls a previously-installed toolset by name.
-//!
-//! The uninstall runs under the toolsets directory lock and reads no install
-//! record: a toolset is installed when its record file exists, and the
-//! directory removed is the one named by the validated package name.  A
-//! record that does not verify can therefore be removed, which is the way to
-//! reinstall a toolset whose record is refused with
-//! `toolset.pin_unverifiable`.
+//! It does not verify the install record. A toolset whose record is refused with
+//! `toolset.pin_unverifiable` can thus be removed and installed again.
 
 use std::path::PathBuf;
 
@@ -20,7 +14,6 @@ use stellar_agent_toolsets_runtime::resolve_toolsets_root;
 use crate::common::help;
 use crate::common::render::render_json;
 
-/// Arguments for `toolsets uninstall`.
 #[derive(Debug, Args)]
 pub(super) struct ToolsetUninstallArgs {
     #[arg(value_name = "PACKAGE", help = help::TOOLSET_NAME)]
@@ -30,19 +23,12 @@ pub(super) struct ToolsetUninstallArgs {
     toolsets_dir: Option<PathBuf>,
 }
 
-/// JSON success payload for `toolsets uninstall`, carried under the envelope
-/// `data` field.
 #[derive(Debug, Serialize)]
 struct UninstallSuccess {
     package: String,
 }
 
-/// Runs the `toolsets uninstall` subcommand.
-///
-/// # Exit codes
-///
-/// - `0` on success (`{ ok: true, data: { package }, request_id }`).
-/// - `1` on any error (`{ ok: false, error: { code, message }, request_id }`).
+/// Runs `toolsets uninstall` and returns the exit code.
 pub(super) async fn run(args: &ToolsetUninstallArgs) -> i32 {
     match run_inner(args) {
         Ok(result) => {

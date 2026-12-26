@@ -1,5 +1,5 @@
-# Independent contract workspace with its own toolchain and lockfile.
-# The built artifact lives under
+# Its own workspace keeps the toolchain and lockfile apart from the wallet's.
+# The built Wasm is vendored under
 # crates/stellar-agent-smart-account/vendor/multicall-router/v0.1.0/.
 [workspace]
 resolver = "2"

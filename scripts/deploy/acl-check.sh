@@ -9,15 +9,15 @@
 # refuses a symlink first.
 
 # One line of getfacl output after its comment is dropped: an optional
-# default: prefix, the entry type, an empty or numeric qualifier, and the
-# three permission characters.
+# default: prefix, the entry type, a qualifier without spaces or colons, and
+# the three permission characters.
 ACL_LINE='^(default:)?(user|group|mask|other):[^:[:space:]]*:[r-][w-][x-]$'
 # One entry line of ls -lde on macOS: the index, the principal, the mark
 # of an inherited entry, allow or deny, and the permission list.
 ACL_ENTRY='^ *[0-9]+: [^[:space:]]+ (inherited )?(allow|deny) [a-z_,]+$'
 
-# Returns 0 when path $1 carries no access control entry that grants
-# access, 1 when it carries one, and 2 when it cannot be inspected.
+# Returns 0 when path $1 carries no access control entry that counts as a
+# grant, 1 when it carries one, and 2 when it cannot be inspected.
 acl_state() {
   if [ "$PLATFORM" = linux ]; then
     linux_acl_state "$1"
@@ -26,11 +26,10 @@ acl_state() {
   fi
 }
 
-# Linux homes carry no ACL by default, and an ACL can grant access only
-# through an entry beyond the three base entries. So the path is clean
-# only with exactly user::, group::, and other::; a named user or group, a
-# mask, or any default entry grants access. A failed or empty getfacl, a
-# missing tool, and a line outside the grammar cannot be inspected.
+# Linux homes carry no ACL by default, so a path is clean only with exactly
+# user::, group::, and other::. Any other entry counts as a grant, also a mask
+# or an entry without rights. A failed or empty getfacl, a missing tool, and a
+# line outside the grammar cannot be inspected.
 linux_acl_state() {
   local listing line base=0 extended=0
   listing=$(LC_ALL=C "$GETFACL" --absolute-names --omit-header --numeric -- "$1" 2>/dev/null) || return 2

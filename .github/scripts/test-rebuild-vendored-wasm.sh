@@ -98,10 +98,6 @@ pass() {
   echo "ok - $*"
 }
 
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
-
 # The scratch repository: copies of the crate's build.rs, src, and vendor
 # directories and of contracts/, added to a fresh index without a commit.
 BASE="$TMP/base"
@@ -470,10 +466,6 @@ V071_WEBAUTHN="vendor/oz-webauthn-verifier/v0.7.1/multisig_webauthn_verifier_exa
 V071_TIMELOCK="vendor/oz-timelock-controller/v0.7.1/timelock_controller_example.wasm"
 CAP85="vendor/cap85-beacon/v0.1.0/cap85_beacon.wasm"
 MULTICALL="vendor/multicall-router/v0.1.0/multicall_router.wasm"
-
-# ---------------------------------------------------------------------------
-# Mutation support: helpers, fixtures, and the selectable controls
-# ---------------------------------------------------------------------------
 
 rn() {
   OUT="$TMP/rebuild-needed.out"
@@ -1217,10 +1209,6 @@ RS
   esac
 }
 
-# ---------------------------------------------------------------------------
-# Selectable mutation controls
-# ---------------------------------------------------------------------------
-
 MUTATION_NAMES='row_output_deletion rustup_auto_install refused_rustflags refused_cargo_encoded_rustflags refused_cargo_build_rustflags refused_target_rustflags refused_cargo_target_rustflags refused_rustc refused_rustc_wrapper refused_rustc_workspace_wrapper refused_cargo_build_rustc refused_cargo_profile vendored_digest gate_cli25_success gate_portability_success gate_portability_skipped gate_unknown_ref_type gate_tag_rebuild rebuild_needed_event rebuild_needed_no_renames non_literal_includes initializer_direct_value known_macro_name known_macro_file known_macro_body known_macro_owner_scope inner_cfg literal_audit_status'
 MUTATION_TOTAL=0
 for _mut_name in $MUTATION_NAMES; do MUTATION_TOTAL=$((MUTATION_TOTAL + 1)); done
@@ -1640,10 +1628,6 @@ if [ "$MODE" = mutations ]; then
   fi
   exit "$rc"
 fi
-
-# ---------------------------------------------------------------------------
-# Cases
-# ---------------------------------------------------------------------------
 
 # 1. The honest tree passes: 15 builds with the expected packages,
 # toolchains, --locked, working directories, and target directories, under

@@ -1,4 +1,4 @@
-//! Read-only approval inspection by public nonce.
+//! `approve status`: shows one approval and changes nothing.
 
 use clap::Args;
 use stellar_agent_core::{
@@ -18,7 +18,6 @@ use crate::common::{
     resolve_profile_name,
 };
 
-/// Arguments for `approve status`.
 #[derive(Debug, Args)]
 pub(super) struct StatusArgs {
     #[arg(value_name = "APPROVAL_ID", allow_hyphen_values = true, help = help::APPROVAL_ID)]
@@ -27,7 +26,6 @@ pub(super) struct StatusArgs {
     pub(super) profile: Option<String>,
 }
 
-/// Prints the shared JSON status view. Returns one on a typed refusal.
 pub(super) async fn run(args: StatusArgs) -> i32 {
     let resolved = resolve_profile_name(args.profile.as_deref());
     let profile = match load_profile_reconciled(&resolved) {

@@ -10,17 +10,14 @@ reaches the script only through the step environment. Every other case runs
 the step's `run:` block under bash with the five step variables and a stub
 `gh` first on PATH.
 
-The stub serves a simulated repository from a JSON state file. It answers the
-issue read, the paginated assignee listing, the assignment, the removal, and
-the comment calls. It applies their effects to the state and records each call
-with its method, endpoint, and fields. A case can make a call fail, return a
-malformed body, or drop the assignment. A hook can change the state or run a
-second claim before a call. Each case asserts the exact call list, the final
-assignees, the comments, the exit code, and a fragment of the output. Needs
-PyYAML, bash, and jq.
+The stub serves a simulated repository from a JSON state file and records each
+call. A hook can change the state or run a second claim before a call. Each
+case asserts the exact calls, the comments, and the exit code, and where it
+names them the final assignees and a fragment of the output. Needs PyYAML,
+bash, and jq.
+
 With --mutations, revert each guard in a scratch copy and require its selected
-cases to fail, then restore identical bytes and require the cases to pass.
-The workflow on disk remains unchanged.
+cases to fail. The workflow on disk remains unchanged.
 """
 
 import json

@@ -1,22 +1,8 @@
-//! Network flags assert the chain of the loaded profile.
+//! Combines the network and endpoint flags of a command with its loaded profile.
 //!
-//! Endpoint flags override standard testnet profiles and refuse protected profiles.
-//! The context always starts with the loaded profile's chain and endpoints.
-//!
-//! # Two-layer mainnet defence
-//!
-//! Account deployment, smart-account writes, pool initialization, trade and vault
-//! writes refuse protected profiles before checking flags. Mainnet returns
-//! `network.mainnet_write_forbidden` and protected testnet returns
-//! `profile.protected_writes_unavailable`. These refusals exit with code 1.
-//! Staged `pay` and `claim` refuse protected profiles before endpoint flags.
-//! In a build without mainnet writes, full `pay` and `claim`, sponsored
-//! `accounts create` and `trustline` also refuse mainnet before endpoint
-//! flags and write halt admission.
-//! The submit layer also checks the endpoint and passphrase.
-//! `rules verify-pins`, `signers list`, and `signers refresh` have no
-//! structural refusal: they load no signing key, sign nothing, and write
-//! nothing on chain.
+//! The profile decides the chain. `--network` only confirms it, and endpoint flags replace the
+//! endpoints of standard testnet profiles alone. A read that works without a profile gets its
+//! endpoint from [`read_endpoint`].
 
 use std::fmt;
 use std::str::FromStr;
@@ -27,7 +13,8 @@ pub(crate) use stellar_agent_core::profile::caip2::TESTNET_RPC_URL;
 use stellar_agent_network::submit::checked_timeout_deadline;
 use stellar_agent_network::{NetworkContext, ReadEndpoint, StellarRpcClient};
 
-/// Deployments use the built-in inclusion fee. Dry runs skip fee flags and RPC.
+/// Selects the fee of a deployment transaction. Without `fee` it is the built-in default, not the
+/// one of the profile. A dry run sends nothing, so it asks no endpoint and does not check `fee`.
 pub(crate) async fn deployment_fee(
     context: &NetworkContext,
     fee: Option<&str>,
@@ -58,10 +45,8 @@ pub(crate) async fn deployment_fee(
     })
 }
 
-/// The network context of `profile` for a verb that reads its endpoints
-/// without a mainnet write context, such as `tx receipt clear`. In a test
-/// that routed hosts on this thread, the context's clients follow those
-/// routes.
+/// The network context of `profile` without flags. In a test that routed hosts on this thread, the
+/// clients of the context follow those routes.
 pub(crate) fn profile_network_context(
     profile: &stellar_agent_core::profile::Profile,
 ) -> NetworkContext {
@@ -77,14 +62,12 @@ pub(crate) fn profile_network_context(
     context
 }
 
-/// An optional assertion that the loaded profile uses the named network.
-/// Profile creation uses the value to select the new file's chain.
+/// The value of `--network`. It must name the chain of the loaded profile. Only profile creation
+/// uses it to choose a chain.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TargetNetwork {
-    /// Stellar testnet.
     Testnet,
-    /// Stellar mainnet.
     Mainnet,
 }
 
@@ -98,7 +81,6 @@ impl From<TargetNetwork> for Caip2 {
 }
 
 impl TargetNetwork {
-    /// Returns the CAIP-2 chain identifier for this CLI selector.
     #[must_use]
     pub(crate) fn caip2(self) -> Caip2 {
         self.into()
@@ -108,12 +90,7 @@ impl TargetNetwork {
 impl FromStr for TargetNetwork {
     type Err = String;
 
-    /// Parses a network name case-insensitively.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `String` error if the input is not `"testnet"` or `"mainnet"`.
-    /// The error names the accepted values and never the refused text.
+    /// Ignores case. The error never repeats the refused text.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "testnet" => Ok(Self::Testnet),
@@ -132,7 +109,6 @@ impl fmt::Display for TargetNetwork {
     }
 }
 
-/// The endpoint flags a verb accepts; every field is optional.
 #[derive(Clone, Copy)]
 pub(crate) struct EndpointFlags<'a> {
     pub(crate) network: Option<TargetNetwork>,
@@ -140,8 +116,15 @@ pub(crate) struct EndpointFlags<'a> {
     pub(crate) secondary_rpc_url: Option<&'a str>,
 }
 
-/// The network context of a command, from the loaded profile and the flags.
-/// Supplied endpoints authorize signing; only both endpoints stored in the profile authorize charge closure.
+/// The network context of a command, from its profile and its flags.
+///
+/// An endpoint from a flag may serve a signature. Only the two endpoints stored in the profile may
+/// close a retained charge.
+///
+/// # Errors
+///
+/// Refuses a `--network` that is not the chain of the profile, and any endpoint flag on a protected
+/// profile. A flag must not replace the endpoints that the owner chose for that profile.
 pub(crate) fn network_context_for_command(
     profile: &stellar_agent_core::profile::Profile,
     profile_name: &str,
@@ -182,19 +165,19 @@ pub(crate) fn network_context_for_command(
 
 /// Selects the endpoint of a read that works with and without a profile.
 ///
-/// `profile` is the value of `--profile`; without it `STELLAR_AGENT_PROFILE`
-/// names the profile. A named profile supplies its endpoint, and `rpc_url`
-/// replaces it under the rules of [`network_context_for_command`]. Without a
-/// name no profile is loaded: the endpoint is `rpc_url`, else public testnet,
-/// and its client carries no credential.
+/// `profile` is the value of `--profile`. Without it `STELLAR_AGENT_PROFILE` names the profile. A
+/// named profile supplies its endpoint, and `rpc_url` replaces it under the rules of
+/// [`network_context_for_command`].
 ///
-/// A URL without a profile is returned unchecked, because the commands differ:
-/// `fees stats` requires HTTPS and `balances` accepts HTTP.
+/// Without a name no profile is loaded, not even `default`. The endpoint is then `rpc_url`, else
+/// public testnet, and its client carries no credential. The caller applies its own rule to that
+/// URL: `fees stats` requires HTTPS and `balances` accepts HTTP.
 ///
 /// # Errors
 ///
-/// The refusal of a named profile that cannot be loaded, and
-/// `profile.non_overlayable_field` for `rpc_url` on a protected profile.
+/// - The refusals of [`load_profile_reconciled`](super::profile_access::load_profile_reconciled)
+///   for a named profile.
+/// - `profile.non_overlayable_field` for `rpc_url` on a protected profile.
 pub(crate) fn read_endpoint(
     profile: Option<&str>,
     rpc_url: Option<&str>,
@@ -219,8 +202,7 @@ pub(crate) fn read_endpoint(
     Ok(ReadEndpoint::Context(context))
 }
 
-/// The structural mainnet-write refusal for `chain`: `Some` on mainnet, `None`
-/// otherwise.
+/// Refuses mainnet, whatever this build supports.
 pub(crate) fn mainnet_write_refusal(chain: Caip2) -> Option<WalletError> {
     if chain.is_mainnet() {
         Some(WalletError::Network(NetworkError::MainnetWriteForbidden))
@@ -229,7 +211,8 @@ pub(crate) fn mainnet_write_refusal(chain: Caip2) -> Option<WalletError> {
     }
 }
 
-/// Protected writes require one invocation, even when the profile is halted.
+/// Refuses a staged mode (`full` is false) on a protected profile, which must build, sign and send
+/// in one run. Callers check it before the halt marker, so a halted profile gets this refusal too.
 pub(crate) fn staged_mode_refusal(
     profile: &stellar_agent_core::profile::Profile,
     name: &str,
@@ -245,26 +228,21 @@ pub(crate) fn staged_mode_refusal(
     .err()
 }
 
-/// Asks the endpoint of `client` which network it serves, and requires it to
-/// be the network of `context`.
+/// Checks that the endpoint of `client` serves the network of `context`.
 ///
-/// `pool init` runs this check on the client that it later reads and sends
-/// through, before the first such read, so an endpoint serving another network
-/// never supplies a value the command signs. The submit layer checks the
-/// client again before the send, under a budget of its own. `timeout` is the
-/// value of `--timeout-seconds` and counts from the start of this check.
+/// Call it before the first read whose answer goes into a signature, and send through the same
+/// `client`. An endpoint of another network then never supplies a value that the wallet signs. The
+/// submit layer checks the endpoint again before the send, with a limit of its own.
 ///
-/// The probe requires the profile's actual chain and enforces the supported
-/// protocol range when its effective requirements are protected.
+/// `requirements` must be those of the profile behind `context`. Only a debug build checks that
+/// their chains agree, and the probe uses the chain of `requirements`.
+///
+/// For a protected profile it also requires a supported protocol version.
 ///
 /// # Errors
 ///
-/// `validation.config_invalid` when `timeout` cannot be represented as a
-/// deadline, and the refusal of [`StellarRpcClient::probe_endpoint`]:
-/// `network.endpoint_network_mismatch`, `network.mainnet_write_forbidden`,
-/// `network.endpoint_identity_unavailable`,
-/// `network.unsupported_protocol_version`, or
-/// `network.rpc_credential_refused` when the endpoint answers HTTP 401 or 403.
+/// `validation.config_invalid` when `timeout` is too long for a deadline, and the refusals of
+/// [`StellarRpcClient::probe_endpoint`].
 pub(crate) async fn check_endpoint_identity(
     client: &StellarRpcClient,
     context: &stellar_agent_network::NetworkContext,
@@ -277,20 +255,15 @@ pub(crate) async fn check_endpoint_identity(
     Ok(())
 }
 
-/// The flag a refused deadline names in the commands that wait for its value.
+/// The name that a refused `--timeout-seconds` gets in the error.
 pub(crate) const TIMEOUT_FLAG: &str = "--timeout-seconds";
 
-/// The profile field a refused deadline names in a command that takes its
-/// timeout from the profile alone.
+/// The name that a refused timeout of the profile gets in the error.
 pub(crate) const SUBMIT_TIMEOUT_FIELD: &str = "submit_timeout_seconds";
 
-/// The submission timeout of a value verb: `flag`, the verb's
-/// `--timeout-seconds`, when given, else the profile's
-/// `submit_timeout_seconds`, else 60 seconds.
-///
-/// It bounds the send and the confirmation poll. The endpoint checks and the
-/// reads before the send run under
-/// [`PRE_SEND_BUDGET`](stellar_agent_network::PRE_SEND_BUDGET) instead.
+/// How long the send and the confirmation of a transaction may take: the flag, else the setting of
+/// the profile, else 60 seconds. The checks and reads before the send have their own limit,
+/// [`PRE_SEND_BUDGET`](stellar_agent_network::PRE_SEND_BUDGET).
 pub(crate) fn submit_timeout(
     flag: Option<u64>,
     profile: &stellar_agent_core::profile::Profile,
@@ -298,7 +271,8 @@ pub(crate) fn submit_timeout(
     flag.map_or_else(|| profile.submit_timeout(), std::time::Duration::from_secs)
 }
 
-/// Parses an RPC URL flag without echoing credentials in errors.
+/// Parses an endpoint flag. It refuses a URL with a user name or password, and no error repeats the
+/// URL.
 #[derive(Clone)]
 pub(crate) struct EndpointUrlFlag;
 

@@ -4,19 +4,10 @@
 The input is the Sigstore bundle that the SLSA generator writes as the
 release's .intoto.jsonl asset; any other shape fails. This checks content,
 not signatures: docs/verifying-releases.md describes signature
-verification. The predicate must name the generator at v2.1.0, the release
-workflow, the repository, tag and commit the job passes, and a material at
-that commit, and its subjects must equal SHA256SUMS. Its build type is the
-generator's generic one. Its environment is an object with exactly the 15
-keys in ENVIRONMENT_KEYS. The github_sha1, github_ref and
-github_repository_owner values match the commit, ref and repository owner
-arguments; github_ref_type is tag and github_event_name is push. Other
-environment values vary per run. Optional --run-id and --run-attempt bind
-github_run_id to the selected run and cap github_run_attempt at its latest
-attempt. Its parameters hold
-only the vars context, a mapping of names to string values.
-The release workflow, the workflows it calls and its local actions
-never read that context, which check-workflow-invariants.py enforces.
+verification. The predicate must name the pinned generator, the release
+workflow, and the repository, tag and commit of the arguments. Its subjects
+must equal SHA256SUMS. Optional --run-id and --run-attempt bind it to the
+selected run and to an attempt no later than its latest one.
 """
 import argparse
 import base64
@@ -38,7 +29,8 @@ ENVIRONMENT_KEYS = {
 
 def check_parameters(parameters):
     """The parameters are a mapping whose only key is vars, itself a mapping
-    of strings to strings of any size."""
+    of strings to strings. check-workflow-invariants.py proves that the
+    release workflow reads no vars value, so their content is not checked."""
     if not isinstance(parameters, dict):
         raise ValueError('invocation.parameters is not a mapping')
     if set(parameters) != {'vars'}:

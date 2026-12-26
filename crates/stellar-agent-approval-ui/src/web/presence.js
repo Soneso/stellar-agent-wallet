@@ -1,26 +1,15 @@
-// The protected consent page: one WebAuthn assertion per trusted click.
+// Runs the passkey ceremonies of the protected consent page.
 //
-// Same-origin, no build step, no external dependency. Loaded after
-// /static/app-shared.js, whose renderers show every decision outcome, so this
-// page and the standard detail page render a result the same way.
+// /static/app-shared.js loads first and renders the decision results, so they
+// look the same as on the standard detail page.
 //
-// The #presence-data island names the entry, its CSRF value, the digest of the
-// rendered consent view, the sessionStorage key of the session proof, and the
-// listener's mode. It marks a page served at a signed approval origin.
-// Nothing runs on page load. A ceremony starts only on a trusted click of
-// "Approve with passkey". It asks for user verification with the credentials
-// and relying-party ID the server's challenge names. It posts the authenticator's
-// raw response bytes. In the inbox a successful assertion records the consent
-// and the page shows the server's message; in a command's ceremony the command
-// records it, and the page says so. At a signed origin the texts name no
-// command, which the reader may not have at hand. There a Reject click
-// runs the same ceremony and posts its assertion with the rejection; the
-// loopback inbox posts the rejection alone. A refusal without a JSON body
-// means that the session has ended. An inbox decision whose answer is lost may
-// be recorded, and the page says so. Once every handler is wired, the root
-// element carries data-presence="ready".
-// Final entry outcomes and one-shot cancellation disable every decision
-// button. Inbox cancellation and retryable failures leave decisions available.
+// On load the script refreshes the timestamps and wires the buttons. A ceremony
+// starts only on a trusted click. In the inbox the server records the consent;
+// in the ceremony of a command the command records it.
+//
+// At a signed origin the texts name no command, because the reader may not have
+// one at hand. A rejection there needs its own assertion; the loopback inbox
+// posts it alone.
 
 (function () {
   'use strict';
@@ -38,6 +27,8 @@
   var result = document.getElementById('presence-result');
   var busy = false;
   var done = false;
+  // Ends the decisions of this page after a final outcome or a canceled one-shot
+  // ceremony. The revoke button is not among them; /static/revoke.js owns it.
   function finish() {
     done = true;
     [approve, cancel, reject].forEach(function (button) {
@@ -49,11 +40,10 @@
   var decode = shared.b64urlDecode;
   var encode = shared.b64urlEncode;
   function SessionEnded() {}
-  // Sends one guarded POST and resolves to its status and JSON body. A body
-  // that is not JSON, a bare 404 of an ended session among them, rejects
-  // with SessionEnded. An inbox decision whose answer is lost rejects with
-  // NO_ANSWER; the page of a command does not, because the command reports the
-  // outcome.
+  // Rejects with SessionEnded for a complete body that is not JSON, because an
+  // ended session answers with a bare 404. An inbox decision rejects with
+  // NO_ANSWER when its answer is lost or a success is not JSON. The page of a
+  // command does not, because the command reports the outcome.
   async function send(action, body) {
     var request = {
       method: 'POST', credentials: 'same-origin', headers: {
@@ -96,10 +86,9 @@
       ? 'Protected consent requires a browser with WebAuthn user verification; no approval is recorded.'
       : 'Protected consent is canceled; no approval is recorded.';
   }
-  // Runs one ceremony: a challenge for the rendered consent view and an
-  // assertion with user verification over it. Resolves to the raw response
-  // bytes to post, or to null once the ceremony has ended and the result shows
-  // why.
+  // Gets a challenge for the shown consent view and a user-verified assertion
+  // over it. Resolves to the raw response to post, or to null when the result
+  // already shows why there is none.
   async function ceremony() {
     if (!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials || !navigator.credentials.get) {
       await end('browser_unavailable'); return null;

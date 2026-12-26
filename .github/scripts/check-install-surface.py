@@ -3,101 +3,20 @@
 
 Usage: check-install-surface.py [ROOT]
 
-ROOT defaults to the current directory and must be a git work tree.
-The check reads the Markdown files `git ls-files '*.md'` lists.
-It excludes `CHANGELOG.md`, `changelog.d/**`, `crates/*/vendor/**`,
-`crates/*/tests/fixtures/**`, and `.github/scripts/fixtures/**`.
-These paths describe recorded artifacts rather than the install surface.
-The check also reads the root `Cargo.toml` and both wallet crate manifests.
-It prints one line per violation and exits 1 when it finds any,
-0 when it finds none, and 2 when it cannot run.
+ROOT defaults to the current directory and must be a git work tree. The check
+reads the tracked Markdown files that `is_scanned` accepts, the root
+`Cargo.toml`, and both wallet crate manifests. It prints one line per
+violation and exits 1 when it finds any, 0 when it finds none, and 2 when it
+cannot run.
 
-Fenced blocks. A fence opens on a line of three or more backticks or tildes,
-after optional indentation and list markers such as `-` or `1.`. A backtick
-line whose info string holds a backtick opens no fence, because it starts an
-inline code span. A fence closes on a line of at least as many of its
-character, or at the end of the file.
-
-Command units. Rule 1 and rule 3b evaluate command units:
-
-- The code of a fenced-block line: the line without its shell comment, with
-  backslash continuations joined to the next line. A comment starts at a `#`
-  that begins a word outside single and double quotes.
-- The content of an inline code span. Spans are parsed per paragraph, so a span
-  can wrap across lines; a line break inside a span reads as a space.
-- A command named in prose, in a shell comment or on a prose line outside
-  every inline code span. The unit runs from a `cargo install` or
-  `cargo binstall` token to the next such token or the end of the line, with
-  backticks removed.
-  This covers prose commands and YAML frontmatter such as the `SKILL.md`
-  `compatibility` value. A comment is its own unit, so a flag it names does
-  not count for the code.
-
-Each unit is split into commands at `&&`, `||`, `;`, and `|`. A crate name
-matches only when neither a word character nor `-` adjoins it, so
-`stellar-agent-mcp-macros` is not `stellar-agent-mcp`.
-
-Rule 1, locked installs of the CLI package:
-- No `cargo install` or `cargo binstall` command names `stellar-agent-mcp`,
-  alone or beside `stellar-agent-cli`. That package is a library with no
-  executable; `stellar-agent-cli` installs the `stellar-agent` executable.
-- A `cargo install` command that names `stellar-agent-cli`,
-  `stellar-agent-mcp`, or `Soneso/stellar-agent-wallet` passes `--locked`.
-- A `cargo binstall` command that names one of them passes `--locked` and
-  `--disable-strategies` with a value that includes both `quick-install` and
-  `compile`. The value may be a comma list, quoted or not, in the `=` or the
-  space form, and the check merges repeated flags.
-- In a fenced block whose code or comments name `git clone` of
-  `Soneso/stellar-agent-wallet`, every `cargo build` command passes `--locked`.
-
-Rule 2, version pins. In the scanned Markdown, each of these equals
-`[workspace.package].version` of the root `Cargo.toml`:
-- the version of `stellar-agent-cli@<semver>` and `stellar-agent-mcp@<semver>`;
-- the tag of `git clone ... --branch v<semver>`, `--branch=v<semver>`, or
-  `-b v<semver>`;
-- the tag of each `releases/download/v<semver>`, whatever follows it: an
-  archive name, `/SHA256SUMS`, or the quote that closes a base URL. The tag
-  is the longest semver after the `v`.
-A name `stellar-agent-<semver>...`, such as a release archive, starts with
-`stellar-agent-<version>` and ends there or continues with `.`, or with `-` and
-then a placeholder or the architecture of a release target. A prerelease may
-contain `-`, so the architecture marks where the version ends: at version
-`0.1.0`, the name `stellar-agent-0.1.0-alpha.9-aarch64-apple-darwin.tar.xz`
-fails. The check ignores a placeholder such as `<version>`, which is not a
-semver, and a sentence-final dot is not part of a semver.
-
-Rule 3, typed seeds: no line of the scanned Markdown assigns an S-strkey
-literal (a full 56-character seed, or a placeholder such as `S...`, `S…`, or
-`SABC...WXYZ`):
-- a shell assignment `NAME=S...`, quoted or not, with or without `export`,
-  standalone or as a command prefix, in a fence, an inline span, or prose;
-- a PowerShell assignment `$env:NAME = 'S...'` or `"S..."`, with `env` in any
-  case;
-- a cmd assignment `set NAME=S...` or `set "NAME=S..."`.
-
-Rule 3b, unset after a hidden read. A secret read is a command `read` in the
-code of a fenced-block line, after any leading `NAME=value` assignments, whose
-option words (words that start with `-`) together contain the letter `s`.
-Examples are `read -rs NAME`, `read -sr NAME`, `read -r -s NAME`, and
-`IFS= read -rs NAME`. It reads each identifier word among its arguments. For
-each secret read of NAME, the first of these that follows it decides the
-outcome:
-- `unset` naming NAME in the code of a later line of the block or of a later
-  block, or in an inline code span of the first paragraph after the block: the
-  read passes;
-- another secret read of NAME in a later fenced block: violation;
-- the next Markdown heading, of any level, or the end of the file: violation.
-A paragraph that follows a heading is not the paragraph after the block.
-
-Rule 4, binstall metadata: in the CLI manifest, `package.metadata.binstall`
-equals EXPECTED_BINSTALL exactly, so a changed, missing, or extra key or
-override table fails. The MCP manifest is a library: it declares no
-`[[bin]]` target and no `package.metadata.binstall`, and unless it sets
-`autobins = false`, its directory holds no `src/main.rs` or `src/bin`, which
-Cargo would build as executables. Both manifests set
-`package.repository` to `{ workspace = true }`, and the root
-`[workspace.package].repository` equals EXPECTED_REPOSITORY, which binstall's
-`{ repo }` template expands to.
+Rules:
+- 1: each documented install of a wallet crate locks its dependencies, and none
+  names the library package.
+- 2: each documented wallet version pin equals the workspace version.
+- 3: no line assigns a secret seed literal to a variable.
+- 3b: a secret `read` in a fenced block has a later `unset`.
+- 4: the binstall metadata and the repository fields hold their expected
+  values, and the MCP package is a library.
 """
 
 from __future__ import annotations
@@ -243,6 +162,9 @@ def fail_to_run(message: str) -> NoReturn:
 
 def is_scanned(path: str) -> bool:
     """Whether the check reads PATH, relative to ROOT, when Git tracks it.
+
+    The changelog, vendored files and fixtures describe recorded artifacts,
+    not the install surface.
 
     preflight.sh selects the self-test of this check when a changed path
     passes, so the self-test runs whenever a file it injects into changes.
@@ -447,7 +369,11 @@ def named_commands(text: str) -> list[tuple[int, str]]:
 
 
 def command_units(document: Document) -> list[tuple[int, str]]:
-    """Every rule 1 command, with the line it starts on."""
+    """Every rule 1 command, with the line it starts on.
+
+    The code of a fenced block, a shell comment in it, an inline code span,
+    and an install command named in prose are read apart, so a flag in a
+    comment does not count for the code beside it."""
     units = []
     for fence in document.fences:
         for number, line in logical_lines(fence):
@@ -476,6 +402,9 @@ def disabled_strategies(command: str) -> set[str]:
 
 
 def check_rule_1(document: Document, report: Report) -> None:
+    """An install of a wallet package passes --locked, and binstall also disables
+    the strategies in REQUIRED_DISABLED_STRATEGIES. No install names the library
+    package. A block that clones this repository builds with --locked."""
     for number, command in command_units(document):
         if not WALLET_TARGET.search(command):
             continue
@@ -514,6 +443,9 @@ def check_rule_1(document: Document, report: Report) -> None:
 
 
 def check_rule_2(document: Document, version: str, report: Report) -> None:
+    """Crate pins, clone tags, release tags and archive names carry the workspace
+    version. A placeholder such as `<version>` is no semver and passes."""
+
     def differs(line: int, found: str, text: str) -> None:
         message = f"pin {found} differs from the workspace version {version}: {text}"
         report.add(document.path, line, "2", message)
@@ -529,7 +461,10 @@ def check_rule_2(document: Document, version: str, report: Report) -> None:
 
 
 def names_version(name: str, version: str) -> bool:
-    """Whether NAME, the text after `stellar-agent-`, starts with VERSION as rule 2 defines."""
+    """Whether NAME, the text after `stellar-agent-`, starts with VERSION.
+
+    A prerelease can contain `-`, so only the architecture of a release target
+    or a placeholder may follow VERSION and a `-`."""
     if name == version or name.startswith(f"{version}."):
         return True
     if not name.startswith(f"{version}-"):
@@ -539,6 +474,8 @@ def names_version(name: str, version: str) -> bool:
 
 
 def check_rule_3(document: Document, report: Report) -> None:
+    """No shell, PowerShell or cmd assignment of an S-strkey, whole or shortened
+    as in `S...`, because a typed seed stays in the shell history."""
     for index, line in enumerate(document.lines, start=1):
         for form, pattern in SEED_ASSIGNMENTS:
             match = pattern.search(line)
@@ -548,7 +485,9 @@ def check_rule_3(document: Document, report: Report) -> None:
 
 
 def read_names(command: str) -> list[str]:
-    """Names a secret `read` sets, or an empty list when COMMAND is not one."""
+    """Names a secret `read`, one with the option letter `s`, sets.
+
+    Returns an empty list for any other command."""
     words = command.split()
     while words and ASSIGNMENT.match(words[0]):
         words = words[1:]
@@ -583,7 +522,11 @@ def check_rule_3b(document: Document, report: Report) -> None:
 def unset_outcome(
     document: Document, fence_index: int, rest: list[tuple[int, str]], name: str
 ) -> str | None:
-    """Return None when an unset of NAME follows, else why the read fails."""
+    """Return None when an unset of NAME follows, else why the read fails.
+
+    The unset stands in a later line of the block, in a code span of the first
+    paragraph after the block, or in a later block before the next heading and
+    before the next secret read of NAME."""
     if any(name in unset_names(command) for _, line in rest for command in commands(line)):
         return None
     fence = document.fences[fence_index]
@@ -608,6 +551,8 @@ def unset_outcome(
 
 
 def check_rule_4(root: pathlib.Path, workspace: dict, report: Report) -> None:
+    """The CLI binstall table equals EXPECTED_BINSTALL, and both packages inherit
+    EXPECTED_REPOSITORY, which the `{ repo }` template expands to."""
     repository = workspace.get("workspace", {}).get("package", {}).get("repository")
     if repository != EXPECTED_REPOSITORY:
         message = (

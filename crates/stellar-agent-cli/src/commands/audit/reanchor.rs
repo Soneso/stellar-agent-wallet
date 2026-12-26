@@ -1,108 +1,45 @@
-//! `stellar-agent audit reanchor --profile <name>` with
-//! `--acknowledge-rollback`, `--acknowledge-binding-change`, or both: move the
-//! audit log's keyring-held tip anchor to the log's current tip.
+//! `audit reanchor`: accepts the audit log as it is now, after the operator acknowledged why.
 //!
-//! # When this is needed
+//! The tip anchor keeps the entry count, the tip hash and the end offset of the log in the keyring,
+//! outside the file. The audit binding keeps a digest of the log path and the keyring place of the
+//! audit key.
+//! When the log or the profile no longer matches them, keyed writers refuse with
+//! `audit.tip_anchor_mismatch`, `audit.tip_anchor_missing` or `audit.log_binding_changed`.
 //!
-//! The tip anchor keeps the active log file's entry count, tip hash, and byte
-//! offset in the keyring, outside the log file. A log that no longer contains
-//! the anchored tip (restored from an older copy, truncated, or replaced) makes
-//! every value-moving verb refuse with `audit.tip_anchor_mismatch`, and makes
-//! `audit verify --profile` refuse the same way.
+//! A restored backup and an attack look the same here, so the command cannot decide. It refuses
+//! until the operator names each condition. It also cannot detect a keyring that was restored
+//! together with the log.
 //!
-//! The audit binding records the log path digest and audit-key coordinate a
-//! persisted profile writes under. A profile edited to name another log or key
-//! makes every keyed audit writer refuse with `audit.log_binding_changed`. This
-//! verb is the only way out of either state.
+//! # Required flags
 //!
-//! The anchor, the re-anchor counter, and the audit binding live in the
-//! keyring, outside the log file. Anyone who can restore the keyring's own
-//! storage together with the log can restore an older state. With a headless
-//! keyring backend these entries are kept in a file on the same host. Anyone
-//! who can write that file can restore older entries or delete one, which
-//! needs no key material.
+//! - Binding equal or absent: `--acknowledge-rollback`.
+//! - Binding changed or unreadable: `--acknowledge-binding-change`. If the anchor also disagrees
+//!   with the log, `--acknowledge-rollback` too.
+//! - Last entries without a valid tag in a log whose tags are in force:
+//!   `--acknowledge-unauthenticated-tail` in addition.
 //!
-//! # Why the acknowledgement is required
+//! Flags that are not needed are ignored. A log that only grew past its anchor agrees. An absent
+//! anchor disagrees when [`PriorAnchoring::find`] shows that the log was anchored before.
 //!
-//! Moving the anchor forgives whatever caused the disagreement, and accepting a
-//! binding change forgives whatever changed the profile. Either may have been
-//! the operator or tampering. The verb cannot tell them apart, so it refuses
-//! until the operator acknowledges each condition. Without the flag the
-//! recorded state asks for, the verb only reads: it opens no writer and needs
-//! no audit key, so the refusal also reports beside a running server, creates
-//! nothing, and exits 1.
+//! A missing flag changes no entry, anchor, binding or queued row. At preflight, a missing
+//! `--acknowledge-rollback` or `--acknowledge-binding-change` refuses before the writer opens. That
+//! refusal needs no audit key, creates no file, and also works beside a running server.
 //!
-//! # The acknowledgement matrix
+//! Entries without a valid tag are found only through the writer. Its open creates missing lock
+//! files before that refusal. The same holds when the log changes between the first check of the
+//! flags and the check under the lock.
 //!
-//! - Binding equal or absent: `--acknowledge-rollback` is required and
-//!   `--acknowledge-binding-change` is ignored. The verb re-anchors, bumps the
-//!   counter, appends `rollback_acknowledged`, and records an absent binding.
-//!   This row covers a disagreeing anchor (`audit.tip_anchor_mismatch`) and a
-//!   missing one (`audit.tip_anchor_missing`): an absent anchor on a log that
-//!   shows it was anchored before, through a recorded binding, a chain-root
-//!   sidecar, or an `audit_tip_anchored` row.
-//! - Binding changed or unreadable, anchor agreeing or absent without evidence:
-//!   `--acknowledge-binding-change` is required and `--acknowledge-rollback` is
-//!   ignored. The verb appends one `binding_changed` row.
-//! - Binding changed or unreadable, anchor disagreeing, which includes an
-//!   absent anchor whose log shows prior anchoring: both flags are required.
-//!   The verb appends `rollback_acknowledged`, then `binding_changed`.
-//! - In every row of this matrix, an active file that ends in entries without
-//!   a valid entry tag, on a log whose entry tags are in force, also requires
-//!   `--acknowledge-unauthenticated-tail`. The verb keeps those entries and
-//!   appends an `audit_entries_quarantined` row naming their count directly
-//!   after them, before its `audit_tip_anchored` rows. Without such entries
-//!   the flag is ignored. The count is decided under the writer's lock.
+//! # Order of the repair
 //!
-//! An anchor disagrees when the anchor-against-walk rule of `audit verify`
-//! refuses it, or when it cannot be parsed. A log that moved forward past its
-//! anchor agrees. The binding and the flags are checked before the repair
-//! writer opens, because opening creates the directory, the lock sidecar, and
-//! the log file. For a changed binding, disagreement is decided again under
-//! the writer's lock, and that decision is the one acted on.
+//! The whole active file is replayed first, so a log with a broken chain is refused. The entries
+//! without a valid tag stay and get an `audit_entries_quarantined` row directly after them. If the
+//! last of them hands over to the next file, no row can follow it and the repair refuses. Then
+//! the anchor moves, the counter goes up by one, and each other acknowledged condition gets one
+//! `audit_tip_anchored` row. Queued operator rows follow. The new binding is stored last, so a run
+//! that stops earlier leaves the refusal in place and can be repeated.
 //!
-//! An absent anchor disagrees when a chain-root sidecar or an
-//! `audit_tip_anchored` row shows prior anchoring, and agrees otherwise. Both
-//! decisions apply this rule. The decision under the lock reads the rows from
-//! the writer's replay of the active file, the same facts the writer's own
-//! `audit.tip_anchor_missing` refusal reads.
-//!
-//! # What it does
-//!
-//! Replays the whole active file first, so a log whose own hash chain is broken
-//! is refused rather than blessed. Without a stored audit key it repairs the
-//! log unkeyed; a key that is there but unreadable or refused stops the run
-//! with that key's own code. Then it writes the current tip as the anchor,
-//! increments the current path's monotonic re-anchor counter once, and appends
-//! one `audit_tip_anchored` row per acknowledged condition, each carrying the
-//! one bumped count. A `rollback_acknowledged` row names this path's superseded
-//! anchor. A `binding_changed` row names the anchor of the log path the
-//! previous binding named, or none when that binding was unreadable. The new
-//! binding is stored last, so a run that stops earlier leaves the refusal in
-//! place and a rerun appends its rows again.
-//!
-//! After the last repair row, and before the new binding is stored, it drains
-//! the audit outbox. Operator rows queued while the log was refused follow the
-//! repair rows. A drain refusal does not undo the repair: the verb succeeds
-//! and lists the refusal under `warnings`, led by its `audit.*` sub-code, and
-//! the rows stay queued. Without a required acknowledgement the log, the
-//! anchors, the binding, and the outbox are left unchanged.
-//!
-//! # Concurrency
-//!
-//! Repair takes the audit writer's exclusive sidecar lock. While an MCP server
-//! holds any audit carrier, a run with the required flags refuses with
-//! `audit.carriers_busy`.
-//! Stop that server, repair, and start it again. The server acquires its writer
-//! when needed, including for V1 reservation reconciliation during simulation.
-//! The registry normally retains it until exit. A replaced-file refusal during
-//! acquisition marks it for eviction; a later acquisition drops it once callers
-//! release it.
-//!
-//! # Exit codes
-//!
-//! - 0 on success.
-//! - 1 without a required acknowledgement, and on any failure.
+//! The command needs every audit lock and refuses with `audit.carriers_busy` while an MCP server
+//! holds one. Stop that server first.
 
 use clap::Args;
 use serde::Serialize;
@@ -125,7 +62,6 @@ use crate::common::render;
 
 use super::super::profile::audit_emit::{absent_key_as_none, load_audit_hmac_key};
 
-/// Arguments for the `audit reanchor` subcommand.
 #[derive(Debug, Args)]
 pub struct ReanchorArgs {
     #[arg(long, value_name = "NAME", required = true, help = help::PROFILE_REQUIRED)]
@@ -145,57 +81,37 @@ pub struct ReanchorArgs {
     pub acknowledge_unauthenticated_tail: bool,
 }
 
-/// Success payload for the `audit reanchor` envelope.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) struct ReanchorData {
-    /// Profile whose audit log was re-anchored.
     profile: String,
-    /// Coordinates of the replaced anchor as `<entry count>:<end offset>`,
-    /// `None` when the log had never been anchored, or a structural description
-    /// when the stored value could not be parsed.
+    /// The replaced anchor as `<entry count>:<end offset>`. `None` when there was none, or a
+    /// description when the stored value could not be parsed.
     previous_anchor: Option<String>,
-    /// Coordinates of the anchor now in force, or `none` when the repaired log
-    /// has no entries to anchor.
+    /// The anchor stored after the repair and the drain, in the same form, or `none` when none is
+    /// stored.
     current_anchor: String,
-    /// The current path's re-anchor counter after this run. Each run bumps it
-    /// once, whether it acknowledged a rollback, a binding change, or both.
+    /// Goes up by one per run, however many conditions the run acknowledged.
     reanchor_count: u64,
-    /// The conditions this run acknowledged, in the order their rows were
-    /// appended: `unauthenticated_tail`, `rollback`, `binding_change`.
+    /// In the order of their rows: `unauthenticated_tail`, `rollback`, `binding_change`.
     acknowledged: Vec<&'static str>,
-    /// Number of entries the `audit_entries_quarantined` row of this run
-    /// covers; 0 when the run quarantined nothing.
+    /// The number of entries that this run marked as unverified.
     quarantined_rows: u64,
-    /// How the recorded audit binding compared with the profile before this
-    /// run: `absent`, `equal`, `changed`, or `unreadable`.
+    /// The binding before this run: `absent`, `equal`, `changed` or `unreadable`.
     recorded_binding: &'static str,
-    /// For a binding change, the anchor of the log path the previous binding
-    /// named, as `<entry count>:<end offset>`. `None` when nothing was
-    /// anchored there, when the recorded binding was unreadable, or when no
-    /// binding change was acknowledged.
+    /// After a binding change, the anchor of the log that the previous binding named. `None` when
+    /// that log had no anchor, the old binding was unreadable, or the binding did not change.
     previous_binding_anchor: Option<String>,
-    /// Number of queued audit-outbox rows appended after the repair rows.
-    /// Omitted when the drain refused: the rows appended before the refusal
-    /// stay queued and are appended again by the next drain.
+    /// Queued rows that followed the repair rows. Absent when the drain refused. All rows then stay
+    /// queued, and the next drain appends them again.
     #[serde(skip_serializing_if = "Option::is_none")]
     outbox_drained: Option<usize>,
-    /// Conditions the repair stood despite, each led by its `audit.*`
-    /// sub-code: `audit.outbox_unusable`, `audit.outbox_busy`,
-    /// `audit.outbox_rows_missing`, or the
-    /// condition an append of the drain refused on, such as
-    /// `audit.io_error`. Omitted when empty.
+    /// Refusals of the drain, which do not undo the repair. Each starts with its `audit.*` code.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
 }
 
-/// Runs the `audit reanchor` subcommand.
-///
-/// Returns `0` on success, `1` on refusal or failure.
-///
-/// # Panics
-///
-/// Never panics.
+/// Runs `audit reanchor` and returns the exit code.
 pub(super) fn run(args: &ReanchorArgs) -> i32 {
     run_with_dependencies(
         args,
@@ -210,13 +126,8 @@ pub(super) fn run(args: &ReanchorArgs) -> i32 {
     )
 }
 
-/// Testable core of [`run`] with the profile loader and the platform-keyring
-/// initializer injected.
-///
-/// Production callers use [`run`]. Tests substitute an in-memory profile backed
-/// by a temp-dir audit log and a no-op initializer, so the acknowledgement gate
-/// and the repair itself can be driven against a mock keyring store without
-/// touching the OS keychain or a persisted profile file.
+/// [`run`] with the profile loader and the keyring start injected, so that a test needs neither a
+/// stored profile nor the platform keyring.
 fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &ReanchorArgs,
     load_profile: LoadProfile,
@@ -238,10 +149,8 @@ where
     }
 }
 
-/// Performs the repair and returns what the verb renders, or the refusal.
-///
-/// Crate-visible so the key rotation's tests drive the re-anchor that a
-/// lost-key recovery runs between its two rotation attempts.
+/// Repairs the anchor and returns the payload, or the refusal. The tests of the key rotation call
+/// it too.
 pub(crate) fn reanchor<LoadProfile, InitKeyring>(
     args: &ReanchorArgs,
     load_profile: LoadProfile,
@@ -254,9 +163,8 @@ where
     let profile = load_profile(&args.profile)?;
     init_keyring()?;
 
-    // The binding is read before the repair writer opens: opening creates the
-    // directory, the lock sidecar, and the log file at the path the profile
-    // names.
+    // Before the writer opens, because that open creates the directory, the lock files and the log
+    // at the path that the profile names. A changed path needs an acknowledgement first.
     let binding_store = KeyringAuditBindingStore::for_profile(&args.profile);
     let expected = AuditBinding::for_profile(&profile);
     let recorded = binding_store.classify(&expected)?;
@@ -281,7 +189,7 @@ where
     let report = writer
         .reanchor_acknowledging(&acknowledgements)
         .map_err(|e| writer_error(&e, &args.profile))?;
-    // An absent binding is recorded after a successful repair.
+    // Only after the repair succeeded.
     if recorded == RecordedBinding::Absent {
         binding_store.store(&expected)?;
     }
@@ -294,14 +202,12 @@ where
     ))
 }
 
-/// The refusal for a run without `--acknowledge-rollback`, naming the anchor in
-/// force, the one the repair would write, and an unfinished last row, which the
-/// repair refuses. Built from reads alone.
+/// The refusal without `--acknowledge-rollback`. It names the stored anchor and the observed tip of
+/// the log, both from reads alone.
 ///
 /// # Errors
 ///
-/// The failure to read the stored anchor, and the refusal of a log whose chain
-/// is broken or whose path does not name a regular file.
+/// When the stored anchor or the log cannot be read, or when the chain of the log is broken.
 fn rollback_not_acknowledged(
     args: &ReanchorArgs,
     profile: &Profile,
@@ -318,26 +224,19 @@ fn rollback_not_acknowledged(
     ))
 }
 
-/// What the refusal names in place of coordinates when no anchor is stored or
-/// the log holds no entry: a word, so it never reads as a position in the log.
+/// A word, so that nobody reads it as a position in the log.
 const NO_ANCHOR: &str = "none";
 
-/// The coordinates of `anchor`, or [`NO_ANCHOR`] for a log without entries.
 fn anchor_coordinates_or_none(anchor: Option<&TipAnchor>) -> String {
     anchor.map_or_else(|| NO_ANCHOR.to_owned(), TipAnchor::coordinates)
 }
 
-/// Whether the repair quarantines an unauthenticated tail, decided under the
-/// lock `writer` holds.
-///
-/// `false` when the active file ends in no entry without a valid entry tag,
-/// whatever the flag says.
+/// Whether the repair must quarantine last entries without a valid tag. Call it with the writer
+/// that performs the repair, because its lock keeps the count valid.
 ///
 /// # Errors
 ///
-/// [`ValidationError::AuditUnauthenticatedTailNotAcknowledged`] for such
-/// entries without `--acknowledge-unauthenticated-tail`, and the writer's
-/// failure to count them.
+/// Refuses when such entries exist and `--acknowledge-unauthenticated-tail` is missing.
 fn unauthenticated_tail_acknowledged(
     args: &ReanchorArgs,
     writer: &AuditWriter,
@@ -359,12 +258,9 @@ fn unauthenticated_tail_acknowledged(
     Ok(true)
 }
 
-/// The arm of [`reanchor`] for a binding that changed or does not parse.
-///
-/// `--acknowledge-binding-change` is required. `--acknowledge-rollback` is
-/// required too when the current path's anchor disagrees with its log, and is
-/// ignored otherwise. A missing flag refuses before the repair writer opens
-/// and writes nothing. The new binding is stored after every row is appended.
+/// [`reanchor`] for a binding that changed or cannot be read. At preflight, a missing
+/// `--acknowledge-binding-change` or `--acknowledge-rollback` refuses before the writer opens, so
+/// nothing is created at the path that the profile now names.
 fn reanchor_binding_change(
     args: &ReanchorArgs,
     profile: &Profile,
@@ -381,8 +277,7 @@ fn reanchor_binding_change(
     reanchor_binding_change_locked(args, binding_store, expected, recorded, &mut writer)
 }
 
-/// Rechecks the acknowledgements and performs the repair under the writer lock.
-/// `recorded` is a binding that `refuses()`.
+/// Checks the flags again under the writer's lock and repairs the log.
 fn reanchor_binding_change_locked(
     args: &ReanchorArgs,
     binding_store: &KeyringAuditBindingStore,
@@ -390,8 +285,7 @@ fn reanchor_binding_change_locked(
     recorded: &RecordedBinding,
     writer: &mut AuditWriter,
 ) -> Result<ReanchorData, WalletError> {
-    // Decided again under the lock from the writer's replay of the active
-    // file; this decision is the one acted on.
+    // The log can change before the lock is held, so this decision counts, not the earlier one.
     let disagreeing = writer
         .stored_anchor_disagrees(recorded.history())
         .map_err(|e| writer_error(&e, &args.profile))?;
@@ -424,8 +318,8 @@ fn reanchor_binding_change_locked(
     let report = writer
         .reanchor_acknowledging(&acknowledgements)
         .map_err(|e| writer_error(&e, &args.profile))?;
-    // Stored last: a run that stops before this write leaves the refusal in
-    // place, and a rerun appends its rows again.
+    // Last, so that a run that stops earlier leaves the refusal in place. A repeated run appends
+    // its rows again.
     binding_store.store(expected)?;
     Ok(reanchor_data(
         &args.profile,
@@ -436,8 +330,6 @@ fn reanchor_binding_change_locked(
     ))
 }
 
-/// The refusal for a changed binding whose required flags are not all given;
-/// `missing` names the flags still needed.
 fn binding_change_not_acknowledged(args: &ReanchorArgs, missing: &'static str) -> WalletError {
     WalletError::Validation(ValidationError::AuditBindingChangeNotAcknowledged {
         profile: args.profile.clone(),
@@ -445,8 +337,7 @@ fn binding_change_not_acknowledged(args: &ReanchorArgs, missing: &'static str) -
     })
 }
 
-/// The acknowledgement flags a changed binding still needs, or `None` when
-/// every required flag is present.
+/// The flags that are still missing for a changed binding, or `None`.
 fn missing_acknowledgements(args: &ReanchorArgs, disagreeing: bool) -> Option<&'static str> {
     let rollback_missing = disagreeing && !args.acknowledge_rollback;
     match (args.acknowledge_binding_change, rollback_missing) {
@@ -457,13 +348,10 @@ fn missing_acknowledgements(args: &ReanchorArgs, disagreeing: bool) -> Option<&'
     }
 }
 
-/// Whether the current path's stored anchor disagrees with its log, decided
-/// without opening a writer.
+/// Whether the stored anchor disagrees with the log, decided without a writer.
 ///
-/// Reads the stored value and walks the log read-only. An absent anchor
-/// disagrees when evidence of prior anchoring survives. An unparseable anchor
-/// disagrees. A log that cannot be walked has no tip an anchor could agree
-/// with, so a present anchor disagrees with it.
+/// An anchor that cannot be parsed disagrees, and so does an anchor of a log that cannot be walked.
+/// An absent anchor disagrees when something shows that the log was anchored before.
 fn anchor_disagrees_with_log(
     profile: &Profile,
     binding: BindingHistory,
@@ -486,7 +374,6 @@ fn anchor_disagrees_with_log(
     )
 }
 
-/// The anchor store of the log path and audit key `profile` names.
 fn profile_anchor_store(profile: &Profile) -> KeyringTipAnchorStore {
     KeyringTipAnchorStore::new(
         &profile.audit_log_hash_chain_key_id,
@@ -494,7 +381,6 @@ fn profile_anchor_store(profile: &Profile) -> KeyringTipAnchorStore {
     )
 }
 
-/// Reads the anchor `store` holds, without a writer.
 fn stored_anchor(store: &KeyringTipAnchorStore) -> Result<StoredTipAnchor, WalletError> {
     let raw = store
         .load_raw()
@@ -502,21 +388,13 @@ fn stored_anchor(store: &KeyringTipAnchorStore) -> Result<StoredTipAnchor, Walle
     Ok(StoredTipAnchor::from_raw(raw.as_deref()))
 }
 
-/// Reads the anchor of the log path a previous binding named, at the
-/// coordinate that binding's audit key and path digest derive.
-///
-/// Returns its `<entry count>:<end offset>` coordinates, a structural
-/// description when the stored value does not parse, or `None` when nothing
-/// was anchored there.
+/// The anchor of the log that the previous binding named, in the form of
+/// [`ReanchorData::previous_anchor`].
 fn previous_binding_anchor(old: &AuditBinding) -> Result<Option<String>, WalletError> {
     let store = KeyringTipAnchorStore::for_path_digest(&old.audit_key, &old.log_path_sha256);
     Ok(stored_anchor(&store)?.coordinates())
 }
 
-/// The success payload for a completed repair.
-///
-/// A drain refusal after the repair is a warning: the repair stands and the
-/// queued rows stay queued.
 fn reanchor_data(
     profile: &str,
     report: ReanchorReport,
@@ -538,17 +416,11 @@ fn reanchor_data(
     }
 }
 
-/// Opens the profile's audit writer with the tip-anchor check SKIPPED.
+/// Opens the writer without the tip-anchor check, which would refuse exactly the logs that need
+/// this repair. The locks and the replay of the whole file still apply.
 ///
-/// An ordinary open would refuse on exactly the logs this verb exists to
-/// repair. The writer still takes the exclusive sidecar lock, and
-/// [`AuditWriter::reanchor_acknowledging`] still replays the whole file before
-/// moving the anchor, so a broken chain is refused on its own merits.
-///
-/// A profile with no chain-root key yet opens unkeyed: the anchor is
-/// independent of that key, and refusing would leave an unkeyed log with no
-/// repair path. Every other failure to read the key refuses: an unkeyed repair
-/// of a keyed log would write rows without an entry tag.
+/// Without an audit key the open is unkeyed, because the anchor does not depend on it. Every other
+/// key failure refuses, so a keyed log never gets rows without a tag.
 fn open_repair_writer(profile: &Profile, profile_name: &str) -> Result<AuditWriter, WalletError> {
     let hmac_key = absent_key_as_none(load_audit_hmac_key(profile, profile_name))?;
     let tip_anchor = KeyringTipAnchorStore::shared(
@@ -559,16 +431,10 @@ fn open_repair_writer(profile: &Profile, profile_name: &str) -> Result<AuditWrit
         .map_err(|e| writer_error(&e, profile_name))
 }
 
-/// Maps a writer failure into the CLI envelope model.
-///
-/// Delegates to [`super::audit_writer_error`], which keeps the `audit.*` and
-/// `auth.*` codes it documents, such as `audit.tip_anchor_mismatch` and
-/// `audit.carriers_busy`; every other failure carries `audit.reanchor_failed`.
+/// Maps a writer failure; see [`super::audit_writer_error`].
 fn writer_error(e: &WriterError, profile_name: &str) -> WalletError {
     super::audit_writer_error(e, "audit.reanchor_failed", profile_name)
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

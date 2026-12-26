@@ -1,4 +1,4 @@
-//! Shared helpers for the `approve` subcommand group.
+//! Store access and error mapping that the `approve` subcommands share.
 
 use std::path::PathBuf;
 
@@ -14,7 +14,6 @@ use stellar_agent_core::profile::schema::default_approval_dir;
 
 use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
 
-/// Resolves the approval directory or returns its approval-specific refusal.
 pub(crate) fn approval_store_dir() -> Result<PathBuf, WalletError> {
     default_approval_dir().map_err(|_| {
         WalletError::Approval(ApprovalFailure::StoreDirError {
@@ -23,17 +22,14 @@ pub(crate) fn approval_store_dir() -> Result<PathBuf, WalletError> {
     })
 }
 
-/// The pending-approval store file of `profile_name`:
-/// `<approval_dir>/<profile_name>.toml`.
 pub(super) fn approval_store_path(profile_name: &str) -> Result<PathBuf, WalletError> {
     Ok(approval_store_dir()?.join(format!("{profile_name}.toml")))
 }
 
-/// Resolves the profile name of `approve gc` and `approve list`.
+/// The profile name of `approve gc` and `approve list`.
 ///
-/// Both commands join the name into the store path without the profile
-/// loader, which validates names on the other paths, so it is validated
-/// here and a name that would leave the data root is refused.
+/// Both put the name into a path without the profile loader that validates it elsewhere. The check
+/// here stops a name that would leave the data directory.
 pub(super) fn store_profile_name(flag: Option<&str>) -> Result<String, WalletError> {
     let name = resolve_profile_name(flag).name;
     validate_path_component_ascii_safe(&name).map_err(|reason| {
@@ -45,7 +41,6 @@ pub(super) fn store_profile_name(flag: Option<&str>) -> Result<String, WalletErr
     Ok(name)
 }
 
-/// Opens the pending-approval store of `profile_name` with the default retry.
 pub(super) fn open_profile_store(profile_name: &str) -> Result<PendingApprovalStore, WalletError> {
     open_with_retry(
         &approval_store_path(profile_name)?,
@@ -55,7 +50,6 @@ pub(super) fn open_profile_store(profile_name: &str) -> Result<PendingApprovalSt
     .map_err(|e| approval_store_open_error(&e))
 }
 
-/// The current Unix time in milliseconds, or `approval.clock_error`.
 pub(super) fn approval_now_unix_ms() -> Result<u64, WalletError> {
     stellar_agent_core::timefmt::now_unix_ms().map_err(|e| {
         WalletError::Approval(ApprovalFailure::ClockError {
@@ -64,21 +58,19 @@ pub(super) fn approval_now_unix_ms() -> Result<u64, WalletError> {
     })
 }
 
-/// Reports include a profile name only when it appears in the saved-profile
-/// directory. If that directory cannot be read, the name is omitted.
+/// Returns `name` only when a profile of that name is stored.
+///
+/// A name that came from the caller and names nothing does not go into a report. An unreadable
+/// profile directory drops the name too.
 pub(super) fn saved_profile_name(name: String) -> Option<String> {
     list_profiles()
         .is_ok_and(|saved| saved.contains(&name))
         .then_some(name)
 }
 
-/// Maps an [`ApprovalError`] from opening the pending-approval store onto a
-/// [`WalletError::Approval`] carrying a distinct wire code per failure class.
-///
-/// The `approve`, `approve gc`, and `approve list` paths
-/// share this mapping for store-open failures from `open_with_retry`. A caller
-/// that also writes the store can get an unconfirmed write, which is
-/// `approval.record_failed` because the store opened.
+/// Maps a failed store open to an approval error, with its own wire code for a permission problem,
+/// a wrong nonce length and a lock held by another writer. A caller that also writes the store can
+/// get an unconfirmed write, which is `approval.record_failed`.
 pub(crate) fn approval_store_open_error(e: &ApprovalError) -> WalletError {
     let detail = e.to_string();
     WalletError::Approval(match e {
@@ -92,18 +84,16 @@ pub(crate) fn approval_store_open_error(e: &ApprovalError) -> WalletError {
     })
 }
 
-/// Opens the pending store again after a wait that held no store lock, and
-/// loads the entry whose terms the command `shown` to the owner.
+/// Opens the pending store again after a wait without its lock, and loads the entry previously
+/// shown.
 ///
-/// The caller records its consent with the entry this returns: another process
-/// can change the stored entry while a question, a passkey ceremony or a keyring
-/// waits.
+/// The caller must record the consent with the returned entry, because another process can change
+/// the stored one during the wait.
 ///
 /// # Errors
 ///
-/// The refusals of [`approval_store_open_error`], and those of
-/// [`reload_shown_entry`], among them `approval.presence_changed` for an entry
-/// whose terms are no longer the shown ones.
+/// The refusals of [`approval_store_open_error`] and of [`reload_shown_entry`]. An entry whose
+/// terms are no longer the shown ones refuses with `approval.presence_changed`.
 pub(crate) fn reopen_shown_entry(
     store_path: &std::path::Path,
     binding: &AttestationBinding<'_>,

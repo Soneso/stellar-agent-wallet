@@ -1,40 +1,25 @@
-//! Server-rendered HTML for the approval-inbox pages.
+//! Server-rendered HTML of the inbox, detail, consent and session bootstrap
+//! pages.
 //!
-//! The server renders the inbox shell (`GET /inbox`), the detail and protected
-//! consent pages of one approval (`GET /approval/{nonce}`), the not-found page,
-//! and the session bootstrap page the successful bootstrap exchange returns.
-//! A script reads its values only from a `<script type="application/json">`
-//! data island (never inline JS); the browser does not execute
-//! `application/json` content, so the embedded values cannot escalate to script
-//! execution. All logic lives in same-origin `/static/` files, keeping the CSP
-//! at `script-src 'self'` with no `'unsafe-inline'`.
+//! # No script from page content
 //!
-//! Every summary value that reaches the HTML body (asset codes, memos,
-//! addresses) passes through [`escape_value`]: control and direction-override
-//! characters become visible escapes, then the text is HTML-escaped via
-//! [`html_escape`]. The data-island JSON is escaped via [`json_data_island`].
-//! Legacy payment, claim and trustline summaries decode the entry's envelope
-//! through [`PendingApprovalView`]. Canonical summaries render the stored intent;
-//! claim labels identify ledger-entry facts without another witness read at consent.
+//! A page holds no inline script, so the CSP stays at `script-src 'self'`. Values
+//! for the page scripts travel in a `<script type="application/json">` data
+//! island, which the browser does not execute; [`json_data_island`] escapes it. A
+//! value in the HTML body passes through [`escape_value`], or through
+//! [`html_escape`] when it holds no untrusted text.
 //!
-//! # Presentation
+//! # What the operator consents to
 //!
-//! The inbox and detail pages render the shared design from
-//! [`stellar_agent_loopback_http::brand`] (inline stylesheet, no fetched
-//! asset) plus the page-local rules in [`INBOX_STYLE`] and [`DETAIL_STYLE`].
-//! The identity rendered inside that design is the caller's
-//! [`PageIdentity`], which is neutral unless the deployment configured a
-//! display name or the project mark. Nothing in the transaction-detail block
-//! takes any input from it.
+//! The terms of a request are rendered by the server, so they are on the detail
+//! and consent pages even when no script runs. Of these terms a script only
+//! formats the timestamps and the remaining time; the raw timestamps stay
+//! without it.
 //!
-//! # What is server-rendered and what is not
-//!
-//! Everything the operator consents to is server-rendered: the amount in both
-//! denominations, the untruncated destination, and every remaining summary
-//! field, including the execution window on pending intent consent pages.
-//! The client reads `data-created-ms`, `data-expires-ms` and `data-expiry-form`
-//! to format timestamps and the remaining approval duration. If its script
-//! never runs, the raw timestamps stay on the page.
+//! Payment, claim and trustline terms come from the entry's envelope through
+//! [`PendingApprovalView`], or from the authenticated intent when the entry signs
+//! one. The configured [`PageIdentity`] changes the name and mark of a page,
+//! never the terms.
 
 use std::borrow::Cow;
 
@@ -50,22 +35,16 @@ use stellar_agent_core::observability::redact::escape_untrusted_text;
 use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_loopback_http::brand::{BRAND_STYLE, PageIdentity};
 
-// The single escaping definition every served page uses; re-exported so this
-// crate's public `html_escape` path is the same function
-// `stellar-agent-approval-remote` and `brand::PageIdentity` apply.
+// Shared with `stellar-agent-approval-remote`, so both surfaces use one escaping
+// function.
 pub use stellar_agent_loopback_http::escape::html_escape;
 use stellar_agent_loopback_http::escape::json_data_island;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Page-local styling
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The approval inbox's own rules: the rows, the heading of the settled
-/// section and the empty state.
+/// The rules of the inbox rows, the heading of the settled section and the
+/// empty state.
 ///
-/// Public because `stellar-agent-approval-remote` renders the same inbox from
-/// the same [`APP_SHARED_JS`](crate::APP_SHARED_JS) row markup; a second copy
-/// of these rules would let the two surfaces drift.
+/// `stellar-agent-approval-remote` uses the same rules, because it shows the same
+/// row markup.
 pub const INBOX_STYLE: &str = r"
 .approval {
   display: flex;
@@ -103,11 +82,8 @@ pub const INBOX_STYLE: &str = r"
 .ap-meta.toolset-gate { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
 ";
 
-/// The approval detail page's own rules: the decision card, its amount
-/// treatment, and the post-decision result panel.
-///
-/// Public for the same reason as [`INBOX_STYLE`]: both approval surfaces
-/// render the same decision card.
+/// The rules of the decision card and its result panel, also used by
+/// `stellar-agent-approval-remote`.
 pub const DETAIL_STYLE: &str = r"
 .approval-context {
   background: var(--field);
@@ -164,11 +140,11 @@ pub const DETAIL_STYLE: &str = r"
 }
 ";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Shared page furniture
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Builds inbox JSON with every display string visibly escaped once.
+/// The entries as JSON for the inbox script.
+///
+/// Control and direction-override characters in every string become visible
+/// escapes. The strings are not HTML-escaped, so a script must insert them as
+/// text.
 #[must_use]
 pub fn pending_json_value(pending: &[PendingApprovalView]) -> serde_json::Value {
     fn escape(value: &mut serde_json::Value) {
@@ -186,17 +162,13 @@ pub fn pending_json_value(pending: &[PendingApprovalView]) -> serde_json::Value 
     value
 }
 
-/// Render the page the successful bootstrap exchange returns.
+/// Renders the page that hands the session proof to the browser.
 ///
-/// The page is the only response that ever carries the session proof. The
-/// proof rides in the `#session-bootstrap-data` island together with the
-/// `sessionStorage` key and the fixed landing path; the same-origin
-/// `/static/session-bootstrap.js` stores the proof and replaces the location
-/// with that path. No inline script and no external resource, so the
-/// listener's `script-src 'self'` policy holds unchanged.
+/// The proof travels in the data island. `/static/session-bootstrap.js` stores it
+/// in `sessionStorage` and opens the landing page.
 ///
-/// Returns `None` for a purpose without a fixed landing path; its listener
-/// renders the page with [`render_session_bootstrap_destination`].
+/// Returns `None` for a purpose without a fixed landing page. Its listener calls
+/// [`render_session_bootstrap_destination`].
 #[must_use]
 pub(crate) fn render_session_bootstrap_page(
     proof_hex: &str,
@@ -207,8 +179,10 @@ pub(crate) fn render_session_bootstrap_page(
         .map(|path| render_session_bootstrap_destination(proof_hex, purpose, path))
 }
 
-/// The bootstrap page for `purpose` whose landing path is `destination`, a
-/// path the listener selects and never one taken from the request.
+/// [`render_session_bootstrap_page`] with the landing page `destination`.
+///
+/// The listener selects `destination`; it never comes from the request, which
+/// could otherwise redirect the operator.
 #[must_use]
 pub(crate) fn render_session_bootstrap_destination(
     proof_hex: &str,
@@ -239,8 +213,10 @@ pub(crate) fn render_session_bootstrap_destination(
     )
 }
 
-/// Returns `true` when a kind can be approved (attested / consented) from an
-/// approval page. Passkey kinds and rejected tombstones are informational there.
+/// Whether an approval page can approve this kind of entry.
+///
+/// A passkey request is approved in the WebAuthn bridge. A rejected, spent or
+/// inconsistent entry cannot be approved.
 #[must_use]
 pub fn kind_is_approvable(summary: &ApprovalSummaryView) -> bool {
     matches!(
@@ -256,9 +232,8 @@ pub fn kind_is_approvable(summary: &ApprovalSummaryView) -> bool {
     )
 }
 
-/// Render the inbox page of the loopback listener: [`render_inbox_shell`] with
-/// the count of expired entries, whether the page lists them, and the CSRF
-/// value of the session activity route.
+/// [`render_inbox_shell`] for the loopback inbox, with the fields that only its
+/// script reads.
 #[must_use]
 pub(crate) fn render_inbox_page(
     pending: &[PendingApprovalView],
@@ -278,23 +253,18 @@ pub(crate) fn render_inbox_page(
 }
 
 /// What `#status` says while the approval store cannot be read. The script
-/// reads it from the page's `data-unavailable` attribute for a failed poll.
+/// shows it from `data-unavailable` after a failed poll.
 const LIST_UNAVAILABLE_NOTICE: &str = "The list cannot be read right now. This page tries again.";
 
-/// The inbox page of both approval surfaces.
+/// Renders the inbox page of both approval surfaces.
 ///
-/// The `#pending-data` island seeds the rows: `pending` holds the entries that
-/// await a decision, `settled` the others, and `surface_fields` what only one
-/// surface sends. `startInbox` in `/static/app-shared.js` renders them, then
-/// re-fetches `/pending.json` and updates the rows and the title badge.
+/// `pending` holds the entries that await a decision and `settled` the others.
+/// `surface_fields` are the values that only the script of one surface reads.
+/// With `unavailable` the page says that the list cannot be read, so it does
+/// not claim that nothing waits.
 ///
-/// With `unavailable` the store could not be read, so the page says that
-/// instead of claiming that nothing waits.
-///
-/// The empty state is always present in the markup, because the script
-/// composes rows through `createElement` and cannot introduce the brand mark
-/// itself. It is visible only when the list was read and nothing is pending;
-/// the script toggles its `hidden` attribute on every refresh.
+/// The empty state is always in the markup, because the script cannot create
+/// the brand mark itself and only toggles the attribute.
 #[must_use]
 pub fn render_inbox_shell(
     pending: &[PendingApprovalView],
@@ -351,12 +321,13 @@ pub fn render_inbox_shell(
     )
 }
 
-/// Render a clean "not found in queue" page (HTTP 200, authenticated UX case)
-/// with `trust_line` inserted unescaped; callers must pass trusted HTML markup,
-/// such as `TRUST_LINE_LOOPBACK` and `TRUST_LINE_SELF_HOSTED` from
-/// `crates/stellar-agent-loopback-http/src/brand.rs`.
+/// Renders the page for a nonce that has no entry; the caller sets the HTTP
+/// status.
 ///
-/// The page holds no form of the requested nonce: the lookup refused it.
+/// `trust_line` is inserted unescaped, so the caller passes only trusted markup
+/// such as `TRUST_LINE_LOOPBACK` or `TRUST_LINE_SELF_HOSTED` of
+/// `stellar_agent_loopback_http::brand`. The page does not repeat the requested
+/// nonce.
 #[must_use]
 pub fn render_not_found_page(identity: &PageIdentity, trust_line: &str) -> String {
     let title = identity.page_title("Approval not found");
@@ -386,26 +357,14 @@ pub fn render_not_found_page(identity: &PageIdentity, trust_line: &str) -> Strin
     )
 }
 
-/// Render the per-approval detail page.
+/// Renders the detail page of an entry on the loopback inbox.
 ///
-/// Every field of the entry's redacted view is rendered server-side. The CSRF
-/// value and the nonce ride in the `#approval-data` island so `/static/app.js`
-/// can wire the Approve / Reject buttons; the response JSON (including the
-/// attestation of a rule proposal) is rendered into the result container by
-/// the JS.
-///
-/// `view_digest_hex` is the hex [`approval_view_digest`] of the entry `view`
-/// was rendered from, read from the same store handle. The island carries it
-/// as `view_digest` when the page offers Approve and `null` otherwise, and
-/// the approve request returns it, so an approve attests only the entry this
-/// page rendered.
+/// `view_digest_hex` is the [`approval_view_digest`] of the entry behind `view`,
+/// read from the same store handle. The page carries it only when it offers an
+/// approve. The approve returns it, so it attests only the entry that this page
+/// shows.
 ///
 /// [`approval_view_digest`]: stellar_agent_core::approval::approval_view_digest
-///
-/// The two absolute unix-millisecond timestamps are rendered as text AND as
-/// `data-created-ms` / `data-expires-ms` attributes, from which
-/// `/static/app.js` derives the readable wording. The raw values are what
-/// survives if the script does not run.
 #[must_use]
 pub(crate) fn render_detail_page(
     view: &PendingApprovalView,
@@ -430,9 +389,10 @@ pub(crate) fn render_detail_page(
     )
 }
 
-/// Whether the recorded consent of an entry can be shown as an approval. Its
-/// producer decides that the approval can still release its action; the page
-/// and the decision answers only render the state.
+/// What a page or a decision answer says about the recorded consent of an entry.
+///
+/// The caller checks the consent before it chooses a settled state; the page only
+/// shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConsentState {
     /// The entry is undecided or lapsed, or a check of its recorded consent
@@ -440,14 +400,15 @@ pub enum ConsentState {
     NotSettled,
     /// The approval stands, and the wallet reads it from its own record.
     Settled,
-    /// The approval stands, and the owner hands this attestation of a rule
+    /// The approval stands, and the owner gives this attestation of a rule
     /// proposal to the agent.
     SettledWithAttestation(String),
 }
 
 impl ConsentState {
-    /// The state of a consent that passed every check. `attestation` is the
-    /// entry's
+    /// The state of a consent that passed every check of the caller.
+    ///
+    /// `attestation` is the entry's
     /// [`attestation_for_agent`](stellar_agent_core::approval::PendingApproval::attestation_for_agent).
     #[must_use]
     pub fn settled(attestation: Option<String>) -> Self {
@@ -455,27 +416,25 @@ impl ConsentState {
     }
 }
 
-/// The listener a detail page serves.
+/// The listener that serves a detail page.
 #[derive(Clone, Copy, Debug)]
 pub enum DetailSurface<'a> {
-    /// A loopback listener. The page carries the session activity CSRF value
-    /// and offers the decision buttons only when `decisions` is set.
+    /// A page of this crate's consent and inbox listeners.
     Loopback {
-        /// The CSRF value of the session activity route.
+        /// The CSRF value of `POST /session/activity`.
         activity_csrf_hex: &'a str,
-        /// Whether the listener has decision routes.
+        /// Whether this page can post a decision.
         decisions: bool,
     },
-    /// The standard-testnet remote listener, which offers the decision buttons.
+    /// The standard remote-approval listener, whose page can post a decision.
     Remote,
-    /// A signed-origin listener. The page has no action and no way back,
-    /// because a decision there needs a passkey assertion this page cannot
-    /// make, and its texts place a command they name on the wallet host.
+    /// A signed-origin listener. Its page takes no decision, because a decision
+    /// there needs a passkey assertion that this page cannot run. The texts
+    /// send the reader to the wallet host for a command.
     SignedOrigin,
 }
 
 impl DetailSurface<'_> {
-    /// Whether the page can post a decision.
     fn takes_decisions(self) -> bool {
         match self {
             Self::Loopback { decisions, .. } => decisions,
@@ -485,9 +444,13 @@ impl DetailSurface<'_> {
     }
 }
 
-/// Renders the per-approval detail page for the listener `surface`. A page
-/// that takes no decision, of a protected consent ceremony or at a signed
-/// origin, renders the same card and recorded consent with no action.
+/// Renders the detail page of an entry for the listener `surface`.
+///
+/// Without decisions the page shows the card, notices and recorded consent, but
+/// no button. A consent ceremony and a signed-origin inbox use it that way.
+///
+/// `view_digest_hex` is the view digest of the entry behind `view`, read from
+/// the same store handle.
 #[must_use]
 pub fn render_detail_page_with(
     view: &PendingApprovalView,
@@ -504,9 +467,8 @@ pub fn render_detail_page_with(
     let summary_html = render_summary_html(view);
     let context_html = render_context_header_html(context);
     let reason_html = reason_block(view.reason.as_deref());
-    // The full rule definition (context callout, signer table, policy table,
-    // override warnings) is not dt/dd-shaped, so it renders as its own block
-    // AFTER the `<dl>` closes rather than inside `summary_html`.
+    // The rule definition holds tables, which are not valid inside the `<dl>`
+    // of the summary.
     let rule_proposal_extra_html = match &view.summary {
         ApprovalSummaryView::RuleProposal { definition, .. } => format!(
             "<div class=\"ruledef\">\n{}</div>",
@@ -550,13 +512,10 @@ pub fn render_detail_page_with(
             ApprovalSummaryView::Rejected { .. } | ApprovalSummaryView::Consumed { .. }
         )
     {
-        // A spent approval is settled. Offering a reject would present an
-        // action that changes nothing, on an entry whose outcome the chain
-        // already owns.
+        // A reject would change nothing on a settled entry.
         String::new()
     } else {
-        // Expired-but-unresolved and informational (passkey) kinds: a reject
-        // still tombstones the entry, so the destructive action stays.
+        // An expired entry and a passkey request can still be rejected.
         r#"<div class="actions" id="actions">
         <button class="btn reject" id="reject-btn" type="button">Reject</button>
       </div>"#
@@ -624,28 +583,24 @@ pub fn render_detail_page_with(
     )
 }
 
-/// Which listener serves a protected consent page, and so which decisions the
-/// page offers beside the passkey approval.
+/// Which listener serves a consent page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConsentPageMode {
-    /// The persistent inbox: the operator can reject the entry.
+    /// The persistent inbox; the page also offers a rejection.
     Inbox,
-    /// The ceremony of one command: the operator can cancel it.
+    /// The ceremony of one command; the page also offers to cancel it.
     OneShot,
 }
 
-/// Render the protected consent page of a pending entry.
+/// Renders the consent page of a pending entry on a protected profile.
 ///
-/// The card is the detail page's: the kind pill, the serving profile, the
-/// server-rendered summary and deadline, under the same stylesheet.
-/// A pending intent also shows its execution window.
-/// With an `intent`, [`render_intent_html`] replaces the summary, so the page
-/// shows the lasting intent facts and the fee bound rather than the
-/// simulated fee and sequence. For an x402 payment the authoritative intent
-/// digest follows the summary.
-/// `data` rides in the `#presence-data` island for
-/// `/static/mainnet-presence.js`, which starts a WebAuthn ceremony only on a
-/// trusted click of the passkey button; nothing runs on page load.
+/// With an `intent` the page shows its lasting facts and its fee bound instead of
+/// the envelope summary, whose simulated fee and sequence number can still
+/// change. `intent_digest_hex` is the authenticated intent digest of an x402
+/// payment.
+///
+/// `data` goes to `/static/mainnet-presence.js`, which starts the passkey
+/// ceremony only on a trusted click.
 #[must_use]
 pub(crate) fn render_presence_consent_page(
     view: &PendingApprovalView,
@@ -720,7 +675,8 @@ pub(crate) fn render_presence_consent_page(
     )
 }
 
-/// Adds a revocation control when authenticated durable lookup permits it.
+/// Adds the revoke button when the durable record of `nonce` can be revoked from
+/// the inbox.
 pub(crate) fn with_revocation_control(
     page: String,
     context: &crate::decision::DecisionContext,
@@ -745,7 +701,6 @@ pub(crate) fn with_revocation_control(
     page.replace("</body>", &format!("{control}</body>"))
 }
 
-/// The kind pill and the requester line every decision card opens with.
 fn kind_head_html(view: &PendingApprovalView) -> String {
     let (kind_label, kind_is_passkey) = kind_pill(view);
     let kind_class = if kind_is_passkey { "kind warn" } else { "kind" };
@@ -758,18 +713,11 @@ fn kind_head_html(view: &PendingApprovalView) -> String {
     )
 }
 
-/// The notice of an entry that cannot be approved, or the empty
-/// string for a pending one.
+/// The notice of an entry that cannot be approved; empty for a pending one.
 ///
-/// The neutral (pending) state carries no notice: the expiry line already
-/// states where the request stands. A notice appears only when the entry
-/// cannot be approved, so it never competes with the decision. Only a
-/// `surface` with a reject route offers rejection in the expired notice;
-/// otherwise the notice points at a new request, which only a reader at the
-/// wallet host can make with the command. An entry whose content
-/// contradicts its approval says so first, also with a recorded consent, and
-/// then names what is left to do. Only a protected profile keeps the durable
-/// record that `approve revoke` ends.
+/// An inconsistent entry says so first, even when consent is recorded. Rejection
+/// is offered only where `surface` can post one. Only a protected profile has the
+/// durable record that `approve revoke` ends.
 fn status_notice_html(
     view: &PendingApprovalView,
     context: &stellar_agent_core::approval::ApprovalContext,
@@ -807,10 +755,11 @@ fn status_notice_html(
     notice.into()
 }
 
-/// Renders creation time and the approval deadline for both listeners.
-/// Pending requests whose page renders an intent also show the execution window.
-/// The window is the shorter of the entry lifetime and the execution maximum.
-/// Resolved or unavailable requests show absolute timestamps.
+/// Renders the creation time and the approval deadline of an entry.
+///
+/// An entry that awaits a decision and shows an intent also gets its execution
+/// window: the lifetime of the entry, capped at [`APPROVAL_EXECUTION_MAX_MS`].
+/// A settled, expired or inconsistent entry keeps absolute times.
 #[must_use]
 pub fn render_expiry_html(view: &PendingApprovalView, renders_intent: bool) -> String {
     if !view.awaits_decision() || matches!(view.summary, ApprovalSummaryView::Inconsistent { .. }) {
@@ -853,9 +802,8 @@ pub fn render_expiry_html(view: &PendingApprovalView, renders_intent: bool) -> S
     }
 }
 
-/// Expands to the sentence every approval surface shows for an
-/// [`ApprovalSummaryView::Inconsistent`] entry, followed by the given texts, so
-/// all constants below share one literal.
+/// The sentence that every approval surface shows for an inconsistent entry,
+/// followed by the given texts.
 macro_rules! inconsistent_message {
     ($($next:tt)*) => {
         concat!(
@@ -865,7 +813,7 @@ macro_rules! inconsistent_message {
     };
 }
 
-/// Expands to the detail page notice of [`inconsistent_message`].
+/// [`inconsistent_message`] as a notice of the detail page.
 macro_rules! inconsistent_notice {
     ($($next:tt)*) => {
         concat!(
@@ -876,37 +824,41 @@ macro_rules! inconsistent_notice {
     };
 }
 
-/// Expands to what both notices of an entry with a recorded consent say next.
+/// What a notice adds when consent is already recorded.
 macro_rules! recorded_consent {
     () => {
         " Consent for it is already recorded, so it can no longer be rejected. The wallet may still use that consent until it expires."
     };
 }
 
-/// The sentence for an [`ApprovalSummaryView::Inconsistent`] entry, whatever
-/// its kind. A surface without a reject action adds what the person can do.
+/// The sentence for an [`ApprovalSummaryView::Inconsistent`] entry.
+///
+/// A surface without a reject action adds what the person can do.
 pub const INCONSISTENT_MESSAGE: &str = inconsistent_message!();
 
-/// The answer of both decision routes for an entry without a recorded consent.
-/// Both offer a rejection.
+/// The answer to a decision on an inconsistent entry without a recorded consent.
 pub(crate) const INCONSISTENT_REJECT_MESSAGE: &str = inconsistent_message!(" Reject it.");
 
-/// The notice of an entry without a recorded consent on a page that offers
-/// a rejection.
+/// The notice of an inconsistent entry without a recorded consent, on a page that
+/// offers a rejection.
 pub const INCONSISTENT_NOTICE: &str = inconsistent_notice!(" Reject it.");
 
-/// The notice of an entry without a recorded consent on a page that offers
-/// no rejection.
+/// The notice of an inconsistent entry without a recorded consent, on a page that
+/// offers no rejection.
 const INCONSISTENT_CLOSED_NOTICE: &str = inconsistent_notice!(" Prepare the request again.");
 
-/// The notice of an entry with a recorded consent. A commit checks the bound
-/// transaction and not every shown term, so it can still use the consent.
+/// The notice of an inconsistent entry with a recorded consent.
+///
+/// A commit checks the bound transaction and not every shown term, so it can
+/// still use the consent.
 pub const INCONSISTENT_RECORDED_NOTICE: &str = inconsistent_notice!(recorded_consent!());
 
-/// [`INCONSISTENT_RECORDED_NOTICE`] for a protected profile, followed by the
-/// command that ends the consent. A commit there reads the durable record and
-/// not this entry. A reader at a signed origin has no `stellar-agent` command
-/// at hand, so the notice says where to run it.
+/// [`INCONSISTENT_RECORDED_NOTICE`] for a protected profile, with the command
+/// that ends the consent.
+///
+/// A commit there reads the durable record and not this entry. The reader at a
+/// signed origin may have no `stellar-agent` command at hand, so the notice says
+/// where to run it.
 ///
 /// The finished command passes [`html_escape`]. [`escape_value`] would double
 /// the backslash that quotes an apostrophe of the profile name.
@@ -934,18 +886,14 @@ fn revocable_notice_html(
     )
 }
 
-/// Commit compares the displayed simulated fee with the prepared charge.
+/// The label of a simulated fee: the commit refuses a charge whose fee differs
+/// from the shown one.
 pub const SIMULATED_FEE_NOTE: &str = "checked at commit";
 
-/// The kind pill's label, and whether it takes the amber `.warn` variant.
+/// The label of the kind pill, and whether the pill is amber.
 ///
-/// Passkey kinds take `.warn`: they are the two kinds this UI cannot approve
-/// (the ceremony happens in the browser bridge), so the pill has to read
-/// differently from the kinds that carry a decision here. An inconsistent
-/// entry takes it too: it cannot be approved anywhere.
-///
-/// An x402 payment, which has no pill of its own, shows the entry's
-/// `kind_name` in upper case.
+/// Amber marks a request that no approval page can approve: a passkey request or
+/// an inconsistent entry.
 pub fn kind_pill(view: &PendingApprovalView) -> (String, bool) {
     match &view.summary {
         ApprovalSummaryView::Payment { .. } => ("PAYMENT".to_owned(), false),
@@ -966,10 +914,7 @@ pub fn kind_pill(view: &PendingApprovalView) -> (String, bool) {
     }
 }
 
-/// The approve button's label, naming what is being approved.
-///
-/// Only reached for the kinds this UI can approve; the passkey kinds and the
-/// rejected tombstone never render an approve button.
+/// The label of the approve button, which names what is approved.
 pub fn approve_button_label(summary: &ApprovalSummaryView) -> &'static str {
     match summary {
         ApprovalSummaryView::Payment { .. } | ApprovalSummaryView::X402Payment { .. } => {
@@ -985,8 +930,7 @@ pub fn approve_button_label(summary: &ApprovalSummaryView) -> &'static str {
     }
 }
 
-/// Renders the serving profile context above an approval summary.
-/// Every value passes through [`escape_value`].
+/// Renders the profile, network, endpoint and signer above an approval summary.
 #[must_use]
 pub fn render_context_header_html(
     context: &stellar_agent_core::approval::ApprovalContext,
@@ -1014,7 +958,6 @@ pub fn render_context_header_html(
     html
 }
 
-/// One summary row; the value passes through [`escape_value`].
 fn fact_row(label: &str, value: &str) -> String {
     format!(
         "        <dt>{}</dt><dd>{}</dd>\n",
@@ -1023,8 +966,6 @@ fn fact_row(label: &str, value: &str) -> String {
     )
 }
 
-/// The reason the entry gives for asking the owner, as a facts grid of its own,
-/// or nothing for an entry without one.
 fn reason_block(reason: Option<&str>) -> String {
     reason.map_or_else(String::new, |reason| {
         format!(
@@ -1034,7 +975,6 @@ fn reason_block(reason: Option<&str>) -> String {
     })
 }
 
-/// The facts grid of a summary: the nonce row, then `rows`.
 fn facts_block(nonce: &str, rows: &str) -> String {
     format!(
         "      <dl class=\"facts\">\n{}{rows}      </dl>\n",
@@ -1042,11 +982,10 @@ fn facts_block(nonce: &str, rows: &str) -> String {
     )
 }
 
-/// The amount headline for a stroop-denominated (classic Stellar) amount.
+/// The amount headline of a classic amount, in units and in stroops.
 ///
-/// `StellarAmount` owns the stroop-to-decimal conversion, including the
-/// protocol's seven-decimal quantisation; the asset code is only ever
-/// appended to it and never rescales it.
+/// [`StellarAmount`] applies the seven decimals of the protocol. The asset code
+/// never changes the scale.
 fn amount_headline(amount_stroops: i64, asset: &str) -> String {
     format!(
         "      <div class=\"d-amount\">{} {} <small>{} stroops</small></div>\n",
@@ -1056,7 +995,8 @@ fn amount_headline(amount_stroops: i64, asset: &str) -> String {
     )
 }
 
-/// A labeled, untruncated address.
+/// An address block. The value is shown in full, so a caller that has only a
+/// redacted address passes that.
 fn address_block(label: &str, value: &str) -> String {
     format!(
         "      <div class=\"addr-label\">{}</div>\n      <div class=\"addr\">{}</div>\n",
@@ -1065,14 +1005,12 @@ fn address_block(label: &str, value: &str) -> String {
     )
 }
 
-/// Renders the `Base account` row of a muxed destination, or nothing for a
-/// destination without one.
+/// The base account of a muxed destination, or nothing for any other destination.
 fn base_account_block(base: Option<&str>) -> String {
     base.map(|base| address_block("Base account", base))
         .unwrap_or_default()
 }
 
-/// Names the trustline action without putting the issuer in the headline.
 fn trustline_headline(code: &str, removal: bool) -> String {
     let action = if removal { "Remove" } else { "Add or change" };
     format!(
@@ -1081,14 +1019,11 @@ fn trustline_headline(code: &str, removal: bool) -> String {
     )
 }
 
-/// Renders the intent an entry is approved under: the amount headline, the
-/// untruncated primary address, and rows for the kind, network, source, the
-/// operation fields, the typed memo, the fee bound and the short policy
-/// digest.
+/// Renders the terms of the intent that an entry signs.
 ///
-/// The view holds the lasting intent facts only, so no sequence number and
-/// no simulated fee appear. A trustline limit spells out removal and
-/// unlimited. Every value passes through [`escape_value`].
+/// The view holds only facts that last until the submission, so it shows no
+/// sequence number and no simulated fee. The destination, issuer or balance ID is
+/// shown in full.
 pub(crate) fn render_intent_html(nonce: &str, intent: &IntentView) -> String {
     let (kind, headline, address, operation) = match intent.payload() {
         IntentPayloadView::Pay {
@@ -1203,17 +1138,15 @@ pub(crate) fn render_intent_html(nonce: &str, intent: &IntentView) -> String {
     format!("{headline}{address}{}", facts_block(nonce, &rows))
 }
 
-/// Renders the amount headline, the untruncated primary address, and the summary
-/// rows of an entry. The amount shows both denominations so the operator can
-/// match the stroop count against the CLI and the audit record. The nonce
-/// leads the grid because it is the handle the CLI prints.
+/// Renders the terms of an entry from its view.
 ///
-/// Every value passes through [`escape_value`]: a control or
-/// direction-override character renders as a visible escape such as
-/// `\u{1b}` or `\u{202e}`, and the result is HTML-escaped. A payment, claim
-/// or trustline view is decoded from the entry's envelope by
-/// [`PendingApprovalView`]; an entry that fails that decode is an
-/// [`ApprovalSummaryView::Inconsistent`] view and renders its reason.
+/// A payment shows its amount in units and in stroops, so the operator can
+/// compare it with the CLI and the audit record. The nonce comes first in the
+/// grid, because the CLI prints it as the handle. A payment destination is shown
+/// in full; an address that the view redacts stays redacted.
+///
+/// An entry whose envelope does not decode, or does not match its terms, is an
+/// [`ApprovalSummaryView::Inconsistent`] view and shows the reason.
 pub fn render_summary_html(view: &PendingApprovalView) -> String {
     let facts = |rows: &str| facts_block(&view.approval_nonce, rows);
 
@@ -1415,11 +1348,6 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
             proposal_sha256_hex,
             ..
         } => {
-            // The full rule definition (context, signers, policies, warnings)
-            // is NOT dt/dd-shaped (it needs tables and callout paragraphs), so
-            // it is rendered separately by `render_rule_proposal_definition_html`
-            // and inserted by the caller AFTER this block, keeping the HTML
-            // validly nested.
             let mut rows = String::new();
             rows.push_str(&fact_row("Chain ID", chain_id));
             rows.push_str(&fact_row("Proposal digest", proposal_sha256_hex));
@@ -1442,10 +1370,9 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
             challenge_expires_at_unix,
             simulated_fee_stroops,
         } => {
-            // The amount stays in the token contract's own base units: this
-            // charge is denominated in an arbitrary token whose decimal scale
-            // the wallet does not have here, and a seven-decimal reading of it
-            // would state a value the operator is not actually authorising.
+            // The amount stays in base units of the token contract. The wallet
+            // does not know the token's decimals here, and a seven-decimal
+            // reading could state a value that the operator does not authorize.
             let mut rows = String::new();
             rows.push_str(&fact_row("Profile", profile));
             rows.push_str(&fact_row("Network", chain_id));
@@ -1479,53 +1406,45 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
         } => {
             let mut rows = fact_row("Spent kind", original_kind_name);
             rows.push_str(&fact_row("Outcome", outcome));
-            // Not always a transaction hash: an x402 payment or a rule
-            // proposal is spent on a digest.
+            // Not always a transaction hash: an x402 payment or a rule proposal
+            // is spent on a digest.
             rows.push_str(&fact_row("Reference", tx_hash_redacted));
             facts(&rows)
         }
-        // `ApprovalSummaryView` is `#[non_exhaustive]`: a later kind renders
-        // this placeholder.
+        // `ApprovalSummaryView` is `#[non_exhaustive]`: a kind added later
+        // shows this placeholder.
         _ => facts("        <dt>Summary</dt><dd>(unrecognised kind)</dd>\n"),
     }
 }
 
-/// A legacy envelope-only claim summary's asset and amount note: the
-/// transaction names the balance by id only.
+/// What a claim summary says for its asset and amount: the signed transaction
+/// names the balance only by its ID.
 const CLAIM_VALUE_NOTE: &str = "not part of the signed claim transaction";
 
-/// Renders an untrusted value for HTML: every control and direction-override
-/// character becomes a visible escape through
-/// [`escape_untrusted_text`], the rule the CLI approval prompt applies, and
-/// the result is HTML-escaped.
+/// Escapes an untrusted value for HTML.
+///
+/// [`escape_untrusted_text`] first makes control and direction-override
+/// characters visible, so a value cannot reorder or hide text on the page. The
+/// CLI prompt uses the same function.
 #[must_use]
 pub fn escape_value(value: &str) -> String {
     html_escape(&escape_untrusted_text(value))
 }
 
-/// The displayable code of an asset identifier (`"XLM"` or `"<code>:<issuer>"`).
+/// The code of an asset identifier (`"XLM"` or `"<code>:<issuer>"`).
 ///
-/// Only the headline uses the short form; the untouched identifier, issuer
-/// included, is always rendered as its own field.
+/// An issuer can use any code, so a caller also shows the full identifier.
 pub fn asset_code(asset: &str) -> &str {
     asset.split(':').next().unwrap_or(asset)
 }
 
-/// Renders the full resolved rule definition of a `RuleProposalSimulated`
-/// entry: context type (with a prominent account-wide-authority callout for
-/// `Default`), name, expiry, a signer table (kind, verifier/address, the
-/// FULL pubkey hex (not a prefix, so it is meaningfully verifiable against
-/// `proposal_sha256`), and a PROPOSER tag), a policy table (typed params
-/// where recognized, else the raw base64 XDR params string), `auth_rule_ids`,
-/// and the two override warning lines when set.
+/// Renders the full rule definition of a rule proposal, for both approval
+/// surfaces.
 ///
-/// Every snapshot-derived string is passed through [`escape_value`]. No
-/// inline `<script>` or event-handler attribute is produced: this fn emits
-/// static markup only, consistent with the page's `script-src 'self'` CSP.
-///
-/// `pub` (re-exported at the crate root) so `stellar-agent-approval-remote`
-/// renders the identical markup for the SAME entry kind on the remote
-/// approval surface, rather than duplicating this rendering logic.
+/// It shows each external signer with its full public key, each delegated
+/// signer with its address, and each policy with its parameters. Account-wide
+/// authority and each verifier override get a warning. The operator can compare
+/// these values with the ones bound into the proposal digest.
 #[must_use]
 pub fn render_rule_proposal_definition_html(definition: &ContextRuleProposalSnapshot) -> String {
     let mut s = String::new();
@@ -1550,8 +1469,8 @@ pub fn render_rule_proposal_definition_html(definition: &ContextRuleProposalSnap
                 escape_value(wasm_hash_hex)
             ));
         }
-        // RuleProposalContextType is #[non_exhaustive]; a future variant
-        // renders with a minimal fallback rather than aborting the page.
+        // An unknown context type is shown by its debug form instead of being
+        // hidden.
         other => {
             s.push_str(&format!(
                 "  <p>Context: (unrecognized: {})</p>\n",
@@ -1584,9 +1503,8 @@ pub fn render_rule_proposal_definition_html(definition: &ContextRuleProposalSnap
             RuleProposalSignerKind::External => (
                 "External",
                 signer.verifier.as_deref().unwrap_or("<missing>").to_owned(),
-                // WYSIWYS: the FULL pubkey is rendered, not a prefix, so
-                // the operator can meaningfully verify it against the
-                // signer bytes bound into `proposal_sha256`.
+                // The full public key, because a prefix cannot be compared with
+                // the signer bytes in the proposal digest.
                 signer
                     .pubkey_data
                     .as_deref()
@@ -1614,6 +1532,8 @@ pub fn render_rule_proposal_definition_html(definition: &ContextRuleProposalSnap
         s.push_str("  <h3>Policies</h3>\n  <table>\n");
         s.push_str("    <tr><th>#</th><th>Policy contract</th><th>Params</th></tr>\n");
         for (idx, policy) in definition.policies.iter().enumerate() {
+            // The decoder recognizes only the shape of the parameters. They
+            // name no token, so the XLM unit is right only for a limit on XLM.
             let detail = match try_decode_spending_limit_params(&policy.params_xdr_b64) {
                 Some(decoded) => match i64::try_from(decoded.limit_stroops) {
                     Ok(stroops_i64) => format!(
@@ -1627,10 +1547,8 @@ pub fn render_rule_proposal_definition_html(definition: &ContextRuleProposalSnap
                         decoded.limit_stroops, decoded.period_ledgers
                     ),
                 },
-                // WYSIWYS: an unrecognized policy still must show what the
-                // operator is actually attesting to, not just its byte
-                // count. The base64 XDR string is size-bounded (OZ policy
-                // install params) so truncation is not a concern here.
+                // An unrecognized policy shows its raw parameters, because the
+                // operator attests them too.
                 None => format!("(raw XDR params) {}", policy.params_xdr_b64),
             };
             s.push_str(&format!(

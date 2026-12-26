@@ -1,50 +1,15 @@
-//! Shared V1 policy-engine builder for value-moving CLI verbs.
+//! Builds the policy engine of the profile for the CLI's write verbs, and
+//! evaluates the operator policy with it.
 //!
-//! # What this module does
+//! # Refusal
 //!
-//! Provides [`load_policy_engine`] for `trustline`, `pay`, `claim`, and
-//! sponsored `accounts create`. It retains the concrete V1 engine for floor reads.
-//! [`build_v1_policy_engine`] wraps that loader for callers needing only the
-//! policy trait, including `vault` and `trade`. Both fail closed.
-//! Its V1 branch is [`load_v1_policy_engine`], which `smart-account multicall`
-//! calls directly: the bundle gate is inherent to `PolicyEngineV1`, and
-//! multicall refuses every other engine kind.
+//! A caller must refuse its operation on every error from this module. It must
+//! not go on with another engine: a no-op engine in place of a policy that did
+//! not load would remove the operator's limits.
 //!
-//! Also provides [`evaluate_value_moving_policy`] for shared policy evaluation
-//! and refusal-envelope construction. The
-//! zero-config profile resolution `pay`/`claim`/`accounts create` use instead
-//! of a hard `--profile` requirement lives in
-//! [`crate::common::profile_access`].
-//!
-//! # Fail-closed invariant
-//!
-//! Every failure path returns `Err(message)`.  The caller MUST refuse the
-//! value-moving operation and return exit code 1.  It MUST NOT fall back to a
-//! permissive engine: silently dropping to `NoopPolicyEngine` on a load failure
-//! would defeat the operator's configured policy on a value-moving path.
-//!
-//! # Invariants preserved
-//!
-//! - `PolicyEngineKind::Noop` checks enrollment and verifies the signed engine
-//!   selection when an owner exists. An ownerless standard testnet profile stays
-//!   permissive; on a protected profile the no-op engine refuses destructive tools.
-//! - `PolicyEngineKind::V1` → [`load_v1_policy_engine`]: full owner-key fetch,
-//!   G-strkey decode, OS-state-dir resolve, window-state
-//!   hydration, and the verified signed-policy load with its pin comparison;
-//!   every failure arm returns `Err`.
-//! - Unknown engine kinds → `Err` (fail-closed), matching the MCP server.
-//! - The `verb` argument appears verbatim in every `Err` message so callers
-//!   can attribute the failure to the right operation.
-//!
-//! # Owner PUBLIC key source (production vs. test)
-//!
-//! [`load_v1_policy_engine`] resolves the owner **PUBLIC** key through
-//! [`owner_pubkey_raw`], which reads it from the OS keyring in production. A
-//! test-only file source, gated behind `#[cfg(any(test, feature =
-//! "test-helpers"))]` and armed only when `STELLAR_AGENT_TEST_OWNER_PUBKEY_FILE`
-//! is set, exists solely so a subprocess testnet-acceptance test can supply the
-//! owner public key without touching the OS keyring. There is no file-based
-//! owner **seed**/secret-key source anywhere in this codebase.
+//! The no-op engine is not a way around a policy either. The shared builder
+//! refuses it when an enrolled owner has not signed that choice. See
+//! [`stellar_agent_network::policy_engine::build_policy_engine`].
 
 use std::sync::Arc;
 use stellar_agent_core::envelope::Envelope;
@@ -57,10 +22,8 @@ use stellar_agent_core::protected::decision::{
     EvaluationScope, ProtectedEvaluationRequest, ProtectedRefusal, evaluate_protected,
 };
 use stellar_agent_core::wallet::WalletLifecycleError;
-// `OWNER_KEY_SERVICE_PREFIX` and the strip that inverts it are owned by
-// `stellar-agent-core`, beside `KeyringEntryRef::default_owner_key`, which is
-// the only writer of the coordinate. Both binaries import them, so the
-// construction and its inverse cannot drift apart.
+// `stellar-agent-core` owns the owner-key coordinate and its inverse, so both
+// binaries derive the same profile name.
 use stellar_agent_core::policy::v1::verified::OwnerKeySource;
 use stellar_agent_core::profile::name::{
     OWNER_KEY_SERVICE_PREFIX, ProfileNameSource, derive_profile_name_from_owner_key,
@@ -79,7 +42,6 @@ use stellar_agent_network::{CheckedChain, CheckedWriteContext, CounterpartyCache
 use crate::commands::submission_record::denial_envelope;
 use crate::common::protected_confirm::{CliAuthorityRefusal, render_authority_refusal};
 
-/// A policy build refusal with its stable business code.
 #[derive(Debug)]
 pub(super) struct EngineLoadError {
     code: &'static str,
@@ -90,7 +52,7 @@ impl EngineLoadError {
     pub(super) fn code(&self) -> &'static str {
         self.code
     }
-    /// Replaces the shared engine code with the verb's own `code`.
+    /// Replaces only the shared engine code, so a typed refusal keeps its own.
     pub(super) fn or_code(mut self, code: &'static str) -> Self {
         if self.code == "policy.engine_unavailable" {
             self.code = code;
@@ -120,28 +82,7 @@ impl std::fmt::Display for EngineLoadError {
     }
 }
 
-/// Constructs the [`PolicyEngine`] for a value-moving CLI verb from the
-/// profile's `policy.engine` kind.
-///
-/// `verb` is the operation name, such as `"vault"`, `"trade"`, or `"trustline"`.
-/// It appears in every error message to attribute the failure.
-///
-/// `requested_profile_name` is the name the operator selected (`--profile`,
-/// `STELLAR_AGENT_PROFILE`, or the fallback), already resolved. It selects the
-/// policy-window-state FILE, and nothing else; see [`load_v1_policy_engine`].
-///
-/// - [`PolicyEngineKind::Noop`] returns the authorized Noop engine.
-/// - [`PolicyEngineKind::V1`] → the engine of [`load_v1_policy_engine`]'s policy.
-/// - Any failure for `V1` → `Err(human-readable message)`. The caller MUST
-///   refuse the value-moving operation (render the error, exit non-zero).
-///   It MUST NOT fall back to a permissive engine.
-/// - Unknown engine kinds → `Err` (fail-closed), matching the MCP server.
-///
-/// # Errors
-///
-/// Returns `Err(human-readable message)` on any V1 build failure or unknown
-/// engine kind. The message names the verb, profile, and cause but carries no
-/// secret material or account address.
+/// [`load_policy_engine`] for callers that need no verified policy.
 pub(super) fn build_v1_policy_engine(
     verb: &str,
     kind: &PolicyEngineKind,
@@ -153,8 +94,8 @@ pub(super) fn build_v1_policy_engine(
 
 pub(super) use stellar_agent_network::policy_view::{LoadedPolicyEngine, tool_descriptor};
 
-/// Classifies build error codes shared across policy-engine loaders,
-/// returning `fallback` for all other variants.
+/// Keeps the code of a keyring failure and of an unsigned engine choice.
+/// Every other build failure gets `fallback`.
 fn common_build_error_code(error: &PolicyEngineBuildError, fallback: &'static str) -> &'static str {
     match error {
         PolicyEngineBuildError::OwnerKeyring(error) => error.code(),
@@ -165,6 +106,14 @@ fn common_build_error_code(error: &PolicyEngineBuildError, fallback: &'static st
     }
 }
 
+/// Builds the engine that `kind` names, and keeps the verified policy of a V1
+/// engine for the reads that need it.
+///
+/// `requested_profile_name` selects the window-state file. A caller that passes
+/// another name than the recorder's reads a window that lacks this profile's
+/// spending. The name attached to each loaded entry comes from the owner-key
+/// coordinate instead, and [`build_policy_engine`] explains why it must. Engine
+/// kinds this build does not know are refused.
 pub(super) fn load_policy_engine(
     verb: &str,
     kind: &PolicyEngineKind,
@@ -201,69 +150,12 @@ pub(super) fn load_policy_engine(
     }
 }
 
-/// Loads the operator-signed V1 policy for `profile` and hydrates its
-/// persisted window state.
+/// Loads the signed V1 policy of `profile` with its persisted window state.
 ///
-/// Derives the profile name from the owner-key service entry by stripping
-/// [`OWNER_KEY_SERVICE_PREFIX`], and fetches the owner public key from the OS
-/// keyring. Verifies the signed policy file in the OS state directory, then
-/// loads the rolling-window store selected by `requested_profile_name`. The
-/// caller selects this loader for a `v1` profile; it does not read
-/// `profile.policy.engine`.
-///
-/// `verb` appears in every error message to attribute the failure.
-///
-/// # Which name keys the window state
-///
-/// The rolling-window store is READ from the file for
-/// `requested_profile_name`, because that is the name every CLI writer of this
-/// store already uses: `record_authorized_window_state` takes the caller's
-/// resolved name, `profile reset-window-state` resets that file, and
-/// `profile rotate-policy-state-key` re-signs it. Reading under the derived
-/// name would hydrate caps from a file no CLI writer ever appends to.
-///
-/// The MCP server keys the same store on the DERIVED name, on both its read
-/// and its write. The two surfaces cannot disagree in practice, because
-/// neither one operates on a profile whose derived and requested names differ:
-/// both reconcile the selected name against
-/// `policy_owner_key_id.service` before any state path is built: the server at
-/// startup, this binary at `crate::common::profile_access`. For every profile
-/// either surface acts on, the two names are the same string, so which of them
-/// keys the store is unobservable. This loader keeps the CLI keying; unifying
-/// the keying across both binaries is a separate decision.
-///
-/// Only the FILE moves. The name attached to each hydrated entry
-/// (`load_into`) and the engine's own `StateKey` namespace (`new_with_store`)
-/// stay derived and stay EQUAL TO EACH OTHER: the wire format does not persist
-/// the name, so the load re-attaches it, and an entry hydrated under a
-/// namespace the engine never queries would read as a permanently empty
-/// window with every cap silently unbound.
-///
-/// ## What a copied profile file does to the window
-///
-/// The store's HMAC and anti-rollback generation keys come from the loaded
-/// profile's `policy_window_state_key_id`, and the loader derives that
-/// coordinate from the name the file was LOADED BY when the TOML omits the
-/// field. Copying `<a>.toml` to `<b>.toml` therefore has two outcomes:
-///
-/// - The copy carries the field (everything `profile init` writes does): the
-///   coordinate still names `a`, so `b` shares `a`'s generation counter while
-///   reading a `<b>.window` file that does not exist. That is a rollback by
-///   the store's own definition and every value-moving command fails closed
-///   with `GenerationMismatch`. No verb recovers such state;
-///   create a profile under a new name.
-/// - The copy omits the field: the coordinate is derived as `b`'s, so `b`
-///   starts a FRESH window with no accumulated history, and `a`'s spend does
-///   not carry over. Copying a profile file is not a way to inherit a spend
-///   window, and `docs/profiles.md` says so.
-///
-/// # Errors
-///
-/// Returns `Err(human-readable message)` when the owner key, the signed
-/// policy, or the window store cannot be read or verified. The caller MUST
-/// refuse the operation and MUST NOT fall back to a permissive engine. The
-/// message names the verb, profile, and cause but carries no secret material
-/// or account address.
+/// The caller selects this loader for a V1 profile. [`build_policy_engine`]
+/// reads `profile.policy.engine`, and another engine yields no verified policy
+/// and is refused. `requested_profile_name` is the name that
+/// [`load_policy_engine`] describes.
 pub(super) fn load_v1_policy_engine(
     verb: &str,
     profile: &stellar_agent_core::profile::schema::Profile,
@@ -271,10 +163,9 @@ pub(super) fn load_v1_policy_engine(
 ) -> Result<VerifiedPolicy, EngineLoadError> {
     let owner = resolve_owner_key(verb, profile)?;
 
-    // The CLI selects no profile for installation verification, so no profile
-    // directory is resolved. The owner-key source travels into the verified
-    // load. Both builds refuse the test-only source when the verified bytes
-    // require protected-policy minimums.
+    // Without a selection the builder does not verify the enablement. The
+    // source of the owner key travels along, because a policy with mainnet
+    // protections refuses a key from the test-only file.
     let built = build_policy_engine(
         profile,
         None,
@@ -306,39 +197,25 @@ pub(super) fn load_v1_policy_engine(
     })
 }
 
-/// The owner public key a V1 engine verifies its signed policy under, and
-/// where that policy lives.
 struct OwnerKeyPrelude {
-    /// The owner's 32-byte ed25519 public key.
     public_key: [u8; 32],
-    /// Where the key was read from.
     source: OwnerKeySource,
-    /// The OS policy state directory.
     policy_dir: std::path::PathBuf,
-    /// The signed policy file of the profile's owner-key namespace.
     policy_path: std::path::PathBuf,
-    /// The owner-key namespace the policy file and the owner key resolve
-    /// through.
+    /// The name in the owner-key coordinate. It selects the policy file.
     profile_name: String,
 }
 
-/// Derives the owner-key namespace of `profile`, reads and decodes the owner
-/// public key as a G-strkey, and resolves the policy directory.
+/// Resolves the owner key and the policy file of `profile`.
 ///
-/// Every V1 loader runs this before it builds its engine, so the testnet and
-/// the mainnet loader verify the signed policy under the same key.
-///
-/// # Errors
-///
-/// Returns `Err(human-readable message)` naming `verb` when the owner-key
-/// service lacks its prefix, the key cannot be read or decoded, or the policy
-/// directory is unavailable.
+/// Each V1 loader starts here, so the standard and the protected loader verify
+/// the policy under the same key.
 fn resolve_owner_key(
     verb: &str,
     profile: &stellar_agent_core::profile::schema::Profile,
 ) -> Result<OwnerKeyPrelude, String> {
-    // Derive profile name from the service field (strips prefix).
-    // `account` is always the literal "default", so we MUST use `service`.
+    // Only `service` names the profile. The key is read under the default
+    // account, whatever `account` the coordinate carries.
     let service = &profile.policy_owner_key_id.service;
     let profile_name = match derive_profile_name_from_owner_key(profile) {
         Some(n) => n.to_owned(),
@@ -370,7 +247,6 @@ fn resolve_owner_key(
         }
     };
 
-    // Resolve the policy directory.
     let policy_dir = match default_policy_dir() {
         Ok(d) => d,
         Err(e) => {
@@ -390,7 +266,6 @@ fn resolve_owner_key(
     })
 }
 
-/// The human-readable message for an engine build failure, naming `verb`.
 fn build_error_message(
     error: PolicyEngineBuildError,
     verb: &str,
@@ -424,23 +299,22 @@ pub(crate) use stellar_agent_network::policy_view::{
     ProtectedEvaluation, ProtectedPolicy, ProtectedVerdict,
 };
 
-/// Loads the verified V1 policy of the context's stored profile, with the
-/// installation's enablement bound to the operator's explicit selection.
-///
-/// The owner key, the policy directory and the window state are resolved as
-/// [`load_v1_policy_engine`] resolves them. The selection makes the builder
-/// verify the enablement against the stored profile in `profile_dir`.
+/// Loads the verified policy of a protected profile, and verifies that this
+/// installation has enabled it for the profile the operator selected.
 ///
 /// # Errors
 ///
-/// - `profile.protections_enablement_invalid` when the enablement does not verify.
-/// - `engine_code` with the build failure's message for every other build
-///   failure: `policy.engine_unavailable` for pay, claim and accounts create,
-///   `trustline.policy_engine_unavailable` for trustline.
-/// - `network.mainnet_write_forbidden` naming the next ceremony step when the
-///   verified policy of a mainnet profile has no `[protections]` or `[mainnet]`
-///   table. On protected testnet that policy does not verify, so it refuses with
-///   `engine_code`.
+/// - `profile.protections_enablement_invalid` when the enablement does not
+///   verify.
+/// - `network.mainnet_write_forbidden` when a mainnet policy has no
+///   `[protections]` or `[mainnet]` table. The message names the next step.
+/// - `policy.engine_selection_unsigned` when the signed policy selects another
+///   engine than the profile.
+/// - The original code of a window-state failure that concerns the chain or an
+///   operation.
+/// - `engine_code` for every other failure. An owner key that cannot be read is
+///   one of them. A protected testnet policy without the table is another,
+///   because it does not verify.
 pub(crate) fn load_protected_policy_engine<C: CheckedChain>(
     verb: &'static str,
     engine_code: &'static str,
@@ -461,19 +335,12 @@ pub(crate) fn load_protected_policy_engine<C: CheckedChain>(
     protected_policy_from(built, verb, context.profile_name())
 }
 
-/// Rebuilds the engine of `enabled` over the window state as it stands now,
-/// for a verb whose reconcile pass ran after [`load_protected_policy_engine`]
-/// verified the enablement.
+/// Rebuilds the engine after a reconcile pass, so the evaluation reads the
+/// window state that the pass left.
 ///
-/// The verb verifies the enablement before its pass and evaluates after it,
-/// so the evaluation reads the window state the pass left. The rebuild runs no
-/// second enablement verification and keeps `enabled`'s record.
-///
-/// # Errors
-///
-/// - The build errors of [`load_protected_policy_engine`].
-/// - `network.protected_write_refused` when the signed policy's facts differ
-///   from the ones `enabled` verified.
+/// The enablement is not verified again. The rebuilt policy must carry the
+/// facts that `enabled` verified, so a policy file exchanged during the pass
+/// is refused with `network.protected_write_refused`.
 pub(crate) fn reload_protected_policy_engine<C: CheckedChain>(
     verb: &'static str,
     engine_code: &'static str,
@@ -499,9 +366,7 @@ pub(crate) fn reload_protected_policy_engine<C: CheckedChain>(
     }
 }
 
-/// Builds the engine of the context's stored profile, verifying the
-/// enablement when `selection` is given, and maps a build failure to the
-/// verb's envelope.
+/// Verifies the enablement only when `selection` is given.
 fn build_protected_engine<C: CheckedChain>(
     verb: &'static str,
     engine_code: &'static str,
@@ -544,31 +409,26 @@ fn build_protected_engine<C: CheckedChain>(
     })
 }
 
-/// Verifies the enablement of a protected profile for a verb that
-/// runs settlement steps outside a value write: `tx status` and
-/// `tx receipt clear`.
+/// Decides whether `tx status` and `tx receipt clear` may run settlement steps
+/// for a protected profile.
 ///
-/// The signed policy loads compare-only over an empty window image, so the
-/// check writes no pin and hydrates no state. A verb runs settlement steps on
-/// `Ok(Some(_))` only, with clients built from `profile`, whose primary and
-/// oracle hosts the record binds.
+/// The caller runs them on `Ok(Some(_))` only, with clients built from
+/// `profile`: the record binds the hosts of its primary and its witness.
 ///
-/// Returns `Ok(None)` when the profile holds no enablement record: the
-/// verified policy has no `[protections]` or `[mainnet]` table, or the owner
-/// key or the signed policy does not load and the installation holds no enablement nonce.
+/// The policy loads over an empty window and compares its pin without writing
+/// one, so this check changes no state.
+///
+/// `Ok(None)` means that the installation holds no enablement: the policy has
+/// no `[protections]` or `[mainnet]` table, or the policy does not load and no
+/// enablement nonce exists.
 ///
 /// # Errors
 ///
-/// - `policy.engine_unavailable` when the owner key does not load on an
-///   installation that holds or cannot read its enablement nonce.
-/// - The load's own `policy.*` code, such as
-///   `policy.owner_signature_invalid`, when the signed policy does not load on
-///   such an installation.
-/// - `profile.protections_enablement_invalid` when the policy has a `[protections]`
-///   or `[mainnet]` table and [`verify_enablement`] refuses.
+/// - `policy.engine_unavailable`, or the load's own `policy.*` code, when the
+///   policy does not load and a nonce exists or cannot be read.
+/// - `profile.protections_enablement_invalid` when the enablement does not
+///   verify.
 /// - `internal.unexpected_state` when the profiles directory is unavailable.
-///
-/// [`verify_enablement`]: stellar_agent_core::protected::enablement::verify_enablement
 pub(super) fn settlement_enablement(
     verb: &str,
     resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
@@ -609,9 +469,8 @@ pub(super) fn settlement_enablement(
         });
     let verified = match loaded {
         Ok(verified) => verified,
-        // An installation without an enablement nonce was never enabled, so
-        // its load failure leaves it without a record. Every other load
-        // failure refuses with its own code.
+        // Without a nonce this installation holds no enablement now. With one,
+        // a policy that does not load must not pass as "not enabled".
         Err(_) if matches!(has_enablement_nonce(profile), Ok(false)) => return Ok(None),
         Err(refusal) => return Err(refusal),
     };
@@ -632,15 +491,10 @@ pub(super) fn settlement_enablement(
     .map_err(|error| Envelope::<()>::err(&WalletError::Validation(error)))
 }
 
-/// Requires a built engine to carry a verified policy with a `[protections]` or
-/// `[mainnet]` table, and returns that table and the enablement with the policy.
-/// The builder verifies the enablement of every selected policy with a table.
+/// Requires the table that carries the owner's protections.
 ///
-/// # Errors
-///
-/// `network.mainnet_write_forbidden` with the message naming the table and the
-/// ceremony step that supplies it. Only a mainnet policy verifies without the
-/// table.
+/// The builder has verified the enablement of a selected policy with a table.
+/// Only a mainnet policy verifies without one, so the refusal names mainnet.
 fn protected_policy_from(
     built: BuiltPolicyEngine,
     verb: &str,
@@ -672,20 +526,14 @@ fn protected_policy_from(
         })
 }
 
-/// Evaluates operator policy for a mainnet write, with the inputs of
-/// [`evaluate_value_moving_policy`].
+/// Evaluates the operator policy for a write on a protected profile.
 ///
-/// Allow grants policy authority. An approval requirement runs confirmation
-/// under the rule's lifetime. A denial grants no authority.
+/// `Allow` lets the wallet sign with policy authority. `RequireApproval` obliges
+/// the caller to run the confirmation, under the lifetime of the rule. A denial
+/// and an unknown decision are errors and grant nothing.
 ///
-/// The evaluation reads one instant, sampled through [`policy_now_ms`], and
-/// covers the [`EvaluationScope::Classic`] scope of a write whose authority
-/// binds to its own transaction.
-///
-/// # Errors
-///
-/// Typed denial, engine, and clock refusals travel to the CLI boundary.
-/// An unknown decision returns an internal authority error.
+/// The evaluation gets no counterparty cache, because a protected policy may
+/// not contain a home-domain rule.
 #[allow(
     clippy::result_large_err,
     reason = "the shared authority refusal preserves typed gate errors"
@@ -760,19 +608,17 @@ use stellar_agent_network::policy_state::{
     FloorRequest, read_floor_source as classic_floor_source_requesting,
 };
 
-/// The refusal of a policy evaluation whose instant cannot be read.
 pub(crate) fn clock_refusal(error: &WalletLifecycleError) -> Envelope<()> {
     Envelope::<()>::err(&WalletError::WalletState(WalletStateError::clock_error(
         error,
     )))
 }
 
-/// The one instant an off-mainnet policy evaluation reads.
+/// One instant for the whole evaluation, so its windows and expiries agree.
 fn evaluation_instant() -> Result<u64, Envelope<()>> {
     policy_now_ms().map_err(|error| clock_refusal(&error))
 }
 
-/// The refusal of a policy decision this build does not know.
 fn unexpected_decision() -> Envelope<()> {
     Envelope::<()>::err_raw(
         "policy.unexpected_decision",
@@ -780,38 +626,14 @@ fn unexpected_decision() -> Envelope<()> {
     )
 }
 
-/// Resolves the operator's owner **PUBLIC** key, as stored, for
-/// `profile_name`, for `PolicyEngineV1`'s owner-signature verification step
-/// only.
+/// Reads the stored owner public key that verifies the policy signature.
 ///
-/// This function supplies a PUBLIC key exclusively. It is used solely to
-/// verify the operator's ed25519 signature over the policy document; there is
-/// no file-based owner **seed**/secret-key source anywhere in this codebase,
-/// and there must never be one. Owner seeds are only ever read from the OS
-/// keyring (`enroll-owner-key`) or a `--secret-env` variable at signing time
-/// (`profile sign-policy`), never from a caller-supplied file path at
-/// verification time.
+/// Whoever replaces this key can sign a policy, so a release reads it from the
+/// OS keyring only. `STELLAR_AGENT_TEST_OWNER_PUBKEY_FILE` works in test builds
+/// alone, and the returned source marks a key that came from that file.
 ///
-/// # Test-only file override
-///
-/// When the environment variable `STELLAR_AGENT_TEST_OWNER_PUBKEY_FILE` is
-/// set, the owner public key is read from the file at that path instead of
-/// the OS keyring. This branch is gated behind
-/// `#[cfg(any(test, feature = "test-helpers"))]`: production release builds
-/// never compile this branch, so `STELLAR_AGENT_TEST_OWNER_PUBKEY_FILE` has no
-/// effect in a released binary (closing the env-injection owner-key-swap
-/// surface for the policy-signature verification path). Absent the env var (or
-/// outside a test/`test-helpers` build), this function reads the owner public
-/// key from the OS keyring.
-///
-/// The caller accepts only a G-strkey and refuses older base64 entries.
-/// The source tracks whether the key came from the keyring or the test file.
-///
-/// # Errors
-///
-/// Returns `Err(human-readable message)`, naming `verb` and carrying no
-/// secret material, when the file (test-only path) or keyring (production
-/// path) cannot be read.
+/// A source for the owner's secret key must never be added here: the check of
+/// a signature needs the public key alone.
 fn owner_pubkey_raw(
     profile_name: &str,
     verb: &str,
@@ -872,7 +694,8 @@ pub(crate) use stellar_agent_network::policy_view::{
     create_policy_args, pay_policy_args, with_total_fee,
 };
 
-/// Both policy names and the strkey describe the validated entry.
+/// The policy arguments of a claim. Each spelling of the id is derived from the
+/// ledger id, so all of them name the same balance.
 #[must_use]
 pub(crate) fn claim_policy_args(
     id: &stellar_xdr::ClaimableBalanceId,
@@ -885,15 +708,8 @@ pub(crate) fn claim_policy_args(
     ])
 }
 
-/// Builds the `stellar_trustline` / `stellar_trustline_commit` policy args.
-///
-/// `derive_value_class` reads only the `asset` field for the trustline arm
-/// (a `Trustline` leg carries no debit); `from` is carried for audit parity
-/// with the MCP `stellar_trustline` twin's dispatch args, which supplies
-/// `{chain_id, from, asset}` (`chain_id` is applied separately via
-/// [`ToolDescriptor::chain_id`](stellar_agent_core::policy::ToolDescriptor),
-/// so it is not duplicated here). Shared by the `trustline` CLI verb call
-/// site and its parity tests.
+/// The policy arguments of a trustline. It debits nothing, so the policy sizes
+/// the asset alone. `from` is there to match the MCP tool's arguments.
 #[must_use]
 pub(crate) fn trustline_policy_args(
     from: &str,
@@ -902,8 +718,10 @@ pub(crate) fn trustline_policy_args(
     args_object([("from", from.into()), ("asset", asset.into())])
 }
 
-/// Maps a policy-engine evaluation result to value effects or a refusal
-/// envelope.
+/// Returns the value effects of an allowed call, and refuses everything else.
+///
+/// `include_mcp_approval_hint` is for verbs that have a two-phase approval on
+/// the MCP server.
 fn evaluation_to_result(
     result: Result<stellar_agent_core::policy::Evaluation, stellar_agent_core::policy::PolicyError>,
     verb: &str,
@@ -932,34 +750,15 @@ fn evaluation_to_result(
     }
 }
 
-/// Evaluates operator policy for `pay`, `claim`, sponsored `accounts create`,
-/// and `trustline` through [`PolicyEngine::evaluate_full`].
+/// Evaluates the operator policy for a classic write.
 ///
-/// Constructs the [`stellar_agent_core::policy::ToolDescriptor`] from `tool_name`, `value_kind`, and
-/// `chain_id`, then evaluates `policy_args` against `profile`.
-/// On [`Decision::Allow`], returns `Ok(value_effects)` with the value descriptor
-/// derived from `policy_args`. A value-moving allow carries `Some`; a
-/// read-only allow or the Noop engine carries `None`. Callers record exactly
-/// the legs the gate evaluated. Other outcomes return `Err(envelope)` with a
-/// rendered refusal. V1 denials carry the same wire code as the corresponding
-/// MCP tool for the same rule.
+/// The returned effects are what the gate sized. The caller must record these
+/// and derive no others, so that the caps and the audit row count the same
+/// value. The no-op engine sizes nothing and yields `None`.
 ///
-/// Callers render the envelope with their own `print_error` (JSON vs table)
-/// and exit `1`.
-///
-/// All four verbs supply the operating source as `account_view`, matching
-/// their MCP twins. A matched balance floor supplies an observed read with
-/// retained reservations; otherwise the caller supplies its original account view.
-/// Only `pay` supplies `identity`: the destination account with the captured
-/// counterparty cache its home domain is checked against.
-/// Claim, sponsored creation, and trustline pass `None` for identity.
-/// Trustline includes the requested trustline in its source read.
-///
-/// # Errors
-///
-/// Returns `Err(envelope)` on `Decision::Deny`, `Decision::RequireApproval`,
-/// an unexpected `Decision` variant, or a policy-engine evaluation error,
-/// and `wallet.clock_error` when the evaluation instant cannot be read.
+/// `account_view` is the operating account. `identity` is the destination
+/// account with the counterparty cache; only a payment has one. A denial has
+/// the same code as in the MCP tool.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors evaluate_full's parameter set (engine, profile, descriptor \
@@ -1001,29 +800,11 @@ pub(super) fn evaluate_value_moving_policy(
     )
 }
 
-/// Evaluates operator policy for `trade` and `vault` using a supplied value
-/// descriptor, matching the MCP DeFi tools'
-/// `WalletServer::dispatch_gate_with_value` mechanism.
+/// Evaluates the operator policy for a DeFi write whose value the caller has
+/// derived from the requirements it signs.
 ///
-/// Constructs the same [`stellar_agent_core::policy::ToolDescriptor`] shape as
-/// [`evaluate_value_moving_policy`], with `ToolValueKind::MovesValue` and the
-/// selected `chain_id`. Evaluates through [`PolicyEngine::evaluate_with_value_full`]
-/// using the caller-supplied `value_class`. The CLI derives this descriptor
-/// from the same parsed requirements it signs. Returns `Ok(())` on
-/// [`Decision::Allow`]; returns `Err(envelope)` for every other outcome,
-/// mirroring the `evaluate_value_moving_policy` deny messages verbatim so a
-/// V1-engine deny produces the identical wire code the MCP twin returns for
-/// the same rule. The approval-required message names only the requirement,
-/// because the MCP server has no approval path for `trade` or `vault`.
-///
-/// Callers render the envelope with their own `print_error` (JSON vs table)
-/// and exit `1`.
-///
-/// # Errors
-///
-/// Returns `Err(envelope)` on `Decision::Deny`, `Decision::RequireApproval`,
-/// an unexpected `Decision` variant, or a policy-engine evaluation error,
-/// and `wallet.clock_error` when the evaluation instant cannot be read.
+/// The caller must record the same `value_class`. The refusal names no MCP
+/// approval, because the server has none for these verbs.
 pub(super) fn evaluate_value_moving_policy_with_value(
     policy_engine: &dyn PolicyEngine,
     profile: &Profile,
@@ -1035,10 +816,6 @@ pub(super) fn evaluate_value_moving_policy_with_value(
 ) -> Result<(), Envelope<()>> {
     let tool_descriptor = tool_descriptor(tool_name, ToolValueKind::MovesValue, chain_id);
 
-    // Dispatch through the value-surfacing method so no production dispatch path
-    // calls the decision-only `evaluate_with_value` view. The caller supplies the
-    // value descriptor and retains it for its own audit row (single-decode
-    // invariant), so the effects the engine echoes here are not re-read.
     let now_ms = evaluation_instant()?;
     evaluation_to_result(
         policy_engine.evaluate_with_value_full(
@@ -1059,33 +836,12 @@ pub(super) fn evaluate_value_moving_policy_with_value(
     .map(|_| ())
 }
 
-/// Evaluates operator policy for a call whose value effect cannot be sized:
-/// an envelope [`stellar_agent_core::envelope_decode::decode_pay_envelope`]
-/// or [`stellar_agent_core::envelope_decode::decode_claim_envelope`]
-/// could not classify into a sized shape (staged `--sign-only` /
-/// `--submit-only` XDR the decoder does not recognise).
+/// Evaluates the operator policy for an envelope whose value cannot be sized.
 ///
-/// Mirrors the MCP `stellar_sep43_sign_transaction` / `stellar_sep43_sign_auth_entry`
-/// opaque-signing posture exactly: builds a [`stellar_agent_core::policy::ToolDescriptor`] with
-/// `value_kind: ToolValueKind::OpaqueSign` (NOT `MovesValue`, because
-/// `PolicyEngineV1`'s population guard debug-asserts a `MovesValue`
-/// descriptor always carries a resolved [`stellar_agent_core::policy::v1::ValueClass::Value`],
-/// so an opaque call must use the `OpaqueSign` tool-kind instead) and
-/// evaluates through [`PolicyEngine::evaluate_with_value_full`] with
-/// `ValueClass::Opaque(reason)`. Under a matched value rule this denies
-/// `policy.deny.unsizable_value_effect` unless the rule sets
-/// `allow_opaque_signing = true` (the same code and rule flag, with no new
-/// taxonomy).
-///
-/// Returns `Ok(())` on [`Decision::Allow`]; returns `Err(envelope)` (a
-/// fully-rendered refusal envelope) for every other outcome, mirroring
-/// [`evaluate_value_moving_policy`]'s refusal-message shapes verbatim.
-///
-/// # Errors
-///
-/// Returns `Err(envelope)` on `Decision::Deny`, `Decision::RequireApproval`,
-/// an unexpected `Decision` variant, or a policy-engine evaluation error,
-/// and `wallet.clock_error` when the evaluation instant cannot be read.
+/// Under a rule that limits value this is denied with
+/// `policy.deny.unsizable_value_effect`, unless the rule sets
+/// `allow_opaque_signing`. The tool kind must stay `OpaqueSign`: `MovesValue`
+/// promises the engine a sized value.
 pub(super) fn evaluate_opaque_signing_policy(
     policy_engine: &dyn PolicyEngine,
     profile: &Profile,
@@ -1096,9 +852,6 @@ pub(super) fn evaluate_opaque_signing_policy(
 ) -> Result<(), Envelope<()>> {
     let tool_descriptor = tool_descriptor(tool_name, ToolValueKind::OpaqueSign, chain_id);
 
-    // No structured args are available because the envelope did not decode
-    // into a recognised shape, so there is nothing to carry beyond the opaque
-    // classification itself.
     let policy_args = serde_json::json!({});
     let now_ms = evaluation_instant()?;
 
@@ -1120,10 +873,6 @@ pub(super) fn evaluate_opaque_signing_policy(
     )
     .map(|_| ())
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -1,4 +1,4 @@
-//! Durable consent of protected value approvals decided in the inbox.
+//! Commits the consent of a protected value approval to the window when the inbox decides it.
 
 use stellar_agent_approval_ui::decision::{ConsentRecording, ConsentRowSource, VerifiedConsent};
 use stellar_agent_core::approval::witness::ApprovedKind;
@@ -10,7 +10,6 @@ use stellar_agent_network::operation_entry::{
 };
 use stellar_agent_network::policy_state::{ConsentPayload, ConsentRow, PersistedWindowStore};
 
-/// The consent recording of the profile's durable approval records.
 pub(super) struct DurableConsents {
     store: PersistedWindowStore,
     profile: Profile,
@@ -28,9 +27,9 @@ impl DurableConsents {
 }
 
 impl DurableConsents {
-    /// The precheck of `entry`, with the reservation of a published kind. With
-    /// `skip_committed`, a record that already holds consent ends it before the
-    /// reacquisition, as the CLI recovery does.
+    /// Reacquires the evidence slot of `entry` when its kind is published.
+    ///
+    /// `skip_committed` ends the check for a record that already holds consent.
     fn check(
         &self,
         entry: &stellar_agent_core::approval::PendingApproval,
@@ -86,9 +85,7 @@ impl ConsentRecording for DurableConsents {
             .map_err(stellar_agent_network::operation_entry::operation_refusal)
     }
 
-    /// For a published kind, the record's evidence slot is reacquired with
-    /// its authenticated facts through the keyed outbox, which takes no
-    /// window lock and no audit writer.
+    /// Takes no window lock and no audit writer: the slot goes through the keyed outbox.
     fn precheck(
         &self,
         entry: &stellar_agent_core::approval::PendingApproval,
@@ -96,8 +93,7 @@ impl ConsentRecording for DurableConsents {
         self.check(entry, false)
     }
 
-    /// A record that already holds consent needs no reservation: the
-    /// completion finds the commit and answers as the CLI recovery does.
+    /// A record that already holds consent needs no slot: [`Self::complete`] finds the commit.
     fn precheck_completion(
         &self,
         entry: &stellar_agent_core::approval::PendingApproval,
@@ -105,17 +101,16 @@ impl ConsentRecording for DurableConsents {
         self.check(entry, true).map(drop)
     }
 
-    /// Publication follows the profile's effective protection requirements.
     fn publishes(&self, kind: ApprovedKind) -> bool {
         self.profile.protection_requirements().is_protected()
             && stellar_agent_network::policy_state::approvals::delivery_enforced(&self.name, kind)
     }
 
-    /// Reads the record that names the consent's nonce, then commits the
-    /// consent under the window lock alone; the commit checks the witness
-    /// against the record. A verified publication handoff supplies the
-    /// delivery and the queued reference, and requires a durable record.
-    /// Compatibility consent without a record succeeds without writing.
+    /// Commits the consent under the window lock alone. The commit checks the witness against the
+    /// record.
+    ///
+    /// A verified publication needs a durable record. A consent without a record and without a
+    /// publication succeeds and writes nothing.
     fn complete(&self, consent: VerifiedConsent, row: ConsentRowSource) -> Result<(), WalletError> {
         let payload = ConsentPayload::new(
             consent.attestation,

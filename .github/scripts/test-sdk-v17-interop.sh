@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Runs the stellar-sdk v17 interop harness on its pinned Node version.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

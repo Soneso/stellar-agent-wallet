@@ -1,42 +1,4 @@
-//! Shared CLI-layer helpers used across all subcommands.
-//!
-//! # Modules
-//!
-//! - [`help`]: the help texts of the options that several subcommands share.
-//! - [`network`]: `TargetNetwork` enum unifying the network selector across
-//!   write subcommands.  Carries passphrase constants and implements
-//!   `FromStr` / `Display` for clap.
-//! - `private_open`: opens a bearer URL in the browser through a private
-//!   redirect file, so no launcher argument ever carries the secret.
-//! - [`profile_access`]: the profile-access choke point, the one place that
-//!   decides whether a missing profile file may be replaced by the synthesised
-//!   zero-config profile, keyed on the resolved name's provenance.
-//! - [`render`]: `render_json` and `sanitize_for_table` output helpers
-//!   shared by `pay` and `accounts create`.
-//! - [`served_pages`]: the profile's `[served_pages]` block turned into the
-//!   identity every operator-facing HTTP listener renders.
-//! - [`signer_ceremony`]: `resolve_software_signer_from_env`, the single
-//!   mlock-protected secret-env signer ceremony shared by every write
-//!   subcommand that accepts a `--*-secret-env <VAR>` flag.
-//! - `spending_preview`: the spending bounds `profile init` and
-//!   `profile enable-mainnet` write to stderr before their first write.
-//!
-//! # Free helpers
-//!
-//! - [`display_available`]: whether a graphical display is available for a
-//!   browser auto-launch, shared by every subcommand that offers one.
-//! - `interrupted`: resolves when the operator interrupts a ceremony wait,
-//!   shared by every subcommand that holds a browser handoff while it waits.
-//! - `log_pair_refusal`: the `debug` record of a localhost ceremony that
-//!   cannot hold both loopback addresses, shared by every such ceremony.
-//!
-//! # Re-exports
-//!
-//! - [`resolve_profile_name`]: resolve the effective profile name from an
-//!   explicit CLI arg, `STELLAR_AGENT_PROFILE` env var, or `"default"`, with
-//!   the provenance of the result.
-//! - [`validate_path_component_ascii_safe`]: validates that a string is safe
-//!   to use as a path component (no path traversal, no special characters).
+//! Helpers that several subcommands share.
 
 #[cfg(test)]
 pub(crate) mod approval_fixture;
@@ -89,16 +51,10 @@ pub(crate) mod tty;
 #[cfg(test)]
 pub(crate) mod unenforced_fixture;
 
-/// Returns `true` when a graphical display is available for a browser launch.
+/// Whether a browser can be opened here.
 ///
-/// On Linux, requires `DISPLAY` or `WAYLAND_DISPLAY`; a headless host must not
-/// spawn a browser. Other platforms are assumed to have a display. A browser
-/// that is spawned receives only a private redirect file's URL (see
-/// `private_open`), never the one-time token.
-///
-/// Shared by every subcommand that offers to auto-launch a browser
-/// (`approve serve`, `approve operator enroll --interactive`) so the
-/// headless-detection rule cannot drift between them.
+/// On Linux this needs `DISPLAY` or `WAYLAND_DISPLAY`, because a headless host must not spawn a
+/// browser. Other platforms count as having a display.
 #[must_use]
 pub(super) fn display_available() -> bool {
     #[cfg(target_os = "linux")]
@@ -113,11 +69,9 @@ pub(super) fn display_available() -> bool {
 
 /// Resolves once `signal` reports an operator interrupt (Ctrl-C).
 ///
-/// A command races this against its ceremony wait, so an interrupt ends the
-/// wait and the command still runs its shutdown and removes its browser
-/// handoff file. When the interrupt listener cannot be installed, `signal`
-/// returns an error and this never resolves: the wait continues to its own
-/// end rather than being cut short.
+/// A command races this against its wait, so that an interrupt still runs the shutdown and removes
+/// the browser handoff file. If the listener cannot be installed, `signal` returns an error and
+/// this never resolves. The wait then goes on to its own end.
 pub(crate) async fn interrupted(signal: impl Future<Output = std::io::Result<()>>) {
     if let Err(error) = signal.await {
         tracing::debug!(
@@ -128,13 +82,11 @@ pub(crate) async fn interrupted(signal: impl Future<Output = std::io::Result<()>
     }
 }
 
-/// Builds the usage error a [`clap::builder::TypedValueParser`] returns when it
-/// refuses a flag value.
+/// Builds the usage error of a [`clap::builder::TypedValueParser`] that refuses a value.
 ///
-/// The error is a `ValueValidation` refusal carrying `reason` and, when `arg`
-/// has a long name, that name as `--<long>` in the `InvalidArg` context. The
-/// caller composes `reason` and must not put the rejected value in it: the
-/// usage-error envelope then never holds the value.
+/// The caller must not put the refused value in `reason`, because the value can hold a credential
+/// and the error's own text contains the reason. The usage-error envelope of this program names
+/// only the option.
 pub(crate) fn usage_refusal(
     reason: impl std::fmt::Display,
     arg: Option<&clap::Arg>,
@@ -150,12 +102,8 @@ pub(crate) fn usage_refusal(
     error
 }
 
-/// Records at `debug` why the localhost ceremony named `ceremony` cannot
-/// hold both loopback addresses: the family whose bind failed, or `both`
-/// when no port could be held on the two together, and the error kind.
-///
-/// The caller reports its own refusal code; this only adds the detail the
-/// code does not carry.
+/// Logs at `debug` which loopback address a ceremony could not hold, and why. The caller still
+/// reports its own refusal, which does not carry this detail.
 pub(crate) fn log_pair_refusal(
     ceremony: &'static str,
     pair: &stellar_agent_loopback_http::PairBindError,
@@ -170,14 +118,9 @@ pub(crate) fn log_pair_refusal(
     );
 }
 
-/// Profile-name resolution and path-component validation, re-exported from
-/// `stellar-agent-core` so the CLI and the MCP server cannot drift apart on
-/// either rule.
-///
-/// [`resolve_profile_name`] returns the name together with its provenance;
-/// CLI call sites that treat every profile name alike take `.name`. Sites
-/// that decide whether a missing profile file may be synthesised take the
-/// whole [`ResolvedProfileName`] (see [`profile_access`]).
+/// Shared with the MCP server, so that both resolve and check a profile name by the same rules. A
+/// caller that may replace a missing profile file needs the whole [`ResolvedProfileName`]; see
+/// [`profile_access`].
 pub use stellar_agent_core::profile::name::{
     ResolvedProfileName, resolve_profile_name, validate_path_component_ascii_safe,
 };

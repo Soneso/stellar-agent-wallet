@@ -1,35 +1,15 @@
-//! Per-request ephemeral ed25519 signing flow for SEP-10 authentication.
+//! SEP-10 login with a one-shot key.
 //!
-//! [`auth_with_ephemeral_key`] is the production entry point for the SEP-10
-//! client-side flow on every network except mainnet:
+//! Each preparation generates its own key, keeps it in memory only, and wipes it on
+//! drop. Two logins therefore share no account and no token.
 //!
-//! 1. Generate a fresh `ed25519_dalek::SigningKey` via `rand_core::OsRng` (one
-//!    key per call; never reused or persisted).
-//! 2. Fetch and validate the SEP-10 challenge via
-//!    [`Sep10Client::fetch_challenge`].
-//! 3. Check the time bounds of the challenge again, then sign it: compute the
-//!    `TransactionSignaturePayload` SHA-256 hash and produce a
-//!    `DecoratedSignature` with the ephemeral pub-key hint (last 4 bytes of the
-//!    32-byte public key).
-//! 4. Attach the `DecoratedSignature` to the envelope and re-encode to base64.
-//! 5. Submit the signed challenge via
-//!    [`Sep10Client::submit_signed_challenge`] → return `Sep10Session`.
-//! 6. The `SigningKey` drops at end of function scope and is zeroed automatically
-//!    via `ed25519_dalek::SigningKey`'s `ZeroizeOnDrop` impl (dalek 3.0.0).
+//! [`auth_with_ephemeral_key`] needs no authorization and refuses mainnet. The
+//! checked login has three steps:
 //!
-//! Checked authentication on Testnet and Mainnet has two steps.
-//! [`prepare_ephemeral_auth`] generates the key and seals the validated
-//! challenge in a [`PreparedEphemeralAuth`]. The caller obtains and consumes
-//! a message authorization for its facts. [`complete_ephemeral_auth_authorized`]
-//! checks the receipt, signs once, verifies the signature and submits it.
-//!
-//! # Memory discipline
-//!
-//! The ephemeral key lifetime is bounded to one authentication: the stack
-//! frame of [`auth_with_ephemeral_key`], or the [`PreparedEphemeralAuth`]
-//! value that [`complete_ephemeral_auth_authorized`] consumes. The key is
-//! throwaway one-shot and is zeroed automatically on drop via
-//! `ZeroizeOnDrop`. No mlock is required for a per-request throwaway key.
+//! 1. [`prepare_ephemeral_auth`] validates the challenge and seals it with the key.
+//! 2. The caller obtains and consumes a message authorization for
+//!    [`PreparedEphemeralAuth::message_facts`].
+//! 3. [`complete_ephemeral_auth_authorized`] signs and submits.
 
 use crate::challenge::{
     Challenge, ChallengeEnvelopeDecodeError, decode_v1_challenge_envelope, signature_payload_hash,
@@ -59,12 +39,9 @@ use stellar_xdr::{
     DecoratedSignature, Limits, SignatureHint, TransactionEnvelope, TransactionV1Envelope, WriteXdr,
 };
 
-/// Derives the G-key strkey for an ed25519 `VerifyingKey`.
 fn ephemeral_account_id(signing_key: &SigningKey) -> String {
     let pubkey_bytes = signing_key.verifying_key().to_bytes();
     let pk = stellar_strkey::ed25519::PublicKey(pubkey_bytes);
-    // stellar-strkey to_string() returns heapless::String<N>; format! via
-    // Display coerces it to heap-allocated String.
     format!("{pk}")
 }
 
@@ -78,12 +55,9 @@ thread_local! {
     static SIGNATURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Generates the one-shot ephemeral key of one authentication.
+/// Generates the key of one login from the random source of the operating system.
 ///
-/// The only production key generation of this crate. `OsRng` is the OS
-/// CSPRNG (getrandom on Linux, `SecRandomCopyBytes` on macOS,
-/// `BCryptGenRandom` on Windows). `SigningKey` implements `ZeroizeOnDrop`, so
-/// the key material is zeroed when the key drops.
+/// The seed and the key are both wiped on drop.
 fn generate_ephemeral_key() -> SigningKey {
     #[cfg(test)]
     GENERATED_KEYS.with(|count| count.set(count.get() + 1));
@@ -92,18 +66,13 @@ fn generate_ephemeral_key() -> SigningKey {
     SigningKey::from_bytes(&seed)
 }
 
-/// The refusal of a signing path on a mainnet client that holds no mainnet
-/// authorization.
 fn mainnet_signing_forbidden() -> Sep10Error {
     Sep10Error::MainnetSigningForbidden {
         detail: MAINNET_SIGNING_REFUSAL_DETAIL.to_owned(),
     }
 }
 
-/// Maps a reported authorization error to its SEP-10 error.
-///
-/// `network.mainnet_write_forbidden` stays the signing refusal; every other
-/// error is the generic authorization refusal, which names no precondition.
+/// Converts a logged authorization error. The result names no precondition.
 fn authorization_error(error: &WalletError) -> Sep10Error {
     match error {
         WalletError::Network(NetworkError::MainnetWriteForbidden) => mainnet_signing_forbidden(),
@@ -111,70 +80,34 @@ fn authorization_error(error: &WalletError) -> Sep10Error {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// auth_with_ephemeral_key
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Authenticates against the SEP-10 server at `web_auth_endpoint` using a
-/// fresh per-request ephemeral ed25519 key.
+/// Logs in to a SEP-10 service with a fresh one-shot key.
 ///
-/// Generates a one-shot ephemeral keypair and derives its G-key strkey as the
-/// `account_id`. Because the ephemeral account does not exist on the Stellar
-/// ledger, the server follows SEP-10 v3.4.1 and accepts the challenge signed
-/// by the master key of the ephemeral G-key, which is the ephemeral signing
-/// key itself. The session JWT `sub` claim will be the ephemeral G-key.
+/// The account of the key does not exist on the ledger. SEP-10 lets a server
+/// accept the master key of such an account. A server that does not refuses the
+/// login.
 ///
-/// Using a non-existent ephemeral account gives per-request credential
-/// isolation: each call produces a distinct JWT bound to a distinct one-shot
-/// G-key, preventing session reuse across requests.
+/// The signature takes no authorization, so mainnet is refused before a key is
+/// generated. A caller on mainnet, or one that acts for a protected profile,
+/// uses [`prepare_ephemeral_auth`] and [`complete_ephemeral_auth_authorized`]
+/// instead.
 ///
-/// `web_auth_domain` is the expected `web_auth_domain` of the challenge.
-/// Pass `None` to derive it from the host of `web_auth_endpoint` with
-/// [`web_auth_domain_for_endpoint`].
-///
-/// This entry refuses the mainnet passphrase before key generation or any
-/// request. Mainnet requires [`prepare_ephemeral_auth`] followed by
-/// [`complete_ephemeral_auth_authorized`].
-///
-/// # Steps
-///
-/// 1. Refuse the mainnet passphrase.
-/// 2. Resolve the expected web auth domain.
-/// 3. Generate fresh `SigningKey` via `OsRng` (CSPRNG; per-request unique).
-/// 4. Derive `account_id` = G-key strkey of the ephemeral pubkey.
-/// 5. Fetch + validate challenge for the ephemeral `account_id` (13-point
-///    SEP-10 validation; server signature verified against
-///    `expected_server_signing_key`; account and absent memo compared with the
-///    request).
-/// 6. Check the time bounds of the challenge again.
-/// 7. Sign `TransactionSignaturePayload` SHA-256 with ephemeral key; attach
-///    `DecoratedSignature` (hint = last 4 bytes of ephemeral pubkey).
-/// 8. Re-encode signed envelope to base64.
-/// 9. POST to server; parse JWT session.
-/// 10. Assert `session.sub` is exactly the ephemeral G-key. This rejects a
-///     server that issues the JWT for a different account or adds a memo.
-/// 11. The ephemeral `SigningKey` drops here, and `ZeroizeOnDrop` zeroes the key.
+/// The caller binds the endpoint and the server key to `home_domain`, see
+/// [`ChallengeRequest`]. `web_auth_domain` is the domain that the challenge must
+/// name. `None` means the host of `web_auth_endpoint`.
 ///
 /// # Errors
 ///
-/// - [`Sep10Error::MainnetSigningForbidden`] when the client's passphrase is
-///   the mainnet passphrase.
-/// - [`Sep10Error::InvalidWebAuthEndpoint`] when `web_auth_domain` is `None`
-///   and `web_auth_endpoint` has no host.
-/// - Any [`Sep10Error`] from [`Sep10Client::fetch_challenge`] on
-///   challenge fetch/validation failure.
-/// - [`Sep10Error::HttpError`] on network failure or non-200 HTTP status on GET,
-///   or when the system clock cannot be read before the signature.
-/// - [`Sep10Error::ChallengeExpired`] or [`Sep10Error::ChallengeNotYetValid`]
-///   when the challenge left its time bounds after the fetch; nothing is signed.
-/// - [`Sep10Error::XdrDecodeError`] if the challenge XDR cannot be re-decoded
-///   (should not occur if `fetch_challenge` succeeded).
-/// - [`Sep10Error::ChallengePosted`] around a POST failure, JWT parse failure or
-///   [`Sep10Error::SessionAccountMismatch`] after the signed challenge left.
-///
-/// # Panics
-///
-/// Never panics.
+/// - [`Sep10Error::MainnetSigningForbidden`] for a client on the mainnet
+///   passphrase.
+/// - The errors of [`Sep10Client::fetch_challenge`]. Nothing was signed.
+/// - [`Sep10Error::ChallengeExpired`] or [`Sep10Error::ChallengeNotYetValid`] if
+///   the challenge left its time bounds after the fetch. Nothing was signed.
+/// - [`Sep10Error::HttpError`] if the system clock is before 1970.
+/// - [`Sep10Error::XdrDecodeError`] if the signature cannot be added to the
+///   challenge.
+/// - [`Sep10Error::ChallengePosted`] around each later error, also around
+///   [`Sep10Error::SessionAccountMismatch`] when the token names another account
+///   or a memo.
 ///
 /// # Examples
 ///
@@ -191,7 +124,6 @@ fn authorization_error(error: &WalletError) -> Sep10Error {
 ///     None,
 /// )
 /// .await?;
-/// assert!(!session.is_expired(0));
 /// # Ok(())
 /// # }
 /// ```
@@ -224,32 +156,21 @@ pub async fn auth_with_ephemeral_key(
     complete_ephemeral_auth(client, prepared).await
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// The prepared authentication
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A fetched and validated challenge with the ephemeral key that will sign
-/// it, before any signature.
+/// A validated challenge with the one-shot key that will sign it.
 ///
-/// [`prepare_ephemeral_auth`] seals the validated network and endpoint here.
-/// [`complete_ephemeral_auth_authorized`] consumes this value and checks the
-/// sealed network against the receipt and the completing client's network.
-/// The value is neither `Clone` nor serializable, so the key signs at most once.
+/// [`complete_ephemeral_auth_authorized`] takes the value, and it cannot be
+/// cloned, so the key signs at most once. `Debug` shows neither the key nor the
+/// challenge.
 pub struct PreparedEphemeralAuth {
-    /// The one-shot key, zeroed on drop.
     key: SigningKey,
-    /// The G-key strkey of `key`.
     account_id: String,
-    /// The challenge, validated for `account_id`.
     challenge: Challenge,
-    /// The endpoint the challenge came from and the signed challenge goes to.
+    /// The signed challenge goes back to this endpoint.
     web_auth_endpoint: String,
-    /// The home domain the challenge was validated for.
     home_domain: String,
-    /// SHA-256 of the challenge's `TransactionSignaturePayload` XDR under the
-    /// passphrase it was validated under.
+    /// The hash to sign, which the authorization binds.
     content_digest: [u8; 32],
-    /// SHA-256 of the passphrase the challenge was validated under.
+    /// The network under which the server signature was verified.
     validated_network_id: [u8; 32],
 }
 
@@ -263,14 +184,13 @@ impl std::fmt::Debug for PreparedEphemeralAuth {
 }
 
 impl PreparedEphemeralAuth {
-    /// The ephemeral public key the challenge is for.
+    /// The public key of the one-shot key.
     #[must_use]
     pub fn ephemeral_public_key(&self) -> [u8; 32] {
         self.key.verifying_key().to_bytes()
     }
 
-    /// The home domain, web auth domain and server key the challenge was
-    /// validated against.
+    /// The domains and the server key that the challenge was validated against.
     #[must_use]
     pub fn message_domain(&self) -> MessageDomain {
         MessageDomain {
@@ -280,7 +200,7 @@ impl PreparedEphemeralAuth {
         }
     }
 
-    /// The message facts an authorization of this challenge binds.
+    /// The facts that a message authorization for this challenge must bind.
     #[must_use]
     pub fn message_facts(&self) -> MessageFacts {
         MessageFacts {
@@ -292,37 +212,36 @@ impl PreparedEphemeralAuth {
 
     /// Checks the time bounds of the challenge again at `now_unix`.
     ///
-    /// A caller checks before it spends an authorization on the challenge. Each
-    /// completion checks again before it signs.
+    /// The caller calls this before it consumes an authorization, because the
+    /// refusal of an expired challenge does not give it back. Each completion
+    /// checks again before it signs.
     ///
     /// # Errors
     ///
-    /// Those of [`Challenge::check_time`].
+    /// Returns the errors of [`Challenge::check_time`].
     pub fn check_time(&self, now_unix: u64) -> Result<(), Sep10Error> {
         self.challenge.check_time(now_unix)
     }
 }
 
-/// Prepares the authentication of a fresh ephemeral key against the SEP-10
-/// server at `web_auth_endpoint`, without signing.
+/// Generates a one-shot key and obtains a validated challenge for its account.
 ///
-/// Generates the one-shot key, fetches and validates the challenge for its
-/// account with `web_auth_domain` as the expected web auth domain, and
-/// computes the content digest under the client's passphrase. The server
-/// signature was verified under this passphrase, so it is the validated
-/// network the prepared value seals.
+/// Nothing is signed. The result is bound to the network of `client`, under which
+/// the server signature was verified.
 ///
-/// The caller must match the host of `web_auth_endpoint` to `web_auth_domain`
-/// using [`web_auth_domain_for_endpoint`]. The receipt binds the domain but
-/// omits the endpoint where [`complete_ephemeral_auth_authorized`] submits
-/// the signed challenge.
+/// The caller takes `web_auth_endpoint` and `expected_server_signing_key` from
+/// the `stellar.toml` of `home_domain`, and binds the endpoint host to that
+/// domain. It must also derive `web_auth_domain` from the endpoint with
+/// [`web_auth_domain_for_endpoint`]: the authorization binds the domain and not
+/// the endpoint.
 ///
 /// # Errors
 ///
-/// - Any [`Sep10Error`] from [`Sep10Client::fetch_challenge`], which refuses a
-///   challenge for another account or with a memo; the key drops unused.
-/// - [`Sep10Error::XdrDecodeError`] when the validated envelope cannot be
-///   re-decoded.
+/// The key is dropped unused.
+///
+/// - The errors of [`Sep10Client::fetch_challenge`].
+/// - [`Sep10Error::XdrDecodeError`] if the hash of the challenge cannot be
+///   computed.
 pub async fn prepare_ephemeral_auth(
     client: &Sep10Client,
     web_auth_endpoint: &str,
@@ -331,11 +250,7 @@ pub async fn prepare_ephemeral_auth(
     web_auth_domain: &str,
 ) -> Result<PreparedEphemeralAuth, Sep10Error> {
     let key = generate_ephemeral_key();
-    // SEP-10 v3.4.1: the server uses the master key path for a non-existent
-    // account, so the signature must be by the G-key's own key.
     let account_id = ephemeral_account_id(&key);
-    // fetch_challenge performs the 13-point SEP-10 validation and verifies
-    // the server signature against expected_server_signing_key.
     let challenge = client
         .fetch_challenge(ChallengeRequest {
             web_auth_endpoint,
@@ -360,9 +275,7 @@ pub async fn prepare_ephemeral_auth(
     })
 }
 
-/// Signs and submits a prepared challenge on a network that needs no
-/// mainnet authorization. A challenge outside its time bounds refuses before
-/// the signature.
+/// Signs and submits without an authorization. The caller has refused mainnet.
 async fn complete_ephemeral_auth(
     client: &Sep10Client,
     prepared: PreparedEphemeralAuth,
@@ -377,56 +290,41 @@ async fn complete_ephemeral_auth(
         &signed_xdr,
     )
     .await
-    // The prepared value drops here: ZeroizeOnDrop zeroes the key material.
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// The authorized completion
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Signs and submits a prepared challenge under a consumed Testnet or
-/// Mainnet message authorization.
+/// Signs and submits a prepared challenge under a consumed message authorization.
 ///
-/// The caller must match the endpoint host to the web auth domain when
-/// calling [`prepare_ephemeral_auth`]. The receipt binds the domain, and
-/// the signed challenge goes to the endpoint sealed during preparation.
+/// `receipt` proves that the authorization of
+/// [`PreparedEphemeralAuth::message_facts`] was consumed, so no signature exists
+/// without a consumed authorization. A failure here does not give it back.
 ///
-/// `receipt` is the proof that the authorization of
-/// [`PreparedEphemeralAuth::message_facts`] was durably consumed, so the
-/// signature always follows the consume. The steps run in this order:
+/// Before the signature, [`check_challenge_against_receipt`] compares the
+/// challenge, the networks of both steps, and `consumer` with the receipt. The
+/// signature is verified before the challenge leaves.
 ///
-/// 1. Read the authorization clock once.
-/// 2. Recompute the content digest from the prepared envelope under the
-///    client's passphrase.
-/// 3. Assemble the message facts and the challenge facts: the sealed
-///    validated network and this client's network.
-/// 4. Check the challenge against the receipt with
-///    [`check_challenge_against_receipt`]. Both networks must match the
-///    receipt's chain. The check also covers the consumer, authorization
-///    lifetime, digest, key, domains, server key and client account.
-/// 5. Check the time bounds of the challenge again.
-/// 6. Sign the recomputed hash once and attach the signature.
-/// 7. Verify the attached signature under the ephemeral public key.
-/// 8. Submit the signed challenge and require the session `sub` to be the
-///    ephemeral account.
-///
-/// A refusal of steps 1, 4 and 7 logs its precondition under this path and
-/// returns [`Sep10Error::ProtectedAuthorizationRefused`], which names none.
+/// The time bounds of the challenge are independent of the expiry of the
+/// authorization, so they are checked again before the signature. The caller
+/// calls [`PreparedEphemeralAuth::check_time`] before it consumes the
+/// authorization.
 ///
 /// # Errors
 ///
-/// - [`Sep10Error::ProtectedAuthorizationRefused`] when the clock is
-///   unavailable, the challenge does not match the receipt, or the signature
-///   does not verify; no signed challenge is submitted.
-/// - [`Sep10Error::ChallengeExpired`] or [`Sep10Error::ChallengeNotYetValid`]
-///   when the challenge is outside its time bounds; nothing is signed, and the
-///   authorization of `receipt` stays consumed.
-/// - [`Sep10Error::MainnetSigningForbidden`] when the authorization check
-///   reports `FeatureDisabled`, which maps to the signing refusal.
-/// - [`Sep10Error::XdrDecodeError`] when the envelope cannot be decoded, or
-///   the signature cannot be attached.
-/// - [`Sep10Error::ChallengePosted`] around the HTTP, JWT or
-///   [`Sep10Error::SessionAccountMismatch`] error of the submission.
+/// Nothing was submitted:
+///
+/// - [`Sep10Error::ProtectedAuthorizationRefused`] if the clock cannot be read,
+///   the challenge does not match the receipt, the authorization has expired, or
+///   the signature does not verify. The log names the reason.
+/// - [`Sep10Error::ChallengeExpired`] or [`Sep10Error::ChallengeNotYetValid`] if
+///   the challenge is outside its time bounds. Nothing was signed.
+/// - [`Sep10Error::XdrDecodeError`] if the envelope cannot be decoded, or if the
+///   signature cannot be added to it.
+///
+/// The server may have received the challenge, see [`Sep10Error::ChallengePosted`]:
+///
+/// - [`Sep10Error::ChallengePosted`] around the errors of
+///   [`Sep10Client::submit_signed_challenge`], and around
+///   [`Sep10Error::SessionAccountMismatch`] when the token names another account
+///   or a memo.
 pub async fn complete_ephemeral_auth_authorized<C: CheckedChain>(
     client: &Sep10Client,
     prepared: PreparedEphemeralAuth,
@@ -441,6 +339,7 @@ pub async fn complete_ephemeral_auth_authorized<C: CheckedChain>(
             CheckedPrecondition::ClockUnavailable,
         ))
     })?;
+    // Computed again, so that the receipt is compared with what is signed next.
     let hash = challenge_payload_hash(
         &prepared.challenge.envelope_xdr,
         client.network_passphrase(),
@@ -480,7 +379,6 @@ pub async fn complete_ephemeral_auth_authorized<C: CheckedChain>(
     .await
 }
 
-/// Whether `signature` is a valid ed25519 signature of `payload` under `key`.
 fn signature_verifies(key: &[u8; 32], payload: &[u8; 32], signature: &[u8; 64]) -> bool {
     ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|key| {
         key.verify_strict(payload, &ed25519_dalek::Signature::from_bytes(signature))
@@ -488,8 +386,10 @@ fn signature_verifies(key: &[u8; 32], payload: &[u8; 32], signature: &[u8; 64]) 
     })
 }
 
-/// Submits the signed challenge and requires the session's `sub` to be exactly
-/// the account that signed it.
+/// Submits the signed challenge and requires a session for exactly `account_id`.
+///
+/// Each error comes back inside [`Sep10Error::ChallengePosted`], also when the
+/// request was not sent.
 async fn submit_and_check_session(
     client: &Sep10Client,
     web_auth_endpoint: &str,
@@ -504,8 +404,6 @@ async fn submit_and_check_session(
         // The whole sub is compared: the login requests no memo, so
         // `ACCOUNT:MEMO` is a session for another user of the server.
         if session.sub != account_id {
-            // Redact: show only first-5/last-5 chars of each key to aid diagnosis
-            // without echoing full key bytes in error detail.
             let redact = |s: &str| {
                 let chars: Vec<char> = s.chars().collect();
                 if chars.len() <= 10 {
@@ -531,10 +429,6 @@ async fn submit_and_check_session(
     .await
     .map_err(|error| Sep10Error::ChallengePosted(Box::new(error)))
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Signing observation hooks
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(any(test, feature = "test-helpers"))]
 thread_local! {
@@ -581,16 +475,7 @@ fn corrupt_if_requested(mut signature: [u8; 64]) -> [u8; 64] {
     signature
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Hashing and signing (crate-private workhorses)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Decodes a challenge envelope with the bounded limits for untrusted XDR
-/// and returns its V1 envelope.
 fn decode_challenge_envelope(envelope_xdr: &str) -> Result<TransactionV1Envelope, Sep10Error> {
-    // Even though the envelope was validated by `parse_and_validate`, it
-    // originates from an untrusted anchor server; bounded limits are applied
-    // consistently to every decode of externally-sourced XDR.
     decode_v1_challenge_envelope(envelope_xdr).map_err(|err| match err {
         ChallengeEnvelopeDecodeError::Xdr(e) => Sep10Error::XdrDecodeError {
             detail: format!(
@@ -604,13 +489,8 @@ fn decode_challenge_envelope(envelope_xdr: &str) -> Result<TransactionV1Envelope
     })
 }
 
-/// The hash an ephemeral key signs for the challenge `envelope_xdr` under
-/// `network_passphrase`: the content digest of a message authorization.
-///
-/// # Errors
-///
-/// [`Sep10Error::XdrDecodeError`] when the envelope cannot be decoded or is
-/// not a V1 envelope.
+/// Returns the hash that the key signs, which is also the content digest that a
+/// message authorization binds.
 fn challenge_payload_hash(
     envelope_xdr: &str,
     network_passphrase: &str,
@@ -623,11 +503,8 @@ fn challenge_payload_hash(
     })
 }
 
-/// Signs `hash` with `key`, attaches the decorated signature to the
-/// challenge `envelope_xdr`, and returns the re-encoded envelope with the 64
-/// signature bytes it attached.
-///
-/// The only signing of this crate.
+/// Adds a signature over `hash` to the envelope. Returns the new envelope and
+/// the signature. Every signature of this crate is made here.
 fn attach_ephemeral_signature(
     envelope_xdr: &str,
     key: &SigningKey,
@@ -635,25 +512,21 @@ fn attach_ephemeral_signature(
 ) -> Result<(String, [u8; 64]), Sep10Error> {
     let mut v1_envelope = decode_challenge_envelope(envelope_xdr)?;
 
-    // ed25519_dalek::Signer::sign(&hash) produces a 64-byte signature over
-    // the raw 32-byte SHA-256 output (not double-hashed).
     #[cfg(test)]
     SIGNATURES.with(|count| count.set(count.get() + 1));
     let sig_bytes: [u8; 64] = key.sign(hash).to_bytes();
 
-    // The signature hint: last 4 bytes of the 32-byte public key.
+    // A signature hint is the last four bytes of the public key.
     let [.., h0, h1, h2, h3] = key.verifying_key().to_bytes();
     let dec_sig = DecoratedSignature {
         hint: SignatureHint([h0, h1, h2, h3]),
-        // BytesM<64> exposes only a fallible TryFrom; sig_bytes is [u8; 64].
         signature: stellar_xdr::Signature::try_from(sig_bytes.to_vec()).map_err(|e| {
             Sep10Error::XdrDecodeError {
                 detail: format!("signature bytes are not a valid Stellar Signature: {e}"),
             }
         })?,
     };
-    // `VecM` has no push, so the list is rebuilt from a `Vec`. The validation of
-    // the challenge has already refused a full list.
+    // The validation of the challenge has already refused a full list.
     let mut sigs: Vec<DecoratedSignature> = v1_envelope.signatures.to_vec();
     sigs.push(dec_sig);
     v1_envelope.signatures = sigs.try_into().map_err(|_| Sep10Error::XdrDecodeError {
@@ -670,23 +543,6 @@ fn attach_ephemeral_signature(
     Ok((signed, sig_bytes))
 }
 
-/// Signs the challenge `TransactionEnvelope` with `signing_key` under the
-/// client's passphrase and returns the re-encoded base64 XDR with the
-/// signature attached.
-///
-/// The hash is [`challenge_payload_hash`] of the envelope, so the hash a
-/// message authorization binds and the hash signed have one definition.
-///
-/// # Errors
-///
-/// - [`Sep10Error::XdrDecodeError`] if `envelope_xdr` cannot be re-decoded
-///   (should not occur for a challenge that passed `parse_and_validate`).
-/// - [`Sep10Error::XdrDecodeError`] if the signature cannot be attached or
-///   the modified envelope cannot be re-encoded.
-///
-/// # Panics
-///
-/// Never panics.
 fn sign_challenge_with_key(
     envelope_xdr: &str,
     signing_key: &SigningKey,
@@ -695,10 +551,6 @@ fn sign_challenge_with_key(
     let hash = challenge_payload_hash(envelope_xdr, client.network_passphrase())?;
     attach_ephemeral_signature(envelope_xdr, signing_key, &hash).map(|(signed, _)| signed)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Test-helpers (public exports for integration-test binaries)
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Generates a fresh `Zeroizing<[u8; 32]>` seed via `OsRng`.
 ///
@@ -753,10 +605,6 @@ pub fn sign_challenge_for_test(
     }
     sign_challenge_with_key(envelope_xdr, signing_key, client)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

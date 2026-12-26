@@ -1,47 +1,10 @@
-//! `stellar-agent profile rotate-counterparty-key <name>`: rotate the
-//! `stellar.toml` cache-integrity HMAC key.
+//! `profile rotate-counterparty-key`: replaces the key that protects cached
+//! `stellar.toml` files against changes on disk.
 //!
-//! Generates 32 bytes from `OsRng`, encodes as URL-safe base64 (no padding),
-//! and atomically replaces the keyring entry identified by
-//! `profile.counterparty_cache_key_id`, while it holds the lock of the cache.
-//!
-//! # Impact on cached stellar.toml files
-//!
-//! The cache-integrity key is used to HMAC-protect each cached
-//! `stellar.toml` response against post-fetch file-write tampering.
-//! **After rotation, all cached
-//! `stellar.toml` entries are immediately invalidated** because their stored
-//! HMAC tags were computed with the old key.  The listing skips them, so the
-//! policy criteria that read the cache see no entry until a refresh rewrites
-//! it.  `counterparty refresh <domain>` rewrites the entry for that domain.
-//! `counterparty warm-up` refreshes only the `HOME_DOMAIN` entries of the
-//! policy allowlist.
-//!
-//! See `docs/cli-reference/profile-and-governance.md` for the command
-//! reference.
-//!
-//! # Output (JSON envelope)
-//!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "rotated": true,
-//!     "key_kind": "hmac_32_bytes",
-//!     "cache_invalidated": true
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! # Errors
-//!
-//! Returns exit code `1` when the profile cannot be loaded, the key place is
-//! reserved, a refresh holds the cache lock (`counterparty.writer_locked`), or
-//! the keyring operation fails. Each of them keeps the stored key.
+//! The entries stored under the old key fail verification afterwards, so policy
+//! criteria find no entry until a refresh writes it again.
+//! `counterparty warm-up` covers the `HOME_DOMAIN` entries of the policy
+//! allowlist. Each other domain needs `counterparty refresh`.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
@@ -58,7 +21,6 @@ use crate::common::render;
 use super::key_ops::{log_hmac_rotation_failure, rotate_counterparty_cache_key};
 use super::profile_target;
 
-/// Arguments for `stellar-agent profile rotate-counterparty-key`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
@@ -71,43 +33,23 @@ pub(crate) struct RotateCounterpartyKeyArgs {
 }
 
 impl RotateCounterpartyKeyArgs {
-    /// Returns the resolved profile name.
     pub(super) fn profile_name(&self) -> &str {
         profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
-/// Success payload for the `rotate-counterparty-key` envelope.
 #[derive(Debug, Serialize)]
 struct RotateCounterpartyKeyData {
-    /// Name of the profile whose counterparty key was rotated.
     profile: String,
-    /// Always `true` on success.
     rotated: bool,
-    /// Cryptographic primitive kind: `"hmac_32_bytes"` identifies the stored
-    /// bytes as a 32-byte HMAC key (not an ed25519 seed).
     key_kind: &'static str,
-    /// Indicates that all cached `stellar.toml` entries are now invalid.
     cache_invalidated: bool,
 }
 
-/// Runs `stellar-agent profile rotate-counterparty-key <name>`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Panics
-///
-/// Never panics.
 pub(super) fn run(args: &RotateCounterpartyKeyArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store)
 }
 
-/// Testable core of [`run`] with the profile loader and the platform-keyring
-/// initializer injected.
-///
-/// Production callers use [`run`], which supplies the real profile loader and
-/// [`init_platform_keyring_store`]. Tests substitute an in-memory profile and
-/// a spy initializer over a mock keyring store.
 fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &RotateCounterpartyKeyArgs,
     load_profile: LoadProfile,
@@ -129,10 +71,6 @@ where
         render::render_json(&envelope);
         return 1;
     }
-    // Info-level log omits the keyring service name to avoid leaking it.
-    // After HMAC key rotation the operator must re-fetch every cached
-    // stellar.toml because the stored HMAC tags were computed under the
-    // old key.
     tracing::info!(
         "after rotation, run `stellar-agent counterparty refresh HOME_DOMAIN --profile {}` \
          for each home domain you previously cached, OR delete the cache directory \
@@ -147,10 +85,6 @@ where
     }));
     0
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

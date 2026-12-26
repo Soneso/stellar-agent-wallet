@@ -1,14 +1,7 @@
 //! A software WebAuthn authenticator that signs real ES256 assertions.
 //!
-//! [`TestAuthenticator`] holds a fixed P-256 key and credential ID and
-//! answers `navigator.credentials.get` the way a platform authenticator
-//! does: it builds the authenticator data and `clientDataJSON`, then signs
-//! `authenticator_data || SHA-256(clientDataJSON)` with ES256. Tests verify
-//! its output with the production verifier; nothing here produces a verified
-//! value directly.
-//!
-//! Every key derives from a fixed nonzero test scalar; no OS randomness and
-//! no real credential is involved.
+//! A test checks its output with the production verifier. Its keys are fixed
+//! public values, so they protect nothing.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -29,44 +22,42 @@ pub const FLAG_AT: u8 = 0x40;
 /// Extension data included.
 pub const FLAG_ED: u8 = 0x80;
 
-/// The private scalar of the fixture approval credential that
-/// `crates/stellar-agent-core/tests/fixtures/policy-v2.toml` lists.
+/// The private scalar of the approval credential in
+/// `crates/stellar-agent-core/tests/fixtures/policy-v2.toml`.
 pub const FIXTURE_SEED: [u8; 32] = [0x21; 32];
 
-/// The credential ID of the fixture approval credential.
+/// The ID of that credential.
 pub const FIXTURE_CREDENTIAL_ID: [u8; 16] = [0x5a; 16];
 
-/// The fixture credential ID in unpadded base64url, as the policy fixture
-/// spells it.
+/// [`FIXTURE_CREDENTIAL_ID`] as the policy file writes it.
 pub const FIXTURE_CREDENTIAL_ID_B64URL: &str = "WlpaWlpaWlpaWlpaWlpaWg";
 
-/// The fixture public key in unpadded base64url, as the policy fixture
-/// spells it.
+/// The public key of [`FIXTURE_SEED`] as the policy file writes it.
 pub const FIXTURE_PUBLIC_KEY_B64URL: &str =
     "BEYtuhrk_BqWi02s8gzdbb4frjSqlxUUpj00BcPRz9ODtYu7CMEzg0KMWFPHHEyFHhNLBWgh5Gj-Cpd6v0MT3eE";
 
-/// The fixture approval credential's authenticator.
+/// Returns the authenticator that holds the credential of the policy file.
 #[must_use]
 pub fn fixture_authenticator() -> TestAuthenticator {
     TestAuthenticator::from_seed(FIXTURE_SEED, FIXTURE_CREDENTIAL_ID.to_vec())
 }
 
-/// The bytes of one assertion, as a browser returns them.
+/// One signed assertion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestAssertion {
     /// The raw credential ID.
     pub credential_id: Vec<u8>,
-    /// `rpIdHash || flags || signCount` and any extra bytes.
+    /// The signed authenticator data; [`authenticator_data`] gives the layout.
     pub authenticator_data: Vec<u8>,
-    /// The exact `clientDataJSON` bytes that were signed.
+    /// The exact bytes of `clientDataJSON` that were signed.
     pub client_data_json: Vec<u8>,
-    /// The ASN.1 DER ECDSA signature.
+    /// The signature in ASN.1 DER, with low S.
     pub signature_der: Vec<u8>,
-    /// The same signature as 64-byte `r || s` with low S.
+    /// The same signature as the 64 bytes `r || s`.
     pub signature_compact: Vec<u8>,
 }
 
-/// A software authenticator with one P-256 credential.
+/// An authenticator with one P-256 credential.
 pub struct TestAuthenticator {
     signing_key: SigningKey,
     credential_id: Vec<u8>,
@@ -81,13 +72,12 @@ impl std::fmt::Debug for TestAuthenticator {
 }
 
 impl TestAuthenticator {
-    /// An authenticator whose private scalar is `seed` and whose credential
-    /// ID is `credential_id`.
+    /// Creates an authenticator with the private scalar `seed`.
     ///
     /// # Panics
     ///
-    /// Panics when `seed` is not a valid nonzero P-256 scalar or the ID is
-    /// not 16 to 64 bytes; every fixture passes a fixed valid value.
+    /// Panics when `seed` is zero or not below the curve order, or when
+    /// `credential_id` is not 16 to 64 bytes long.
     #[must_use]
     pub fn from_seed(seed: [u8; 32], credential_id: Vec<u8>) -> Self {
         assert!(
@@ -105,7 +95,7 @@ impl TestAuthenticator {
         }
     }
 
-    /// The SEC1 uncompressed public key `0x04 || x || y`.
+    /// The uncompressed public key `0x04 || x || y`.
     #[must_use]
     pub fn public_key_sec1(&self) -> [u8; 65] {
         let point = self.signing_key.verifying_key().to_encoded_point(false);
@@ -126,18 +116,16 @@ impl TestAuthenticator {
         URL_SAFE_NO_PAD.encode(&self.credential_id)
     }
 
-    /// The public key in unpadded base64url.
+    /// The uncompressed public key in unpadded base64url.
     #[must_use]
     pub fn public_key_sec1_b64url(&self) -> String {
         URL_SAFE_NO_PAD.encode(self.public_key_sec1())
     }
 
-    /// An assertion over `challenge` for `origin` and `rp_id`, with the
-    /// given authenticator flags and signature counter.
+    /// Signs an assertion for `webauthn.get`.
     ///
-    /// The authenticator data is `SHA-256(rp_id) || flags || u32be(count)`
-    /// and the client data is
-    /// `{"type":"webauthn.get","challenge":"<b64url>","origin":"<origin>","crossOrigin":false}`.
+    /// The authenticator does not check `flags`, `origin`, or `rp_id`, so a test
+    /// can pass values that a verifier has to refuse.
     #[must_use]
     pub fn assert(
         &self,
@@ -152,8 +140,10 @@ impl TestAuthenticator {
         self.sign_raw(authenticator_data, client_data_json)
     }
 
-    /// Signs arbitrary authenticator data and client data bytes, for
-    /// adversarial cases whose bytes the standard builder does not produce.
+    /// Signs `authenticator_data || SHA-256(client_data_json)` with ES256.
+    ///
+    /// The bytes are not checked, so a test can sign malformed input that
+    /// [`Self::assert`] cannot build.
     #[must_use]
     pub fn sign_raw(
         &self,
@@ -174,7 +164,8 @@ impl TestAuthenticator {
     }
 }
 
-/// `SHA-256(rp_id) || flags || u32be(sign_count)`.
+/// Returns `SHA-256(rp_id) || flags || sign_count`, with the counter in big
+/// endian.
 #[must_use]
 pub fn authenticator_data(rp_id: &str, flags: u8, sign_count: u32) -> Vec<u8> {
     let mut data = Sha256::digest(rp_id.as_bytes()).to_vec();
@@ -183,8 +174,12 @@ pub fn authenticator_data(rp_id: &str, flags: u8, sign_count: u32) -> Vec<u8> {
     data
 }
 
-/// The `clientDataJSON` a browser produces for `kind` (`webauthn.get` or
-/// `webauthn.create`), `challenge` and `origin`, with `crossOrigin` false.
+/// Returns a `clientDataJSON` for `kind`, which is `webauthn.get` or
+/// `webauthn.create`, with `crossOrigin` false.
+///
+/// The key order is that of `serde_json`. A browser writes `type` first, so a
+/// parser that depends on the order needs its own bytes and
+/// [`TestAuthenticator::sign_raw`].
 #[must_use]
 pub fn client_data_json(kind: &str, challenge: &[u8; 32], origin: &str) -> Vec<u8> {
     serde_json::json!({

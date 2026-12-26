@@ -1,56 +1,9 @@
-//! `stellar-agent profile migrate <name>`: migrate a profile to the current schema version.
+//! `profile migrate`: brings a version 1 profile file to version 2.
 //!
-//! Reads the named profile, applies any pending schema migrations atomically
-//! (temp-file + rename), and prints the outcome as a JSON envelope.
-//!
-//! If the profile is already at a supported version (2 or 3), the command
-//! succeeds without modifying the file.
-//!
-//! # Atomicity
-//!
-//! The migration writes to a temporary file in the same directory as the
-//! profile, then atomically renames it to the profile path.  A refusal leaves
-//! the original file in place.  A failed save can come after the rename, when
-//! the flush of the folder fails; the new file is then in place.
-//!
-//! **NFS/SMB/FUSE caveat:** `rename(2)` is atomic on single-host POSIX
-//! filesystems.  Networked filesystem mounts may have weaker rename semantics.
-//! See `docs/profiles.md#migration-and-key-rotation` for operator guidance.
-//!
-//! # Output
-//!
-//! On no-op (already at a supported version):
-//!
-//! ```json
-//! {"ok":true,"data":{"status":"no_op","version":2},"request_id":"..."}
-//! ```
-//!
-//! On successful migration:
-//!
-//! ```json
-//! {"ok":true,"data":{"status":"migrated","from_version":1,"to_version":2,"path":"..."},"request_id":"..."}
-//! ```
-//!
-//! On error:
-//!
-//! ```json
-//! {"ok":false,"error":{"code":"...","message":"..."},"request_id":"..."}
-//! ```
-//!
-//! # Errors
-//!
-//! Returns exit code `1` on any migration failure. A profile that cannot be
-//! loaded for migration reports the loader's validation code. A missing file
-//! reports `validation.profile_not_found`, and a mainnet file without
-//! `rpc_url` reports `validation.mainnet_rpc_url_required`. An endpoint URL
-//! that breaks the endpoint rule, a version without a migration path, a key
-//! that version 1 does not have, or any other unreadable file, reports
-//! `validation.config_invalid`, and an unfinished deletion of the profile
-//! reports `profile.deletion_pending`. While another command holds the profile
-//! lock, the migration reports `profile.busy`. A profile file that cannot be
-//! saved, or an unknown profile directory, reports `io.profile_save`. Any other
-//! failed save reports `internal.unexpected_state`. A validation refusal leaves
-//! the profile unchanged. After a failed save it can be the old or the new file.
+//! [`migrate`] writes a temporary file beside the profile and renames it over
+//! the original. On a network mount that rename can be weaker than on a local
+//! disk, so back up the file first there. After a failed save the file can be
+//! the old or the new one, because the flush of the directory follows the rename.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
@@ -63,7 +16,6 @@ use super::profile_target;
 use crate::common::help;
 use crate::common::render;
 
-/// Arguments for `stellar-agent profile migrate`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
@@ -76,39 +28,27 @@ pub(crate) struct MigrateArgs {
 }
 
 impl MigrateArgs {
-    /// Returns the resolved profile name.
     pub(super) fn profile_name(&self) -> &str {
         profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
-/// JSON payload returned by the migrate command on success.
+/// The printed outcome. `NoOp` carries the version that the file already has,
+/// `2` or `3`.
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum MigrateResult {
-    /// The profile was already at a supported version; no file was written.
     NoOp {
-        /// The profile's version, 2 or 3.
         version: u32,
     },
-    /// The profile was migrated from `from_version` to `to_version`.
     Migrated {
-        /// The version before migration.
         from_version: u32,
-        /// The version after migration.
         to_version: u32,
-        /// The path of the migrated profile file.
         path: String,
     },
 }
 
-/// Runs `stellar-agent profile migrate <name>`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Panics
-///
-/// Never panics.
+/// Runs the subcommand. A validation refusal leaves the profile file as it was.
 pub(super) fn run(args: &MigrateArgs) -> i32 {
     let profile_dir = match default_profile_dir() {
         Ok(d) => d,
@@ -145,10 +85,9 @@ pub(super) fn run(args: &MigrateArgs) -> i32 {
     }
 }
 
-/// The wallet error of a failed migration: the validation code of a refusal
-/// that the operator can resolve, the error of
-/// [`ProfileSaveError::to_wallet_error`] for a failed save, otherwise an
-/// internal error.
+/// A refused load keeps the code that other profile commands report for the
+/// same cause. [`ProfileSaveError::to_wallet_error`] decides the code of a failed
+/// save.
 fn migration_error(error: &MigrateError) -> WalletError {
     match error {
         MigrateError::Load { source } => WalletError::Validation(source.to_validation_error()),
@@ -166,10 +105,6 @@ fn migration_error(error: &MigrateError) -> WalletError {
         }),
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

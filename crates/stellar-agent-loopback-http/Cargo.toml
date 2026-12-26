@@ -19,28 +19,15 @@ name = "stellar_agent_loopback_http"
 test-helpers = []
 
 [dependencies]
-# HTTP framework types (Request/Response/StatusCode/header) the middleware
-# operates on, and `axum::serve`, which runs a router on both listeners of a
-# loopback pair. `matched-path`: the route template
-# `request_trace::route_label` records.
+# `matched-path` supplies the route template that `request_trace::route_label`
+# records in place of the path, which can hold a nonce.
 axum = { workspace = true, features = ["matched-path"] }
-
-# The two loopback listeners of a pair (`net`), their shared shutdown signal
-# (`sync`), the task per listener (`rt`), and the bounded join (`time`).
 tokio = { workspace = true, features = ["net", "sync", "rt", "time"] }
-
-# Layer/Service traits the middleware implements.
 tower = { workspace = true }
-
-# JSON rejection bodies (`{"error": "..."}`) and the `escape::json_data_island` encoder.
 serde_json = { workspace = true }
-
-# Diagnostic log line on a loopback-named Host at the wrong port.
 tracing = { workspace = true }
 
 [dev-dependencies]
-# oneshot() driver + Router test harness for the middleware unit tests;
-# timeouts and raw socket requests for the loopback pair tests.
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "io-util"] }
 
 [lints]

@@ -1,17 +1,14 @@
-//! The presence adapter of the CLI protected consent paths.
+//! Obtains the passkey presence that a protected consent records.
 //!
-//! [`acquire_presence`] obtains the verified WebAuthn presence that a
-//! protected consent records: a fresh assertion with user presence and user
-//! verification from an approval credential in the owner-signed policy,
-//! over a challenge the core issues for one pending entry. Bare `approve`
-//! and the direct confirmation of a protected classic write call it after
-//! they release the pending store, then load the attestation key, reopen the
-//! store, check the entry and the current policy again and attest.
+//! Presence is a fresh WebAuthn assertion with user verification, by a credential in the
+//! owner-signed policy, over a challenge for one pending entry. Terminal input and the identity of
+//! the process never count as presence.
 //!
-//! The local page obtains a signed assertion through WebAuthn user verification.
-//! Terminal input and the process identity supply no presence.
-//! A signed approval origin selects HTTPS before the local browser check.
-//! The command prints a secret-free link to stderr and closes the listener on every completion path.
+//! The caller releases the pending store before the wait. Afterwards it reopens the store, reads
+//! the current policy again, and attests.
+//!
+//! A policy with an approval origin always uses the signed-origin TLS listener, also on a host with
+//! a browser. Its link carries no secret and is printed.
 
 use std::path::Path;
 
@@ -20,7 +17,7 @@ use stellar_agent_core::approval::{
 };
 use stellar_agent_core::error::{ApprovalFailure, WalletError};
 
-/// The serving binary's authenticated source for persistent consent pages.
+/// Reads the authenticated intent of an entry for the pages that outlive one request.
 pub(crate) struct StoredIntents {
     path: std::path::PathBuf,
     name: String,
@@ -76,13 +73,11 @@ pub(crate) fn stored_intent(
     )
 }
 
-/// How the operator receives the URL of a protected page.
+/// How the operator receives the URL of a ceremony, which carries a secret on loopback. `Private`
+/// gives it to the browser only, through a redirect file. `Operator` prints it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenMode {
-    /// The command opens the browser through a private redirect file and
-    /// prints no URL.
     Private,
-    /// The command prints the URL on stderr and opens no browser.
     Operator,
 }
 
@@ -97,7 +92,10 @@ impl From<bool> for OpenMode {
 }
 
 impl OpenMode {
-    /// Delivers the URL once, retaining a private handoff only in the default mode.
+    /// Delivers the URL.
+    ///
+    /// Keep the returned guard until the ceremony ends: it owns the redirect file. A failed private
+    /// open is an error, and the URL is not printed instead.
     #[allow(clippy::print_stderr, reason = "CLI operator URL handoff")]
     pub(crate) fn open(
         self,
@@ -127,15 +125,7 @@ impl OpenMode {
     }
 }
 
-/// The verified presence of the operator for `entry`.
-///
-/// `store_path` is the pending store `entry` lives in, which the caller has
-/// released; `authority` names the profile whose current signed policy
-/// lists the approval credentials.
-///
-/// # Errors
-///
-/// Returns browser-required, canceled, expired, or a sealed-verifier refusal.
+/// [`acquire_presence_with_mode`] with the private handoff.
 pub(crate) async fn acquire_presence(
     entry: &PendingApproval,
     context: &ApprovalContext,
@@ -145,7 +135,16 @@ pub(crate) async fn acquire_presence(
     acquire_presence_with_mode(entry, context, authority, store_path, OpenMode::Private).await
 }
 
-/// Obtains verified presence with the selected URL delivery mode.
+/// Waits for the operator's verified presence for `entry`.
+///
+/// The caller must have released the store at `store_path`: the page opens it. `mode` applies to
+/// the loopback page only.
+///
+/// # Errors
+///
+/// `approval.presence_browser_required` without a usable local browser in private mode, the
+/// canceled and expired refusals, `approval.presence_unavailable` when a listener fails to start or
+/// to stop, and the refusals of the policy and of the verifier.
 pub(crate) async fn acquire_presence_with_mode(
     entry: &PendingApproval,
     context: &ApprovalContext,
@@ -269,9 +268,10 @@ pub(crate) mod bound_listener {
     }
 }
 
-/// Polls `signal` once, which installs the handler of a Ctrl-C future, and
-/// returns the rest of its wait. A caller awaits this before it announces a
-/// listener, so an early interrupt still ends the command cleanly.
+/// Installs the handler of the Ctrl-C future `signal` now and returns a future that waits for it.
+///
+/// Await this before a listener is announced. Otherwise an early interrupt ends the process without
+/// the shutdown.
 pub(crate) async fn register_interrupt(
     signal: impl std::future::Future<Output = std::io::Result<()>>,
 ) -> impl std::future::Future<Output = std::io::Result<()>> {
@@ -291,7 +291,6 @@ pub(crate) async fn register_interrupt(
     }
 }
 
-/// The token-free page link of `nonce` at the signed `origin`.
 pub(crate) fn signed_approval_link(origin: &str, nonce: &str) -> String {
     format!("{origin}/approvals/{nonce}")
 }
@@ -327,11 +326,12 @@ async fn signed_presence_until_done(
     result
 }
 
-/// The monotonic deadline of a ceremony that expires at `expires_at`, in
-/// Unix milliseconds. An unreadable clock leaves no time.
+/// The monotonic deadline of a ceremony that expires at `expires_at`, in Unix milliseconds.
 ///
-/// The sum cannot overflow: an `Instant` counts at least `i64::MAX` seconds,
-/// and `u64::MAX` milliseconds are below 2^55 seconds.
+/// An unreadable clock leaves no time, so it never extends a ceremony.
+///
+/// The sum cannot overflow: an `Instant` counts at least `i64::MAX` seconds, and `u64::MAX`
+/// milliseconds are below 2^55 seconds.
 fn presence_deadline(expires_at: u64) -> std::time::Instant {
     let now = stellar_agent_core::timefmt::now_unix_ms().unwrap_or(u64::MAX);
     std::time::Instant::now() + std::time::Duration::from_millis(expires_at.saturating_sub(now))

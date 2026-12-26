@@ -1,19 +1,8 @@
-//! `stellar-agent pool status` subcommand.
+//! `pool status`: shows from the stored profile whether the pool exists and how large it is.
 //!
-//! Shows whether the pool is initialized and how many channels it has, from
-//! the persisted profile. The command holds no live allocator, so `free`
-//! equals `pool_size` and `in_flight` is `0` on every call, also while another
-//! process submits.
-//!
-//! # Output
-//!
-//! JSON object with `initialised`, `pool_size`, `free`, `in_flight`, and an
-//! optional `pending` checkpoint naming the transaction hash and resume command.
-//! A pending checkpoint whose receipt is ambiguous or failed also names the
-//! acknowledgement command that releases it.
-//!
-//! `--output table` prints one `name: value` line per field, with the fields of
-//! `pending` as `pending.<key>`. A null value prints as `-`.
+//! The command asks no endpoint and cannot see what another process does. So `free` always equals
+//! `pool_size`, and `in_flight` is always 0. For a pending creation it also reads the receipt of
+//! the sent attempt, if recorded.
 
 use std::io::Write;
 
@@ -30,7 +19,6 @@ use crate::common::profile_access::{load_profile_reconciled, profile_access_enve
 use crate::common::render::{escape_for_terminal, field_lines, print_success};
 use crate::common::resolve_profile_name;
 
-/// Arguments for `stellar-agent pool status`.
 #[derive(Debug, Args)]
 pub(super) struct PoolStatusArgs {
     #[arg(long, value_name = "NAME", help = help::PROFILE)]
@@ -40,34 +28,25 @@ pub(super) struct PoolStatusArgs {
     pub(super) output: OutputFormat,
 }
 
-/// Result of `pool status`.
 #[derive(Debug, Serialize)]
 struct PoolStatusResult {
-    /// Whether the pool has been initialised (`pool init` completed).
     initialised: bool,
-    /// Recovery checkpoint, including the transaction hash when recorded.
+    /// The unfinished creation, with the command that resumes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pending: Option<serde_json::Value>,
-    /// Total pool size from the persisted `PoolConfig`.
     pool_size: usize,
-    /// Always equal to `pool_size`: the command reads the persisted config, not
-    /// a live allocator.
     free: usize,
-    /// Always `0`, for the reason `free` gives. It does not say that no other
-    /// process has a submission in flight.
+    /// Always 0. It does not say that no other process has a submission in flight.
     in_flight: usize,
     /// Tells the reader that `free` and `in_flight` are not live counts.
     note: &'static str,
 }
 
-/// The acknowledgement command for a pending initialization whose submission
-/// receipt records an unknown outcome or `failed`.
+/// The command with which the operator states that the pending creation did not take effect.
 ///
-/// `pool init --resume` retries a sent attempt only once an operator states
-/// out of band that it did not apply, so the states that need the statement,
-/// `ambiguous` and `failed`, name the verb that makes it. Every other receipt
-/// state, and a receipt store this process cannot read, yield no command: the
-/// reader is a diagnostic and answers with what it has.
+/// `pool init --resume` needs that statement before it repeats any sent attempt. The hint appears
+/// only for an ambiguous or failed receipt, so its absence does not mean that the statement is not
+/// needed. A receipt that cannot be read gives no hint either, and the status is still shown.
 fn operator_clear_command(profile_name: &str, pending: &PoolInitialization) -> Option<String> {
     let submission = pending.submission.as_ref()?;
     let receipt = ReceiptStore::open(profile_name)
@@ -87,8 +66,6 @@ fn operator_clear_command(profile_name: &str, pending: &PoolInitialization) -> O
     })
 }
 
-/// Renders the fields in the order of the JSON payload, with those of
-/// `pending` as [`field_lines`].
 fn render_table(result: &PoolStatusResult) -> std::io::Result<String> {
     let mut lines = vec![format!("initialised: {}", result.initialised)];
     if let Some(pending) = &result.pending {
@@ -101,24 +78,16 @@ fn render_table(result: &PoolStatusResult) -> std::io::Result<String> {
     Ok(lines.join("\n"))
 }
 
-/// Runs `stellar-agent pool status`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Panics
-///
-/// Never panics.
+/// Runs `pool status` and returns the exit code.
 pub(super) async fn run(args: &PoolStatusArgs) -> i32 {
     run_to(args, &mut std::io::stdout()).await
 }
 
-/// [`run`] with its output stream injected, so a test can read the output.
+/// [`run`] with its output injected, for the tests.
 pub(super) async fn run_to(args: &PoolStatusArgs, out: &mut (dyn Write + Send)) -> i32 {
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
-    // Reconciled: a profile file whose owner-key coordinate names a different
-    // profile is refused rather than used under this name.
+    // Reconciled, so that a profile file copied from another name is refused.
     let profile = match load_profile_reconciled(&resolved_profile) {
         Ok(p) => p,
         Err(e) => {

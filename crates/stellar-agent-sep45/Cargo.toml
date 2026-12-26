@@ -11,10 +11,9 @@ keywords = ["stellar", "sep-45", "authentication", "soroban", "jwt"]
 categories = ["cryptography::cryptocurrencies", "authentication"]
 
 [dependencies]
-# Soroban authorization preimage and signature payload, shared with the other signing crates.
 stellar-agent-soroban-auth = { workspace = true }
 stellar-xdr = { workspace = true }
-# XDR decode limits: depth + length bounds for untrusted authorization entries.
+# Bounds the decoding of untrusted XDR. Never decode it with `Limits::none()`.
 stellar-agent-xdr-limits = { workspace = true }
 stellar-strkey = { workspace = true }
 ed25519-dalek = { workspace = true }
@@ -26,24 +25,18 @@ base64 = { workspace = true }
 reqwest = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { workspace = true }
-# The mainnet passphrase and the mainnet signing refusal detail, from their
-# single definition, for the refusal of mainnet challenge signing.
 stellar-agent-core = { workspace = true }
-# `http_body`: the capped reader over a `reqwest` response, shared with the
-# other HTTP clients.
 stellar-agent-network = { workspace = true }
 
 [dev-dependencies]
 stellar-agent-core = { path = "../stellar-agent-core", features = ["test-helpers"] }
-# Enables storage isolation in test builds.
 stellar-agent-network = { path = "../stellar-agent-network", features = ["test-helpers"] }
 tokio = { workspace = true }
 serial_test = { workspace = true }
 wiremock = { workspace = true }
 
 [features]
-# Exposes ephemeral key-generation helpers to integration-test binaries, which
-# do not receive cfg(test) and so cannot reach test-only inherent functions.
+# Exposes key generation and test clients to the integration tests.
 test-helpers = []
 
 [[test]]

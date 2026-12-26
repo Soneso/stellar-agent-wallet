@@ -28,11 +28,8 @@ stellar-strkey = { workspace = true }
 stellar-xdr = { workspace = true }
 
 [features]
-# Gated testnet acceptance tests.
-# Forwards core's `test-helpers` so the acceptance tests can reach
-# `AuditWriter::open_keyed_unanchored_for_test`, the seam the audit-row fixture
-# is built with. Gated here rather than on the dev-dependency, whose features
-# would otherwise be on for every plain `cargo test -p` of this crate.
+# Builds the live suites. Their audit-row fixture needs
+# `AuditWriter::open_keyed_unanchored_for_test` from the test helpers of core.
 testnet-acceptance = [
     "stellar-agent-core/test-helpers",
     "stellar-agent-test-support/testnet-helpers",
@@ -44,7 +41,6 @@ serial_test = { workspace = true }
 stellar-agent-smart-account = { workspace = true, features = ["test-helpers"] }
 stellar-agent-test-support = { path = "../stellar-agent-test-support", features = ["test-helpers"] }
 stellar-agent-defi = { path = "../stellar-agent-defi", features = ["test-helpers"] }
-# CountingSigner for the adapter submit tests.
 stellar-agent-network = { workspace = true, features = ["test-helpers"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

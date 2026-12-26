@@ -4,20 +4,15 @@
 # Builds a scratch Git repository with one commit on main. It holds copies of
 # the root manifest, lockfile, toolchain, every crates/*/Cargo.toml, seven crate
 # sources, and the cap85-beacon record of the smart-account crate. It also
-# holds .github, scripts/deploy, CHANGELOG.md, CONTRIBUTING.md, the building
-# guide, and the skill.
+# holds .github, scripts/deploy, changelog.d, CHANGELOG.md, CONTRIBUTING.md,
+# the building guide, and the skill.
 # Each case copies that repository onto a branch. Scoped cases use main;
 # base cases use the default base, and quick cases resolve no base.
 #
-# Planning cases compare the whole --list output with the expected gates. The
-# package cases pin the clippy, rustdoc, and test packages, and check them
-# against the fixture manifests with a TOML reader of their own; the
-# --no-suites cases pin their doctest commands literally. Execution
-# cases run preflight.sh on a PATH with only the driver's tools and logging shims
-# for python3, bash, cargo, actionlint, and shellcheck, and the scripts that
-# preflight.sh executes by path are logging stubs. Source-mode cases run the
-# real skill source and archive commands on isolated files. Cargo, actionlint,
-# and shellcheck do not run.
+# Planning cases compare the whole --list output with the expected gates.
+# Execution cases run preflight.sh with logging stubs for the gate tools and
+# scripts. Source-mode cases run the real skill source and archive commands on
+# isolated files. Cargo, actionlint, and shellcheck do not run.
 #
 # The drift case checks the registry against the workflows. Every CI step
 # that a registry entry names exists exactly once in its job and runs a
@@ -806,8 +801,8 @@ expect_calls() {
 # Rejects unexpected Python invocations and cargo metadata calls. Other calls
 # must match an expected registry command, a Cargo requirement probe, or an
 # extra call supplied by the case. Registry commands omit their environment
-# prefix, and each part of a command chained with && is one expected command. Calls compare as call records, and each extra call is an
-# argv_record line.
+# prefix, and each part of a command chained with && is one expected command.
+# Calls compare as call records, and each extra call is an argv_record line.
 assert_clean_calls() {
   local id command
   record_gate_calls
@@ -3441,9 +3436,7 @@ check_mutant_calls() {
   fi
 }
 
-# Runs each mutation control $@. The pinning case passes on the clean
-# fixture. On a fresh fixture that carries the mutation, it ends with the
-# control's assertion message. An execution case also leaves a clean call log.
+# Runs case $1 with a python3 shim that lacks its --mutations status branch.
 run_shim_mutant_case() (
   original=$(declare -f write_shim)
   eval "${original/write_shim/write_unmodified_shim}"
@@ -3469,6 +3462,9 @@ PY
   run_case "$1"
 )
 
+# Runs each mutation control $@. The pinning case passes on the clean
+# fixture. On a fresh fixture that carries the mutation, it ends with the
+# control's assertion message. An execution case also leaves a clean call log.
 run_mutations() {
   local control name message log passed=0 total=0 failures="" MUTATION_CASE_ROOT
   mkdir -p "$TMP/cases" "$TMP/logs" "$TMP/xdg"

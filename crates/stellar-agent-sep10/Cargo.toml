@@ -12,7 +12,7 @@ categories = ["cryptography::cryptocurrencies", "authentication"]
 
 [dependencies]
 stellar-xdr = { workspace = true }
-# XDR decode limits: depth + length bounds for untrusted challenge envelopes.
+# Bounds the decoding of untrusted XDR. Never decode it with `Limits::none()`.
 stellar-agent-xdr-limits = { workspace = true }
 stellar-strkey = { workspace = true }
 ed25519-dalek = { workspace = true }
@@ -24,10 +24,7 @@ base64 = { workspace = true }
 reqwest = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { workspace = true }
-# Checked message receipts, challenge validation, authorization errors and
-# the authorization clock.
 stellar-agent-network = { workspace = true }
-# The network passphrase constants and the mainnet signing refusal detail.
 stellar-agent-core = { workspace = true }
 
 [dev-dependencies]
@@ -38,15 +35,11 @@ serial_test = { workspace = true }
 wiremock = { workspace = true }
 
 [features]
-# Enables mainnet-write in core and network.
 mainnet-write = ["stellar-agent-core/mainnet-write", "stellar-agent-network/mainnet-write"]
-# Live network round-trip tests against the SDF testnet anchor. Implies the
-# test-helpers feature.
+# Builds the live suites against the SDF testnet anchor.
 testnet-integration = ["test-helpers"]
-# Exposes ephemeral key-generation helpers to integration-test binaries, which
-# do not receive cfg(test) and so cannot reach test-only inherent functions.
-# The plain-HTTP client among them reaches a mock server on loopback, which
-# test-loopback permits.
+# Exposes key generation and a plain-HTTP client, which reaches a mock server on
+# loopback that test-loopback permits.
 test-helpers = ["stellar-agent-network/test-loopback"]
 
 [lints]

@@ -1,4 +1,28 @@
-//! Confirmed, resumable removal of resources owned by one stored profile.
+//! `stellar-agent profile delete` removes what one stored profile owns.
+//!
+//! The command deletes keys that cannot be recovered. It therefore removes only
+//! what it can attribute to this profile alone:
+//!
+//! - A keyring entry or a file that another profile uses is kept and reported.
+//!   So is one whose ownership cannot be determined.
+//! - Files of the installation, such as `networks.toml` and the toolset pins,
+//!   are kept.
+//! - A path outside the data root is never deleted. The path checks also refuse
+//!   a link anywhere below the root.
+//!
+//! # Resuming
+//!
+//! A deletion record is written before the first removal and is removed last. A
+//! run that stops in between leaves the record. The profile then refuses to
+//! load, and the same command continues from the record. The record names the
+//! keyring backend and its storage. A resumed run with another backend is
+//! refused, because it would report entries as gone that are still in the
+//! first.
+//!
+//! # Changes during the prompt
+//!
+//! The operator can wait at the prompt while another process edits a profile.
+//! The document and the other profiles are therefore checked again afterwards.
 
 use std::future::Future;
 use std::io::{self, Write};
@@ -33,7 +57,6 @@ use crate::common::profile_access::read_profile_ownership;
 use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals};
 use crate::common::{interrupted, render};
 
-/// Arguments for deletion; the required name never resolves from an overlay or default.
 #[derive(Debug, Args)]
 pub(crate) struct DeleteArgs {
     /// Name of the profile. No default is used.
@@ -48,13 +71,16 @@ pub(crate) struct DeleteArgs {
 #[derive(Default, Serialize)]
 struct DeleteData {
     profile: String,
-    /// The keyring backend that `removed` and `not_found` speak about.
+    /// The keyring backend that was searched. Keys in another one are not
+    /// found.
     backend: &'static str,
     /// What this run removed. An item that was already absent is not listed.
     removed: Vec<String>,
-    /// The owned, enrolled signer entry when the backend did not hold it.
+    /// The enrolled signer, when the backend did not hold its key. The operator
+    /// must learn that the seed can still exist elsewhere.
     not_found: Vec<String>,
-    /// Whether this run deleted the signer entry; decides `not_found` across both passes.
+    /// Whether this run deleted the signer key. The second pass no longer finds
+    /// the key and must not report it as missing.
     #[serde(skip)]
     signer_deleted: bool,
     kept_as_shared: Vec<Kept>,
@@ -70,6 +96,10 @@ struct Kept {
     user: String,
 }
 
+/// What a deletion removes, stored so that an interrupted run can continue.
+///
+/// The file can be edited between two runs. [`validate_record`] therefore
+/// checks every path in it before use.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeletionRecord {
@@ -78,7 +108,8 @@ struct DeletionRecord {
     document_sha256: String,
     protection_level: stellar_agent_core::profile::ProtectionSetting,
     chain: stellar_agent_core::profile::caip2::Caip2,
-    /// The enrolled signer, for the preview and the report only; `None` is unenrolled.
+    /// The enrolled signer, or `None` without one. Only the preview and the
+    /// report use it. The entries to delete are in `inventory`.
     signer: Option<KeyringEntryRef>,
     backend: String,
     storage_scope: Option<PathBuf>,
@@ -110,6 +141,9 @@ pub(crate) async fn run(name: &str, protected: bool) -> i32 {
     code
 }
 
+/// Runs the deletion and reports what was done, also after a failure.
+///
+/// `checkpoint` lets a test stop the run after each step.
 async fn execute<R, F, I>(
     name: &str,
     protected: bool,
@@ -333,6 +367,8 @@ where
     validate_record(&mut record, name, &root, false)?;
     retain_shared(&mut record, &root, &configured_root, &document_path)?;
     copy_report(&record, data);
+    // A kept document stays in the record, so that a resumed run validates its
+    // path too. It is left out of the inventory that is removed.
     let document_kept = !record
         .inventory
         .files
@@ -346,9 +382,9 @@ where
         record.inventory.files.push(document_path.clone());
     }
     validate_record(&mut record, name, &root, false)?;
-    // The profile lock is created when it is absent, so it is not one of the
-    // existing locks. A profile with the same stem can also keep it out of the
-    // inventory; the deletion holds it in both cases.
+    // The profile lock is taken apart from the others. It is created when it is
+    // absent. The inventory does not list it when another profile with the same
+    // state-file stem uses it too.
     let profile_lock = loader::profile_lock_path(&root.join("profiles"), name);
     let other_locks: Vec<_> = record
         .inventory
@@ -366,7 +402,8 @@ where
             })
         })?,
     );
-    // Under the lock: no editor can change the document after this check.
+    // Checked under the lock, so that no other wallet command changes the
+    // document afterwards.
     check_document(&record, &document_path, resume)?;
     validate_location(&record_path, &root, "recorded location")?;
     write_record(&record_path, &record)?;
@@ -386,6 +423,8 @@ where
             data,
             checkpoint,
         )?;
+        // A process that was still running can write a file or an entry again,
+        // so the inventory is read and removed a second time.
         let mut reappeared = remaining_inventory(&mut record, &root)?;
         if document_kept {
             reappeared
@@ -430,6 +469,7 @@ const HEADLESS_STORAGE_DIRECTORY: &str = "headless-keyring";
 const HEADLESS_STORAGE_FILES: [&str; 3] =
     ["store.keyring", "store.keyring.lock", "store.keyring.tmp"];
 
+/// Refuses a headless keyring store outside the data root or behind a link.
 fn check_storage(storage: &Path, root: &Path, configured_root: &Path) -> Result<(), WalletError> {
     let storage = root.join(
         strip_path_prefix(storage, configured_root)
@@ -443,6 +483,10 @@ fn check_storage(storage: &Path, root: &Path, configured_root: &Path) -> Result<
     Ok(())
 }
 
+/// Refuses when a path of the profile is a link or leads out of the data root.
+///
+/// `default_audit` states that the audit log is at its default path. A log
+/// elsewhere is not deleted, so its path is not checked.
 fn check_paths(
     name: &str,
     root: &Path,
@@ -497,6 +541,12 @@ fn has_dot_segment(path: &Path) -> bool {
         .any(|part| matches!(part, b"." | b".."))
 }
 
+/// Resolves a path that the profile document names.
+///
+/// With `audit`, a custom log inside the data root is refused, because the
+/// inventory could not tell it from the files of another profile. A relative
+/// path is resolved only before the prompt. Later it would depend on the
+/// directory in which a resumed run starts.
 fn resolve_document_path(
     path: &mut PathBuf,
     before_prompt: bool,
@@ -527,7 +577,8 @@ fn resolve_document_path(
             "TLS path has an unsupported component"
         }));
     }
-    // Stored defaults can carry the canonical Windows root's verbatim prefix.
+    // On Windows, a stored default path can carry the `\\?\` prefix of the
+    // canonical root.
     let default_audit = |path: &Path| {
         audit.and_then(|(configured_root, root, name)| {
             [configured_root, root].into_iter().find_map(|base| {
@@ -621,6 +672,9 @@ fn resolve_document_path(
     Ok(location)
 }
 
+/// Refuses when the profile document differs from the recorded one.
+///
+/// `allow_absent` is for a resumed run, which may have deleted it already.
 fn check_document(
     record: &DeletionRecord,
     document_path: &Path,
@@ -646,6 +700,11 @@ fn check_document(
     Ok(())
 }
 
+/// Refuses a record with an invalid field, or with a path outside the data
+/// root.
+///
+/// The TLS files of the profile belong to the operator and are not deleted. The
+/// record is refused when one of them is also a path to delete.
 fn validate_record(
     record: &mut DeletionRecord,
     name: &str,
@@ -753,6 +812,10 @@ fn read_binding(name: &str) -> Result<Option<AuditBinding>, WalletError> {
         .map_err(|_| OwnershipError("audit binding cannot be parsed").into())
 }
 
+/// The generation of the audit carrier, or 0 without a carrier record.
+///
+/// Each generation has its own keyring entries, so the number decides which
+/// entries exist.
 fn generation(key: &KeyringEntryRef, digest: &[u8; 32]) -> Result<u16, WalletError> {
     let reference = AuditKeyringEntries::for_path_digest(key, digest).carrier_record;
     let Some(raw) = read_for_deletion(&reference)? else {
@@ -766,6 +829,16 @@ fn generation(key: &KeyringEntryRef, digest: &[u8; 32]) -> Result<u16, WalletErr
         .map_err(|_| OwnershipError("carrier generation exceeds 65,535").into())
 }
 
+/// Adds the audit entries of the current log and of the log that the audit
+/// binding names.
+///
+/// The two differ after the log path or the audit key changed. The entries of
+/// the earlier log would otherwise stay behind. Its files cannot be found,
+/// since the binding holds only a digest of the path. They are reported
+/// instead.
+///
+/// `expand` also adds the entries of every generation, up to the one that may
+/// already be staged.
 fn expand_audit(
     inventory: &mut ProfileInventory,
     document: &OwnershipDocument,
@@ -802,6 +875,15 @@ fn expand_audit(
     Ok(())
 }
 
+/// The resources of every other profile.
+///
+/// The CLI and the MCP server run without a profile file as `default`. While
+/// `default` has neither a file nor an unfinished deletion, the resources of both
+/// built-in profiles count as used. Otherwise a deletion could remove keys that
+/// the zero-config mode uses. A deletion of `default` itself does not count them.
+///
+/// A profile file that cannot be read stops the deletion, because its resources
+/// are then unknown.
 fn siblings(
     name: &str,
     root: &Path,
@@ -867,6 +949,10 @@ fn siblings(
         .collect()
 }
 
+/// Moves every shared resource from the inventory to `kept_as_shared`.
+///
+/// Doubt counts as shared: an entry or path whose owner cannot be determined is
+/// kept. A kept keyring entry also keeps its window-state lock.
 fn retain_shared(
     record: &mut DeletionRecord,
     root: &Path,
@@ -1036,7 +1122,7 @@ fn retain_shared(
     record.inventory.files = files;
     record.inventory.locks = locks;
     record.inventory.directories = directories;
-    // A retained dependent file keeps the coordination carrier beside it.
+    // A process that uses a kept file still locks it, so its lock file is kept.
     record.inventory.locks = std::mem::take(&mut record.inventory.locks)
         .into_iter()
         .filter(|lock| {
@@ -1162,6 +1248,10 @@ fn show_preview(
         .map_err(|_| WalletError::Validation(ValidationError::ProfileDeleteIo))
 }
 
+/// Locks every existing lock file and refuses when one is held.
+///
+/// A held lock shows that a process still uses the profile. The caller keeps
+/// the locks while it removes the files that they protect.
 fn take_locks(paths: &[PathBuf], root: &Path) -> Result<Vec<HeldFileLock>, WalletError> {
     let mut locks = Vec::new();
     let mut locked_paths: Vec<&Path> = Vec::new();
@@ -1185,6 +1275,8 @@ fn take_locks(paths: &[PathBuf], root: &Path) -> Result<Vec<HeldFileLock>, Walle
     Ok(locks)
 }
 
+/// Writes the record through a synced temporary file, readable by the owner
+/// only.
 fn write_record(path: &Path, record: &DeletionRecord) -> Result<(), WalletError> {
     let mut temp = tempfile::NamedTempFile::new_in(
         path.parent()
@@ -1245,6 +1337,8 @@ fn recorded_items(inventory: &ProfileInventory) -> Vec<String> {
 fn remaining(record: &mut DeletionRecord, root: &Path) -> Result<Vec<String>, WalletError> {
     Ok(recorded_items(&remaining_inventory(record, root)?))
 }
+/// The recorded resources that still exist. A directory counts only when it is
+/// empty, because the deletion does not remove other files.
 fn remaining_inventory(
     record: &mut DeletionRecord,
     root: &Path,
@@ -1291,7 +1385,7 @@ fn remove_inventory(
         let item = coordinate_label(entry);
         let is_signer = record.is_signer(entry);
         if is_signer {
-            // The second pass replaces the answer of the first.
+            // The second pass replaces the answer of the first one.
             data.not_found.clear();
         }
         if delete_profile_entry(entry)? {
@@ -1308,9 +1402,9 @@ fn remove_inventory(
         }
         checkpoint("file")?;
     }
-    // Released first: Windows removes no lock file that is open. A writer of the
-    // profile that takes the lock from here on finds the deletion record under it
-    // and refuses.
+    // The locks are released first, because Windows does not delete a file that
+    // is open without shared delete access. A command that takes the profile lock
+    // from here on finds the deletion record and refuses.
     locks.clear();
     for path in &inventory.locks {
         if remove_file(path, root)? {

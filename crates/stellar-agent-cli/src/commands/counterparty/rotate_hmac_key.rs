@@ -1,14 +1,11 @@
-//! `stellar-agent counterparty rotate-hmac-key [--profile <name>]`: rotate the
-//! per-profile counterparty cache HMAC key.
+//! `counterparty rotate-hmac-key`: replaces the key that authenticates the
+//! counterparty cache.
 //!
-//! After rotation, existing cache files fail HMAC verification.
-//! `stellar-agent counterparty refresh <home-domain>` rewrites the file of one
-//! domain, and `stellar-agent counterparty warm-up` those of the `HOME_DOMAIN`
-//! entries in the policy's `counterparty_allowlist` criteria.
+//! The entries stored under the old key fail verification afterwards, so rules
+//! that allow a payment by domain match again only after a refresh.
 //!
-//! `profile rotate-counterparty-key` rotates the same key through the same
-//! function. Each command writes a `keyring_key_written` audit row under its
-//! own tool name.
+//! `profile rotate-counterparty-key` does the same under its own name in the
+//! audit log.
 
 use clap::Args;
 use serde::Serialize;
@@ -23,7 +20,6 @@ use crate::common::help;
 use crate::common::profile_access::injected_profile_load;
 use crate::common::{render, resolve_profile_name};
 
-/// Arguments for `stellar-agent counterparty rotate-hmac-key`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct RotateHmacKeyArgs {
@@ -50,21 +46,12 @@ fn rotate_hmac_key_envelope(profile: &str) -> Envelope<RotateHmacKeyData> {
     })
 }
 
-/// Runs `stellar-agent counterparty rotate-hmac-key [--profile <name>]`.
-///
-/// Returns `0` on success, `1` when the profile cannot be loaded, the key place
-/// is reserved, the platform keyring cannot be initialized, a refresh holds the
-/// cache lock, or the keyring write fails.
+/// Runs the subcommand. [`rotate_counterparty_cache_key`] does the work and
+/// names the refusals.
 pub(super) async fn run(args: &RotateHmacKeyArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
 }
 
-/// Testable core of [`run`] with the profile loader and the platform-keyring
-/// initializer injected.
-///
-/// Production callers use [`run`], which supplies the real profile loader and
-/// [`init_platform_keyring_store`]. Tests substitute an in-memory profile and
-/// a spy initializer over a mock keyring store.
 async fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &RotateHmacKeyArgs,
     load_profile: LoadProfile,
@@ -74,7 +61,6 @@ where
     LoadProfile: FnOnce(&str) -> Result<Profile, loader::ProfileLoadError>,
     InitKeyring: FnOnce() -> Result<(), WalletError>,
 {
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
 

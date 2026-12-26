@@ -1,41 +1,10 @@
-//! `stellar-agent profile rotate-attestation-key <name>`: rotate the
-//! wallet-owned approval spine attestation HMAC key.
+//! `profile rotate-attestation-key`: replaces the key that authenticates
+//! approvals.
 //!
-//! Generates 32 bytes from `OsRng`, encodes as URL-safe base64 (no padding),
-//! and atomically replaces the keyring entry identified by
-//! `profile.attestation_key_id`.
-//!
-//! # Impact on pending approvals
-//!
-//! Rotation changes the HMAC key used to sign attestation blobs at
-//! `stellar-agent approve` time.  Attestations minted under the old key fail
-//! HMAC verify at commit time, returning `policy.approval_required`; the
-//! operator (or the issuing agent) re-initiates the simulation + approval
-//! round trip for them.  Unattested pending requests can still be approved
-//! under the new key: a pending request carries no key binding, and
-//! `stellar-agent approve` attests it with the key that is current at that
-//! time.
-//!
-//! # Output (JSON envelope)
-//!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "rotated": true,
-//!     "key_kind": "hmac_32_bytes"
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! # Errors
-//!
-//! Returns exit code `1` when the profile cannot be loaded or the keyring
-//! operation fails.
+//! Approvals given under the old key fail at commit with
+//! `policy.approval_required` and must be requested again. A request that
+//! nobody has approved yet stays usable: it is bound to no key, and `approve`
+//! attests it with the key that is current then.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
@@ -56,7 +25,6 @@ use super::audit_emit::emit_keyring_key_written;
 use super::key_ops::{prepare_key_rotation, rotate_hmac_like_key};
 use super::profile_target;
 
-/// Arguments for `stellar-agent profile rotate-attestation-key`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
@@ -69,41 +37,22 @@ pub(crate) struct RotateAttestationKeyArgs {
 }
 
 impl RotateAttestationKeyArgs {
-    /// Returns the resolved profile name.
     pub(super) fn profile_name(&self) -> &str {
         profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
-/// Success payload for the `rotate-attestation-key` envelope.
 #[derive(Debug, Serialize)]
 struct RotateAttestationKeyData {
-    /// Name of the profile whose attestation key was rotated.
     profile: String,
-    /// Always `true` on success.
     rotated: bool,
-    /// Cryptographic primitive kind: `"hmac_32_bytes"` identifies the stored
-    /// bytes as a 32-byte HMAC key (not an ed25519 seed).
     key_kind: &'static str,
 }
 
-/// Runs `stellar-agent profile rotate-attestation-key <name>`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Panics
-///
-/// Never panics.
 pub(crate) fn run(args: &RotateAttestationKeyArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store)
 }
 
-/// Testable core of [`run`] with the profile loader and the platform-keyring
-/// initializer injected.
-///
-/// Production callers use [`run`], which supplies the real profile loader and
-/// [`init_platform_keyring_store`]. Tests substitute an in-memory profile and
-/// a spy initializer over a mock keyring store.
 fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &RotateAttestationKeyArgs,
     load_profile: LoadProfile,
@@ -136,7 +85,6 @@ where
         "profile_rotate_attestation_key",
     ) {
         Ok(()) => {
-            // Info-level log omits the keyring service name to avoid leaking it.
             tracing::info!(
                 "attestation key rotated; attestations minted under the old key fail verification at commit"
             );
@@ -154,10 +102,10 @@ where
     }
 }
 
-/// Writes a new attestation key at the coordinate of `profile` and records it
-/// in the audit log under `tool`.
+/// Writes a new attestation key and records it in the audit log under `tool`.
 ///
-/// Attestations minted under a key it replaces no longer verify.
+/// Open the keyring store first. The audit row is best effort, so `Ok` proves
+/// the key write alone.
 pub(super) fn write_attestation_key(
     profile: &Profile,
     profile_name: &str,
@@ -176,10 +124,6 @@ pub(super) fn write_attestation_key(
     );
     Ok(())
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

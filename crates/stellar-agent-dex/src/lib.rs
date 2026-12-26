@@ -3,7 +3,7 @@
 //! The wallet calls the Soroswap router contract directly. The router's
 //! interface comes from `soroswap-core` (`contracts/router/src/lib.rs`), and no
 //! Soroswap source is copied. [`adapter::DexSwapAdapter`] holds the order of the
-//! checks before a swap is signed.
+//! checks before a swap is signed. It refuses a swap on mainnet.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Offline regression checks for compare-crate-sums.py.
 
-Each case builds a package directory of fake crate archives and a sums file,
-applies one change, runs the comparison, and checks the exit status and the
-message.
+Each case builds a package directory of fake crate archives and a sums file.
+The cases vary the files or the version argument. The script checks the exit
+status and the message.
 """
 
 import hashlib

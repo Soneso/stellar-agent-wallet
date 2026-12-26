@@ -1,16 +1,10 @@
-//! Pending-approval watcher: notifies the operator when the queue grows.
+//! Pending-approval watcher: tells the operator when the queue grows.
 //!
-//! A 500ms interval task opens the store (never resident), snapshots it, drops
-//! it, and compares the count of entries that await a decision with the previous
-//! tick's. When the count increases it (a) sends the new total on an mpsc
-//! channel the CLI reads to print a one-line notice + optional terminal bell,
-//! and (b) fires a best-effort OS toast, rate-limited to at most one per 30
-//! seconds.
+//! The CLI prints the notice, because this crate writes nothing to the terminal.
+//! Notice and toast carry only the count, never a URL, address, amount or nonce.
 //!
-//! The library never prints: `print_stdout` / `print_stderr` are denied
-//! crate-wide, so all operator-visible text is emitted by the CLI from the mpsc
-//! receiver. The toast text is count-only: never a URL, address, amount, or
-//! nonce.
+//! Only a tick with a higher count than the tick before reports. An arrival in
+//! the same interval as a resolution therefore goes unnoticed.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -22,26 +16,21 @@ use stellar_agent_core::timefmt;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use tokio::task::JoinHandle;
 
-/// Watcher poll interval.
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Minimum real-time spacing between OS toasts, regardless of how many
-/// count-increase events occur in the window.
+/// Shortest time between two toasts, however often the count grows.
 const TOAST_MIN_INTERVAL: Duration = Duration::from_secs(30);
 
-/// The toast text for `count` pending approvals.
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn toast_text(count: usize) -> String {
     let noun = if count == 1 { "approval" } else { "approvals" };
     format!("{count} {noun} pending")
 }
 
-/// Builds the exact `osascript` argv for a macOS toast of `count` pending
-/// approvals.
+/// The `osascript` command for a toast on macOS.
 ///
-/// The count is passed as `argv[1]` to the AppleScript (`item 1 of argv`), never
-/// interpolated into the script source, so no operator input reaches the script
-/// text. Element `[0]` is the program name.
+/// The count is an argument of the AppleScript, so no value ever becomes script
+/// source.
 #[must_use]
 #[cfg(any(target_os = "macos", test))]
 fn build_osascript_argv(count: usize) -> Vec<String> {
@@ -58,8 +47,6 @@ fn build_osascript_argv(count: usize) -> Vec<String> {
     ]
 }
 
-/// Builds the exact `notify-send` argv for a Linux toast of `count` pending
-/// approvals. Element `[0]` is the program name.
 #[must_use]
 #[cfg(any(target_os = "linux", test))]
 fn build_notify_send_argv(count: usize) -> Vec<String> {
@@ -70,8 +57,7 @@ fn build_notify_send_argv(count: usize) -> Vec<String> {
     ]
 }
 
-/// Returns the platform toast argv, or `None` on platforms without a wired
-/// notifier.
+/// `None` on a platform without a known notifier.
 #[must_use]
 fn os_toast_argv(count: usize) -> Option<Vec<String>> {
     #[cfg(target_os = "macos")]
@@ -89,11 +75,10 @@ fn os_toast_argv(count: usize) -> Option<Vec<String>> {
     }
 }
 
-/// Fires a best-effort OS toast from `argv`, ignoring any failure.
+/// Shows a toast and ignores any failure, such as a missing notifier.
 ///
-/// Runs on a detached OS thread that reaps the child via `output()`, so the
-/// async runtime is never blocked and no zombie accumulates. A missing notifier
-/// binary surfaces as a spawn error that is silently ignored.
+/// It runs on its own thread, because `output()` waits for the child. That wait
+/// also leaves no zombie process.
 fn fire_toast(argv: Vec<String>) {
     if argv.is_empty() {
         return;
@@ -105,14 +90,15 @@ fn fire_toast(argv: Vec<String>) {
     });
 }
 
-/// Counts the entries of a snapshot that await a decision, which are the rows
-/// both inbox pages list as pending.
+/// Counts with the rule that both inbox pages list pending rows by, so the
+/// notice and the pages agree.
 fn pending_count(views: &[PendingApprovalView]) -> usize {
     views.iter().filter(|view| view.awaits_decision()).count()
 }
 
-/// Spawns the watcher task with the platform OS toast. Returns its
-/// [`JoinHandle`]; the task runs until `shutdown_rx` resolves.
+/// Starts the watcher with the toast of the platform.
+///
+/// It runs until `shutdown_rx` resolves, which a dropped sender also causes.
 pub(crate) fn spawn_watcher(
     store_path: PathBuf,
     notify_enabled: bool,
@@ -128,12 +114,10 @@ pub(crate) fn spawn_watcher(
     )
 }
 
-/// Spawns the watcher task, handing each due toast argv to `toast`.
+/// [`spawn_watcher`] with a replaceable toast, so a test starts no child process.
 ///
-/// The toast sink is a parameter so the tick logic runs under test without
-/// starting a child process. A child process that is created while an approval
-/// store is open does not extend that store's lock: the store unlocks its file
-/// when it is dropped.
+/// A child process that starts while an approval store is open does not extend
+/// the store's lock: the store unlocks its file when it is dropped.
 fn spawn_watcher_with_toast<F>(
     store_path: PathBuf,
     notify_enabled: bool,
@@ -164,8 +148,9 @@ where
                     ) {
                         Ok(s) => s,
                         Err(e) => {
-                            // Lock contention or transient I/O: skip this tick,
-                            // keep the previous count for the next comparison.
+                            // A busy store or an I/O error skips this tick. The
+                            // kept count lets the next tick still report the
+                            // increase.
                             tracing::debug!(error = %e, "watcher: store open skipped this tick");
                             continue;
                         }
@@ -182,7 +167,6 @@ where
 
                     let new_count = pending_count(&views);
                     if new_count > prev {
-                        // Content-free count notice for the CLI to print.
                         let _ = on_pending_count_changed.send(new_count);
                         if notify_enabled && toast_due(last_toast_at) {
                             if let Some(argv) = os_toast_argv(new_count) {
@@ -198,7 +182,6 @@ where
     })
 }
 
-/// Returns `true` when enough real time has passed since the last toast.
 fn toast_due(last_toast_at: Option<Instant>) -> bool {
     match last_toast_at {
         None => true,

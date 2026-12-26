@@ -1,58 +1,25 @@
-//! `stellar-agent approve operator`: operator-approval credential
-//! enrollment and removal.
+//! `approve operator`: enrolls and removes the passkeys of the remote approval page.
 //!
-//! Manages the dedicated operator-approval credential store
-//! (`stellar_agent_core::approval::operator_credentials`) that authenticates
-//! an operator for the remote-approval HTTP surface
-//! (`stellar-agent-approval-remote`). This is a DIFFERENT trust role from a
-//! smart-account signer passkey (`stellar-agent credentials add-passkey`):
-//! enrolling here only ever grants the ability to consent to pending
-//! wallet-controlled approvals, never on-chain signing authority.
+//! These passkeys are not the signers of a smart account. They let an operator consent to a pending
+//! approval and never sign on chain. An enrollment alone grants nothing: the profile's
+//! `[remote_approval] allowed_credentials` must name the credential too.
 //!
-//! # Two enrollment modes
+//! # Two ways to enroll
 //!
-//! `enroll` never runs over the network: it either drives a loopback
-//! ceremony itself or imports the result of one that already ran elsewhere.
-//! A WebAuthn credential is bound to its `rp.id` at creation, and a loopback
-//! HTTP origin can only claim `"localhost"` as an effective domain, so which
-//! mode applies depends on where the remote-approval listener is bound:
+//! WebAuthn binds a credential to the domain of the page that creates it, and a loopback page can
+//! claim only `localhost`.
 //!
-//! - `--interactive`: for a loopback or SSH-tunnelled listener. Needs a
-//!   terminal on stdin and stderr. Starts a one-shot local server
-//!   (`stellar_agent_approval_ui::operator_enroll`), prints its enrollment
-//!   URL, and opens it through a private redirect file unless `--no-open` is
-//!   passed (the launcher never receives the URL itself). The server verifies
-//!   the registration over its own challenge and stages it; the page then
-//!   shows a confirmation code, and the command persists the credential only
-//!   after the operator types that code at the terminal before the timeout.
-//!   Always produces a `rp_id: "localhost"` credential.
-//! - `--credential-id` / `--public-key` / `--rp-id` / `--label` (all four
-//!   together): for a domain-configured remote listener. Imports the id and
-//!   public key produced by a WebAuthn ceremony run elsewhere, normally the
-//!   remote listener's own `GET /enroll` page, which has to serve the
-//!   ceremony from `https://<rp_id>` for the resulting credential to bind to
-//!   that domain. This command's job in that mode is only to validate and
-//!   persist the result.
+//! - `--interactive` runs the ceremony on a loopback server. The credential works for a listener
+//!   that the browser reaches as `localhost`, for example through an SSH tunnel.
+//! - The import options store a credential that was created elsewhere, normally on the `/enroll`
+//!   page of the remote listener. This command checks its form and cannot check the ceremony.
 //!
-//! Either way, enrollment alone grants nothing: the profile's
-//! `[remote_approval] allowed_credentials` list is the separate,
-//! operator-controlled authorization step.
+//! # Revocation
 //!
-//! # Removal
-//!
-//! `remove --credential-id <B64URL>` deletes the enrollment record under the
-//! credential store's write lock and reports whether one was removed. It
-//! never edits the profile. Revoking a credential means removing its ID from
-//! `allowed_credentials` and then removing its enrollment: a running
-//! listener refuses it as soon as either is gone, and its uncommitted
-//! approvals refuse at mainnet commit.
-//!
-//! # Profile name
-//!
-//! Both subcommands resolve the profile from `--profile`, then
-//! `STELLAR_AGENT_PROFILE`, then `"default"`, and refuse a name that is not
-//! a safe path component with `validation.config_invalid` before any
-//! filesystem work: the name becomes the credential store's file name.
+//! `remove` deletes the enrollment and does not edit the profile. A running listener reads the
+//! allowlist and the enrollment again at each check, so removing either one is enough. Remove the
+//! id from `allowed_credentials` first, or a new enrollment would restore the right. See
+//! [`RemoteApprovalAuthority`](stellar_agent_core::approval::RemoteApprovalAuthority).
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -87,28 +54,20 @@ use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals
 use crate::common::{display_available, interrupted};
 use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
 
-/// Reminder attached to every successful enrollment, in both modes:
-/// enrollment writes to the credential store only; it never touches the
-/// profile's authorization allowlist.
 const ALLOWLIST_NOTE: &str = "Enrollment does not by itself authorize this credential. Add its id \
      to this profile's [remote_approval] allowed_credentials list to permit it \
      to consent to remote approvals.";
 
-/// Default `--timeout-seconds` of an enrollment ceremony, operator or
-/// approval credential: five minutes for the browser registration and the
-/// terminal confirmation together.
+/// Covers the browser registration and the terminal confirmation together.
 pub(super) const DEFAULT_ENROLLMENT_TIMEOUT_SECONDS: u64 = 300;
 
-/// Arguments for `stellar-agent approve operator`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct OperatorArgs {
-    /// Nested subcommand (`enroll` or `remove`).
     #[command(subcommand)]
     subcommand: OperatorSubcommand,
 }
 
-/// Subcommands of `stellar-agent approve operator`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 enum OperatorSubcommand {
@@ -130,7 +89,6 @@ enum OperatorSubcommand {
     Remove(RemoveArgs),
 }
 
-/// Arguments for `stellar-agent approve operator remove`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 struct RemoveArgs {
@@ -146,13 +104,6 @@ struct RemoveArgs {
     credential_id_b64url: String,
 }
 
-/// Arguments for `stellar-agent approve operator enroll`.
-///
-/// Exactly one of `--interactive` or the argument-import flags
-/// (`--credential-id` / `--public-key` / `--rp-id` / `--label`) must be
-/// given; the import flags are all-or-nothing together. `--sign-count` is
-/// only meaningful alongside the import flags — interactive mode extracts
-/// the sign count automatically.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 #[command(group(
@@ -211,7 +162,7 @@ struct EnrollArgs {
     #[arg(long = "label", value_name = "LABEL")]
     label: Option<String>,
 
-    // Seeds the clone-detection baseline and never affects authorization; see
+    // Sets the start value for clone detection and never decides an authorization; see
     // `OperatorApprovalCredential::sign_count`.
     /// Use counter that the enrollment page shows; only for an import, and optional.
     #[arg(
@@ -222,13 +173,6 @@ struct EnrollArgs {
     sign_count: Option<u32>,
 }
 
-/// Runs `stellar-agent approve operator`.
-///
-/// Returns `0` on success, `1` on any error, user cancel, or timeout.
-///
-/// # Panics
-///
-/// Never panics.
 pub(super) async fn dispatch(args: OperatorArgs) -> i32 {
     match args.subcommand {
         OperatorSubcommand::Enroll(enroll_args) => run_enroll(enroll_args).await,
@@ -248,16 +192,14 @@ async fn run_enroll(args: EnrollArgs) -> i32 {
     }
 }
 
-/// Resolves the profile whose operator-credential store a subcommand uses.
+/// Resolves the profile whose credential store the command uses.
 ///
-/// The name becomes the store's file name, so a name that is not a safe
-/// path component (an absolute path, a separator, a `..` component) is
-/// refused here, before any filesystem work, whether it came from
-/// `--profile` or from `STELLAR_AGENT_PROFILE`.
+/// The name becomes a file name, so a name that could leave the directory is refused before any
+/// file access, also when it comes from `STELLAR_AGENT_PROFILE`.
 ///
 /// # Errors
 ///
-/// Renders `validation.config_invalid` and returns exit code `1`.
+/// Prints `validation.config_invalid` and returns exit code `1`.
 fn resolve_store_profile(flag: Option<&str>) -> Result<ResolvedProfileName, i32> {
     let resolved = resolve_profile_name(flag);
     if let Err(reason) = validate_path_component_ascii_safe(&resolved.name) {
@@ -271,15 +213,6 @@ fn resolve_store_profile(flag: Option<&str>) -> Result<ResolvedProfileName, i32>
     Ok(resolved)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument-import mode
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The operator-credential store file of `profile_name`.
-///
-/// # Errors
-///
-/// Renders `approve.operator_store_unavailable` and returns exit code `1`.
 fn operator_store_path(profile_name: &str) -> Result<std::path::PathBuf, i32> {
     default_operator_approval_credentials_path(profile_name).map_err(|e| {
         let err = WalletError::Internal(InternalError::UnexpectedState {
@@ -290,8 +223,6 @@ fn operator_store_path(profile_name: &str) -> Result<std::path::PathBuf, i32> {
     })
 }
 
-/// Renders the refusal of a failed operator-credential enrollment and
-/// returns exit code `1`.
 fn enroll_refusal(error: &ApprovalError) -> i32 {
     let detail = match error {
         ApprovalError::DuplicateCredentialId { .. } => {
@@ -324,9 +255,7 @@ fn run_enroll_args(profile_name: &str, args: EnrollArgs) -> i32 {
         }
     };
 
-    // The `enroll_mode` ArgGroup plus `credential_id_b64url`'s `requires_all`
-    // guarantee all four are present together at parse time whenever this
-    // branch runs.
+    // clap demands the four options together, through `enroll_mode` and `requires_all`.
     let (Some(credential_id_b64url), Some(public_key_sec1_b64), Some(rp_id), Some(label)) = (
         args.credential_id_b64url,
         args.public_key_sec1_b64,
@@ -373,7 +302,6 @@ fn run_enroll_args(profile_name: &str, args: EnrollArgs) -> i32 {
     }
 }
 
-/// JSON success payload for argument-import `approve operator enroll`.
 #[derive(Debug, serde::Serialize)]
 struct EnrollResult {
     credential_id_b64url: String,
@@ -381,13 +309,8 @@ struct EnrollResult {
     note: String,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Interactive mode
-// ─────────────────────────────────────────────────────────────────────────────
-
 async fn run_enroll_interactive(resolved: ResolvedProfileName, args: EnrollArgs) -> i32 {
-    // The confirmation code is typed at this terminal; without one the
-    // ceremony could never be confirmed, so nothing starts.
+    // Without a terminal the confirmation code could never be typed, so nothing starts.
     if !stdin_and_stderr_are_terminals() {
         render_json(&Envelope::<()>::err_raw(
             "approve.operator_enroll_tty_required",
@@ -404,8 +327,8 @@ async fn run_enroll_interactive(resolved: ResolvedProfileName, args: EnrollArgs)
     };
     let store = OperatorApprovalCredentialStore::new(store_path.clone());
 
-    // A protected refusal or a name mismatch blocks the ceremony.
-    // Any other load failure yields the neutral identity.
+    // A refusal that protects the profile stops the ceremony. For any other load failure the pages
+    // show no name: a profile file is not required to enroll.
     let page_identity = match page_identity_from_profile(load_profile_reconciled(&resolved)) {
         Ok(identity) => identity,
         Err(error) => {
@@ -462,8 +385,8 @@ async fn run_enroll_interactive(resolved: ResolvedProfileName, args: EnrollArgs)
 
 /// The deadline of a ceremony whose `--timeout-seconds` is `seconds`.
 ///
-/// Callers compute it after their other checks and directly before the server
-/// starts. No later step can then fail and leave a running server.
+/// Compute it after the other checks and before the server starts. A refusal then leaves no running
+/// server.
 ///
 /// # Errors
 ///
@@ -474,18 +397,14 @@ pub(super) fn ceremony_deadline(seconds: u64) -> Result<Instant, Envelope<()>> {
         .map_err(|error| Envelope::err(&error))
 }
 
-/// The command that runs the shared ceremony. The ceremony's debug lines
-/// carry that command's log target and prefix.
+/// The command that runs the shared ceremony. It selects the log target of the debug lines.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum CeremonyLog {
-    /// `approve operator enroll --interactive`.
     Operator,
-    /// `approve credential enroll`.
     Credential,
 }
 
 impl CeremonyLog {
-    /// Logs a server shutdown that did not complete cleanly.
     fn shutdown_failed(self, error: &str) {
         match self {
             Self::Operator => tracing::debug!(
@@ -501,7 +420,6 @@ impl CeremonyLog {
         }
     }
 
-    /// Logs a redirect file or directory that could not be removed.
     fn cleanup_failed(self, kind: io::ErrorKind) {
         match self {
             Self::Operator => tracing::debug!(
@@ -518,19 +436,14 @@ impl CeremonyLog {
     }
 }
 
-/// The handle operations the shared ceremony loop needs, over both the
-/// loopback server and the signed-origin listener.
+/// What the shared ceremony needs from the loopback server and from the signed-origin listener.
 pub(super) trait EnrollCeremony {
-    /// The kind of credential the ceremony enrolls.
     type Kind: EnrollmentKind;
-    /// The URL the operator opens.
     fn enroll_url(&self) -> String;
-    /// Waits for the verified registration until `deadline`.
     async fn await_completion_until(
         &mut self,
         deadline: Instant,
     ) -> Result<PendingOperatorEnrollment<Self::Kind>, OperatorEnrollAwaitError>;
-    /// Stops the server.
     async fn shutdown(self) -> Result<(), String>;
 }
 
@@ -555,34 +468,26 @@ impl<K: EnrollmentKind> EnrollCeremony for OperatorEnrollHandle<K> {
     }
 }
 
-/// How an enrollment ceremony ended.
 #[derive(Debug)]
 pub(super) enum EnrollmentEnd<K: EnrollmentKind> {
-    /// The operator typed the page's code before the deadline.
     Confirmed(ConfirmedOperatorEnrollment<K>),
-    /// No verified registration arrived before the deadline.
+    /// No verified registration arrived in time.
     TimedOut,
-    /// The enrollment server failed before a registration arrived.
     Failed(OperatorEnrollAwaitError),
-    /// The operator interrupted the browser phase.
+    /// Interrupted before a registration arrived.
     Interrupted,
-    /// The typed code was malformed or not the page's.
     Mismatch,
     /// The deadline passed at the prompt.
     Expired,
-    /// The prompt ended without a code: end of input or an interrupt.
+    /// End of input or an interrupt at the prompt.
     Canceled,
-    /// Reading the typed code failed.
     ReadFailed(io::Error),
 }
 
-/// Runs the started enrollment server until the ceremony ends, then asks for
-/// the confirmation code.
+/// Opens the browser when asked to, then runs [`confirm_registration`].
 ///
-/// When `open_browser` is set, opens the enrollment URL through a private
-/// redirect file first; `opener` receives only the file's URL. When the open
-/// fails, the URL printed at startup is the handoff. The ceremony then runs
-/// as [`confirm_registration`] describes.
+/// `opener` receives only the URL of the private redirect file. When the open fails, the URL that
+/// was printed at startup is the handoff.
 async fn enroll_until_done<Code>(
     handle: OperatorEnrollHandle<RemoteOperatorEnrollment>,
     url: &str,
@@ -613,16 +518,12 @@ where
 
 /// Waits for the verified registration, then asks for the page's code.
 ///
-/// `deadline`, computed before the server starts, bounds the browser handoff,
-/// the wait for a verified registration and the prompt. The server stops and
-/// `handoff`, the redirect file and its directory, is removed as soon as the
-/// browser phase ends, an interrupt included. `log` names the command whose
-/// debug lines report those cleanups.
+/// `deadline` bounds both phases. As soon as the browser phase ends, also after an interrupt, this
+/// tries to stop the server and to remove the redirect file.
 ///
-/// `interrupt` is watched across both phases. `read_code` reads the typed
-/// line, `Ok(None)` at end of input; it runs only once a registration is
-/// staged, and its future is dropped at the deadline or an interrupt, so a
-/// line it reads after that confirms nothing.
+/// `read_code` starts only when a registration is staged and returns `Ok(None)` at the end of the
+/// input. Its future is dropped at the deadline or an interrupt, so a line that is read later
+/// confirms nothing.
 pub(super) async fn confirm_registration<Handle, Code>(
     mut handle: Handle,
     handoff: Option<private_open::PrivateOpen>,
@@ -684,8 +585,7 @@ where
     }
 }
 
-/// Stops the server; a failed shutdown changes no outcome, since the server
-/// writes nothing.
+/// Stops the server. A failed shutdown changes no outcome, because the server writes nothing.
 pub(super) async fn stop_enrollment(handle: impl EnrollCeremony, log: CeremonyLog) {
     if let Err(error) = handle.shutdown().await {
         log.shutdown_failed(&error);
@@ -727,9 +627,7 @@ pub(super) mod enroll_trace {
     }
 }
 
-/// Renders the envelope for how the enrollment ended and returns the exit
-/// code: `0` for a persisted credential, `1` otherwise. Only a confirmed
-/// enrollment writes the store.
+/// Prints the outcome and returns the exit code. Only a confirmed enrollment writes the store.
 fn report_enrollment_end(
     end: EnrollmentEnd<RemoteOperatorEnrollment>,
     store: &OperatorApprovalCredentialStore,
@@ -775,8 +673,6 @@ fn report_enrollment_end(
     1
 }
 
-/// Persists the confirmed credential and renders the success envelope from
-/// the record written.
 fn persist_confirmed(
     confirmed: ConfirmedOperatorEnrollment<RemoteOperatorEnrollment>,
     store: &OperatorApprovalCredentialStore,
@@ -804,8 +700,6 @@ fn persist_confirmed(
     }
 }
 
-/// Prints the interactive-ceremony startup guidance to stderr, keeping
-/// stdout reserved for the terminal JSON envelope.
 #[allow(
     clippy::print_stderr,
     reason = "CLI binary intentional interim guidance; stdout stays JSON-only"
@@ -818,7 +712,6 @@ fn print_interactive_startup(url: &str) {
     );
 }
 
-/// Asks for the code the page shows, on stderr.
 #[allow(
     clippy::print_stderr,
     reason = "CLI binary intentional prompt; stdout stays JSON-only"
@@ -827,12 +720,10 @@ pub(super) fn print_confirmation_prompt(label: &str) {
     eprint!("{}", confirmation_prompt(label));
 }
 
-/// The confirmation prompt for a staged credential labelled `label`.
+/// The prompt for a staged credential.
 ///
-/// The label comes from the browser, so it is shown through
-/// [`escape_for_terminal`]: a control or format character appears as a
-/// visible escape and cannot move the cursor, erase the prompt or reach the
-/// terminal's clipboard. The expected code is never part of the prompt.
+/// The label comes from the browser, so it is escaped: a control character must not move the
+/// cursor, erase the prompt or reach the clipboard. The expected code must not appear here.
 fn confirmation_prompt(label: &str) -> String {
     format!(
         "stellar-agent: a passkey labelled \"{}\" was registered.\n  \
@@ -841,17 +732,12 @@ fn confirmation_prompt(label: &str) -> String {
     )
 }
 
-/// Returns the first 8 characters of `id` (or the whole string if shorter)
-/// followed by an ellipsis marker: a short, non-secret preview for the
-/// interactive-enrollment summary. Distinct from the first-5-last-5
-/// redaction used elsewhere in this crate: a preview for a one-shot success
-/// summary has no tamper-evidence requirement to satisfy.
+/// Shortens a credential id for the summary. The id is not secret.
 fn credential_id_preview(id: &str) -> String {
     let prefix: String = id.chars().take(8).collect();
     format!("{prefix}...")
 }
 
-/// JSON success payload for interactive `approve operator enroll`.
 #[derive(Debug, serde::Serialize)]
 struct InteractiveEnrollResult {
     status: &'static str,
@@ -862,12 +748,6 @@ struct InteractiveEnrollResult {
     note: String,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Removal
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// JSON success payload for `approve operator remove`. Carries no credential
-/// id.
 #[derive(Debug, serde::Serialize)]
 struct RemoveResult {
     removed: bool,
@@ -893,7 +773,6 @@ fn run_remove(args: &RemoveArgs) -> i32 {
     }
 }
 
-/// Removes `credential_id_b64url` from `store` and renders the result.
 fn remove_from(store: &OperatorApprovalCredentialStore, credential_id_b64url: &str) -> i32 {
     match store.remove(credential_id_b64url) {
         Ok(removed) => {
@@ -918,14 +797,6 @@ fn remove_from(store: &OperatorApprovalCredentialStore, credential_id_b64url: &s
 }
 
 impl OperatorArgs {
-    /// The profile name this invocation operates on, as the selected subcommand
-    /// resolves it.
-    ///
-    /// `None` means the subcommand supplied no name, so
-    /// [`resolve_profile_name`] falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
-    /// subcommand itself performs. The startup advisory consumes this so it scans
-    /// the audit log of the profile the command uses.
     pub(super) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             OperatorSubcommand::Enroll(a) => a.profile.as_deref(),

@@ -3,9 +3,10 @@
 //!
 //! `profile enroll-rpc-credential` stores the key and names it in the primary
 //! provider record; every verb on the classic path then sends it to the
-//! profile's endpoint. The mock endpoint answers only a request carrying the
-//! header with the stored value and answers HTTP 401 otherwise, so a verb
-//! whose client lost the credential ends on the identity request.
+//! profile's endpoint. The keyed mock endpoint refuses a request without the
+//! stored value in the header with HTTP 401, so a client that lost the
+//! credential is refused. The unkeyed one accepts every request and stands for
+//! an endpoint that must not get the credential.
 
 #![allow(
     clippy::unwrap_used,

@@ -1,11 +1,16 @@
-//! The shared owner-seed ceremony keeps the seed and its signing key in one
-//! page, locked when the configured lock succeeds. The parsing buffer is cleared
-//! before the signing operation runs.
+//! Runs an operation with the owner's secret key and clears it afterwards.
+//!
+//! While the operation runs, this module keeps the seed and its signing key
+//! only in the wallet's page. The page is locked against swapping when the lock
+//! succeeds, and [`MlockRequired`] decides whether a failed lock refuses.
+//! Copies inside the strkey parser are not locked.
 
 use stellar_agent_core::wallet::{MlockRequired, Wallet};
 use zeroize::Zeroizing;
 
-/// A seed failure carries neither a variable name nor a secret value.
+/// Why the owner's secret key could not be used. No variant holds a part of the
+/// value. A caller that takes the name of a variable from a flag must not repeat
+/// that text, because an operator can put the secret key there by mistake.
 #[derive(Debug)]
 pub(super) enum OwnerSeedError {
     NotSet,
@@ -67,7 +72,8 @@ fn seed_from_env(var_name: &str) -> Result<Zeroizing<String>, OwnerSeedError> {
         .map_err(|_| OwnerSeedError::NotSet)
 }
 
-/// Clears the text and the parser's copied bytes before the ceremony.
+/// Decodes the seed. The text and the parser's copy are cleared on every path
+/// that got as far as holding them.
 fn seed_from_text(s_strkey: Zeroizing<String>) -> Result<StagingSeed, OwnerSeedError> {
     #[cfg(test)]
     let s_strkey = StagingText(s_strkey);
@@ -81,10 +87,8 @@ fn seed_from_text(s_strkey: Zeroizing<String>) -> Result<StagingSeed, OwnerSeedE
     Ok(seed)
 }
 
-/// Runs an operation with the seed and its signing key in the wallet's page.
-/// The page is locked when the configured lock succeeds. The parsing buffer
-/// clears before the operation runs; disposal zeroizes the key and seed before
-/// unlocking their page.
+/// Runs `operation` with the owner key from the environment variable
+/// `var_name`. See [`with_owner_seed_text`].
 pub(super) async fn with_owner_seed<T, E: From<OwnerSeedError>>(
     var_name: &str,
     wallet_label: &str,
@@ -102,7 +106,16 @@ pub(super) async fn with_owner_seed<T, E: From<OwnerSeedError>>(
     .await
 }
 
-/// Clears the supplied text before operating with the wallet's locked key.
+/// Runs `operation` with the owner key that `seed` holds as an S-strkey.
+///
+/// The text and the staging copy are cleared before the page is used, so that a
+/// long wait inside `operation` leaves no second copy. The page is cleared
+/// before it is unlocked, also when `operation` fails.
+///
+/// # Errors
+///
+/// `operation` does not run when the seed is missing or invalid, or when the
+/// wallet cannot unlock.
 pub(super) async fn with_owner_seed_text<T, E: From<OwnerSeedError>>(
     seed: Zeroizing<String>,
     wallet_label: &str,

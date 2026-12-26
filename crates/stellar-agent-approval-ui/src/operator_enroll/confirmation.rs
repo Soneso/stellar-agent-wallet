@@ -1,30 +1,11 @@
-//! The terminal confirmation that gates persisting an enrolled credential.
+//! The confirmation at the terminal, without which no enrolled credential is
+//! persisted or exported.
 //!
-//! The enrollment server stages a verified registration and hands it to the
-//! process that started it; it never writes the credential store. That
-//! process holds a [`PendingOperatorEnrollment`] and asks the operator for
-//! the confirmation code the enrollment page displays.
-//! [`PendingOperatorEnrollment::confirm`] compares it, once, with the code of
-//! the staged credential; only the [`ConfirmedOperatorEnrollment`] it returns
-//! can persist an operator credential (a [`RemoteOperatorEnrollment`]
-//! ceremony) or export an approval credential (a
-//! [`PresenceApprovalEnrollment`] ceremony). The ceremony's
-//! [`EnrollmentKind`] is part of the type, so each confirmed enrollment
-//! offers only the step of its own purpose.
-//!
-//! # The confirmation code
-//!
-//! The code is the first 16 hexadecimal characters of SHA-256 over the
-//! purpose's domain, the 32-byte challenge, the credential ID's length as a
-//! big-endian `u32` followed by the ID, and the 65-byte SEC1 public key,
-//! shown as four groups of four separated by `-`. The domain is
-//! `stellar-agent-operator-enrollment-confirmation:v1` for an operator
-//! credential and `stellar-agent-mainnet-approval-enrollment-confirmation:v1`
-//! for an approval credential, so a code of one purpose never
-//! confirms the other. The page computes it from the credential its own
-//! ceremony created, so a code typed at the terminal matches only when the
-//! staged credential is that one. [`ConfirmationCode`] computes and compares
-//! it.
+//! The page computes the confirmation code from the credential that its own
+//! ceremony created. A code typed at the terminal therefore matches only when the
+//! staged credential is that one. [`ConfirmationCode`] defines the code: 16
+//! hexadecimal digits of a SHA-256 over the purpose's domain, the challenge, the
+//! credential ID and the public key.
 
 use std::marker::PhantomData;
 use std::time::Instant;
@@ -44,17 +25,19 @@ use stellar_agent_core::approval::webauthn_registration::PUBLIC_KEY_UNCOMPRESSED
 use super::EnrollmentPurpose;
 use super::registration::{CHALLENGE_BYTES, REGISTRATION_RP_ID, VerifiedOperatorRegistration};
 
-/// Domain separator of an operator credential's confirmation code.
+/// Hash domain of an operator credential's code; `operator-enroll.js` uses the
+/// same literal.
 pub(super) const OPERATOR_CODE_DOMAIN: &[u8] = b"stellar-agent-operator-enrollment-confirmation:v1";
 
-/// Domain separator of an approval credential's confirmation code.
+/// Hash domain of an approval credential's code; `operator-enroll.js` uses the
+/// same literal.
 pub(super) const PRESENCE_APPROVAL_CODE_DOMAIN: &[u8] =
     b"stellar-agent-mainnet-approval-enrollment-confirmation:v1";
 
-/// What a ceremony enrolls a credential for, as a type: the
-/// [`EnrollmentPurpose`] of every pending and confirmed enrollment it yields.
+/// The purpose of a ceremony as a type, so a confirmed enrollment offers only the
+/// step of its purpose.
 pub trait EnrollmentKind: sealed::Sealed {
-    /// The purpose of the ceremony.
+    /// The purpose as a value.
     const PURPOSE: EnrollmentPurpose;
 }
 
@@ -62,12 +45,12 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// The kind of an operator credential ceremony
+/// The ceremony of an operator credential
 /// ([`EnrollmentPurpose::RemoteOperator`]).
 #[derive(Debug)]
 pub enum RemoteOperatorEnrollment {}
 
-/// The kind of a presence approval credential ceremony
+/// The ceremony of an approval credential
 /// ([`EnrollmentPurpose::PresenceApproval`]).
 #[derive(Debug)]
 pub enum PresenceApprovalEnrollment {}
@@ -120,8 +103,8 @@ pub(crate) fn enrollment_confirmation_code(
     .display()
 }
 
-/// A verified registration the server accepted, with the code its page
-/// shows. Crosses from the server to the handle; never serialized.
+/// A verified registration and the code that its page shows. It goes from the
+/// server to the handle of the same process and is never serialized.
 pub(super) struct StagedEnrollment {
     registration: VerifiedOperatorRegistration,
     expected_code: ConfirmationCode,
@@ -130,8 +113,6 @@ pub(super) struct StagedEnrollment {
 }
 
 impl StagedEnrollment {
-    /// Stages `registration`, accepted for `challenge` by a `purpose`
-    /// ceremony.
     pub(super) fn new(
         registration: VerifiedOperatorRegistration,
         challenge: &[u8; CHALLENGE_BYTES],
@@ -151,8 +132,6 @@ impl StagedEnrollment {
         }
     }
 
-    /// The staged registration of a `K` ceremony awaiting confirmation until
-    /// `deadline`.
     pub(super) fn with_deadline<K: EnrollmentKind>(
         self,
         deadline: Instant,
@@ -165,12 +144,9 @@ impl StagedEnrollment {
     }
 }
 
-/// A verified credential of a `K` ceremony awaiting the operator's terminal
-/// confirmation.
+/// A verified credential that waits for the confirmation at the terminal.
 ///
-/// Returned by [`super::OperatorEnrollHandle::await_completion_until`]. It carries
-/// the ceremony's deadline. It cannot be serialized, and `Debug` shows
-/// nothing of the credential or the expected code.
+/// `Debug` shows neither the credential nor the expected code.
 pub struct PendingOperatorEnrollment<K: EnrollmentKind> {
     staged: StagedEnrollment,
     deadline: Instant,
@@ -178,14 +154,17 @@ pub struct PendingOperatorEnrollment<K: EnrollmentKind> {
 }
 
 impl<K: EnrollmentKind> PendingOperatorEnrollment<K> {
-    /// The ceremony deadline after which [`Self::confirm`] refuses.
+    /// When the ceremony ends; [`Self::confirm`] refuses from then on.
     #[must_use]
     pub fn deadline(&self) -> Instant {
         self.deadline
     }
 
-    /// The label the operator gave the credential on the enrollment page:
-    /// trimmed, 1 to 64 bytes, and free of control characters.
+    /// The label from the browser: trimmed, 1 to 64 bytes and without control
+    /// characters.
+    ///
+    /// It can still hold invisible format characters that reorder text, so the
+    /// caller escapes it before it prints it.
     #[must_use]
     pub fn label(&self) -> &str {
         self.staged.registration.label()
@@ -198,19 +177,18 @@ impl<K: EnrollmentKind> PendingOperatorEnrollment<K> {
         self.staged.purpose
     }
 
-    /// Compares `submitted_code` with the code of the staged credential, at
-    /// `now`.
+    /// Compares `submitted_code` with the code of the staged credential, in
+    /// constant time.
     ///
-    /// Consumes the pending enrollment: one code is compared per ceremony,
-    /// and a refusal leaves nothing to retry with. The comparison runs in
-    /// constant time over the normalized digits.
+    /// It consumes the pending enrollment, so a ceremony allows one attempt.
+    /// After a refusal the operator starts a new ceremony.
     ///
     /// # Errors
     ///
-    /// - [`OperatorEnrollmentConfirmationError::Expired`] when `now` is at or
-    ///   past the ceremony deadline.
-    /// - [`OperatorEnrollmentConfirmationError::Mismatch`] when the code is
-    ///   malformed or names another credential.
+    /// - [`OperatorEnrollmentConfirmationError::Expired`]: `now` is at or past
+    ///   the deadline.
+    /// - [`OperatorEnrollmentConfirmationError::Mismatch`]: the code is malformed
+    ///   or belongs to another credential.
     pub fn confirm(
         self,
         submitted_code: &str,
@@ -236,10 +214,9 @@ impl<K: EnrollmentKind> std::fmt::Debug for PendingOperatorEnrollment<K> {
     }
 }
 
-/// A credential of a `K` ceremony the operator confirmed at the terminal,
-/// ready to persist or export for that purpose.
+/// A credential that the operator confirmed at the terminal.
 ///
-/// An operator credential ceremony's confirmation offers no export:
+/// An operator credential offers no export:
 ///
 /// ```compile_fail
 /// use stellar_agent_approval_ui::operator_enroll::{
@@ -251,7 +228,7 @@ impl<K: EnrollmentKind> std::fmt::Debug for PendingOperatorEnrollment<K> {
 /// }
 /// ```
 ///
-/// An approval credential ceremony's confirmation offers no `persist`:
+/// An approval credential offers no `persist`:
 ///
 /// ```compile_fail
 /// use stellar_agent_approval_ui::operator_enroll::{
@@ -272,13 +249,13 @@ pub struct ConfirmedOperatorEnrollment<K: EnrollmentKind> {
 }
 
 impl ConfirmedOperatorEnrollment<PresenceApprovalEnrollment> {
-    /// The approval credential of the ceremony, for the owner to add to the
-    /// policy's `approval_credentials` and sign. Nothing is written.
+    /// Returns the credential for the owner to add to the policy's
+    /// `approval_credentials` and sign. Nothing is written.
     ///
     /// # Errors
     ///
-    /// [`PresenceCredentialExportError::CredentialInvalid`] when the verified
-    /// registration has no policy form.
+    /// Returns [`PresenceCredentialExportError::CredentialInvalid`] when the
+    /// credential has no valid policy form.
     pub fn into_presence_policy_credential(
         self,
     ) -> Result<PresenceApprovalCredential, PresenceCredentialExportError> {
@@ -291,16 +268,18 @@ impl ConfirmedOperatorEnrollment<PresenceApprovalEnrollment> {
 }
 
 impl ConfirmedOperatorEnrollment<RemoteOperatorEnrollment> {
-    /// Enrolls the confirmed credential into `store`, bound to
-    /// `rp_id: "localhost"`, and returns the record written.
+    /// Writes the credential into `store` for the RP ID `localhost` and returns
+    /// the record.
+    ///
+    /// `store` must be the store that the ceremony started with; the type does
+    /// not check it.
     ///
     /// # Errors
     ///
-    /// The errors of [`OperatorApprovalCredentialStore::enroll`], including
-    /// [`ApprovalError::DuplicateCredentialId`] when the ID was enrolled
-    /// since the server staged it, and [`ApprovalError::WriterLocked`] under
-    /// contention; an [`ApprovalError::Io`] when the system clock reads
-    /// before the Unix epoch. Nothing is written on any error.
+    /// Returns the error of [`OperatorApprovalCredentialStore::enroll`], or
+    /// [`ApprovalError::Io`] when the system clock is before the Unix epoch.
+    /// [`ApprovalError::DuplicateCredentialId`] means that the ID was enrolled
+    /// after the server staged it. Nothing is written on any error.
     pub fn persist(
         self,
         store: &OperatorApprovalCredentialStore,
@@ -332,22 +311,21 @@ impl<K: EnrollmentKind> std::fmt::Debug for ConfirmedOperatorEnrollment<K> {
     }
 }
 
-/// Why [`PendingOperatorEnrollment::confirm`] refused.
+/// Why [`PendingOperatorEnrollment::confirm`] refuses.
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperatorEnrollmentConfirmationError {
-    /// The typed code is malformed or is not the staged credential's code.
+    /// The typed code is malformed or belongs to another credential.
     #[error("the confirmation code does not match the enrollment page")]
     Mismatch,
-    /// The ceremony deadline passed before the code was confirmed.
+    /// The ceremony deadline passed first.
     #[error("the enrollment ceremony expired before the code was confirmed")]
     Expired,
 }
 
-/// Why [`ConfirmedOperatorEnrollment::into_presence_policy_credential`]
-/// refused.
+/// Why [`ConfirmedOperatorEnrollment::into_presence_policy_credential`] refuses.
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresenceCredentialExportError {
-    /// The verified registration has no policy form.
+    /// The credential has no valid policy form.
     #[error("The enrolled credential is not a valid approval credential.")]
     CredentialInvalid,
 }

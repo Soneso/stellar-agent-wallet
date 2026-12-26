@@ -1,4 +1,8 @@
-//! Audited MPP recovery that carries authenticated replay history.
+//! `profile reset-mpp-state`: rebuilds the MPP payment records after they
+//! became unusable, and keeps the records that still authenticate.
+//!
+//! [`MppAuthorizationStore::reset_for_profile`] decides what is kept, writes
+//! the audit row before it changes anything, and names the refusals.
 
 use clap::{ArgGroup, Args};
 use stellar_agent_core::audit_log::entry::redact_free_text;
@@ -13,7 +17,6 @@ use crate::common::{
     render,
 };
 
-/// Arguments for `stellar-agent profile reset-mpp-state`.
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
 pub(crate) struct ResetMppStateArgs {
@@ -87,8 +90,8 @@ pub(super) fn run(args: &ResetMppStateArgs) -> i32 {
     }
 }
 
-/// The one-line warning for a carried snapshot the committed counter proves
-/// stale.
+/// Warns that records are lost: the kept file is older than the generation that
+/// the keyring counter proves.
 fn stale_carry_warning(outcome: &MppStateReset) -> Option<String> {
     let stale = outcome.stale_carry?;
     Some(format!(

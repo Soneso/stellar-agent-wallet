@@ -1,24 +1,11 @@
-//! A mocked Stellar RPC endpoint whose simulation hands an authorizing
-//! address an invocation tree the test chooses.
+//! A mocked RPC endpoint for a whole flow that signs with a smart account.
 //!
-//! Available only when the `test-helpers` cargo feature is enabled.
+//! It serves the contract reads, the simulation, the simulation with signatures,
+//! and the submission. The test chooses what the simulation asks the account to
+//! authorize, which can be more than the wallet should sign.
 //!
-//! Adapter-level submit tests drive a whole flow (contract pin reads, quote
-//! simulations, the authorized simulation, the signed re-simulation and the
-//! send) against one endpoint. [`AuthTreeRpc`] answers each step:
-//!
-//! - `getLedgerEntries` reports the configured accounts and contract
-//!   instances, each only when its key is requested.
-//! - `simulateTransaction` without authorization entries returns the
-//!   configured return value and, when the tree function yields one, an
-//!   Address-credential entry for the authorizing address over that tree.
-//!   With authorization entries (the signed re-simulation) it echoes them.
-//! - `sendTransaction` records the envelope and reports it pending;
-//!   `getTransaction` reports it applied.
-//!
-//! [`AuthTreeEndpoint`] exposes what the flow did: the number of
-//! simulations, the number of simulations that carried signed entries, and
-//! every sent envelope.
+//! The endpoint verifies no signature. Check what was sent with
+//! [`AuthTreeEndpoint::sent`] and `signed_auth`.
 
 #![allow(
     clippy::panic,
@@ -47,23 +34,23 @@ use crate::signed_envelope::{
     FIXTURE_PROTOCOL_VERSION, get_network_result, ledger_entries_result_for,
 };
 
-/// The ledger sequence the endpoint reports as latest unless configured.
 const LATEST_LEDGER: u32 = 1000;
 
-/// The nonce of every authorization entry the endpoint hands out.
+/// The nonce of each authorization entry that the endpoint creates.
 pub const AUTH_ENTRY_NONCE: i64 = 7;
 
-/// Builds the simulated root invocation for a host function, or `None` when
-/// the call needs no authorization from the authorizing address.
+/// Returns the calls that the simulation asks the account to authorize, or `None`
+/// when it asks for nothing.
 pub type TreeFn = dyn Fn(&InvokeContractArgs) -> Option<SorobanAuthorizedInvocation> + Send + Sync;
 
-/// Builds the simulated return value for a host function.
+/// Returns the result of a simulated contract call.
 pub type ReturnFn = dyn Fn(&InvokeContractArgs) -> ScVal + Send + Sync;
 
-/// Edits a simulation response by its one-based request number.
+/// Changes a simulation answer. The first argument is the number of the
+/// simulation, from 1.
 pub type SimulationResponseFn = dyn Fn(usize, &mut Value) + Send + Sync;
 
-/// Configuration of a mocked endpoint; [`Self::start`] mounts it.
+/// The configuration of a mocked endpoint, which [`Self::start`] starts.
 pub struct AuthTreeRpc {
     passphrase: String,
     authorizer: ScAddress,
@@ -81,9 +68,11 @@ pub struct AuthTreeRpc {
 }
 
 impl AuthTreeRpc {
-    /// An endpoint for `passphrase` whose authorization entries name
-    /// `authorizer`. Without further configuration no call needs
-    /// authorization and every call returns `ScVal::Void`.
+    /// Creates an endpoint for the network `passphrase` whose simulations ask
+    /// `authorizer` to sign.
+    ///
+    /// Without further settings, a call needs no authorization and returns
+    /// `ScVal::Void`.
     #[must_use]
     pub fn new(passphrase: &str, authorizer: ScAddress) -> Self {
         Self {
@@ -103,22 +92,25 @@ impl AuthTreeRpc {
         }
     }
 
-    /// Reports `latest_ledger` as the latest ledger in every answer.
+    /// Sets the latest ledger, which is 1000 otherwise.
+    ///
+    /// `getTransaction` reports the ledger after it. The other methods below replace
+    /// the value in some answers.
     #[must_use]
     pub fn latest_ledger(mut self, latest_ledger: u32) -> Self {
         self.latest_ledger = latest_ledger;
         self
     }
 
-    /// Reports `simulated_ledger` in simulation answers only, apart from the
-    /// height of [`Self::latest_ledger`].
+    /// Sets the latest ledger of the simulation answers alone.
     #[must_use]
     pub fn simulated_ledger(mut self, simulated_ledger: u32) -> Self {
         self.simulated_ledger = Some(simulated_ledger);
         self
     }
 
-    /// Edits each simulation response before the endpoint returns it.
+    /// Changes each simulation answer before it is sent, except the error answer
+    /// for a transaction that is no contract call.
     #[must_use]
     pub fn simulation_response(
         mut self,
@@ -128,8 +120,8 @@ impl AuthTreeRpc {
         self
     }
 
-    /// Reports `latest_ledger` from `getLatestLedger` once `simulations`
-    /// simulations have been requested.
+    /// Changes the answer of `getLatestLedger` to `latest_ledger` as soon as
+    /// `simulations` simulations have been requested.
     #[must_use]
     pub fn latest_ledger_after_simulation(
         mut self,
@@ -140,36 +132,36 @@ impl AuthTreeRpc {
         self
     }
 
-    /// Delays the answers to the simulations numbered `simulations`, counted
-    /// from 1, by `delay`.
+    /// Delays the simulations with these numbers. The first one has number 1.
     #[must_use]
     pub fn slow_simulations(mut self, simulations: Range<usize>, delay: Duration) -> Self {
         self.slow_simulations = Some((simulations, delay));
         self
     }
 
-    /// Delays the answers to `getNetwork` by `delay` once a signed
-    /// re-simulation was answered: the identity probe of the submission that
-    /// follows it.
+    /// Delays each `getNetwork` answer after the first simulation with authorization
+    /// entries. The wallet asks for the network again before it submits.
     #[must_use]
     pub fn slow_network_after_signed_simulation(mut self, delay: Duration) -> Self {
         self.slow_network_after_signed_simulation = Some(delay);
         self
     }
 
-    /// Answers `getLatestLedger` with a `sequence` that is not a number.
+    /// Makes `getLatestLedger` return a `sequence` that is not a number.
+    ///
+    /// [`AuthTreeEndpoint::ledger_reads`] does not count these requests.
     #[must_use]
     pub fn malformed_latest_ledger(mut self) -> Self {
         self.malformed_latest_ledger = true;
         self
     }
 
-    /// Reports the classic account `account_id` (a G-strkey) with its own
-    /// master key as its only signer.
+    /// Adds the account `account_id` (`G...`), with its master key as the only
+    /// signer.
     ///
     /// # Panics
     ///
-    /// Panics if `account_id` is not a valid G-strkey.
+    /// Panics if `account_id` is not a valid `G...` address.
     #[must_use]
     pub fn account(mut self, account_id: &str) -> Self {
         let key = stellar_strkey::ed25519::PublicKey::from_string(account_id)
@@ -179,14 +171,14 @@ impl AuthTreeRpc {
         self
     }
 
-    /// Reports `instance` as the persistent instance entry of `contract`.
+    /// Adds the instance entry of `contract`.
     #[must_use]
     pub fn instance(mut self, contract: ScAddress, instance: ScContractInstance) -> Self {
         self.instances.push((contract, instance));
         self
     }
 
-    /// Sets the function that builds the simulated tree of a host function.
+    /// Sets the calls that a simulation asks the account to authorize.
     #[must_use]
     pub fn tree(
         mut self,
@@ -199,8 +191,7 @@ impl AuthTreeRpc {
         self
     }
 
-    /// Sets the function that builds the simulated return value of a host
-    /// function.
+    /// Sets the result of a simulated contract call.
     #[must_use]
     pub fn returns(
         mut self,
@@ -210,8 +201,7 @@ impl AuthTreeRpc {
         self
     }
 
-    /// Starts a mock server answering every JSON-RPC request with this
-    /// configuration.
+    /// Starts the endpoint. A method that it does not know gets a JSON-RPC error.
     pub async fn start(self) -> AuthTreeEndpoint {
         let server = MockServer::start().await;
         let record = Arc::new(Record::default());
@@ -226,7 +216,6 @@ impl AuthTreeRpc {
     }
 }
 
-/// What the mocked endpoint observed.
 #[derive(Default)]
 struct Record {
     ledger_reads: AtomicUsize,
@@ -235,43 +224,47 @@ struct Record {
     sent: Mutex<Vec<String>>,
 }
 
-/// A running mocked endpoint.
+/// A running endpoint and its record of the requests.
 pub struct AuthTreeEndpoint {
     server: MockServer,
     record: Arc<Record>,
 }
 
 impl AuthTreeEndpoint {
-    /// The endpoint URL.
+    /// The URL of the endpoint.
     #[must_use]
     pub fn uri(&self) -> String {
         self.server.uri()
     }
 
-    /// The number of latest-ledger observations requested.
+    /// Returns the number of `getLatestLedger` answers with a valid `sequence`.
     #[must_use]
     pub fn ledger_reads(&self) -> usize {
         self.record.ledger_reads.load(Ordering::SeqCst)
     }
 
-    /// The number of `simulateTransaction` requests answered.
+    /// Returns the number of simulation requests, with or without authorization
+    /// entries.
     #[must_use]
     pub fn simulations(&self) -> usize {
         self.record.simulations.load(Ordering::SeqCst)
     }
 
-    /// The number of `simulateTransaction` requests that carried
-    /// authorization entries (signed re-simulations).
+    /// Returns the number of simulations that already carried authorization
+    /// entries.
     #[must_use]
     pub fn signed_simulations(&self) -> usize {
         self.record.signed_simulations.load(Ordering::SeqCst)
     }
 
-    /// Every envelope sent through `sendTransaction`, in order.
+    /// Returns each submitted envelope, in order.
+    ///
+    /// `getTransaction` reports success for any hash, so a reported success does
+    /// not show that the wallet submitted something. This list does.
     ///
     /// # Panics
     ///
-    /// Panics if a recorded envelope is not valid base64 XDR.
+    /// Panics if a submitted envelope is not valid XDR.
     #[must_use]
     pub fn sent(&self) -> Vec<TransactionEnvelope> {
         self.record
@@ -362,7 +355,6 @@ impl Respond for Responder {
 }
 
 impl Responder {
-    /// The height `getLatestLedger` reports at this point of the exchange.
     fn reported_latest_ledger(&self) -> u32 {
         self.record.ledger_reads.fetch_add(1, Ordering::SeqCst);
         match self.config.ledger_after_simulation {
@@ -375,7 +367,8 @@ impl Responder {
         }
     }
 
-    /// Answers each requested key the configuration knows, in request order.
+    /// Leaves out a key that the configuration does not know, as a real endpoint
+    /// does for an absent entry.
     fn ledger_entries(&self, body: &Value) -> Value {
         let entries: Vec<Value> = body["params"]["keys"]
             .as_array()
@@ -423,7 +416,8 @@ impl Responder {
         json!({"entries": entries, "latestLedger": self.config.latest_ledger})
     }
 
-    /// Answers a simulation of the envelope's one `InvokeContract` operation.
+    /// Reads only the first operation of the transaction. If that carries
+    /// authorization entries, the answer repeats them.
     fn simulate(&self, body: &Value) -> Value {
         let number = self.record.simulations.fetch_add(1, Ordering::SeqCst) + 1;
         let latest_ledger = self
@@ -476,8 +470,6 @@ impl Responder {
     }
 }
 
-/// The contract call and the authorization entries of a v1 envelope whose
-/// first operation invokes a contract.
 fn invoke_of(envelope_xdr: &str) -> Option<(InvokeContractArgs, Vec<SorobanAuthorizationEntry>)> {
     let TransactionEnvelope::Tx(tx) =
         TransactionEnvelope::from_xdr_base64(envelope_xdr, Limits::none()).ok()?
@@ -493,7 +485,6 @@ fn invoke_of(envelope_xdr: &str) -> Option<(InvokeContractArgs, Vec<SorobanAutho
     Some((invoke.clone(), op.auth.to_vec()))
 }
 
-/// A `SorobanTransactionData` with an empty footprint and zero resources.
 fn minimal_transaction_data() -> String {
     SorobanTransactionData {
         ext: SorobanTransactionDataExt::V0,
@@ -518,8 +509,7 @@ mod tests {
     use crate::echo_id_responder::tests::post;
     use crate::signed_envelope::TESTNET_PASSPHRASE;
 
-    /// A protocol version the wallet supports, written out here so that
-    /// a change of the fixture's version fails the test.
+    /// Written out here, so that a change of the fixture's version fails the test.
     const EXPECTED_PROTOCOL_VERSION: u32 = 29;
 
     #[tokio::test]

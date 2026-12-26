@@ -49,7 +49,10 @@ RULE_INPUTS = {'D5': (), 'D6': ('Cross.toml',), 'D7': (),
 # workspace that enables core's feature in an off graph, and x402 off in an
 # on graph of cli and mcp whose declaration does not forward to it. D7 has
 # the workflow env map, an echo that appends a lower-case refused name to
-# the environment file and a lower-case PowerShell assignment.
+# the environment file and a lower-case PowerShell assignment. D13 makes
+# test-helpers a default, requests it from a normal and from a build
+# dependency, adds a feature that no list classifies, and reaches the
+# test-support package directly and through a default.
 VARIANTS = {'D1': 8, 'D2': 4, 'D3': 2, 'D7': 3, 'D13': 6}
 # The normal dependencies of each synthetic workspace member, in the order
 # its mainnet-write declaration forwards to them; other declares no feature.

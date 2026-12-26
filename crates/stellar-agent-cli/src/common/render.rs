@@ -1,42 +1,22 @@
-//! Shared CLI output helpers.
+//! Writes the results and errors of the commands.
 //!
-//! # Invariants
+//! Write every JSON result through [`render_json_to`]. It escapes the characters that can change
+//! how a terminal shows text. In a table, untrusted text goes through [`sanitize_for_table`], which
+//! removes such characters, or [`escape_for_terminal`], which shows them.
 //!
-//! - [`render_json_to`] is the only production path that writes a JSON result
-//!   to stdout, whether an [`Envelope`] or a value that carries more than one,
-//!   so no result carries a raw character [`escape_json_format_characters`]
-//!   escapes.
-//! - Untrusted text reaches a table through [`sanitize_for_table`], which
-//!   removes characters, or [`escape_for_terminal`], which shows them.
-//! - Every `--output table` error line has the form
-//!   `Error: {code}{TABLE_ERROR_SEPARATOR}{message}`.
-//! - A command that computes a typed preview before its later stages reports
-//!   one envelope: the preview rides in the success data or, through
-//!   [`with_preview_detail`], in the failure's `error.details.preview`.
-//! - A command whose output cannot be written exits `1`: [`render_json`] ends
-//!   the process through [`exit_on_output_failure`], and [`write_envelope`]
-//!   and [`exit_code_after_output`] map a write or flush failure to that code.
+//! A command that cannot deliver its result must exit with code 1, also after a success.
 
 use std::io::Write;
 
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::insert_detail;
 
-/// Separates the code from the message in a `--output table` error line.
-///
-/// Messages hold `: ` and ` - ` themselves, so neither marks where the message
-/// starts.
+/// Separates the code from the message in the error line of a table. Messages contain `: ` and
+/// ` - ` themselves, so neither would mark where the message starts.
 pub(crate) const TABLE_ERROR_SEPARATOR: &str = " — ";
 
-/// Renders `value`, normally an [`Envelope`], as compact JSON to stdout.
-///
-/// Rendering is the last step of every command that calls this function. A
-/// value that cannot be serialized, written, or flushed ends the process
-/// through [`exit_on_output_failure`], so the command exits `1`.
-///
-/// # Panics
-///
-/// Never panics.
+/// Writes `value`, normally an [`Envelope`], to stdout. If that fails, the process ends with exit
+/// code 1, so call it as the last step of a command.
 pub(crate) fn render_json(value: &impl serde::Serialize) {
     if let Err(e) = render_json_to(&mut std::io::stdout().lock(), value) {
         exit_on_output_failure(&e);
@@ -107,31 +87,21 @@ pub(crate) fn take_rendered_raw_for_test() -> Vec<String> {
     RENDERED.with(|rendered| rendered.borrow_mut().drain(..).collect())
 }
 
-/// Reports an output failure on stderr and ends the process with exit code
-/// `1`.
+/// Reports the failed output on stderr and ends the process with exit code 1.
 ///
-/// Invariant: a command never exits `0` without delivering its envelope. A
-/// failed write or flush of stdout leaves the caller without the result, and
-/// an error envelope cannot reach it either, so stderr carries the failure.
-/// The standard library treats a write to a closed or read-only stdout
-/// descriptor (`EBADF`) as successful, so that case never reaches this
-/// function.
+/// The error envelope could not reach the caller either. The standard library treats a write to a
+/// closed stdout descriptor (`EBADF`) as a success, so that case never gets here.
 pub(crate) fn exit_on_output_failure(error: &std::io::Error) -> ! {
     report_output_failure_to(&mut std::io::stderr(), error);
     std::process::exit(1)
 }
 
-/// Renders `value` as one line of compact JSON to `out` and flushes it.
-///
-/// Production output goes through [`render_json`], which supplies stdout; a
-/// command that takes its writer as a parameter passes it here so a test can
-/// read exactly what the command prints.
+/// Writes `value` to `out` as one line of compact JSON and flushes it.
 ///
 /// # Errors
 ///
-/// Returns the I/O error when the value cannot be serialized, written, or
-/// flushed. The output is then incomplete, so the caller must not report
-/// success; [`write_envelope`] maps the failure to exit code `1`.
+/// Returns an error when `value` cannot be serialized, written or flushed. The output may then be
+/// incomplete, and the caller must not report success.
 pub(crate) fn render_json_to(
     out: &mut dyn Write,
     value: &impl serde::Serialize,
@@ -143,7 +113,6 @@ pub(crate) fn render_json_to(
     write_line(out, &escape_json_format_characters(&json))
 }
 
-/// Writes `text` and a line break to `out`, then flushes it.
 fn write_line(out: &mut dyn Write, text: &str) -> std::io::Result<()> {
     writeln!(out, "{text}")?;
     out.flush()?;
@@ -152,15 +121,11 @@ fn write_line(out: &mut dyn Write, text: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Rewrites every character of `json` that
-/// [`stellar_agent_core::observability::redact::is_untrusted_format_character`]
-/// names as a JSON `\uXXXX` escape, a surrogate pair above U+FFFF.
+/// Escapes every character that
+/// [`stellar_agent_core::observability::redact::is_untrusted_format_character`] names, as `\uXXXX`.
 ///
-/// The result parses to the same value: the characters can occur only inside
-/// JSON strings, where the escape stands for the character itself. A terminal
-/// that prints the envelope therefore receives no character that moves the
-/// cursor, recolors, reorders or hides text, while every consumer that parses
-/// the JSON reads the original value.
+/// Such a character can move the cursor or reorder and hide text in a terminal. They occur only
+/// inside JSON strings, so a parser still reads the original value.
 #[must_use]
 pub(super) fn escape_json_format_characters(json: &str) -> String {
     use std::fmt::Write as _;
@@ -177,12 +142,7 @@ pub(super) fn escape_json_format_characters(json: &str) -> String {
     escaped
 }
 
-/// Writes `envelope` to `out` and returns `exit_code`, or reports the output
-/// failure on stderr and returns `1`.
-///
-/// A command whose result envelope cannot reach its writer has not reported
-/// that result, so it exits `1` even when the result was a success. An error
-/// envelope cannot be written either, so the failure goes to stderr.
+/// Writes `envelope` and returns `exit_code`, or 1 when the output fails.
 #[must_use]
 pub(crate) fn write_envelope<T: serde::Serialize>(
     out: &mut dyn Write,
@@ -192,8 +152,7 @@ pub(crate) fn write_envelope<T: serde::Serialize>(
     exit_code_after_output(render_json_to(out, envelope), exit_code)
 }
 
-/// Returns `exit_code` when the output reached its writer, and otherwise
-/// reports the failure on stderr and returns `1`.
+/// Returns `exit_code`. If the output failed, it reports that on stderr and returns 1.
 #[must_use]
 pub(crate) fn exit_code_after_output(written: std::io::Result<()>, exit_code: i32) -> i32 {
     match written {
@@ -209,11 +168,8 @@ pub(crate) fn exit_code_after_output(written: std::io::Result<()>, exit_code: i3
     }
 }
 
-/// Writes the output-failure line to `diagnostics`, normally stderr, the one
-/// stream left to carry it.
-///
-/// A failure to write this line leaves nothing further to report to, so it
-/// is ignored; the exit code still records the failure.
+/// A failure to write this line is ignored, because no stream is left to report it. The exit code
+/// still shows the failed output.
 fn report_output_failure_to(diagnostics: &mut dyn Write, error: &std::io::Error) {
     let _ = writeln!(
         diagnostics,
@@ -221,11 +177,8 @@ fn report_output_failure_to(diagnostics: &mut dyn Write, error: &std::io::Error)
     );
 }
 
-/// Writes `data` to `out` in the selected format and returns `0`, or `1` when
-/// the output fails.
-///
-/// `render_table` renders `data` for `--output table`; its failure is an
-/// output failure. Every other format writes the success envelope.
+/// Writes `data` in the selected format and returns 0, or 1 when the output fails. An error of
+/// `render_table` counts as failed output.
 #[must_use]
 pub(crate) fn print_success<T: serde::Serialize>(
     out: &mut dyn Write,
@@ -238,30 +191,25 @@ pub(crate) fn print_success<T: serde::Serialize>(
             render_table(&data).and_then(|table| write_line(out, &table)),
             0,
         ),
-        // `OutputFormat` is `#[non_exhaustive]`; other variants fall back to JSON.
+        // `OutputFormat` is non-exhaustive. A new format prints JSON.
         _ => write_envelope(out, &Envelope::ok(data), 0),
     }
 }
 
-/// Renders the fields of `data` as the [`field_lines`] of its JSON value, for
-/// [`print_success`].
+/// Renders `data` as [`field_lines`], for [`print_success`].
 ///
 /// # Errors
 ///
-/// Returns the serialization failure, such as that of a path that is not
-/// UTF-8, as the cause of an I/O error.
+/// Returns an error when `data` cannot be serialized, for example a path that is not UTF-8.
 pub(crate) fn render_field_lines<T: serde::Serialize>(data: &T) -> std::io::Result<String> {
     Ok(field_lines("", &serde_json::to_value(data)?).join("\n"))
 }
 
-/// Renders `value` as one `name: value` line per field, in the order of its
-/// JSON maps.
+/// Renders `value` as one `name: value` line per field, in the order of its maps.
 ///
-/// `prefix` names `value` itself; an empty prefix leaves the names of its
-/// fields bare. A dot joins the names of nested objects, and the elements of a
-/// list are numbered from 0, as in `per_file.0.path`. Null, an empty list and
-/// an empty object print `-`. Names and texts pass [`escape_for_terminal`];
-/// the caller supplies a `prefix` that needs no escaping.
+/// Nested names are joined with dots and list elements are counted from 0, as in `per_file.0.path`.
+/// Null, an empty map and an empty list print `-`. Names and texts are escaped for the terminal,
+/// but `prefix` is not: the caller must pass a safe one.
 pub(crate) fn field_lines(prefix: &str, value: &serde_json::Value) -> Vec<String> {
     use serde_json::Value;
     let nested = |name: &str, value: &Value| {
@@ -287,26 +235,20 @@ pub(crate) fn field_lines(prefix: &str, value: &serde_json::Value) -> Vec<String
     }
 }
 
-/// A success payload with the command's typed preview beside its fields.
-///
-/// Serializes as the fields of `result` followed by `preview`; an absent
-/// preview is omitted.
+/// A success payload together with the preview that the command computed earlier.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct WithPreview<T: serde::Serialize, P: serde::Serialize> {
-    /// The command's success payload.
     #[serde(flatten)]
     pub(crate) result: T,
-    /// The typed preview the command computed before its later stages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) preview: Option<P>,
 }
 
-/// Places `preview` at `error.details.preview` of a failure envelope.
+/// Puts `preview` at `error.details.preview`, so that the operator of a failed command still sees
+/// what it was about to sign.
 ///
-/// A failure after a command's preview stage still reports the preview, so
-/// the operator sees what the command was about to sign. Every field the
-/// failure's `details` already carries is kept beside it, as [`insert_detail`]
-/// describes. An envelope without an error is returned unchanged.
+/// Other fields of `details` stay, as [`insert_detail`] describes, and an existing `preview` is
+/// replaced. An envelope without an error stays as it is.
 #[must_use]
 pub(crate) fn with_preview_detail(
     mut envelope: Envelope<()>,
@@ -318,8 +260,7 @@ pub(crate) fn with_preview_detail(
     envelope
 }
 
-/// Appends `sentence` to `message`, after a period when the message does not
-/// already end its last sentence.
+/// Appends `sentence`, with a period before it unless `message` is already punctuated.
 pub(crate) fn push_sentence(message: &mut String, sentence: &str) {
     message.push_str(if message.ends_with(['.', '!', '?']) {
         " "
@@ -329,10 +270,8 @@ pub(crate) fn push_sentence(message: &mut String, sentence: &str) {
     message.push_str(sentence);
 }
 
-/// Strips non-ASCII-printable characters from a string for safe table rendering.
-///
-/// Filters out any character that is not `is_ascii_graphic()` or a plain space,
-/// preventing terminal-escape injection in `--output table` output.
+/// Removes every character except printable ASCII and the space, so that `s` cannot send escape
+/// sequences to the terminal.
 #[must_use]
 pub(crate) fn sanitize_for_table(s: &str) -> String {
     s.chars()
@@ -340,12 +279,7 @@ pub(crate) fn sanitize_for_table(s: &str) -> String {
         .collect()
 }
 
-/// Writes the `--output table` error line with `message` passed through
-/// [`sanitize_for_table`], then flushes `out`.
-///
-/// # Errors
-///
-/// Returns the I/O error when the line cannot be written or flushed.
+/// Writes the error line of a table, with `message` through [`sanitize_for_table`].
 pub(crate) fn write_table_error(
     out: &mut dyn Write,
     code: &str,
@@ -354,12 +288,7 @@ pub(crate) fn write_table_error(
     write_table_error_line(out, code, &sanitize_for_table(message))
 }
 
-/// Writes the `--output table` error line with `message` as given, then
-/// flushes `out`.
-///
-/// # Errors
-///
-/// Returns the I/O error when the line cannot be written or flushed.
+/// Writes the error line of a table with `message` as given. The caller must sanitize or escape it.
 pub(crate) fn write_table_error_line(
     out: &mut dyn Write,
     code: &str,
@@ -371,24 +300,15 @@ pub(crate) fn write_table_error_line(
     )
 }
 
-/// Prints the `--output table` error line to stdout and flushes it.
-///
-/// `message` is printed as given, so the caller applies its own treatment
-/// first: [`sanitize_for_table`] or [`escape_for_terminal`]. When the line
-/// cannot be written or flushed, [`exit_on_output_failure`] reports the
-/// failure on stderr and ends the process with exit code `1`.
+/// Prints the error line of a table to stdout. The caller must sanitize or escape `message`. If the
+/// output fails, the process ends with exit code 1.
 pub(crate) fn print_table_error(code: &str, message: &str) {
     if let Err(e) = write_table_error_line(&mut std::io::stdout().lock(), code, message) {
         exit_on_output_failure(&e);
     }
 }
 
-/// Prints a failure envelope: the [`write_table_error`] line for
-/// `--output table`, the JSON envelope for every other format. A table
-/// envelope without an error prints nothing.
-///
-/// When the output cannot be written or flushed, the process exits with code
-/// `1` through [`exit_on_output_failure`].
+/// Prints a failure in the selected format. If the output fails, the process ends with exit code 1.
 pub(crate) fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
     match format {
         OutputFormat::Table => {
@@ -401,15 +321,11 @@ pub(crate) fn print_error(envelope: &Envelope<()>, format: OutputFormat) {
     }
 }
 
-/// Renders untrusted text for a terminal with every control character shown
-/// as a visible escape.
+/// Shows control and format characters of untrusted text as visible escapes such as `\u{1b}`.
+/// Nothing is removed, so the operator sees that the value held such a character.
 ///
-/// Backslash, C0, DEL, C1, U+2028, U+2029 and every Unicode format character
-/// (category Cf) become escape sequences such as `\u{1b}` and `\u{202e}`;
-/// every other character, non-ASCII letters included, is kept. Nothing is removed,
-/// so the operator sees that a value held such a character. The rule is
-/// [`stellar_agent_core::observability::redact::escape_untrusted_text`], the
-/// one the approval inbox pages apply before HTML escaping.
+/// The approval pages use the same rule,
+/// [`stellar_agent_core::observability::redact::escape_untrusted_text`].
 #[must_use]
 pub(crate) fn escape_for_terminal(s: &str) -> String {
     stellar_agent_core::observability::redact::escape_untrusted_text(s)
@@ -469,10 +385,6 @@ impl Write for FailingWriter {
         }
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

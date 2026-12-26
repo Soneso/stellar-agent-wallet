@@ -1,34 +1,5 @@
-//! `stellar-agent profile` subcommand group.
-//!
-//! Parent module for all profile-management subcommands.  Provides:
-//!
-//! - [`init`]: create a profile file, the audit, commit-nonce and attestation
-//!   keys, and, with a secret key at hand, enroll the signer.
-//! - [`list`]: list known profile names from the OS-conventional profile directory.
-//! - [`show`]: print a profile's resolved configuration (excluding keyring
-//!   secrets, which are never stored in the TOML).
-//! - [`migrate`]: invoke the schema migration for a named profile.
-//! - [`enroll_signer`]: import an operator-held ed25519 seed into the
-//!   profile's MCP signer keyring entry.
-//! - [`enroll_owner_key`]: enroll the policy-file owner ed25519 PUBLIC key.
-//! - [`enroll_rpc_credential`]: store an RPC provider key in the keyring and
-//!   name it in the role's provider record.
-//! - [`sign_policy`]: sign a V1 policy file with the owner key.
-//! - [`add_counterparty`]: add one payment recipient to a profile's policy.
-//! - [`rotate_nonce_key`]: rotate the HMAC nonce key for a profile.
-//! - [`rotate_attestation_key`]: rotate the approval-spine attestation HMAC
-//!   key.
-//! - [`rotate_audit_key`]: rotate the hash-chain audit-log root-signature
-//!   HMAC key.
-//! - [`rotate_counterparty_key`]: rotate the `stellar.toml` cache-integrity
-//!   HMAC key.
-//! - [`halt`]: `halt` and `resume`, the per-profile emergency stop.
-//!
-//! # Dispatch
-//!
-//! [`ProfileArgs`] is a `clap` [`Args`] struct with a nested [`ProfileSubcommand`]
-//! enum.  The top-level [`crate::main`] function routes `Commands::Profile(args)`
-//! to [`run`], which delegates to the appropriate subcommand handler.
+//! `profile` subcommands: the setup, protection, repair and removal of a wallet
+//! profile.
 
 mod add_counterparty;
 mod apply_fragment;
@@ -61,31 +32,32 @@ use clap::{Args, Subcommand};
 
 use crate::common::help;
 
-/// Exit code for refused invalid input in `profile policy-check` and
-/// `profile apply-fragment` (documented in
-/// `docs/cli-reference/profile-and-governance.md`).
+/// Exit code of `profile policy-check` and `profile apply-fragment` for refused
+/// input. Scripts tell it from `1`, which means that the profile or the input
+/// could not be read.
 pub(super) const INVALID_INPUT_EXIT_CODE: i32 = 65;
 
-/// Provisioning classic per-operation fee cap stored for mainnet and protected
-/// testnet V1, derived from
-/// [`stellar_agent_core::policy::v1::presets::PRESET_FEE_PER_OPERATION_STROOPS`].
+/// Classic fee cap per operation that a new mainnet or protected testnet
+/// profile with V1 policy gets.
 ///
-/// A mainnet classic stage refuses to sign or send without a cap, so a
-/// freshly initialized protected V1 profile carries one; the operator raises or
-/// lowers it in the profile file.
+/// A classic operation of a protected profile is refused before it is signed or
+/// sent when no cap is stored. The operator changes the value in the profile
+/// file.
 pub(super) const PROVISIONING_CLASSIC_FEE_CAP_STROOPS: u32 = {
     const CAP: i128 = stellar_agent_core::policy::v1::presets::PRESET_FEE_PER_OPERATION_STROOPS;
     const _: () = assert!(CAP >= 0 && CAP <= u32::MAX as i128);
     CAP as u32
 };
 
-/// Returns the selected profile name from a required mutually-exclusive
-/// positional `NAME` / `--profile <NAME>` clap arg group.
+/// Returns the profile name of a command that takes it as `NAME` or
+/// `--profile`.
+///
+/// The clap group of the command must be `required`. An empty name comes back
+/// otherwise.
 pub(super) fn profile_target<'a>(name: Option<&'a str>, profile: Option<&'a str>) -> &'a str {
     name.or(profile).unwrap_or_default()
 }
 
-/// Arguments for the `profile` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct ProfileArgs {
@@ -94,7 +66,6 @@ pub(crate) struct ProfileArgs {
     pub(crate) subcommand: ProfileSubcommand,
 }
 
-/// Subcommands of `stellar-agent profile`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 pub(crate) enum ProfileSubcommand {
@@ -234,7 +205,6 @@ pub(crate) enum ProfileSubcommand {
     Resume(halt::ResumeArgs),
 }
 
-/// Arguments for the `profile policy` subcommand group.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct PolicyArgs {
@@ -243,7 +213,6 @@ pub(crate) struct PolicyArgs {
     subcommand: PolicySubcommand,
 }
 
-/// Subcommands of `stellar-agent profile policy`.
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 enum PolicySubcommand {
@@ -255,15 +224,12 @@ enum PolicySubcommand {
     AddCounterparty(add_counterparty::AddCounterpartyArgs),
 }
 
-/// Runs the `profile` subcommand group.
+/// Runs the selected subcommand and returns its exit code.
 ///
-/// Dispatches to the appropriate subcommand handler.
-///
-/// Returns an exit code: `0` on success, `1` on any error.
-///
-/// # Panics
-///
-/// Never panics.
+/// `0` is success and `1` a refusal or failure. `policy-check` and
+/// `apply-fragment` add [`INVALID_INPUT_EXIT_CODE`]. Exit code `3` reports a
+/// state, not an error: `policy-check --origin` and
+/// `enable-protections --state` use it.
 pub(crate) async fn run(args: &ProfileArgs) -> i32 {
     match &args.subcommand {
         ProfileSubcommand::PolicyCheck(a) => policy_check::run(a),
@@ -295,18 +261,13 @@ pub(crate) async fn run(args: &ProfileArgs) -> i32 {
 }
 
 impl ProfileArgs {
-    /// The profile name this invocation operates on, as the selected subcommand
-    /// resolves it.
+    /// Returns the profile name that the invocation gives, for the startup
+    /// advisory, which scans the audit log of that profile.
     ///
-    /// `None` means the subcommand supplied no name, so
-    /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
-    /// subcommand itself performs. The startup advisory consumes this so it scans
-    /// the audit log of the profile the command uses.
-    ///
-    /// The positional-or-flag subcommands (`show`, `migrate`, the `rotate-*`
-    /// family, `reset-window-state`) always have a name: their clap group is
-    /// `required`, so their accessor is returned directly.
+    /// On `None`, resolve the name through
+    /// [`resolve_profile_name`](crate::common::resolve_profile_name), as the
+    /// subcommand does. Two subcommands return `None` for another reason:
+    /// `list` works on no profile, and `delete` runs without the advisory.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             ProfileSubcommand::PolicyCheck(a) => Some(&a.profile),

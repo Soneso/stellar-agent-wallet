@@ -1,8 +1,25 @@
-//! Strict Machine Payments Protocol support for Stellar payments.
+//! Pays a Machine Payments Protocol (MPP) charge on Stellar testnet.
 //!
-//! This crate owns bounded MPP wire parsing, request-context binding, credential
-//! encoding, the durable state of each authorization, and its reconciliation with
-//! the ledger. It does not perform HTTP or MCP transport on behalf of callers.
+//! The payee sponsors the transaction: the wallet signs one token transfer, and
+//! the payee's server pays the fee and submits. The crate sends no HTTP or MCP
+//! message to the payee; the caller transports the challenge and the credential.
+//!
+//! # Steps of a charge
+//!
+//! 1. [`select_and_validate`] reads the challenge and binds it to the request.
+//! 2. [`prepare_sponsored`] simulates the unsigned transfer.
+//! 3. The caller evaluates its policy with [`mpp_value_effects`].
+//! 4. [`persist_prepared_authorization`] stores the charge and, if required, a
+//!    pending approval.
+//! 5. [`service::commit_with_audit`] claims the charge, spends its approval,
+//!    books it, signs it and returns the credential once.
+//! 6. [`parse_receipt`] and [`MppAuthorizationStore::record_receipt`] store what
+//!    the host reports. Only [`reconcile_transaction`] checks the ledger.
+//!
+//! # Networks
+//!
+//! Mainnet is refused when a challenge is read, a charge is prepared or stored,
+//! and before a commit reads state or signs.
 
 pub mod challenge;
 pub mod context;
@@ -48,14 +65,14 @@ pub use store::{
     absent_state_lookup_error,
 };
 
-/// Supported MPP payment method.
+/// The MPP payment method that the wallet supports.
 pub const STELLAR_METHOD: &str = "stellar";
 
-/// Supported MPP intent.
+/// The MPP intent that the wallet supports.
 pub const CHARGE_INTENT: &str = "charge";
 
-/// Only network enabled for MPP in the alpha release.
+/// The network that a challenge must name.
 pub const TESTNET_NETWORK: &str = "stellar:testnet";
 
-/// Released TypeScript SDK used for conformance fixtures.
+/// The SDK release whose wire format the crate follows.
 pub const MPP_TYPESCRIPT_SDK_PIN: &str = "@stellar/mpp@0.7.1";

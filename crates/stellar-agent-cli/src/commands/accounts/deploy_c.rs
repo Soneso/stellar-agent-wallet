@@ -1,35 +1,11 @@
-//! `stellar-agent accounts deploy-c` subcommand: smart-account deployment.
+//! `stellar-agent accounts deploy-c`: deploys a smart account.
 //!
-//! Deploys a new OpenZeppelin smart-account (C-account) contract instance on Soroban
-//! via `CreateContractV2`. Supports two mutually-exclusive deployer-source modes:
+//! Mainnet and protected testnet are refused before the network flags, any key
+//! and any request, also for a dry run. [`deploy_smart_account`] refuses mainnet
+//! again.
 //!
-//! ## Mode A: `--deployer-secret-env <VAR>`
-//!
-//! Reads the deployer S-strkey from the named environment variable. The deployer
-//! G-strkey is derived from the secret; must be pre-funded with at least the
-//! deployment fee.
-//!
-//! ## Mode B: `--sign-with-ledger`
-//!
-//! Uses a Ledger hardware wallet at the specified `--account-index`. The Ledger
-//! device must have the Stellar app open.
-//!
-//! ## Profile refusal
-//!
-//! Deployment, including a dry run, refuses mainnet and protected testnet
-//! before network flags, key access or RPC. Submission also checks the passphrase.
-//!
-//! ## Dry-run mode (`--dry-run`)
-//!
-//! Computes the derived C-strkey without any network access. Returns the JSON
-//! envelope with `tx_hash: null`, `ledger: null`. Useful for interop
-//! verification: the same deployer + salt recovers the same C-strkey.
-//!
-//! # Behavior
-//!
-//! - Deploys a C-account contract instance (CLI verb).
-//! - `--dry-run` performs deterministic address derivation without network
-//!   access.
+//! A dry run derives the address from the deployer, the salt and the network,
+//! and makes no request. It still needs the deployer's public key.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -70,21 +46,6 @@ use crate::common::render::{print_error, render_json};
 use crate::common::signer_ceremony::{record_mlock_degradation, resolve_deployer_keypair};
 use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// DeployCArgs
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Arguments for the `accounts deploy-c` subcommand.
-///
-/// Two mutually-exclusive deployer-source modes; one required (clap enforces).
-/// One required initial-signer flag. Optional salt override; default is fresh-random.
-///
-/// # Clap arg-groups
-///
-/// - `deployer_group`: exactly one of `--deployer-secret-env`,
-///   `--sign-with-ledger`. Required.
-/// - `salt_group`: at most one of `--salt-hex`, `--salt-random`
-///   (default `--salt-random` if neither is specified).
 #[non_exhaustive]
 #[derive(Debug, Args)]
 #[command(
@@ -186,20 +147,7 @@ pub(super) struct DeployCArgs {
     dry_run: bool,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// run: main dispatch
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Runs the `accounts deploy-c` subcommand.
-///
-/// Validates inputs, resolves the deployer keypair, resolves the salt, then
-/// delegates to `deploy_smart_account`. Renders the result per `args.output`.
-///
-/// Returns an exit code: `0` on success, `1` on any error.
-///
-/// # Panics
-///
-/// Never panics.
+/// Returns the exit code: `0` on success, `1` on any error.
 pub(super) async fn run(args: &DeployCArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
 }
@@ -242,13 +190,8 @@ where
         }
     };
 
-    // GUARD: an External-only genesis signer set (no delegated fallback) has
-    // no CLI secret-env signing path for the account's first rule. Checked
-    // directly against the args (before any registry/credential resolution)
-    // so the refusal fires fast and independent of whether the referenced
-    // verifier/credential actually resolves. Mirrors the `smart-account
-    // rules create` external-only refusal precedent: a hard refusal, not a
-    // warning.
+    // Without a G address as signer, losing the passkey or the key loses the
+    // account. The operator must accept that before anything is looked up.
     let genesis_is_external_shaped = args.signer_webauthn.is_some()
         || args.signer_ed25519.is_some()
         || args.signer_external.is_some();
@@ -261,11 +204,6 @@ where
         return 1;
     }
 
-    // ── Resolve the genesis signer source ─────────────────────────────────────
-    //
-    // Exactly one of `initial_signer` / `signer_webauthn` / `signer_ed25519` /
-    // `signer_external` is non-None, enforced by the `genesis_signer_source`
-    // ArgGroup at parse time.
     let (initial_signer_display, genesis_signer_scval_override) =
         match resolve_genesis_signer_source(args, &context, &resolved.name) {
             Ok(pair) => pair,
@@ -276,7 +214,6 @@ where
             }
         };
 
-    // Resolve the 32-byte salt.
     let salt = match resolve_salt(args) {
         Ok(s) => s,
         Err(e) => {
@@ -299,7 +236,6 @@ where
         }
     };
 
-    // Resolve the deployer keypair under the enrolled-signer rule.
     let (deployer, deployer_mlock_degradation) = match resolve_deployer_keypair(
         args.deployer_secret_env.as_deref(),
         args.sign_with_ledger,
@@ -340,9 +276,8 @@ where
         genesis_signer_scval_override,
     };
 
-    // Record any `mlock` degradation from the deployer ceremony now, before
-    // `guard` below takes an exclusive lock on the same writer (recording
-    // after that point would deadlock on the non-reentrant Mutex).
+    // Before `guard` locks the writer below: the mutex is not reentrant, so a
+    // later row would deadlock.
     if let Some(writer) = &audit_writer_arc {
         record_mlock_degradation(
             writer,
@@ -352,8 +287,6 @@ where
         );
     }
 
-    // Lock the Arc<Mutex<AuditWriter>> for the duration of the deployment call
-    // so we can pass `Option<&mut AuditWriter>` to `deploy_smart_account`.
     let mut guard = match audit_writer_arc.as_ref().map(|arc| arc.lock()).transpose() {
         Ok(g) => g,
         Err(_poison) => {
@@ -369,7 +302,6 @@ where
 
     match deploy_smart_account(deploy_args, audit_writer_ref).await {
         Ok(result) => {
-            // Emit tracing info with redacted fields.
             info!(
                 smart_account = %stellar_agent_core::observability::redact_strkey_first5_last5(&result.smart_account),
                 deployer = %stellar_agent_core::observability::redact_strkey_first5_last5(&result.deployer_pubkey),
@@ -389,21 +321,10 @@ where
     }
 }
 
-// -----------------------------------------------------------------------------
-// Audit writer resolution
-// -----------------------------------------------------------------------------
-
-/// Resolves the optional profile-backed audit writer for deploy-c.
+/// Opens the audit writer when `--profile` names the profile.
 ///
-/// The smart-account deployment substrate emits `SaRawInvocation` on non-dry-run
-/// success and failure, and `SmartAccountDeployed` on non-dry-run success. The
-/// CLI supplies a writer only when `--profile <name>` is provided.
-/// The network and signer controls always use the resolved profile.
-///
-/// Delegates to [`stellar_agent_network::audit_acquisition::acquire_keyed`] so
-/// the same `Arc<Mutex<AuditWriter>>` is returned for every call with the same
-/// `profile_name` within the process, preventing multiple writers from racing
-/// to open the same file (single-writer invariant).
+/// Another choice of profile returns `None`, and the deployment then writes no
+/// audit row.
 fn resolve_audit_writer<InitKeyring>(
     profile: Option<&Profile>,
     profile_name: &str,
@@ -415,19 +336,13 @@ where
     let Some(profile) = profile else {
         return Ok(None);
     };
-    // `profile` is `Some` only with `--profile`, and an explicitly named
-    // profile is never synthesized, so it is always a persisted file.
+    // A profile named with `--profile` is never synthesized, so its file exists.
     init_keyring()?;
     open_profile_audit_writer_via_registry(profile_name, profile).map(Some)
 }
 
-/// Opens or retrieves the cached audit writer for `profile_name` through
-/// [`stellar_agent_network::audit_acquisition::acquire_keyed`].
-///
-/// Using the shared acquisition owner preserves the single-writer invariant: if
-/// another call site in the same process already holds an
-/// `Arc<Mutex<AuditWriter>>` for this profile, the same handle is returned
-/// rather than a second open attempt that would receive `FileLocked`.
+/// Uses the shared registry, so a process never opens the same log twice and
+/// locks itself out.
 fn open_profile_audit_writer_via_registry(
     profile_name: &str,
     profile: &Profile,
@@ -449,25 +364,8 @@ fn open_profile_audit_writer_via_registry(
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Genesis-signer resolution
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Resolves the GENESIS signer source into a display label and, for the
-/// External-shaped modes, a pre-built `Signer::External(verifier, key_data)`
-/// `ScVal` override for [`DeploymentArgs::genesis_signer_scval_override`].
-///
-/// Returns `(display_label, None)` for `--initial-signer` (the existing
-/// `Signer::Delegated` path, built downstream from `initial_signer` as
-/// before) and `(display_label, Some(scval))` for the three External-shaped
-/// modes (`--signer-webauthn`, `--signer-ed25519`, `--signer-external`).
-///
-/// # Errors
-///
-/// Returns [`WalletError::Validation`] for a malformed G-strkey, credential
-/// lookup failure, or missing verifier registration; wraps
-/// [`SaError`](stellar_agent_smart_account::error::SaError) encode failures
-/// as [`WalletError::SmartAccount`].
+/// Returns the name of the first signer and, for a signer behind a verifier
+/// contract, the encoded signer that replaces the G address.
 fn resolve_genesis_signer_source(
     args: &DeployCArgs,
     context: &NetworkContext,
@@ -598,23 +496,11 @@ fn resolve_genesis_signer_source(
         return Ok((verifier_c_strkey.clone(), Some(scval)));
     }
 
-    // Unreachable: the `genesis_signer_source` ArgGroup requires exactly one
-    // of the four flags above.
     Err(WalletError::Validation(ValidationError::address_check(
         "no genesis signer source supplied",
     )))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Salt resolution
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Resolves the 32-byte salt from `--salt-hex` or generates a fresh-random one.
-///
-/// # Errors
-///
-/// Returns [`WalletError::Validation`] wrapping [`ValidationError::ConfigInvalid`]
-/// if `--salt-hex` is provided but is not valid 64-char lowercase hex.
 fn resolve_salt(args: &DeployCArgs) -> Result<[u8; 32], WalletError> {
     if let Some(hex) = &args.salt_hex {
         stellar_agent_core::hex::decode_hex32(hex).map_err(|_| {
@@ -627,16 +513,11 @@ fn resolve_salt(args: &DeployCArgs) -> Result<[u8; 32], WalletError> {
             })
         })
     } else {
-        // Fresh-random salt via OS CSPRNG.
         let mut salt = [0u8; 32];
         OsRng.fill_bytes(&mut salt);
         Ok(salt)
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Output helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 fn print_success(result: DeploymentResult, format: OutputFormat) {
     match format {
@@ -650,8 +531,7 @@ fn print_success(result: DeploymentResult, format: OutputFormat) {
                 let deployer = redact_strkey_first5_last5(&result.deployer_pubkey);
                 println!("Smart account deployed: {smart_account}  (deployer {deployer})");
 
-                // Redact salt to first-8-last-8. When salt is derived as
-                // SHA256(credential_id) it is privacy-sensitive.
+                // A salt can be the hash of a credential id, which is private.
                 let salt_display =
                     stellar_agent_core::hex::redact_hex_first8_last8(&result.salt_hex);
                 println!("  salt_hex   {salt_display}");
@@ -686,10 +566,6 @@ fn print_success(result: DeploymentResult, format: OutputFormat) {
         _ => render_json(&Envelope::ok(result)),
     }
 }
-
-// -----------------------------------------------------------------------------
-// Tests
-// -----------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

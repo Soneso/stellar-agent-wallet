@@ -1,53 +1,28 @@
-//! Shared secret-env signer ceremony for CLI write commands.
+//! The signers of CLI write commands and the checks before a seed or device is
+//! used.
 //!
-//! Every subcommand that accepts a `--*-secret-env <VAR>` flag derives a
-//! `SoftwareSigningKey` from an `S...` ed25519 strkey stored in an
-//! environment variable through the same mlock-protected unlock window:
+//! # Seeds from the environment
 //!
-//! 1. Read the S-strkey from the named env var into a `Zeroizing<String>`.
-//! 2. Parse it into a 32-byte seed; wrap the seed in `Zeroizing<[u8; 32]>`.
-//! 3. Explicitly zeroize the `Copy` residue left in `PrivateKey.0` (until
-//!    `stellar-strkey` gains its own `Drop`/`Zeroize` impl for the type).
-//! 4. Borrow the seed into `Wallet::unlock`, which copies into a stable home
-//!    after the resolved profile's configured lock attempt.
-//! 5. Transfer that home into `SoftwareSigningKey` via `signer_from_wallet`.
-//!    The signer zeroizes before unlocking and freeing its home on drop. The
-//!    command keeps it for its run, which can outlast the wallet's
-//!    clock-checked unlock TTL.
+//! A seed from an environment variable is held in `Zeroizing` buffers and in
+//! the page of [`Wallet::unlock`], which is locked when the profile and the
+//! system allow it. This erases only the copies of the wallet. The environment
+//! of the process keeps the exported seed for as long as the process runs. The
+//! `S...` parser also makes short-lived copies that are not locked. Owner seeds
+//! for signing are read through `commands::profile::owner_seed` instead.
 //!
-//! The ceremony erases the wallet's own copies only. The inherited process
-//! environment keeps the exported seed for the life of the process. Runtime
-//! signing for a profile with mainnet protections refuses environment-variable
-//! seed sources through [`check_runtime_signer_source`],
-//! [`runtime_env_signer_preflight`], and [`ProtectedSignerChoice::from_flags`].
-//! Standard-testnet software signing and enrollment use this ceremony. Policy
-//! signing, signer binding, and window-state resets read owner seeds through
-//! `commands::profile::owner_seed`.
+//! Because of that exposure, a protected profile accepts no such seed as the
+//! signer of its transactions. [`runtime_env_signer_preflight`] and
+//! [`ProtectedSignerChoice::from_flags`] refuse it before the variable is read.
+//! Enrollment may read a seed from the environment on every profile, because it
+//! is how the key reaches the keyring. The owner commands read the owner's seed
+//! there, because the wallet does not store it.
 //!
-//! [`resolve_software_signer_from_env`] reads the environment and delegates to
-//! [`resolve_software_signer_from_snapshot`]. Signer enrollment passes its one
-//! acquired snapshot directly to the latter. Both entries share the `[wallet]`
-//! profile controls and zeroization discipline.
+//! # Enrolled identity
 //!
-//! # `WalletMlockFailed` audit recording
-//!
-//! When `Wallet::unlock` degrades under `MlockRequired::Warn` (mlock
-//! unavailable), [`resolve_software_signer_from_env`] returns the details in
-//! [`SignerCeremonyOutcome::mlock_degradation`]. A caller that holds an open
-//! audit writer when it resolves the signer writes the `WalletMlockFailed`
-//! entry through [`record_mlock_degradation`]: the smart-account handler
-//! context, `execute`, `multicall`, the timelock verbs, and `accounts
-//! deploy-c` with `--profile`. Every other caller relies on the
-//! `tracing::warn!` that `Wallet::unlock` emits.
-//!
-//! # Enrolled signer identity
-//!
-//! Protected profiles refuse runtime environment-seed resolvers before
-//! identity preflight, keyring initialization, or environment reads. Runtime
-//! Ledger and keyring resolvers validate protected identity evidence before
-//! device or seed access and compare the resolved key with the enrolled pin.
-//! Both protected chains require this evidence in both feature states.
-//! Enrollment ceremonies establish identity and use the raw derivation path.
+//! When a command takes its transaction signer on a protected profile, the
+//! identity record and the owner are verified before a device is opened or a
+//! seed is read. The key that signs must then be the enrolled one. A replaced
+//! keyring entry or another Ledger thus cannot sign.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -70,19 +45,16 @@ use stellar_agent_network::{
 use stellar_agent_smart_account::deployment::DeployerKeypair;
 use zeroize::Zeroizing;
 
-/// Outcome of [`resolve_software_signer_from_env`]: the derived signer plus
-/// whether the mlock-protected unlock window degraded to unprotected memory.
+/// A signer from a seed, with the state of its memory lock.
 ///
-/// `#[must_use]`: a call site that derives a signer without inspecting
-/// `mlock_degradation` silently drops the information needed to record a
-/// `WalletMlockFailed` audit-log entry via [`record_mlock_degradation`].
+/// A caller that holds an audit writer must pass `mlock_degradation` to
+/// [`record_mlock_degradation`]. Otherwise only a log line shows that the seed
+/// was in memory that can be swapped to disk.
 #[must_use]
 pub(crate) struct SignerCeremonyOutcome {
-    /// The derived signing key.
     pub(crate) signer: SoftwareSigningKey,
-    /// The ed25519 public key derived from the same seed.
     pub(crate) public_key: stellar_strkey::ed25519::PublicKey,
-    /// `Some` when `Wallet::unlock` degraded under `MlockRequired::Warn`.
+    /// Set when the memory could not be locked and the profile only warns.
     pub(crate) mlock_degradation: Option<MlockDegradation>,
 }
 
@@ -150,10 +122,15 @@ pub(crate) fn set_ledger_signer_factory(factory: LedgerSignerFactory) -> LedgerS
     LedgerSignerFactoryGuard(LEDGER_SIGNER_FACTORY.with(|slot| slot.replace(Some(factory))))
 }
 
-/// Derives a software signer using the loaded profile's wallet controls.
+/// Unlocks the seed in the variable `var_name`.
+///
+/// This function does not check whether the profile admits such a seed.
+/// Commands that sign call [`software_signer_after_preflight`] instead.
 ///
 /// # Errors
-/// Refuses an absent or invalid seed, an invalid TTL, or an unsuccessful unlock.
+///
+/// Refuses an absent or invalid seed, and a failed unlock. No error repeats the
+/// name or the value of the variable.
 pub(crate) async fn resolve_software_signer_from_env(
     var_name: &str,
     wallet_label: &str,
@@ -168,10 +145,14 @@ pub(crate) async fn resolve_software_signer_from_env(
     resolve_software_signer_from_snapshot(&s_strkey, wallet_label, profile).await
 }
 
-/// Derives a signer from the zeroizing input that enrollment persists.
+/// Unlocks a seed that the caller has already read.
 ///
-/// # Errors
-/// Refuses an invalid seed, an invalid TTL, or an unsuccessful unlock.
+/// Enrollment stores the same text in the keyring. Reading the variable once
+/// ensures that the checked seed and the stored seed are the same.
+///
+/// The returned signer keeps the memory page of the seed until it is dropped,
+/// which can be later than the unlock TTL of the profile. The page is locked
+/// only when the profile asks for it and the lock succeeded.
 pub(crate) async fn resolve_software_signer_from_snapshot(
     s_strkey: &Zeroizing<String>,
     wallet_label: &str,
@@ -179,6 +160,9 @@ pub(crate) async fn resolve_software_signer_from_snapshot(
 ) -> Result<SignerCeremonyOutcome, WalletError> {
     let mlock_required = profile.wallet.mlock_required;
     let ttl_seconds = profile.wallet.unlock_ttl_seconds;
+    // `PrivateKey` erases itself only when it is dropped. The early erase keeps
+    // the parser's copy out of memory during the unlock. The copy in `seed` and
+    // the text of the caller remain.
     let mut private_key = stellar_strkey::ed25519::PrivateKey::from_string(s_strkey)
         .map_err(|_| WalletError::Validation(ValidationError::SecretEnvInvalid))?;
     let seed: Zeroizing<[u8; 32]> = Zeroizing::new(private_key.0);
@@ -205,19 +189,18 @@ pub(crate) async fn resolve_software_signer_from_snapshot(
     })
 }
 
-/// Checks the resolved signer's identity on a protected profile.
+/// Requires `signer` to be the enrolled signer of a protected profile.
 ///
-/// Standard testnet returns without touching the signer. Both protected chains
-/// validate the pin before fetching the signer's public key, then compare it
-/// with that pin. This check grants no write authority.
+/// The pin is read before the public key, so a profile without a valid pin
+/// never causes a device access here. A standard testnet profile passes without
+/// a check. A pass does not permit a write.
 ///
 /// # Errors
 ///
-/// - The signer's own error when its public key cannot be fetched.
-/// - `auth.enrolled_signer_unpinned` when the profile's
-///   `mcp_signer_default.account` is the placeholder or malformed.
-/// - `auth.enrolled_signer_mismatch` when the signer is not the enrolled
-///   identity.
+/// - The error of the signer when it cannot return its public key.
+/// - `auth.enrolled_signer_unpinned` without a valid address in
+///   `mcp_signer_default.account`.
+/// - `auth.enrolled_signer_mismatch` for another signer.
 pub(crate) async fn require_enrolled_signer(
     profile_name: &str,
     profile: &Profile,
@@ -231,12 +214,20 @@ pub(crate) async fn require_enrolled_signer(
     Ok(())
 }
 
-/// Identity evidence permitting signer construction, without write authority.
+/// Proof that the enrolled identity was verified before a signer is built.
+///
+/// Only [`runtime_signer_preflight`] creates it. It is empty on a standard
+/// testnet profile. It does not permit a write.
 pub(crate) struct SignerPreflight {
     _enrolled: Option<EnrolledSigner>,
 }
 
-/// Validates pure identity inputs before resolving the protected profile directory.
+/// Verifies the enrolled identity of a protected profile before a device or a
+/// seed is used.
+///
+/// `expected` is the address the command was given, with its flag. It must be
+/// the enrolled key. Without it, the pin of the profile is used. Invalid
+/// addresses are refused before the keyring is opened.
 pub(crate) fn runtime_signer_preflight(
     name: &str,
     profile: &Profile,
@@ -260,7 +251,7 @@ pub(crate) fn runtime_signer_preflight(
     )
 }
 
-/// Acquires owner and identity evidence only, using the concrete stored-profile directory.
+/// Verifies the owner and the identity record of the profile in `directory`.
 fn protected_signer_preflight(
     name: &str,
     profile: &Profile,
@@ -303,17 +294,10 @@ fn protected_signer_preflight(
     })
 }
 
-/// Pure requirements-aware runtime signer-source admissibility check.
+/// Refuses a seed from the environment on a protected profile.
 ///
-/// Refuses an environment-only runtime signer source whenever `requirements`
-/// carries mainnet protections. Hardware (`sign_with_ledger == true`) takes
-/// precedence over a co-supplied environment flag. Performs no I/O, reads no
-/// environment variable, and touches neither the keyring nor any device.
-///
-/// # Errors
-///
-/// `validation.protected_secret_env_refused` when `requirements.is_protected()`,
-/// `sign_with_ledger` is `false`, and `secret_env` is `Some`.
+/// A Ledger takes precedence, so the variable is not used and not refused when
+/// both are given. The function decides from its arguments alone.
 fn check_runtime_signer_source(
     requirements: ProtectionRequirements,
     sign_with_ledger: bool,
@@ -325,26 +309,20 @@ fn check_runtime_signer_source(
     Ok(())
 }
 
-/// Proof that an environment-variable runtime signer is admissible for this profile.
+/// Proof that the profile admits a seed from the environment.
 ///
-/// Only [`runtime_env_signer_preflight`] constructs this token, refusing every
-/// profile with mainnet protections before directory acquisition, identity
-/// evidence, keyring access, or environment reads.
+/// Only [`runtime_env_signer_preflight`] creates it, so a command cannot reach
+/// the seed without that check.
 pub(crate) struct EnvSignerPreflight<'a> {
     profile: &'a Profile,
 }
 
-/// Checks runtime environment-source admissibility for `profile` without I/O.
-///
-/// Standard testnet passes without reading disk or keyring state. Both
-/// protected chains refuse with `validation.protected_secret_env_refused` before
-/// directory acquisition, identity evidence, keyring initialization, or
-/// environment reads.
+/// Admits a seed from the environment for a standard testnet profile only.
 ///
 /// # Errors
 ///
-/// `validation.protected_secret_env_refused` when
-/// `profile.protection_requirements().is_protected()` is `true`.
+/// `validation.protected_secret_env_refused` for a protected profile. The
+/// variable, the keyring and the profile directory are not read.
 pub(crate) fn runtime_env_signer_preflight(
     profile: &Profile,
 ) -> Result<EnvSignerPreflight<'_>, WalletError> {
@@ -352,7 +330,6 @@ pub(crate) fn runtime_env_signer_preflight(
     Ok(EnvSignerPreflight { profile })
 }
 
-/// Unlocks the runtime environment signer only after source-admissibility preflight.
 pub(crate) async fn software_signer_after_preflight(
     identity: &EnvSignerPreflight<'_>,
     variable: &str,
@@ -361,7 +338,9 @@ pub(crate) async fn software_signer_after_preflight(
     resolve_software_signer_from_env(variable, label, identity.profile).await
 }
 
-/// Opens hardware only after profile identity has passed.
+/// Returns the Ledger signer without a check of its key.
+///
+/// The caller must pass it to [`require_enrolled_signer`] before it signs.
 pub(crate) fn hardware_signer_after_preflight(
     _identity: &SignerPreflight,
     account_index: u32,
@@ -375,7 +354,7 @@ pub(crate) fn hardware_signer_after_preflight(
     ))
 }
 
-/// Opens and compares the Ledger only after profile identity has passed.
+/// Opens the Ledger and requires its key to be `source`.
 pub(crate) async fn ledger_signer_after_preflight(
     _identity: &SignerPreflight,
     account_index: u32,
@@ -385,23 +364,18 @@ pub(crate) async fn ledger_signer_after_preflight(
     ledger_signer(account_index, source, flag).await
 }
 
-/// Resolves a deployer from `--deployer-secret-env` or `--sign-with-ledger`
-/// and holds it to the profile's enrolled identity.
+/// Returns the signer of a deployment, after a check of the enrolled identity.
 ///
-/// Returns the deployer with any `mlock` degradation the seed ceremony
-/// reported. The Ledger arm reports none.
+/// The Ledger wins when both sources are given. The second value reports a
+/// failed memory lock, see [`SignerCeremonyOutcome`]. It is `None` for a
+/// Ledger.
 ///
 /// # Errors
 ///
-/// - `validation.signer_source_required` when neither flag is supplied.
-/// - `validation.protected_secret_env_refused` when a protected profile uses
-///   `--deployer-secret-env`.
-/// - `validation.secret_env_not_set` or `validation.secret_env_invalid` for an
-///   absent or invalid seed, and `wallet_state.unlock_failed` when the unlock
-///   fails.
-/// - The Ledger device errors (`wallet_state.hardware_not_found`, or the
-///   timeout and wrong-app variants).
-/// - The enrolled-signer refusals of [`require_enrolled_signer`].
+/// - `validation.signer_source_required` without a source.
+/// - The refusals of [`runtime_env_signer_preflight`],
+///   [`runtime_signer_preflight`] and [`require_enrolled_signer`].
+/// - A missing or invalid seed, a failed unlock, or a Ledger error.
 pub(crate) async fn resolve_deployer_keypair(
     deployer_secret_env: Option<&str>,
     sign_with_ledger: bool,
@@ -445,13 +419,10 @@ pub(crate) async fn resolve_deployer_keypair(
     Ok((deployer, degradation))
 }
 
-/// Records a `WalletMlockFailed` audit-log entry when `degradation` is
-/// `Some`, using the caller's already-open audit writer.
+/// Writes the audit row of a failed memory lock.
 ///
-/// No-op when `degradation` is `None`. Best-effort: a poisoned writer mutex
-/// or a failed write does not fail the signing operation. Either is logged at
-/// `error` with the event kind, matching the `write_success_audit_rows` /
-/// `write_failure_audit_row` convention used elsewhere in the CLI.
+/// A failed write is logged at `error` and does not stop the command. The user
+/// has chosen to continue without locked memory, and the row only documents it.
 pub(crate) fn record_mlock_degradation(
     audit_writer: &Arc<Mutex<AuditWriter>>,
     degradation: Option<&MlockDegradation>,
@@ -475,35 +446,28 @@ pub(crate) fn record_mlock_degradation(
     );
 }
 
-/// The signer a mainnet write signs with, resolved from the verb's flags
-/// without any I/O.
+/// The signer of a write under a protected profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProtectedSignerChoice {
-    /// The connected Ledger at `account_index`.
     Ledger {
         /// The BIP-44 account index.
         account_index: u32,
     },
-    /// The profile's enrolled agent seed in the keyring, read at signing.
+    /// The enrolled seed in the keyring. It is read only when signing starts.
     Keyring,
 }
 
 impl ProtectedSignerChoice {
-    /// The mainnet runtime signer of a verb that takes `--sign-with-ledger`
-    /// and `--secret-env`, chosen from the flags alone:
+    /// Chooses the signer from the flags of a command.
     ///
-    /// - `--sign-with-ledger` selects the Ledger at `account_index`, also when
-    ///   `--secret-env` is given beside it.
-    /// - `--secret-env` without `--sign-with-ledger` is refused under the
-    ///   mainnet protection requirements via [`check_runtime_signer_source`].
-    /// - No signer flag selects the profile's enrolled seed in the keyring.
-    ///
-    /// The variable named by `secret_env` is never read.
+    /// A Ledger wins over `--secret-env`. Without either flag, the keyring is
+    /// used. The variable that `secret_env` names is never read.
     ///
     /// # Errors
     ///
-    /// `validation.protected_secret_env_refused` when `secret_env` is given
-    /// without `sign_with_ledger`.
+    /// `validation.protected_secret_env_refused` for `secret_env` without a
+    /// Ledger. The caller must have a protected profile. The check itself uses
+    /// the mainnet requirements, which stand for every protected profile here.
     pub(crate) fn from_flags(
         sign_with_ledger: bool,
         account_index: u32,
@@ -526,7 +490,6 @@ impl ProtectedSignerChoice {
         }
     }
 
-    /// The signer kind the submission records.
     #[must_use]
     pub(super) fn submission_kind(&self) -> stellar_agent_network::SubmissionSignerKind {
         match self {
@@ -536,41 +499,42 @@ impl ProtectedSignerChoice {
     }
 }
 
-/// A mainnet signer, constructed after the authorization is minted.
+/// The signer of a protected write.
 ///
-/// `unavailable` records a keyring handle failure or a deferred Ledger opening
-/// failure. A device refusal during signing does not set it.
+/// It is built before the authorization is claimed, but reaches the seed or the
+/// device only when it signs. `unavailable` tells a signer that could not be
+/// used from a refusal on the device. The two end the authorization with
+/// different reasons.
 pub(super) struct ProtectedSigner {
     signer: Box<dyn Signer + Send + Sync>,
     unavailable: Arc<AtomicBool>,
 }
 
 impl ProtectedSigner {
-    /// The signer the authorized attach signs with.
     #[must_use]
     pub(super) fn signer(&self) -> &(dyn Signer + Send + Sync) {
         self.signer.as_ref()
     }
 
-    /// Whether the lazy keyring handle or deferred Ledger opening failed.
+    /// Whether the keyring signer failed or the Ledger could not be opened.
     #[must_use]
     pub(super) fn handle_failed(&self) -> bool {
         self.unavailable.load(Ordering::SeqCst)
     }
 }
 
-/// Constructs the signer `choice` names for the enrolled Agent or FeePayer identity.
+/// Builds the signer for an enrolled identity.
 ///
-/// Runs after the authorization is minted. The source must first match the
-/// enrolled evidence. Construction and public-key reporting use that evidence.
-/// The Ledger opens and verifies its key, or the keyring reads its seed, inside
-/// the signing call after the authorized attach claims the authorization.
+/// `source` must be the enrolled key. This is checked before a signer exists.
+/// The seed is read, or the Ledger is opened, only inside the signing call.
+/// That call comes after the claim of the authorization, so a refused claim
+/// never touches a key.
 ///
 /// # Errors
 ///
-/// Refuses a malformed source address or a source that differs from the enrolled
-/// evidence (`auth.enrolled_identity_unusable`) before constructing a signer.
-/// Also returns the refusal of [`lazy_signer_from_keyring`] for the keyring.
+/// - An invalid address in `source`.
+/// - `auth.enrolled_identity_unusable` when `source` is not the enrolled key.
+/// - The refusal of [`lazy_signer_from_keyring`].
 pub(super) async fn protected_signer(
     profile_name: &str,
     choice: &ProtectedSignerChoice,
@@ -627,7 +591,10 @@ pub(super) async fn protected_signer(
     }
 }
 
-/// Opens and verifies the enrolled Ledger only when asked to sign.
+/// A Ledger that is opened and compared with the enrolled key on each
+/// signature.
+///
+/// Until then `public_key` returns the enrolled key, not the key of a device.
 struct LazyLedgerSigner {
     account_index: u32,
     public_key: stellar_strkey::ed25519::PublicKey,
@@ -721,12 +688,11 @@ async fn ledger_signer(
     Ok(signer)
 }
 
-/// The lazy keyring handle of the enrolled agent seed, recording whether a
-/// delegated call returned an error.
+/// The keyring signer of the enrolled seed. It records whether a call failed.
 ///
-/// The handle loads the seed inside its signing call. An error it returns there
-/// means that the seed was unavailable, that its key did not match, or that the
-/// authorization was outside its interval before or after the seed was read.
+/// The keyring handle reads the seed inside the signing call. It fails when the
+/// seed cannot be read, when its key is not the enrolled one, or when the
+/// authorization is not valid at that time.
 struct KeyringHandleSigner {
     handle: KeyringSignHandle,
     failed: Arc<AtomicBool>,

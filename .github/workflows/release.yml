@@ -1,29 +1,19 @@
 name: Release
 
-# Builds, signs, and publishes a tagged release: preflight checks, a
-# five-target build matrix producing one archive per target (both binaries in
-# each archive), macOS signing and notarization in a separate job, a combined
-# SHA256SUMS, cosign keyless signatures, SLSA provenance, and a GitHub
-# Release. The release restores and saves no cache, so every build compiles
-# from the locked sources. The vendored-wasm job rebuilds the vendored
-# contract Wasm files of the tagged commit. It also runs the rebuild script's
-# self-test with Bash 3.2 and BSD tools on macOS.
-# sign-macos, hashes, and publish need it, so Apple signing and notarization, hashing, cosign signatures,
-# provenance, and publication wait for both checks to pass.
-# Signing requires five manifest-listed archives and SHA256SUMS. Before
-# publication, verify-provenance verifies all six bundles without signing
-# credentials.
+# Builds, signs, and publishes a tagged release. It restores and saves no
+# cache, so every build compiles from the locked sources.
+# sign-macos, hashes, and publish need the vendored-wasm job, so signing,
+# provenance, and publication wait until the vendored contract Wasm files of the
+# tagged commit are rebuilt and equal.
+# Before publication, verify-provenance verifies the provenance and all six
+# signature bundles without signing credentials.
 #
-# The per-push CI workflow gates fmt, clippy, tests, and licenses/advisories
-# on every commit that reaches main. The preflight refuses a tag whose commit
+# The preflight refuses a tag whose commit
 # is not an ancestor of origin/main, so a release builds only such a commit.
 # It refuses the tag unless that exact commit has a successful push run on
 # main of ci.yml, coverage.yml, install-surface.yml, vendored-wasm.yml, and
 # changelog.yml; a dispatched ci.yml run can stand in for the ci.yml one.
-# It also checks that the tag matches the workspace version and runs the
-# install-surface check. It runs cargo-deny again because the dependency graph
-# and the advisory database can shift between the last CI run on main and the
-# tag. A tag push runs the workflow file of the tagged commit, so these checks
+# A tag push runs the workflow file of the tagged commit, so these checks
 # bind only tags whose commit carries them. The tag ruleset and environment
 # rules in docs/maintainers/releasing.md bind the rest.
 #
@@ -112,9 +102,9 @@ jobs:
         run: .github/scripts/release-preflight-version-check.sh
 
       - name: Verify workspace.package.repository invariance
-        # The repository field drives the `{ repo }` template variable in
-        # [package.metadata.binstall] on both binary crates. A mismatch would
-        # redirect `cargo binstall` to fetch from the wrong GitHub repository.
+        # The repository field fills `{ repo }` in the binstall metadata of
+        # stellar-agent-cli. A wrong value makes `cargo binstall` fetch from
+        # another GitHub repository.
         run: |
           set -euo pipefail
           EXPECTED="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
@@ -166,9 +156,8 @@ jobs:
         run: python3 .github/scripts/check-install-surface.py
 
       - name: Check cargo-deny
-        # Dependency-graph gate specific to a release cut: cargo-deny runs on
-        # every push to main too, but the dependency graph (and the RustSec
-        # advisory database) can shift between the last CI run and the tag.
+        # Runs again after the push run on main, because the RustSec advisory
+        # database can change before the tag.
         uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-deny@0.19.9
@@ -188,13 +177,6 @@ jobs:
             exit 1
           fi
 
-  # Rebuilds every vendored contract Wasm file of the tagged commit from its
-  # pinned source and compares the bytes. It also runs the rebuild script's
-  # self-test with Bash 3.2 and BSD tools on macOS.
-  # On a tag the called workflow's gate requires both checks to pass.
-  # sign-macos, hashes, and publish need this job, so Apple signing and
-  # notarization, hashing, cosign signing,
-  # provenance, and publication wait for both checks.
   vendored-wasm:
     name: vendored-wasm
     needs: preflight
@@ -235,11 +217,8 @@ jobs:
         shell: bash
         run: echo "RUSTUP_TOOLCHAIN=$RELEASE_TOOLCHAIN" >> "$GITHUB_ENV"
 
-      # stellar-agent-network depends on stellar-ledger, which pulls hidapi;
-      # hidapi links libudev on Linux for HID device enumeration. Only the
-      # native x86_64 build compiles directly on this runner and needs the
-      # host's libudev headers — the aarch64 leg below builds inside the
-      # cross Docker image, which carries its own cross-compiled libudev.
+      # stellar-ledger pulls hidapi, which links libudev on Linux. The aarch64
+      # leg builds in the cross image, which carries its own libudev.
       - name: Install libudev (Linux hidapi)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         timeout-minutes: 5
@@ -255,12 +234,8 @@ jobs:
         with:
           python-version: "3.13"
 
-      # On MSVC the libsodium build script fetches its prebuilt archive over
-      # plain HTTP with no retry, which is flaky from Windows runners. The
-      # sodium setup fetches libsodium-1.0.22-stable-msvc.zip, LATEST.tar.gz,
-      # and their .minisig files over HTTPS with retries and logs the prebuilt
-      # MSVC archive's SHA-256 digest. The build script verifies each archive's
-      # minisign signature against the key embedded in the pinned libsodium-sys-stable.
+      # On MSVC the build script of libsodium-sys-stable reads a prefetched
+      # copy. sodium.sh states why, and how the copy is verified.
       - name: Prefetch libsodium dist (Windows)
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: bash
@@ -556,11 +531,10 @@ jobs:
           path: ${{ runner.temp }}/release-combined
 
       - name: Sign archives and SHA256SUMS with cosign
-        # `--bundle` writes signature, signing certificate, and the Rekor
-        # transparency-log entry into one Sigstore bundle file. Verification
-        # (see docs/verifying-releases.md) needs only the bundle plus the
-        # certificate identity, OIDC issuer, and workflow SHA. It needs no separate
-        # certificate file.
+        # Each bundle holds the signature, the certificate, and the Rekor
+        # entry. docs/verifying-releases.md verifies an archive with its
+        # bundle and the expected certificate identity, issuer, and workflow
+        # commit.
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -616,11 +590,10 @@ jobs:
       actions: read
       id-token: write
       contents: write
-    # The SLSA generator MUST be referenced by a released semantic-version
-    # tag (@vX.Y.Z), never a commit SHA: slsa-verifier resolves the trusted
-    # builder identity from the ref recorded in the provenance, and a hash
-    # pin fails that resolution. This is the one action reference in this
-    # workflow that is intentionally not SHA-pinned.
+    # Pin the SLSA generator by a release tag, never by a commit SHA:
+    # slsa-verifier reads the builder identity from the ref in the provenance
+    # and refuses a SHA. Every other external action in this workflow is
+    # pinned by SHA.
     uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
     with:
       base64-subjects: ${{ needs.hashes.outputs.subjects }}

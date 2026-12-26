@@ -1,11 +1,13 @@
-//! Shared policy value derivation for MPP charge authorization.
+//! The value of an MPP charge for the policy.
 
 use stellar_agent_core::policy::v1::{ActionKind, ValueEffects, ValueLeg};
 
 use crate::SelectedChallenge;
 
-/// Derives the single authoritative value effect used by preview, commit,
-/// policy-window accounting, and audit.
+/// Returns the value that a charge moves.
+///
+/// Policy checks, bookings and audit rows must all use this value, so that they
+/// judge the same payment.
 #[must_use]
 pub fn mpp_value_effects(selected: &SelectedChallenge) -> ValueEffects {
     ValueEffects::single(ValueLeg {

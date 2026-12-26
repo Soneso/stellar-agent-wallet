@@ -1,59 +1,13 @@
-//! `stellar-agent profile rotate-policy-state-key <name>`: rotate the
-//! persisted policy-window-state HMAC key.
+//! `profile rotate-policy-state-key`: replaces the key that authenticates the
+//! spending history of a profile, and signs the history again.
 //!
-//! Generates 32 bytes from `OsRng`, encodes as URL-safe base64 (no padding),
-//! and replaces the keyring entry identified by
-//! `profile.policy_window_state_key_id`.
+//! The history is kept, so the spending limits keep counting what was spent.
 //!
-//! # Impact on the window-state store
-//!
-//! The window-state store file (`<state>/stellar-agent/policy/<profile>.window`)
-//! is HMAC-tagged under this key. [`PersistedWindowStore::rotate_key`] replaces
-//! the key and the tag under one hold of the store's write lock, so the
-//! accumulated `per_period_cap` / `rate_limit` history stays readable. A running
-//! wallet process cannot write the file between the two steps.
-//!
-//! # Tampered state
-//!
-//! A new tag over an unverified body would turn a tampered file into valid
-//! history. The rotation therefore verifies the file under the old key first
-//! and refuses a mismatch without changing the key. No verb recovers such
-//! state; create a profile under a new name. A missing key beside an existing
-//! file also refuses, and so does a stored key that is malformed or unreadable.
-//!
-//! # A failure after the key write
-//!
-//! The command exits `1` and the message names the stored key:
-//!
-//! - The new key is stored and verifies the state. Nothing more is to do.
-//! - The old key is stored. Run the rotation again.
-//! - The state may not verify. Run the rotation once more: it changes nothing
-//!   if the state does not verify. If it refuses, create a profile under a new
-//!   name.
-//!
-//! The audit log gets the row of the key write whenever the new key is or may
-//! be the stored one.
-//!
-//! # Output (JSON envelope)
-//!
-//! On success:
-//!
-//! ```json
-//! {
-//!   "ok": true,
-//!   "data": {
-//!     "profile": "default",
-//!     "rotated": true,
-//!     "key_kind": "hmac_32_bytes"
-//!   },
-//!   "request_id": "..."
-//! }
-//! ```
-//!
-//! # Errors
-//!
-//! Returns exit code `1` when the profile cannot be loaded, the key place is
-//! reserved, or the rotation fails. `rotation_refusal` names the codes.
+//! [`PersistedWindowStore::rotate_key`] does both under one hold of the store's
+//! write lock. It first verifies the history under the old key, because a new
+//! signature over an unverified file would make an edited file valid. A history
+//! that does not verify is refused, and no command recovers it. The operator
+//! creates a profile under a new name.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
@@ -75,7 +29,6 @@ use super::audit_emit::emit_keyring_key_written;
 use super::key_ops::prepare_key_rotation;
 use super::profile_target;
 
-/// Arguments for `stellar-agent profile rotate-policy-state-key`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
@@ -88,36 +41,22 @@ pub(crate) struct RotatePolicyStateKeyArgs {
 }
 
 impl RotatePolicyStateKeyArgs {
-    /// Returns the resolved profile name.
     pub(super) fn profile_name(&self) -> &str {
         profile_target(self.name.as_deref(), self.profile.as_deref())
     }
 }
 
-/// Success payload for the `rotate-policy-state-key` envelope.
 #[derive(Debug, Serialize)]
 struct RotatePolicyStateKeyData {
-    /// Name of the profile whose policy-window-state key was rotated.
     profile: String,
-    /// Always `true` on success.
     rotated: bool,
-    /// Cryptographic primitive kind: `"hmac_32_bytes"` identifies the stored
-    /// bytes as a 32-byte HMAC key (not an ed25519 seed).
     key_kind: &'static str,
 }
 
-/// Runs `stellar-agent profile rotate-policy-state-key <name>`.
-///
-/// Returns `0` on success, `1` on error.
-///
-/// # Panics
-///
-/// Never panics.
 pub(super) fn run(args: &RotatePolicyStateKeyArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store)
 }
 
-/// Runs the rotation with profile loading and keyring initialization supplied.
 fn run_with_dependencies(
     args: &RotatePolicyStateKeyArgs,
     load_profile: impl FnOnce(&str) -> Result<Profile, loader::ProfileLoadError>,
@@ -141,6 +80,8 @@ fn run_with_dependencies(
     };
 
     let rotated = PersistedWindowStore::for_profile(args.profile_name()).rotate_key(&profile);
+    // These failures also stored the new key, or may have stored it. The audit
+    // log records the key write for them as well.
     if matches!(
         rotated,
         Ok(())
@@ -179,19 +120,15 @@ fn run_with_dependencies(
     0
 }
 
-/// What a refusal before the key write says about the key.
 const REFUSED_BEFORE_KEY_WRITE: &str = "rotation refused before changing the key";
 
-/// The error the command reports for a failed rotation.
+/// Maps a failed rotation to the error that the command reports.
 ///
-/// - A key refusal, and a failed key write without a store file, keep their own
-///   code, such as `auth.keyring_platform_error` or
-///   `validation.key_matches_owner_public_key`.
-/// - State that names another network, or no verifiable one, reports the code of
-///   that refusal, and other unverifiable state `submission.record_unavailable`.
-/// - A held lock, a failed tag, every failure after the key write and, when a
-///   store file exists, a failed key write report `internal.unexpected_state`
-///   with a `policy_window_state.*` text.
+/// A refused key and a failed key write without a history file keep their own
+/// code. So does a history whose network differs or is not recorded. Every other
+/// [`RotateKeyError::State`] reports `submission.record_unavailable`.
+///
+/// The remaining failures are internal errors. Their text gives recovery advice.
 fn rotation_refusal(error: RotateKeyError) -> WalletError {
     let detail = match error {
         RotateKeyError::Key(error) | RotateKeyError::KeyWrite(error) => return error,
@@ -219,10 +156,6 @@ fn rotation_refusal(error: RotateKeyError) -> WalletError {
     };
     WalletError::Internal(InternalError::UnexpectedState { detail })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

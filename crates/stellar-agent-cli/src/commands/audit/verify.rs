@@ -1,65 +1,22 @@
-//! `stellar-agent audit verify <log-path>` subcommand.
+//! `audit verify`: checks that nobody changed an audit log. It changes neither the log nor the
+//! outbox. With `--profile` it can create the outbox lock file.
 //!
-//! Walks the hash-chained audit log at `<log-path>` and verifies that the
-//! chain of SHA-256 hashes is intact from the oldest rotated file to the
-//! current active file.
+//! Without `--profile` only the hash chain is checked, from the oldest rotated file to the active
+//! one. The chain has no key, so a person who rewrote the whole file passes.
 //!
-//! # HMAC verification
+//! With `--profile` the command also checks:
 //!
-//! When `--profile <name>` is supplied, the CLI loads that profile's audit
-//! keyring reference and verifies chain-root HMAC sidecars.  Without
-//! `--profile`, the CLI verifies the hash chain only and `hmac_verified`
-//! remains `false`.
+//! - The audit binding. A log path or key that differs from the recorded one refuses with
+//!   `audit.log_binding_changed`.
+//! - The signature over the first entry of every file, and the tag of every entry from the point on
+//!   where the wallet started to write tags.
+//! - The tip anchor, only for the log that the profile configures. Chain and signatures also accept
+//!   an older or shortened copy, and only the anchor in the keyring shows that the end is missing.
+//!   An anchor of another path would report a mismatch without meaning.
+//! - The commitment of the audit outbox, also only for that log.
 //!
-//! # Entry tags
-//!
-//! With `--profile <name>`, the walk also checks the keyed entry tag of every
-//! entry from the log's boundary row on, under a key derived from the
-//! profile's audit key. An entry past that boundary with a missing or wrong
-//! tag exits 1 with `audit.entry_tag_invalid`. `entry_tags_verified` reports
-//! whether tags were in force and checked, and `entry_tags_boundary` names
-//! the newest keyed start the walk found. Without `--profile` no tag is
-//! checked and `entry_tags_verified` is `false`.
-//!
-//! # Tip-anchor verification
-//!
-//! The chain walk and the chain-root signatures verify a PREFIX of the log, so
-//! an older copy of the active file, or a truncated one, passes both.  The
-//! keyring-held tip anchor is what pins the END of the chain.  It is checked
-//! only when `--profile <name>` is supplied AND the positional log path is the
-//! one that profile configures: the anchor names a PATH, and comparing it
-//! against a file it does not describe would report a mismatch that means
-//! nothing.  Every other case reports `anchor.status = "not_checked"` with the
-//! reason, and the hash chain is still fully verified.
-//!
-//! When the path is the profile's and no anchor is stored, the log must show it
-//! was never anchored. An audit binding recorded for the profile, a chain-root
-//! sidecar on the active file, or an `audit_tip_anchored` row in it shows it
-//! was, and the verify exits 1 with `audit.tip_anchor_missing`
-//! (`anchor: missing`). A log with none of these reports the anchor as
-//! `not_checked`.
-//!
-//! # Audit binding
-//!
-//! With `--profile <name>`, the profile's audit binding is read from the
-//! keyring and never written. A binding that names another log path or audit
-//! key, or that does not parse, exits 1 with `audit.log_binding_changed`. An
-//! absent or equal binding proceeds, and a keyring read error fails closed.
-//!
-//! # Output
-//!
-//! With `--output json` (the default): a JSON envelope wrapping
-//! `AuditVerifyResult`.
-//! With `--output table`: one `name: value` line per field of
-//! `AuditVerifyResult`, or the shared error line. A nested field prints as
-//! `anchor.status`, a list element as `per_file.0.path`, and null or an empty
-//! list as `-`.
-//!
-//! # Exit codes
-//!
-//! - 0 on success (chain intact).
-//! - 1 on any integrity violation or I/O error, and when the output cannot be
-//!   written.
+//! If the log of the profile has no anchor, it must also show no sign of an earlier one. Otherwise
+//! the command refuses with `audit.tip_anchor_missing`, because the anchor was deleted.
 
 use crate::common::help;
 use std::path::PathBuf;
@@ -92,7 +49,6 @@ use crate::common::render::{print_error, print_success, render_field_lines};
 #[cfg(unix)]
 use stellar_agent_core::audit_log::outbox::effective_parent;
 
-/// Arguments for the `audit verify` subcommand.
 #[derive(Debug, Args)]
 pub(super) struct VerifyArgs {
     /// File to check. `profile show` prints it as `audit_log_path`.
@@ -107,101 +63,52 @@ pub(super) struct VerifyArgs {
     output: OutputFormat,
 }
 
-/// The payload of `audit verify` on success: `data` of the JSON envelope, and
-/// the fields of the table.
-///
-/// # HMAC verification status
-///
-/// `hmac_verified` reflects the verifier result.  The command has an HMAC key
-/// only with `--profile <name>`.  Without it, the field is `false` and the hash
-/// chain is still fully verified.
-///
-/// # Tip anchor
-///
-/// `anchor` reports whether the keyring-held tip anchor was compared against
-/// the log, and when it was not, why.  See the module rustdoc.
-///
-/// # Audit writer health
-///
-/// `audit_writer_degraded` reflects the session-level health of the audit
-/// writer.  In the CLI context this field is always `false`: health
-/// degradation is a session property of a running MCP server, not a
-/// log-file property.  The field is present so downstream tooling can parse
-/// the field uniformly regardless of whether the output was produced by the
-/// CLI or by an MCP tool that has access to the live health handle.
+/// The payload of a successful check.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 struct AuditVerifyResult {
-    /// Number of entries verified across all files.
     entries_verified: usize,
-    /// Number of log files walked (active + rotated).
+    /// The active file and the rotated ones.
     files_walked: usize,
-    /// Whether the HMAC chain-root signatures were verified.
-    ///
-    /// `true` when `--profile <name>` supplies the audit key and every walked
-    /// file's chain-root sidecar verifies over that file's first entry. It
-    /// covers no later entry: [`Self::entry_tags_verified`] reports the check
-    /// that covers them.
+    /// Whether the signature over the first entry of every file was checked. It says nothing about
+    /// the later entries; see [`Self::entry_tags_verified`].
     hmac_verified: bool,
-    /// Whether the walk checked entry tags under the profile's audit key and
-    /// found them in force: from the boundary row on, every entry carries a
-    /// valid tag. `false` without `--profile`, and on a log whose tags are not
-    /// in force.
+    /// Whether tags are in force and every entry from the boundary row on has a valid one, except
+    /// the entries that a valid quarantine row marks as unverified. `false` without `--profile`,
+    /// and for a log without tags.
     entry_tags_verified: bool,
-    /// The newest `audit_entry_tags_started` or `audit_entry_tags_rekeyed`
-    /// row with a valid tag in the walked chain, as its file basename,
-    /// one-based line, and kind. `null` when the walk checked no tags or a
-    /// prune removed that row.
+    /// The newest row that starts or renews the entry tags. `None` when no tag was checked, or when
+    /// a prune removed that row.
     entry_tags_boundary: Option<EntryTagsBoundary>,
-    /// Per-file verification results in verifier walk order.
     per_file: Vec<FileVerifyResult>,
-    /// Informational verifier warnings that do not make verification fail.
+    /// Findings that do not make the check fail.
     warnings: Vec<VerifyWarning>,
-    /// Whether the audit-writer mutex was poisoned during the current server
-    /// session.  Always `false` in the CLI context, because health is a session
-    /// property of the MCP server.  See module rustdoc for details.
+    /// Always `false` here, because only a running MCP server has this state. The field keeps the
+    /// payload the same for both.
     audit_writer_degraded: bool,
-    /// Whether the keyring-held tip anchor was checked, and if not, why.
     anchor: AuditAnchorStatus,
-    /// Number of operator rows queued in the audit outbox beside the log and
-    /// not yet drained into it: the newline-terminated lines of
-    /// `<log>.outbox`, counted after the commitment check and apart from it.
+    /// The number of operator rows that wait in the audit outbox. Absent when the outbox cannot be
+    /// read for this count, which adds a warning.
     ///
-    /// A queue without owner state commits its rows by count and chain head
-    /// in the keyring until a draining writer appends them; a queue under
-    /// owner state authenticates each row by its tag and commits delivered
-    /// batches. With `--profile` on the profile's own log, verification checks
-    /// the commitment under the outbox lock and fails when committed rows are
-    /// missing or changed, or when the outbox cannot be read or is unusable.
-    /// Under owner state, a dropped tail of queued rows that carry no
-    /// reference, such as halt and resume rows, passes.
-    ///
-    /// The count itself leaves the chain verdict unchanged. A torn or
-    /// unparseable outbox adds a warning. An outbox that cannot be read, for a
-    /// log checked without that commitment, has no count: the field is omitted
-    /// and an `outbox_unreadable` warning names the condition.
+    /// With `--profile` on the log of the profile, the check fails when the outbox is unusable or
+    /// when committed rows are missing or changed. When the outbox has owner state, one gap
+    /// remains: the last waiting rows can be dropped unnoticed when they carry no reference, such
+    /// as halt and resume rows.
     #[serde(skip_serializing_if = "Option::is_none")]
     outbox_pending: Option<usize>,
 }
 
-/// Whether `audit verify` compared the log against its keyring-held tip anchor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 struct AuditAnchorStatus {
-    /// `"verified"` when the anchor was loaded and the walk found the
-    /// anchored entry intact; `"not_checked"` otherwise.
-    ///
-    /// `verified` means the anchored entry is intact at the anchored offset
-    /// and the active file ends at or past it. Entries past the anchor are
-    /// authenticated only when `entry_tags_verified` is `true`.
+    /// `verified` or `not_checked`. `verified` means that the anchored entry is intact at its
+    /// offset. Entries after it are authenticated only when `entry_tags_verified` is `true`.
     status: String,
-    /// Why the anchor was not checked.  `None` when it was.
+    /// Set when `status` is `not_checked`.
     reason: Option<String>,
 }
 
 impl AuditAnchorStatus {
-    /// The anchor was loaded and the walk found the anchored entry intact at
-    /// the anchored offset.
     fn verified() -> Self {
         Self {
             status: "verified".to_owned(),
@@ -209,7 +116,6 @@ impl AuditAnchorStatus {
         }
     }
 
-    /// The anchor was not compared, for the stated reason.
     fn not_checked(reason: impl Into<String>) -> Self {
         Self {
             status: "not_checked".to_owned(),
@@ -218,21 +124,10 @@ impl AuditAnchorStatus {
     }
 }
 
-/// Runs the `audit verify` subcommand.
-///
-/// Verifies the hash chain of the audit log at `args.log_path`. On success it
-/// prints the [`AuditVerifyResult`] in the selected format and returns 0. On
-/// failure it prints the error and returns 1. Output that cannot be written
-/// also gives exit code 1.
-///
-/// # Panics
-///
-/// Never panics.
+/// Runs `audit verify` and returns the exit code.
 pub(super) async fn run(args: &VerifyArgs) -> i32 {
-    // On Unix, verify that the supplied path's parent directory is owned by
-    // the invoking user.  A directory owned by another user could be used to
-    // substitute log files or sidecars.
-    // Windows has no owner UID to compare, so the check does not run there.
+    // Another user who owns the directory could replace the log or its sidecars. Windows has no
+    // owner id to compare.
     #[cfg(unix)]
     if let Err(e) = check_parent_owner(&args.log_path) {
         let wallet_err = stellar_agent_core::WalletError::Internal(
@@ -260,20 +155,12 @@ pub(super) async fn run(args: &VerifyArgs) -> i32 {
     }
 }
 
-/// How `audit verify` failed.
-///
-/// Verifier failures carry their audit wire codes and diagnostic text.
-/// A missing log has a validation category and a remediation message.
-/// Profile and ownership pre-checks carry their own codes.
 #[derive(Debug)]
 enum VerifyFailure {
-    /// A typed error; the envelope takes its code and message.
     Wallet(WalletError),
-    /// A verifier failure carrying its own wire code and diagnostic message.
+    /// A verifier failure, which keeps its own wire code.
     Raw {
-        /// Wire code for the envelope.
         code: &'static str,
-        /// Operator-facing message.
         message: String,
     },
 }
@@ -284,23 +171,16 @@ impl From<WalletError> for VerifyFailure {
     }
 }
 
-/// Resolves the profile inputs, walks the log, and builds the result payload.
-///
-/// Split out of [`run`] so the full path from arguments to payload, including
-/// whether the tip anchor was checked and why, is reachable without capturing
-/// stdout.
+/// [`run`] without the output, for the tests.
 fn verify_to_result(args: &VerifyArgs) -> Result<AuditVerifyResult, VerifyFailure> {
     let inputs = resolve_profile_inputs(args.profile.as_deref(), &args.log_path)?;
     verify_resolved(&args.log_path, inputs)
 }
 
-/// Walks the log at `log_path` against resolved inputs and builds the result
-/// payload.
+/// Checks the log against the resolved inputs.
 ///
-/// An absent anchor for the profile's own log is checked here, after an
-/// unkeyed walk and before the keyed walk: the evidence includes what the
-/// unkeyed walk read from the active file, and a missing anchor takes
-/// precedence over a missing or invalid HMAC sidecar.
+/// A missing anchor is judged first, after a walk without the key. It must take precedence over a
+/// missing or invalid signature.
 fn verify_resolved(
     log_path: &std::path::Path,
     inputs: ResolvedVerifyInputs,
@@ -313,14 +193,10 @@ fn verify_resolved(
         outbox_check,
     } = inputs;
 
-    // Create a fresh health instance: in the CLI context the health latch is
-    // never marked degraded (health is a session property of the MCP server).
-    // Using `verify_log_with_health` ensures the output schema is consistent
-    // with any future MCP-tool caller that has access to a live handle.
+    // Never degraded in the CLI. The shared call needs a handle.
     let health = AuditWriterHealth::new();
     let handle = health.handle();
     if let Some(binding) = missing_anchor_binding {
-        // Anchor evidence takes precedence over a missing or invalid HMAC sidecar.
         let walked = verify_log_with_health(log_path, None, None, &handle)
             .map_err(|err| verify_failure(&err))?;
         check_missing_anchor(log_path, binding, walked.verify_ok.active_tip.as_ref())
@@ -354,15 +230,7 @@ fn verify_resolved(
     })
 }
 
-/// Maps a refused outbox commitment check onto the verify failure model.
-///
-/// A held outbox lock carries `audit.outbox_busy`, and an outbox that cannot
-/// be read carries `audit.io_error`, the verifier's code for a file it cannot
-/// read. Missing or changed committed rows carry `audit.outbox_rows_missing`,
-/// as the writer's refusal does. A commitment the keyring refuses to read
-/// reports the keyring's `auth.*` code; any other commitment read failure
-/// carries `audit.tip_anchor_unavailable`, as an anchor that cannot be read
-/// does.
+/// Maps a refused outbox check to the same codes as the writer and the verifier use.
 fn outbox_commitment_failure(e: &WriterError, profile_name: &str) -> VerifyFailure {
     match e {
         WriterError::OutboxBusy => VerifyFailure::Raw {
@@ -387,13 +255,8 @@ fn outbox_commitment_failure(e: &WriterError, profile_name: &str) -> VerifyFailu
     }
 }
 
-/// Counts the rows queued in the audit outbox beside `log_path`, adding a
-/// warning for a torn, unparseable, or unreadable outbox.
-///
-/// The count is read apart from the locked commitment check, so it describes
-/// the file at the moment it was read. An absent outbox counts zero; an
-/// outbox that cannot be read has no count, `None`. Nothing here changes the
-/// chain verdict.
+/// Counts the waiting rows of the outbox and adds a warning when it is torn or unreadable. The
+/// count is read without the outbox lock, so it can differ from what the commitment check saw.
 fn inspect_outbox_into(
     log_path: &std::path::Path,
     warnings: &mut Vec<VerifyWarning>,
@@ -421,40 +284,25 @@ fn inspect_outbox_into(
     }
 }
 
-/// The outbox commitment `audit verify` checks for the profile's own log.
+/// What the commitment check of the profile's own log needs.
 struct OutboxCommitmentCheck {
-    /// The store holding the commitment: the profile's tip-anchor store.
     store: std::sync::Arc<dyn stellar_agent_core::audit_log::TipAnchorStore>,
-    /// The profile name a refusal names.
     profile_name: String,
 }
 
-/// What `--profile` contributed to this verification.
 struct ResolvedVerifyInputs {
-    /// The outbox commitment check, only for the profile's own log path.
+    /// Only for the log that the profile configures.
     outbox_check: Option<OutboxCommitmentCheck>,
-    /// The profile's audit chain-root HMAC key, when `--profile` was supplied.
     hmac_key: Option<Zeroizing<[u8; 32]>>,
-    /// The keyring-held tip anchor, when it applies to the supplied path and
-    /// has been written.
+    /// Only for the log that the profile configures, when an anchor is stored.
     anchor: Option<TipAnchor>,
-    /// Why the anchor was not checked.  `None` means it was.
+    /// `None` means that the anchor is checked.
     anchor_skip_reason: Option<String>,
-    /// The profile's binding history, when the path is the profile's and no
-    /// anchor is stored for it: the walk must then show the log was never
-    /// anchored.
+    /// Set when the profile's own log has no anchor. The walk must then show that it never had one.
     missing_anchor_binding: Option<BindingHistory>,
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-/// Resolves the audit HMAC key and the tip anchor from `--profile`.
-///
-/// The anchor names a PATH, so it is loaded only when `log_path` is the very
-/// file the profile configures; a path that differs is verified as a plain chain
-/// walk and the reason is reported. An absent anchor is a reason, not a
-/// failure, for a log whose first keyed use has not happened yet; the walk
-/// refuses it for a log that shows it was anchored before.
+/// Reads from the profile what the check needs. Without `profile_name` only the chain is checked.
 fn resolve_profile_inputs(
     profile_name: Option<&str>,
     log_path: &std::path::Path,
@@ -479,17 +327,9 @@ fn resolve_profile_inputs(
     resolve_profile_inputs_with_profile(&profile, profile_name, log_path)
 }
 
-/// The half of [`resolve_profile_inputs`] that works from an already-loaded
-/// profile.
+/// [`resolve_profile_inputs`] for a loaded profile.
 ///
-/// Split out so the path-scope rule and the absent-anchor case are reachable
-/// without a persisted profile file.
-///
-/// The profile's audit binding is read first and never written: a record that
-/// differs or does not parse refuses with `audit.log_binding_changed`, an
-/// absent or equal one proceeds, and a read error fails closed. Whether it was
-/// recorded is kept for an absent anchor, which the walk then checks against
-/// [`check_missing_anchor`].
+/// The binding is read first and never written. A difference refuses, and so does a failed read.
 fn resolve_profile_inputs_with_profile(
     profile: &Profile,
     profile_name: &str,
@@ -541,18 +381,8 @@ fn resolve_profile_inputs_with_profile(
     }
 }
 
-/// Checks that the parent directory of `path` is owned by the invoking user.
-///
-/// Used on Unix to reject audit log paths whose parent directory is owned by
-/// a different UID: such a directory could be used to substitute log files or
+/// Refuses a log whose directory belongs to another user, who could replace the log or its
 /// sidecars.
-///
-/// # Errors
-///
-/// Returns a human-readable error string when:
-/// - The path is a root or empty path.
-/// - The parent directory's metadata cannot be read.
-/// - The parent directory's owner UID does not match the invoking user's UID.
 #[cfg(unix)]
 fn check_parent_owner(path: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt as _;
@@ -563,14 +393,11 @@ fn check_parent_owner(path: &std::path::Path) -> Result<(), String> {
     let meta = std::fs::metadata(parent)
         .map_err(|e| format!("audit.io_error: cannot read parent directory metadata: {e}"))?;
 
-    // Declare `geteuid` via the Rust 2024 `unsafe extern "C" { safe fn ... }`
-    // pattern: the FFI declaration carries the `unsafe extern` qualifier (the
-    // linker contract is unsafe), and `safe fn` asserts the call itself is
-    // sound.
+    // `unsafe extern` covers the declaration of the C function, and `safe fn` states that calling
+    // it is sound.
     //
-    // SAFETY: POSIX-mandated signature; `geteuid()` takes no arguments,
-    // cannot fail, and does not interact with Rust's memory model.  Narrowly
-    // scoped to this function's path-owner check.
+    // SAFETY: POSIX defines this signature. `geteuid()` takes no arguments, cannot fail and touches
+    // no memory of the program.
     #[allow(
         unsafe_code,
         reason = "POSIX geteuid() is infallible; the `safe fn` declaration in the \
@@ -595,8 +422,7 @@ fn check_parent_owner(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Preserves each verifier code and its diagnostic text in the envelope.
-/// A missing log carries the validation message with its remediation.
+/// Keeps the code of the verifier. A missing log gets the validation error that says what to do.
 fn verify_failure(err: &VerifyError) -> VerifyFailure {
     match err {
         VerifyError::LogNotFound => VerifyFailure::Wallet(WalletError::Validation(
@@ -608,8 +434,6 @@ fn verify_failure(err: &VerifyError) -> VerifyFailure {
         },
     }
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

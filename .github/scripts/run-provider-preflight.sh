@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Executes only the current run's checked provider artifact and retains attempts.
+# Executes the prebuilt provider artifact through record_attempt. The
+# metadata must match this run, but it does not prove who built the artifact.
+# The caller must supply the one that the build job of this workflow run made.
 set -u -o pipefail
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
 # shellcheck source=.github/scripts/run-testnet-attempt.sh
@@ -37,7 +39,8 @@ if [[ "stellar-agent-cli/$target" == *"$FILTER"* ]]; then expected=yes; fi
 [ "$selected" = "$expected" ] || refuse
 if [ "$selected" = no ]; then echo 'provider preflight not selected by filter'; exit 0; fi
 [ -x "$PROVIDER_ARTIFACT/provider-preflight" ] || refuse
-# Empty CI bindings mean absent slots; nonempty public-role bindings are retained.
+# An empty CI slot means an absent binding. A nonempty slot stays set, and the
+# harness refuses one that the manifest declares public.
 for role in PRIMARY SECONDARY ORACLE; do
   for kind in SECRET_REF CREDENTIAL; do
     slot="STELLAR_AGENT_ACCEPTANCE_${role}_${kind}"
@@ -70,4 +73,5 @@ if [ "$first" -eq 1 ]; then
   record_attempt stellar-agent-cli '' "$target"
 fi
 echo "provider preflight: $ATTEMPT_STATUSES"
+# A retry is diagnostic: the first status decides the result.
 exit "$first"

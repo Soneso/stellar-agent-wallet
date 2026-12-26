@@ -1,51 +1,28 @@
-//! HTTP router and handlers for the interactive operator-enrollment server.
+//! Routes and handlers of the enrollment servers.
+//!
+//! A loopback ceremony serves:
 //!
 //! | Method | Path | Handler | Auth |
 //! |--------|------|---------|------|
 //! | `GET`  | `/bootstrap/{token}` | [`bootstrap_get`] | one-time token |
+//! | `GET`  | `/static/session-bootstrap.js` | [`session_bootstrap_js_get`] | none |
 //! | `GET`  | `/enroll` | [`enroll_page_get`] | session cookie |
 //! | `GET`  | `/static/operator-enroll.js` | [`operator_enroll_js_get`] | session cookie |
-//! | `GET`  | `/static/session-bootstrap.js` | [`session_bootstrap_js_get`] | none |
 //! | `POST` | `/enroll/challenge` | [`enroll_challenge_post`] | session + CSRF + proof |
 //! | `POST` | `/enroll/credential` | [`enroll_credential_post`] | session + CSRF + proof |
 //!
-//! A signed-origin ceremony mounts no `/bootstrap/{token}` route. Its
-//! `GET /enroll` renders the code form without a session, and it adds two
-//! routes:
+//! A signed-origin ceremony replaces the first two routes, and its `/enroll`
+//! shows the code form without a session:
 //!
 //! | Method | Path | Handler | Auth |
 //! |--------|------|---------|------|
 //! | `GET`  | `/static/operator-enroll-code.js` | [`operator_enroll_code_js_get`] | none |
 //! | `POST` | `/enroll/code` | [`enroll_code_post`] | enrollment code |
 //!
-//! The security-header, body-limit and trace layers are applied at the
-//! router level by [`super::start_operator_enroll_server`] and
-//! [`super::signed_presence_approval_enroll`], with the loopback Host and
-//! Origin layers on loopback only. Session-cookie, CSRF and session-proof checks happen at the top
-//! of each handler (the auth boundary), mirroring `crate::routes`. The
-//! successful bootstrap response is the only response that carries the
-//! session proof.
-//!
-//! # Registration is verified, then staged
-//!
-//! `enroll_credential_post` verifies the posted registration response
-//! against the challenge `enroll_challenge_post` issued (see
-//! `super::registration`) and hands the verified credential to the CLI. It
-//! never writes the credential store: the CLI persists an operator
-//! credential, or exports an approval credential, only after the
-//! operator types the page's confirmation code at the terminal.
-//!
-//! # Error responses are distinguishable, not collapsed
-//!
-//! The WebAuthn bridge's `/approve` and `/register` POST handlers collapse
-//! every failure mode to a generic code. They defend against an adversary
-//! probing a network-reachable, multi-approval surface. This server is
-//! single-operator and single-use for exactly one enrollment. Its session
-//! routes answer only the session that exchanges the bootstrap token or, at
-//! a signed origin, the enrollment code. Distinguishing "wrong label" from
-//! "duplicate credential" from "CSRF mismatch" therefore informs only the
-//! operator driving the ceremony. The code route
-//! of a signed origin answers only whether a code matches.
+//! The POST routes behind the session name the exact error. A registration
+//! error comes only after the session proof passed, so it informs only the page
+//! that opened the session. The code route tells only whether the code matched,
+//! expired or ran out of attempts.
 
 use std::sync::Arc;
 
@@ -80,18 +57,10 @@ use super::templates::{render_code_page, render_enroll_page};
 use super::web;
 use super::{Ceremony, CodePhase, OperatorEnrollState};
 
-/// The fixed nonce this server's per-session CSRF value binds to. Unlike the
-/// approval-inbox server (one CSRF value per pending-approval nonce), every
-/// CSRF-gated POST route of the ceremony (`/enroll/challenge` and
-/// `/enroll/credential`) checks the value of this one nonce.
+/// The one nonce that the CSRF value of both POST routes behind the session is
+/// bound to.
 const ENROLL_NONCE: &str = "operator-enroll";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Router
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Build the router (without the outer middleware stack, which is applied by
-/// [`super::start_operator_enroll_server`]).
 pub(super) fn build_router() -> Router<Arc<OperatorEnrollState>> {
     Router::new()
         .route("/bootstrap/{token}", get(bootstrap_get))
@@ -105,8 +74,6 @@ pub(super) fn build_router() -> Router<Arc<OperatorEnrollState>> {
         .route("/enroll/credential", post(enroll_credential_post))
 }
 
-/// Build the signed-origin router: the code form, its asset and the code
-/// exchange instead of the bootstrap route.
 pub(super) fn build_signed_router() -> Router<Arc<OperatorEnrollState>> {
     Router::new()
         .route("/enroll", get(enroll_page_get))
@@ -120,29 +87,16 @@ pub(super) fn build_signed_router() -> Router<Arc<OperatorEnrollState>> {
         .route("/enroll/credential", post(enroll_credential_post))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Auth boundary helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A bare `404 Not Found` with no body: the uniform auth-boundary posture.
+/// A `404` without a body, for a request without a live session or with an
+/// unknown or spent bootstrap token.
 ///
-/// Absent / malformed / mismatched session, and an already-consumed or
-/// unrecognised bootstrap token, collapse to this so no route reveals that a
-/// session concept even exists.
+/// One answer for all of them does not tell a prober that a session exists.
 fn not_found() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GET /bootstrap/{token}
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `GET /bootstrap/{token}`: one-time exchange of the bootstrap token for a
-/// session.
-///
-/// The success response sets the session cookie and returns the bootstrap
-/// page, which carries the session proof and navigates to `/enroll` once the
-/// proof is stored. This is the only response that ever carries the proof.
+/// Exchanges the bootstrap token for a session; the answer is the page that
+/// stores the session proof.
 async fn bootstrap_get(
     State(state): State<Arc<OperatorEnrollState>>,
     Path(token): Path<String>,
@@ -169,16 +123,7 @@ async fn bootstrap_get(
     resp
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GET /static/session-bootstrap.js
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `GET /static/session-bootstrap.js`: the bootstrap page's script, the same
-/// bytes the approval inbox serves.
-///
-/// Served without a session: the bootstrap page loads it in the same
-/// navigation that sets the cookie, and the bytes are fixed and carry no
-/// secret.
+/// Served without a session: the bytes are fixed and carry no secret.
 async fn session_bootstrap_js_get() -> Response {
     (
         StatusCode::OK,
@@ -191,13 +136,9 @@ async fn session_bootstrap_js_get() -> Response {
         .into_response()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GET /enroll
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `GET /enroll`: the interactive enrollment page.
+/// Serves the enrollment page.
 ///
-/// Without a session a signed-origin ceremony renders the code form; a
+/// Without a session a signed-origin ceremony serves the code form, and a
 /// loopback ceremony answers `404`.
 async fn enroll_page_get(
     State(state): State<Arc<OperatorEnrollState>>,
@@ -234,13 +175,7 @@ async fn enroll_page_get(
     .into_response()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GET /static/operator-enroll-code.js
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `GET /static/operator-enroll-code.js`: the code form's script, served
-/// without a session at a signed origin only. Its bytes are fixed and carry
-/// no secret.
+/// Served without a session: the bytes are fixed and carry no secret.
 async fn operator_enroll_code_js_get() -> Response {
     (
         StatusCode::OK,
@@ -253,27 +188,20 @@ async fn operator_enroll_code_js_get() -> Response {
         .into_response()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// POST /enroll/code
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Wire payload for `POST /enroll/code`. `Debug` is not derived, so the code
-/// cannot reach a log line.
+/// The type has no `Debug`, so the code cannot reach a log line.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EnrollCodeRequest {
     code: String,
 }
 
-/// `POST /enroll/code`: exchanges the terminal's enrollment code for the
-/// session, at a signed origin only.
+/// Exchanges the enrollment code from the terminal for a session.
 ///
-/// Every post counts as one attempt, a malformed body included. A match
-/// spends the code, sets the session cookie and returns the proof page that
-/// the loopback bootstrap returns, which lands on `/enroll`. Any other code,
-/// or the spent one, answers `403` `code_invalid` without cookie or proof.
-/// The sixth attempt after five wrong codes answers `403` `code_exhausted`
-/// and ends the ceremony; an expired code answers `410` `code_expired`.
+/// A match spends the code and answers the page that stores the session proof. A
+/// wrong, spent or malformed code answers `403` `code_invalid`. A malformed body
+/// counts as a wrong code, so it uses up an attempt too. The attempt after five
+/// wrong codes answers `403` `code_exhausted` and ends the ceremony. An expired
+/// code answers `410` `code_expired`.
 async fn enroll_code_post(State(state): State<Arc<OperatorEnrollState>>, body: Bytes) -> Response {
     let Some(signed) = state.signed.as_ref() else {
         return not_found();
@@ -321,11 +249,6 @@ async fn enroll_code_post(State(state): State<Arc<OperatorEnrollState>>, body: B
     resp
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GET /static/operator-enroll.js
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `GET /static/operator-enroll.js`: the ceremony browser glue.
 async fn operator_enroll_js_get(
     State(state): State<Arc<OperatorEnrollState>>,
     headers: HeaderMap,
@@ -344,28 +267,18 @@ async fn operator_enroll_js_get(
         .into_response()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Shared POST helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A `403 Forbidden` `csrf_invalid` JSON body.
 fn csrf_invalid() -> Response {
     json_response(StatusCode::FORBIDDEN, &json!({"error": "csrf_invalid"}))
 }
 
-/// A `400 Bad Request` JSON body carrying `code` as the distinguishing
-/// error string.
 fn bad_request(code: &'static str) -> Response {
     json_response(StatusCode::BAD_REQUEST, &json!({"error": code}))
 }
 
-/// A `409 Conflict` JSON body carrying `code` as the distinguishing error
-/// string.
 fn conflict(code: &'static str) -> Response {
     json_response(StatusCode::CONFLICT, &json!({"error": code}))
 }
 
-/// A `500 Internal Server Error` generic JSON body.
 fn internal_error() -> Response {
     json_response(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -382,9 +295,10 @@ fn json_response(status: StatusCode, body: &serde_json::Value) -> Response {
         .into_response()
 }
 
-/// Locks the ceremony state, recovering a poisoned guard: every mutation
-/// under it is a whole-value replacement, so a panic mid-section cannot
-/// leave it half-written.
+/// Locks the ceremony and recovers a poisoned guard.
+///
+/// Each change under the lock replaces a whole value, so a panic cannot leave one
+/// half-written.
 fn lock_ceremony(state: &OperatorEnrollState) -> std::sync::MutexGuard<'_, Ceremony> {
     match state.ceremony.lock() {
         Ok(g) => g,
@@ -392,11 +306,11 @@ fn lock_ceremony(state: &OperatorEnrollState) -> std::sync::MutexGuard<'_, Cerem
     }
 }
 
-/// The auth boundary of both POST routes, in order: the session cookie
-/// (`404` on failure), the CSRF header bound to [`ENROLL_NONCE`] (`403`
-/// `csrf_invalid`), and the session proof (`403` `session_proof_invalid`).
-/// A request that passes all three records session activity, and the
-/// session clock's reading is returned for the handler's checks.
+/// Authorizes both POST routes behind the session and records the activity.
+///
+/// It checks the session cookie (`404`), then the CSRF value (`403`
+/// `csrf_invalid`), then the session proof (`403` `session_proof_invalid`). It
+/// returns the time of the session clock, which the challenge expiry uses.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return axum Response for the auth-boundary rejection"
@@ -424,23 +338,17 @@ fn authorize_post(
     Ok(now)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// POST /enroll/challenge
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `POST /enroll/challenge`: the ceremony's registration challenge and the
-/// options the page registers with.
+/// Returns the registration challenge and the options that the page registers
+/// with.
 ///
-/// Passes [`authorize_post`] first. Returns the outstanding challenge while
-/// it is unexpired, so a concurrent or repeated request never replaces it,
-/// and issues a fresh one otherwise. Once a registration was accepted the
-/// ceremony is over: `409` `already_completed`. The body never carries the
-/// session proof.
+/// An unexpired challenge is returned again, so a repeated request does not
+/// invalidate the one that the authenticator is signing. After an accepted
+/// registration the answer is `409` `already_completed`.
 async fn enroll_challenge_post(
     State(state): State<Arc<OperatorEnrollState>>,
     headers: HeaderMap,
-    // The page posts `{}`. The body carries nothing the route uses, and is
-    // read so the connection never closes with request bytes unread.
+    // The page posts `{}`. The body is read so that the connection never closes
+    // with unread request bytes.
     _body: Bytes,
 ) -> Response {
     let now = match authorize_post(&state, &headers) {
@@ -474,37 +382,30 @@ async fn enroll_challenge_post(
     json_response(StatusCode::OK, &body)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// POST /enroll/credential
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `true` iff `b64url` decodes to a base64url credential id within
-/// [`CREDENTIAL_ID_MIN_BYTES`]..=[`CREDENTIAL_ID_MAX_BYTES`] raw bytes.
 fn credential_id_shape_is_valid(b64url: &str) -> bool {
     URL_SAFE_NO_PAD
         .decode(b64url)
         .is_ok_and(|b| (CREDENTIAL_ID_MIN_BYTES..=CREDENTIAL_ID_MAX_BYTES).contains(&b.len()))
 }
 
-/// `true` iff `b64` decodes to exactly [`PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN`]
-/// raw bytes with a leading `0x04` uncompressed-SEC1-P-256 marker.
+/// Whether `b64` decodes to a key of the right length with the marker `0x04` of
+/// an uncompressed SEC1 key.
 fn public_key_shape_is_valid(b64: &str) -> bool {
     URL_SAFE_NO_PAD
         .decode(b64)
         .is_ok_and(|b| b.len() == PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN && b.first() == Some(&0x04))
 }
 
-/// Verifies `payload` against the ceremony's outstanding challenge and
-/// returns the verified registration with the challenge it answers.
+/// Verifies `payload` against the outstanding challenge and returns both.
 ///
 /// # Errors
 ///
-/// - [`OperatorRegistrationError::AlreadyCompleted`] once a registration was
-///   accepted.
-/// - [`OperatorRegistrationError::Invalid`] when no challenge is outstanding
-///   or verification fails; the challenge stays.
-/// - [`OperatorRegistrationError::Expired`] when the challenge expired; it
-///   is dropped, so the next `POST /enroll/challenge` issues a fresh one.
+/// - [`OperatorRegistrationError::AlreadyCompleted`]: a registration was accepted
+///   before.
+/// - [`OperatorRegistrationError::Invalid`]: no challenge is outstanding or the
+///   verification failed. The challenge stays, so the page can try again.
+/// - [`OperatorRegistrationError::Expired`]: the challenge expired and is
+///   dropped, so the next request gets a new one.
 fn verify_against_ceremony(
     ceremony: &mut Ceremony,
     payload: &EnrollCredentialRequest,
@@ -529,43 +430,30 @@ fn verify_against_ceremony(
     }
 }
 
-/// `POST /enroll/credential`: verify the registration response, stage the
-/// credential, and hand it to the CLI for terminal confirmation.
+/// Verifies the registration response and stages the credential for the
+/// confirmation at the terminal.
 ///
-/// # Checks, in order
+/// The checks run in this order:
 ///
-/// 1. [`authorize_post`]: session, CSRF, proof, then activity. The body is
-///    parsed only after it, so an unauthenticated request learns nothing
-///    from its body's shape.
-/// 2. A body that is not exactly the [`EnrollCredentialRequest`] fields
-///    answers `400` `registration_invalid`; shape checks answer
-///    `credential_id_invalid`, `public_key_invalid` and `label_invalid`
-///    (`400`). A label is invalid when it holds a control character
-///    anywhere, or when, trimmed, it is empty or longer than 64 bytes (see
-///    [`normalized_label`]).
-/// 3. Under the ceremony lock: a ceremony that already accepted a
-///    registration answers `409` `already_completed`; one with no
-///    outstanding challenge answers `400` `registration_invalid`.
-/// 4. [`verify_operator_registration`]: an expired challenge answers `400`
-///    `registration_expired` and is dropped, so the page asks for a fresh
-///    one; any other failure answers `400` `registration_invalid` and keeps
-///    the challenge.
-/// 5. For an operator credential, a credential ID the store already holds
-///    answers `409` `duplicate_credential_id`. The read takes no store lock,
-///    and [`super::ConfirmedOperatorEnrollment::persist`] refuses a duplicate
-///    again under the store's write lock. An approval credential ceremony has no
-///    store; the owner-signed policy parser refuses a duplicate ID.
+/// 1. [`authorize_post`]. The body is parsed only after it, so an unauthenticated
+///    request learns nothing about its body.
+/// 2. The fields, with `400` `registration_invalid`, `credential_id_invalid`,
+///    `public_key_invalid` or `label_invalid`.
+/// 3. The ceremony: `409` `already_completed` after an accepted registration,
+///    `400` `registration_invalid` without a challenge.
+/// 4. The response: `400` `registration_expired` for an expired challenge, `400`
+///    `registration_invalid` for any other failure.
+/// 5. For an operator credential, the store: `409` `duplicate_credential_id` for
+///    an ID that it holds. This read takes no store lock, so
+///    [`super::ConfirmedOperatorEnrollment::persist`] checks again under the lock. A
+///    duplicate approval credential is refused by the policy parser.
 ///
-/// # Single-use enforcement
-///
-/// A response that passes every check consumes the challenge and the
-/// completion latch in the same critical section, so of two concurrent
-/// valid posts exactly one is staged and the other sees
-/// `already_completed`. A refusal at steps 1 to 5 consumes neither, except
-/// that an expired challenge is dropped (step 4). When the CLI has stopped
-/// waiting, the challenge and the latch are already consumed and the post
-/// answers `409` `already_completed`. The answer is `200`
-/// `{"status":"awaiting_confirmation"}`; the store is untouched.
+/// None of these refusals changes the ceremony, except that an expired
+/// challenge is dropped. A response that passes consumes the challenge and the
+/// completion latch under one lock, so of two concurrent valid posts exactly
+/// one is staged. The other answers `already_completed`. A post that passes
+/// after the terminal stopped waiting consumes both too and gets the same
+/// answer.
 async fn enroll_credential_post(
     State(state): State<Arc<OperatorEnrollState>>,
     headers: HeaderMap,
@@ -621,8 +509,7 @@ async fn enroll_credential_post(
     };
     drop(ceremony);
     if completion.send(staged).is_err() {
-        // The handle stopped waiting: the ceremony window closed before this
-        // registration arrived.
+        // The terminal stopped waiting before this registration arrived.
         return conflict("already_completed");
     }
     json_response(StatusCode::OK, &json!({"status": "awaiting_confirmation"}))

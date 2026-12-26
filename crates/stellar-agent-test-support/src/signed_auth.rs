@@ -1,11 +1,11 @@
-//! Verification of the authorization entries a smart-account flow signs.
+//! Verification of the authorization entries that a smart-account flow signs.
 //!
-//! Available when the `test-helpers` or the `testnet-helpers` cargo feature
-//! is enabled.
+//! The payloads are computed here from the fields of CAP-71, not with the
+//! wallet's own code, so a wrong payload in the wallet fails the test.
 //!
-//! The payload is computed from the fields CAP-0071-02 lists, without the
-//! wallet's own preimage builder, so a flow that signs another form, another
-//! address or another invocation fails here.
+//! A signature is checked against the fields of its own entry. The caller still
+//! has to assert that the returned entry has the intended invocation and
+//! expiration.
 
 #![allow(
     clippy::expect_used,
@@ -22,13 +22,14 @@ use stellar_xdr::{
     TransactionEnvelope, Uint256, WriteXdr,
 };
 
-/// The signature payload of an `AddressV2` entry: SHA-256 of the envelope
-/// type 10 `HashIdPreimage` over the network, the credential fields and the
-/// invocation.
+/// Returns the hash that an `AddressV2` entry signs, of envelope type 10.
+///
+/// Unlike the payload of `Address` credentials, it covers the address. A signature
+/// for one account is therefore invalid for another one with the same key.
 ///
 /// # Panics
 ///
-/// Panics if the preimage cannot be XDR-encoded.
+/// Panics if a value cannot be encoded.
 #[must_use]
 pub fn address_v2_payload(
     network_passphrase: &str,
@@ -47,12 +48,14 @@ pub fn address_v2_payload(
     Sha256::digest(preimage.to_xdr(Limits::none()).expect("preimage XDR")).into()
 }
 
-/// The digest the signers of a smart account sign: SHA-256 of the signature
-/// `payload` followed by the XDR of the `context_rule_ids` vector.
+/// Returns the hash that the signers of a smart account sign.
+///
+/// It covers the `payload` of the entry and the rules under which the signers
+/// act, so nobody can swap the rules afterward.
 ///
 /// # Panics
 ///
-/// Panics if `context_rule_ids` cannot be XDR-encoded.
+/// Panics if `context_rule_ids` cannot be encoded.
 #[must_use]
 pub fn rule_bound_digest(payload: [u8; 32], context_rule_ids: &ScVal) -> [u8; 32] {
     Sha256::new()
@@ -66,18 +69,19 @@ pub fn rule_bound_digest(payload: [u8; 32], context_rule_ids: &ScVal) -> [u8; 32
         .into()
 }
 
-/// Asserts that `entry` carries `AddressV2` credentials signed once by each of
-/// the Ed25519 public keys `signer_keys` and by no other key, and returns the
-/// credentials. The order of `signer_keys` does not matter.
+/// Asserts that `entry` holds one Ed25519 signature for each key listed in
+/// `signer_keys` and no other, and returns its credentials.
 ///
-/// An account's signatures cover [`address_v2_payload`]. A smart account's
-/// cover the [`rule_bound_digest`] of that payload and the `context_rule_ids`
-/// in its `AuthPayload`.
+/// An account signs [`address_v2_payload`], and the signers of a smart account
+/// sign its [`rule_bound_digest`]. A WebAuthn signature fails here.
+///
+/// The kind of a smart-account signer (`Delegated` or `External`) and its verifier
+/// contract are not checked. A test of either has to assert it separately.
 ///
 /// # Panics
 ///
-/// Panics on another credential form, a signature value of another shape,
-/// other signers than `signer_keys`, or a signature that does not verify.
+/// Panics on credentials other than `AddressV2`, on an unexpected form or set of
+/// signatures, and on an invalid signature.
 pub fn verified_address_v2<'a>(
     entry: &'a SorobanAuthorizationEntry,
     network_passphrase: &str,
@@ -122,15 +126,17 @@ pub fn verified_address_v2<'a>(
     credentials
 }
 
-/// Asserts that exactly one authorization entry of `envelope` names
-/// `smart_account` and that `signer_keys` signed it, and returns that entry.
-/// Every other entry must name the account of one of `signer_keys` and carry
-/// the signature of that key. [`verified_address_v2`] checks each entry.
+/// Asserts that `signer_keys` signed the one entry of `smart_account` in
+/// `envelope`, and returns that entry.
+///
+/// Every other entry has to belong to the account of one of `signer_keys` and
+/// carry its signature. A signer without an entry of its own is accepted.
 ///
 /// # Panics
 ///
-/// Panics if `envelope` is not a v1 envelope with one contract invocation, or
-/// if one of the assertions fails.
+/// Panics if `envelope` is not a v1 envelope with one `InvokeHostFunction`
+/// operation, if an entry belongs to someone else, or as [`verified_address_v2`]
+/// does.
 pub fn verified_smart_account_entry<'a>(
     envelope: &'a TransactionEnvelope,
     smart_account: &ScAddress,
@@ -171,7 +177,6 @@ pub fn verified_smart_account_entry<'a>(
     own.expect("the smart account's entry")
 }
 
-/// The `(public_key, signature)` pairs of an account's signature value.
 fn account_signatures(value: &ScVal) -> Vec<(&[u8], &[u8])> {
     let ScVal::Vec(Some(signatures)) = value else {
         panic!("a signature vector: {value:?}")
@@ -188,7 +193,6 @@ fn account_signatures(value: &ScVal) -> Vec<(&[u8], &[u8])> {
         .collect()
 }
 
-/// The Ed25519 key of a `Delegated` or an `External` signer map key.
 fn signer_key(value: &ScVal) -> &[u8] {
     let ScVal::Vec(Some(parts)) = value else {
         panic!("a signer key vector: {value:?}")

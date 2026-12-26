@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the written release body and enforce GitHub's byte limit.
+# Build the written release body and enforce the limit of 125000 bytes that
+# this script sets.
 set -euo pipefail
 if [ "$#" -ne 2 ]; then
   echo 'usage: notes.sh VERSION OUT' >&2

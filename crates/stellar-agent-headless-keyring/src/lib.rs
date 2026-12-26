@@ -77,6 +77,9 @@ pub enum HeadlessKeyringInitError {
 /// Returns the value of [`BACKEND_ENV_VAR`], or `None` when it is unset and the
 /// platform keyring applies.
 ///
+/// Only the environment selects the store, because `profile init` opens it before
+/// a profile exists.
+///
 /// The name is not checked here; [`init_headless_store`] does that.
 ///
 /// # Errors

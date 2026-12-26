@@ -1,4 +1,4 @@
-//! Duplicate-safe, depth-bounded JSON helpers.
+//! Reads and writes JSON from the payee without room for a second meaning.
 
 use std::collections::BTreeMap;
 
@@ -10,8 +10,8 @@ use crate::{
     limits::MAX_JSON_DEPTH,
 };
 
-/// Caps initial `Vec` preallocation from an untrusted `SeqAccess::size_hint`
-/// so a crafted hint cannot trigger a large allocation before elements arrive.
+/// Most elements for which memory is reserved before they arrive. The limit keeps
+/// a crafted length hint from causing a large allocation.
 const MAX_SEQ_PREALLOC: usize = 256;
 
 struct StrictValueSeed {
@@ -112,12 +112,16 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
     }
 }
 
-/// Parses one JSON value while rejecting duplicate object members, excessive
-/// nesting, invalid UTF-8, and trailing data.
+/// Parses one JSON value and refuses duplicate members, nesting deeper than
+/// [`MAX_JSON_DEPTH`] and trailing data.
+///
+/// Two parsers can read a duplicate member differently. The wallet would then
+/// check another value than the one that the payee uses.
 ///
 /// # Errors
 ///
-/// Returns `mpp.challenge_invalid` for malformed input.
+/// Returns `mpp.challenge_invalid` for every refused input, also when it is not a
+/// challenge.
 pub fn parse_strict_json(input: &[u8]) -> Result<Value, MppError> {
     let mut deserializer = serde_json::Deserializer::from_slice(input);
     let value = StrictValueSeed { depth: 1 }
@@ -131,11 +135,14 @@ pub fn parse_strict_json(input: &[u8]) -> Result<Value, MppError> {
     Ok(value)
 }
 
-/// Encodes a JSON value using RFC 8785 JSON Canonicalization Scheme.
+/// Encodes a JSON value in the canonical form of RFC 8785.
+///
+/// The canonical form writes numbers as doubles, so two different large integers
+/// can have the same bytes.
 ///
 /// # Errors
 ///
-/// Returns a redacted protocol error if the value cannot be serialized.
+/// Returns `mpp.challenge_invalid` when the value cannot be encoded.
 pub fn canonical_json(value: &Value) -> Result<Vec<u8>, MppError> {
     serde_json_canonicalizer::to_vec(value).map_err(|_error| {
         MppError::new(

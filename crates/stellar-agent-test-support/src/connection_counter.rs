@@ -1,11 +1,8 @@
-//! A loopback TCP listener that counts the connections it accepts.
+//! A loopback listener that counts TCP connections, for a test that a client
+//! made no contact with an `https://` endpoint.
 //!
-//! A plaintext HTTP mock cannot observe contact through an `https://` URL. A
-//! TLS client's handshake never forms an HTTP request, so the mock records
-//! nothing whether or not the client connected. [`ConnectionCounter`]
-//! observes contact at the TCP level instead. Every accepted connection
-//! counts, whatever protocol the client speaks, and each one is closed at once
-//! so the client fails fast.
+//! An HTTP mock cannot show this. A TLS handshake is no HTTP request, so the mock
+//! records nothing even when the client did connect.
 
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -14,81 +11,47 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// How long the accept worker, and a count waiting on its probe, wait between
-/// polls of the listener.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-/// How long [`ConnectionCounter::accepted`] waits for its own probe
-/// connection to reach the accept queue.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A TCP listener on `127.0.0.1:0` that accepts, counts, and closes every
-/// connection.
+/// A listener on `127.0.0.1` that counts each connection and closes it at once.
 ///
-/// A background worker accepts connections as they arrive and closes each
-/// one, so a client that connects fails at once.
-/// [`ConnectionCounter::accepted`] counts every connection a client completed
-/// before the call, including one the kernel has not yet queued for accept.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_test_support::ConnectionCounter;
-///
-/// let counter = ConnectionCounter::start().expect("loopback listener");
-/// assert!(counter.https_uri().starts_with("https://127.0.0.1:"));
-/// assert_eq!(counter.accepted().expect("connection count"), 0);
-///
-/// drop(std::net::TcpStream::connect(counter.https_uri().trim_start_matches("https://")));
-/// assert_eq!(counter.accepted().expect("connection count"), 1);
-/// ```
+/// The client fails fast, whatever protocol it speaks. The listener closes when
+/// the counter drops.
 pub struct ConnectionCounter {
     address: SocketAddr,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
 }
 
-/// State shared by the counter and its accept worker.
 struct Shared {
     listener: TcpListener,
-    /// The number of client connections accepted so far. Every accept
-    /// happens under this lock, so each connection is counted once, by
-    /// whichever side accepted it, and a probe connection is never taken by
-    /// the worker.
+    /// The clients counted so far. Every accept holds this lock, so the worker
+    /// never takes the probe of a count that is under way.
     accepted: Mutex<usize>,
     shutdown: AtomicBool,
 }
 
-/// What one non-blocking accept observed.
 enum Accept {
-    /// A connection from `peer`, closed on return.
     Connection(SocketAddr),
-    /// A client aborted or reset its connection before the accept
-    /// (`ConnectionAborted` or `ConnectionReset`); it still made contact.
+    /// The client gave up before the accept, but it did make contact.
     Aborted,
-    /// No completed connection is queued.
     Empty,
 }
 
-/// The queue of completed connections a count accepts from.
-///
-/// The listener is the only production source. The unit tests script the
-/// queue. A scripted connection can complete before the count begins and
-/// reach the queue only after it, and a scripted accept can fail with a given
-/// error kind.
+/// The queue of connections to accept. The unit tests replace the listener by a
+/// scripted queue, to deliver a connection late or fail an accept.
 trait AcceptSource {
-    /// Holds the probe connection open while the count waits for it.
+    /// Keeps the probe open while it lives.
     type Probe;
 
-    /// Opens a probe connection to the listener and returns it with the
-    /// address the listener sees it from.
+    /// Returns the probe and the address that the listener sees it from.
     fn open_probe(&self) -> std::io::Result<(Self::Probe, SocketAddr)>;
 
-    /// Takes one completed connection off the queue, closing it at once, and
-    /// returns the peer address.
+    /// Accepts one connection, closes it, and returns the address of the client.
     fn accept_raw(&self) -> std::io::Result<SocketAddr>;
 
-    /// Accepts one queued connection and classifies the outcome.
     fn accept_one(&self) -> std::io::Result<Accept> {
         loop {
             match self.accept_raw() {
@@ -119,21 +82,14 @@ impl AcceptSource for TcpListener {
     }
 
     fn accept_raw(&self) -> std::io::Result<SocketAddr> {
-        // Dropping the stream closes the connection.
         self.accept().map(|(_stream, peer)| peer)
     }
 }
 
-/// Adds to `accepted` every connection queued ahead of a probe connection of
-/// its own, and returns the new total.
+/// Counts every connection that is queued ahead of a probe of its own.
 ///
-/// The connections already queued are accepted first, so the probe never
-/// connects into a backlog that only the locked-out worker would drain. A
-/// client's `connect` can return before the listening side has queued the
-/// connection, so draining the queue alone can miss it. The probe is opened
-/// after every such client connection completed, and the queue is first in,
-/// first out, so once the probe arrives every earlier connection has been
-/// accepted. The probe itself is not counted.
+/// The queue is emptied before the probe connects. The worker is locked out in
+/// that time, so a full queue would block the probe.
 fn count_through_probe<S: AcceptSource>(
     source: &S,
     accepted: &mut usize,
@@ -163,7 +119,6 @@ impl Shared {
         self.accepted.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Accepts and counts every queued connection.
     fn drain(&self) {
         let mut accepted = self.lock();
         while let Ok(Accept::Connection(_) | Accept::Aborted) = self.listener.accept_one() {
@@ -173,12 +128,11 @@ impl Shared {
 }
 
 impl ConnectionCounter {
-    /// Binds a listener on `127.0.0.1:0` and starts the accept worker.
+    /// Starts to listen on a free port of `127.0.0.1`.
     ///
     /// # Errors
     ///
-    /// Returns the I/O error when the loopback listener cannot be bound or set
-    /// non-blocking, or when the worker thread cannot be spawned.
+    /// Returns an error when the listener or its worker thread cannot be set up.
     pub fn start() -> std::io::Result<Self> {
         let mut counter = Self::bind()?;
         let worker_state = Arc::clone(&counter.shared);
@@ -194,8 +148,6 @@ impl ConnectionCounter {
         Ok(counter)
     }
 
-    /// Binds the non-blocking listener on `127.0.0.1:0`, with no accept
-    /// worker.
     fn bind() -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
@@ -211,28 +163,25 @@ impl ConnectionCounter {
         })
     }
 
-    /// The listener as an `https://` URL: `https://127.0.0.1:<port>`.
+    /// The address of the listener as `https://127.0.0.1:<port>`.
     #[must_use]
     pub fn https_uri(&self) -> String {
         format!("https://{}", self.address)
     }
 
-    /// The number of client connections accepted so far.
+    /// Returns how many connections clients have made since the start.
     ///
-    /// A client's `connect` can return before the listening side has queued
-    /// the connection for accept, so the count cannot be read directly. The
-    /// call accepts the connections already queued, then opens a probe
-    /// connection of its own and accepts until the probe arrives. Loopback
-    /// delivers segments in order and the accept queue is first in, first
-    /// out, so every connection a client completed before the call is
-    /// accepted, and counted, ahead of the probe. The probe itself is not
-    /// counted.
+    /// Every connection that was complete before this call is included. A client's
+    /// `connect` can return before the listener has queued the connection.
+    /// Therefore the call opens a probe connection of its own and counts what
+    /// arrives ahead of it. The probe itself is not counted.
     ///
     /// # Errors
     ///
-    /// Returns the I/O error when the probe cannot connect or the listener
-    /// fails, and an error of kind [`ErrorKind::TimedOut`] when the probe does
-    /// not arrive within ten seconds.
+    /// Returns an error when the probe or the listener fails, and
+    /// [`ErrorKind::TimedOut`] when the probe does not arrive within ten seconds.
+    /// Use no count of this counter after an error: a late probe can then count as
+    /// a client.
     pub fn accepted(&self) -> std::io::Result<usize> {
         let mut accepted = self.shared.lock();
         count_through_probe(&self.shared.listener, &mut accepted)
@@ -243,7 +192,7 @@ impl Drop for ConnectionCounter {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
-            // A worker that panicked has nothing left to release.
+            // A panic of the worker leaves nothing to release.
             let _ = worker.join();
         }
     }
@@ -265,14 +214,9 @@ mod tests {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50_002));
     const PROBE: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50_003));
 
-    /// A scripted accept queue.
-    ///
-    /// `queued` holds the accept outcomes waiting when the count begins.
-    /// `late` holds outcomes that reach the queue only once the probe opens,
-    /// ahead of the probe, as a kernel that queues loopback connections
-    /// asynchronously can deliver them. Opening the probe while `queued`
-    /// still holds an entry fails: the script requires the count to drain
-    /// what is queued before it probes.
+    /// `queued` waits when the count begins. `late` arrives when the probe opens,
+    /// ahead of it. Opening the probe while `queued` holds an entry fails, because
+    /// a count has to empty the queue first.
     struct ScriptedQueue {
         queued: RefCell<VecDeque<std::io::Result<SocketAddr>>>,
         late: RefCell<Vec<std::io::Result<SocketAddr>>>,
@@ -313,9 +257,6 @@ mod tests {
         }
     }
 
-    /// A connection that reaches the queue only after the count began is
-    /// still counted: the count waits for its probe, and the probe is queued
-    /// behind the connection.
     #[test]
     fn the_count_includes_a_connection_queued_after_it_began() {
         let source = ScriptedQueue::new(vec![], vec![Ok(CLIENT)]);
@@ -331,7 +272,6 @@ mod tests {
         );
     }
 
-    /// The connections already queued are counted before the probe opens.
     #[test]
     fn the_count_drains_the_queue_before_it_probes() {
         let source = ScriptedQueue::new(vec![Ok(CLIENT), Ok(SECOND_CLIENT)], vec![]);
@@ -342,9 +282,7 @@ mod tests {
         );
     }
 
-    /// An accept that fails because the client aborted or reset its
-    /// connection counts as contact, before and after the probe opens; an
-    /// interrupted accept is retried and counts nothing.
+    /// An interrupted accept says nothing about a client, so it does not count.
     #[test]
     fn an_aborted_or_reset_connection_counts_as_contact() {
         let source = ScriptedQueue::new(
@@ -373,8 +311,6 @@ mod tests {
         );
     }
 
-    /// A connection dropped right after `connect` returns is counted by the
-    /// next call, however far the listening side has got with it.
     #[test]
     fn counts_each_tcp_connection() {
         let counter = ConnectionCounter::start().expect("loopback listener");
@@ -384,8 +320,7 @@ mod tests {
         }
     }
 
-    /// Without a worker, the call's own accept loop is the only acceptor, so
-    /// a connection made right before each call reaches the count through it.
+    /// Without a worker, only the call itself can accept the connection.
     #[test]
     fn counts_a_connection_its_own_call_accepts() {
         let counter = ConnectionCounter::bind().expect("loopback listener");
@@ -396,11 +331,10 @@ mod tests {
         }
     }
 
-    /// Every connection a client completed before the call is counted,
-    /// however far the listening side has got with queueing each one.
     #[test]
     fn counts_every_connection_completed_before_the_call() {
-        // 64 clients and the probe fit std's listen backlog of 128 on Linux, macOS, and Windows.
+        // All clients wait in the backlog of the listener at the same time, so it
+        // has to hold them.
         const CLIENTS: usize = 64;
         let counter = ConnectionCounter::bind().expect("loopback listener");
         let clients: Vec<TcpStream> = (0..CLIENTS)
@@ -419,8 +353,6 @@ mod tests {
         );
     }
 
-    /// The worker closes an accepted connection, so a client reading from it
-    /// sees the close.
     #[test]
     fn closes_each_accepted_connection() {
         let counter = ConnectionCounter::start().expect("loopback listener");
@@ -429,8 +361,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(10)))
             .expect("read timeout");
         let mut buffer = [0_u8; 1];
-        // End of stream or a reset both mean the counter closed it; a read
-        // timeout means it left the connection open.
+        // A timeout means that the connection stayed open.
         let closed = match stream.read(&mut buffer) {
             Ok(read) => read == 0,
             Err(error) => !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),

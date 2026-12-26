@@ -44,13 +44,8 @@ proptest.workspace = true
 rand_core.workspace = true
 reqwest.workspace = true
 serial_test.workspace = true
-# test-helpers exposes HeldFileLock::try_clone_file to the store lock test.
 stellar-agent-core = { workspace = true, features = ["test-helpers"] }
-# test-helpers exposes PersistedWindowStore::at_path to the sponsored acceptance test.
 stellar-agent-network = { workspace = true, features = ["test-helpers"] }
-# State tests use the in-memory keyring; reconciliation tests serve mocked
-# Stellar RPC answers through its wiremock responders and build the server's
-# envelope from a credential with test-helpers.
 stellar-agent-test-support = { path = "../stellar-agent-test-support", features = ["test-helpers"] }
 tokio.workspace = true
 wiremock = { workspace = true }

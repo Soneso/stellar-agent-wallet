@@ -1,12 +1,4 @@
-//! Channel-account pool CLI subcommand group.
-//!
-//! Provides:
-//! - `pool init --size N [--profile P]`: build and submit the CAP-33
-//!   sponsored-reserve sandwich for N channels.
-//! - `pool list [--profile P]`: list channels with their on-chain sequence.
-//! - `pool status [--profile P]`: utilisation: free/in-flight/total.
-//!
-//! Every command prints JSON by default and a table with `--output table`.
+//! `stellar-agent pool`: manages the channel accounts of a profile.
 
 mod init;
 mod list;
@@ -25,15 +17,12 @@ use crate::common::render::{
     escape_for_terminal, exit_code_after_output, write_envelope, write_table_error_line,
 };
 
-/// `stellar-agent pool ...` command group.
 #[derive(Debug, Args)]
 pub(crate) struct PoolArgs {
-    /// Pool subcommand.
     #[command(subcommand)]
     command: PoolSubcommand,
 }
 
-/// Pool subcommands.
 #[derive(Debug, Subcommand)]
 enum PoolSubcommand {
     /// Create the extra accounts that send transactions in parallel.
@@ -52,12 +41,7 @@ enum PoolSubcommand {
     Status(status::PoolStatusArgs),
 }
 
-/// Dispatches the pool command group.
-///
-/// # Exit codes
-///
-/// - `0` on success.
-/// - `1` on any error.
+/// Runs the selected subcommand and returns the exit code.
 pub(crate) async fn run(args: &PoolArgs) -> i32 {
     match &args.command {
         PoolSubcommand::Init(init_args) => init::run(init_args).await,
@@ -66,17 +50,14 @@ pub(crate) async fn run(args: &PoolArgs) -> i32 {
     }
 }
 
-/// Wraps a pool failure as `internal.unexpected_state` with its text.
 fn pool_err_to_wallet_err(error: &PoolError) -> WalletError {
     WalletError::Internal(InternalError::UnexpectedState {
         detail: error.to_string(),
     })
 }
 
-/// Writes an error envelope in the selected format and returns exit code 1.
-///
-/// The table line shows control characters of the message as escapes, unlike
-/// [`crate::common::render::print_error`], which removes them.
+/// Writes an error and returns exit code 1. A table shows control characters as escapes, while
+/// [`crate::common::render::print_error`] removes them.
 fn print_error(out: &mut dyn Write, envelope: &Envelope<()>, format: OutputFormat) -> i32 {
     match (format, &envelope.error) {
         (OutputFormat::Table, Some(err)) => exit_code_after_output(
@@ -88,14 +69,6 @@ fn print_error(out: &mut dyn Write, envelope: &Envelope<()>, format: OutputForma
 }
 
 impl PoolArgs {
-    /// The profile name this invocation operates on, as the selected subcommand
-    /// resolves it.
-    ///
-    /// `None` means the subcommand supplied no name, so
-    /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
-    /// subcommand itself performs. The startup advisory consumes this so it scans
-    /// the audit log of the profile the command uses.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.command {
             PoolSubcommand::Init(a) => a.profile.as_deref(),

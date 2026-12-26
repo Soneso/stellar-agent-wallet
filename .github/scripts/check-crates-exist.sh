@@ -20,13 +20,10 @@
 # confirmed, and 2 for a usage error or an unreadable or empty workspace
 # list.
 #
-# --warn, the only option, comes first. It adds one GitHub Actions warning
-# annotation per crate that does not pass, and the script then exits 0. The
-# release preflight runs in this mode. A member with workspace dependencies
-# requires them at the release version, and those versions reach crates.io
-# only through the publish run. The first upload of such a member is
-# therefore possible only after the tag, when the publish run halts at it, so
-# the preflight cannot require it before the tag.
+# --warn comes first. It adds one GitHub Actions warning annotation per crate
+# that does not pass, and the script then exits 0. The release preflight runs in
+# this mode: a new member can need workspace dependencies at the release
+# version, which reach crates.io only through the publish run after the tag.
 set -euo pipefail
 
 CRATES_IO_API="https://crates.io/api/v1/crates"

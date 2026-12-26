@@ -1,4 +1,7 @@
-//! Strict Payment receipt parsing.
+//! Reads the receipt that a payee returns.
+//!
+//! A receipt is the payee's claim, which the host passes on. It does not prove a
+//! payment; [`crate::reconcile`] checks the ledger.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -31,10 +34,10 @@ pub enum ReceiptInput {
     },
 }
 
-/// Validated Stellar receipt and its correlation digest.
+/// A receipt that passed the checks of [`parse_receipt`].
 ///
-/// Only [`parse_receipt`] builds one. It does not implement `Deserialize`,
-/// which would skip the checks and leave the digest empty:
+/// No other function builds one. It does not implement `Deserialize`, which
+/// would skip the checks and leave the digest empty:
 ///
 /// ```compile_fail,E0277
 /// use stellar_agent_mpp::PaymentReceipt;
@@ -58,33 +61,31 @@ pub struct PaymentReceipt {
 }
 
 impl PaymentReceipt {
-    /// Returns the lowercase Stellar transaction hash.
+    /// Returns the full transaction hash. Do not log it.
     #[must_use]
     pub fn reference(&self) -> &str {
         &self.reference
     }
 
-    /// Returns the RFC 3339 receipt timestamp.
+    /// Returns the RFC 3339 time of the receipt.
     #[must_use]
     pub fn timestamp(&self) -> &str {
         &self.timestamp
     }
 
-    /// Returns the validated receipt status. The wire contract admits only
-    /// `"success"`; this accessor exists so audit rows record the validated
-    /// value rather than a literal.
+    /// Returns the status, which is always `success`.
     #[must_use]
     pub fn status(&self) -> &str {
         &self.status
     }
 
-    /// Returns the optional challenge correlation identifier.
+    /// Returns the identifier of the challenge, if the receipt names one.
     #[must_use]
     pub fn challenge_id(&self) -> Option<&str> {
         self.challenge_id.as_deref()
     }
 
-    /// Returns the canonical receipt SHA-256 digest.
+    /// Returns the SHA-256 of the canonical JSON of the whole receipt.
     #[must_use]
     pub const fn digest(&self) -> &[u8; 32] {
         &self.digest
@@ -125,12 +126,15 @@ struct ReceiptWire {
     extensions: BTreeMap<String, Value>,
 }
 
-/// Parses and validates an HTTP or native MCP Stellar receipt.
+/// Reads a receipt and checks its format.
+///
+/// It does not compare the receipt with an authorization;
+/// [`crate::MppAuthorizationStore::record_receipt`] does.
 ///
 /// # Errors
 ///
-/// Returns `mpp.receipt_invalid` or `mpp.input_too_large` for malformed or
-/// oversized receipt data.
+/// Returns `mpp.input_too_large` when the decoded receipt is larger than
+/// [`MAX_RECEIPT_BYTES`], and `mpp.receipt_invalid` for any other fault.
 pub fn parse_receipt(input: &ReceiptInput) -> Result<PaymentReceipt, MppError> {
     let value = match input {
         ReceiptInput::Http { value } => {

@@ -1,124 +1,28 @@
-//! `stellar-agent claim` builds, signs and submits a classic claim.
+//! `stellar-agent claim`: claims a claimable balance.
 //!
-//! Standard testnet also accepts `--build-only` for unsigned XDR, `--sign-only`
-//! for signed XDR and `--submit-only` for submission and polling.
-//! Protected testnet refuses these staged modes at entry
-//! with `profile.protected_writes_unavailable`.
+//! The claim runs through the workflow that [`crate::commands::pay`]
+//! describes, with its stages, protected route and endpoint rule. This module
+//! adds the claim's own parts.
 //!
-//! # Output
+//! # Guards
 //!
-//! One JSON envelope on stdout (`--output json`, the default). The build
-//! stage's typed preview is rendered once, as a nested `preview` object. It
-//! sits in `data.preview` on success. It sits in `error.details.preview` when
-//! a later step fails: a claim guard, the fee resolution, the policy gate, the
-//! audit pre-flight, signing, or submission. `--sign-only` and `--submit-only`
-//! build no preview. `--output table` prints the preview line before the
-//! result or error line.
+//! A full run and `--build-only` check in this order after the policy: the
+//! source is a claimant, the predicate holds, the trustline can take the
+//! amount, the fee is within the cap, and the source can pay the fee. XLM and an
+//! asset that the source issues need no trustline. The claimed amount is
+//! credited, so the source needs a balance for the fee only.
 //!
-//! # Claim guards
+//! # Preview
 //!
-//! After policy, full and build modes enforce the claim guards in order:
-//! claimant membership (`claim.not_claimant`), predicate satisfaction
-//! (`claim.predicate_not_satisfied`), non-native trustline state
-//! (`claim.trustline_*`), fee cap and native-XLM fee affordability
-//! (`ledger.insufficient_balance`). Claiming credits the account, so the
-//! affordability check covers only the transaction fee, not the claimed amount.
+//! The output is one answer. It carries the preview once that was built from the
+//! balance entry, also when a later step refuses. A supplied envelope has none,
+//! and the answer of a replayed operation leaves it out.
 //!
-//! # Protected profiles
+//! # Order before the signature
 //!
-//! On a protected profile only the full pipeline runs: `--build-only`,
-//! `--sign-only` and `--submit-only` refuse before the write context, the
-//! keyring and any request; the profile and the selection variable are read
-//! earlier. Mainnet refuses with `network.mainnet_write_forbidden`, and testnet
-//! with mainnet protections with `profile.protected_writes_unavailable`.
-//! A build without the `mainnet-write` feature refuses every mainnet run with
-//! `network.mainnet_write_forbidden`. Checked execution requires
-//! `--business-id` and uses the stored profile of an explicit `--profile`
-//! selection, a verified signed policy with a `[protections]` or `[mainnet]`
-//! table and its enablement, the enrolled signer, and the independent witness
-//! the effective witness rule requires. A retry with the same id resumes an
-//! operation that can still go on, or returns its stored state. Under `allow`
-//! the run signs with policy authority and no passkey ceremony. An
-//! `approval_above` escalation or a `require_approval` rule runs the passkey
-//! ceremony, which records consent from an approval credential in the signed
-//! policy. The seed is read and the Ledger opened only after the wallet claims
-//! the authorization, and the submit layer checks the endpoint and passphrase
-//! again.
-//!
-//! # Endpoint identity
-//!
-//! A stage that reads from the endpoint builds one client and asks the
-//! endpoint which network it serves before its first read. Every later read
-//! and the send use that same client. The full pipeline and `--build-only`
-//! check after the balance id and the source parse, before the entry read.
-//! `--submit-only` checks before the reservation reconcile. `--sign-only`
-//! checks before the account read of an envelope it can decode, and makes no
-//! request for an envelope it cannot decode. A refusal there carries no
-//! preview. The submit layer checks the sending client again before the send.
-//!
-//! # Signer model
-//!
-//! Signing follows the `pay` model: `--secret-env VAR` (the shared
-//! mlock-protected software signing ceremony via
-//! `resolve_software_signer_from_env`) or `--sign-with-ledger` (hardware
-//! signer; no seed ever in process memory). The public key derived from the
-//! signer is compared against `--source` before any signing. A protected
-//! profile refuses `--secret-env` before identity preflight, and signs with
-//! the enrolled seed in the keyring when no signer flag is given.
-//!
-//! # Operator policy evaluation
-//!
-//! The profile is resolved (and, when it carries `policy.engine = "v1"`, the
-//! platform keyring store is initialised) before any RPC call, in every
-//! stage. In the full pipeline and `--build-only`, the claim is evaluated
-//! after preview and envelope construction, before the claim guards.
-//! `--sign-only` and `--submit-only` also evaluate policy. They decode the
-//! supplied envelope through
-//! [`stellar_agent_core::envelope_decode::decode_claim_envelope`] (built on
-//! the same authoritative decoder the MCP `stellar_claim_commit` path uses)
-//! and evaluate it before signing or broadcasting. An
-//! envelope the decoder cannot classify into a sized shape follows the
-//! opaque-signing posture (`policy.deny.unsizable_value_effect` under a
-//! matched value rule, unless the rule sets `allow_opaque_signing = true`).
-//! Every stage evaluates against the operator-signed `PolicyEngineV1` (V1
-//! profiles) or the permissive `NoopPolicyEngine` (`Noop` profiles), mirroring
-//! the `stellar_claim` / `stellar_claim_commit` MCP tools' dispatch gates.
-//! When NO profile was named and no persisted `default.toml` file exists, an
-//! in-memory `Noop`-engine testnet profile is synthesized (tagged
-//! [`crate::common::profile_access::ProfileOrigin::Synthesized`]) so the
-//! command keeps working without an authored profile file. A profile the
-//! operator NAMED (through `--profile` or `STELLAR_AGENT_PROFILE`) but never
-//! authored is refused instead.
-//!
-//! # Fee cap and cross-check witness
-//!
-//! Full and build modes cap the fee before checking affordability. Decoded
-//! staged claims cap the supplied fee. Opaque transactions skip both the fee
-//! cap and witness; the network minimums hold for them too. Full claims
-//! compare the source, complete balance entry and any issued trustline.
-//! Decoded staged claims compare the source. A protected full claim checks
-//! audit readiness before the witness. Ordinary signing and submission check
-//! it afterward. The recorder is ready before full signing and carries the
-//! witness into the pending row. Build-only needs neither a witness nor an
-//! audit writer.
-//!
-//! # Audit pre-flight (fail-closed for a persisted profile; fail-open for the
-//! synthesized zero-config profile)
-//!
-//! Every stage that touches a signing key (`--sign-only`, the full pipeline)
-//! or submits a transaction (`--submit-only`, the full pipeline) resolves the
-//! audit writer via
-//! [`stellar_agent_network::audit_acquisition::for_origin`]
-//! BEFORE that signing/submission. For a persisted `<name>.toml` profile this
-//! fails closed with `audit.chain_key_unavailable` if the profile's audit
-//! chain-root HMAC key is not acquirable. `stellar-agent profile init` creates
-//! the key.
-//! For the synthesized zero-config profile the pre-flight stays fail-open
-//! (warn-only, no refusal), so an unauthored profile never blocks signing on a
-//! key-rotation step the operator never opted into. `--build-only` is exempt:
-//! it neither signs nor submits. Where a writer was acquired, the submission
-//! recorder reuses it (not re-acquired) for the `value_action_pending` row it
-//! writes before the send.
+//! A full run on standard testnet prepares its submission record before it
+//! signs. A policy that changed meanwhile, or a receipt store that does not
+//! open, therefore refuses while no signed envelope exists.
 
 use std::io::Write;
 
@@ -149,74 +53,59 @@ use stellar_agent_network::cross_check::{CrossCheckOutcome, CrossCheckView};
 use stellar_agent_network::payment::{Claim, Mode, Request};
 use stellar_agent_network::policy_state::OperationView;
 use stellar_agent_network::{NetworkContext, init_platform_keyring_store};
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
 
-/// Leading base64 characters of `envelope_xdr` shown in `--output table` for
-/// non-submitted claim stages (matches the `pay` table preview width).
+/// Matches the width of the `pay` table.
 const ENVELOPE_XDR_PREVIEW_CHARS: usize = 32;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ClaimResult: the structured success payload
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Structured payload returned in the JSON envelope on a successful claim.
 #[non_exhaustive]
 #[derive(Debug, Clone, serde::Serialize)]
 struct ClaimResult {
-    /// Base64-encoded (signed or unsigned) `TransactionEnvelope` XDR.
+    /// Base64 `TransactionEnvelope` XDR: unsigned for `--build-only`, signed
+    /// otherwise.
     envelope_xdr: String,
 
-    /// Transaction hash (64-character hex), present after submission.
+    /// Transaction hash (64 hex characters). Absent for `--build-only` and
+    /// `--sign-only`.
     #[serde(skip_serializing_if = "Option::is_none")]
     tx_hash: Option<String>,
 
-    /// Ledger sequence number, present after confirmation.
+    /// Ledger that the primary endpoint reported. Absent for `--build-only`
+    /// and `--sign-only`.
     #[serde(skip_serializing_if = "Option::is_none")]
     ledger: Option<u32>,
 
-    /// The stage that produced this result.
     stage: String,
 
-    /// Canonical 72-hex balance id being claimed.
-    ///
-    /// Present for the build and full-pipeline stages; absent for the
-    /// sign-only and submit-only stages, which use a supplied envelope.
+    /// Canonical balance id (72 hex characters). Absent for a supplied
+    /// envelope.
     #[serde(skip_serializing_if = "Option::is_none")]
     balance_id_hex72: Option<String>,
 
-    /// Outcome of the cross-check witness a signing or submitting stage
-    /// obtained before it signed or sent.
+    /// Outcome of the witness obtained before the signature or the send.
     ///
-    /// Absent for `--build-only`, which neither signs nor sends.
+    /// Absent for `--build-only`, and for a supplied envelope that cannot be
+    /// decoded.
     #[serde(skip_serializing_if = "Option::is_none")]
     cross_check: Option<CrossCheckView>,
 
-    /// The business id the run named. Absent when the run named none.
     #[serde(skip_serializing_if = "Option::is_none")]
     business_id: Option<String>,
 }
 
-/// What a stage reports: its result and the preview it computed, if any.
-///
-/// Rendered once, by [`render_claim_outcome`].
+/// What a run reports. A replay carries no preview, also when one was built.
 struct ClaimOutcome {
     preview: Option<ClaimPreview>,
     result: ClaimEnd,
 }
 
-/// How a run ends: with its stage's result, or with the stored state of the
-/// operation its business id names.
+/// How a run ends. A replay is the stored state of the operation that the
+/// business id names: the run signed and sent nothing.
 enum ClaimEnd {
-    /// The stage's result.
     Stage(Result<ClaimResult, Envelope<()>>),
-    /// The operation needs no further work.
     Replay(Box<OperationView>),
 }
 
 impl ClaimOutcome {
-    /// A failure before any preview was computed.
     fn failed(envelope: Envelope<()>) -> Self {
         Self {
             preview: None,
@@ -224,7 +113,6 @@ impl ClaimOutcome {
         }
     }
 
-    /// A successful stage.
     fn succeeded(preview: Option<ClaimPreview>, result: ClaimResult) -> Self {
         Self {
             preview,
@@ -232,7 +120,6 @@ impl ClaimOutcome {
         }
     }
 
-    /// The stored state of the operation the run's business id names.
     fn replayed(view: OperationView) -> Self {
         Self {
             preview: None,
@@ -241,15 +128,6 @@ impl ClaimOutcome {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ClaimArgs
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Arguments for the `claim` subcommand.
-///
-/// Stage flags (`--build-only`, `--sign-only`, `--submit-only`) and signer
-/// flags (`--secret-env`, `--sign-with-ledger`) are each mutually exclusive via
-/// an `ArgGroup`.
 #[non_exhaustive]
 #[derive(Debug, Args)]
 #[command(
@@ -307,20 +185,7 @@ pub(crate) struct ClaimArgs {
     pub business_id: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// run: main dispatch
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Runs the `claim` subcommand.
-///
-/// Dispatches to the appropriate stage (build, sign, submit, or the default
-/// full pipeline) and renders the result per `args.output`.
-///
-/// Returns an exit code: `0` on success, `1` on any error.
-///
-/// # Panics
-///
-/// Never panics.
+/// Returns the exit code: `0` on success, `1` on any error.
 pub(crate) async fn run(args: &ClaimArgs) -> i32 {
     run_with_dependencies(
         args,
@@ -331,27 +196,6 @@ pub(crate) async fn run(args: &ClaimArgs) -> i32 {
     .await
 }
 
-/// Testable core of [`run`] with the profile loader, the platform-keyring
-/// initializer, and the output writer injected.
-///
-/// Production callers use [`run`], which supplies the real profile loader,
-/// [`init_platform_keyring_store`], and stdout. Tests substitute an in-memory
-/// profile and a spy initializer, and read what the command writes from an
-/// in-memory writer. They assert the keyring store is registered before the
-/// V1 policy gate's owner-key read without touching the OS keychain.
-///
-/// Writes exactly one rendered outcome to `out`: [`claim_outcome`] renders
-/// nothing, and [`render_claim_outcome`] writes its result once.
-///
-/// # The injected closure LOADS ONLY
-///
-/// `load_profile` performs the load and nothing else. Whether a `NotFound`
-/// may be replaced by the synthesized zero-config profile is decided by
-/// [`load_profile_or_synthesize_testnet_with`], which [`claim_outcome`]
-/// calls once, at entry, with the resolved name. Every stage receives the
-/// loaded profile. The refusal for a named-but-missing profile therefore runs
-/// on the injected path exactly as it does in production. A check placed
-/// inside the closure would be bypassed by every test that supplies its own.
 async fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &ClaimArgs,
     load_profile: LoadProfile,
@@ -366,8 +210,6 @@ where
     render_claim_outcome(out, args.output, outcome)
 }
 
-/// Resolves the profile, then checks mode and build, resolves endpoint flags
-/// and the network context, and checks write halt admission before the stage.
 async fn claim_outcome<LoadProfile, InitKeyring>(
     args: &ClaimArgs,
     load_profile: LoadProfile,
@@ -387,8 +229,8 @@ where
     claim_outcome_loaded(args, &resolved, &profile, origin, init_keyring).await
 }
 
-/// Checks mode and build on the loaded chain, resolves endpoint flags and the
-/// network context, then checks write halt admission before stage dispatch.
+/// Refuses what needs neither endpoint nor marker first: a stage on a
+/// protected profile, then a mainnet write in a build without `mainnet-write`.
 async fn claim_outcome_loaded<InitKeyring>(
     args: &ClaimArgs,
     resolved: &ResolvedProfileName,
@@ -418,17 +260,14 @@ where
         Ok(context) => context,
         Err(e) => return ClaimOutcome::failed(Envelope::<()>::err(&e)),
     };
-    // Standard testnet build-only keeps its halt exemption after endpoint validation.
+    // A build signs and sends nothing, so a halted profile may still build.
     if !args.build_only
         && let Err(e) =
             stellar_agent_core::profile::halt::ensure_write_admitted(profile, &resolved.name)
     {
         return ClaimOutcome::failed(Envelope::<()>::err(&e));
     }
-    // The resolved name and the input that supplied it are logged together:
-    // a report of a run signing against the wrong profile is diagnosable only
-    // if the log says which name was used and where it came from. Mirrors the
-    // MCP server's startup line.
+    // The source of the name tells why a run used an unexpected profile.
     tracing::debug!(
         profile = %resolved.name,
         profile_source = resolved.source.as_str(),
@@ -453,6 +292,8 @@ impl ClaimArgs {
         }
     }
 
+    /// `display` receives the preview as soon as it is built, so a later
+    /// refusal can still show it.
     fn claim<'a>(&'a self, display: &'a std::cell::Cell<Option<ClaimPreview>>) -> Claim<'a> {
         Claim {
             mode: Mode::from_flags(
@@ -493,6 +334,8 @@ impl ClaimArgs {
     }
 }
 
+/// The caller owes the checks that
+/// [`stellar_agent_network::payment::PaymentSession::run`] names.
 async fn run_admitted(
     args: &ClaimArgs,
     resolved: &ResolvedProfileName,
@@ -539,16 +382,8 @@ async fn run_admitted(
     }
 }
 
-/// Parses the balance id and validates the source G-strkey: the claim
-/// arguments that need no request.
-///
-/// A stage runs this before it builds its client, so an invalid argument
-/// refuses on its own code whatever the endpoint URL holds.
-///
-/// # Errors
-///
-/// Returns the balance-id parse refusal, or `validation.address_invalid`
-/// when the source is not a G-strkey.
+/// Checks the arguments that need no request, so a wrong one is refused with
+/// its own code before the endpoint is contacted.
 fn claim_inputs(args: &ClaimArgs) -> Result<BalanceId, ClaimError> {
     let id = BalanceId::parse(&args.balance_id)?;
     stellar_strkey::ed25519::PublicKey::from_string(&args.source)
@@ -556,19 +391,14 @@ fn claim_inputs(args: &ClaimArgs) -> Result<BalanceId, ClaimError> {
     Ok(id)
 }
 
-/// Builds an error envelope from a [`ClaimError`], preserving its stable
-/// `claim.*` / delegated wire code and its (secret-free) display message.
 fn claim_error_envelope(err: &ClaimError) -> Envelope<()> {
     Envelope::<()>::err_raw(err.code(), err.to_string())
 }
 
-/// Writes `outcome` to `out` per `format` and returns the exit code.
+/// Writes the outcome once and returns the exit code.
 ///
-/// JSON output is one envelope: the success data carries the preview at
-/// `data.preview`, a failure after the preview carries it at
-/// `error.details.preview`. Table output prints the preview line before the
-/// result or error line. Output that cannot be written or flushed exits `1`
-/// with the failure on stderr, whatever the outcome.
+/// Output that cannot be written or flushed exits `1` with the failure on
+/// stderr, also after a submitted claim.
 fn render_claim_outcome(out: &mut dyn Write, format: OutputFormat, outcome: ClaimOutcome) -> i32 {
     let ClaimOutcome { preview, result } = outcome;
     let result = match result {
@@ -599,7 +429,6 @@ fn render_claim_outcome(out: &mut dyn Write, format: OutputFormat, outcome: Clai
     }
 }
 
-/// The typed preview as the nested `preview` object of the output envelope.
 fn claim_preview_view(preview: &ClaimPreview) -> serde_json::Value {
     serde_json::json!({
         "balance_id_hex72": &preview.balance_id_hex72,
@@ -616,13 +445,6 @@ fn claim_preview_view(preview: &ClaimPreview) -> serde_json::Value {
     })
 }
 
-/// Writes the table form of `result`, after the preview line when a preview
-/// was computed, and flushes it.
-///
-/// # Errors
-///
-/// Returns the I/O error when a line cannot be written or the output cannot
-/// be flushed.
 fn render_claim_table(
     out: &mut dyn Write,
     preview: Option<&ClaimPreview>,
@@ -684,10 +506,6 @@ fn render_claim_table(
     }
     out.flush()
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 pub(crate) mod tests {

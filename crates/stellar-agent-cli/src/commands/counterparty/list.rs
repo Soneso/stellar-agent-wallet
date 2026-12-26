@@ -1,21 +1,5 @@
-//! `stellar-agent counterparty list [--profile <name>]`: list live cached
-//! `stellar.toml` bindings for the named profile.
-//!
-//! Instantiates a [`StellarTomlResolver`](stellar_agent_network::StellarTomlResolver) for the profile's cache directory,
-//! calls `CounterpartyResolver::list_cached`, and emits a structured JSON
-//! envelope. Expired entries are skipped.
-//!
-//! # Errors
-//!
-//! Returns exit code `1` when the profile cannot be loaded, the cache
-//! directory cannot be determined or enumerated, or the keyring store cannot
-//! open (its `auth.*` code). It also returns `1` when the profile names a cache
-//! key that belongs to a policy pin, the owner or the installation, and when the
-//! cache key is the owner public key. A missing or unreadable key yields a
-//! successful empty list.
-//!
-//! Provides the CLI list surface for the counterparty cache, backing the
-//! counterparty allowlist policy.
+//! `counterparty list`: shows the cached `stellar.toml` bindings that are still
+//! valid.
 
 use std::path::PathBuf;
 
@@ -32,7 +16,6 @@ use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::{render, resolve_profile_name};
 
-/// Arguments for `stellar-agent counterparty list`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct ListArgs {
@@ -45,35 +28,27 @@ pub(super) struct ListArgs {
     pub(super) profile: Option<String>,
 }
 
-/// A single cached binding entry in the list response.
 #[derive(Debug, Serialize)]
 struct CachedEntryView {
-    /// Strict-ASCII home domain (e.g. `"circle.com"`).
     home_domain: String,
-    /// RFC 3339 UTC timestamp when the binding was established.
     fetched_at: String,
-    /// RFC 3339 UTC timestamp when the binding expires.
     expires_at: String,
 }
 
-/// Success payload for the `counterparty list` envelope.
 #[derive(Debug, Serialize)]
 struct ListData {
-    /// Profile name whose cache was listed.
     profile: String,
-    /// Verified cache entries, in arbitrary order.
+    /// In the order of the directory, which is arbitrary.
     entries: Vec<CachedEntryView>,
 }
 
-/// Builds the OS-conventional counterparty cache directory for a profile.
-///
-/// Path: `<canonical_data_root>/counterparty/<profile>` (see
-/// [`stellar_agent_core::profile::schema::default_counterparty_cache_dir`]).
+/// Resolves the counterparty cache directory of a profile through
+/// [`stellar_agent_core::profile::schema::default_counterparty_cache_dir`].
 ///
 /// # Errors
 ///
-/// The loader's validation error when `profile_name` is not safe as a path
-/// component or the state directory cannot be determined.
+/// Returns a validation error when `profile_name` is no safe path component or
+/// the state directory cannot be determined. Nothing is created.
 pub(in crate::commands) fn counterparty_cache_dir(
     profile_name: &str,
 ) -> Result<PathBuf, WalletError> {
@@ -81,21 +56,19 @@ pub(in crate::commands) fn counterparty_cache_dir(
         .map_err(|error| WalletError::Validation(error.to_validation_error()))
 }
 
-/// Runs `stellar-agent counterparty list [--profile <name>]`.
+/// Runs the subcommand.
 ///
-/// Returns `0` on success (including empty cache), `1` on error.
+/// An empty list does not prove that nothing is cached. The list is also empty
+/// when the cache key is missing or the keyring cannot read it. Expired and
+/// altered files are left out without an error.
 ///
-/// # Panics
-///
-/// Never panics.
+/// Exit code `1` covers a refused profile, a keyring store that does not open,
+/// and a cache directory that cannot be enumerated. It also covers a cache key
+/// that is the owner public key or has a reserved coordinate.
 pub(super) async fn run(args: &ListArgs) -> i32 {
-    // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
 
-    // ── Step 1: load profile (fails fast on nonexistent profile).
-    // Reconciled: a profile file whose owner-key coordinate names a
-    // different profile is refused rather than used under this name.
     let profile = match load_profile_reconciled(&resolved_profile) {
         Ok(p) => p,
         Err(e) => {
@@ -105,7 +78,6 @@ pub(super) async fn run(args: &ListArgs) -> i32 {
         }
     };
 
-    // ── Step 2: determine the cache directory.
     let cache_dir = match counterparty_cache_dir(&profile_name) {
         Ok(d) => d,
         Err(e) => {
@@ -114,16 +86,14 @@ pub(super) async fn run(args: &ListArgs) -> i32 {
         }
     };
 
-    // ── Step 3: refuse a reserved key place. The listing below checks it too,
-    // but the keyring store opens before that.
+    // The listing checks this too, but only after the keyring has opened.
     if let Err(e) = refuse_reserved_cache_key(&profile.counterparty_cache_key_id) {
         render::render_json(&to_counterparty_envelope(&e));
         return 1;
     }
 
-    // ── Step 4: if the cache dir does not exist yet, return an empty list
-    // rather than an error, because no binding has been refreshed yet. The
-    // keyring store stays closed.
+    // Nothing was refreshed yet. This answer needs no keyring, so it stands
+    // before the resolver opens the store.
     if matches!(cache_dir.try_exists(), Ok(false)) {
         render::render_json(&Envelope::ok(ListData {
             profile: profile_name.clone(),
@@ -132,7 +102,6 @@ pub(super) async fn run(args: &ListArgs) -> i32 {
         return 0;
     }
 
-    // ── Step 5: construct the resolver.
     let resolver = match super::build_resolver(&profile_name, &profile, &cache_dir) {
         Ok(r) => r,
         Err(envelope) => {
@@ -141,7 +110,6 @@ pub(super) async fn run(args: &ListArgs) -> i32 {
         }
     };
 
-    // ── Step 6: list cached bindings.
     match resolver.list_cached().await {
         Ok(bindings) => {
             let entries: Vec<CachedEntryView> = bindings
@@ -169,10 +137,6 @@ pub(super) async fn run(args: &ListArgs) -> i32 {
         }
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

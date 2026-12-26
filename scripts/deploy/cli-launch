@@ -4,20 +4,7 @@
 # The operator calls it through sudo:
 #   sudo -n -u @ACCOUNT@ @PREFIX@/cli-launch <form>
 #
-# Forms (tier, eligibility):
-#   keychain-unlock                                   B, exempt
-#   keychain-lock                                     R, Y
-#   keychain-access-lists (macOS)                     B, exempt
-#   profile show                                      R, Y
-#   profile enable-mainnet --check                    R, Y
-#   profile enable-mainnet --state                    B, exempt
-#   audit verify                                      R, Y
-#   approve credential enroll --open-by-operator      P, Y
-#   approve credential enroll --origin-from-installed P, Y
-#   approve serve --open-by-operator                  R, Y
-#   approve serve --remote --confirm-remote-exposure  R, Y
-#   approve --id <id> --open-by-operator              R, Y
-#   approve --id <id>                                 R, Y
+# docs/dedicated-user.md lists the forms.
 #
 # keychain-access-lists prints the item attributes and access lists of the
 # login keychain through security dump-keychain -a, which prints no secret
@@ -31,11 +18,13 @@ WRAPPER=cli-launch
 PREFIX='@PREFIX@'
 
 # --- shared wrapper checks: begin ---
-# The text up to the end marker is identical in the three wrappers.
+# Keep the text up to the end marker identical in the three wrappers;
+# test-deploy.sh compares it.
 
 # Privileged mode (-p) ignores BASH_ENV, SHELLOPTS, and exported functions.
 # A wrapper whose environment holds anything beyond what bash itself sets
-# runs itself again under an empty environment.
+# runs itself again under an empty environment, so no variable of the caller
+# reaches the checks or the wallet.
 ENV_TOOL='@ENV@'
 IFS=$' \t\n'
 for exported in $(compgen -e); do
@@ -117,10 +106,8 @@ owner_and_mode() {
 . "${BASH_SOURCE[0]%/*}/acl-check.sh"
 # acl-check: end
 
-# Refuses unless $1 exists, is no symlink, belongs to the wallet account,
-# has mode $2, and carries no access control entry that grants access. A
-# path whose access control list cannot be read refuses. $3 names it in
-# the refusal.
+# Refuses unless $1 exists, is no symlink, belongs to the wallet account, has
+# mode $2, and passes acl_state. $3 names it in the refusal.
 require_private() {
   local facts rc=0
   if [ -L "$1" ]; then
@@ -144,10 +131,9 @@ require_private() {
   esac
 }
 
-# Runs the ownership checks of tier $1: B accepts the profile absent, and
-# a present profile meets the checks of P and R; P and R require it
-# account-owned with mode 0600. A symlink at the profile, also a dangling
-# one, is a present profile.
+# Runs the ownership checks of tier $1. B accepts an absent profile; P and R
+# require one. A symlink at the profile, also a dangling one, counts as
+# present.
 require_tier() {
   require_private "$ACCOUNT_HOME" 700 "the home directory"
   require_private "$DATA_ROOT" 700 "the data root"
@@ -204,10 +190,10 @@ refuse_while_running() {
   esac
 }
 
-# Reads one line from the operator's terminal without echo into SECRET.
-# $1 is the prompt, which names no caller token. The prompt and the line
-# break after the answer go to the terminal, so standard error carries no
-# more than the one refusal line.
+# Reads one line from the operator's terminal without echo into SECRET. $1 is
+# the prompt; of the caller's arguments it holds at most a validated role. The
+# prompt and the line break after the answer go to the terminal, so standard
+# error carries no more than the one refusal line.
 prompt_secret() {
   if [ ! -e "$TTY" ] || ! { : <"$TTY" && : >>"$TTY"; } 2>/dev/null; then
     refuse 65 "no terminal is available for the prompt"
@@ -289,8 +275,10 @@ require_operator_open() {
   fi
 }
 
-# Succeeds when the process in PID file $1 runs and its command line holds
-# the argument $2, which only the daemon this wrapper started carries.
+# Succeeds when the process in PID file $1 runs and its command line holds the
+# argument $2. The text match makes it unlikely that stop_daemon signals
+# another process that got the PID. stop_daemon reads the PID again before the
+# signal.
 daemon_alive() {
   local pid args
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
@@ -325,6 +313,11 @@ wait_for() {
   done
 }
 
+# Starts the session bus and the keyring daemon, or reuses both when they run,
+# and hands over the password. After a new start only the control socket is
+# checked, not the unlock. setsid gives each daemon a session of its own, so
+# it outlives the operator's terminal. The password reaches the keyring daemon
+# on standard input only, never as a process argument.
 linux_keychain_unlock() {
   local bus_arg="--address=unix:path=$RUN_DIR/bus"
   local control_arg="--control-directory=$RUN_DIR/keyring"
@@ -374,10 +367,13 @@ linux_keychain_lock() {
   stop_daemon "$RUN_DIR/dbus.pid" "--address=unix:path=$RUN_DIR/bus"
 }
 
-# The keychain password reaches security only through its own prompt or
-# its standard input; no call passes -p. security prompts on the terminal
-# itself, and its other output stays with the wrapper, so a failed call
-# shows only the refusal line.
+# Creates the login keychain when it is missing, selects it, and unlocks it.
+# The keychain password reaches security only through its own prompt or its
+# standard input; no call passes -p. security prompts on the terminal
+# itself. The other output of every call but the last is dropped, so a failed
+# call shows only the refusal line. The last call replaces the wrapper:
+# without an option it removes the lock timeout and the lock on sleep, so
+# the keychain stays unlocked until keychain-lock or a reboot.
 macos_keychain_unlock() {
   if [ ! -e "$KEYCHAIN" ]; then
     if [ ! -d "$ACCOUNT_HOME/Library/Keychains" ]; then

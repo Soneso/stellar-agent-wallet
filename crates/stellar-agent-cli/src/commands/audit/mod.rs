@@ -1,22 +1,4 @@
-//! `stellar-agent audit` subcommand group.
-//!
-//! Parent module for audit-log management subcommands.  Provides:
-//!
-//! - [`verify`]: walk a hash-chained audit log file and verify the chain
-//!   integrity from the oldest rotated file to the current active file.
-//! - [`reanchor`]: move the log's keyring-held tip anchor to its current tip
-//!   after an operator-acknowledged rollback or audit binding change.
-//! - `acknowledge-outbox-loss`: record the loss of queued operator rows, then
-//!   remove the profile's decided approvals from its approval inbox and revoke
-//!   its toolset grants.
-//! - `bind-carriers`: record the identities of the audit lock files and start
-//!   a new outbox generation, with every wallet process stopped.
-//!
-//! # Dispatch
-//!
-//! [`AuditArgs`] is a `clap` [`Args`] struct with a nested [`AuditSubcommand`]
-//! enum.  The top-level [`crate::main`] function routes `Commands::Audit(args)`
-//! to [`run`], which delegates to the appropriate subcommand handler.
+//! `stellar-agent audit`: checks and repairs the audit log.
 
 mod acknowledge_outbox_loss;
 mod bind_carriers;
@@ -29,13 +11,9 @@ use stellar_agent_core::error::{InternalError, ValidationError, WalletError};
 
 use crate::commands::approve::approval_store_open_error;
 
-/// Loads the profile named by an audit verb's `--profile`, reconciled, and
-/// maps the failure into the CLI envelope model. A refusal is logged at debug
-/// level as `message` under `target`, the verb's module path.
-///
-/// The cause is carried through rather than flattened: "the file names
-/// another profile" and "the file is malformed" stay distinguishable in the
-/// refusal.
+/// Loads the profile of an audit command and logs a refusal at debug level under `$target`. The
+/// refusal keeps its cause, so a profile file of another name and a malformed one stay different
+/// errors.
 macro_rules! load_profile {
     ($profile_name:expr, $target:literal, $message:literal) => {
         $crate::common::profile_access::load_profile_reconciled(
@@ -49,8 +27,7 @@ macro_rules! load_profile {
 }
 use load_profile;
 
-/// Returns `true` when `text` already starts with an `audit.<subcode>:` wire
-/// code.
+/// Whether `text` starts with a wire code such as `audit.io_error:`.
 fn starts_with_audit_wire_code(text: &str) -> bool {
     let Some(rest) = text.strip_prefix("audit.") else {
         return false;
@@ -64,39 +41,15 @@ fn starts_with_audit_wire_code(text: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// Maps an audit-writer failure onto the CLI envelope model.
+/// Maps an audit-writer failure to a wallet error.
 ///
-/// Operator-actionable conditions carry their documented `audit.*` codes rather
-/// than being flattened into the caller's generic failure code:
-///
-/// - A tip-anchor mismatch is `audit.tip_anchor_mismatch`, and an absent anchor
-///   with prior anchoring evidence is `audit.tip_anchor_missing`. Both name
-///   `audit reanchor` as the remedy.
-/// - Outbox loss and carrier refusals emit their own `audit.*` envelope codes:
-///   `audit.outbox_rows_missing`, `audit.outbox_loss_not_found`,
-///   `audit.carrier_replaced`, `audit.carriers_unbound`,
-///   `audit.carrier_identity_unavailable`, `audit.carriers_busy`, and
-///   `audit.carrier_binding_incomplete`.
-/// - A held writer lock and a keyed log opened without its audit key are
-///   `audit.chain_key_unavailable`, with the condition's own `audit.*` sub-code
-///   in the message (`audit.writer_locked` for the lock), and unusable consent
-///   evidence is `audit.outbox_evidence_unusable`, via
-///   [`stellar_agent_core::audit_log::audit_writer_refusal`].
-/// - A tip-anchor store error that carries a classified keyring
-///   [`AuthError`](stellar_agent_core::error::AuthError) reports that `auth.*`
-///   code, through [`tip_anchor_keyring_refusal`].
-///
-/// - A failed removal of approvals or grants reports the `approval.*` code of
-///   [`approval_store_open_error`]: `approval.record_failed` for an unconfirmed
-///   write, and otherwise the code of a failed open of their stores.
-///
-/// Everything else carries `fallback_code`, unless its own text already starts
-/// with an `audit.*` code. `fallback_code` is the caller's own label for "this
-/// verb could not use the audit writer".
-///
-/// Detail strings follow the CLI's sub-code convention: the detail begins with
-/// the code, and the `WriterError` `Display` is appended only where it does not
-/// already repeat it.
+/// A condition that the operator can fix gets an `audit.*` code, because the operator and the
+/// troubleshooting guide go by the code. A held writer lock and a keyed log without its key share
+/// `audit.chain_key_unavailable`, and the message names the condition, such as
+/// `audit.writer_locked`. A keyring failure of the tip-anchor store keeps its `auth.*` code, and a
+/// failed removal of approvals or grants its `approval.*` code. For every other failure, the
+/// writer's error text gets the prefix `fallback_code`, unless it already starts with an `audit.*`
+/// code.
 pub(super) fn audit_writer_error(
     e: &WriterError,
     fallback_code: &str,
@@ -148,42 +101,30 @@ pub(super) fn audit_writer_error(
                 detail: e.to_string(),
             })
         }
-        // Every other audited verb reports a held writer lock and a keyed log
-        // opened without its key as an unusable log; one condition, one code.
-        // An evidence refusal keeps its own code the same way.
+        // The mapping of the other audited commands, so that one condition has one code.
         WriterError::FileLocked
         | WriterError::KeyedLogNeedsKey { .. }
         | WriterError::OutboxEvidenceUnusable { .. } => {
             stellar_agent_core::audit_log::audit_writer_refusal(profile_name, e)
         }
         WriterError::RevocationFailed(error) => approval_store_open_error(error),
-        // A keyring refusal in the tip-anchor store reports its `auth.*` code.
-        // Any other store error, such as a corrupt stored value, keeps its
-        // `audit.tip_anchor_unavailable` detail.
+        // A store error without a keyring cause, such as a corrupt value, keeps
+        // `audit.tip_anchor_unavailable`.
         WriterError::TipAnchorStore(store_error) => tip_anchor_keyring_refusal(store_error)
             .unwrap_or_else(|| fallback_writer_error(e, fallback_code)),
-        // Variants whose own Display already leads with an `audit.*` wire code
-        // carry it through unchanged; prefixing the caller's fallback would put
-        // two codes in one detail and an agent matching on the first would read
-        // the wrong one.
+        // A text that already starts with an `audit.*` code gets no second code, because an agent
+        // reads the first one.
         _ => fallback_writer_error(e, fallback_code),
     }
 }
 
-/// Returns the keyring refusal a tip-anchor store error carries, as the
-/// wallet error that reports its `auth.*` code.
-///
-/// Every audit verb maps a tip-anchor store error through this classifier
-/// first. `None` means the error carries no classified keyring
-/// [`AuthError`](stellar_agent_core::error::AuthError), and the caller keeps
-/// its own code and message.
+/// The keyring refusal inside a tip-anchor store error. `None` means that the error has no keyring
+/// cause, and the caller must report its own code.
 pub(super) fn tip_anchor_keyring_refusal(e: &TipAnchorStoreError) -> Option<WalletError> {
     e.auth_error().cloned().map(WalletError::Auth)
 }
 
-/// Maps a tip-anchor store error read outside the writer: a keyring refusal
-/// reports its `auth.*` code, and any other store error is
-/// `internal.unexpected_state` with the `audit.tip_anchor_unavailable` detail.
+/// Maps a tip-anchor store error that was read outside the writer.
 fn tip_anchor_unavailable(e: &TipAnchorStoreError) -> WalletError {
     tip_anchor_keyring_refusal(e).unwrap_or_else(|| {
         WalletError::Internal(InternalError::UnexpectedState {
@@ -202,15 +143,12 @@ fn fallback_writer_error(e: &WriterError, fallback_code: &str) -> WalletError {
     WalletError::Internal(InternalError::UnexpectedState { detail })
 }
 
-/// Arguments for the `audit` subcommand group.
 #[derive(Debug, Args)]
 pub(crate) struct AuditArgs {
-    /// The audit subcommand to run.
     #[command(subcommand)]
     subcommand: AuditSubcommand,
 }
 
-/// Subcommands of `stellar-agent audit`.
 #[derive(Debug, Subcommand)]
 enum AuditSubcommand {
     /// Check that nobody changed an audit log.
@@ -245,15 +183,7 @@ enum AuditSubcommand {
     BindCarriers(bind_carriers::BindCarriersArgs),
 }
 
-/// Runs the `audit` subcommand group.
-///
-/// Dispatches to the appropriate subcommand handler.
-///
-/// Returns an exit code: `0` on success, `1` on any error.
-///
-/// # Panics
-///
-/// Never panics.
+/// Runs the selected subcommand and returns the exit code.
 pub(crate) async fn run(args: &AuditArgs) -> i32 {
     match &args.subcommand {
         AuditSubcommand::Verify(a) => verify::run(a).await,
@@ -264,14 +194,8 @@ pub(crate) async fn run(args: &AuditArgs) -> i32 {
 }
 
 impl AuditArgs {
-    /// The profile name this invocation operates on, as the selected subcommand
-    /// resolves it.
-    ///
-    /// `None` means the subcommand supplied no name, so
-    /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
-    /// subcommand itself performs. The startup advisory consumes this so it scans
-    /// the audit log of the profile the command uses.
+    /// The value of `--profile`. `audit verify` without it uses no profile at all, but the startup
+    /// advisory then scans the fallback profile.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.subcommand {
             AuditSubcommand::Verify(a) => a.profile.as_deref(),
@@ -281,8 +205,6 @@ impl AuditArgs {
         }
     }
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

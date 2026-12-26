@@ -3,7 +3,8 @@ name: Welcome
 # Welcomes an account's first contribution across issues and pull requests.
 # The repository search counts both kinds, including closed contributions.
 # Owners, members, collaborators, and bots receive no welcome.
-# Event fields enter the shell through the step environment.
+# Event fields enter the shell through the step environment, so none of them
+# is parsed as shell code.
 # .github/scripts/test-welcome-workflow.py exercises the script with a simulated API.
 
 on:

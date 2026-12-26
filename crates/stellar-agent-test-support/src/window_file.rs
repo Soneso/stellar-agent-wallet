@@ -1,15 +1,17 @@
-//! The JSON body of a policy window file, for tests that compare whole files.
+//! The JSON body of a policy window file, for tests that compare two files.
 
-/// The length of the HMAC tag in front of the body.
+/// The length of the HMAC tag in front of the JSON body.
 const TAG_LEN: usize = 32;
 
-/// Returns the body of the window file `bytes` without the fields that
-/// establishing native coverage sets: the marker, the close-time floor, the
-/// generation, and the version, which rises on a file of an earlier build.
+/// Returns the body of a window file without the fields that change when the
+/// wallet establishes native coverage.
+///
+/// These are the coverage marker, the close-time floor, the generation, and the
+/// version, which rises on a file of an earlier build. The tag is not verified.
 ///
 /// # Panics
 ///
-/// Panics when `bytes` holds no tagged JSON object.
+/// Panics when `bytes` is shorter than the tag or holds no JSON object after it.
 #[allow(
     clippy::expect_used,
     reason = "documented panic paths of a test helper"

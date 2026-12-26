@@ -23,7 +23,8 @@
 //     signs the envelope with the source secret, submits, polls to a final
 //     status, and prints {status, hash, credentialType}, the credential type
 //     read from the payer's entry in the ledger's transaction envelope.
-// Any error prints {"error":"<message>"} and exits 1.
+// A failed command prints {"error":"<message>"} and exits 1. A missing
+// environment variable ends the driver with exit 1 and without a JSON line.
 import { createInterface } from "node:readline";
 import {
   Address,

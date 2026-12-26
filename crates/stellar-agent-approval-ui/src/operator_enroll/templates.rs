@@ -1,18 +1,8 @@
-//! Server-rendered HTML for the interactive operator-enrollment page.
+//! Server-rendered HTML of the enrollment page and the enrollment code form.
 //!
-//! One page is rendered server-side: `GET /enroll`. Dynamic values are
-//! embedded only through a `<script type="application/json">` data island,
-//! never inline JS, matching the convention documented at
-//! `crate::templates`: the browser does not execute `application/json`
-//! content, so the embedded values cannot escalate to script execution. All
-//! executable logic lives in the same-origin `/static/operator-enroll.js`,
-//! keeping the CSP at `script-src 'self'` with no `'unsafe-inline'`.
-//!
-//! # Presentation
-//!
-//! The centred-card layout from [`stellar_agent_loopback_http::brand`], the
-//! same one the WebAuthn bridge's ceremony pages use, because this page is
-//! also a single one-shot ceremony the operator either completes or abandons.
+//! A page holds no inline script, so the CSP stays at `script-src 'self'`. Values
+//! for the page script travel in a data island that the browser does not execute,
+//! and values in the HTML body are escaped.
 
 use stellar_agent_loopback_http::brand::{BRAND_STYLE, PageIdentity, TRUST_LINE_LOOPBACK};
 use stellar_agent_loopback_http::escape::{html_escape, json_data_island};
@@ -21,8 +11,6 @@ use super::EnrollmentPurpose;
 use super::enrollment_code::CODE_DIGITS;
 use super::registration::MAX_LABEL_BYTES;
 
-/// Enrollment-only rules: the label field, its caption, and the
-/// confirmation code.
 const ENROLL_STYLE: &str = r"
 .field { text-align: left; margin-bottom: 18px; }
 .field label {
@@ -67,33 +55,13 @@ const ENROLL_STYLE: &str = r"
 }
 ";
 
-/// Renders the interactive operator-enrollment page (`GET /enroll`).
+/// Renders the enrollment page.
 ///
-/// # Parameters
-///
-/// - `profile`: the wallet profile this credential is being enrolled for,
-///   shown for operator orientation only; it plays no role in the
-///   credential itself, which is recorded with `rp_id`.
-/// - `csrf_hex`: the 64-character hex-encoded session CSRF token the page
-///   echoes back in the `X-Stellar-Approval-CSRF` header on
-///   `POST /enroll/challenge` and `POST /enroll/credential`.
-/// - `label_prefill`: an optional label to pre-populate the label input
-///   with (from `--label <L>`). The operator can still edit it before
-///   submitting; `None` leaves the field empty.
-/// - `purpose`: rendered into the data island's `data-purpose` attribute,
-///   from which the page derives its confirmation-code domain and session
-///   proof key; the heading and the closing note name what the credential is
-///   for.
-/// - `rp_id`: the relying-party ID the page names and registers for.
-/// - `signed_origin`: the signed HTTPS origin the page runs at, or `None`
-///   on loopback. The page names it in place of the loopback trust line.
-///
-/// # rp-id binding
-///
-/// A WebAuthn credential is bound to its `rp.id` at creation time, and a
-/// loopback HTTP origin can only claim `"localhost"` as an effective domain
-/// (WebAuthn Level 2 §5.1.3). A loopback server therefore registers against
-/// `"localhost"`, and a signed-origin server against the signed host.
+/// `profile` is shown for orientation only and does not enter the credential.
+/// `purpose` selects the texts and, through `data-purpose`, the code domain and
+/// proof key of the page script. `rp_id` must be `localhost` on loopback and the
+/// signed host at a signed origin, because the browser refuses any other for that
+/// page. `signed_origin` is `None` on loopback.
 #[must_use]
 pub(super) fn render_enroll_page(
     profile: &str,
@@ -175,8 +143,6 @@ pub(super) fn render_enroll_page(
     )
 }
 
-/// The page's trust line: the loopback line on loopback, and a line naming
-/// `signed_origin` at a signed origin.
 fn trust_line(signed_origin: Option<&str>) -> String {
     match signed_origin {
         None => TRUST_LINE_LOOPBACK.to_owned(),
@@ -187,12 +153,11 @@ fn trust_line(signed_origin: Option<&str>) -> String {
     }
 }
 
-/// Renders the enrollment code form a signed-origin ceremony serves at
-/// `GET /enroll` before a session exists.
+/// Renders the enrollment code form of a signed-origin ceremony, which is served
+/// before a session exists.
 ///
-/// The page carries no secret and no data island. Its script,
-/// `/static/operator-enroll-code.js`, posts the typed code to
-/// `POST /enroll/code` with fetch, since the CSP sets `form-action 'none'`.
+/// The page carries no secret. Its script posts the code with `fetch`, because
+/// the CSP sets `form-action 'none'`.
 #[must_use]
 pub(super) fn render_code_page(profile: &str, origin: &str, identity: &PageIdentity) -> String {
     let heading = "Enter the enrollment code";
@@ -232,10 +197,6 @@ pub(super) fn render_code_page(profile: &str, origin: &str, identity: &PageIdent
 </html>"#
     )
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -8,52 +8,32 @@
 # `SignersManager::baseline_confirmed_install` (a rule the wallet installed)
 # may write one, each through `SignersManager::emit_baseline`, the only
 # builder of a `SaSignerSetBaselinedV2` row. No production code builds a
-# version-1 `SaSignerSetBaselined` row. The constructors involved are `pub` across
-# crates, and `AuditEntry::event_kind` is a `pub` field, so Rust visibility
-# cannot enforce this; this gate does.
+# version-1 `SaSignerSetBaselined` row. The constructors involved are `pub`
+# across crates, and `AuditEntry::event_kind` is a `pub` field, so Rust
+# visibility cannot enforce this; this gate does.
 #
 # Scope: every `*.rs` file under a `src/` directory of `crates/`, run from the
-# repository root. Production text excludes the last inline test module.
-# Its marker is a line equal to `#[cfg(test)]`, followed after any
-# `#[allow(...)]` attribute blocks by a `mod <name> {` line.
-# A file without such a module is production text throughout.
-# An external `mod tests;` keeps tests in a separate `tests.rs` under `src/`;
-# that file is scanned whole. The inline module is skipped by brace depth,
-# and scanning resumes after its closing brace. Earlier test modules are
-# scanned as production text. Comment lines are ignored,
-# and `//` comments are stripped before braces are matched. The enclosing
-# function of a line is the nearest preceding `fn` definition (with any
-# `pub`, `const`, `async`, `unsafe` and `extern` qualifiers).
+# repository root. The last inline test module of a file, a `#[cfg(test)]` line
+# with its `mod` line, is skipped; an earlier one and an external tests.rs are
+# scanned as production text. The enclosing function of a line is the nearest
+# preceding `fn` definition.
 #
-# Assertions (each failure prints one line naming the offending file:line and
-# exits 1):
-#   (a) no call `new_sa_signer_set_baselined(` (the version-1 constructor),
-#       and exactly one call `new_sa_signer_set_baselined_v2(`, inside
-#       `fn emit_baseline` of the signers manager;
-#   (b) exactly three calls `emit_baseline(`, one inside each of
-#       `fn list_signers`, `fn refresh_signer_baseline` and
-#       `fn baseline_confirmed_install` of the signers manager;
-#   (c) no construction `SaSignerSetBaselined { .. }` or
-#       `SaSignerSetBaselinedV2 { .. }`, with any path prefix, outside the
-#       audit-entry module; each variant's definition in the schema module is
-#       exempt once. An occurrence is a pattern when its braces end in a
-#       rest pattern (`..` after `{` or `,`) or the first token after the
-#       closing brace is `=>`, `|`, `if` or `=`, and a construction otherwise.
-#       Only whitespace and newlines may precede the opening brace;
+# Assertions. The first one that fails prints one line and exits 1. The line
+# names the offending file:line, except where an expected call is absent:
+#   (a) no version-1 constructor call, and exactly one version-2 constructor
+#       call, inside `fn emit_baseline` of the signers manager;
+#   (b) exactly three calls of `emit_baseline`, one inside each of the three
+#       writers above;
+#   (c) no struct construction of either variant outside the audit-entry
+#       module and the definition of each variant in the schema module.
+#       `verdict` tells a pattern from a construction;
 #   (d) each `BaselineReason` constructor and variant is used only in its own
-#       function of the signers manager, outside the module that defines
-#       `BaselineReason`: `first_observation()` and `FirstObservation` in
-#       `fn list_signers`, `explicit_refresh()` and `ExplicitRefresh` in
-#       `fn refresh_signer_baseline`, `confirmed_install()` and
-#       `ConfirmedInstall` in `fn baseline_confirmed_install` (with the
-#       `Self::` forms); a variant followed by `=>` or `|` is a pattern and
-#       allowed anywhere;
-#   (e) no `use` statement importing through `EventKind::` or renaming
-#       `EventKind as`, outside the audit-entry and schema modules, so every
-#       construction in (c) is spelled with a visible path;
+#       function of the signers manager, as `reason_owner` lists them; a match
+#       pattern is allowed anywhere;
+#   (e) no `use` statement imports through `EventKind::` or renames
+#       `EventKind`, so every construction in (c) has a visible path;
 #   (f) no baseline variant token inside macro arguments or a macro definition
-#       body, including patterns. Macros are inspected as text without
-#       expansion.
+#       body. Macros are inspected as text without expansion.
 set -euo pipefail
 
 SIGNERS="crates/stellar-agent-smart-account/src/managers/signers.rs"

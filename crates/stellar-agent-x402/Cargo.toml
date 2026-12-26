@@ -11,16 +11,15 @@ keywords = ["stellar", "x402", "payments", "wallet", "soroban"]
 categories = ["cryptography::cryptocurrencies", "finance"]
 
 [features]
-# Enables mainnet-write in core, network and sep43.
 mainnet-write = [
     "stellar-agent-core/mainnet-write",
     "stellar-agent-network/mainnet-write",
     "stellar-agent-sep43/mainnet-write",
 ]
-# Exposes constructors used by integration tests across crate boundaries.
-# Never enable in production binaries.
+# Exposes error constructors to cross-crate tests. Never enable in production
+# binaries.
 test-helpers = []
-# Gated testnet acceptance tests.  Implies test-helpers.
+# Builds the live testnet suites.
 testnet-acceptance = ["test-helpers", "stellar-agent-test-support/testnet-helpers"]
 
 [dependencies]
@@ -36,23 +35,15 @@ thiserror = { workspace = true }
 stellar-agent-core = { workspace = true }
 stellar-agent-network = { workspace = true }
 stellar-agent-sep43 = { workspace = true }
-# Payment preparation intersects a shared 30-second pre-send budget with the
-# caller's `identity_deadline` (`tokio::time::Instant`); the post-sign phase
-# bounds signed re-simulation by the earlier of the caller's submit timeout and
-# the fixed send-by bound.
 tokio = { workspace = true, features = ["time"] }
-# A debug event names the ledgers each payment checked.
 tracing = { workspace = true }
 
 [dev-dependencies]
-# The simulation tests serve mocked Stellar RPC answers through wiremock and
-# count the simulate requests with the test-support helper.
 stellar-agent-test-support = { path = "../stellar-agent-test-support", features = ["wiremock-helpers", "test-helpers"] }
 # test-hooks counts StellarRpcClient constructions, so the tests show that
 # `create_payment` builds no client of its own.
 stellar-agent-network = { path = "../stellar-agent-network", features = ["test-hooks", "test-helpers"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
-# The testnet legs read the ledgers a payment checked from its debug event.
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 rand_core = { workspace = true }

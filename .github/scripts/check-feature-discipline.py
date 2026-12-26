@@ -1,112 +1,33 @@
 #!/usr/bin/env python3
 """Fail closed on accidental mainnet-write activation in builds and releases.
 
-Metadata and resolved graphs are read offline from the locked workspace.
-The command inventory records the executable cargo and cross calls of the
-workflows and of the scripts they name. DATA_SCRIPTS lists the scripts
-whose cargo text is fixture data; their own self-tests and the preflight
-drift check cover them. Shell syntax the scanner does not model fails
-closed when its text runs cargo or cross.
+The check reads the metadata and the resolved graphs of the locked workspace
+offline. It scans the cargo and cross calls of the workflows, the composite
+actions and the scripts they name, except those that DATA_SCRIPTS lists.
 
 Rules:
-  D1  the pinned mainnet-write declarations and the default of the two
-      binary packages hold, and no other feature, no other default and no
-      normal dependency declaration reaches mainnet-write
-  D2  no dev or build dependency declaration requests a feature that
-      reaches mainnet-write; a declaration that keeps a binary package's
-      default reaches it
+  D1  only the pinned declarations and defaults reach mainnet-write
+  D2  no dev or build dependency declaration reaches mainnet-write
   D3  every cargo and cross call matches the reviewed inventory, and each
-      resolved graph has mainnet-write in the state its record relies on;
-      a record relies on the feature when its feature list names
-      mainnet-write, or when it keeps the default features and selects the
-      workspace or a binary package; each resolving record resolves for its
-      explicit --target, or else for the triple RUNNER_TARGETS gives its
-      runner label, and an unknown or unresolved runner fails; the testnet
-      acceptance driver's feature list resolves for both values of
-      MAINNET_WRITE from the reviewed text of its suite_features function,
-      and a driver whose function or assignment differs fails; the isolated
-      CLI build has one record per share and state with its exact feature list;
-      feature-off
-      records refuse mainnet-write on any resolved package, and each
-      selected binary gets a root view of the one resolution, whose
-      positive-control closure feature-on records require; a compiler
-      argument --cfg fails; a --config word anywhere in a call, a
-      +toolchain word after cargo or cross and a leading option outside
-      GLOBAL_OPTIONS fail, and the family is the first word after the
-      allowed leading options; a $ left in the family or a word before it
-      fails;
-      spaces and tabs are the only blanks and a line ends at a line feed;
-      a heredoc is read only when its delimiter, after << and at most one
-      space, is an identifier, alone or in one pair of quotes, and, when
-      unquoted, with no body line that ends in a backslash; a here-string
-      that runs cargo is read only when each command word that reads it
-      is a bare word that names no interpreter or command runner, and an
-      interpreter outside that table, such as busybox sh, reads a
-      here-string unseen
-  D4  no build script, every build.rs in the tree and every custom-build
-      target in metadata, emits a feature cfg, and every line it
-      prints is a literal or a formatted line with {} or {name}
-      placeholders whose arguments are plain literals or form a reviewed
-      statement
+      resolved graph has mainnet-write in the state its record relies on
+  D4  no build script emits a feature cfg or a line the check cannot read
   D5  the tree holds no cargo configuration file
-  D6  Cross.toml holds only a digest-pinned cross-rs aarch64 image and the
-      two pre-build commands
-  D7  no workflow, composite action or named script sets a variable that
-      injects compiler flags, compiler wrappers or features; a text is a
-      workflow or action string after YAML decoding, or a script file; a
-      NAME is an ASCII letter or underscore followed by ASCII letters,
-      digits or underscores; in a text that names the environment file,
-      in any case, every line that is no comment holds balanced double
-      and single quotes, no line naming the
-      file follows a line ending in a backslash or a backtick, and each
-      line naming the file, a comment included, is an echo of one
-      NAME=VALUE argument appended to $GITHUB_ENV or an Add-Content of one
-      quoted NAME=VALUE string to $env:GITHUB_ENV, words separated by
-      spaces or tabs and spelled in exactly that case; every other such
-      line is refused, among them printf, tee, Set-Content, multiline
-      entries, options other than -Path and -Value, arrays and reads; a
-      named Python script names the file on no line, apart from
-      ENV_FILE_READERS; the value of a referenced variable is not read, so
-      one that holds a line break, or backslashes under an echo that
-      expands them, writes more entries; a function or alias defined
-      earlier that redefines echo or Add-Content changes what a shape line
-      writes; escaped quotes keep the raw counts even while an argument
-      spans lines, as after printf "\\"; and a shape line inside a heredoc
-      body or a PowerShell block comment is data and writes nothing; a
-      mapping key whose name ends in RUSTFLAGS or RUSTDOCFLAGS, in any
-      case, such as an action's rustflags input, holds no --cfg
-  D8  no workflow document, read whole, no named script and not
-      building.md enables every feature
-  D9  CI's feature-on-clippy, feature-on-doc, feature-on-test,
-      feature-on-test-extra, and coverage-on in
-      coverage.yml may name mainnet-write in feature lists; the testnet driver's resolved suite lists
-      and exact isolated on-state build are allowed in its two legacy acceptance jobs;
-      the exact provider, oracle outcome, platform and browser prebuilds are allowed in
-      their build jobs;
-      release-shaped builds activate it through the binary defaults
+  D6  Cross.toml holds only a digest-pinned image and two pre-build commands
+  D7  no workflow, action or named script sets a variable that injects
+      compiler flags, compiler wrappers or features
+  D8  no workflow, named script or building.md enables every feature
+  D9  only the feature-on CI and coverage jobs and the testnet build and
+      acceptance jobs name mainnet-write in a feature list
   D10 the CI and documented feature lists equal the declared features
       except default and mainnet-write
   D11 the release, publish and rehearsal workflows expect the marker on
   D12 the marker literal appears in crates/ only in core's two cfg arms
-  D13 every declared feature is classified as product or test; product
-      features reach no test features or optional test packages, and no
-      non-optional normal or build dependency enables either
-
-  D15 is a lexical storage guard beside runtime refusal of unmarked storage,
-      paths outside permitted sandbox roots, and implicit wallet path fallbacks.
-      It recognizes apple_native_keyring_store, dbus_secret_service_keyring_store,
-      windows_native_keyring_store, security_framework (except base::Error),
-      dbus_secret_service, dbus, windows_sys paths and imports containing
-      Credentials, ProjectDirs, BaseDirs, UserDirs, directories, dirs, home_dir
-      calls and home imports, storage dependency renames in member manifests
-      and root workspace.dependencies, platform suffix literals, and the
-      stellar-agent or Soneso.stellar-agent component literals in join,
-      PathBuf::from and Path::new calls outside production resolvers and
-      documentation; live grants and marker ownership retain their boundaries.
-      The production resolvers are production_data_root in the core profile
-      schema, canonical_data_root in the headless keyring, and account_home in
-      the core observability module, which finds the folder that log masking
-      replaces.
+  D13 every feature is classified as product or test, and no product feature
+      and no required normal or build dependency reaches test code
+  D14 development graphs isolate wallet storage, build dependencies reach no
+      storage crate, and live keyring tests run only in reviewed jobs
+  D15 storage constructors, wallet paths and live keyring grants appear in
+      Rust source only at their reviewed places
 """
 import argparse
 import ast
@@ -179,12 +100,10 @@ POSITIVE_CONTROLS = {
     ('-p', 'stellar-agent-approval-remote'): tuple(name for name in PACKAGES if name != PACKAGES[2]),
 }
 # The testnet acceptance driver passes each suite the feature list that this
-# function prints and run_suite, build_provider_preflight and build_oracle_outcome
-# assign to features.
-# D3 reads both assignments as reviewed text and resolves $features for each value
-# of MAINNET_WRITE the driver accepts: off gives the suite's feature, on
-# gives mainnet-write before it when the crate's manifest has a line that
-# starts with a mainnet-write assignment, as the grep reads it.
+# function prints. run_suite, build_provider_preflight and build_oracle_outcome
+# assign it to features. D3 reads the function and the three equal assignments
+# as reviewed text and resolves $features for each value of MAINNET_WRITE the
+# driver accepts.
 TESTNET_DRIVER = '.github/scripts/run-testnet-acceptance.sh'
 TESTNET_ACTIVATION_ALLOWANCE = tuple(
     ('testnet.yml', job, TESTNET_DRIVER)
@@ -270,9 +189,6 @@ ENV_FILE_READERS = {
 }
 # D3 and D9 read the cargo and cross text of these scripts as data, each
 # for the reason given. Every other named script is scanned for commands.
-# D9 allows legacy suite/build commands in the two acceptance jobs and the exact
-# provider, oracle outcome, platform and browser prebuilds in their respective
-# build jobs.
 DATA_SCRIPTS = {
     '.github/scripts/test-check-production-surface.py':
         'drives metadata-only consumers with local cargo and rustc fixtures',
@@ -303,9 +219,8 @@ DATA_SCRIPTS = {
         'sources run-testnet-acceptance.sh for its functions and drives it '
         'with a stub cargo or a filter that matches no suite',
 }
-# Nextest run resolves dev-dependencies and accepts only the CI shard flags.
-# Each flag's arity is explicit. Compilation and output filters do not
-# select crates.
+# Flags that translate() drops, with the number of values each takes. They
+# choose targets, build settings and output, and name no crate or feature.
 DROP_FLAGS = {
     '--all-targets': 0, '--lib': 0, '--doc': 0, '--bins': 0, '--tests': 0, '--examples': 0,
     '--benches': 0, '--bin': 1, '--test': 1, '--example': 1, '--bench': 1,
@@ -563,6 +478,12 @@ def selected_packages(selection):
 
 
 def translate(command):
+    """The packages, features, edge kinds, target and binaries of a call.
+
+    An option the function does not know raises ValueError, so a new flag
+    is classified before a call uses it. Nextest run resolves
+    dev-dependencies and accepts only the flags of the CI shards.
+    """
     words = shlex.split(command)
     if not words or words[0] not in ('cargo', 'cross'):
         raise ValueError('unsupported resolving command family')
@@ -824,7 +745,8 @@ def here_string_reader(word, own):
 
     own is true for the command of the here-string's own segment and false
     for a command a pipe feeds. The scanner reads only a BARE_WORD that
-    names neither an interpreter nor a COMMAND_RUNNER.
+    names neither an interpreter nor a COMMAND_RUNNER. An interpreter
+    outside INTERPRETER_NAME, such as busybox sh, reads its text unseen.
     """
     if own and not word:
         return 'a here-string before the command word runs cargo or cross'
@@ -840,20 +762,16 @@ def commands(text, source='run block'):
 
     Quoted words, comments and heredoc bodies are data. A command
     substitution, $( ) or a backtick pair, opens a new shell context even
-    inside a double-quoted word. A call starts a command: at the start of
-    a line, or after a blank, a slash, a parenthesis, ;, &, | or a
-    backtick. A heredoc's delimiter is a HEREDOC word, and its body ends
-    at the first physical line that equals the delimiter as it stands;
-    any other text after << raises ValueError, and so does a body line of
-    an unquoted heredoc that ends in a backslash, which the shell joins
-    with the next line. Syntax the scanner does not model also raises
-    ValueError naming the source, the line and the construct when its
-    text runs cargo or cross: a shell's -c script, eval, a heredoc that an
-    interpreter executes, a substitution inside an unquoted heredoc, and a
-    here-string that here_string_reader refuses for the command word of
-    its segment or of a command that a pipe outside quotes after it feeds.
-    A segment starts after ;, &, | or (. A substitution keeps its own
-    segment and pipeline, and the outer ones resume after it.
+    inside a double-quoted word.
+
+    A heredoc body ends at the first line that equals its delimiter. Text
+    after << that HEREDOC does not match raises ValueError. So does a body
+    line of an unquoted heredoc that ends in a backslash, because the shell
+    joins it with the next line.
+
+    Syntax the scanner does not model raises ValueError when its text runs
+    cargo or cross: a shell's -c script, eval, and what check_heredoc and
+    here_string_reader refuse.
     """
     pending, body = [], None
     for number, line in numbered_lines(text, lambda: body is not None):
@@ -1000,8 +918,11 @@ def workflow_inputs(root):
 
 
 def script_commands(path, source):
-    """Yield a script's cargo calls; in Python, only literal subprocess
-    calls count, never command examples or fixtures."""
+    """Yield a script's cargo calls.
+
+    In Python, a call counts by its method name, such as run or system, when
+    its first argument is a literal. Command examples in other text are data.
+    """
     if path.suffix != '.py':
         yield from commands(source, path.as_posix())
         return
@@ -1078,9 +999,12 @@ def testnet_child_suites(source):
 
 
 def testnet_feature_lists(root, source, entry):
-    """The distinct feature lists the testnet acceptance driver passes one
-    SUITES entry, off first; refuses a driver whose suite_features or
-    features assignment differs from the reviewed text."""
+    """The feature lists of one SUITES entry with headless storage, off first.
+
+    The variant with live-platform-keyring is left out. A driver whose
+    suite_features or features assignment differs from the reviewed text
+    raises ValueError.
+    """
     functions = re.findall(r'^suite_features\(\)[ \t]*\{\n.*?^\}', source, re.M | re.S)
     if functions != [TESTNET_FEATURES_FUNCTION]:
         raise ValueError(f'{TESTNET_DRIVER}: suite_features differs from the reviewed text')
@@ -1351,8 +1275,8 @@ def directive_problems(value):
 
 def format_arguments(code, bare, strings, start):
     """Return (statement end, arguments) of the println! call whose format
-    literal starts at start: each argument as (name or None, literal value
-    or None for an expression the check cannot read)."""
+    literal starts at start. An argument is (name or None, literal value or
+    None for an expression the check cannot read)."""
     ends = {s: (e, value) for s, e, value in strings}
     position, depth, pieces, piece = ends[start][0], 0, [], None
     while position < len(bare):
@@ -1515,6 +1439,11 @@ class Checker:
 
     def D3(self):
         """The inventory matches; resolved graphs hold the relied-on state."""
+        # A record resolves for its --target, else for the triple of its
+        # runner. A feature-off record refuses mainnet-write on every resolved
+        # package. A feature-on record needs it on its POSITIVE_CONTROLS
+        # packages, or else on all PACKAGES. The root view of each selected
+        # binary needs it on the packages of that binary's own control.
         for name in PACKAGES:
             if name not in self.packages:
                 self.fail('D3', f'queried package missing from metadata: {name}')
@@ -1606,6 +1535,9 @@ class Checker:
 
     def D7(self):
         """No workflow, action or named script sets a refused variable."""
+        # The scan is lexical. It does not read the value of a referenced
+        # variable, which can add environment-file entries. It does not see a
+        # function or alias that redefines echo or Add-Content.
         def walk(where, value, environment=False):
             # An env mapping reports a refused variable once, as a refused
             # mapping; every other key whose name ends in a flag variable
@@ -1723,7 +1655,10 @@ class Checker:
         yield 'building.md', (self.root / 'docs/maintainers/building.md').read_text(encoding='utf-8')
 
     def D9(self):
-        """Allow legacy acceptance and the exact provider, oracle, platform and browser build entries."""
+        """Only the feature-on jobs and the testnet jobs name mainnet-write."""
+        # The provider, oracle, platform and browser jobs may run only their
+        # exact build entry. Release-shaped builds get the feature from the
+        # default of the binary packages, which this rule does not read.
         for workflow, document in self.workflows.items():
             top = document.get('env', {})
             jobs = document.get('jobs') or {'composite': {'steps': document.get('runs', {}).get('steps', [])}}
@@ -1821,7 +1756,12 @@ class Checker:
                     self.fail('D13', f'{name}: {dependency["kind"] or "normal"} dependency {dependency["name"]} enables test code')
 
     def D14(self):
-        """Every development graph enables storage isolation."""
+        """The graphs and jobs keep the real wallet storage out of tests."""
+        # Each protected wallet crate in a member's development graph has
+        # test-helpers, which isolates its storage. A build script runs at
+        # compile time, so build dependencies reach no storage crate at all.
+        # Live keyring tests run only in platform-keyring and the testnet
+        # driver; every other call may only compile them.
         protected = {'stellar-agent-' + name for name in ('core', 'network', 'headless-keyring', 'smart-account')}
         storage = protected | {'directories', 'apple-native-keyring-store', 'dbus-secret-service-keyring-store', 'windows-native-keyring-store'}
         for member in self.packages:
@@ -1860,6 +1800,10 @@ class Checker:
 
     def D15(self):
         """Storage constructors and live grants stay inside their boundaries."""
+        # This is a lexical guard beside the refusals at run time. It reads the
+        # names below, storage dependency renames in the manifests, wallet path
+        # literals and the examples in Rust documentation. account_home is a
+        # reviewed resolver because log masking replaces the folder it finds.
         network = 'crates/stellar-agent-network/src/keyring.rs'
         core = 'crates/stellar-agent-core/src/profile/schema.rs'
         headless = 'crates/stellar-agent-headless-keyring/src/lib.rs'
@@ -1987,12 +1931,9 @@ def env_file_problem(line):
     or None.
 
     A line names the file when it holds GITHUB_ENV in any case. D7 models
-    two whole lines, ENV_FILE_ECHO and ENV_FILE_CONTENT, matched after
-    spaces and tabs at both ends and no other character, each writing one
-    NAME=VALUE entry whose name D7 then checks. Every other line that
-    names the file is refused, valid shell or not: printf, tee,
-    Set-Content, multiline entries, echo options, options other than -Path
-    and -Value, arrays, further redirects, operators and reads.
+    two whole lines, ENV_FILE_ECHO and ENV_FILE_CONTENT. Each writes one
+    NAME=VALUE entry, whose name is then checked. Every other line that
+    names the file is refused, also a comment and a read.
     """
     if not re.search(r'GITHUB_ENV', line, re.I):
         return None

@@ -3,35 +3,7 @@
 # suite lists and functions, and checks execution with Cargo and binary stubs.
 # No live suite or provider request runs.
 #
-# (a) every live test file on disk, a *testnet* file or a
-#     *_browser_acceptance file, has a SUITES entry for its crate and target,
-#     and every SUITES entry names an existing test file;
-# (b) every browser suite is a SUITES entry;
-# (c) suite_features adds mainnet-write only under MAINNET_WRITE=on and only
-#     for a crate whose manifest declares the feature;
-# (d) a MAINNET_WRITE value other than on or off fails the run before the
-#     first suite, with a message that names the variable; (d2) the empty
-#     value is such a value;
-# (e) run_suite passes the feature list of suite_features to cargo;
-# (j) the MCP suites that compile the shared child driver first run the
-#     paired CLI and MCP prebuild with the suite's flags in both feature
-#     states, a failed prebuild stops the suite with status 3, and every
-#     other suite keeps its single cargo call;
-# (i) STELLAR_AGENT_TEST_KEYRING: unset keeps the headless default with a
-#     fresh key and a preset backend; platform leaves both keyring variables
-#     unset; any other value fails the run before the first suite, with a
-#     message that names the variable.
-# (k) browser trust: the trusted suites are the suites that compile the
-#     trusted browser fixture; each attempt of one gets a fresh private
-#     directory with a trusted and an untrusted chain, their openssl pins,
-#     and two NSS databases holding only the trusted authority; cargo alone
-#     receives the directory, with HOME unchanged, and the remote crate
-#     builds with mainnet-write under MAINNET_WRITE=on; a failed setup
-#     returns 3 before cargo, as does an attempt log that cannot be
-#     created; the attempt removes its directory when it ends; any other
-#     suite prepares nothing.
-# (l) is_listed finds the first and the last entry of a list of several
-#     thousand, and neither a part of an entry nor an absent one.
+# Each block of checks below opens with its letter and what it proves.
 set -uo pipefail
 
 if (($# != 0)); then
@@ -2591,7 +2563,7 @@ if [ "${STELLAR_AGENT_TEST_KEYRING-}" = platform ]; then
     next=''
     case "$arg" in -p) next=crate ;; --test) next=target ;; esac
   done
-  # Independent expected matrix: these eight CLI targets are native-capable; protected execution is delegated below.
+  # Independent expected matrix: these CLI targets are native-capable.
   want_native=0
   case "$suite_crate/$target" in
     stellar-agent-cli/claim_testnet_acceptance) want_native=1 ;;

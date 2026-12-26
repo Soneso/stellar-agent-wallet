@@ -1,4 +1,8 @@
-//! The owner ceremony for an enrolled signer of a protected profile. The agent seed is never read.
+//! `profile bind-signer`: the owner signs the identity record of the agent's
+//! signer on a protected profile.
+//!
+//! The record then proves which key the owner accepted for this profile and
+//! chain. The agent's secret key is never read.
 
 #[cfg(test)]
 use super::owner_seed::with_owner_seed;
@@ -37,7 +41,6 @@ use stellar_agent_network::keyring::{
 };
 use zeroize::Zeroizing;
 
-/// Arguments for the owner-signed signer binding ceremony.
 #[derive(Debug, Args)]
 pub(crate) struct BindSignerArgs {
     #[arg(long, value_name = "NAME", help = help::PROFILE_REQUIRED)]
@@ -46,8 +49,7 @@ pub(crate) struct BindSignerArgs {
     owner_secret_env: String,
 }
 
-/// Why the ceremony refused: a refusal of the verb itself, or a classified
-/// wallet error such as a keyring failure, which keeps its own code.
+/// Why the command refused. A wallet error keeps its own code.
 #[derive(Debug)]
 enum Failure {
     Refused(&'static str, String),
@@ -56,7 +58,8 @@ enum Failure {
 impl From<OwnerSeedError> for Failure {
     fn from(error: OwnerSeedError) -> Self {
         let detail = match error {
-            // The flag value names no set variable, so the text names the flag.
+            // The value of the flag is not repeated. An operator can put the
+            // secret key there by mistake.
             OwnerSeedError::NotSet => {
                 "--owner-secret-env names an environment variable that is not set".to_owned()
             }
@@ -81,12 +84,13 @@ fn conflict() -> Failure {
         "the identity record does not name this profile, chain and pinned agent key".into(),
     )
 }
-/// A lock, pin or owner-entry content failure.
+/// Builds the refusal for a lock, a pin or an owner entry that cannot be used.
 fn storage(error: impl std::fmt::Display) -> Failure {
     Failure::Refused("profile.bind_signer_storage", error.to_string())
 }
 
-/// Clears enrolled owner entry bytes, including spare capacity, before release.
+/// The text of the owner entry, which can be a seed from an older version.
+/// Clearing covers the spare capacity of the string as well.
 struct OwnerEntryText(String);
 
 impl OwnerEntryText {
@@ -112,8 +116,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Pure validated inputs required before any backend, environment, lock, or
-/// filesystem effect during signer binding.
+/// The checked input of a binding. The checks read nothing but the profile, so
+/// a refusal comes before the keyring opens and the owner's secret key is read.
 struct ValidatedBindInput<'a> {
     name: &'a str,
     profile: &'a Profile,
@@ -149,10 +153,6 @@ impl<'a> ValidatedBindInput<'a> {
     }
 }
 
-/// The owner public key enrolled at `coordinate`.
-///
-/// Wraps the returned entry text in `Zeroizing<OwnerEntryText>` immediately so
-/// a legacy owner entry holding secret material is zeroized before release.
 fn enrolled_owner_key(coordinate: &KeyringEntryRef) -> Result<[u8; 32], Failure> {
     let raw = read_keyring_string(coordinate)?
         .map(OwnerEntryText)
@@ -249,6 +249,12 @@ where
     }
 }
 
+/// Reads the identity record of the signer and requires it to name the agent
+/// key of the profile.
+///
+/// A record that is bound to another profile or chain is a conflict. The
+/// command never overwrites it, because that would move a signer that the owner
+/// accepted elsewhere.
 fn read_matching_identity(
     input: &ValidatedBindInput<'_>,
     read_identity: &impl Fn(&KeyringEntryRef) -> Result<Option<String>, WalletError>,
@@ -265,6 +271,12 @@ fn read_matching_identity(
     Ok(record)
 }
 
+/// Binds the identity record to the owner `key`. Returns `false` when it
+/// already carries a valid signature of this owner.
+///
+/// The pinned owner decides who may bind. The enrolled owner counts only while
+/// no pin exists. A key that is both owner and signer is refused, because an
+/// agent could then approve itself.
 fn bind_validated_with_key(
     input: &ValidatedBindInput<'_>,
     window: &Path,
@@ -272,7 +284,7 @@ fn bind_validated_with_key(
     read_identity: &impl Fn(&KeyringEntryRef) -> Result<Option<String>, WalletError>,
     write_identity: &impl Fn(&KeyringEntryRef, &str) -> Result<(), WalletError>,
 ) -> Result<bool, Failure> {
-    // Early conflict refusal before creating the window directory or acquiring the lock.
+    // A conflict refuses before the directory and the lock file are created.
     let _ = read_matching_identity(input, read_identity)?;
     if let Some(parent) = window.parent() {
         std::fs::create_dir_all(parent).map_err(storage)?;
@@ -280,8 +292,8 @@ fn bind_validated_with_key(
     let lock =
         WindowStoreLock::acquire_for_with_retry(window, &input.profile.policy_window_state_key_id)
             .map_err(storage)?;
-    // Reread under the window lock so idempotency and replacement observe the
-    // serialized state rather than the pre-lock snapshot.
+    // Read again under the lock, because another process may have changed the
+    // record.
     let record = read_matching_identity(input, read_identity)?;
     let pin = pin::read(&lock, &PinScope::for_profile(window, input.profile)).map_err(storage)?;
     let expected_owner = match pin {
@@ -322,8 +334,8 @@ fn bind_validated_with_key(
             })
         })?;
     write_identity(&input.identity, &rendered)?;
-    // The record is committed; the row needs only the audit writer, and a
-    // payment waiting for this lock need not wait for that writer too.
+    // Released before the audit row, so that a payment that waits for this lock
+    // does not wait for the audit writer too.
     drop(lock);
     emit_signer_identity_enrolled(
         input.profile,
