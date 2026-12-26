@@ -250,7 +250,8 @@ use stellar_agent_core::policy::v1::validate_unsigned_policy_document;
 use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
 use stellar_agent_core::profile::loader::{self, ProfileSaveError};
 use stellar_agent_core::profile::name::{
-    bind_signer_command, enroll_owner_key_command, shell_word, sign_policy_command,
+    ENROLL_SIGNER_OPTIONS, bind_signer_command, enroll_owner_key_command, enroll_signer_command,
+    shell_word, sign_policy_command,
 };
 use stellar_agent_core::profile::owner_key::{OwnerKeyContext, refuse_reserved_key_coordinate};
 use stellar_agent_core::profile::protections::{ProtectionRequirements, ProtectionSetting};
@@ -267,9 +268,8 @@ use stellar_agent_stablecoin::pins::{USDC_MAINNET_ISSUER, USDC_TESTNET_ISSUER};
 
 use super::PROVISIONING_CLASSIC_FEE_CAP_STROOPS;
 use super::enroll_signer::{
-    CheckedSigner, ENROLL_OPTIONS, ENTRY_EXISTS, EnrollmentTarget, IDENTITY_BOUND_ELSEWHERE,
-    IDENTITY_INCOMPLETE, check_signer_secret, enroll, enroll_signer_command,
-    signer_from_secret_env, stored_signer_ref,
+    CheckedSigner, ENTRY_EXISTS, EnrollmentTarget, IDENTITY_BOUND_ELSEWHERE, IDENTITY_INCOMPLETE,
+    check_signer_secret, enroll, signer_from_secret_env, stored_signer_ref,
 };
 use super::rotate_attestation_key::write_attestation_key;
 use super::rotate_audit_key::{
@@ -1142,8 +1142,8 @@ async fn enroll_new_signer(
             with_remedy(
                 refusal,
                 &format!(
-                    "The profile and its keys are ready. Enroll the signer with {}.",
-                    enroll_signer_command(profile_name, ENROLL_OPTIONS)
+                    "The profile and its keys are ready. Enroll the signer with `{}`.",
+                    enroll_signer_command(profile_name, ENROLL_SIGNER_OPTIONS)
                 ),
             )
         })
@@ -1338,8 +1338,8 @@ fn next_steps(
     let mut steps = Vec::new();
     if !signer_enrolled {
         steps.push(format!(
-            "Run {} to register the MCP signer seed.",
-            enroll_signer_command(profile_name, ENROLL_OPTIONS)
+            "Run `{}` to register the MCP signer seed.",
+            enroll_signer_command(profile_name, ENROLL_SIGNER_OPTIONS)
         ));
     }
     if engine == PolicyEngineKind::V1 {
@@ -1379,8 +1379,8 @@ fn next_steps(
             sign_policy_command(profile_name)
         ));
         if protected {
-            steps.push(format!("Run `stellar-agent profile enable-protections --profile {word}` (alias enable-mainnet), then sign-policy again to sign the installation binding."));
-            steps.push(format!("Load the signed policy normally to advance its pin, then run `stellar-agent profile enable-protections --profile {word} --check`. Compare-only check cannot establish a pin."));
+            steps.push(format!("Run `stellar-agent profile enable-protections --profile {word}` (alias enable-mainnet), then `{}` to sign the installation binding.", sign_policy_command(profile_name)));
+            steps.push(format!("Run `stellar-agent profile enable-protections --profile {word} --check`, which lists what is still missing."));
             steps.push(format!("Use `stellar-agent approve serve --profile {word} --open-by-operator` for local consent, or --remote --confirm-remote-exposure for the signed origin. Provisioning and consent grant no runtime write permission."));
         }
     }
@@ -2041,6 +2041,16 @@ pub(super) mod tests {
         assert!(steps[4].contains("profile.protected_oracle_required"));
         assert!(steps[4].contains("`stellar-agent profile enable-protections --profile alpha`"));
         assert!(steps[5].contains("(add --origin-from ORIGIN_FILE for a signed origin)"));
+        assert_eq!(
+            steps[7..9],
+            [
+                "Run `stellar-agent profile enable-protections --profile alpha` (alias \
+                 enable-mainnet), then `stellar-agent profile sign-policy --profile alpha \
+                 --secret-env OWNER_SEED` to sign the installation binding.",
+                "Run `stellar-agent profile enable-protections --profile alpha --check`, which \
+                 lists what is still missing.",
+            ]
+        );
     }
 
     #[tokio::test]

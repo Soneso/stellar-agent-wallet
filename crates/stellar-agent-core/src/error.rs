@@ -81,7 +81,10 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::profile::name::{bind_signer_command, shell_word};
+use crate::profile::name::{
+    ENROLL_SIGNER_OPTIONS, REPAIR_SIGNER_OPTIONS, bind_signer_command, enroll_signer_command,
+    shell_word,
+};
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Top-level error enum
@@ -2182,7 +2185,7 @@ pub enum ValidationError {
     #[error(
         "profile '{profile}' audit log would be re-anchored from {current} to {proposed} \
          (entries:bytes); {next_step}",
-        next_step = reanchor_next_step(*unfinished_row)
+        next_step = reanchor_next_step(profile, *unfinished_row)
     )]
     AuditReanchorNotAcknowledged {
         /// The profile whose audit log would be re-anchored.
@@ -2854,13 +2857,14 @@ fn explicit_fee_above_cap_text(argument: &str, cap: u32, bound: FeeBound) -> Str
     )
 }
 
-/// What the operator does after the re-anchor report, given the byte offset of
-/// an unfinished last row.
+/// What the operator does after the re-anchor report for `profile`, given the
+/// byte offset of an unfinished last row.
 ///
 /// The offset counts only once no process appends: a running one can complete
 /// the row and leave another unfinished. A log cut before that row can agree
-/// with its anchor, and then needs no re-anchor.
-fn reanchor_next_step(unfinished_row: Option<u64>) -> String {
+/// with its anchor, and then needs no re-anchor. The error does not carry the
+/// path of the log, so `LOG_PATH` stands for it, as in `audit verify --help`.
+fn reanchor_next_step(profile: &str, unfinished_row: Option<u64>) -> String {
     match unfinished_row {
         None => "this accepts the current log as authoritative and cannot be undone — \
                  re-run with --acknowledge-rollback once you have established why the log changed"
@@ -2871,8 +2875,10 @@ fn reanchor_next_step(unfinished_row: Option<u64>) -> String {
              run this command again, because a running one can still be writing the row. If the \
              row is still reported, cut the file at the byte that run names, as \
              docs/maintainers/audit-log-recovery.md section 2.3 describes, then run \
-             `audit verify --profile` on the log; --acknowledge-rollback is needed only if that \
-             refuses the log"
+             `stellar-agent audit verify --profile {} LOG_PATH`, where LOG_PATH is the \
+             `audit_log_path` of the profile; --acknowledge-rollback is needed only if that \
+             refuses the log",
+            shell_word(profile)
         ),
     }
 }
@@ -3981,9 +3987,9 @@ pub enum AuthError {
 
     /// The protected profile has no valid enrolled signer pin.
     #[error("{}", if *reason == "malformed" {
-        format!("profile `{profile}` has a malformed `mcp_signer_default.account`; correct the profile file, then run `stellar-agent profile enroll-signer --profile {}`", shell_word(profile))
+        format!("profile `{profile}` has a malformed `mcp_signer_default.account`; correct the profile file, then run `{}`", enroll_signer_command(profile, ENROLL_SIGNER_OPTIONS))
     } else {
-        format!("profile `{profile}` has no enrolled signer identity; run `stellar-agent profile enroll-signer --profile {}` first", shell_word(profile))
+        format!("profile `{profile}` has no enrolled signer identity; run `{}` first", enroll_signer_command(profile, ENROLL_SIGNER_OPTIONS))
     })]
     EnrolledSignerUnpinned {
         /// The selected profile name.
@@ -4108,8 +4114,8 @@ fn format_enrolled_identity_unusable(
         "missing" | "malformed" | "unsupported_version" | "malformed_key" | "unsupported_role" => {
             format!(
                 "the enrolled signer identity of profile `{profile}` cannot be used ({reason}); \
-                 run `stellar-agent profile enroll-signer --profile {} --repair-identity`",
-                shell_word(profile)
+                 run `{}`",
+                enroll_signer_command(profile, REPAIR_SIGNER_OPTIONS)
             )
         }
         "unbound" | "owner_mismatch" | "binding_signature_invalid" => format!(
@@ -6346,6 +6352,29 @@ mod tests {
     }
 
     #[test]
+    fn enrolled_signer_unpinned_prints_the_command_with_its_required_option() {
+        for (reason, message) in [
+            (
+                "malformed",
+                "profile `ops` has a malformed `mcp_signer_default.account`; correct the profile \
+                 file, then run `stellar-agent profile enroll-signer --profile ops --secret-env \
+                 SIGNER_SEED`",
+            ),
+            (
+                "placeholder",
+                "profile `ops` has no enrolled signer identity; run `stellar-agent profile \
+                 enroll-signer --profile ops --secret-env SIGNER_SEED` first",
+            ),
+        ] {
+            let error = AuthError::EnrolledSignerUnpinned {
+                profile: "ops".to_owned(),
+                reason,
+            };
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[test]
     fn enrolled_identity_unusable_formats_repair_identity_reasons() {
         for reason in [
             "missing",
@@ -8279,6 +8308,12 @@ mod tests {
                 ValidationError::AuditTipAnchorMissing {
                     profile: profile(),
                     evidence: "an anchor".to_owned(),
+                },
+                ValidationError::AuditReanchorNotAcknowledged {
+                    profile: profile(),
+                    current: "1:10".to_owned(),
+                    proposed: "2:20".to_owned(),
+                    unfinished_row: Some(20),
                 },
                 ValidationError::AuditUnauthenticatedTailNotAcknowledged {
                     profile: profile(),

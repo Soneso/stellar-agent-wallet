@@ -6,8 +6,9 @@
 //!
 //! The endpoint is that of the profile that `--profile` or
 //! `STELLAR_AGENT_PROFILE` names, whose client can read the key of the endpoint
-//! from the keyring. Without a name it is `--rpc-url`, else public testnet, and
-//! no credential is sent.
+//! from the keyring. `--rpc-url` replaces the endpoint of a standard testnet
+//! profile, and a protected profile refuses it. Without a name the endpoint is
+//! `--rpc-url`, else public testnet, and no credential is sent.
 //!
 //! # Output
 //!

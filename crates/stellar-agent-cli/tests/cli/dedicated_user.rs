@@ -120,7 +120,7 @@ fn stdin_command(
     fixture: &ProtectedConsentFixture,
     verb: &str,
     extra: &[&str],
-    body: &str,
+    body: impl AsRef<[u8]>,
 ) -> (i32, serde_json::Value, String) {
     let mut child = command(fixture)
         .args(["profile", verb, "--profile", NAME])
@@ -134,7 +134,7 @@ fn stdin_command(
         .stdin
         .take()
         .unwrap()
-        .write_all(body.as_bytes())
+        .write_all(body.as_ref())
         .unwrap();
     let output = child.wait_with_output().unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -443,6 +443,13 @@ fn apply_fragment_stdin_applies_and_refuses() {
     assert_eq!(code, 65);
     assert_eq!(envelope["error"]["code"], "profile.fragment_key_refused");
     assert_eq!(stderr, "refused: profile.fragment_key_refused\n");
+    let (code, envelope, _) = stdin_command(&fixture, "apply-fragment", &[], b"\xff");
+    assert_eq!(code, 1);
+    assert_eq!(envelope["error"]["code"], "profile.fragment_io_failed");
+    assert_eq!(
+        envelope["error"]["message"],
+        "The profile fragment cannot be read or persisted: invalid data."
+    );
     assert_eq!(
         tree_hash(&fixture),
         before,

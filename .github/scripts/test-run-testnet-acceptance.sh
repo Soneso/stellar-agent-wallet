@@ -796,7 +796,7 @@ LAST_SKIPS=99
 ATTEMPT_STATUSES=""
 record_attempt fixture feature fixture
 status=$?
-printf 'seconds:%s skips:%s\\n' "$LAST_SECONDS" "$LAST_SKIPS"
+printf 'status:%s seconds:%s skips:%s\\n' "$LAST_STATUS" "$LAST_SECONDS" "$LAST_SKIPS"
 exit "$status"
 """
         def run(extra):
@@ -825,7 +825,7 @@ exit "$status"
         assert (directory / "fixture.attempt-3.log").read_text() == "fixture-log\n"
         assert (directory / "fixture.attempt-3.status").read_text() == "0\n"
         assert (directory / "fixture.attempt-3.metrics").read_text() == "7 2\n"
-        assert result.stdout == "fixture-log\nseconds:7 skips:2\n", "recording preserves duration and skips"
+        assert result.stdout == "fixture-log\nstatus:0 seconds:7 skips:2\n", "recording preserves duration and skips"
         (directory / "fixture.attempt-4.metrics").write_text("retained-metrics")
         result = run({"TESTNET_ATTEMPT_DIR": str(directory)})
         assert result.returncode == 0 and (directory / "fixture.attempt-5.status").read_text() == "0\n"
@@ -834,7 +834,7 @@ exit "$status"
         blocker.write_text("retain")
         result = run({"TESTNET_ATTEMPT_DIR": str(blocker)})
         assert result.returncode == 3 and "fixture-log" not in result.stdout
-        assert result.stdout == "seconds:0 skips:0\n", "failed record setup resets the duration and skips"
+        assert result.stdout == "status:3 seconds:0 skips:0\n", "failed record setup resets the duration and skips"
         assert f"attempt directory setup failed: {blocker}" in result.stderr
         race = base / "race"
         collision = script.replace('ATTEMPT_STATUSES=""', """
@@ -863,9 +863,39 @@ ATTEMPT_STATUSES=""
             finally:
                 tail, errors = child.communicate("stream-ack\n", timeout=5)
             assert child.returncode == 0, errors
-            assert tail == "stream-ack\nseconds:7 skips:2\n"
+            assert tail == "stream-ack\nstatus:0 seconds:7 skips:2\n"
         assert (base / "stream/fixture.attempt-1.log").read_text() == "stream-ready\nstream-ack\n"
-        # Exercise main as well: setup failures are share failures with their own notes.
+        # The parts of a record that can be missing. The attempts whose status is
+        # 1 would be repeated if they counted.
+        cut_record = ("attempt ended before it recorded its status and measurements: "
+                      "{record}.status or {record}.metrics")
+        unrecorded = [
+            ("ended", "run_suite() { exit 1; }\n", cut_record),
+            ("cut-status", """run_suite() {
+  printf() { if [ "$1" = '%s\\n' ]; then builtin printf %s "$2"; else builtin printf "$@"; fi; }
+  return 1
+}
+""", cut_record),
+            ("cut-metrics", """run_suite() {
+  printf() { if [ "$1" = '%s %s\\n' ]; then builtin printf '%s %s' "$2" "$3"; else builtin printf "$@"; fi; }
+  LAST_SECONDS=7; LAST_SKIPS=2; return 1
+}
+""", cut_record),
+            ("no-skips", "run_suite() { LAST_SKIPS=; return 1; }\n", cut_record),
+            ("lost-payment", """run_suite() { echo ' field=payment_sent '; return 1; }
+tee() { grep -v payment_sent; return 1; }
+""", "attempt log could not be written: {record}.log"),
+        ]
+        for label, setup, message in unrecorded:
+            directory = base / f"direct-{label}"
+            message = message.format(record=directory / "fixture.attempt-1")
+            result = subprocess.run(
+                ["bash"], input=script.replace("record_attempt fixture", setup + "record_attempt fixture"),
+                cwd=base, env={**os.environ, "TESTNET_ATTEMPT_DIR": str(directory)},
+                capture_output=True, text=True)
+            assert result.returncode == 3 and message in result.stderr, (label, result)
+            assert result.stdout == "status:3 seconds:0 skips:0\n", (label, result)
+        # Exercise main as well: record failures are share failures with their own notes.
         main_script = f'. "{driver}"\n' + """
 SUITES=("stellar-agent-cli testnet-acceptance claim_testnet_acceptance")
 FILTER=''
@@ -881,18 +911,24 @@ main
             *[(suffix, 'set() { printf competing > "$TESTNET_ATTEMPT_DIR/claim_testnet_acceptance.attempt-1.'
                + suffix + '"; builtin set "$@"; }\n', base / suffix, "attempt record reservation failed:")
               for suffix in ("log", "status", "metrics")],
+            *[(label, setup, base / label,
+               message.format(record=base / label / "claim_testnet_acceptance.attempt-1"))
+              for label, setup, message in unrecorded],
         ]:
             summary = base / f"summary-{label}"
             result = subprocess.run(["bash"], input=main_script.replace("main\n", setup + "main\n"),
                                     cwd=base, text=True, capture_output=True,
                                     env={**os.environ, "TESTNET_ATTEMPT_DIR": str(directory),
-                                         "GITHUB_STEP_SUMMARY": str(summary), "MAINNET_WRITE": "off"})
+                                         "GITHUB_STEP_SUMMARY": str(summary), "MAINNET_WRITE": "off",
+                                         "RETRY_COOLDOWN": "0"})
             assert result.returncode == 1, result
+            assert not list(directory.glob("*.attempt-2.*")), "record failures cannot trigger a retry"
             assert "unexpected-suite" not in result.stdout
             assert message in result.stderr and message in result.stdout, result
             assert f"| stellar-agent-cli/claim_testnet_acceptance | FAIL ({message}" in summary.read_text()
-            assert ", ," not in summary.read_text(), "setup failure has no empty attempt note"
-            if label != "mkdir":
+            assert ", 0 s) | 0 |" in summary.read_text(), summary.read_text()
+            assert ", ," not in summary.read_text(), "record failure has no empty attempt note"
+            if label in ("log", "status", "metrics"):
                 assert (directory / f"claim_testnet_acceptance.attempt-1.{label}").read_text() == "competing"
         browser = main_script.replace(
             'stellar-agent-cli testnet-acceptance claim_testnet_acceptance',

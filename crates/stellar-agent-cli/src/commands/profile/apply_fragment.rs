@@ -9,7 +9,7 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_core::profile::{
     ResolvedProfileName,
-    loader::{ProfileFragmentError, apply_fragment_on_disk, default_profile_dir},
+    loader::{ProfileFragmentError, ProfileSaveError, apply_fragment_on_disk, default_profile_dir},
     schema::{Profile, ProviderRole},
 };
 
@@ -17,10 +17,9 @@ const KEY_REFUSED: (&str, &str) = (
     "profile.fragment_key_refused",
     "The fragment names a protected profile field.",
 );
-const IO_FAILED: (&str, &str) = (
-    "profile.fragment_io_failed",
-    "The profile fragment cannot be read or persisted.",
-);
+/// Kept apart from `io.profile_save` of the other commands, because scripts read
+/// this code.
+const IO_FAILED: &str = "profile.fragment_io_failed";
 
 /// Arguments for `profile apply-fragment`.
 #[derive(Debug, Args)]
@@ -57,7 +56,7 @@ fn report(result: Result<Profile, ProfileFragmentError>) -> i32 {
             eprintln!("{}", credential_roles_line(&profile));
             0
         }
-        Err(ProfileFragmentError::Io(_)) => io_failed(),
+        Err(ProfileFragmentError::Save(error)) => io_failed(&error.cause()),
         Err(ProfileFragmentError::KeyRefused) => refused(
             KEY_REFUSED.0,
             &Envelope::<()>::err_raw(KEY_REFUSED.0, KEY_REFUSED.1),
@@ -79,7 +78,8 @@ fn report(result: Result<Profile, ProfileFragmentError>) -> i32 {
             });
             refused(error.code(), &Envelope::<()>::err(&error))
         }
-        Err(_) => io_failed(),
+        // Required by the non-exhaustive enum; every present variant is above.
+        Err(error) => io_failed(&error.to_string()),
     }
 }
 
@@ -90,8 +90,11 @@ fn refused(code: &str, envelope: &Envelope<()>) -> i32 {
     super::INVALID_INPUT_EXIT_CODE
 }
 
-fn io_failed() -> i32 {
-    render_json(&Envelope::<()>::err_raw(IO_FAILED.0, IO_FAILED.1));
+fn io_failed(cause: &str) -> i32 {
+    render_json(&Envelope::<()>::err_raw(
+        IO_FAILED,
+        format!("The profile fragment cannot be read or persisted: {cause}."),
+    ));
     1
 }
 
@@ -101,12 +104,13 @@ pub(super) fn run(args: &ApplyFragmentArgs) -> i32 {
         render_json(&profile_access_envelope(&error));
         return 1;
     }
-    let Ok(dir) = default_profile_dir() else {
-        return io_failed();
+    let dir = match default_profile_dir() {
+        Ok(dir) => dir,
+        Err(error) => return io_failed(&ProfileSaveError::NoStateDir(error).cause()),
     };
     let mut body = String::new();
-    if std::io::stdin().read_to_string(&mut body).is_err() {
-        return io_failed();
+    if let Err(error) = std::io::stdin().read_to_string(&mut body) {
+        return io_failed(&error.kind().to_string());
     }
     report(apply_fragment_on_disk(&args.profile, &dir, &body, None))
 }
@@ -309,6 +313,44 @@ mod tests {
             report(apply_fragment_on_disk("main", dir.path(), FRAGMENT, None)),
             1
         );
+    }
+
+    /// A failed save keeps its code and names the cause, without the path that an
+    /// I/O error can hold.
+    #[test]
+    #[serial_test::serial]
+    fn a_failed_save_names_its_cause_and_no_path() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        if let Some((stdout, _)) = capture(
+            "commands::profile::apply_fragment::tests::a_failed_save_names_its_cause_and_no_path",
+        ) {
+            assert_eq!(stdout.matches("\"profile.fragment_io_failed\"").count(), 2);
+            for cause in [
+                "the lock file `<name>.profile.lock` of the profile cannot be used: invalid input \
+                 parameter",
+                "no storage space",
+            ] {
+                let message =
+                    format!("\"The profile fragment cannot be read or persisted: {cause}.\"");
+                assert!(stdout.contains(&message), "{message}: {stdout}");
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        profile(dir.path());
+        crate::common::test_support::obstruct_profile_write(dir.path(), "main");
+        let full = ProfileSaveError::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "/path-sentinel/.tmp1",
+        ));
+        for result in [
+            apply_fragment_on_disk("main", dir.path(), FRAGMENT, None),
+            Err(full.into()),
+        ] {
+            assert_eq!(report(result), 1);
+        }
     }
 
     #[test]

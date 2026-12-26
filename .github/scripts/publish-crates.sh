@@ -65,9 +65,16 @@ VERIFY_TIMEOUT=600
 # The registry admits one new crate every ten minutes; 20 seconds of margin
 # put the retry past the refill.
 RATE_LIMIT_WAIT=620
+# Seconds for the registry index to serve a dependency from an earlier tier.
+INDEX_WAIT=60
 # A crate waits at most this many times for the rate limit or the index, so a
 # failure that repeats ends the run.
 RETRY_WAIT_LIMIT=6
+# Seconds between attempts while crates.io or the network is unavailable.
+NETWORK_RETRY_WAIT=120
+# A crate waits at most this many times for the network, so an outage that
+# lasts ends the run.
+NETWORK_RETRY_LIMIT=8
 
 if ! METADATA=$(cargo metadata --no-deps --format-version 1); then
   echo "cargo metadata failed" >&2
@@ -265,13 +272,13 @@ publish_one() {
       fi
     elif grep -qiE "no matching package named|failed to select a version" "$log"; then
       if [ "$attempt" -le "$RETRY_WAIT_LIMIT" ]; then
-        echo "INDEX-WAIT $name (attempt $attempt), sleeping 60s"
-        sleep 60
+        echo "INDEX-WAIT $name (attempt $attempt), sleeping ${INDEX_WAIT}s"
+        sleep "$INDEX_WAIT"
         continue
       fi
-    elif grep -qiE "503|service unavailable|connection|timed out|spurious network" "$log" && [ "$attempt" -le 8 ]; then
-      echo "NET-RETRY $name (attempt $attempt), sleeping 120s"
-      sleep 120
+    elif grep -qiE "503|service unavailable|connection|timed out|spurious network" "$log" && [ "$attempt" -le "$NETWORK_RETRY_LIMIT" ]; then
+      echo "NET-RETRY $name (attempt $attempt), sleeping ${NETWORK_RETRY_WAIT}s"
+      sleep "$NETWORK_RETRY_WAIT"
       continue
     fi
     echo "FAIL $name rc=$rc (attempt $attempt)"

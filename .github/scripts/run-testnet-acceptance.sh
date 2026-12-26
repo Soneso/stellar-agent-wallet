@@ -521,7 +521,9 @@ build_acceptance_binary() {
 }
 
 # Streams and records each attempt without replacing earlier records.
-# Returns 3 with RECORD_ERROR when the directory or record reservation fails.
+# Returns 3 with RECORD_ERROR when the directory or record reservation fails,
+# when the log cannot be written, or when the attempt ends before its record is
+# complete.
 # shellcheck source=.github/scripts/run-testnet-attempt.sh
 # shellcheck disable=SC1091 # The single-file gate does not follow sourced helpers.
 . "$REPO_ROOT/.github/scripts/run-testnet-attempt.sh"

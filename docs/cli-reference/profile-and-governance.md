@@ -802,6 +802,7 @@ Success exits 0 with one JSON envelope. The last stderr line is
 Refusal exits 65 with one stderr line `refused: <code>` and an error envelope.
 Loader refusals retain their validation codes. Protected keys use
 `profile.fragment_key_refused`. Profile access and I/O failures exit 1.
+An I/O failure is `profile.fragment_io_failed`, and its message names the cause.
 So does `profile.busy`, while another command changes the profile file; run the command again.
 
 ### `profile enable-mainnet`

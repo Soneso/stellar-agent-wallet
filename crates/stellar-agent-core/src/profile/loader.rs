@@ -2367,9 +2367,9 @@ pub enum ProfileFragmentError {
     /// Another command holds the profile lock.
     #[error("{PROFILE_BUSY_REASON}; run the command again")]
     Busy,
-    /// Reading or persisting the profile fails.
+    /// The profile cannot be saved for a reason that no other variant names.
     #[error("the profile fragment cannot be persisted: {0}")]
-    Io(#[from] std::io::Error),
+    Save(#[source] ProfileSaveError),
 }
 
 impl From<ProfileSaveError> for ProfileFragmentError {
@@ -2382,10 +2382,7 @@ impl From<ProfileSaveError> for ProfileFragmentError {
             ProfileSaveError::InvalidName { reason } => {
                 Self::Load(ProfileLoadError::InvalidName { reason })
             }
-            ProfileSaveError::Io(error) => Self::Io(error),
-            ProfileSaveError::LockUnusable { kind } => Self::Io(std::io::Error::new(kind, error)),
-            // An edit returns no other error; the cause stays in the source.
-            other => Self::Io(std::io::Error::other(other)),
+            error => Self::Save(error),
         }
     }
 }
@@ -2674,11 +2671,11 @@ impl ProfileSaveError {
         if let Some(refusal) = self.to_validation_error() {
             return WalletError::Validation(refusal);
         }
-        let cause = match self {
-            // The error's own text can name the full path of the temporary file.
-            Self::Io(error) => error.kind().to_string(),
-            Self::LockUnusable { .. } => self.to_string(),
-            Self::NoStateDir(_) => "could not determine the profile directory".to_owned(),
+        match self {
+            Self::Io(_) | Self::LockUnusable { .. } | Self::NoStateDir(_) => WalletError::Io {
+                source_kind: IoSource::ProfileSave,
+                message: format!("{operation}: {}", self.cause()).into(),
+            },
             // Only `Serialize` gets here: the refusals returned above. They are
             // named so that a new variant does not compile without a decision.
             Self::Serialize(_)
@@ -2689,15 +2686,22 @@ impl ProfileSaveError {
             | Self::SignerAlreadyPinned
             | Self::ProviderRecordRefused { .. }
             | Self::StateNameTaken { .. }
-            | Self::AlreadyExists { .. } => {
-                return WalletError::Internal(InternalError::UnexpectedState {
-                    detail: format!("{operation}: {self}"),
-                });
-            }
-        };
-        WalletError::Io {
-            source_kind: IoSource::ProfileSave,
-            message: format!("{operation}: {cause}").into(),
+            | Self::AlreadyExists { .. } => WalletError::Internal(InternalError::UnexpectedState {
+                detail: format!("{operation}: {}", self.cause()),
+            }),
+        }
+    }
+
+    /// Why the save failed, for a message that names the operation itself: the
+    /// kind of an I/O error, a fixed text for [`Self::NoStateDir`], otherwise the
+    /// text of the error.
+    #[must_use]
+    pub fn cause(&self) -> String {
+        match self {
+            // The error's own text can name the full path of the temporary file.
+            Self::Io(error) => error.kind().to_string(),
+            Self::NoStateDir(_) => "could not determine the profile directory".to_owned(),
+            _ => self.to_string(),
         }
     }
 }
@@ -10903,7 +10907,7 @@ mod tests {
                 Ok(_) => Ok(()),
                 Err(ProfileFragmentError::Busy) => Err(ProfileSaveError::Busy),
                 Err(ProfileFragmentError::Load(error)) => Err(error.into()),
-                Err(ProfileFragmentError::Io(error)) => Err(ProfileSaveError::Io(error)),
+                Err(ProfileFragmentError::Save(error)) => Err(error),
                 Err(error) => panic!("{error}"),
             }
         }),
@@ -11263,14 +11267,19 @@ mod tests {
             for (what, edit) in EDITS {
                 let error = edit("edited", &dir).unwrap_err();
                 assert!(
-                    // The fragment edit carries the refusal as an I/O error.
-                    matches!(
-                        error,
-                        ProfileSaveError::LockUnusable { .. } | ProfileSaveError::Io(_)
-                    ) && error.to_string().contains(".profile.lock"),
+                    matches!(error, ProfileSaveError::LockUnusable { .. })
+                        && error.to_string().contains(".profile.lock"),
                     "{what}: {error:?}"
                 );
             }
+            let error =
+                apply_fragment_on_disk("edited", &dir, REMOTE_APPROVAL_FRAGMENT, None).unwrap_err();
+            let source = std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<ProfileSaveError>());
+            assert!(
+                matches!(source, Some(ProfileSaveError::LockUnusable { .. })),
+                "{error:?}"
+            );
             assert_eq!(target.exists(), exists);
         }
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "target");

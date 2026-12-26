@@ -23,8 +23,8 @@ use stellar_agent_core::audit_log::{
 use stellar_agent_core::cross_check::CrossCheckValue;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{
-    AuthError, InternalError, NetworkError, PROFILE_BUSY_REASON, SubmissionError, ValidationError,
-    WalletError,
+    AuthError, InternalError, IoSource, NetworkError, PROFILE_BUSY_REASON, SubmissionError,
+    ValidationError, WalletError,
 };
 use stellar_agent_core::file_lock::HeldFileLock;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
@@ -160,6 +160,10 @@ async fn probe_pool_channels(
     Ok((client, present, absent_channels))
 }
 
+/// It gives no advice to resume: [`init_error_envelope`] knows whether a
+/// checkpoint is stored, and `--resume` refuses without one.
+const SAVE_OPERATION: &str = "pool state could not be saved";
+
 fn persist(
     name: &str,
     master: &KeyringEntryRef,
@@ -167,18 +171,7 @@ fn persist(
 ) -> Result<(), WalletError> {
     loader::set_pool_initialization(name, master, Some(pending))
         .map(|_| ())
-        .map_err(|error| map_pool_save_error(&error))
-}
-
-fn map_pool_save_error(error: &loader::ProfileSaveError) -> WalletError {
-    error.to_validation_error().map_or_else(
-        || {
-            unavailable(format!(
-                "pool state could not be saved; resume initialization: {error}"
-            ))
-        },
-        WalletError::Validation,
-    )
+        .map_err(|error| error.to_wallet_error(SAVE_OPERATION))
 }
 
 /// Serializes seed replacement, recovery and completion across processes.
@@ -381,8 +374,8 @@ where
 
 /// The error envelope of a failed run. It names [`resume_command`] in the details
 /// while the stored profile holds a pending initialization. The message names it
-/// too when another command then holds the profile file, and always when a signed
-/// request left the wallet.
+/// too when another command then holds the profile file or the file cannot be
+/// saved, and always when a signed request left the wallet.
 fn init_error_envelope(args: &PoolInitArgs, error: &WalletError) -> Envelope<()> {
     let resolved = resolve_profile_name(args.profile.as_deref());
     let resume = resume_command(&resolved.name);
@@ -401,6 +394,12 @@ fn init_error_envelope(args: &PoolInitArgs, error: &WalletError) -> Envelope<()>
             // The same command without `--resume` refuses a pending creation.
             WalletError::Validation(ValidationError::ProfileBusy) if pending => {
                 detail.message = format!("{PROFILE_BUSY_REASON}; run `{resume}`");
+            }
+            WalletError::Io {
+                source_kind: IoSource::ProfileSave,
+                ..
+            } if pending => {
+                detail.message.push_str(&format!("; run `{resume}`"));
             }
             _ => {}
         }
@@ -946,7 +945,7 @@ fn complete(
         master,
         &PoolConfig::new(pending.channels.len(), pending.channels.clone()),
     )
-    .map_err(|error| map_pool_save_error(&error))?;
+    .map_err(|error| error.to_wallet_error(SAVE_OPERATION))?;
     let key = crate::commands::profile::audit_emit::load_audit_hmac_key(profile, name)?;
     let reader = AuditReader::new(audit.clone(), Some(*key));
     let tx_hash_redacted = pending
@@ -975,7 +974,7 @@ fn complete(
             })?;
     }
     loader::set_pool_initialization(name, master, None)
-        .map_err(|error| map_pool_save_error(&error))?;
+        .map_err(|error| error.to_wallet_error(SAVE_OPERATION))?;
     serde_json::to_value(PoolInitResult {
         profile: name.to_owned(),
         channel_count: pending.channels.len(),
@@ -1239,6 +1238,48 @@ mod tests {
                 detail.message,
                 format!("another command is changing this profile; {next}")
             );
+        }
+    }
+
+    /// Only a stored checkpoint can be resumed, so the message and the details of
+    /// a failed save name the resume command only then.
+    #[test]
+    #[serial]
+    fn a_failed_pool_save_names_the_resume_only_for_a_stored_checkpoint() {
+        use crate::common::test_support::{obstruct_profile_write, save_profile};
+        let master = KeyringEntryRef::default_pool_master_key("pending");
+        let pending = super::super::output_tests::pending(None);
+        let mut args = pool_init_args(Some(1), false);
+        args.profile = Some("pending".to_owned());
+        for (checkpoint_stored, advice, details) in [
+            (false, "", None),
+            (
+                true,
+                "; run `stellar-agent pool init --resume --profile pending`",
+                Some(serde_json::json!({
+                    "resume_with": "stellar-agent pool init --resume --profile pending"
+                })),
+            ),
+        ] {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            save_profile(home.path(), "pending", false, false);
+            if checkpoint_stored {
+                persist("pending", &master, &pending).unwrap();
+            }
+            obstruct_profile_write(&home.path().join("profiles"), "pending");
+            let error = persist("pending", &master, &pending).unwrap_err();
+            let detail = init_error_envelope(&args, &error).error.unwrap();
+            assert_eq!(detail.code, "io.profile_save");
+            assert_eq!(
+                detail.message,
+                format!(
+                    "io (profile save): pool state could not be saved: the lock file \
+                     `<name>.profile.lock` of the profile cannot be used: invalid input \
+                     parameter{advice}"
+                )
+            );
+            assert_eq!(detail.details, details);
         }
     }
 

@@ -123,7 +123,9 @@ use stellar_agent_core::audit_log::KeyPurpose;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{AuthError, InternalError, ValidationError, WalletError};
 use stellar_agent_core::observability::{RedactedStrkey, redact_path_in_message};
-use stellar_agent_core::profile::name::{bind_signer_command, shell_word};
+use stellar_agent_core::profile::name::{
+    ENROLL_SIGNER_OPTIONS, REPAIR_SIGNER_OPTIONS, bind_signer_command, enroll_signer_command,
+};
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile, signer_identity_entry_ref};
 use stellar_agent_core::profile::signer_identity::{
     SignerIdentityRecord, SignerIdentityRecordError,
@@ -162,25 +164,12 @@ pub(super) const ENTRY_EXISTS: &str = "enroll_signer.entry_exists";
 /// The wire code of an enrollment that ends without an identity record.
 pub(super) const IDENTITY_INCOMPLETE: &str = "profile.enroll_signer_identity_incomplete";
 
-/// The options that enroll a key where none is stored. `SIGNER_SEED` stands for
-/// the environment variable with the signer's secret key.
-pub(super) const ENROLL_OPTIONS: &str = "--secret-env SIGNER_SEED";
-
-/// The options that write the identity record of the stored key.
-const REPAIR_OPTIONS: &str = "--repair-identity";
-
-/// The `enroll-signer` command for `profile_name`, in backticks, as the messages
-/// print it. The name is quoted for a POSIX shell.
-pub(super) fn enroll_signer_command(profile_name: &str, options: &str) -> String {
-    format!(
-        "`stellar-agent profile enroll-signer --profile {} {options}`",
-        shell_word(profile_name)
-    )
-}
-
 /// The [`enroll_signer_command`] that replaces the stored key.
 fn replace_signer_command(profile_name: &str) -> String {
-    enroll_signer_command(profile_name, &format!("{ENROLL_OPTIONS} --force"))
+    format!(
+        "{} --force",
+        enroll_signer_command(profile_name, ENROLL_SIGNER_OPTIONS)
+    )
 }
 
 /// The profile field a refused signer coordinate names.
@@ -578,8 +567,8 @@ fn check_repair_target(
             format!(
                 "profile '{profile_name}' pins no signer address at \
                  `mcp_signer_default.account`, so there is no enrollment to repair. Enroll the \
-                 signer with {}.",
-                enroll_signer_command(profile_name, ENROLL_OPTIONS)
+                 signer with `{}`.",
+                enroll_signer_command(profile_name, ENROLL_SIGNER_OPTIONS)
             ),
         ));
     }
@@ -717,16 +706,16 @@ where
             String::new()
         } else {
             format!(
-                " After an interrupted enrollment, run {} to write what is missing for the stored \
+                " After an interrupted enrollment, run `{}` to write what is missing for the stored \
                  key.",
-                enroll_signer_command(profile_name, REPAIR_OPTIONS)
+                enroll_signer_command(profile_name, REPAIR_SIGNER_OPTIONS)
             )
         };
         return Err(Envelope::<()>::err_raw(
             ENTRY_EXISTS,
             format!(
                 "an entry is already enrolled at keyring service '{}' account '{}'.{repair} \
-                 To replace the stored key, run {}.",
+                 To replace the stored key, run `{}`.",
                 entry_ref.service,
                 entry_ref.account,
                 replace_signer_command(profile_name),
@@ -891,12 +880,12 @@ fn identity_incomplete(
         format!(
             "the signer seed of profile '{profile_name}' is enrolled at keyring service '{}' \
              account '{}', but its identity record at account '{}' could not be written ({}). \
-             The seed and the pin are kept. Run {} to write the record.",
+             The seed and the pin are kept. Run `{}` to write the record.",
             seed_ref.service,
             seed_ref.account,
             identity_ref.account,
             error.code(),
-            enroll_signer_command(profile_name, REPAIR_OPTIONS),
+            enroll_signer_command(profile_name, REPAIR_SIGNER_OPTIONS),
         ),
     )
 }
@@ -917,9 +906,9 @@ fn identity_removed_before_failed_seed(
 ) -> Envelope<()> {
     let state = if previous_seed_kept {
         format!(
-            "The previous seed is kept. Re-run with `--force` to replace it, or run {} \
+            "The previous seed is kept. Re-run with `--force` to replace it, or run `{}` \
              to write the record for the kept seed when it derives to the pinned address.",
-            enroll_signer_command(profile_name, REPAIR_OPTIONS)
+            enroll_signer_command(profile_name, REPAIR_SIGNER_OPTIONS)
         )
     } else {
         "No seed was stored there. Re-run the command to enroll the seed.".to_owned()
@@ -969,7 +958,7 @@ where
             )
         } else {
             format!(
-                "a version 1 record needs a new enrollment: {}",
+                "a version 1 record needs a new enrollment: `{}`",
                 replace_signer_command(profile_name)
             )
         };

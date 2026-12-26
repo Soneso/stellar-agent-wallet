@@ -106,6 +106,27 @@ pub fn bind_signer_command(profile_name: &str) -> String {
     )
 }
 
+/// The options of [`enroll_signer_command`] that enroll a key.
+///
+/// `SIGNER_SEED` stands for the environment variable with the signer's secret
+/// key, as `OWNER_SEED` does in [`sign_policy_command`] for the owner's.
+pub const ENROLL_SIGNER_OPTIONS: &str = "--secret-env SIGNER_SEED";
+
+/// The option of [`enroll_signer_command`] that writes the identity record of
+/// the stored key.
+pub const REPAIR_SIGNER_OPTIONS: &str = "--repair-identity";
+
+/// The `enroll-signer` command for `profile_name` with `options`, which are
+/// [`ENROLL_SIGNER_OPTIONS`] or [`REPAIR_SIGNER_OPTIONS`]. A caller adds
+/// `--force` where an enrolled key is replaced.
+#[must_use]
+pub fn enroll_signer_command(profile_name: &str, options: &str) -> String {
+    format!(
+        "stellar-agent profile enroll-signer --profile {} {options}",
+        shell_word(profile_name)
+    )
+}
+
 /// Where a resolved profile name came from.
 ///
 /// Returned as part of [`ResolvedProfileName`]. `Flag` and `Env` both mean the
