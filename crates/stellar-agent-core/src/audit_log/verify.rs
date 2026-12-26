@@ -1,52 +1,29 @@
-//! Chain-walk verification algorithm for the hash-chained audit log.
+//! Verification of a hash-chained audit log.
 //!
-//! Provides [`verify_log`], which walks the chain of log files (oldest rotated
-//! first, then the active file) and verifies that:
+//! [`verify_log`] walks the rotated archives, oldest first, and then the active
+//! file. It checks that:
 //!
-//! 1. Every entry's `previous_entry_hash` matches the hash computed from the
-//!    prior entry's canonical body.
-//! 2. The cross-file chain bridge: the first entry of each non-first file must
-//!    chain off the last entry of the preceding file.
-//! 3. Each rotated file's last entry is a rotation handoff whose
-//!    `next_file_name` matches that file's own archive basename (detecting file
-//!    substitution in the chain). An earlier handoff in the file is an entry
-//!    like any other: a release up to `v0.1.0-alpha.12` could write one when the
-//!    rename of a rotation failed.
-//! 4. The chain-root HMAC tag (in the `<file>.root_hmac` sidecar) verifies
-//!    against the chain root entry for each non-empty file when an HMAC key is
-//!    supplied. If `hmac_key` is `Some` and the sidecar is missing for a
-//!    non-empty file, [`VerifyError::HmacSidecarMissing`] is returned; empty or
-//!    whitespace-only files skip sidecar verification. The root tag covers each
-//!    non-empty file's first entry only.
-//! 5. With a key, the entry-tag walk: once tags are in force, every entry
-//!    carries a valid entry tag, or is covered by a valid keyed start or a
-//!    valid quarantine row after it. A failure is
-//!    [`VerifyError::EntryTagInvalid`].
+//! 1. every entry names the hash of the entry before it;
+//! 2. the first entry of each later file names the hash of the last entry of
+//!    the file before it;
+//! 3. the last entry of every archive is a rotation handoff that names the
+//!    archive's own file name, so one file cannot stand in for another. An
+//!    earlier handoff is an ordinary entry: a release up to `v0.1.0-alpha.12`
+//!    could write one when the rename of a rotation failed;
+//! 4. with a key, the `<file>.root_hmac` tag of every file with entries verifies
+//!    over its first entry;
+//! 5. with a key, the entry tags verify under the rules of `EntryTagWalk`.
 //!
 //! Without a `<log>.pruned` marker the first file starts from
-//! [`ZERO_BLOCK_HASH`]. With one, the first file starts from the seed the marker
-//! records for it as either boundary, the rule the prune applies too; a marker
-//! that names neither boundary fails with [`VerifyError::ChainBroken`] at line
-//! 1 of that file. A nonzero marker seed produces
-//! [`VerifyWarning::PrunedPrefix`]. With a key,
-//! the marker's tag must verify before the walk. Without a key it is untrusted
-//! bookkeeping. Every subsequent bridge, entry, sidecar, and anchor check holds.
+//! [`ZERO_BLOCK_HASH`]. With one it starts from the seed that the marker records
+//! for this file. A marker that names other files fails the walk, because
+//! nothing then records where the retained history starts. With a key the
+//! marker's own tag must verify first. Without a key the marker is unproven,
+//! and so is every hash: anyone can recompute the whole chain.
 //!
-//! Each acknowledged outbox loss produces [`VerifyWarning::OutboxLossAcknowledged`].
-//! The warning records the file, line, and counts without changing the chain verdict.
-//!
-//! # Wire codes (closed set)
-//!
-//! [`VerifyError::wire_code`] defines the closed set of error wire codes for
-//! every [`VerifyError`] variant. The line number and file basename go in the
-//! envelope `detail` field, not the wire code itself, ensuring cardinality
-//! stays bounded.
-//!
-//! # Wire guarantees
-//!
-//! Every error produced by [`verify_log`] carries a wire code from
-//! [`VerifyError::wire_code`]. The `audit verify` CLI emits these codes in a
-//! deterministic JSON envelope.
+//! The walk proves nothing about the end of the log: a truncated file or an
+//! older copy verifies as well. [`check_anchor_against_walk`] and
+//! [`check_missing_anchor`] close that gap.
 
 use std::{
     fs::{self, File},
@@ -80,59 +57,49 @@ use super::{
     },
 };
 
-// ── Public API ────────────────────────────────────────────────────────────────
-
-/// Backward timestamp drift threshold for [`VerifyWarning::BackwardTimestampJump`].
+/// Backward timestamp drift that [`VerifyWarning::BackwardTimestampJump`]
+/// reports.
 ///
-/// Wall-clock audit timestamps can move backward under NTP corrections or manual
-/// clock changes. Drift up to 60 seconds is treated as ordinary clock skew; a
-/// larger jump is suspicious enough to report without making verification fail.
+/// Clock corrections move wall-clock time backward. A larger jump is worth a
+/// warning, but it never fails the verification.
 pub const BACKWARD_TS_WARN_THRESHOLD_MS: u64 = 60_000;
 
-/// Maximum number of rotated siblings `audit verify` will collect before
-/// rejecting the directory as polluted.
+/// Most archives a verification accepts beside one log. It bounds the walk over
+/// a polluted directory.
 const ROTATED_FILE_CHAIN_CAP: usize = MAX_ROTATED_FILES * 2 + 1;
 
-/// [`VerifyError::ChainBroken`] reason for a log whose oldest file is neither
-/// boundary its prune marker records, so nothing records what that file's
-/// first entry chains from. The prune stops at the same file.
+/// Reason of [`VerifyError::ChainBroken`] for a log whose oldest file is neither
+/// boundary of its prune marker. The prune stops at the same file.
 pub(super) const MARKER_NAMES_NO_BOUNDARY_REASON: &str = "prune_marker_names_neither_boundary";
 
-/// The outcome of a successful log verification.
+/// The result of a successful verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VerifyOk {
-    /// Total number of entries verified across all files.
+    /// Entries verified across all files.
     pub entries_verified: usize,
-    /// Number of files (including rotated files) walked.
+    /// Files walked, archives included.
     pub files_walked: usize,
     /// Per-file verification results, in verification order.
     pub per_file: Vec<FileVerifyResult>,
-    /// Informational warnings discovered during verification.
+    /// Findings that do not fail the verification.
     pub warnings: Vec<VerifyWarning>,
-    /// Whether chain-root HMAC verification ran and succeeded for every
-    /// non-empty walked file.
-    ///
-    /// `true` when the caller supplied an HMAC key and each non-empty file in
-    /// the walked chain had a verifying sidecar (empty or whitespace-only files
-    /// skip sidecar verification and still yield `true`).
+    /// Whether a key was supplied. With one, the root tag of every file with
+    /// entries and the prune marker's tag verified.
     pub hmac_verified: bool,
-    /// Coordinates of the last file's chain tip, for comparison against a
-    /// keyring-held [`TipAnchor`].
-    ///
-    /// `None` only when no file was walked at all.
+    /// The tip of the active file, for comparison with a stored [`TipAnchor`].
     pub active_tip: Option<VerifiedTip>,
     /// Whether the entry tags verified: a key was supplied, tags are in force
     /// in the walked chain, and every entry the rules require a tag of
     /// carries a valid one.
     pub entry_tags_verified: bool,
-    /// The newest keyed start with a valid tag in the walked chain, or `None`
-    /// when no such row was walked, for example because a prune removed it.
+    /// The newest keyed start with a valid tag that no quarantine row covers, or
+    /// `None` when the walk met none, for example because a prune removed it.
     pub entry_tags_boundary: Option<EntryTagsBoundary>,
 }
 
-/// Where the newest keyed start with a valid entry tag sits in the walked
-/// chain: an `audit_entry_tags_started` or `audit_entry_tags_rekeyed` row.
+/// Where the newest uncovered keyed start with a valid entry tag sits in the
+/// walked chain: an `audit_entry_tags_started` or `audit_entry_tags_rekeyed` row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryTagsBoundary {
     /// Basename of the file holding the row.
@@ -143,10 +110,10 @@ pub struct EntryTagsBoundary {
     pub kind: String,
 }
 
-/// The verified chain tip of the last file in a walk.
+/// The tip of the active file as the walk computed it.
 ///
-/// The three values a [`TipAnchor`] records, computed from the file rather than
-/// read from the keyring, so the two can be compared.
+/// It holds the values of a [`TipAnchor`], taken from the file instead of the
+/// keyring, so the two can be compared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VerifiedTip {
@@ -163,34 +130,26 @@ pub struct VerifiedTip {
     pub holds_anchoring_row: bool,
 }
 
-/// Verification metadata for one walked audit-log file.
+/// The verification result of one file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FileVerifyResult {
-    /// Path to the verified file, either active or rotated.
+    /// The verified file.
     pub path: PathBuf,
-    /// Number of entries successfully verified in this file.
+    /// Entries verified in this file.
     pub entries_verified: u64,
-    /// Whether this file's chain-root HMAC tag verified against the supplied
-    /// audit key.
-    ///
-    /// `None` means no audit key was supplied and verification performed a
-    /// structural chain walk only. `Some(true)` is returned when a key was
-    /// supplied and either the file's sidecar verified or the file was empty or
-    /// whitespace-only (which skips sidecar verification).
+    /// `None` without a key. `Some(true)` when the file's root tag verified, or
+    /// when the file holds no entry and so needs none.
     pub hmac_verified: Option<bool>,
 }
 
-/// Informational warnings produced by [`verify_log`] and by the audit-outbox
-/// inspection `audit verify` runs beside it.
-///
-/// Warnings do not invalidate the hash chain and do not cause verification to
-/// fail. `audit verify` prints them for the operator to investigate.
+/// Findings of [`verify_log`] and of the outbox inspection that `audit verify`
+/// runs beside it. None of them fails the verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VerifyWarning {
-    /// Retention removes a prefix whose boundary the prune marker records.
+    /// Retention removed the oldest archives, as the prune marker records.
     PrunedPrefix {
         /// Basename of the first retained file in the walk.
         first_file: String,
@@ -210,25 +169,27 @@ pub enum VerifyWarning {
         /// Zero-based non-empty entry index within the file.
         entry_index: usize,
     },
-    /// The audit outbox ends in a segment with no terminating newline: an
-    /// append that never returned `Ok`. The next append or drain discards it.
+    /// The outbox ends in a segment without a newline, as an interrupted append
+    /// leaves it. An append that reaches the write discards the segment, as does a
+    /// drain that empties or replaces the queue. An append or a drain refuses
+    /// instead when a committed row is missing without it.
     OutboxTornTail {
         /// Size of the torn segment in bytes.
         torn_bytes: usize,
     },
-    /// Complete lines of the audit outbox do not parse as audit entries. Every
-    /// drain refuses with `audit.outbox_unusable` until an operator moves the
-    /// file aside; see `docs/maintainers/audit-log-recovery.md`.
+    /// Complete lines of the outbox do not parse as audit entries. Drains refuse
+    /// until an operator resolves it; see
+    /// `docs/maintainers/audit-log-recovery.md`.
     OutboxUnparseable {
         /// One-based numbers of the lines that do not parse.
         lines: Vec<usize>,
     },
-    /// The audit outbox exists and could not be read.
+    /// The outbox exists and could not be read.
     OutboxUnreadable {
         /// The I/O error kind.
         error_kind: String,
     },
-    /// An operator acknowledges missing or changed queued operator rows.
+    /// An operator acknowledged that queued rows were missing or changed.
     OutboxLossAcknowledged {
         /// Basename of the file containing the acknowledgement.
         file: String,
@@ -239,8 +200,8 @@ pub enum VerifyWarning {
         /// Number of complete lines found.
         found_rows: u64,
     },
-    /// The entry-tag boundary took in entries past the stored anchor without
-    /// tags, once, when the log first came under entry tags.
+    /// The log came under entry tags while it held untagged entries past the
+    /// stored anchor. They were taken in once, without proof of their origin.
     EntryTagsAbsorbed {
         /// Basename of the file holding the boundary row.
         file: String,
@@ -251,11 +212,10 @@ pub enum VerifyWarning {
         /// Entries the boundary took in without tags.
         absorbed_count: u64,
     },
-    /// An operator quarantined entries that carry no valid entry tag.
+    /// An operator quarantined entries without a valid entry tag.
     ///
-    /// Reported for a quarantine row that takes effect: under a key, one
-    /// whose own tag is valid, and in every walk one that no later quarantine
-    /// row of its file covers. A covered row reports nothing.
+    /// Reported only for a quarantine row that takes effect: no later one in its
+    /// file covers it and, under a key, its own tag is valid.
     EntriesQuarantined {
         /// Basename of the file holding the quarantine row.
         file: String,
@@ -264,8 +224,8 @@ pub enum VerifyWarning {
         /// Number of entries directly before the row that it covers.
         quarantined_count: u64,
     },
-    /// A keyed open re-keyed entry tags because entries after the newest
-    /// keyed start did not verify under the current key.
+    /// A keyed open re-keyed the entry tags, because entries of the anchored file
+    /// did not verify under the current key.
     EntryTagsRekeyedAtOpen {
         /// Basename of the file holding the rekey row.
         file: String,
@@ -274,44 +234,22 @@ pub enum VerifyWarning {
     },
 }
 
-/// Verify a hash-chained audit log starting at `log_path`.
+/// Verifies the log at `log_path` with all its archives.
 ///
-/// Walks the active log file and all rotated siblings in the same directory,
-/// verifying the complete chain including cross-file bridges.
-/// Returns [`VerifyOk`] on success.
+/// With `hmac_key` the root tags, the prune marker, and the entry tags are
+/// checked. `None` checks only the unkeyed chain, which anyone who can write the
+/// log can recompute.
 ///
-/// # Arguments
-///
-/// - `log_path`: path to the active log file (e.g.
-///   `~/.local/share/stellar-agent/audit/default.jsonl`).
-/// - `hmac_key`: optional 32-byte key for verifying the chain-root HMAC tag
-///   on each non-empty file and the entry tags. If `None`, HMAC verification is
-///   skipped (the hash chain is still verified) and no entry tag is checked. If
-///   `Some` and a non-empty file's sidecar is missing, returns
-///   [`VerifyError::HmacSidecarMissing`]; empty or whitespace-only files skip
-///   sidecar verification.
-///
-/// With a key, the entry-tag walk runs over every walked entry; see
-/// [`VerifyError::EntryTagInvalid`] for when it fails.
+/// A missing active file beside archives can be a rotation in progress. The walk
+/// then probes the writer lock `<log>.lock` and looks again a few times. The
+/// probe can create the lock file, and a writer that starts at that moment can
+/// refuse as locked. Neither changes a verdict.
 ///
 /// # Errors
 ///
-/// Returns [`VerifyError::PathContract`] when `log_path` is a root or empty
-/// path, or has no UTF-8 file name, or another [`VerifyError`] on the first
-/// integrity violation found.
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::path::PathBuf;
-/// use stellar_agent_core::audit_log::verify::verify_log;
-///
-/// # fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let ok = verify_log(&PathBuf::from("/tmp/test.jsonl"), None)?;
-/// println!("verified {} entries across {} files", ok.entries_verified, ok.files_walked);
-/// # Ok(())
-/// # }
-/// ```
+/// [`VerifyError::PathContract`] when `log_path` is a root or empty path, or
+/// has no UTF-8 file name. Otherwise the first violation found. An entry-tag
+/// failure is reported only when the walk finds no other violation.
 pub fn verify_log(log_path: &Path, hmac_key: Option<&[u8; 32]>) -> Result<VerifyOk, VerifyError> {
     verify_walk(
         log_path,
@@ -322,17 +260,12 @@ pub fn verify_log(log_path: &Path, hmac_key: Option<&[u8; 32]>) -> Result<Verify
     )
 }
 
-/// [`verify_log`] with the active file read only up to `active_end_offset`,
-/// the offset just past the last entry a writer holding the log verified.
+/// [`verify_log`] with the active file read only up to `active_end_offset`, the
+/// end of the last entry that a writer holding the log verified.
 ///
-/// Bytes past that offset are not part of the log the writer holds and do
-/// not change the result: every chain, sidecar, handoff and entry-tag check
-/// runs over the bounded log. A reader calls this under the writer's guard,
-/// with [`super::writer::AuditWriter::end_offset`].
-///
-/// # Errors
-///
-/// Every error of [`verify_log`] over the bounded log.
+/// Bytes past that offset came from outside the writer and do not change the
+/// result. The caller holds the writer's guard and passes
+/// [`super::writer::AuditWriter::end_offset`].
 pub(super) fn verify_log_within(
     log_path: &Path,
     hmac_key: Option<&[u8; 32]>,
@@ -347,15 +280,8 @@ pub(super) fn verify_log_within(
     )
 }
 
-/// [`verify_log_within`], also collecting the settlement rows of every walked
-/// file for the writer's settlement index.
-///
-/// The rows are those the walk parsed and checked; they come back only with a
-/// successful result, so a failed walk yields none.
-///
-/// # Errors
-///
-/// Every error of [`verify_log_within`].
+/// [`verify_log_within`] that also collects the settlement rows for the writer's
+/// settlement index. A failed walk returns none.
 pub(super) fn verify_log_within_collecting(
     log_path: &Path,
     hmac_key: Option<&[u8; 32]>,
@@ -405,26 +331,23 @@ pub(super) struct WalkedRow {
     pub(super) settlement: RowSettlement,
 }
 
-/// Verifies the chain and the entry tags of the log at `log_path` under
-/// `key`, without the chain-root sidecar and prune-marker tag checks.
+/// Verifies the chain and the entry tags under `key`, without the root tags and
+/// the prune marker's tag.
 ///
-/// The walk is [`verify_log`]'s. `profile rotate-audit-key` runs it under the
-/// old key before it replaces that key, while the sidecars may still be signed
-/// by a key an interrupted earlier run already replaced. The result's
-/// `hmac_verified` is `false`.
+/// An interrupted key rotation can leave those signed by another key.
+/// `profile rotate-audit-key` therefore runs this under the old key before it
+/// replaces it, and the recovery opens of the writer use it too. The result
+/// reports `hmac_verified` as `false`.
 ///
 /// # Errors
 ///
-/// Every error of [`verify_log`] except the sidecar and marker tag failures.
+/// Every error of [`verify_log`] except the root and marker tag failures.
 pub fn verify_entry_tags(log_path: &Path, key: &[u8; 32]) -> Result<VerifyOk, VerifyError> {
     verify_walk(log_path, None, Some(derive_entry_tag_key(key)), None, None)
 }
 
-/// The walk behind [`verify_log`], [`verify_log_within`] and
-/// [`verify_entry_tags`]: `sidecar_key` checks the chain-root sidecars and
-/// the prune marker, `tag_key` the entry tags, and `active_limit`, when
-/// given, is where the walk stops reading the active file. `collect`, when
-/// given, receives the settlement rows of every walked file.
+/// `sidecar_key` checks the root tags and the prune marker, and `tag_key` the
+/// entry tags.
 fn verify_walk(
     log_path: &Path,
     sidecar_key: Option<&[u8; 32]>,
@@ -436,18 +359,10 @@ fn verify_walk(
     let mut total_entries = 0usize;
     let mut files_walked = 0usize;
 
-    // Collect the ordered list of files: oldest rotated first, then active.
-    //
-    // Rotation-window tolerance: `AuditWriter::rotate` renames the active
-    // file to its archive name and creates the new active file as two
-    // separate filesystem operations, so a concurrent reader can observe the
-    // active path (the LAST element here) transiently absent even though the
-    // log is not actually empty. When that happens and rotated siblings are
-    // present, re-scan a small bounded number of times while the writer's
-    // sidecar lock is observably held by a live writer before concluding the
-    // file is genuinely missing (see `reader`'s "Reader consistency
-    // posture" docs, which this mirrors for the writer-independent
-    // entrypoint).
+    // A rotation renames the active file and creates its successor in two
+    // steps, so the active path can be absent for a moment. The rescan is
+    // bounded and runs only while a live writer holds the lock, so it delays a
+    // genuine gap and never hides one.
     let (rotated, active, active_stem) = collect_nonempty_chain(log_path)?;
     let absent = |path: &Path| entry_exists(path).map(|exists| !exists);
     let (rotated, active) = if !rotated.is_empty() && absent(&active).map_err(VerifyError::Io)? {
@@ -471,9 +386,8 @@ fn verify_walk(
     }
     let first_path = rotated.first().unwrap_or(&active);
     let first_file = basename_lossy_path(first_path);
-    // The first file chains from the start the prune reads too; every later
-    // bridge uses the walk's tip. A first file that does not exist is reported
-    // by the walk.
+    // The first file starts where the prune starts it too. A first file that
+    // does not exist is reported by the walk below.
     let mut expected_prev_hash = match oldest_retained_seed(marker.as_ref(), &first_file) {
         Ok(seed) => Some(seed.to_owned()),
         Err(MarkerNamesNoBoundary) if absent(first_path).map_err(VerifyError::Io)? => None,
@@ -498,7 +412,6 @@ fn verify_walk(
         });
     }
     let mut per_file = Vec::new();
-    // Chain tip of the last file walked, for tip-anchor comparison.
     let mut active_tip: Option<VerifiedTip> = None;
     // Whether the handoff the next file chains from carries `entry_tags`.
     let mut seed_handoff_entry_tags = false;
@@ -507,13 +420,10 @@ fn verify_walk(
     for (file_idx, path) in rotated.iter().chain(std::iter::once(&active)).enumerate() {
         if absent(path).map_err(VerifyError::Io)? {
             if file_idx == 0 {
-                // The primary (oldest / only) file must exist. A missing primary
-                // log is a user-actionable condition (nothing logged yet, or a
-                // wrong path), not an ambient I/O failure; surface it via the
-                // dedicated `LogNotFound` variant so it classifies distinctly.
+                // Nothing logged yet, or a wrong path: the caller can act on it,
+                // so it gets its own code instead of an I/O failure.
                 return Err(VerifyError::LogNotFound);
             }
-            // A later chain member (rotated archive or active file) does not exist.
             let basename = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -522,10 +432,8 @@ fn verify_walk(
             return Err(VerifyError::RotationGap { file: basename });
         }
 
-        // For rotated files (not the last/active file), pass the current file's
-        // basename for handoff validation.  The handoff entry records the archive
-        // name of the file it is written into (not the new active file).  For the
-        // active (last) file, no handoff is expected, so pass `None`.
+        // The handoff names the archive of the file it is written into. The
+        // active file must hold none.
         let is_last_file = file_idx + 1 == total_files;
         let expected_handoff_archive_name: Option<&str> = if is_last_file {
             None
@@ -578,7 +486,6 @@ fn verify_walk(
             hmac_verified: sidecar_key.map(|_| true),
         });
 
-        // Thread the last_hash into the next file's expected initial hash.
         expected_prev_hash = Some(last_hash);
         previous_timestamp = last_timestamp;
     }
@@ -607,55 +514,15 @@ fn verify_walk(
     })
 }
 
-/// Verifies a hash-chained audit log, checks the optional tip anchor, and
-/// reports whether the session's audit writer health is degraded.
+/// [`verify_log`] with the tip-anchor check and the session's health flag.
 ///
-/// Runs [`verify_log`], checks `anchor` against the walked tip with
-/// [`check_anchor_against_walk`] when one is given, and records
-/// `health.is_degraded()` in `VerifyOkWithHealth::audit_writer_degraded`.
-///
-/// # Arguments
-///
-/// - `log_path`: same as [`verify_log`].
-/// - `hmac_key`: same as [`verify_log`].
-/// - `anchor`: the keyring-held [`TipAnchor`] for this log PATH, when the
-///   caller could establish that the path it was asked to verify is the one the
-///   anchor names. `Some` applies [`check_anchor_against_walk`]: the walk fails
-///   with [`VerifyError::TipAnchorMismatch`] unless the anchored entry is
-///   intact and ends at the anchored offset, the anchored count of entries
-///   leads to it, and the active file ends at or past that offset. This catches
-///   a restored older copy or a truncation that the chain walk alone accepts.
-///   Entries past the anchor are decided by the
-///   entry-tag walk. `None` verifies the chain and the tags only.
-/// - `health`: a live handle to the session-level
-///   [`crate::audit_log::health::AuditWriterHealthHandle`].
+/// `anchor` is the stored [`TipAnchor`]. The caller passes it only for the log
+/// path that the anchor belongs to, and [`check_anchor_against_walk`] then
+/// decides. `None` leaves a truncated log or an older copy undetected.
 ///
 /// # Errors
 ///
-/// Returns the errors of [`verify_log`], plus
-/// [`VerifyError::TipAnchorMismatch`] (or I/O errors while reading the anchored
-/// entry) when `anchor` is `Some`.
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::path::PathBuf;
-/// use stellar_agent_core::audit_log::{
-///     health::AuditWriterHealth,
-///     verify::verify_log_with_health,
-/// };
-///
-/// # fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let health = AuditWriterHealth::new();
-/// let handle = health.handle();
-/// let ok = verify_log_with_health(&PathBuf::from("/tmp/test.jsonl"), None, None, &handle)?;
-/// println!(
-///     "verified {} entries; degraded: {}",
-///     ok.verify_ok.entries_verified, ok.audit_writer_degraded
-/// );
-/// # Ok(())
-/// # }
-/// ```
+/// The errors of [`verify_log`] and of [`check_anchor_against_walk`].
 pub fn verify_log_with_health(
     log_path: &Path,
     hmac_key: Option<&[u8; 32]>,
@@ -673,38 +540,29 @@ pub fn verify_log_with_health(
     })
 }
 
-/// Compares the keyring-held anchor with the tip the walk actually found.
+/// Refuses a verified log whose tip does not fit its stored anchor.
 ///
-/// Applies the rules the writer applies to the anchored prefix, in the same
-/// order and with the same reasons:
+/// The rules are those the writer applies to the anchored prefix, with the same
+/// reasons; see [`super::tip_anchor`]. They apply in this order:
 ///
-/// 1. A file that ends before the anchored offset is a rollback or a
-///    truncation.
-/// 2. The entry ending at the anchored offset must still hash to the anchored
-///    tip. Length alone proves nothing: a longer, internally consistent chain
-///    that does not contain the anchored entry is a wholesale substitution, and
-///    it passes the chain walk exactly as an honest log does.
-/// 3. That entry must end exactly at the anchored offset, with nothing around
-///    its JSON.
-/// 4. The entries up to there must be as many as the anchor says, which catches
-///    a prefix rewritten to a different entry count.
+/// 1. An anchor that names the newest archive's handoff, and not the walked
+///    tip, is accepted. It describes the file before this one.
+/// 2. A file that ends before the anchored offset is refused.
+/// 3. The entry at the anchored offset must hash to the anchored tip. A longer
+///    chain without that entry is a substitution that the chain walk accepts.
+/// 4. That entry must end exactly at the offset, with nothing around its JSON.
+/// 5. The entry count up to there must match, which catches a rewritten prefix.
 ///
-/// Before any of that, an anchor naming the newest archive's rotation handoff is
-/// accepted: it describes the generation this file succeeded, not this file.
+/// A longer file whose anchored part is intact passes here. Once entry tags are
+/// in force, the entry-tag walk of [`verify_log`] judges the entries past the
+/// anchor.
 ///
-/// A file that moved FORWARD past an intact anchored prefix is not an error
-/// here. Once entry tags are in force, the entry-tag walk of [`verify_log`]
-/// decides the entries past the anchor: each needs a valid tag. Before that,
-/// the next keyed acquisition absorbs the gap once and counts it in its
-/// `audit_entry_tags_started` row.
-///
-/// The function reads the log at `log_path` and never reads or writes the
-/// keyring, so it neither adopts nor advances an anchor.
+/// The function reads only the log. It neither adopts nor moves an anchor.
 ///
 /// # Errors
 ///
 /// [`VerifyError::PathContract`] when `log_path` has no UTF-8 file name,
-/// [`VerifyError::TipAnchorMismatch`] when the anchor disagrees with the walk,
+/// [`VerifyError::TipAnchorMismatch`] when the anchor disagrees,
 /// [`VerifyError::NonRegularFileLogPath`] when the log is no longer a regular
 /// file, and [`VerifyError::Io`] when the anchored prefix cannot be read.
 pub fn check_anchor_against_walk(
@@ -735,11 +593,6 @@ pub fn check_anchor_against_walk(
 
     let names_the_tip = anchor.matches_tip(tip.entry_count, &tip.tip_hash, tip.end_offset);
 
-    // The anchor may name the PREVIOUS file generation. A rotation leaves it on
-    // the outgoing file's handoff entry and it stays there until the new file's
-    // first append advances it, so its count and offset describe the archive,
-    // not the file the walk just ended on. The same proof the writer applies:
-    // the anchored tip must be the hash of the newest archive's last entry.
     if !names_the_tip && anchor_names_the_rotation_handoff(log_path, anchor) {
         return Ok(());
     }
@@ -767,16 +620,14 @@ pub fn check_anchor_against_walk(
     Ok(())
 }
 
-/// Refuses a log with no stored anchor that shows it was anchored before.
+/// Refuses a log without a stored anchor that shows it was anchored before.
 ///
-/// The verifier's half of the writer's adoption rule, decided by
-/// [`PriorAnchoring::find`]. The variants of [`PriorAnchoring`] define the
-/// evidence for a file with entries; a file with no entries counts the
-/// chain-root sidecar alone. `binding` is what the caller read from the
-/// keyring without writing it. A log with no such evidence passes, so a log
-/// written only by unkeyed writers verifies before its first keyed use.
+/// [`PriorAnchoring::find`] decides, as it does for the writer. The caller calls
+/// this only when no anchor is stored for the verified path. `binding` is what
+/// it read from the keyring without writing it.
 ///
-/// Call this only when no anchor is stored for the path the walk verified.
+/// A log without such evidence passes, so a log that only unkeyed writers wrote
+/// verifies before its first keyed use.
 ///
 /// # Errors
 ///
@@ -802,19 +653,15 @@ pub fn check_missing_anchor(
     }
 }
 
-/// Whether a stored anchor disagrees with the walked tip of the log at
-/// `log_path`.
+/// Whether a stored anchor disagrees with the walked tip.
 ///
-/// An absent anchor agrees, an unusable one disagrees, and a usable one
-/// disagrees exactly when [`check_anchor_against_walk`] refuses it. A file that
-/// moved forward past an intact anchored prefix agrees. Like that rule, this
-/// reads only the log.
+/// An absent anchor agrees, an unusable one disagrees, and
+/// [`check_anchor_against_walk`] decides for a usable one. The caller checks an
+/// absent anchor with [`check_missing_anchor`].
 ///
 /// # Errors
 ///
-/// [`VerifyError::PathContract`] when `log_path` has no UTF-8 file name, and
-/// [`VerifyError`] when the anchored entry cannot be read for a reason other
-/// than a disagreement.
+/// The errors of [`check_anchor_against_walk`] except the mismatch.
 pub fn stored_anchor_disagrees_with_walk(
     log_path: &Path,
     stored: &crate::audit_log::writer::StoredTipAnchor,
@@ -837,23 +684,17 @@ pub fn stored_anchor_disagrees_with_walk(
     }
 }
 
-/// Returns `true` when the anchor names exactly the newest rotated archive's
-/// handoff entry.
+/// Whether the anchor names the newest archive's handoff entry.
 ///
-/// The verifier's half of the writer's rotation-completed rule, computed from
-/// the same helper so the two cannot disagree about which archive is newest or
-/// what its handoff hashes to. A failure to derive the seed returns `false`,
-/// which leaves the caller's remaining checks to refuse: the walk has already
-/// validated the cross-file bridge by this point, so a seed that cannot be read
-/// here is a reason to distrust the file, not to accept it.
+/// A seed that cannot be read returns `false`. The file then gets no exception,
+/// and the rules for the active file decide.
 fn anchor_names_the_rotation_handoff(log_path: &Path, anchor: &TipAnchor) -> bool {
     crate::audit_log::writer::initial_chain_seed(log_path)
         .is_ok_and(|seed| seed.hash == anchor.tip_hash)
 }
 
-/// Counts the entries of `file` before `end_offset`: the lines that hold more
-/// than whitespace. The walk has already verified them, so none is parsed, and
-/// a line has no length limit here because it has none in the walk either.
+/// Counts the entries of `file` before `end_offset`, which the walk has already
+/// verified. A line has no length limit here, because it has none in the walk.
 fn count_entries_up_to(mut file: &File, end_offset: u64) -> std::io::Result<u64> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(file.take(end_offset));
@@ -870,26 +711,19 @@ fn count_entries_up_to(mut file: &File, end_offset: u64) -> std::io::Result<u64>
     }
 }
 
-/// The outcome of a successful [`verify_log_with_health`] call.
-///
-/// Wraps [`VerifyOk`] and adds the session-level health state.
+/// The result of [`verify_log_with_health`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VerifyOkWithHealth {
-    /// The verification result (same as `verify_log` output).
+    /// The result of [`verify_log`].
     pub verify_ok: VerifyOk,
-    /// Whether the audit-writer mutex was poisoned at any point during this
-    /// MCP server session.  A degraded writer means at least one audit row
-    /// was dropped since server start.
+    /// Whether this process dropped an audit row because the writer's mutex was
+    /// poisoned.
     ///
-    /// This field is informational; it does NOT cause verification to fail
-    /// because the health state is a session property, not a log-file property.
-    /// When `true`, the operator should restart the server and investigate the
-    /// poison cause.
+    /// The log itself shows no gap, so the verification still succeeds. A `true`
+    /// asks for a restart and a look at the cause.
     pub audit_writer_degraded: bool,
 }
-
-// ── Internal structures ───────────────────────────────────────────────────────
 
 struct SingleFileResult {
     entries: usize,
@@ -898,13 +732,11 @@ struct SingleFileResult {
     holds_anchoring_row: bool,
     /// Whether this file's rotation handoff carries `entry_tags`.
     handoff_entry_tags: bool,
-    /// Hash of the last entry in this file (used for cross-file chain bridging).
+    /// Hash of the last entry, from which the next file chains.
     last_hash: String,
-    /// Byte offset just past the last entry in this file, which is the length of
-    /// the verified prefix that the tip anchor records.
+    /// Byte offset just past the last entry.
     end_offset: u64,
-    /// Last parsed timestamp seen across the walk through this file, inherited
-    /// unchanged from `ctx.previous_timestamp` when this file has no entries.
+    /// Timestamp of the last entry, or the one handed in when the file has none.
     last_timestamp: Option<(String, u64)>,
     warnings: Vec<VerifyWarning>,
 }
@@ -919,25 +751,18 @@ struct VerifySingleFileContext<'a> {
     active_stem: &'a str,
     file_index: usize,
     previous_timestamp: Option<&'a (String, u64)>,
-    /// Where reading the file stops, when given; bytes past it are not read.
+    /// Bytes past this offset are not read.
     byte_limit: Option<u64>,
 }
 
-/// Collects the ordered list of files to verify.
+/// The files of the log, archives oldest first and the active file last.
 ///
-/// Uses [`is_rotated_sibling`] for strict matching, preventing `.lock`
-/// and `.root_hmac` sidecars from being included as log files.
-///
-/// The active file is placed last; rotated files are sorted oldest-first by
-/// filename (lexicographic compact-timestamp order).
+/// Archive names sort in the order of their creation.
 ///
 /// # Errors
 ///
-/// Returns [`VerifyError::PathContract`] for a root, an empty path or a path
-/// without a UTF-8 file name. A bare filename resolves to the current directory.
-/// The wire code `audit.path_contract`
-/// separates structural path rejection from ambient filesystem failures in
-/// `audit.io_error`.
+/// [`VerifyError::PathContract`] for a root or empty path or one without a UTF-8
+/// file name, and [`VerifyError::TooManyRotatedFiles`] past the cap.
 pub(super) fn collect_file_chain(log_path: &Path) -> Result<Vec<PathBuf>, VerifyError> {
     let (mut chain, active, _) = collect_nonempty_chain(log_path)?;
     chain.push(active);
@@ -978,34 +803,11 @@ fn collect_rotated_siblings_for_verify(
     )
 }
 
-/// Verifies a single log file.
+/// Verifies one file and feeds its entries to `tag_walk`, which spans files.
 ///
-/// # Arguments
-///
-/// - `ctx`: per-file verification inputs:
-///   - `path`: path to the log file.
-///   - `hmac_key`: optional HMAC key for chain-root sidecar verification.
-///   - `expected_initial_prev_hash`: expected `previous_entry_hash` of the
-///     first entry (prune seed or prior file's last hash), falling back to
-///     [`ZERO_BLOCK_HASH`] when `None`.
-///   - `expected_handoff_archive_name`: for rotated files, the archive basename
-///     that the file's last `AuditRotationHandoff.next_file_name` must match;
-///     `None` for the active (last) file.
-///   - `is_last_file`: whether this file is the active file (which must not
-///     contain rotation handoff entries).
-///   - `active_stem`: active log file stem used to sanitize malformed handoff
-///     names in error diagnostics.
-///   - `file_index`: zero-based file index in verification order.
-///   - `previous_timestamp`: last parsed `(raw, epoch_ms)` timestamp from the
-///     preceding file, for cross-file backward-jump warnings.
-///   - `byte_limit`: optional byte offset cap on reads from the active file.
-/// - `tag_walk`: entry-tag verification state carried across files.
-/// - `collect`: optional collector receiving settlement rows for the reader
-///   index.
-///
-/// # Errors
-///
-/// Returns a [`VerifyError`] on the first integrity violation.
+/// `ctx.expected_handoff_archive_name` is the archive's own file name, and
+/// `None` for the active file. `ctx.active_stem` serves only to keep a malformed
+/// handoff name out of the error text.
 fn verify_single_file(
     ctx: VerifySingleFileContext<'_>,
     tag_walk: &mut EntryTagWalk,
@@ -1021,8 +823,6 @@ fn verify_single_file(
     let file = open_regular_file(path, FileAccess::Read)?;
     let mut reader = BufReader::new(file.take(ctx.byte_limit.unwrap_or(u64::MAX)));
 
-    // Use the caller-supplied seed (prune boundary or prior file's last hash),
-    // falling back to ZERO_BLOCK_HASH when none is supplied.
     let initial_prev_hash = ctx.expected_initial_prev_hash.unwrap_or(ZERO_BLOCK_HASH);
     let mut prev_hash = initial_prev_hash.to_owned();
     if let Some(collect) = collect.as_deref_mut() {
@@ -1043,19 +843,17 @@ fn verify_single_file(
     let mut line_after_handoff: Option<usize> = None;
     let mut previous_timestamp = ctx.previous_timestamp.cloned();
     let mut warnings = Vec::new();
-    // Each row's quarantine directive, when it is one that can take effect,
-    // and the warning each such directive reports with the position it takes
-    // in `warnings`; only a directive no later one covers reports it.
+    // A quarantine warning keeps its place in `warnings`. Whether a later
+    // quarantine row covers it is known only at the end of the file.
     let mut directives: Vec<Option<u64>> = Vec::new();
     let mut quarantine_warnings: Vec<(usize, usize, VerifyWarning)> = Vec::new();
-    // For the settlement lookup: every row's quarantine count, and the
-    // settlement rows with their row positions.
+    // The settlement lookup counts every quarantine row, with a valid tag or
+    // not, so it needs its own list.
     let mut lookup_quarantine: Vec<Option<u64>> = Vec::new();
     let mut settlement_rows: Vec<(usize, WalkedRow)> = Vec::new();
 
-    // Read through `read_until` rather than `BufRead::lines` so the byte offset
-    // of the verified prefix stays exact: the tip anchor records where the chain
-    // ends, and a line-based reader cannot report that.
+    // `read_until` keeps the byte offset of the verified prefix exact. The tip
+    // anchor needs that offset, and `BufRead::lines` does not report it.
     let mut raw = Vec::new();
     let mut consumed = 0u64;
     let mut line_index = 0usize;
@@ -1104,7 +902,6 @@ fn verify_single_file(
         }
         previous_timestamp = Some((entry.ts.clone(), current_ts_ms));
 
-        // Verify the previous_entry_hash matches what we expect.
         if entry.previous_entry_hash != prev_hash {
             return Err(VerifyError::ChainBroken {
                 line: line_number,
@@ -1129,7 +926,6 @@ fn verify_single_file(
                 detail: e.to_string(),
             })?;
 
-        // Verify chain-root HMAC on the first entry of each file.
         if is_first_entry {
             if let Some(key) = ctx.hmac_key {
                 verify_root_sidecar(path, key, &body)?;
@@ -1139,8 +935,7 @@ fn verify_single_file(
 
         holds_anchoring_row |= shows_anchoring(&entry);
         let check = tag_walk.observe(&file_basename, line_number, &entry, &current_hash);
-        // A quarantine row takes part in coverage when it can take effect:
-        // with a key, only one whose own tag is valid.
+        // Under a key, a quarantine row takes effect only with a valid tag.
         let directive = match &entry.event_kind {
             EventKind::AuditEntriesQuarantined { quarantined_count }
                 if check.is_none_or(|check| check == EntryTagCheck::Valid) =>
@@ -1152,11 +947,7 @@ fn verify_single_file(
         let row = directives.len();
         directives.push(directive);
 
-        // Inspect event kinds for verification warnings and rotation-handoff tracking.
-        // `EventKind` is `#[non_exhaustive]` but we are in the same crate, so
-        // this match IS exhaustive without a wildcard arm.  If a new variant is
-        // added to `EventKind`, the compiler will force this match to be updated,
-        // ensuring `verify_single_file` is always aware of every event kind.
+        // No wildcard arm: a new event kind must be placed here on purpose.
         match &entry.event_kind {
             EventKind::ToolInvocation
             | EventKind::PluginInvoked { .. }
@@ -1326,9 +1117,6 @@ fn verify_single_file(
         end_offset = consumed;
     }
 
-    // A quarantine is reported only for a directive that takes effect: one
-    // that no later directive of the file covers. Inserted from the last so
-    // every earlier position stays where it was recorded.
     // The settlement lookup drops the rows every quarantine row covers, tag
     // or no tag, as the reader's walk does.
     if let Some(file) = collect.and_then(|collect| collect.files.last_mut()) {
@@ -1339,6 +1127,8 @@ fn verify_single_file(
             .map(|(_, walked)| walked)
             .collect();
     }
+    // Inserted from the last, so every earlier position stays where it was
+    // recorded.
     let covered = quarantine_coverage(&directives);
     for (row, at, warning) in quarantine_warnings.into_iter().rev() {
         if !covered[row] {
@@ -1346,14 +1136,8 @@ fn verify_single_file(
         }
     }
 
-    // Validate the rotation handoff's `next_file_name` against the current
-    // file's actual basename.
-    //
-    // The handoff entry records the archive name that this file was renamed to
-    // (e.g. `audit.jsonl.20260429T123456789`).  By verifying that this matches
-    // the actual filename of the file we just read, we detect substitution attacks
-    // where an attacker swaps one rotated file for another.
-    //
+    // A handoff that names another archive shows a file put in the place of
+    // this one.
     if let Some(this_file_basename) = ctx.expected_handoff_archive_name {
         // A rotation writes the handoff last, and the next file chains from it.
         if let Some(line) = line_after_handoff {
@@ -1373,8 +1157,6 @@ fn verify_single_file(
                 });
             }
             None => {
-                // No handoff entry found, yet this is a rotated file; it must
-                // have a handoff entry or the chain integrity cannot be confirmed.
                 return Err(VerifyError::RotationGap {
                     file: format!(
                         "no handoff entry in '{file_basename}' (expected archive name '{this_file_basename}')",
@@ -1395,9 +1177,7 @@ fn verify_single_file(
     })
 }
 
-/// Whether `entry` shows that a keyed writer or an anchored writer reached the
-/// log: an `audit_tip_anchored` row, one of the entry-tag rows, or any row that
-/// carries an entry tag.
+/// Whether `entry` shows that a keyed or an anchored writer reached the log.
 pub(super) fn shows_anchoring(entry: &AuditEntry) -> bool {
     entry.entry_tag.is_some()
         || matches!(
@@ -1409,30 +1189,22 @@ pub(super) fn shows_anchoring(entry: &AuditEntry) -> bool {
         )
 }
 
-/// What a row means to the entry-tag walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TagRowClass {
-    /// `audit_entry_tags_started` or `audit_entry_tags_rekeyed`.
+    /// A row from which entry tags are in force.
     KeyedStart {
-        /// The row's event kind.
         kind: &'static str,
     },
-    /// A rotation handoff, with its `entry_tags` flag.
     Handoff {
-        /// The handoff's `entry_tags` flag.
         entry_tags: bool,
     },
-    /// `audit_entries_quarantined`, with its count.
     Quarantine {
-        /// The number of entries directly before the row it covers.
         quarantined_count: u64,
     },
-    /// Every other row.
     Other,
 }
 
 impl TagRowClass {
-    /// The class of a row of kind `kind`.
     pub(super) fn of(kind: &EventKind) -> Self {
         match kind {
             EventKind::AuditEntryTagsStarted { .. } => Self::KeyedStart {
@@ -1451,8 +1223,6 @@ impl TagRowClass {
         }
     }
 
-    /// Whether a row of this class puts entry tags in force for itself and
-    /// every row after it: a keyed start, or a handoff with `entry_tags`.
     pub(super) fn starts_entry_tags(self) -> bool {
         matches!(
             self,
@@ -1461,19 +1231,14 @@ impl TagRowClass {
     }
 }
 
-/// Which rows of one file the quarantine rows in it cover, oldest first.
+/// Which rows of one file its quarantine rows cover, oldest first.
 ///
-/// `quarantine[i]` is `Some(n)` when row `i` is an
-/// `audit_entries_quarantined { quarantined_count: n }` row that may take
-/// effect, and `None` for every other row. The walk runs from the last row to
-/// the first: a quarantine row that no later quarantine row covers takes
-/// effect and covers the `n` rows directly before it, and a covered row, a
-/// covered quarantine row included, starts no coverage. A quarantine row thus
-/// takes effect only when no later quarantine row that takes effect covers
-/// it, so a planted quarantine row that a genuine one covers hides nothing.
+/// `quarantine[i]` is `Some(n)` when row `i` is a quarantine row over the `n`
+/// rows directly before it, and `None` for every other row. The walk runs from
+/// the last row to the first. A covered quarantine row covers nothing itself, so
+/// a planted one that a genuine one covers hides no row.
 ///
-/// The bounded reader and the entry-tag walk both decide coverage here, so a
-/// row `audit verify` accepts as quarantined is the row every scan drops.
+/// The reader and the entry-tag walk both decide coverage here.
 pub(super) fn quarantine_coverage(quarantine: &[Option<u64>]) -> Vec<bool> {
     let mut covered = vec![false; quarantine.len()];
     let mut remaining = 0u64;
@@ -1488,8 +1253,8 @@ pub(super) fn quarantine_coverage(quarantine: &[Option<u64>]) -> Vec<bool> {
     covered
 }
 
-/// A row the entry-tag walk holds against the log: the first row of a run of
-/// rows whose tags failed and that nothing after them covers.
+/// The first row of a run of rows whose tags failed and that nothing later
+/// covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TagFailure {
     /// Basename of the file holding the row.
@@ -1500,7 +1265,6 @@ pub(super) struct TagFailure {
     reason: &'static str,
 }
 
-/// One row the entry-tag walk has checked and not yet applied.
 #[derive(Debug, Clone, Copy)]
 struct CheckedRow {
     line: usize,
@@ -1508,45 +1272,37 @@ struct CheckedRow {
     check: EntryTagCheck,
 }
 
-/// The entry-tag walk over a chain of entries, oldest first.
+/// The check of the entry tags over a chain of entries, oldest first.
 ///
-/// A valid tag on an entry covers that entry and, through its chain hash,
-/// every entry before it. The walk keeps the first row of the run of failing
-/// rows that is still open, and the first failure that nothing covered.
+/// A valid tag covers its entry and, through the chain hash, every entry before
+/// it. A row with a missing or wrong tag opens a run. The run becomes a failure
+/// at the next row with a valid tag, or at the end of the walk. The first
+/// failure is kept.
 ///
-/// The rows of one file are held until the walk moves to the next file or
-/// finishes. [`quarantine_coverage`] then decides which of them a valid
-/// `audit_entries_quarantined` row covers; a covered row opens and closes no
-/// run, and a covered keyed start or flagged handoff still puts tags in
-/// force. Every other row is applied in order:
+/// Two rows clear failures, both only with a valid tag of their own:
 ///
-/// - A keyed start (`audit_entry_tags_started`, `audit_entry_tags_rekeyed`)
-///   with a valid tag puts tags in force and clears the open run and the
-///   recorded failure; it is recorded as the boundary. With a failing tag it
-///   puts tags in force and opens a run.
-/// - A handoff with `entry_tags` puts tags in force from the start of the
-///   walk, and then counts as a row under the rules below.
-/// - Any other row with a valid tag, a quarantine row included, turns an open
-///   run into the recorded failure, keeping the first one recorded.
-/// - A row with a missing or mismatched tag opens a run unless one is open.
-/// - At the end of the walk an open run becomes the recorded failure.
+/// - A keyed start (`audit_entry_tags_started` or `audit_entry_tags_rekeyed`)
+///   clears every failure before it and becomes the reported boundary.
+/// - A quarantine row clears the rows of its own file that
+///   [`quarantine_coverage`] assigns to it. This is why the rows of a file are
+///   held until the file ends.
 ///
-/// The verdict belongs to the caller: a failure counts only while tags are in
-/// force. Without a key the walk checks nothing.
+/// A failure counts only while tags are in force. A keyed start, or a handoff
+/// with `entry_tags`, puts them in force for the whole walk, even without a
+/// valid tag. The caller applies this rule. Without a key nothing is checked.
 pub(super) struct EntryTagWalk {
     key: Option<EntryTagKey>,
     in_force: bool,
     open_run: Option<TagFailure>,
     recorded: Option<TagFailure>,
     boundary: Option<EntryTagsBoundary>,
-    /// The file whose rows `held` holds.
     held_file: String,
     /// The checked rows of `held_file` not yet applied, oldest first.
     held: Vec<CheckedRow>,
 }
 
 impl EntryTagWalk {
-    /// A walk checking tags under `key`, or checking nothing when `None`.
+    /// A walk that checks tags under `key`, or checks nothing without one.
     pub(super) fn new(key: Option<EntryTagKey>) -> Self {
         Self {
             key,
@@ -1559,30 +1315,28 @@ impl EntryTagWalk {
         }
     }
 
-    /// Whether the walk holds a key and so checks tags.
     fn checks_tags(&self) -> bool {
         self.key.is_some()
     }
 
-    /// Whether tags are in force in the walked entries, once
-    /// [`Self::finish`] has applied every row.
+    /// Whether tags are in force. Complete only after [`Self::finish`].
     fn in_force(&self) -> bool {
         self.in_force
     }
 
-    /// The recorded failure, once [`Self::finish`] has closed the open run.
+    /// The recorded failure. Complete only after [`Self::finish`].
     pub(super) fn failure(&self) -> Option<&TagFailure> {
         self.recorded.as_ref()
     }
 
-    /// The newest keyed start with a valid tag, once [`Self::finish`] has
-    /// applied every row.
+    /// The newest uncovered keyed start with a valid tag. Complete only after
+    /// [`Self::finish`].
     fn boundary(&self) -> Option<&EntryTagsBoundary> {
         self.boundary.as_ref()
     }
 
-    /// Feeds one entry whose chain hash is `hash`, at `line` of `file`.
-    /// Returns the tag check, or `None` without a key.
+    /// Feeds one entry with the chain hash `hash` and returns its tag check, or
+    /// `None` without a key.
     pub(super) fn observe(
         &mut self,
         file: &str,
@@ -1596,8 +1350,8 @@ impl EntryTagWalk {
         Some(check)
     }
 
-    /// Feeds one row of `file` whose tag was already checked as `check`.
-    /// Rows of one file arrive consecutively, oldest first.
+    /// Feeds one row whose tag was already checked. The rows of one file must
+    /// arrive consecutively, oldest first.
     pub(super) fn observe_check(
         &mut self,
         file: &str,
@@ -1612,14 +1366,13 @@ impl EntryTagWalk {
         self.held.push(CheckedRow { line, class, check });
     }
 
-    /// Applies every held row and closes an open run at the end of the walk.
+    /// Applies the held rows and closes an open run. The verdict is complete
+    /// only after this call.
     pub(super) fn finish(&mut self) {
         self.apply_held();
         self.close_run();
     }
 
-    /// Applies the held rows of one file, skipping the rows a valid
-    /// quarantine row covers.
     fn apply_held(&mut self) {
         let held = std::mem::take(&mut self.held);
         let quarantine: Vec<Option<u64>> = held
@@ -1643,7 +1396,6 @@ impl EntryTagWalk {
         }
     }
 
-    /// Applies one row no quarantine row covers.
     fn apply(&mut self, row: CheckedRow) {
         match row.class {
             TagRowClass::KeyedStart { kind } => {
@@ -1692,13 +1444,11 @@ impl EntryTagWalk {
     }
 }
 
-/// Verifies the chain-root tag in `log_file`'s `.root_hmac` sidecar over
-/// `first_body`, the canonical body of the file's first entry, under `key`.
+/// Verifies the root tag beside `log_file` over `first_body`, the canonical body
+/// of the file's first entry.
 ///
-/// The sidecar is opened with [`open_regular_file`] and read within
-/// [`SIDECAR_READ_CAP`]. An absent sidecar is
-/// [`VerifyError::HmacSidecarMissing`]. A tag that does not verify is
-/// [`VerifyError::HmacMismatch`], and so is a sidecar too long to hold one.
+/// An absent sidecar is [`VerifyError::HmacSidecarMissing`]. A wrong tag, or a
+/// sidecar too long to hold one, is [`VerifyError::HmacMismatch`].
 pub(super) fn verify_root_sidecar(
     log_file: &Path,
     key: &[u8; 32],
@@ -1725,18 +1475,15 @@ pub(super) fn verify_root_sidecar(
         .map_err(|_| VerifyError::HmacMismatch { file: file() })
 }
 
-/// Most bytes read from a sidecar: a `.root_hmac` tag or the `<log>.pruned`
-/// marker.
+/// Most bytes accepted from a `.root_hmac` tag or a `<log>.pruned` marker.
 ///
-/// A tag is under a hundred bytes and a marker, which names two files of at
-/// most 255 bytes each with their seeds and a tag, under one kilobyte. The cap
-/// keeps a planted sidecar from making a reader allocate more than this.
+/// A tag takes under a hundred bytes, and a marker with two file names of at most
+/// 255 bytes, their seeds, and a tag about one kilobyte. The cap keeps a planted
+/// file from making a reader allocate more.
 pub(super) const SIDECAR_READ_CAP: u64 = 16 * 1024;
 
-/// Reads the regular file at `path` whole when it holds at most `cap` bytes.
-///
-/// `Ok(None)` means the file is longer than `cap`; at most `cap + 1` bytes are
-/// read to find that out. The open is [`open_regular_file`].
+/// Reads the regular file at `path`, or returns `None` when it is longer than
+/// `cap`.
 pub(super) fn read_small_regular_file(
     path: &Path,
     cap: u64,
@@ -1744,12 +1491,12 @@ pub(super) fn read_small_regular_file(
     regular_file::read_regular_file(path, FinalLink::Refuse, cap).map_err(VerifyError::from)
 }
 
-/// Reads `reader` to its end when it yields at most `cap` bytes, and returns
-/// `None` after reading `cap + 1` bytes otherwise.
+/// Reads `reader` to its end, or returns `None` once it yields more than `cap`
+/// bytes.
 ///
 /// # Errors
 ///
-/// Returns an error from the underlying reader.
+/// The error of the underlying reader.
 pub fn read_bounded(reader: impl Read, cap: u64) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
     reader.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
@@ -1807,16 +1554,14 @@ pub(super) fn parse_audit_timestamp_ms(ts: &str) -> Result<u64, String> {
     Ok(seconds * 1_000 + u64::from(millis))
 }
 
-/// Parses an RFC 3339 UTC timestamp with second precision,
-/// `YYYY-MM-DDTHH:MM:SSZ`, to Unix seconds.
+/// Parses `YYYY-MM-DDTHH:MM:SSZ` to Unix seconds.
 ///
-/// The calendar and range rules are those of the audit row timestamp: a year
-/// from 1970 to 2099, a day that exists in its month, `hour <= 23`,
-/// `minute <= 59`, and `second <= 59`.
+/// Accepts the years 1970 to 2099 and no leap second, as the timestamp of an
+/// audit row does.
 ///
 /// # Errors
 ///
-/// A message naming the first rule `ts` breaks.
+/// A message naming the rule that `ts` breaks.
 pub(crate) fn parse_rfc3339_utc_seconds(ts: &str) -> Result<u64, String> {
     if ts.len() != 20
         || ts.as_bytes().get(4) != Some(&b'-')
@@ -1831,8 +1576,8 @@ pub(crate) fn parse_rfc3339_utc_seconds(ts: &str) -> Result<u64, String> {
     parse_utc_date_time_seconds(ts)
 }
 
-/// Parses the `YYYY-MM-DDTHH:MM:SS` prefix of a timestamp whose separators
-/// the caller has checked, to Unix seconds.
+/// Parses the `YYYY-MM-DDTHH:MM:SS` prefix to Unix seconds. The caller has
+/// checked the separators.
 fn parse_utc_date_time_seconds(ts: &str) -> Result<u64, String> {
     crate::timefmt::parse_utc_datetime_prefix(ts, 2099).map_err(format_calendar_parse_error)
 }
@@ -1859,39 +1604,22 @@ fn sanitize_handoff_next_file_name(active_stem: &str, next_file_name: &str) -> S
     }
 }
 
-// ── Errors ────────────────────────────────────────────────────────────────────
-
-/// Discriminant for the detected partial-rotation intermediate state.
+/// What an interrupted write or rotation left in the audit directory.
 ///
-/// Produced by [`crate::audit_log::writer::AuditWriter::open`] when the audit-log directory contains
-/// evidence of a crash mid-rotation.  Carried inside
-/// [`VerifyError::PartialRotation`] (aliased as
-/// [`crate::audit_log::AuditLogIntegrityError::PartialRotation`]).
+/// A writer open that finds one refuses with
+/// [`VerifyError::PartialRotation`]. The recovery runbook has a section for each
+/// variant.
 ///
-/// The writer surfaces this as an error and requires operator intervention;
-/// it does NOT auto-recover.  Silent recovery could mask a tamper attempt
-/// that manufactured the same directory state.
-///
-/// # Recovery
-///
-/// See the audit-log recovery runbook for per-variant guidance.
+/// The messages name files without their directory, so that no full path reaches
+/// an operator-visible message. The fields hold full paths.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum PartialRotationState {
-    /// A `.root_hmac` sidecar for a rotated archive exists on disk but the
-    /// corresponding rotated log file does not.
+    /// An archive's `.root_hmac` sidecar exists without the archive. The process
+    /// can have ended between the two renames of a rotation.
     ///
-    /// Possible cause: the HMAC sidecar rename completed but the log file
-    /// rename did not complete before the process crashed or was killed. The
-    /// sidecar a prune left behind has the same shape: a keyed open whose
-    /// prune marker authenticates the deletion accepts and removes it, and
-    /// every other open reports it here.
-    ///
-    /// Recovery: see the audit-log recovery runbook, orphan-sidecar section.
-    ///
-    /// Display emits only the file basename to avoid leaking full filesystem
-    /// paths into operator-visible messages.
-    /// Full paths are retained in the structured fields for programmatic recovery.
+    /// An interrupted prune leaves the same shape. A keyed writer open whose
+    /// prune marker authenticates the deletion does not refuse it.
     #[error(
         "orphan sidecar: {} exists without matching log file {}",
         basename_lossy_path(sidecar_path),
@@ -1904,43 +1632,26 @@ pub enum PartialRotationState {
         expected_log_path: std::path::PathBuf,
     },
 
-    /// A temporary entry belongs to this audit log's lineage.
-    ///
-    /// Possible cause: an atomic-write pattern using a `.tmp` file was
-    /// interrupted before the final rename. The exact names checked are the
-    /// active log, its rotated archives, their root HMAC sidecars, and the
-    /// active log's pruning marker, each with `.tmp` appended.
-    ///
-    /// Recovery: see the audit-log recovery runbook, mid-rename section.
-    ///
-    /// Display emits only the file basename to avoid leaking full filesystem
-    /// paths into operator-visible messages.
-    /// Full paths are retained in the structured fields for programmatic recovery.
+    /// A `.tmp` entry of this log exists: the name of the log, an archive, a root
+    /// sidecar, or the prune marker with `.tmp` appended. An atomic replacement
+    /// can have been interrupted before its rename.
     #[error(
         "mid-rename tmp file: {} (size {size_bytes} bytes)",
         basename_lossy_path(tmp_path)
     )]
     MidRename {
-        /// Path to the unexpected `.tmp` file.
+        /// Path to the unexpected `.tmp` entry.
         tmp_path: std::path::PathBuf,
-        /// Observed size of the `.tmp` file in bytes.
+        /// Observed size in bytes. Zero for an entry that is not a regular file
+        /// or whose metadata cannot be read.
         size_bytes: u64,
     },
 
-    /// The active log file's last entry could not be parsed as valid JSON.
+    /// The last nonblank line of the active file is not valid JSON. A write of an entry of
+    /// any kind, the first one included, can have stopped partway.
     ///
-    /// Possible cause: a write stopped after a partial entry byte sequence
-    /// reached the log file, because the process was killed or the write
-    /// failed.  The chain up to the truncation point may be intact; the torn
-    /// line can also be the file's only one.  A last entry that parses and only
-    /// lacks its newline is complete and is not this state: the next writer
-    /// that adopts the file appends the newline.
-    ///
-    /// Recovery: see the audit-log recovery runbook, partial-handoff section.
-    ///
-    /// Display emits only the file basename to avoid leaking full filesystem
-    /// paths into operator-visible messages.
-    /// Full paths are retained in the structured fields for programmatic recovery.
+    /// A last entry that only lacks its newline is complete and is not this
+    /// state.
     #[error(
         "partial handoff write: last entry in {} is unparseable \
          (file size {file_size_bytes} bytes, partial entry starts at byte {partial_entry_offset})",
@@ -1958,19 +1669,11 @@ pub enum PartialRotationState {
 
 /// Errors of audit-log verification.
 ///
-/// Each variant maps to a closed-set typed wire code through
-/// [`VerifyError::wire_code`]. Line numbers and file basenames go in the
-/// `detail` field of the error envelope, not in the wire code itself, keeping
-/// wire-code cardinality bounded.
-///
-/// A variant that reports a failed verification check means the log's tamper
-/// evidence does not hold, not an auth-flow error.
+/// Every variant has one wire code; see [`VerifyError::wire_code`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum VerifyError {
-    /// The hash chain is broken at the given line.
-    ///
-    /// Wire code: `audit.chain_broken`.  Detail: line number + file basename.
+    /// The hash chain is broken, or a rule about where it starts or ends is.
     #[error("audit.chain_broken: {reason} at line {line} in {file}")]
     ChainBroken {
         /// Line number where the chain break was detected.
@@ -1981,43 +1684,30 @@ pub enum VerifyError {
         reason: &'static str,
     },
 
-    /// A rotated file is missing, or its rotation handoff is missing, names
-    /// another file, or is not the file's last entry.
-    ///
-    /// Wire code: `audit.rotation_gap`.  Detail: file basename or description.
+    /// A file of the chain is missing, or the last entry of an archive is no
+    /// handoff that names it.
     #[error("audit.rotation_gap: {file}")]
     RotationGap {
         /// File basename or description of the gap.
         file: String,
     },
 
-    /// A chain-root or prune-marker HMAC tag did not verify.
-    ///
-    /// Wire code: `audit.hmac_mismatch`.  Detail: file basename.
+    /// A root tag or the prune marker's tag did not verify.
     #[error("audit.hmac_mismatch: chain-root HMAC verification failed for {file}")]
     HmacMismatch {
         /// Basename of the file whose HMAC did not verify.
         file: String,
     },
 
-    /// An HMAC key was provided but the sidecar file is missing.
-    ///
-    /// Wire code: `audit.hmac_sidecar_missing`.  Detail: file basename.
-    ///
-    /// This is an integrity violation: when a key is supplied, a sidecar must
-    /// exist for every non-empty file in the chain (empty or whitespace-only
-    /// files skip sidecar verification).
+    /// A key was supplied, and a file with entries has no `.root_hmac` sidecar.
     #[error("audit.hmac_sidecar_missing: .root_hmac sidecar missing for {file}")]
     HmacSidecarMissing {
         /// Basename of the file whose sidecar is absent.
         file: String,
     },
 
-    /// More rotated files were found than [`MAX_ROTATED_FILES`] retention plus
-    /// a bounded grace window allows; likely a DoS or directory-pollution
-    /// scenario.
-    ///
-    /// Wire code: `audit.too_many_rotated_files`.  Detail: found count + cap.
+    /// More archives lie beside the log than retention explains. A polluted
+    /// directory causes it, and so does a prune that stays stopped.
     #[error("audit.too_many_rotated_files: found {found} rotated files, cap {cap}")]
     TooManyRotatedFiles {
         /// Number of rotated sibling files observed before verification stopped.
@@ -2026,21 +1716,15 @@ pub enum VerifyError {
         cap: usize,
     },
 
-    /// The supplied log path or HMAC sidecar path is not a regular file.
-    ///
-    /// Wire code: `audit.non_regular_file_log_path`. The open is
-    /// [`regular_file::open_regular_file`] under [`FinalLink::Refuse`], so
-    /// `audit verify` never follows a link to an arbitrary file and never waits
-    /// on a FIFO.
+    /// The log, an archive, a sidecar, or the prune marker is a link, directory,
+    /// FIFO, or device.
     #[error(
         "audit.non_regular_file_log_path: log_path must name a regular audit log file; choose a \
          regular file and retry audit verify."
     )]
     NonRegularFileLogPath,
 
-    /// Reports a line whose entry cannot be decoded, validated, or hashed.
-    ///
-    /// Wire code: `audit.parse_error`.  Detail: line number + description.
+    /// A line, or the prune marker, cannot be decoded, validated, or hashed.
     #[error("audit.parse_error: line {line}: {detail}")]
     ParseError {
         /// Line number where the parse error occurred.
@@ -2049,37 +1733,24 @@ pub enum VerifyError {
         detail: String,
     },
 
-    /// The supplied log path violates a structural contract.
-    ///
-    /// Wire code: `audit.path_contract`.  This variant is deliberately
-    /// separate from [`VerifyError::Io`] so agents and operators can
-    /// distinguish deterministic path-shape rejection (such as a log path with
-    /// no UTF-8 file name) from ambient filesystem failures, while preserving
-    /// the closed-set wire-code model.
+    /// The log path cannot name an audit log: it is a root or empty path, or has
+    /// no UTF-8 file name.
     #[error("audit.path_contract: {detail}")]
     PathContract {
         /// Human-readable structural path failure.
         detail: String,
     },
 
-    /// The primary (oldest / only) audit-log file does not exist.
-    ///
-    /// Distinct from [`VerifyError::Io`]: a missing primary log is not an
-    /// ambient I/O failure but a user-actionable condition: either nothing has
-    /// been written to the audit log yet, or the supplied path is wrong. The
-    /// dedicated variant lets callers classify it as validation-class rather
-    /// than an internal invariant violation.
-    ///
-    /// Wire code: `audit.log_not_found`.
+    /// The oldest file of the log does not exist: nothing was written yet, or the
+    /// path is wrong. The caller can act on it, unlike on
+    /// [`VerifyError::Io`].
     #[error(
         "audit.log_not_found: log_path must name an existing audit log file; choose an existing \
          file and retry audit verify."
     )]
     LogNotFound,
 
-    /// An I/O error occurred while reading the log.
-    ///
-    /// Wire code: `audit.io_error`.
+    /// The log or a file beside it could not be read.
     #[error("audit.io_error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -2099,30 +1770,15 @@ pub enum VerifyError {
     #[error("audit.signer_set_canonical_body: {0}")]
     SignerSetCanonicalBody(#[from] super::signer_set::SignerSetCanonicalBodyError),
 
-    /// A partial-rotation intermediate state was detected when opening the
-    /// audit-log writer.
+    /// A writer found an interrupted write or rotation, at its open or, without
+    /// an anchor store, at the append after a failed one. Verification itself
+    /// never returns this.
     ///
-    /// The writer detected that the audit-log directory contains evidence of a
-    /// process crash mid-rotation.  The specific cause is encoded in
-    /// [`PartialRotationState`].
-    ///
-    /// No auto-recovery is performed.  Silent recovery could mask a tamper
-    /// attempt that manufactured the same directory state.  The operator must
-    /// inspect the audit-log directory and follow the audit-log recovery runbook
-    /// before re-opening the writer.
-    ///
-    /// Wire code: `audit.partial_rotation`.
-    ///
-    /// # Producers
-    ///
-    /// Every [`crate::audit_log::writer::AuditWriter`] open constructor detects
-    /// this state through the common `detect_partial_rotation` check. They
-    /// return [`crate::audit_log::writer::WriterError::IntegrityViolation`]
-    /// wrapping this variant. Temporary entries are scoped to the opened
-    /// log's lineage as described by [`PartialRotationState::MidRename`].
-    /// A writer without an anchor store also returns it for an append after a
-    /// failed append that left a torn line.
-    /// The `recovery_hint` field points to the corresponding runbook section.
+    /// It reaches the caller inside
+    /// [`WriterError::IntegrityViolation`](crate::audit_log::writer::WriterError::IntegrityViolation).
+    /// The writer repairs nothing, because a silent repair could hide tampering
+    /// that produced the same state. The operator must inspect the directory and
+    /// follow the recovery runbook before the log is opened again.
     #[error(
         "audit.partial_rotation: {state}; \
          recovery runbook: docs/maintainers/audit-log-recovery.md"
@@ -2134,20 +1790,14 @@ pub enum VerifyError {
         recovery_hint: String,
     },
 
-    /// The active log file's chain tip is not the one the keyring-held anchor
-    /// names.
+    /// The active file does not fit the anchor in the keyring.
     ///
-    /// The chain walk itself succeeded: linkage, per-entry hashes, and the
-    /// chain-root signatures are all intact. They verify a PREFIX, so an older
-    /// copy of the active file, or a truncated one, passes them. The anchor is
-    /// what pins the END of the chain, and it does not agree with the file.
+    /// The chain itself verified, but it says nothing about its end, so an older
+    /// copy or a truncated file passes it. The anchor names the end. The message
+    /// carries counts and offsets, never a digest.
     ///
-    /// Counts and offsets only: no digest appears in the message.
-    ///
-    /// Wire code: `audit.tip_anchor_mismatch`. Recovery:
-    /// `stellar-agent audit reanchor --profile <name> --acknowledge-rollback`
-    /// after establishing why the file changed. See
-    /// `docs/maintainers/audit-log-recovery.md`.
+    /// `audit reanchor --acknowledge-rollback` accepts the file. Run it only after
+    /// establishing why the file changed.
     #[error(
         "audit.tip_anchor_mismatch: {reason}; anchored at {expected_count} entries / \
          {expected_offset} bytes, file holds {actual_count} entries / {actual_offset} bytes"
@@ -2161,23 +1811,17 @@ pub enum VerifyError {
         actual_count: u64,
         /// Byte offset the walk found for the active file's last entry.
         actual_offset: u64,
-        /// Stable diagnostic for which half of the check failed.
+        /// Which rule of the comparison failed.
         reason: &'static str,
     },
 
-    /// No anchor is stored for the log path, and the log shows one was.
+    /// No anchor is stored for the log, and the log shows that one was.
     ///
-    /// The chain walk succeeded, and it verifies a prefix only. The variants of
-    /// [`PriorAnchoring`] define the evidence that outlives the anchor. A log
-    /// with its anchor deleted and its tail truncated would otherwise verify as
-    /// a log that was never anchored.
+    /// A log whose anchor was deleted and whose tail was cut would otherwise
+    /// verify as one that was never anchored.
     ///
-    /// Counts and offsets only: no digest appears in the message.
-    ///
-    /// Wire code: `audit.tip_anchor_missing`. Recovery:
-    /// `stellar-agent audit reanchor --profile <name> --acknowledge-rollback`
-    /// after establishing why the anchor is gone. See
-    /// `docs/maintainers/audit-log-recovery.md`.
+    /// `audit reanchor --acknowledge-rollback` anchors the file again. Run it only
+    /// after establishing why the anchor is gone.
     #[error(
         "audit.tip_anchor_missing: anchor: missing; no tip anchor is stored for this log path, \
          although {evidence}; file holds {actual_count} entries / {actual_offset} bytes"
@@ -2191,17 +1835,15 @@ pub enum VerifyError {
         actual_offset: u64,
     },
 
-    /// Entry tags are in force and an entry carries no valid tag while no
-    /// valid keyed start or quarantine row after it covers it.
+    /// An entry carries no valid tag while tags are in force, and nothing later
+    /// covers it.
     ///
-    /// Without the audit key, anyone who can write the log can append an
-    /// entry that chains correctly; the tag is what such an entry lacks. The
-    /// reason is `missing` or `mismatch`, and the message carries no digest.
+    /// Anyone who can write the log can append an entry that chains correctly.
+    /// Only a holder of the audit key can tag it.
     ///
-    /// Wire code: `audit.entry_tag_invalid`. Recovery:
-    /// `stellar-agent audit reanchor --profile <name>
-    /// --acknowledge-unauthenticated-tail` after establishing where the
-    /// entries came from. See `docs/maintainers/audit-log-recovery.md`.
+    /// `audit reanchor --acknowledge-unauthenticated-tail` quarantines such
+    /// entries at the end of the log. Run it only after establishing where they
+    /// came from.
     #[error("audit.entry_tag_invalid: entry tag {reason} at line {line} in {file}")]
     EntryTagInvalid {
         /// Basename of the file holding the entry.
@@ -2223,9 +1865,10 @@ impl From<RegularFileError> for VerifyError {
 }
 
 impl VerifyError {
-    /// Returns the closed-set wire code for this error.
+    /// The wire code of this error.
     ///
-    /// Used by the CLI to emit a structured JSON error envelope.
+    /// The set is closed. File names and line numbers go in the message only, so
+    /// the number of distinct codes stays bounded.
     #[must_use]
     pub fn wire_code(&self) -> &'static str {
         match self {
@@ -2247,8 +1890,6 @@ impl VerifyError {
         }
     }
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

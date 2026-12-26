@@ -1,9 +1,4 @@
-//! Audit-log event schema (event kinds and field types).
-//!
-//! Enumerates every known event kind so [`super::verify`] can exhaustively
-//! match them. All variants are defined up-front to prevent retroactive schema
-//! changes in a hash-chained log: adding a variant with `#[non_exhaustive]` is
-//! safe; changing or removing one is not.
+//! Audit-log event schema: the event kinds and the field types they carry.
 
 use std::fmt;
 
@@ -12,22 +7,12 @@ use serde::{Deserialize, Serialize};
 use super::signer_set::{BaselineReason, SignerPubkey};
 use crate::observability::RedactedStrkey;
 
-// ── i128 wire encoding ────────────────────────────────────────────────────────
-
-/// Serializes/deserializes `i128` as a decimal string.
+/// Decimal-string wire form for `i128` fields of [`EventKind`] rows.
 ///
-/// `EventKind` is an internally-tagged enum (`#[serde(tag = "kind")]`), which
-/// serde deserializes by first buffering the input into a generic `Content`
-/// tree to peek at the tag. That buffering step has no `i128`/`u128`
-/// representation ("Cannot capture externally tagged enums, `i128` and
-/// `u128`", `serde::private::de`), so a bare `i128` field on any
-/// internally-tagged variant fails deserialization with "i128 is not
-/// supported" regardless of any per-field `deserialize_with`. Routing the
-/// wire form through a JSON string sidesteps the buffering limitation (a
-/// string is representable in `Content`) and, as a side effect, avoids
-/// precision loss in consumers whose JSON numbers are IEEE-754 doubles
-/// (safe integer range ±2^53), appropriate for stroop amounts that can
-/// exceed that range.
+/// serde buffers an internally tagged enum before it picks the variant, and
+/// that buffer cannot hold an `i128`, so a bare field fails to deserialize.
+/// The string also keeps amounts above 2^53 exact for readers that parse JSON
+/// numbers as doubles.
 mod i128_decimal_str {
     use serde::{Deserialize, Deserializer};
 
@@ -43,14 +28,7 @@ mod i128_decimal_str {
     }
 }
 
-/// Serializes/deserializes `Option<i128>` as an optional decimal string.
-///
-/// The `Option`-aware sibling of `i128_decimal_str`: `None` serializes as
-/// JSON `null` (and is skipped entirely under `skip_serializing_if`), `Some(v)`
-/// as the decimal-string form. The same `Content`-buffering limitation that
-/// forbids a bare `i128` on an internally-tagged variant (see
-/// `i128_decimal_str`) applies to `Option<i128>`; routing through a string
-/// sidesteps it and preserves precision beyond ±2^53.
+/// Decimal-string wire form for `Option<i128>` fields; see `i128_decimal_str`.
 mod i128_decimal_str_opt {
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -78,26 +56,18 @@ mod i128_decimal_str_opt {
     }
 }
 
-// ── PolicyDecision ────────────────────────────────────────────────────────────
-
-/// The outcome of a policy-engine evaluation, serialised into each audit entry.
+/// The policy outcome an audit entry records.
 ///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::audit_log::schema::PolicyDecision;
-///
-/// let d = PolicyDecision::Allow;
-/// let s = serde_json::to_string(&d).unwrap();
-/// assert_eq!(s, r#""allow""#);
-/// ```
+/// The serialized form is `"allow"`, `{"deny":"<reason>"}` or
+/// `"require_approval"`. [`fmt::Display`] renders a denial as
+/// `deny:<reason>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PolicyDecision {
     /// The policy engine allowed the operation.
     Allow,
-    /// The policy engine denied the operation; includes the typed reason code.
+    /// The policy engine denied the operation, for the reason code it carries.
     #[serde(rename = "deny")]
     Deny(String),
     /// The policy engine requires explicit user approval.
@@ -595,16 +565,10 @@ pub enum SaInvocationResult {
     PostSubmitVerificationFailed,
 }
 
-// ── Value-action audit records ───────────────────────────────────────────────
-
-/// Audit-wire mirror of [`crate::policy::v1::value::ActionKind`].
+/// Audit-wire mirror of [`ActionKind`](crate::policy::v1::value::ActionKind).
 ///
-/// Policy types stay wire-free (they derive no `Serialize`); this closed mirror
-/// is what crosses the hash-chained log. The [`From`] conversion from
-/// `ActionKind` is an EXHAUSTIVE match with no wildcard, so a future
-/// `ActionKind` variant is a compile error here rather than a silently
-/// mis-recorded leg, the same posture as
-/// [`ActionKind::carries_debit`](crate::policy::v1::value::ActionKind::carries_debit).
+/// Policy types derive no `Serialize`, so this enum fixes the names that
+/// enter the hash-chained log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -640,8 +604,8 @@ pub enum ValueActionKind {
 impl From<crate::policy::v1::value::ActionKind> for ValueActionKind {
     fn from(kind: crate::policy::v1::value::ActionKind) -> Self {
         use crate::policy::v1::value::ActionKind;
-        // EXHAUSTIVE; no wildcard. A new `ActionKind` variant must break this
-        // match so its audit-wire name is chosen deliberately, never defaulted.
+        // No wildcard: a new `ActionKind` must not compile until its wire name is
+        // chosen here, or its legs would be recorded under a wrong name.
         match kind {
             ActionKind::Payment => Self::Payment,
             ActionKind::AccountCreation => Self::AccountCreation,
@@ -669,21 +633,22 @@ pub struct CrossCheckRecord {
     pub ledger: u32,
     /// SHA-256 inputs digest as 64 lowercase hexadecimal characters.
     pub inputs_digest: String,
-    /// Distinct compared entry kinds, one entry per kind, nine kinds.
+    /// The distinct kinds of the compared entries, one element per kind.
     pub kinds: Vec<crate::cross_check::WitnessEntry>,
 }
 
-/// Maximum recorded length for free-form identifier strings that may
-/// originate outside the wallet (x402 facilitator-supplied `network`/`scheme`,
-/// leg `asset`). Legitimate values are short (an asset is at most
-/// `CODE:ISSUER` ≈ 70 chars; x402 network/scheme names are single tokens);
-/// the bound stops a hostile counterparty from inflating hash-chained rows
-/// with multi-megabyte strings. Truncation cannot break JSONL framing
-/// (serde_json escapes); this is a size bound only.
+/// Maximum length, in characters, of a recorded string that can originate
+/// outside the wallet.
+///
+/// The bound stops a hostile counterparty from filling the log with
+/// oversized rows. An honest value fits: the longest asset, `CODE:ISSUER`,
+/// has 69 characters.
 pub const RECORDED_STR_MAX: usize = 128;
 
-/// Truncates `s` to [`RECORDED_STR_MAX`] characters (char-boundary safe) for
-/// recording in an audit row.
+/// Truncates `s` to [`RECORDED_STR_MAX`] characters.
+///
+/// It bounds the size and does not sanitize the text. JSON escaping keeps the
+/// row on one line.
 pub fn bound_recorded_str(s: &str) -> String {
     if s.chars().count() <= RECORDED_STR_MAX {
         s.to_string()
@@ -692,14 +657,19 @@ pub fn bound_recorded_str(s: &str) -> String {
     }
 }
 
-/// Maximum reset-reason length in Unicode characters. Even JSON-escaped
-/// control characters fit the audit row alongside the largest authorization,
-/// the retained count and the entry tag.
+/// Maximum length of a reset reason in characters.
+///
+/// It is low enough that a reason of JSON-escaped control characters fits
+/// [`MAX_ENTRY_BYTES`](super::entry::MAX_ENTRY_BYTES) beside the largest
+/// owner authorization, the retained count and the entry tag.
 pub const WINDOW_RESET_REASON_MAX: usize = 50;
 
-/// Redacts and then bounds a reset reason, before both signing and recording it:
-/// the owner signs the text the row holds. The bound is shorter than a secret
-/// key, so it must not run on text that can still hold one.
+/// Redacts a reset reason, then truncates it to [`WINDOW_RESET_REASON_MAX`]
+/// characters.
+///
+/// The bound is shorter than a secret key, so a key cut by it would escape a
+/// later redaction. When required, the owner signs the text the row holds, so a
+/// caller applies this function before signing as well as before recording.
 pub fn bound_window_reset_reason(reason: &str) -> String {
     super::entry::redact_free_text(reason)
         .chars()
@@ -721,7 +691,7 @@ pub struct WindowResetAuthorization {
     pub signature: String,
 }
 
-/// Authentication disposition of the store observed before a reset.
+/// Whether the store that a reset found could be authenticated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreviousState {
@@ -729,16 +699,20 @@ pub enum PreviousState {
     Verified,
     /// No store file exists.
     Missing,
-    /// The file exists but its current contents cannot be authenticated.
+    /// The file exists and its contents cannot be authenticated. The reset
+    /// refuses such a store, so only a retained row can hold this value.
     Unverifiable,
 }
 
-/// Live accrual captured under the window lock before a reset.
+/// The live accrual a window-state reset found, captured under the window
+/// lock.
+///
+/// Total-budget buckets are not part of the counts or of `buckets`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WipedAccrualRecord {
-    /// Authentication disposition of the previous file.
+    /// Whether the previous store could be authenticated.
     pub previous: PreviousState,
-    /// Live records across every bucket, including omitted buckets.
+    /// Live records across the window buckets, including buckets the row omits.
     pub entry_count: usize,
     /// Up to eight live buckets in file order.
     pub buckets: Vec<WipedBucket>,
@@ -748,18 +722,18 @@ pub struct WipedAccrualRecord {
     pub generation_before: Option<u64>,
     /// Generation assigned to the successor.
     pub generation_after: u64,
-    /// Authorization records the successor keeps because their approval can
-    /// still be presented. Absent from the row when zero.
+    /// Authorization records the successor keeps: their approval can still be
+    /// presented, their submission is unresolved, or they back an operation or
+    /// capacity that is not released. Absent from the row when zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub retained_authorizations: u32,
 }
 
-/// Whether a retained count is zero, so the row omits it.
 const fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
-/// Confirmed and pending live accrual for one window bucket.
+/// Live confirmed and pending accrual of one window bucket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WipedBucket {
     /// Policy scope component of the bucket identity.
@@ -774,9 +748,10 @@ pub struct WipedBucket {
     /// Saturating sum of live confirmed amounts.
     #[serde(with = "i128_decimal_str")]
     pub confirmed_total: i128,
-    /// Number of pending records, regardless of timestamp.
+    /// Number of live pending records. A pending record is live until its
+    /// exposure horizon passes, or indefinitely when it has none.
     pub pending_count: usize,
-    /// Saturating sum of pending amounts.
+    /// Saturating sum of live pending amounts.
     #[serde(with = "i128_decimal_str")]
     pub pending_total: i128,
 }
@@ -799,7 +774,8 @@ pub struct EvidenceSeqRange {
 pub struct OperationEvidenceRow {
     /// The row's evidence sequence number.
     pub evidence_seq: u64,
-    /// The row's SHA-256 digest as lowercase hexadecimal.
+    /// SHA-256 of the ordered pair of endpoint answers the row belongs to, as
+    /// lowercase hexadecimal. The rows of both endpoints carry the same digest.
     pub digest: String,
     /// The ledger the endpoint reported for the observation.
     pub observed_ledger: u32,
@@ -828,40 +804,39 @@ pub enum EvidenceKind {
 
 /// One leg of a value-moving action, in audit-wire form.
 ///
-/// Built at emission time from the SAME `ValueEffects` the policy gate sized
-/// (the single-derivation invariant, never a second derivation). The
-/// destination strkey is redacted first-5-last-5 at construction via
-/// [`redact_strkey_first5_last5`](crate::observability::redact_strkey_first5_last5)
-/// so a raw account/contract address never reaches the log.
+/// Build it from the `ValueEffects` that the policy gate sized, never from a
+/// second derivation: the log must record what the policy judged. Both
+/// constructors redact the destination first-5-last-5, so no complete
+/// destination reaches the log. The asset is not redacted and can name an issuer
+/// or a token contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValueLegRecord {
     /// The kind of action this leg performs.
     pub action: ValueActionKind,
-    /// Stroop amount; `None` when the leg carries no resolvable amount.
-    /// Wire-encoded as an optional decimal string (`i128_decimal_str_opt`);
-    /// a bare `i128` cannot appear on an internally-tagged variant (see
-    /// `i128_decimal_str`).
+    /// Amount in stroops or raw token units, as a decimal string on the wire;
+    /// `None` when the leg carries no resolvable amount.
     #[serde(
         with = "i128_decimal_str_opt",
         default,
         skip_serializing_if = "Option::is_none"
     )]
     pub amount: Option<i128>,
-    /// Asset identifier (`"native"` or `"CODE:ISSUER"`); `None` when the leg
-    /// carries no asset (e.g. a share-denominated vault withdrawal). Bounded
-    /// to [`RECORDED_STR_MAX`] characters at construction; the source may be
-    /// counterparty-supplied (x402 requirements).
+    /// Asset identifier: `"native"`, `"CODE:ISSUER"` or a token contract.
+    /// `None` when the leg carries no asset, such as a vault withdrawal in
+    /// shares. Truncated to [`RECORDED_STR_MAX`] characters, because an x402
+    /// counterparty can supply it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset: Option<String>,
-    /// Destination account/contract, redacted first-5-last-5; `None` when the
-    /// leg has no destination. Never a full strkey.
+    /// Destination account or contract, redacted first-5-last-5; `None` when
+    /// the leg has no destination.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_redacted: Option<String>,
     /// Lowercase hexadecimal SHA-256 of the complete payment destination's
-    /// UTF-8 bytes, which identifies an M address without recording it.
+    /// UTF-8 bytes.
     ///
-    /// Only [`ValueLegRecord::from_payment_leg`] sets it. A row written
-    /// without it reads as `None` and serializes without the field.
+    /// It tells two M addresses of one account apart without recording either.
+    /// Only [`ValueLegRecord::from_payment_leg`] sets it. A row without it
+    /// serializes without the field, which keeps its chain hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_sha256: Option<String>,
 }
@@ -937,32 +912,28 @@ impl From<&crate::policy::v1::value::ValueLeg> for ValueLegRecord {
     }
 }
 
-/// The category of long-lived key material a command wrote for a profile to the
-/// platform keyring, recorded in [`EventKind::KeyringKeyWritten`].
+/// The keyring slot an [`EventKind::KeyringKeyWritten`] row names.
 ///
-/// Carries only WHICH key slot was written, never any key value. Closed set;
-/// `#[non_exhaustive]` for additive evolution.
+/// It says which slot was written and never holds a key value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum KeyPurpose {
-    /// The MCP signer ed25519 seed (`profile init` and `profile enroll-signer`).
+    /// The MCP signer's Ed25519 seed.
     McpSignerSeed,
-    /// The policy-owner ed25519 public key (`profile enroll-owner-key`).
+    /// The policy owner's Ed25519 public key.
     OwnerPublicKey,
-    /// The nonce HMAC key (`profile init` and `profile rotate-nonce-key`).
+    /// The nonce HMAC key.
     NonceHmac,
-    /// The attestation HMAC key (`profile init` and `profile
-    /// rotate-attestation-key`).
+    /// The attestation HMAC key.
     AttestationHmac,
-    /// The audit-log hash-chain HMAC key (`profile init` and `profile
-    /// rotate-audit-key`).
+    /// The audit key, which signs chain roots and derives the entry-tag key.
     AuditHashChainHmac,
-    /// The counterparty-cache HMAC key (`profile rotate-counterparty-key`).
+    /// The counterparty-cache HMAC key.
     CounterpartyCacheHmac,
-    /// The policy-window-state HMAC key (`profile rotate-policy-state-key`).
+    /// The policy window-state HMAC key.
     PolicyWindowStateHmac,
-    /// An RPC provider credential (`profile enroll-rpc-credential`).
+    /// An RPC provider credential.
     RpcCredential,
 }
 
@@ -982,9 +953,7 @@ impl std::fmt::Display for KeyPurpose {
     }
 }
 
-// ── PresenceAudit ─────────────────────────────────────────────────────
-
-/// What a mainnet consent's WebAuthn ceremony proved, as an audit row
+/// What the WebAuthn ceremony of a protected consent proved, as an audit row
 /// records it.
 ///
 /// Every value is a digest, a public policy fact, or a bit read from the
@@ -1005,7 +974,8 @@ pub struct PresenceAudit {
     pub policy_digest_hex: String,
     /// The signed policy sequence.
     pub policy_sequence: i64,
-    /// The relying-party ID, `localhost`.
+    /// The relying-party ID: `localhost` on loopback, the signed origin's RP ID
+    /// otherwise.
     pub rp_id: String,
     /// The origin the browser reported and the challenge bound.
     pub webauthn_origin: String,
@@ -1020,41 +990,36 @@ pub struct PresenceAudit {
     pub verified_at_unix_ms: u64,
 }
 
-// ── EventKind ────────────────────────────────────────────────────────────────
-
-/// All known audit-log event kinds.
+/// The event an audit-log row records, tagged by `kind` on the wire.
 ///
-/// The `audit verify` command matches exhaustively against this enum. All
-/// variants are defined in a single location to prevent retroactive schema
-/// changes in the hash-chained log.
+/// # Schema rules
 ///
-/// # Stability
-///
-/// `#[non_exhaustive]` requires external crates to include a wildcard arm when
-/// matching on `EventKind`. Within this crate, `audit verify`
-/// (`verify::verify_single_file`) matches every variant exhaustively without a
-/// wildcard. `EventKind` has no `#[serde(other)]` fallback, so unknown
-/// serialized `kind` tags fail deserialization with `ParseError`. Optional
-/// fields added to an existing variant use
-/// `#[serde(default, skip_serializing_if = ...)]` so older rows deserialize
-/// and re-serialize byte-identically to preserve their chain hashes.
+/// - Rows are hash-chained: a change to how an existing row serializes breaks
+///   its hash. A field added to a variant is optional and carries
+///   `#[serde(default, skip_serializing_if = ...)]`, so an older row reads
+///   back and serializes to the same bytes.
+/// - There is no `#[serde(other)]` fallback. A binary that predates a variant
+///   fails with a parse error on a log that holds it.
+/// - No variant has a field named `request_id` or `tool`. The variant is
+///   flattened into [`AuditEntry`](super::entry::AuditEntry), which owns both
+///   names, and a duplicate key makes the row unreadable.
+/// - `audit verify` matches every variant without a wildcard, so a new
+///   variant does not compile until the verifier handles it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum EventKind {
-    /// Generic invocation entry written by explicit emission sites.
+    /// A command recorded without an event kind of its own.
     ///
-    /// The CLI `mpp state prune` command emits this before pruning.
-    /// Transaction submissions, signed authorizations, approvals, and lifecycle
-    /// changes use their dedicated event kinds at their emission sites.
-    /// MCP payment simulation can trigger reconciliation and accounting audit
-    /// delivery; it produces no automatic `ToolInvocation` row.
+    /// `mpp state prune` writes it before it prunes, and `tx status` writes it
+    /// for a recovery decision that commits no operation transition. An MCP tool
+    /// call writes no such row by itself.
     ToolInvocation,
 
-    /// A fail-closed executable policy plugin was invoked.
+    /// An executable policy plugin was invoked.
     ///
-    /// `audit verify` recognises this kind regardless of whether the local
-    /// binary shipped with plugin support active.
+    /// `audit verify` accepts this kind in every build, with or without plugin
+    /// support.
     PluginInvoked {
         /// Name of the plugin subprocess that was invoked.
         plugin_name: String,
@@ -1066,11 +1031,12 @@ pub enum EventKind {
         duration_ms: u64,
     },
 
-    /// Memory-lock failure during the short-in-memory-unlock window.
+    /// `mlock` failed while a wallet was unlocked, and
+    /// `wallet.mlock_required = "warn"` let the unlock continue in unprotected
+    /// memory.
     ///
-    /// Emitted when `mlock` fails and `wallet.mlock_required = "warn"` is
-    /// set.  The hash-chained log records every degradation event so the
-    /// forensic record is complete.
+    /// Only a command that holds an open audit writer when it resolves its signer
+    /// writes the row. Every other command leaves the warning in its trace log.
     WalletMlockFailed {
         /// Profile name that experienced the failure.
         profile: String,
@@ -1515,194 +1481,127 @@ pub enum EventKind {
         audit_request_id: String,
     },
 
-    /// Passkey registration event.
+    /// A passkey registration was confirmed, or ended without a credential.
     ///
-    /// Emitted by the `CredentialsManager` registration steps: when the
-    /// operator confirms a verified WebAuthn registration (status
-    /// `registered`), and when a registration is attempted but ends without
-    /// one (every other status). The `registered` row precedes the registry
-    /// write: when it cannot be written, nothing is registered.
+    /// The `registered` row precedes the registry write: when it cannot be
+    /// written, nothing is registered. Every other row is best effort. A
+    /// registration refused for a duplicate name, a missing challenge or a public
+    /// key of the wrong length writes no row.
     ///
-    /// # Redaction
-    ///
-    /// `credential_id_redacted` applies `redact_first5_last5`: a credential ID
-    /// of ten or more characters is stored as its first five and last five
-    /// characters around `...`, and a shorter value is stored unchanged.
-    /// Public-key bytes are not stored in this row.
-    ///
-    /// `rp_id` is not secret and is logged unredacted to support incident
-    /// correlation across log entries.
-    ///
-    /// # Schema additivity
-    ///
-    /// `#[non_exhaustive]` preserves source compatibility for external-crate
-    /// matches; in-crate `audit verify` matches every variant exhaustively.
-    ///
+    /// The row holds no public-key bytes.
     PasskeyRegistered {
-        /// Credential name chosen by the operator (verbatim, non-sensitive).
+        /// Credential name the operator chose, recorded unredacted.
         credential_name: String,
 
-        /// Credential ID redacted with `redact_first5_last5`.
+        /// Credential ID as its first five and last five base64url characters
+        /// around `...`; an ID shorter than ten characters is stored unchanged.
         ///
-        /// Values of ten or more characters are stored as `"<head>...<tail>"`
-        /// (first five and last five base64url characters); shorter values are
-        /// stored unchanged.
+        /// When the registration ended before the browser returned a credential,
+        /// it is the redacted form of a fixed placeholder, `<no-c...l-id>`.
         credential_id_redacted: String,
 
-        /// RP-ID used for this registration (e.g. `"127.0.0.1"` or a custom
-        /// domain when self-hosted). Non-sensitive: the RP-ID is a public
-        /// hostname/domain by construction.
+        /// RP ID of the registration, a public host name. It is recorded
+        /// unredacted so that rows of one relying party can be correlated.
         rp_id: String,
 
-        /// Registration outcome. One of `"registered"`, `"timeout"`,
-        /// `"user_canceled"`, `"entry_missing"`, `"confirmation_mismatch"`,
-        /// `"confirmation_expired"`, `"confirmation_canceled"`, or
-        /// `"registry_write_failed"`.
+        /// Registration outcome:
         ///
-        /// - `"registered"`: the operator typed the code the registration
-        ///   page shows; written before the credential goes into the registry.
-        /// - `"timeout"`, polling deadline elapsed before completion.
-        /// - `"user_canceled"`, store entry has unexpected kind (bridge-side abort).
-        /// - `"entry_missing"`, nonce not found in store (TTL-expired or never
-        ///   persisted); distinct from a user-driven cancellation.
-        /// - `"confirmation_mismatch"`: the typed code is not the page's code
-        ///   for the recorded credential; nothing was registered.
-        /// - `"confirmation_expired"`: the deadline passed before a code was
-        ///   typed or confirmed; nothing was registered.
-        /// - `"confirmation_canceled"`: the prompt ended without a code;
-        ///   nothing was registered.
-        /// - `"registry_write_failed"`: the `registered` row was written but
-        ///   the registry write failed; the credential is not in the registry.
+        /// - `"registered"`: the operator typed the code that the registration page
+        ///   shows.
+        /// - `"timeout"`: the polling deadline passed before completion.
+        /// - `"user_canceled"`: the store entry has an unexpected kind. The status does
+        ///   not establish who ended the registration.
+        /// - `"entry_missing"`: the store holds no entry for the nonce; it expired
+        ///   or was never persisted.
+        /// - `"confirmation_mismatch"`: the typed code is not the page's code for
+        ///   the recorded credential; nothing was registered.
+        /// - `"confirmation_expired"`: the deadline passed before a code was typed
+        ///   or confirmed; nothing was registered.
+        /// - `"confirmation_canceled"`: the prompt ended without a code; nothing was
+        ///   registered.
+        /// - `"registry_write_failed"`: the `registered` row was written and the
+        ///   registry write failed; the credential is not in the registry.
         status: String,
     },
 
-    /// A WebAuthn passkey signing ceremony was completed (or failed).
+    /// A passkey signing request ended, with a signature or without one.
     ///
-    /// Emitted by `CredentialsManager::sign_with_passkey_rule` after the
-    /// bridge POST handler delivers `AssertionInput` and
-    /// `PasskeySignHandle::sign_webauthn_assertion` returns (or on any
-    /// earlier failure; see `result` field).
+    /// `CredentialsManager::sign_with_passkey_rule` writes one row for each
+    /// request that passes its entry checks, on success and on every refusal
+    /// after them. A request that those checks refuse leaves no row: a mainnet
+    /// authorization, or an entry whose signing digest cannot be computed. The
+    /// write is best effort; a failure is logged and the outcome stands.
     ///
-    /// # Redaction
-    ///
-    /// `credential_id_redacted` carries only the first-5-last-5 base64url
-    /// characters.  `auth_digest_redacted` carries only the first-5-last-5 hex
-    /// characters of the 32-byte auth digest.  `smart_account_redacted` carries
-    /// only the first-5-last-5 characters of the target smart account C-strkey.
-    /// No signature bytes appear in the log. A credential ID of ten or more
-    /// characters appears only in first-5-last-5 form, and a shorter one is
-    /// stored unchanged. A smart account strkey longer than ten characters
-    /// appears only in first-5-last-5 form, and one of ten or fewer characters
-    /// is stored as `G...?`.
-    ///
-    /// `rp_id` is non-sensitive (a public hostname/domain) and is logged
-    /// unredacted to support incident correlation across entries.
-    ///
-    /// # Schema additivity
-    ///
-    /// `#[non_exhaustive]` preserves source compatibility for external-crate
-    /// matches; in-crate `audit verify` matches every variant exhaustively.
-    /// Older entries without `smart_account_redacted` deserialise to the
-    /// default (empty string) via `#[serde(default)]`.
-    ///
+    /// The row holds no signature bytes.
     PasskeyAssertion {
-        /// Credential name from the passkeys registry (verbatim, non-sensitive).
+        /// Credential name the caller passed, recorded unredacted.
         credential_name: String,
 
-        /// Credential-ID, redacted to first-5-last-5 base64url characters.
-        ///
-        /// Format: `"<head>...<tail>"`.
+        /// Credential ID as its first five and last five base64url characters
+        /// around `...`; an ID shorter than ten characters is stored unchanged.
+        /// Empty when the request ended before the credential was found.
         credential_id_redacted: String,
 
-        /// RP-ID used for this assertion (e.g. `"localhost"` for local
-        /// topology, or a custom domain when self-hosted).  Empty string `""`
-        /// on early-exit paths where the credential metadata was never resolved.
+        /// RP ID of the credential, a public host name recorded unredacted. Empty
+        /// when the request ended before the credential was found.
         rp_id: String,
 
-        /// Target smart account C-strkey, redacted to first-5-last-5.
-        ///
-        /// Distinguishes signing ceremonies targeting different smart accounts in
-        /// the audit trail.  The full strkey is never stored.
-        ///
-        /// Empty string `""` on early-exit paths that occur before the caller
-        /// supplies the smart account argument (should not occur in practice since
-        /// `smart_account` is a required function parameter, but the `""` sentinel
-        /// is safe on pre-`show()` failures).
-        ///
-        /// `#[serde(default)]` enables older entries without this field to
-        /// deserialise without error.
+        /// Target smart account, redacted first-5-last-5. A row without the field
+        /// reads back as an empty string.
         #[serde(default)]
         smart_account_redacted: RedactedStrkey,
 
-        /// Auth digest (SHA-256 Soroban auth payload), redacted to
-        /// first-5-last-5 of its hex representation.
-        ///
-        /// Provides correlation across entries for a single auth cycle without
-        /// exposing the full digest in unstructured log output.
+        /// SHA-256 auth digest, redacted to the first five and last five characters
+        /// of its hexadecimal form. It correlates the rows of one signing request.
         auth_digest_redacted: String,
 
-        /// Unix timestamp (ms) of the signing ceremony completion.
+        /// When the request passed its entry checks, before the ceremony opens, in
+        /// Unix milliseconds.
         signed_at_unix_ms: u64,
 
-        /// Invocation result: `"success"` or `"failure:<reason_class>"` (never
-        /// exposes raw error or signature bytes).
+        /// `"success"`, or `"failure:<reason_class>"` from a fixed set, never raw
+        /// error text.
         ///
-        /// Reason classes:
-        /// - `"success"`, assertion accepted; auth-entry signed.
-        /// - `"failure:timeout"`, polling deadline elapsed.
-        /// - `"failure:user_canceled"`, ceremony aborted on bridge side.
-        /// - `"failure:entry_missing"`, nonce not found in store.
-        /// - `"failure:credential_not_found"`, credential name not in registry
-        ///   (`CredentialsError::NotFound`); emitted on the early-exit path when
-        ///   `show()` fails before the approval entry is created.
-        /// - `"failure:signer_error"`, `PasskeySignHandle::sign_webauthn_assertion`
-        ///   returned an error (`CredentialsError::Signing`).
-        /// - `"failure:signer_set_diverged"`, the per-signing divergence check
-        ///   fired before the WebAuthn ceremony was opened; the on-chain signer-set
-        ///   did not match the audit-log baseline, the primary and secondary RPC
-        ///   disagreed, the baseline was missing, or the audit-log integrity check
-        ///   failed (`CredentialsError::SignerSetDivergence`).  The browser window
-        ///   is never opened on this path.
-        /// - `"failure:verifier_status_refused"`: the pinned verifier is revoked
-        ///   or retired; no bridge request or drift row occurs.
-        /// - `"failure:verifier_hash_drift"`, the pre-signing verifier wasm-hash
-        ///   drift check detected that the live on-chain wasm hash differs from the
-        ///   verifier hash pinned at rule-install time
-        ///   (`CredentialsError::WasmHashDrift` wrapping `SaError::VerifierHashDrift`).
-        ///   The browser window is never opened on this path.  Both
-        ///   `SaVerifierHashDrift` AND this `PasskeyAssertion` audit row are emitted
-        ///   with the same `request_id` for forensic correlation.
-        /// - `"failure:policy_hash_drift"`, the pre-signing policy wasm-hash
-        ///   drift check detected that the live on-chain wasm hash differs from the
-        ///   policy hash pinned at rule-install time
-        ///   (`CredentialsError::WasmHashDrift` wrapping `SaError::PolicyHashDrift`).
-        ///   Both `SaPolicyHashDrift` AND this `PasskeyAssertion` audit row share
-        ///   the same `request_id`.
-        /// - `"failure:drift_check_unavailable"`, the drift-check infrastructure
-        ///   could not run (RPC error, rule not found on-chain, etc.)
-        ///   (`CredentialsError::DriftCheckUnavailable`).
-        ///   Signing is refused fail-closed.  No `SaVerifierHashDrift` /
-        ///   `SaPolicyHashDrift` row is emitted (no hash mismatch was detected).
-        /// - `"failure:verifier_diversification_required"`, the diversification
-        ///   enforce-default trigger fired because the rule references a single
-        ///   verifier party on a high-value account AND the caller did not set
-        ///   the `accept_single_verifier` opt-in of `sign_with_passkey_rule`.
-        /// - `"failure:invalid_rule_ids"`, caller supplied an empty or otherwise
-        ///   invalid context-rule ID set (`CredentialsError::InvalidRuleIds`).
-        /// - `"failure:audit_writer_poisoned"`, the shared audit-writer mutex
-        ///   was poisoned while emitting a load-bearing audit row; the operation
-        ///   fails closed (`CredentialsError::AuditWriterPoisoned`).
-        /// - `"failure:other"`, catch-all for any other `CredentialsError`
-        ///   variant (e.g. `ApprovalStoreUnavailable`, base64url decode failure,
-        ///   `MissingPublicKey`, `MalformedPublicKey`, `process_uid` failure,
-        ///   `new_passkey_pending` validator failure, or store-insert failure).
+        /// These classes end the request before the ceremony, so no browser window
+        /// opens:
         ///
-        /// All reason classes are emitted unconditionally by
-        /// `CredentialsManager::sign_with_passkey_rule` on **every** terminal
-        /// path, including early-exit errors that occur before `poll_signing` is
-        /// called.  Early-exit entries carry `credential_id_redacted = ""` and
-        /// `rp_id = ""` because those fields are unavailable when `show()` has
-        /// not yet succeeded.
+        /// - `"failure:invalid_rule_ids"`: the request names no context rule.
+        /// - `"failure:verifier_diversification_required"`: the pinned verifiers
+        ///   of a rule belong to fewer than two parties, and the caller did not set
+        ///   `accept_single_verifier`.
+        /// - `"failure:verifier_status_refused"`: the pinned verifier is revoked or
+        ///   retired. No drift row is written.
+        /// - `"failure:verifier_hash_drift"`: the live verifier executable does not match its
+        ///   pin: the hash, the executable kind or the external reference differs, or
+        ///   there is no code. An `SaVerifierHashDrift` row with the same `request_id` is
+        ///   written best effort.
+        /// - `"failure:policy_hash_drift"`: the live policy executable does not match its
+        ///   pin: the hash, the executable kind or the external reference differs, or
+        ///   there is no code. An `SaPolicyHashDrift` row with the same `request_id` is
+        ///   written best effort.
+        /// - `"failure:drift_check_unavailable"`: the pin check could not decide, for
+        ///   example on an RPC error, a failed audit-log read or a pin record of
+        ///   eight-byte prefixes. No drift row is written.
+        /// - `"failure:signer_set_diverged"`: the on-chain signer set differs from
+        ///   the recorded baseline, or the comparison could not be made: the
+        ///   baseline is missing, the two RPC endpoints disagree, the account is not
+        ///   a contract address, or a rule lock or the deadline was missed.
+        /// - `"failure:audit_writer_poisoned"`: the row that records an
+        ///   `accept_single_verifier` override cannot be written, because the
+        ///   writer's mutex is poisoned.
+        /// - `"failure:credential_not_found"`: the registry holds no credential of
+        ///   that name.
+        ///
+        /// These classes end the ceremony:
+        ///
+        /// - `"failure:timeout"`: the polling deadline passed.
+        /// - `"failure:user_canceled"`: the store entry has an unexpected kind. The class
+        ///   does not establish who ended the ceremony.
+        /// - `"failure:entry_missing"`: the store holds no entry for the nonce.
+        /// - `"failure:signer_error"`: the assertion was refused.
+        ///
+        /// `"failure:other"` covers every other error, before or during the
+        /// ceremony.
         result: String,
     },
 
@@ -2291,41 +2190,25 @@ pub enum EventKind {
         observed_hash_first8: String,
     },
 
-    /// Rotation manifest entry written as the last entry in a rotated file.
+    /// The last entry of a rotated file, which names the file's archive.
     ///
-    /// Written as the final entry into the outgoing (soon-to-be-archived) log
-    /// file before [`AuditWriter`](crate::audit_log::writer::AuditWriter) calls
-    /// `fs::rename`.  After rename, the file at `<stem>.<compact-ts>` IS this
-    /// file.
-    ///
-    /// `audit verify` uses `next_file_name` to detect substitution attacks: it
-    /// compares the field value against the actual basename of the file it is
-    /// reading and rejects any mismatch as a `RotationGap` error.
+    /// The writer appends it before it renames the file. `audit verify` compares
+    /// `next_file_name` with the name of the file it reads and reports a mismatch
+    /// as `RotationGap`, so an archive moved to another timestamp is detected.
     AuditRotationHandoff {
-        /// The **archive filename** that THIS file was / is being renamed to
-        /// during rotation (e.g. `default.jsonl.20260429T123456789`, basename
-        /// only, no path components).
+        /// Base name of the archive that holds this entry, for example
+        /// `default.jsonl.20260429T123456789`; not the name of the next file.
         ///
-        /// Used by `audit verify` to detect substitution attacks where an
-        /// attacker renames a rotated file to a different timestamp slot.
-        /// The field's value MUST match the basename of THIS file's rotated
-        /// archive after `fs::rename` completes.
-        ///
-        /// # Wire-format invariant
-        ///
-        /// The basename is `<stem>.` followed by a rotation timestamp at
-        /// second (`YYYYMMDDTHHMMSS`) or millisecond (`YYYYMMDDTHHMMSSmmm`)
-        /// precision, and a millisecond name can carry a `-<digits>` collision
-        /// suffix; `writer::is_rotated_sibling` checks it. Renaming or moving
-        /// the archive file after rotation causes `audit verify` to report
-        /// `RotationGap`.
+        /// The name is `<stem>.` and a rotation timestamp at second
+        /// (`YYYYMMDDTHHMMSS`) or millisecond (`YYYYMMDDTHHMMSSmmm`) precision. A
+        /// millisecond name can end in a `-<digits>` collision suffix.
         next_file_name: String,
-        /// Entry tags are in force when this handoff is written; every later
-        /// file carries them.
+        /// Whether entry tags are in force when this handoff is written; every
+        /// later file then carries them.
         ///
-        /// Absent when false, so a handoff written while tags are not in force
-        /// serializes as it always has. The flag sits inside the hashed body,
-        /// so removing it breaks the chain.
+        /// Absent when false, which keeps the serialized form of rows without the
+        /// field. The flag is part of the hashed body, so removing it breaks the
+        /// chain.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         entry_tags: bool,
     },
@@ -3054,204 +2937,130 @@ pub enum EventKind {
         transaction_hash_redacted: String,
     },
 
-    /// Channel-account pool was initialised on-chain.
+    /// The channel accounts of a pool exist on chain and its configuration is
+    /// saved.
     ///
-    /// Emitted by `stellar_agent_pool::init::init_pool` after the CAP-33
-    /// sponsored-reserve sandwich is confirmed on-chain.
-    ///
-    /// # Schema additivity
-    ///
-    /// Additive under `#[non_exhaustive]`; existing match-with-wildcard arms compile.
-    ///
-    /// # Field redaction
-    ///
-    /// `funder_redacted`: G-strkey first-5-last-5.
-    /// `tx_hash_redacted`: first-8-last-8 hex.
+    /// `pool init` writes the row after it persists the pool configuration, at
+    /// most once for each initialization. A resumed initialization writes it too
+    /// when it finds every channel on chain.
     ChannelPoolInitialised {
-        /// Redacted G-strkey of the funder (transaction source + sponsor),
-        /// first-5-last-5 form.
+        /// Funder account, the transaction source and sponsor, redacted
+        /// first-5-last-5.
         funder_redacted: String,
-        /// Number of channels created in this sandwich.
+        /// Number of channels in the pool initialization.
         channel_count: usize,
-        /// Redacted transaction hash (first-8-last-8 hex, 19 chars).
+        /// Transaction hash, redacted first-8-last-8, or `"unrecorded"` when a
+        /// resumed initialization has no hash on record.
         tx_hash_redacted: String,
-        /// Network ledger sequence at confirmation.
+        /// The confirmation ledger, or the ledger at which a resumed
+        /// initialization observed the channels.
         ledger: u32,
     },
 
-    /// A pool channel was acquired (allocated to an in-flight submission).
+    /// A pool channel was allocated to an in-flight submission.
     ///
-    /// Emitted by `stellar_agent_pool::allocator::acquire` when an audit
-    /// writer is supplied.
-    ///
-    /// # Field redaction
-    ///
-    /// `channel_redacted`: G-strkey first-5-last-5.
+    /// The allocator writes the row, best effort, when its caller supplies an
+    /// audit writer.
     ChannelAcquired {
-        /// Redacted G-strkey of the acquired channel, first-5-last-5 form.
+        /// Channel account, redacted first-5-last-5.
         channel_redacted: String,
-        /// BIP-44 derivation index of the acquired channel.
-        ///
-        /// Non-sensitive: it is a position counter, not a secret.
+        /// BIP-44 derivation index of the channel.
         index: u32,
     },
 
-    /// A pool channel was released back to the free pool.
+    /// A pool channel returned to the free pool.
     ///
-    /// Emitted by `stellar_agent_pool::allocator::release` when an audit
-    /// writer is supplied.
-    ///
-    /// # Field redaction
-    ///
-    /// `channel_redacted`: G-strkey first-5-last-5.
+    /// It is written under the rule of [`Self::ChannelAcquired`].
     ChannelReleased {
-        /// Redacted G-strkey of the released channel, first-5-last-5 form.
+        /// Channel account, redacted first-5-last-5.
         channel_redacted: String,
-        /// BIP-44 derivation index of the released channel.
+        /// BIP-44 derivation index of the channel.
         index: u32,
-        /// The terminal outcome that caused the release.
-        ///
-        /// String-serialized: `"success"`, `"tx_bad_seq"`, or `"failed"`.
+        /// Why the channel was released: `"success"`, `"tx_bad_seq"` or `"failed"`.
         outcome: String,
     },
 
-    /// A Soroban auth-entry fingerprint check detected a mismatch before
-    /// submission.
+    /// The auth entries of an envelope differ from the entries that were signed.
     ///
-    /// The in-process tripwire in `submit_signed_invoke` surfaces a mismatch as
-    /// `SaError::AuthMismatch` (→ `SaInvocationResult::PreSubmissionRefused` in
-    /// the caller's invocation-result audit row). This dedicated event variant is
-    /// defined here for the external-submit boundary; `submit_signed_invoke` is
-    /// explicitly audit-silent by design (see module doc of
-    /// `stellar_agent_smart_account::submit`).
+    /// No production code writes this row. The smart-account submit path reports
+    /// a mismatch as `SaError::AuthMismatch`, which its callers record in an
+    /// [`EventKind::SaRawInvocation`] row.
     ///
-    /// No pass-event is emitted: the pass case (auth entries unchanged) is the
-    /// overwhelming common path; a per-submit "audited OK" row would add
-    /// audit-volume noise with no forensic value.
-    ///
-    /// # Field redaction
-    ///
-    /// - `smart_account`, C-strkey redacted first-5-last-5.
-    /// - `expected_count` / `actual_count`, entry counts, non-sensitive
-    ///   (integer metadata; no entry bytes).
-    /// - `reason`, the [`crate::error::AuthMismatchReason`] label string, a fixed
-    ///   secret-free enum discriminant.
-    ///
-    /// No entry XDR bytes, no signature bytes, and no full strkeys appear
-    /// in this event.
-    ///
-    /// # Schema additivity
-    ///
-    /// `#[non_exhaustive]` preserves source compatibility for external-crate
-    /// matches; in-crate `audit verify` matches every variant exhaustively.
+    /// The row holds no entry bytes and no signature bytes.
     SubmissionAuthMismatch {
-        /// Smart-account C-strkey, redacted first-5-last-5.
-        ///
-        /// Empty string `""` when the mismatch is detected outside the smart-
-        /// account submit path (e.g. external-submit entry point with no smart
-        /// account context; reserved for future wiring).
+        /// Smart account, redacted first-5-last-5; empty for a submission without
+        /// one.
         smart_account: String,
-        /// Number of auth entries in the expected fingerprint (captured at
-        /// sign time).
+        /// Number of auth entries at signing time.
         expected_count: u32,
-        /// Number of auth entries in the actual (about-to-be-submitted)
-        /// envelope.
+        /// Number of auth entries in the envelope about to be submitted.
         actual_count: u32,
-        /// The closed-set [`crate::error::AuthMismatchReason`] label (e.g. `"entry_mutated"`).
-        ///
-        /// Always one of the six fixed labels from `AuthMismatchReason::label()`.
-        /// No secret content.
+        /// The [`AuthMismatchReason::label`](crate::error::AuthMismatchReason::label)
+        /// of the mismatch.
         reason: String,
     },
 
-    /// A pending approval was attested (approved) by the operator.
+    /// The operator approved a pending approval.
     ///
-    /// The shared `stellar_agent_core::approval::attest` path writes the row
-    /// before it stores the entry's HMAC attestation, or the grant of a
-    /// `ToolsetFirstInvokeGate`. A row that cannot be written refuses the
-    /// approval, and nothing is stored. A row can therefore stand for an
-    /// approval whose store write failed, never the reverse.
+    /// The row precedes the consent: when it cannot be written or queued in the
+    /// audit outbox, the approval is refused and nothing is persisted. A consent
+    /// that then fails to persist leaves a row for an approval that did not take
+    /// effect.
     ///
-    /// The `stellar-agent approve --id <nonce> --profile <name>` CLI path, the
-    /// protected confirmation of a write command, the loopback inbox and the
-    /// listener of a signed approval origin write this event. The
-    /// standard-testnet remote listener writes `ApprovalAttestedRemote`.
-    ///
-    /// # Field redaction
-    ///
-    /// For a valid base64url approval nonce, `nonce_prefix` carries its first
-    /// eight characters. Constructors preserve malformed inputs when byte eight
-    /// is not a character boundary.
-    /// `envelope_sha256_hex` is a SHA-256 digest (no user data) and is
-    /// carried in full; it is `None` for `ToolsetFirstInvokeGate` and
-    /// `TrustlineClawbackOptIn`, which have no such digest.
-    ///
-    /// # Schema additivity
-    ///
-    /// `#[non_exhaustive]` preserves source compatibility for external-crate
-    /// matches; in-crate `audit verify` matches every variant exhaustively.
+    /// A remote approval on a standard profile writes
+    /// [`EventKind::ApprovalAttestedRemote`]. A protected consent writes this kind
+    /// from every surface, also from a signed origin, with `mainnet_presence` set.
     ApprovalAttested {
-        /// `ApprovalKind::kind_name()` of the attested entry (e.g.
-        /// `"PaymentSimulated"`).
+        /// `ApprovalKind::kind_name()` of the entry, such as `"PaymentSimulated"`.
         approval_kind: String,
-        /// MCP tool this approval gates (e.g. `"stellar_pay_commit"`).
-        ///
-        /// Named distinctly from the outer `AuditEntry::tool` field, which
-        /// carries the fixed event name for this row, to avoid the
-        /// `#[serde(flatten)]` collision the `audit_request_id` convention
-        /// guards against (see `SaContextRuleNameUpdated`).
+        /// MCP tool this approval gates, such as `"stellar_pay_commit"`, or
+        /// `toolset:<name>:<capability>` for a toolset gate.
         gated_tool: String,
-        /// Hex-encoded SHA-256 of the envelope XDR bytes, for
-        /// `PaymentSimulated`, `ClaimSimulated`, and `TrustlineSimulated` entries.
-        /// It is the intent digest of an `X402Payment`, the proposal digest of a
-        /// `RuleProposalSimulated` and the prepared artifact hash of an
-        /// `MppChargeSimulated`.
+        /// Hexadecimal SHA-256 digest the row names: of the envelope for a
+        /// payment, claim or trustline, of the proposal for a rule proposal, and
+        /// of the prepared artifact for an MPP charge. For an x402 payment it is
+        /// the subject from [`crate::approval::subject::x402_kind_subject`].
+        /// Absent for `ToolsetFirstInvokeGate` and `TrustlineClawbackOptIn`.
         #[serde(skip_serializing_if = "Option::is_none")]
         envelope_sha256_hex: Option<String>,
-        /// First eight characters of a valid base64url approval nonce.
+        /// First eight characters of the approval nonce.
         nonce_prefix: String,
-        /// Which origin attested the entry: `"cli"`, `"serve"`,
-        /// `"serve-remote"`, or `"cli-mainnet-confirm"`.
+        /// Surface that recorded the consent: `"cli"`, `"serve"`,
+        /// `"serve-remote"` or `"cli-mainnet-confirm"`.
         origin: String,
-        /// The verified WebAuthn ceremony of a mainnet consent; absent for
-        /// every other approval.
+        /// The verified WebAuthn ceremony of a protected consent, on mainnet or
+        /// testnet; absent for every other approval.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mainnet_presence: Option<PresenceAudit>,
     },
 
-    /// A pending approval was rejected by the operator.
+    /// The operator rejected a pending approval.
     ///
-    /// The approval inbox writes the row before it replaces the entry with a
-    /// short-TTL `ApprovalKind::Rejected` tombstone (`crate::approval::store`).
-    /// A row that cannot be written refuses the rejection, and the entry stays
-    /// pending. A rejection that a passkey authorized writes
-    /// `ApprovalRejectedRemote`.
+    /// The row precedes the rejection: when it cannot be written or queued in
+    /// the audit outbox, the entry stays pending. When the store then fails, the
+    /// row stays and the entry can still be pending.
     ///
-    /// Its required fields mirror `ApprovalAttested` without the
-    /// attestation-specific fields; any later optional field must default and
-    /// skip serialization when absent so older rows keep their hashes.
-    ///
-    /// # Schema additivity
-    ///
-    /// `#[non_exhaustive]` preserves source compatibility for external-crate
-    /// matches; in-crate `audit verify` matches every variant exhaustively.
+    /// A rejection that a passkey authorized writes
+    /// [`EventKind::ApprovalRejectedRemote`].
     ApprovalRejected {
         /// `ApprovalKind::kind_name()` of the rejected entry.
         approval_kind: String,
-        /// First eight characters of a valid base64url approval nonce.
+        /// First eight characters of the approval nonce.
         nonce_prefix: String,
-        /// Which origin rejected the entry: `"serve"`. Retained logs can also
-        /// hold `"serve-remote"`.
+        /// Surface that recorded the rejection: `"serve"`. Retained logs can
+        /// also hold `"serve-remote"`.
         origin: String,
     },
 
-    /// An existing durable approval is revoked through an authenticated surface.
+    /// The operator revoked a durable approval.
+    ///
+    /// The row follows the committed revocation. When it cannot be written or
+    /// queued in the audit outbox, the approval stays revoked, the failure is
+    /// reported, and a retry does not write the row.
     ApprovalRevoked {
         /// The durable approval's kind.
         approval_kind: String,
-        /// The first eight characters of a valid base64url approval nonce.
-        /// Constructors preserve malformed inputs when byte eight is not a
-        /// character boundary.
+        /// First eight characters of the approval nonce.
         nonce_prefix: String,
         /// The deciding surface: `cli`, `serve`, or `serve-remote`.
         origin: String,
@@ -3260,175 +3069,108 @@ pub enum EventKind {
         operator_credential_id_redacted: Option<String>,
     },
 
-    /// A pending approval was attested (approved) by an operator
-    /// authenticated over the remote-approval HTTP surface via a WebAuthn
-    /// passkey assertion, rather than the OS process boundary.
+    /// A remote operator approved a pending approval with a passkey.
     ///
-    /// `ApprovalAttested` carries an `origin` string without a required
-    /// credential-pseudonym field; a remote approval requires recording which
-    /// operator credential attested, so this distinct variant carries
-    /// `operator_credential_id_redacted` as a required field.
-    ///
-    /// # Field redaction
-    ///
-    /// `nonce_prefix` and `envelope_sha256_hex` follow the same redaction
-    /// discipline as `ApprovalAttested`. `operator_credential_id_redacted`
-    /// is a stable, non-reversible per-operator pseudonym: the first 8 hex
-    /// characters of `SHA-256(credential_id_b64url)`. It is deterministic;
-    /// the same operator credential always produces the same tag across
-    /// rows, so the audit trail can distinguish operators and correlate
-    /// their actions over time, but it is one-way: the tag cannot be
-    /// inverted back to the credential ID. It is linkable, not anonymous.
-    ///
-    /// # Schema additivity
-    ///
-    /// `#[non_exhaustive]` preserves source compatibility for external-crate
-    /// matches; in-crate `audit verify` matches every variant exhaustively.
+    /// A remote approval must record which operator credential attested, so this kind
+    /// requires the pseudonym. The order and the failure rule are those of
+    /// [`EventKind::ApprovalAttested`].
     ApprovalAttestedRemote {
         /// `ApprovalKind::kind_name()` of the attested entry.
         approval_kind: String,
-        /// MCP tool this approval gates (e.g. `"stellar_pay_commit"`).
+        /// MCP tool this approval gates; see
+        /// [`ApprovalAttested`](Self::ApprovalAttested).
         gated_tool: String,
-        /// Hex-encoded SHA-256 of the envelope XDR bytes, for
-        /// `PaymentSimulated`, `ClaimSimulated`, and `TrustlineSimulated` entries.
-        /// It is the intent digest of an `X402Payment`, the proposal digest of a
-        /// `RuleProposalSimulated` and the prepared artifact hash of an
-        /// `MppChargeSimulated`.
+        /// The digest the row names, with the values and the absence rule of
+        /// [`ApprovalAttested`](Self::ApprovalAttested).
         #[serde(skip_serializing_if = "Option::is_none")]
         envelope_sha256_hex: Option<String>,
-        /// First eight characters of a valid base64url approval nonce.
+        /// First eight characters of the approval nonce.
         nonce_prefix: String,
-        /// First 8 hex characters of `SHA-256(credential_id_b64url)` of the
-        /// operator credential that attested, a stable, non-reversible
-        /// per-operator pseudonym, never the raw credential ID.
+        /// First 8 hexadecimal characters of `SHA-256(credential_id_b64url)`.
+        ///
+        /// The pseudonym is one-way, and one credential always gives the same
+        /// value. It therefore links the actions of one operator without recording
+        /// the credential ID; it is not anonymous.
         operator_credential_id_redacted: String,
     },
 
-    /// A pending approval was rejected by an operator authenticated over the
-    /// remote-approval HTTP surface via a WebAuthn passkey assertion: an
-    /// operator credential of the standard-testnet listener, or an approval
-    /// credential of the owner-signed policy at its signed origin.
+    /// A pending approval was rejected with a passkey.
     ///
-    /// The row precedes the stored rejection, as for `ApprovalRejected`.
+    /// The passkey is an operator credential of a standard profile's remote
+    /// listener, or an approval credential of the signed policy at its signed
+    /// origin.
     ///
-    /// Its required fields mirror `ApprovalAttestedRemote` without the
-    /// attestation-specific fields; any later optional field must default and
-    /// skip serialization when absent so older rows keep their hashes.
-    ///
-    /// # Schema additivity
-    ///
-    /// `#[non_exhaustive]` preserves source compatibility for external-crate
-    /// matches; in-crate `audit verify` matches every variant exhaustively.
+    /// It keeps the order and the failure rule of
+    /// [`EventKind::ApprovalRejected`].
     ApprovalRejectedRemote {
         /// `ApprovalKind::kind_name()` of the rejected entry.
         approval_kind: String,
-        /// First eight characters of a valid base64url approval nonce.
+        /// First eight characters of the approval nonce.
         nonce_prefix: String,
-        /// First 8 hex characters of `SHA-256(credential_id_b64url)` of the
-        /// credential that rejected; see
-        /// [`Self::ApprovalAttestedRemote`] for the pseudonym's stability
-        /// and non-reversibility properties.
+        /// Pseudonym of the credential that rejected, as in
+        /// [`ApprovalAttestedRemote`](Self::ApprovalAttestedRemote).
         operator_credential_id_redacted: String,
     },
 
     /// Records a reported on-chain confirmation.
     ///
-    /// The wallet's submit and reconciliation paths write no such row: a
-    /// reported success is recorded on the receipt for an ordinary testnet
-    /// exposure alone, and the pending row stands. Readers accept this row in
-    /// retained logs. The `legs` are the SAME descriptor the policy gate sized:
-    /// the single-derivation invariant, never a second derivation. The verb
-    /// identity, chain id, policy decision, and request id ride on the OUTER
-    /// [`AuditEntry`](super::entry::AuditEntry) fields, as with every other
-    /// row.
+    /// The wallet writes no such row; readers accept it in retained logs. A
+    /// reported success is recorded on the receipt of an ordinary testnet
+    /// exposure alone, and the pending row stands.
     ///
-    /// # Sized vs opaque rows
-    ///
-    /// A sized row carries non-empty `legs` and `opaque_reason: None`; an
-    /// opaque row carries empty `legs` and `opaque_reason: Some(reason)`, and
-    /// the outer entry's `envelope_hash` identifies what was submitted. Empty
-    /// `legs` with `opaque_reason: None` records an allow from an engine that
-    /// sizes no value (the no-op engine returns no descriptor). Non-empty
-    /// `legs` is valid ONLY with `opaque_reason: None`: legs are never
-    /// fabricated for an envelope the policy could not size.
-    ///
-    /// # Field redaction
-    ///
-    /// - `legs[].destination_redacted`, first-5-last-5 (see [`ValueLegRecord`]).
-    /// - `transaction_hash_redacted`, first-8-last-8 of the confirmed hash,
-    ///   the same convention as
-    ///   [`Self::SaExternalExecuteSubmitted::transaction_hash_redacted`].
-    ///
-    /// This variant intentionally has NO field named `request_id` or `tool`
-    /// (the outer [`AuditEntry`](super::entry::AuditEntry) owns those; see the
-    /// serde-flatten collision documented on the module).
-    ///
-    /// # Schema additivity
-    ///
-    /// Additive under `#[non_exhaustive]`; hash-chain integrity preserved.
+    /// A row for a sized action has `legs` and no `opaque_reason`. A row for an
+    /// action the policy could not size has an `opaque_reason` and empty
+    /// `legs`, and the outer `envelope_hash` identifies what was submitted. A
+    /// row with empty `legs` and no `opaque_reason` records an allow from an
+    /// engine that sizes no value.
     ValueActionSubmitted {
-        /// Independent oracle witness, when a comparison is required.
+        /// The oracle comparison, when one was required.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         witness: Option<CrossCheckRecord>,
-        /// Approval nonce presented for this submission, when approval was required.
+        /// The whole approval nonce, when one was required; see
+        /// [`ValueActionPending`](Self::ValueActionPending).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approval_nonce: Option<String>,
-        /// The value legs the policy gate sized for this action. Empty for an
-        /// opaque submit (`opaque_reason` is `Some`) or for an allow from an
-        /// engine that sizes no value (`opaque_reason` is `None`).
+        /// The value legs the policy gate sized; empty for an opaque submission
+        /// and for an engine that sizes no value.
         legs: Vec<ValueLegRecord>,
-        /// Present for an opaque (unsizable) submit; the policy opaque-reason's
-        /// stable string form. Absent (`None`) for a sized submit. Mutually
-        /// exclusive with non-empty `legs`.
+        /// Why the policy could not size the submission; never present together
+        /// with nonempty `legs`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         opaque_reason: Option<String>,
-        /// Confirmed Stellar transaction hash, redacted first-8-last-8.
+        /// Transaction hash, redacted first-8-last-8.
         transaction_hash_redacted: String,
-        /// Ledger sequence the transaction confirmed in.
+        /// Ledger the transaction was confirmed in.
         ledger: u32,
     },
 
     /// A signed value-moving transaction was recorded before it was sent.
     ///
-    /// Written immediately before `sendTransaction`, so the log holds the
-    /// intent whatever happens to the send. No endpoint answer closes the
-    /// row: a sent submission's row stands, and reconciling
-    /// `transaction_hash_redacted` against the chain records a reported
-    /// success on the receipt for an ordinary testnet exposure alone.
+    /// The row precedes `sendTransaction`, so the log holds the intent whatever
+    /// happens to the send. Where the profile has an audit writer, a failed
+    /// write refuses the send.
     ///
-    /// A pending row can also describe an attempt the recorder refused before
-    /// the send. A [`Self::ValueActionFailed`] row under the refusal's code
-    /// closes it, except for a resend refused as a duplicate of a submission
-    /// the spending window already holds: that row stays open, and the
-    /// original submission's settlement closes both.
+    /// No endpoint answer closes the row: the row of a sent submission stands.
     ///
-    /// The `legs` are the SAME descriptor the policy gate sized, the
-    /// single-derivation invariant. The verb identity, chain id, policy
-    /// decision, request id, and the full envelope hash ride on the OUTER
-    /// [`AuditEntry`](super::entry::AuditEntry) fields.
-    ///
-    /// # Field redaction
-    ///
-    /// - `legs[].destination_redacted`, first-5-last-5 (see [`ValueLegRecord`]).
-    /// - `transaction_hash_redacted`, first-8-last-8 of the transaction hash
-    ///   computed locally from the envelope before the send.
-    ///
-    /// This variant intentionally has NO field named `request_id` or `tool`
-    /// (the outer [`AuditEntry`](super::entry::AuditEntry) owns those; see the
-    /// serde-flatten collision documented on the module).
-    ///
-    /// # Schema additivity
-    ///
-    /// Additive under `#[non_exhaustive]`; hash-chain integrity preserved.
+    /// After a successful pending append, the recorder tries to add a closing
+    /// [`Self::ValueActionFailed`] row for an attempt that ends before the send.
+    /// It leaves the pending row open after the bytes were exposed, for a
+    /// duplicate of a submission the spending window holds, and when a submission
+    /// with an attached operation reports `NotSent` or its receipt mark fails
+    /// after consumption.
     ValueActionPending {
-        /// Independent oracle witness, when a comparison is required.
+        /// The oracle comparison, when one was required.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         witness: Option<CrossCheckRecord>,
-        /// Approval nonce presented for this submission, when approval was required.
+        /// The whole approval nonce presented for this submission, when one was
+        /// required.
+        ///
+        /// The protected-payment check compares the whole nonce with the parked
+        /// approval nonce. A protected payment has spent it before the row.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approval_nonce: Option<String>,
-        /// The value legs the policy gate sized for this action. Empty for an
-        /// allow from an engine that sizes no value.
+        /// The value legs the policy gate sized. Empty when the engine sizes no
+        /// value, and for a pool initialization or a contract call without value.
         legs: Vec<ValueLegRecord>,
         /// Transaction hash computed locally from the envelope, redacted
         /// first-8-last-8.
@@ -3438,84 +3180,61 @@ pub enum EventKind {
         source_redacted: String,
         /// The sequence number the transaction consumes.
         sequence: i64,
-        /// Optional. The BLAKE3 digest of the verified policy that decided
-        /// the submission, as 64 lowercase hex characters. Absent when the
-        /// row records no policy provenance.
+        /// BLAKE3 digest of the verified policy that decided the submission, as 64
+        /// lowercase hexadecimal characters. Absent when the row records no policy
+        /// provenance.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy_digest: Option<String>,
-        /// Optional. The zero-based document position of the deciding rule.
-        /// Absent when the row records no policy provenance.
+        /// Zero-based position of the deciding rule in the policy document. Absent
+        /// when the row records no policy provenance.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule_index: Option<u32>,
     },
 
     /// A recorded value-moving submission that never left the wallet.
     ///
-    /// Closes the [`Self::ValueActionPending`] row of a submission the
-    /// recorder refused before the send, under the refusal's code, and of a
-    /// pool attempt that was never transmitted. No endpoint answer writes it:
-    /// a refused send, a reported failure and a missing transaction keep the
-    /// pending row and the reservation. The local pre-send cleanup releases
-    /// the reservation the submission took best-effort. One left standing
-    /// with an execution bound counts through its accounting horizon, and an
-    /// operator clear releases one without an execution bound.
+    /// It closes the [`Self::ValueActionPending`] row of a submission the
+    /// recorder refused before the send, or of a pool attempt that was never
+    /// transmitted. No endpoint answer writes it: a refused send, a reported
+    /// failure and a missing transaction keep the pending row and the
+    /// reservation.
     ///
-    /// # Field redaction
-    ///
-    /// - `legs[].destination_redacted`, first-5-last-5 (see [`ValueLegRecord`]).
-    /// - `transaction_hash_redacted`, first-8-last-8.
-    ///
-    /// This variant intentionally has NO field named `request_id` or `tool`
-    /// (the outer [`AuditEntry`](super::entry::AuditEntry) owns those).
-    ///
-    /// # Schema additivity
-    ///
-    /// Additive under `#[non_exhaustive]`; hash-chain integrity preserved.
+    /// The row does not prove that the spending reservation was released,
+    /// because that cleanup is best effort. An unlinked window entry outside
+    /// the total budget that is left standing counts through its accounting
+    /// horizon, or until an operator clears it when it is untimed.
     ValueActionFailed {
-        /// Approval nonce presented for this submission, when approval was required.
+        /// The whole approval nonce, when one was required; see
+        /// [`ValueActionPending`](Self::ValueActionPending).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approval_nonce: Option<String>,
-        /// The value legs the policy gate sized for the action that failed.
+        /// The value legs the policy gate sized.
         legs: Vec<ValueLegRecord>,
         /// Transaction hash, redacted first-8-last-8.
         transaction_hash_redacted: String,
-        /// Stable wire error code for the failure (for example
-        /// `"ledger.insufficient_balance"` or `"submission.tx_malformed"`).
+        /// Wire code of the refusal, such as `"submission.not_transmitted"`.
         code: String,
     },
 
-    /// An authenticated accounting decision expired a reservation's
-    /// conservative accounting horizon.
+    /// An accounting decision ended a reservation's accounting horizon.
     ///
-    /// The event records accounting expiry, never transaction failure: the
-    /// chain outcome stays unknown. The spending window commits the
-    /// disposition and this event's obligation in one authenticated
-    /// successor, and delivery appends at most one event per `decision_id`
-    /// in the verified retained history. Receipt contents never produce it.
+    /// The row records accounting expiry, never transaction failure: the chain
+    /// outcome stays unknown. The spending window commits the expiry together
+    /// with the obligation to write this row, and the verified retained history
+    /// holds at most one row per `decision_id`.
     ///
-    /// The outer [`AuditEntry`](super::entry::AuditEntry) carries the
-    /// authenticated chain and, in `envelope_hash`, the reservation
-    /// identifier.
-    ///
-    /// # Field redaction
-    ///
-    /// - `transaction_hash_redacted`: first-8-last-8.
-    ///
-    /// # Schema additivity
-    ///
-    /// Additive under `#[non_exhaustive]`; hash-chain integrity preserved.
+    /// The outer `envelope_hash` carries the reservation identifier.
     SubmissionAccountingExpired {
-        /// The authenticated decision identifier: lowercase hexadecimal
-        /// SHA-256 over the canonical chain, passphrase hash, reservation,
-        /// committing generation and disposition.
+        /// Lowercase hexadecimal SHA-256 over the chain, passphrase hash,
+        /// reservation, committing generation and disposition.
         decision_id: String,
         /// The spending-window generation that committed the expiry.
         generation: u64,
         /// Transaction hash, redacted first-8-last-8.
         transaction_hash_redacted: String,
-        /// The checked local expiry time, in unix milliseconds.
+        /// The checked local expiry time, in Unix milliseconds.
         observed_at_ms: u64,
-        /// The greatest affected accounting horizon, in unix milliseconds.
+        /// The latest accounting horizon affected, in Unix milliseconds.
         accounting_until_ms: u64,
         /// Always `"submission.accounting_expired"`.
         code: String,
@@ -3523,18 +3242,11 @@ pub enum EventKind {
         chain_outcome: String,
     },
 
-    /// A mainnet operation committed a state step or its exposure.
+    /// An operation took a state step or established its exposure.
     ///
-    /// The operation store appends this row before it commits the step. The
-    /// row names the operation, the attempt, the state left, the step taken
-    /// and the commit identifier the record retains, so a verifier matches
-    /// the row against the retained transition. A step whose commit fails
-    /// leaves a row without a retained commit identifier. The outer
-    /// [`AuditEntry`](super::entry::AuditEntry) carries `request_id`.
-    ///
-    /// # Schema additivity
-    ///
-    /// Additive under `#[non_exhaustive]`; hash-chain integrity preserved.
+    /// The operation store appends the row before it commits the step, so a step
+    /// whose commit failed leaves a row. `commit_id` permits a comparison with the
+    /// retained transition, which `audit verify` does not make.
     OperationTransition {
         /// The operation identifier: 16 bytes as lowercase hexadecimal.
         operation_id: String,
@@ -3550,14 +3262,16 @@ pub enum EventKind {
         step: String,
         /// The commit identifier: 16 random bytes as lowercase hexadecimal.
         commit_id: String,
-        /// The SHA-256 of the ordered endpoint answers that decide a
-        /// recovery transition, as lowercase hexadecimal; absent otherwise.
+        /// SHA-256 of the ordered endpoint answers behind a recovery decision, as
+        /// lowercase hexadecimal. The step that retries a submission carries the
+        /// digest of the decision that permits it. Absent for every other step.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence_digest: Option<String>,
-        /// The primary endpoint's deciding ledger, with a recovery decision.
+        /// The primary endpoint's deciding ledger, present with
+        /// `evidence_digest`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         primary_ledger: Option<u32>,
-        /// The oracle's deciding ledger, with a recovery decision.
+        /// The oracle's deciding ledger, present with `evidence_digest`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         witness_ledger: Option<u32>,
         /// The receipt release code the decision projects, such as
@@ -3566,31 +3280,24 @@ pub enum EventKind {
         release_code: Option<String>,
     },
 
-    /// A mainnet operation committed recovery evidence or its first
-    /// sequence release.
+    /// An operation recorded recovery evidence or a sequence release.
     ///
-    /// The operation store appends one row per commit that adds evidence
-    /// rows or first records a sequence release, before it commits. Each
-    /// added row takes its own sequence number; `evidence_seqs` names the
-    /// contiguous range the commit adds, or is `null` for a release without
-    /// new rows. The row carries digests and ledger numbers only, never an
-    /// endpoint URL or a secret. The outer
-    /// [`AuditEntry`](super::entry::AuditEntry) carries `request_id`.
-    ///
-    /// # Schema additivity
-    ///
-    /// Additive under `#[non_exhaustive]`; hash-chain integrity preserved.
+    /// The operation store appends one row, before it commits, for each commit
+    /// that adds evidence or records a release. The row carries digests and
+    /// ledger numbers, never an endpoint URL or a secret.
     OperationEvidence {
         /// The operation identifier: 16 bytes as lowercase hexadecimal.
         operation_id: String,
         /// The attempt the evidence belongs to, starting at 1.
         attempt_index: u32,
-        /// The evidence sequence numbers the commit adds, or `null`.
+        /// The evidence sequence numbers the commit adds; `null` for a release
+        /// without new evidence.
         evidence_seqs: Option<EvidenceSeqRange>,
         /// The digest and observed ledger of each added row, in sequence
         /// order.
         rows: Vec<OperationEvidenceRow>,
-        /// Whether the commit records the attempt's first sequence release.
+        /// Whether the commit records a sequence release: the attempt's first, or
+        /// a matched release that replaces an unmatched one.
         sequence_released: bool,
         /// The primary endpoint's release ledger, with a release.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3598,246 +3305,211 @@ pub enum EventKind {
         /// The witness endpoint's release ledger, with a release.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         witness_ledger: Option<u32>,
-        /// The release's minimum close time in Unix milliseconds, with a
-        /// release.
+        /// The release's minimum close time in Unix milliseconds, with a release.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_close_time_ms: Option<u64>,
         /// The commit identifier: 16 random bytes as lowercase hexadecimal.
         commit_id: String,
     },
 
-    /// An operator acknowledges a submission and clears its receipt.
+    /// The operator acknowledged the clear of a submission receipt.
     ///
-    /// Written by `tx receipt clear --acknowledge` after the command has
-    /// reconciled the submission against the chain. The row names the state
-    /// the receipt was left in, so the log records what the operator
-    /// acknowledged rather than only that they acknowledged something. It
-    /// names, as `evidence`, the accounting disposition the window bears out
-    /// or the endpoint's unrecorded answer under an untimed hold; neither is a
-    /// chain outcome. A row without `evidence` records an outcome that is
-    /// unknown.
-    ///
-    /// The row is not a settlement: a cleared receipt owes no
-    /// `value_action_*` row. The clear row records the operator's
-    /// acknowledgement before capacity changes. Accounting expiry has a
-    /// separate event whose chain outcome remains unknown.
-    ///
-    /// # Field redaction
-    ///
-    /// - `transaction_hash_redacted`, first-8-last-8.
-    ///
-    /// # Schema additivity
-    ///
-    /// Additive under `#[non_exhaustive]`; hash-chain integrity preserved.
-    /// `evidence` is absent from a row that carries none, so such a row keeps
-    /// its serialized form. `unbounded_exposure` is absent when false, so a
-    /// row without it keeps its serialized form.
+    /// `tx receipt clear --acknowledge` writes the row after it reconciles the
+    /// submission and before it changes the window capacity and the receipt. Either
+    /// change can still fail, and a rerun writes no second row. The row is not a
+    /// settlement and establishes no chain outcome. A cleared receipt owes no
+    /// `value_action_*` row.
     SubmissionReceiptCleared {
-        /// Transaction hash of the cleared submission, redacted first-8-last-8.
+        /// Transaction hash, redacted first-8-last-8.
         transaction_hash_redacted: String,
-        /// The receipt status the clear replaced, as its stable wire tag:
-        /// `"pending"` or `"ambiguous"`, and under an untimed hold also
-        /// `"success"`, `"failed"` or `"reorged"`.
+        /// The receipt status the clear replaces: `"pending"` or `"ambiguous"`,
+        /// without a hold also `"failed"`, and under an untimed hold also `"success"`,
+        /// `"failed"` or `"reorged"`.
         cleared_from: String,
-        /// True only when the checked operator decision marks at least one
-        /// counted window entry cleared: an unlinked untimed entry outside the
-        /// total budget. False otherwise, including a bounded hold, a hold of
-        /// bound signed-intent bookkeeping or total-budget rows alone, a hold
-        /// accounting expiry ended during the clear, and no held reservation.
+        /// Whether the clear is to stop a counted window entry from counting: an
+        /// unlinked untimed entry outside the total budget. The row precedes the window
+        /// change, so the value is the intended effect until that change succeeds.
+        ///
+        /// False for a bounded hold, for a hold of bound signed-intent bookkeeping
+        /// or total-budget rows alone, for a hold that accounting expiry ended
+        /// during the clear, and without a held reservation.
         reservation_released: bool,
-        /// True when the operator acknowledges that untimed bytes can still apply
-        /// after their spend stops counting against the window.
+        /// Whether the operator acknowledged that untimed bytes can still apply
+        /// after their spend stops counting. Absent when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unbounded_exposure: bool,
-        /// The wire code of the accounting disposition the receipt carries
-        /// (`"submission.sequence_consumed"`, `"submission.time_bound_passed"`
-        /// or `"submission.accounting_expired"`), or, under an untimed hold
-        /// whose receipt keeps its recorded outcome, of the endpoint's
-        /// current answer (`"submission.reported_success"` or
-        /// `"submission.retention_expired"`); absent otherwise and in older
-        /// rows. Neither establishes a chain outcome.
+        /// Wire code of what the clear rests on; absent when nothing was observed
+        /// and in older rows.
+        ///
+        /// An accounting expiry gives `"submission.accounting_expired"`. Under an
+        /// untimed hold whose receipt keeps its recorded outcome, it is the endpoint's
+        /// current answer: `"submission.reported_success"` or
+        /// `"submission.retention_expired"`. Older rows can hold another accounting
+        /// disposition, `"submission.sequence_consumed"` or
+        /// `"submission.time_bound_passed"`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence: Option<String>,
     },
 
-    /// An x402 payment authorization was signed and is about to leave the
-    /// wallet.
+    /// An x402 payment authorization was signed and is about to leave the wallet.
     ///
-    /// Written durably before the signed authorization first leaves the wallet,
-    /// in the RPC re-simulation; a write failure withholds it. There is no
-    /// on-chain submit point, since the host settles externally. A later failure
-    /// on the same request adds an [`EventKind::X402AuthorizationWithheld`] row
-    /// with the same outer `request_id`. The `legs` are the SAME descriptor the
-    /// policy gate sized.
-    /// Only non-secret settle identifiers are recorded, never the signature,
-    /// token, or any secret.
+    /// The row is durable before the signed authorization first leaves the
+    /// wallet, in the RPC re-simulation; a failed write withholds the
+    /// authorization. The host settles the payment, so the wallet records no
+    /// submission. After a later failure on the same request, the wallet tries to
+    /// add an [`EventKind::X402AuthorizationWithheld`] row with the same
+    /// `request_id`.
     ///
-    /// This variant intentionally has NO field named `request_id` or `tool`
-    /// (the outer [`AuditEntry`](super::entry::AuditEntry) owns those).
-    ///
-    /// # Schema additivity
-    ///
-    /// Additive under `#[non_exhaustive]`; hash-chain integrity preserved.
+    /// The row holds no signature and no token.
     X402PaymentAuthorized {
-        /// Independent oracle witness, when a comparison is required.
+        /// The oracle comparison, when one was required.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         witness: Option<CrossCheckRecord>,
-        /// The last ledger at which the signed authorization is valid on
-        /// chain: the host accepts it through this ledger and refuses it
-        /// after. Absent in rows that do not record it.
+        /// The last ledger at which the signed authorization is valid on chain.
+        /// Absent in rows that do not record it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature_expiration_ledger: Option<u32>,
-        /// The value legs the policy gate sized for this authorization. Each
-        /// leg's `destination_redacted` identifies the redacted `pay_to`
-        /// recipient; the leg `asset` is the SAC token contract (a non-secret
-        /// on-chain identifier).
+        /// The value legs the policy gate sized. The destination is the redacted
+        /// `pay_to` recipient, and the asset is the token contract.
         legs: Vec<ValueLegRecord>,
-        /// x402 CAIP-2 network the authorization settles on (e.g.
-        /// `"stellar:testnet"`). A non-secret settle identifier,
-        /// facilitator-supplied and bounded to [`RECORDED_STR_MAX`] characters
-        /// at construction.
+        /// x402 CAIP-2 network, such as `"stellar:testnet"`. The facilitator
+        /// supplies it, so it is truncated to [`RECORDED_STR_MAX`] characters.
         network: String,
-        /// x402 payment scheme (e.g. `"exact"`). A non-secret protocol
-        /// constant identifying how the host settles, facilitator-supplied and
-        /// bounded to [`RECORDED_STR_MAX`] characters at construction.
+        /// x402 payment scheme, such as `"exact"`. The facilitator supplies it, so
+        /// it is truncated to [`RECORDED_STR_MAX`] characters.
         scheme: String,
-        /// Optional. The BLAKE3 digest of the verified policy that decided
-        /// the authorization, as 64 lowercase hex characters. Absent when the
-        /// row records no policy provenance.
+        /// BLAKE3 digest of the verified policy that decided the authorization, as
+        /// 64 lowercase hexadecimal characters. Absent when the row records no
+        /// policy provenance.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy_digest: Option<String>,
-        /// Optional. The signed sequence of that policy.
+        /// The signed sequence of that policy.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy_sequence: Option<i64>,
-        /// Optional. The zero-based document position of the deciding rule.
+        /// Zero-based position of the deciding rule in the policy document.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule_index: Option<u32>,
-        /// Optional. The evaluation instant in Unix milliseconds.
+        /// The evaluation instant in Unix milliseconds.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evaluated_at_ms: Option<u64>,
     },
 
-    /// An x402 payment whose `x402_payment_authorized` row was written did not
-    /// return a payment signature to the caller.
+    /// An x402 payment ended after its `x402_payment_authorized` row without a
+    /// payment signature for the caller.
     ///
-    /// Paired with that row by the outer `request_id`. The signed authorization
-    /// may have reached the configured RPC unless the failure preceded signed
-    /// re-simulation. The following values of `failure_stage` identify the point
-    /// of failure.
+    /// The outer `request_id` pairs the two rows. The row is best effort; a
+    /// failed write is logged.
+    ///
+    /// The signed authorization can have reached the configured RPC, unless
+    /// `failure_stage` names a failure before the signed re-simulation:
     ///
     /// - `anchor_unavailable`: the tip anchor could not be written after the
-    ///   authorized row, so the signed authorization never left the wallet. The
-    ///   spend admitted before the transmit gate stays admitted.
-    /// - `resimulation`: the signed re-simulation request failed in transport,
-    ///   or the RPC answered it with an error or with no resource data.
+    ///   authorized row, so the authorization never left the wallet. The
+    ///   admitted spend stays admitted.
+    /// - `resimulation`: the signed re-simulation failed in transport, or its
+    ///   answer was an error or held no usable result or resource data.
     /// - `response_processing`: the wallet could not build the payload from the
-    ///   RPC response. This stage also covers failures to consume the intent or
-    ///   record exposure after the gate, before the signed request leaves the wallet.
-    /// - `encoding`: the payload was built, and it could not be encoded as the
+    ///   RPC response. The stage also covers a failure to consume the intent or
+    ///   record the exposure, before the signed request leaves the wallet.
+    /// - `encoding`: the payload could not be encoded as the
     ///   `PAYMENT-SIGNATURE` header value.
-    /// - `payload_release`: the send-by check or child authorization consumption failed.
+    /// - `payload_release`: the send-by check or the consumption of the child
+    ///   authorization failed.
     /// - `terminal_approval`: the child authorization was consumed, and the
     ///   pending approval could not be tombstoned.
-    /// - `release_record`: the wallet could not confirm the release write.
-    ///   The authorization, any approval and the debit stay spent.
-    ///
-    /// This variant intentionally has NO field named `request_id` or `tool`
-    /// (the outer [`AuditEntry`](super::entry::AuditEntry) owns those). A binary
-    /// that predates this variant cannot replay a log that holds it.
-    ///
-    /// # Schema additivity
-    ///
-    /// Additive under `#[non_exhaustive]`; hash-chain integrity preserved.
+    /// - `release_record`: the wallet could not confirm the release write. The
+    ///   authorization, any approval and the debit stay spent.
     X402AuthorizationWithheld {
-        /// x402 CAIP-2 network of the withheld authorization, bounded to
-        /// [`RECORDED_STR_MAX`] characters at construction.
+        /// x402 CAIP-2 network, truncated to [`RECORDED_STR_MAX`] characters.
         network: String,
-        /// x402 payment scheme of the withheld authorization, bounded to
-        /// [`RECORDED_STR_MAX`] characters at construction.
+        /// x402 payment scheme, truncated to [`RECORDED_STR_MAX`] characters.
         scheme: String,
-        /// Where the payment failed after its authorization row was written.
+        /// The stage that failed, from the list above.
         failure_stage: String,
     },
 
-    /// An opaque payload was signed without submission (SEP-43 sign-only).
+    /// A payload was signed and returned to the caller without submission.
     ///
-    /// Emitted at the point the signature is produced and about to be
-    /// returned; the caller broadcasts externally, so the wallet never
-    /// observes a submit. Records the redacted payload digest, redacted signer,
-    /// and optional evaluated legs. It never records the signature or payload.
-    ///
-    /// This variant intentionally has NO field named `request_id` or `tool`
-    /// (the outer [`AuditEntry`](super::entry::AuditEntry) owns those).
-    ///
-    /// # Schema additivity
-    ///
-    /// Additive under `#[non_exhaustive]`; hash-chain integrity preserved.
+    /// The caller broadcasts it, so the wallet never observes a submission. The
+    /// row is best effort: it follows the signature, and a failed write is
+    /// logged and does not withhold the result. It never holds the signature or
+    /// the payload.
     OpaquePayloadSigned {
-        /// First-8-last-8 redacted SHA-256 hex digest of the signed payload
-        /// (the caller-supplied XDR string bytes).
+        /// SHA-256 of the signed payload in hexadecimal, redacted first-8-last-8.
+        ///
+        /// The digest covers the XDR string the caller supplied. For a signed
+        /// message it is the SEP-53 message digest.
         payload_sha256_redacted: String,
-        /// First-5-last-5 redacted signer address the signature was produced
-        /// with.
+        /// Address of the signing key, redacted first-5-last-5.
         signer_redacted: RedactedStrkey,
         /// Evaluated value legs in signed operation order.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         legs: Vec<ValueLegRecord>,
     },
 
-    /// A sponsored MPP charge credential passed every delivery gate.
+    /// A sponsored MPP charge credential is about to be delivered.
+    ///
+    /// The row precedes the delivery, and a failed write withholds the
+    /// credential. A failure to save the final state after the row also withholds
+    /// it, and the wallet then tries to add an
+    /// [`EventKind::MppAuthorizationWithheld`] row.
     MppChargeAuthorized {
-        /// SHA-256 authorization-id digest, hex encoded.
+        /// SHA-256 of the authorization ID, in hexadecimal.
         authorization_id_hash: String,
-        /// SHA-256 authorization fingerprint, hex encoded.
+        /// The authorization fingerprint, in hexadecimal.
         fingerprint_hash: String,
         /// Exact value legs used for policy evaluation and accounting.
         legs: Vec<ValueLegRecord>,
         /// CAIP-2 Stellar network identifier.
         network: String,
-        /// First-5-last-5 redacted payer account.
+        /// Payer account, redacted first-5-last-5.
         payer_redacted: RedactedStrkey,
-        /// Fixed authorization mode (`"sponsored_pull"`).
+        /// Always `"sponsored_pull"`.
         sponsorship_mode: String,
         /// Whether a dedicated approval attestation was present.
         approval_present: bool,
     },
 
-    /// An MPP credential was withheld, before or after key access. The policy
-    /// refused the charge, or another step failed; `failure_stage` names it.
+    /// A claimed MPP charge ended without a delivered credential.
+    ///
+    /// The policy refused the charge, or another step failed; `failure_stage` names
+    /// it. The failure can precede key access: `key_access_began` tells the cases
+    /// apart. The row is best effort; a failed write is logged.
     MppAuthorizationWithheld {
-        /// SHA-256 authorization-id digest, hex encoded.
+        /// SHA-256 of the authorization ID, in hexadecimal.
         authorization_id_hash: String,
-        /// SHA-256 authorization fingerprint, hex encoded.
+        /// The authorization fingerprint, in hexadecimal.
         fingerprint_hash: String,
-        /// Bounded internal failure-stage label.
+        /// The gate or commit stage that failed, from a fixed set of labels.
         failure_stage: String,
-        /// Whether signer/key access had begun.
+        /// Whether access to the signing key can have begun.
         key_access_began: bool,
-        /// Whether value-policy budget remains consumed.
+        /// Whether the policy budget counts as consumed.
         policy_budget_consumed: bool,
     },
 
     /// A trusted host reported an MPP receipt without establishing ledger proof.
     MppReceiptObserved {
-        /// SHA-256 authorization-id digest, hex encoded.
+        /// SHA-256 of the authorization ID, in hexadecimal.
         authorization_id_hash: String,
-        /// Canonical receipt SHA-256 digest, hex encoded.
+        /// SHA-256 of the canonical receipt, in hexadecimal.
         receipt_digest: String,
-        /// Redacted first-8-last-8 transaction reference.
+        /// Transaction reference, redacted first-8-last-8.
         transaction_reference_redacted: String,
-        /// Closed source transport (`"http"` or `"mcp"`).
+        /// Transport the receipt came from: `"http"` or `"mcp"`.
         source_transport: String,
-        /// Host-claimed receipt status.
+        /// The status the host claims, `"success"`; a receipt with another status
+        /// is refused.
         claimed_status: String,
     },
 
     /// Ledger reconciliation established an MPP transaction outcome.
     MppSettlementReconciled {
-        /// SHA-256 authorization-id digest, hex encoded.
+        /// SHA-256 of the authorization ID, in hexadecimal.
         authorization_id_hash: String,
-        /// Redacted first-8-last-8 transaction reference.
+        /// Transaction reference, redacted first-8-last-8.
         transaction_reference_redacted: String,
-        /// Final ledger sequence.
+        /// Ledger that holds the transaction.
         ledger: u32,
         /// Verified outcome (`"settled"` or `"failed"`).
         verified_outcome: String,
@@ -3845,22 +3517,9 @@ pub enum EventKind {
 
     /// Long-lived key material was written to the platform keyring.
     ///
-    /// Emitted after a successful keyring write of long-lived key material;
-    /// `key_purpose` names the slot written. Records only which key slot was
-    /// written and its keyring coordinates, never any key value, seed, base64
-    /// key material, or derived secret. This no-secret property is load-bearing.
-    ///
-    /// # Field redaction
-    ///
-    /// - `public_address`: present only for the signer and owner-key enroll
-    ///   commands: the redacted first-5-last-5 account strkey, the same
-    ///   [`RedactedStrkey`] convention as
-    ///   [`Self::SaExternalExecuteSubmitted::smart_account_redacted`]. Absent
-    ///   for HMAC keys and RPC credentials, which have no public address.
-    ///
-    /// # Schema additivity
-    ///
-    /// Additive under `#[non_exhaustive]`; hash-chain integrity preserved.
+    /// The row names the slot and never holds a key value, a seed or a derived
+    /// secret. It follows the keyring write and is best effort, so a written key
+    /// can lack its row.
     KeyringKeyWritten {
         /// Which key slot was written.
         key_purpose: KeyPurpose,
@@ -3868,24 +3527,17 @@ pub enum EventKind {
         keyring_service: String,
         /// Keyring entry name the key was written under.
         keyring_entry: String,
-        /// Redacted first-5-last-5 public account strkey, for the signer and
-        /// owner-key enroll commands; absent for HMAC keys and RPC credentials.
+        /// Account of the signer or owner key, redacted first-5-last-5. Absent for
+        /// HMAC keys and RPC credentials, which have no public address.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         public_address: Option<RedactedStrkey>,
     },
 
-    /// `profile enroll-signer` or `profile bind-signer` recorded the enrolled
-    /// signer's identity record beside its seed.
+    /// The enrolled signer's identity record was written beside its seed.
     ///
-    /// Emitted after the identity record write succeeds: on enrollment, on
-    /// `--repair-identity`, and when `bind-signer` writes the owner binding
-    /// (tool `profile_bind_signer`). Records the coordinate of the identity record, the
-    /// redacted public address it names, and its role, never the seed or any
-    /// key material.
-    ///
-    /// # Schema additivity
-    ///
-    /// Additive under `#[non_exhaustive]`; hash-chain integrity preserved.
+    /// `profile enroll-signer` writes the row after an enrollment and after
+    /// `--repair-identity`. `profile bind-signer` writes it with the owner
+    /// binding. It never holds the seed or other key material.
     SignerIdentityEnrolled {
         /// Keyring service the identity record was written under.
         keyring_service: String,
@@ -3897,15 +3549,18 @@ pub enum EventKind {
         role: String,
     },
 
-    /// `profile reset-window-state` records the accrual before mutating the
-    /// store, while holding the audit writer and the window lock.
+    /// The spending-window store of a profile is about to be reset.
+    ///
+    /// `profile reset-window-state` writes the row before it changes the store,
+    /// under the audit writer and the window lock. A reset that fails after the
+    /// row leaves a row for a reset that did not take effect.
     PolicyWindowStateReset {
         /// The profile whose window-state store was reset.
         profile: String,
-        /// Operator-supplied reason for the reset (redacted, then bounded to
-        /// [`WINDOW_RESET_REASON_MAX`] characters at construction).
+        /// The operator's reason, redacted, then truncated to
+        /// [`WINDOW_RESET_REASON_MAX`] characters.
         reason: String,
-        /// Snapshot recorded before mutation; absent in older rows.
+        /// The accrual the reset found; absent in older rows.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wiped: Option<WipedAccrualRecord>,
         /// The pinned owner's signature over this reset, when supplied.
@@ -3913,15 +3568,20 @@ pub enum EventKind {
         owner_authorization: Option<WindowResetAuthorization>,
     },
 
-    /// An installation binding was authorized before the nonce was written.
+    /// A protected profile is about to be enabled on this installation.
+    ///
+    /// The profile can be on mainnet or testnet. The row precedes the writes of the
+    /// installation nonce and the policy, so a failure after it leaves a row for an
+    /// enablement that did not take effect.
     MainnetEnablementMinted {
-        /// The profile enabled by the ceremony.
+        /// The profile the ceremony enables.
         profile: String,
         /// The RPC endpoint host the rewritten policy carries. A rotation of a
-        /// bound table keeps its signed host, which differs from the host of
-        /// the profile's RPC URL after that URL moved. Empty when the kept
-        /// field is not a string: this field stays a string because earlier
-        /// builds cannot read `null` here.
+        /// bound table keeps its signed host, which can differ from the host of
+        /// the profile's RPC URL.
+        ///
+        /// Empty when the policy field is absent or not a string, because
+        /// earlier builds cannot read `null` here.
         endpoint_host: String,
         /// SHA-256 of the installation nonce, in lowercase hex.
         installation_nonce_sha256: String,
@@ -3929,8 +3589,8 @@ pub enum EventKind {
         rotated: bool,
     },
 
-    /// Verified MPP history was selected for generation anchoring. The row
-    /// precedes the anchor write so the selected baseline remains auditable.
+    /// Verified MPP history was selected as the baseline for generation
+    /// anchoring. The row precedes the anchor write.
     MppStateAdopted {
         /// Profile whose authorization history is adopted.
         profile: String,
@@ -3938,11 +3598,14 @@ pub enum EventKind {
         generation: u64,
     },
 
-    /// An acknowledged MPP state reset was requested under the store lock.
+    /// The operator requested a reset of a profile's MPP state.
+    ///
+    /// The row is written under the store lock, before the state changes.
     MppStateReset {
         /// Profile whose MPP state is reset.
         profile: String,
-        /// Trusted generation discarded, or null for an absent/unparseable counter.
+        /// The committed generation the reset found; `null` when the counter is
+        /// absent or cannot be parsed. It is set even when the history is carried.
         discarded_generation: Option<u64>,
         /// Generation of the authenticated snapshot the reset carries; absent
         /// when no snapshot authenticates and the reset discards the history.
@@ -3952,34 +3615,33 @@ pub enum EventKind {
         /// the last committed one; absent when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stale_carry: bool,
-        /// Redacted and bounded operator reason.
+        /// The operator's reason, redacted, then truncated to [`RECORDED_STR_MAX`]
+        /// characters.
         reason: String,
     },
 
     /// `profile halt` set the profile's halt marker.
     ///
-    /// Written after the marker is in place: the halt takes effect whether or
-    /// not this row can be written, because a stop never waits on the audit
-    /// log.
+    /// The row follows the marker, because a stop never waits on the audit log:
+    /// the halt takes effect whether or not the row can be written.
     ProfileHalted {
         /// The halted profile.
         profile: String,
         /// The `halted_at` timestamp written into the marker.
         halted_at: String,
-        /// The operator's reason, when one was given (redacted, then bounded to
-        /// [`RECORDED_STR_MAX`] characters at construction).
+        /// The operator's reason, when one was given, redacted, then truncated to
+        /// [`RECORDED_STR_MAX`] characters.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
 
     /// `profile resume` was run for the profile.
     ///
-    /// Records that the command ran; the halt marker decides the state. On a
-    /// halted profile the row is committed before the marker is removed, so a
-    /// resume that took effect always has a row. A resume whose row cannot be
-    /// written refuses and leaves the halt in place. A row followed by a
-    /// marker that cannot be removed, or by an append that reports a failure
-    /// after the row landed, leaves the profile halted with this row.
+    /// The halt marker decides the state, not this row. On a halted profile the
+    /// row precedes the removal of the marker, and a resume whose row cannot be
+    /// written or queued refuses and leaves the halt in place. A resume that
+    /// fails after the row leaves the profile halted with this row. On a profile
+    /// that is not halted the row is best effort.
     ProfileResumed {
         /// The profile being resumed.
         profile: String,
@@ -3987,21 +3649,13 @@ pub enum EventKind {
         was_halted: bool,
     },
 
-    /// The audit log's keyring-held tip anchor was established for the active
-    /// file.
+    /// The tip anchor in the keyring was set to a tip the writer did not append.
     ///
-    /// Emitted when the anchor is set to a tip the writer did not itself
-    /// append. The occasions are the adoption of a non-empty log that has no
-    /// anchor, an operator-acknowledged rollback repair, and an
-    /// operator-acknowledged change of the profile's audit binding. Ordinary
-    /// per-append anchor advances are silent; the rows themselves imply them.
+    /// [`TipAnchorReason`] names the occasions. The anchor advances of ordinary
+    /// appends write no row.
     ///
-    /// The row carries no digest: the tip hash is already the chain state of
-    /// the entry preceding this one, and `previous_anchor` reports the
-    /// superseded anchor as `<entry count>:<end offset>` so a forensic reader
-    /// can see how far the anchor moved without a hash appearing in the log
-    /// twice. For a binding change it is the anchor of the log path the
-    /// previous binding named.
+    /// The row carries no digest, because the entry before it already fixes the
+    /// tip hash in the chain.
     AuditTipAnchored {
         /// Why the anchor was established.
         reason: TipAnchorReason,
@@ -4009,11 +3663,13 @@ pub enum EventKind {
         /// or repaired, before the first row of that adoption or repair.
         /// Every row of one repair carries the same count.
         entry_count: u64,
-        /// The superseded anchor as `<entry count>:<end offset>`, or `None`
-        /// when no anchor existed or the previous binding was unreadable.
+        /// The superseded anchor as `<entry count>:<end offset>`, which shows how
+        /// far the anchor moved. For a binding change it is the anchor of the log
+        /// path that the previous binding named. `None` when no anchor existed or
+        /// the previous binding was unreadable.
         previous_anchor: Option<String>,
-        /// Value of the current path's monotonic re-anchor counter after this
-        /// repair. `None` for adoption, which does not touch the counter.
+        /// The re-anchor counter of the current path after a repair; `None` for an
+        /// adoption, which does not change the counter.
         reanchor_count: Option<u64>,
     },
     /// The operator records the carrier identities and starts a new outbox
@@ -4025,37 +3681,45 @@ pub enum EventKind {
         previous_generation: u64,
         /// Committed operator rows carried into the new generation.
         carried_rows: u64,
-        /// File name the previous outbox is retired to, `None` when the log
-        /// had no outbox file.
+        /// File name proposed for the retired outbox; a name collision can select
+        /// another. `None` when the log had no outbox file.
         retired_file: Option<String>,
     },
-    /// The operator acknowledges lost queued operator rows. The row precedes
-    /// the removal of the decided approvals from the approval inbox and the
-    /// revocation of the toolset grants. A run that stops between them is
-    /// repeated and writes another row, so the counts of several rows can
-    /// include one permission twice.
+    /// The operator acknowledged lost or changed rows of the audit outbox, or a
+    /// change to a retired one.
+    ///
+    /// The row precedes the removal of the decided approvals from the approval
+    /// inbox and the revocation of the toolset grants. A run that stops after
+    /// the row is repeated and writes another one, so the counts of several
+    /// rows can include one permission twice.
     AuditOutboxLossAcknowledged {
-        /// Number of rows committed in the keyring.
+        /// Number of rows the outbox should hold; see
+        /// [`OutboxLoss`](super::outbox::OutboxLoss) for where the number comes from.
         expected_rows: u64,
-        /// Number of complete lines found in the outbox.
+        /// Number of rows found; see [`OutboxLoss`](super::outbox::OutboxLoss).
         found_rows: u64,
-        /// Redacted and bounded operator-supplied reason.
+        /// The operator's reason, redacted, then truncated to [`RECORDED_STR_MAX`]
+        /// characters.
         reason: String,
-        /// Decided approvals in the approval inbox that the acknowledgement
-        /// removes after this row.
+        /// Decided approvals to be removed from the approval inbox after this
+        /// row.
         revoked_approvals: usize,
-        /// Toolset grants that the acknowledgement revokes after this row.
+        /// Toolset grants to be revoked after this row.
         revoked_grants: usize,
     },
     /// The audit log's entry-tag boundary: from this row on, every entry
     /// carries a keyed entry tag.
     ///
-    /// Appended and tagged by the first acquisition of a writer that holds
-    /// both the audit key and a tip-anchor store. Its tag covers every entry
-    /// before it, through its chain hash. Every keyed writer and the keyed
-    /// `audit verify` then require a valid tag on every later entry, except
-    /// where an `audit_entries_quarantined` row or an open-repair
-    /// `audit_entry_tags_rekeyed` row covers prior entries with warnings.
+    /// An acquisition appends the row when its writer holds both the audit key
+    /// and a tip-anchor store, is not opened for repair, and finds no boundary. A
+    /// failed append is logged. A later eligible acquisition retries if the
+    /// boundary is absent.
+    ///
+    /// Its tag covers every entry before it, through its chain hash. Every keyed
+    /// writer and the keyed `audit verify` then require a valid tag on every
+    /// later entry, except where an `audit_entries_quarantined` row or an
+    /// open-repair `audit_entry_tags_rekeyed` row covers prior entries with
+    /// warnings.
     AuditEntryTagsStarted {
         /// Entry count of the stored anchor the acquisition found, or zero
         /// when it adopted the log.
@@ -4065,14 +3729,13 @@ pub enum EventKind {
         /// whole adopted file.
         absorbed_count: u64,
     },
-    /// Entry tags continue under a new key from this row on.
+    /// Entry tags start again under the writer's current key from this row on.
     ///
-    /// Tagged under the new key, and its tag covers every entry before it.
-    /// `audit verify` requires every later entry to carry a tag under that
-    /// key, except where a later `audit_entries_quarantined` row or open-repair
-    /// `audit_entry_tags_rekeyed` row covers prior entries with warnings.
+    /// The row's tag covers every entry before it, through its chain hash.
+    /// `audit verify` requires every later entry to carry a tag under that key,
+    /// with the exceptions that [`EventKind::AuditEntryTagsStarted`] names.
     AuditEntryTagsRekeyed {
-        /// Why the key changed.
+        /// Why the tags start again.
         cause: EntryTagsRekeyCause,
     },
     /// The operator acknowledged the entries directly before this row in its
@@ -4088,28 +3751,13 @@ pub enum EventKind {
     },
 }
 
-/// Total number of [`EventKind`] variants.
+/// Number of [`EventKind`] variants; update it in the change that adds one.
 ///
-/// `EventKind` is matched exhaustively by the verifier, so the compiler forces
-/// a new variant to gain a match arm, but nothing forces it to gain a wire-tag
-/// fixture. This constant narrows that gap. Update it in the same change that
-/// adds a variant.
-///
-/// Precisely what the constant plus the verifier's tag-coverage test catch:
-///
-/// - A variant added with a fixture but without bumping this constant: the
-///   fixture list is one longer than the constant, and the test fails.
-/// - This constant bumped without adding a fixture: the fixture list is one
-///   short, and the test fails.
-/// - Two fixtures with the same wire tag: the uniqueness assertion fails.
-/// - A wire tag that differs from the verifier test's label for its variant:
-///   the label assertion fails.
-///
-/// What they do NOT catch: a variant added with its compiler-forced match arms
-/// and NEITHER a fixture NOR a bump. The counts still agree at the old value and
-/// the test stays green, leaving the new variant unpinned by any tag assertion.
-/// Closing that would need the count derived from the enum itself, which needs a
-/// derive macro this workspace does not carry.
+/// The verifier's tag-coverage test compares it with its list of wire-tag
+/// fixtures, so a new fixture or a new count alone fails the test. The test also
+/// refuses two fixtures with one wire tag, and a serialized `kind` that differs
+/// from the fixture's label. A variant added with neither a fixture nor a new
+/// count passes, and then no test pins its wire tag.
 pub const EVENT_KIND_VARIANT_COUNT: usize = 85;
 
 /// Why an [`EventKind::AuditTipAnchored`] row was written.
@@ -4136,9 +3784,9 @@ pub enum TipAnchorReason {
 pub enum EntryTagsRekeyCause {
     /// `profile rotate-audit-key` switched the writer to the new audit key.
     Rotation,
-    /// A keyed open found entries after the newest valid keyed start whose
-    /// tags do not verify under the current key, for example after a key
-    /// rotation stopped between persisting the new key and writing its row.
+    /// A keyed open found entries after the newest valid keyed start whose tags
+    /// are missing or do not verify under the current key. A key rotation that
+    /// stopped before it wrote its row leaves such entries.
     OpenRepair,
 }
 
@@ -4152,8 +3800,6 @@ impl std::fmt::Display for TipAnchorReason {
         f.write_str(s)
     }
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

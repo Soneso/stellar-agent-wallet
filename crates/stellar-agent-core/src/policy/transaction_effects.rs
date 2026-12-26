@@ -1,20 +1,32 @@
-//! Decodes operations as valued on a payment route, unvalued, refused, or without a value effect.
+//! Decodes which value a wallet's transaction signature can move.
 //!
-//! Account identity is the base ed25519 key, including for muxed accounts.
-//! Without a wallet key, every source and fee payer counts as the wallet.
-//! A fee bump carries only its outer fee effect.
-//! Another source's payments and merges into the wallet, and its reserve sponsorship, carry no value effect.
-//! Its claimable balances count only claimants other than that source and the wallet.
-//! Its other operations retain their effective source and receive the same classification as the wallet's operations.
-//! The reserve count covers every operation, since a sponsor pays for the entries of other accounts.
-//! [`transaction_effects_for_sources`](crate::policy::transaction_effects::transaction_effects_for_sources) also drops every operation of a source whose observed signer set lacks the wallet key.
+//! Each operation is valued, unvalued, refused, or without effect. A payment
+//! rule decides a valued operation. An unvalued one has an amount the decoder
+//! cannot determine, so it needs an explicit opt-in.
 //!
-//! A transaction signature authorizes `SourceAccount` entries for the operation's source account.
-//! Address credentials carry their own signatures; the transaction signature adds no authorization to them.
-//! A contract debits the source account's tokens through an authorized call, including calls in sub-invocations.
-//! Other contract functions can move value held inside a contract without a decodable bound.
-//! A native asset contract transfer debits XLM and retains its contract address in the leg.
-//! An asset contract address hashes the network and asset; the address cannot reveal the asset.
+//! ## Whose operations count
+//!
+//! An account is its ed25519 key, also when a muxed address names it. Without a
+//! wallet key, every source and fee payer counts as the wallet.
+//!
+//! An operation of another source counts too, because the wallet key may be a
+//! signer of that account. Its payments and merges into the wallet and its
+//! reserve sponsorship have no effect.
+//! [`transaction_effects_for_sources`](crate::policy::transaction_effects::transaction_effects_for_sources)
+//! leaves out the sources that do not list the wallet key.
+//!
+//! A fee bump signature authorizes only the outer fee.
+//!
+//! ## Contract calls
+//!
+//! The transaction signature authorizes the `SourceAccount` entries of the
+//! operation source. Address credentials carry their own signatures, so they
+//! add no effect. A contract can debit the source only through an authorized
+//! call, which can be nested. A call that is not a known token call has no
+//! bound that the decoder can read.
+//!
+//! A leg names the token contract, also for the contract of the native asset.
+//! The contract address is a hash and does not reveal the classic asset.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,20 +52,25 @@ use crate::protocol_consts::{
 };
 use crate::sc_address::scaddress_destination_strkey;
 
-/// The token legs and unknown calls in an authorized invocation tree.
+/// The token legs and unknown calls of an authorized invocation tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvocationEffects {
-    /// One leg per valued token call, in tree order.
+    /// One leg for each valued token call, in tree order.
     pub legs: Vec<ValueLeg>,
-    /// True when a node is a call the wallet cannot value.
+    /// Whether the tree holds a call that has no known value. The caller must
+    /// then not treat `legs` as complete.
     pub unvalued: bool,
 }
 
-/// Values SEP-41 calls authorized for `account`, in depth-first tree order.
+/// Values the token calls that `account` authorizes, in depth-first order.
 ///
-/// Every leg retains its token contract address, including native asset contracts.
-/// The walk keeps pending nodes on an explicit stack, so a deep tree from any caller
-/// uses no recursion; this function sets no depth limit of its own.
+/// It knows the SEP-41 calls `transfer`, `transfer_from`, `approve`, `burn`,
+/// and `burn_from`. A spender's call counts in full, although the tokens belong
+/// to another account. An approval of zero has no leg. A negative amount and a
+/// call that another address authorizes are unvalued.
+///
+/// The walk uses no recursion, so a deep tree cannot exhaust the stack. It sets
+/// no limit on the depth.
 ///
 /// # Examples
 ///
@@ -162,22 +179,22 @@ fn token_leg(call: &InvokeContractArgs, account: &ScAddress) -> Result<Option<Va
     }))
 }
 
-/// A payment tool route that evaluates an operation.
+/// The payment tool whose rule decides an operation.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaymentRoute {
-    /// A payment or path payment.
+    /// A payment, a path payment, a token call, or a new claimable balance.
     Pay,
-    /// An account's starting balance.
+    /// The starting balance of a new account.
     CreateAccount,
     /// A trustline limit.
     Trustline,
-    /// A claimable balance claim.
+    /// The claim of a claimable balance.
     Claim,
 }
 
 impl PaymentRoute {
-    /// The commit tool whose rule decides an operation on this route.
+    /// Returns the commit tool whose rule decides an operation on this route.
     pub const fn commit_tool(self) -> &'static str {
         match self {
             Self::Pay => "stellar_pay_commit",
@@ -188,17 +205,21 @@ impl PaymentRoute {
     }
 }
 
-/// An operation that a payment rule evaluates.
+/// An operation, or one token leg of it, that a payment rule decides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValuedOperation {
-    /// The zero-based index in the signed transaction.
+    /// Zero-based index in the signed transaction.
     pub operation_index: u32,
-    /// The payment rule's route.
+    /// The route whose rule decides.
     pub route: PaymentRoute,
-    /// The arguments `decode_authoritative_args` returns for the route's commit tool, without `chain_id`.
-    /// Token legs carry the signed memo in `memo`, `memo_id`, `memo_hash`, or `memo_return`.
+    /// The arguments for the rule of the route's commit tool, read from the
+    /// signed envelope. They hold no `chain_id`.
+    ///
+    /// The signed memo is in `memo`, `memo_id`, `memo_hash`, or `memo_return`.
+    /// A pool share trustline carries none.
     pub policy_args: serde_json::Value,
-    /// `None`: the engine derives the value from `policy_args`.
+    /// The decoded value, or `None` when the engine derives it from
+    /// `policy_args`.
     pub value: Option<crate::policy::v1::value::ValueEffects>,
 }
 
@@ -212,14 +233,14 @@ pub enum UnvaluedEffect {
     LiquidityPoolDeposit,
     /// Sponsorship of future reserves.
     ReserveSponsorship,
-    /// An authorized contract call the wallet cannot value; `valued_legs` holds its valued legs.
+    /// An authorized contract call without a known value.
     ContractInvocation,
     /// A clawback from the wallet account.
     Clawback,
 }
 
 impl UnvaluedEffect {
-    /// The effect's snake_case name.
+    /// Returns the name in snake case.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Offer => "offer",
@@ -231,30 +252,31 @@ impl UnvaluedEffect {
     }
 }
 
-/// An operation with an effect whose amount remains unknown.
+/// An operation whose effect has no known amount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnvaluedOperation {
-    /// The zero-based index in the signed transaction.
+    /// Zero-based index in the signed transaction.
     pub operation_index: u32,
-    /// The effect that requires an explicit policy decision.
+    /// The effect that needs an opt-in.
     pub effect: UnvaluedEffect,
-    /// Valued legs of a mixed invocation, in entry and tree order.
-    /// Empty for every other effect.
+    /// The legs that have a value in an invocation that also holds an unknown
+    /// call. A payment rule must still decide them.
     pub valued_legs: Vec<ValuedOperation>,
 }
 
-/// An effect that no signed amount limit bounds.
+/// An effect that no limit on a signed amount can bound.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusedEffect {
-    /// A transfer of the account's balance at execution time.
+    /// A merge, which transfers the whole balance at execution time.
     AccountMerge,
-    /// A change to signers, master weight, or thresholds.
+    /// A change of signers, master weight, or thresholds. It could remove the
+    /// owner's control.
     AuthorityChange,
 }
 
 impl RefusedEffect {
-    /// The effect's snake_case name.
+    /// Returns the name in snake case.
     pub const fn label(self) -> &'static str {
         match self {
             Self::AccountMerge => "account_merge",
@@ -263,41 +285,49 @@ impl RefusedEffect {
     }
 }
 
-/// The fee authorized by the wallet account's signature.
+/// The fee that the wallet's signature authorizes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeeEffect {
-    /// The total transaction fee in stroops.
+    /// Total fee of the transaction in stroops, including the resource fee.
     pub total_stroops: u64,
-    /// The operation count, including the fee bump when present.
+    /// Number of operations that share the fee. A fee bump counts as one more.
     pub operation_count: u32,
-    /// The resource fee in the transaction extension, when present.
+    /// Resource fee of a contract transaction, in stroops.
     pub resource_fee_stroops: Option<i64>,
 }
 
-/// The fee and operation effects a transaction signature authorizes.
+/// The fee and the operation effects that a transaction signature authorizes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionEffects {
-    /// `Some` when the wallet account pays the fee.
+    /// The fee, or `None` when another account pays it.
     pub fee: Option<FeeEffect>,
-    /// The operations evaluated through payment rules, in transaction order.
+    /// The operations that payment rules decide, in transaction order.
     pub valued: Vec<ValuedOperation>,
-    /// The effects whose amounts remain unknown, in transaction order.
+    /// The effects without a known amount, in transaction order.
     pub unvalued: Vec<UnvaluedOperation>,
-    /// The memo of a `Tx` envelope; `None` for a fee bump and for a text memo that is not UTF-8.
+    /// The memo of the transaction. `None` for a fee bump and for a text memo
+    /// that is not UTF-8.
     pub memo: Option<ClassicMemo>,
-    /// The most base reserves the operations of every source add to the wallet; 0 for a fee bump.
-    /// Leaves out the credit trustlines the wallet opens and pays for, since only an account read shows
-    /// which lines it does not hold yet, and entries contract calls create.
+    /// Upper bound of the base reserves that the operations of all sources add
+    /// to the wallet; `0` for a fee bump.
+    ///
+    /// It leaves out a credit trustline that the wallet opens at its own cost,
+    /// because only an account read shows whether the line exists already. The
+    /// caller must add it. A line that this transaction removes and opens again
+    /// is counted. Entries that contract calls create and claimable balances
+    /// from a trustline deauthorization are left out too.
     pub reserve_entries: u32,
-    /// The indices of the wallet's own credit trustline operations that run while another account is
-    /// the wallet's active sponsor, so that account pays their reserve.
+    /// Indices of the wallet's own credit trustline operations that run while
+    /// another account sponsors the wallet. That account pays the reserve, so
+    /// the caller must not add these lines.
     pub sponsored_trustlines: Vec<u32>,
 }
 
 impl TransactionEffects {
-    /// Every leg the payment rules decide, including retained legs of unvalued operations.
-    /// Orders legs by operation index, then in stored order.
-    /// Token legs carry the transaction's memo in their arguments and [`ValueEffects::memo`].
+    /// Returns every leg that a payment rule must decide, in operation order.
+    ///
+    /// It includes the valued legs of unvalued operations. An opt-in for the
+    /// unknown part does not cover them.
     pub fn payment_legs(&self) -> Vec<&ValuedOperation> {
         let mut legs: Vec<_> = self
             .valued
@@ -308,44 +338,45 @@ impl TransactionEffects {
         legs
     }
 
-    /// Whether any operation has a valued or unvalued effect.
+    /// Whether an operation has a valued or unvalued effect.
     pub fn has_value_effect(&self) -> bool {
         !self.valued.is_empty() || !self.unvalued.is_empty()
     }
 }
 
-/// A malformed envelope or an effect the decoder refuses.
+/// A malformed envelope, or an effect that the decoder refuses.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransactionEffectsError {
-    /// The envelope or its authoritative arguments cannot be decoded.
+    /// The envelope, or the arguments of one operation, cannot be decoded.
     #[error("{detail}")]
     Decode {
-        /// A diagnostic that never quotes envelope bytes.
+        /// A text that never quotes the envelope.
         detail: String,
     },
-    /// The envelope uses the unsupported legacy format.
+    /// The envelope has the legacy V0 format.
     #[error("legacy V0 transaction envelopes are not supported")]
     LegacyEnvelope,
-    /// A transaction with a payment leg has a text memo that is not UTF-8.
+    /// A payment rule must decide the transaction, but its text memo is not
+    /// UTF-8. A memo rule could not read it.
     #[error("the payment transaction's text memo is not UTF-8")]
     UnreadableMemo,
-    /// An operation contains a negative amount field.
+    /// An amount field is negative.
     #[error("operation {operation_index} has a negative {operation_kind:?}.{field}")]
     NegativeAmount {
-        /// The zero-based index of the refused operation.
+        /// Zero-based index of the operation.
         operation_index: u32,
-        /// The kind of operation containing the field.
+        /// Kind of the operation.
         operation_kind: OperationType,
-        /// The amount field's XDR name.
+        /// XDR name of the field.
         field: &'static str,
     },
-    /// The first operation whose effect no signed amount limit bounds.
+    /// An operation has an effect that no signed limit bounds.
     #[error("operation {operation_index} has an effect no signed limit bounds: {}", effect.label())]
     Refused {
-        /// The zero-based index of the refused operation.
+        /// Zero-based index of the first such operation.
         operation_index: u32,
-        /// The effect that requires refusal.
+        /// The refused effect.
         effect: RefusedEffect,
     },
 }
@@ -377,7 +408,6 @@ fn is_wallet(account: &MuxedAccount, wallet: Option<&[u8; 32]>) -> bool {
     is_wallet_key(base_key(account), wallet)
 }
 
-/// The operation's own source, else the transaction's.
 fn operation_source<'a>(tx: &'a Transaction, operation: &'a Operation) -> &'a MuxedAccount {
     operation
         .source_account
@@ -385,7 +415,8 @@ fn operation_source<'a>(tx: &'a Transaction, operation: &'a Operation) -> &'a Mu
         .unwrap_or(&tx.source_account)
 }
 
-/// The operations a fee pays for, including the fee bump when present.
+/// Returns the number of operations a fee pays for. A fee bump counts as one
+/// more.
 fn operation_count(tx: &Transaction, fee_bump: bool) -> u32 {
     // The XDR vector holds at most 100 operations.
     tx.operations.len() as u32 + u32::from(fee_bump)
@@ -425,7 +456,9 @@ fn valued_operation(
         fee: tx.fee,
         seq_num: tx.seq_num.clone(),
         cond: Preconditions::None,
-        // Classification precedes refusal of an unreadable payment memo.
+        // A memo that is not UTF-8 is left out here, because the decoder below
+        // refuses it. The caller refuses it after all operations are
+        // classified, so a refused effect is reported first.
         memo: match &tx.memo {
             Memo::Text(text) if std::str::from_utf8(text.as_slice()).is_err() => Memo::None,
             memo => memo.clone(),
@@ -453,7 +486,8 @@ fn valued_operation(
     })
 }
 
-/// The amounts of a payment or path payment with their XDR names; empty for every other operation.
+/// Returns the amounts of a payment or path payment with their XDR names.
+/// Another operation has none.
 fn payment_amounts(body: &OperationBody) -> Vec<(i64, &'static str)> {
     match body {
         OperationBody::Payment(op) => vec![(op.amount, "amount")],
@@ -524,17 +558,25 @@ fn validate_amounts(tx: &Transaction) -> Result<(), TransactionEffectsError> {
     Ok(())
 }
 
-/// Decodes the fee and operation effects a caller-supplied transaction authorizes.
+/// Decodes the fee and the operation effects that a signature of this
+/// transaction authorizes.
 ///
-/// `wallet` identifies the profile's base account key; `None` counts every source as the wallet.
-/// `_network_passphrase` is retained for API compatibility and is ignored during decoding.
-/// Every token leg carries the signed memo in its arguments and [`ValueEffects::memo`].
-/// A transaction without a memo supplies [`ClassicMemo::None`].
+/// `wallet` is the account key of the profile. `None` counts every source as
+/// the wallet. An envelope does not name its network, so the decoder ignores
+/// `_network_passphrase`.
+///
+/// Another source's operations count as described in the module documentation.
 ///
 /// # Errors
 ///
-/// Returns an error for malformed or legacy envelopes, negative fees or amounts, empty transactions, and refused operations.
-/// A payment leg with a text memo that is not UTF-8 returns [`TransactionEffectsError::UnreadableMemo`].
+/// Refuses a malformed or legacy envelope, an empty transaction, and a negative
+/// fee or amount. These checks cover the whole envelope before any operation is
+/// decoded.
+///
+/// An account merge and a change of authority return
+/// [`TransactionEffectsError::Refused`]. A text memo that is not UTF-8 returns
+/// [`TransactionEffectsError::UnreadableMemo`] when a payment rule must decide
+/// the transaction.
 ///
 /// # Examples
 ///
@@ -595,12 +637,12 @@ pub fn transaction_effects(
     scoped_effects(envelope_xdr_b64, wallet, &BTreeSet::new())
 }
 
-/// The distinct base keys of the operation sources other than the wallet
-/// whose operations can carry an effect.
+/// The operation sources, other than the wallet, whose operations can have an
+/// effect.
 ///
-/// A source enters once for its G and every M spelling. Operations without a
-/// value effect for any source, such as `BumpSequence` and offer deletions,
-/// add no source. A fee bump and a call without a wallet key have none.
+/// The caller must read the signers of each one and pass them to
+/// [`Self::observe`]. A source appears once, whichever address forms name it. A
+/// fee bump and a call without a wallet key have no candidates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceCandidates {
     wallet: Option<[u8; 32]>,
@@ -608,12 +650,12 @@ pub struct SourceCandidates {
 }
 
 impl SourceCandidates {
-    /// The candidate keys in ascending byte order.
+    /// Returns the keys in ascending byte order.
     pub fn keys(&self) -> impl ExactSizeIterator<Item = &[u8; 32]> {
         self.keys.iter()
     }
 
-    /// The candidate accounts as G-strkeys, in [`Self::keys`] order.
+    /// Returns the accounts as G-strkeys, in the order of [`Self::keys`].
     pub fn account_ids(&self) -> Vec<String> {
         self.keys
             .iter()
@@ -626,12 +668,15 @@ impl SourceCandidates {
             .collect()
     }
 
-    /// The membership that the signer sets observed for every candidate give.
+    /// Selects the sources for which the wallet key can sign.
     ///
-    /// `signers` returns the raw ed25519 keys an account lists, its master key
-    /// included, or `None` when no set was observed for it. A candidate whose
-    /// set lacks the wallet key is excluded; weights are not consulted.
-    /// Returns `None` when any candidate has no observed set.
+    /// `signers` returns the ed25519 signer keys of an account, or `None` when
+    /// they are unknown. The keys must include the master key. A source without
+    /// the wallet key is excluded. A signer counts at any weight, because the
+    /// decoder does not solve thresholds.
+    ///
+    /// Returns `None` when the signers of any candidate are unknown. The caller
+    /// must then refuse the transaction.
     pub fn observe<'a>(
         &self,
         mut signers: impl FnMut(&[u8; 32]) -> Option<&'a [[u8; 32]]>,
@@ -651,26 +696,26 @@ impl SourceCandidates {
     }
 }
 
-/// The sources whose observed signer sets do not list the wallet key.
+/// The sources that [`SourceCandidates::observe`] excluded, with the wallet
+/// key.
 ///
-/// [`SourceCandidates::observe`] builds it; the wallet key it names decides
-/// fee payment, inflows and sponsorship exactly as in [`transaction_effects`].
+/// It holds for one call only. The signature stays valid after a later signer
+/// change, which can then give it authority over an excluded source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceMembership {
     wallet: Option<[u8; 32]>,
     excluded: BTreeSet<[u8; 32]>,
 }
 
-/// Lists the operation sources whose signer sets decide which effects the
-/// wallet's signature authorizes.
+/// Lists the operation sources whose signers the caller must read before
+/// [`transaction_effects_for_sources`].
 ///
-/// Runs the structural checks of [`transaction_effects`] over the whole
-/// envelope, including every signed amount field, before it names a source.
+/// It first checks the whole envelope, including every amount field.
 ///
 /// # Errors
 ///
-/// The decode, legacy-envelope, empty-transaction, negative-fee and
-/// negative-amount errors of [`transaction_effects`].
+/// The errors of [`transaction_effects`], except for refused effects and an
+/// unreadable memo.
 pub fn transaction_source_candidates(
     envelope_xdr_b64: &str,
     wallet: Option<&[u8; 32]>,
@@ -694,18 +739,19 @@ pub fn transaction_source_candidates(
 }
 
 /// Decodes the effects of the operations whose source is the wallet or lists
-/// the wallet key in its observed signer set.
+/// the wallet key as a signer.
 ///
-/// Every check of [`transaction_effects`] runs over the whole envelope first.
-/// An operation of an excluded source then adds no valued, unvalued or
-/// refused effect, and its payment leg no memo refusal. It still counts toward
-/// [`TransactionEffects::reserve_entries`]. Without a wallet key, nothing is
-/// excluded.
+/// An excluded source adds no leg and no refusal, but the checks of the whole
+/// envelope still cover its operations. An entry that the wallet pays for
+/// counts toward [`TransactionEffects::reserve_entries`].
+///
+/// `membership` must come from the candidates of this same envelope. A source
+/// that was not a candidate is not excluded.
 ///
 /// # Errors
 ///
-/// The errors of [`transaction_effects`] for the included operations, and
-/// its structural errors for the whole envelope.
+/// The errors of [`transaction_effects`]. A refused effect of an excluded
+/// source is not an error.
 pub fn transaction_effects_for_sources(
     envelope_xdr_b64: &str,
     membership: &SourceMembership,
@@ -718,16 +764,18 @@ pub fn transaction_effects_for_sources(
     )
 }
 
-/// A structurally valid envelope.
+/// An envelope that passed the checks of the whole envelope.
 enum Prepared {
-    /// A fee bump's complete effects.
+    /// A fee bump, whose effects are complete.
     FeeBump(TransactionEffects),
-    /// A `Tx` envelope and its fee and memo, before operation decoding.
+    /// A transaction whose operations are not decoded yet.
     Tx(Box<Transaction>, TransactionEffects),
 }
 
-/// The transaction, its fee payer, its total fee and whether it is a fee bump.
-/// A fee bump gives its inner transaction; the legacy form gives `None`.
+/// Returns the transaction, its fee payer, its total fee, and whether it is a
+/// fee bump.
+///
+/// A fee bump gives its inner transaction. The legacy form gives `None`.
 fn envelope_parts(envelope: TransactionEnvelope) -> Option<(Transaction, MuxedAccount, i64, bool)> {
     match envelope {
         TransactionEnvelope::TxV0(_) => None,
@@ -743,19 +791,24 @@ fn envelope_parts(envelope: TransactionEnvelope) -> Option<(Transaction, MuxedAc
     }
 }
 
-/// Refuses an envelope whose fee or payment amount no ledger accepts.
+/// Refuses an envelope whose fee or payment amount no ledger accepts, before
+/// the wallet signs it.
 ///
-/// The inclusion fee is the total fee without the resource fee. It covers
-/// [`DEFAULT_CLASSIC_FEE_STROOPS`] for each operation, and a fee bump counts as one more.
-/// The rate of a fee bump is also at least the rate of its inner transaction (CAP-15).
-/// Every amount of a payment and of a path payment is positive.
-/// An envelope that [`transaction_effects`] cannot decode, that has no operation, or that has
-/// the legacy form passes; its decoder names the fault.
+/// The inclusion fee is the total fee without the resource fee. It must cover
+/// [`DEFAULT_CLASSIC_FEE_STROOPS`] for each operation, where a fee bump counts
+/// as one more. The rate of a fee bump must also reach the rate of its inner
+/// transaction (CAP-15). Every amount of a payment and a path payment must be
+/// positive.
+///
+/// An envelope that is not valid XDR, has the legacy form, or has no operation
+/// passes. The caller must therefore also decode it with
+/// [`transaction_effects`] or an equal check.
 ///
 /// # Errors
 ///
-/// Returns [`ValidationError::AmountBelowMinimum`] with the least inclusion fee of the whole
-/// envelope, or with the least payment amount. The named fee is at most [`u32::MAX`].
+/// Returns [`ValidationError::AmountBelowMinimum`] with the least inclusion
+/// fee, capped at [`u32::MAX`], or with the least payment amount. A negative
+/// fee fails in the same way.
 ///
 /// # Examples
 ///
@@ -822,7 +875,8 @@ fn prepare(
         return Err(decode_error("the transaction holds no operation"));
     }
     let fee = fee_effect(&tx, &fee_payer, total, fee_bump, wallet)?;
-    // Refuse the whole transaction before deriving any operation's value.
+    // A negative amount anywhere refuses the whole transaction, also in an
+    // operation that has no effect.
     validate_amounts(&tx)?;
     let mut effects = TransactionEffects {
         fee,
@@ -869,16 +923,19 @@ fn scoped_effects(
     Ok(effects)
 }
 
-/// Sets [`TransactionEffects::reserve_entries`] and [`TransactionEffects::sponsored_trustlines`].
+/// Sets [`TransactionEffects::reserve_entries`] and
+/// [`TransactionEffects::sponsored_trustlines`].
 ///
-/// Under CAP-0033, the active sponsor of an entry's owner pays for a new entry, else the owner does.
-/// Nothing here reads the ledger, so an entry the wallet already pays for can count again.
-/// A removal subtracts nothing: its entry can have a sponsor, and then frees nothing for the wallet.
+/// The active sponsor of an entry's owner pays for a new entry, else the owner
+/// does (CAP-33). Nothing here reads the ledger, so an entry that the wallet
+/// already pays for can count again. A removal subtracts nothing: its entry can
+/// have a sponsor, and then it frees no reserve of the wallet.
 ///
-/// The claimable balances that a trustline deauthorization creates from pool shares do not count.
-/// Under CAP-0038, the sponsor of the pool share trustline pays for them, else its owner, or the active
-/// sponsor of that payer. The wallet starts to pay only as that active sponsor, which needs the opt-in
-/// of [`UnvaluedEffect::ReserveSponsorship`], and one operation can redeem any number of lines.
+/// A trustline deauthorization can turn pool shares into claimable balances,
+/// and one operation can redeem any number of lines. They are not counted. The
+/// payer of the pool share trustline pays for them, or that payer's active
+/// sponsor (CAP-38). The wallet becomes a new payer only as that sponsor, which
+/// needs the opt-in of [`UnvaluedEffect::ReserveSponsorship`].
 fn count_reserve_entries(
     tx: &Transaction,
     wallet: Option<&[u8; 32]>,
@@ -934,8 +991,9 @@ fn count_reserve_entries(
                         if !wallet_pays {
                             effects.sponsored_trustlines.push(operation_index);
                         }
-                        // The account read shows a line as held that is removed and opened again
-                        // here, although a sponsor it had stops paying.
+                        // The account read shows the line as held, but a former
+                        // sponsor stops paying when the line is removed and
+                        // opened again.
                         if trust.limit == 0 {
                             removed_trustlines.insert((source, &trust.line));
                             0
@@ -954,12 +1012,14 @@ fn count_reserve_entries(
                         .as_ref()
                         .is_some_and(|signer| signer.weight > 0),
             ),
-            // Without a sponsor, the starting balance pays the new account's reserve.
+            // Without a sponsor, the starting balance covers the reserve of the
+            // new account.
             OperationBody::CreateAccount(op) => match sponsors.get(account_key(&op.destination)) {
                 Some(sponsor) if is_wallet_key(sponsor, wallet) => ACCOUNT_BASE_RESERVE_ENTRIES,
                 _ => 0,
             },
-            // The entry passes to the active sponsor of the operation's source, else to its owner.
+            // The active sponsor of the operation's source takes over the entry,
+            // else its owner.
             OperationBody::RevokeSponsorship(op) => {
                 let (owner, entries) = revoked_entry(op);
                 match sponsor.or(owner.map(account_key)) {
@@ -990,10 +1050,12 @@ fn count_reserve_entries(
     }
 }
 
-/// The owner of the entry a `RevokeSponsorship` names, and the most base reserves the entry takes.
+/// Returns the owner of the entry that a `RevokeSponsorship` names, and the most
+/// base reserves that the entry takes.
 ///
-/// A claimable balance has no owner, and the operation does not give its number of claimants.
-/// The network refuses a key of a kind that takes no reserve, so such a key counts 0.
+/// A claimable balance has no owner, and the operation does not give its number
+/// of claimants. The network refuses a key of a kind that takes no reserve, so
+/// such a key counts 0.
 fn revoked_entry(op: &RevokeSponsorshipOp) -> (Option<&AccountId>, i64) {
     match op {
         RevokeSponsorshipOp::Signer(signer) => (Some(&signer.account_id), 1),
@@ -1054,12 +1116,13 @@ fn invocation_operation(
     }
 }
 
-/// The argument of a pool share trustline operation that marks it.
+/// Argument that marks the trustline operation of a pool share.
 pub const POOL_SHARE_ARG: &str = "pool_share";
 
-/// The trustline operation of a wallet-sourced pool share `ChangeTrust` at
-/// `operation_index`. Its one trustline leg carries no asset, since no policy
-/// asset id names a liquidity pool, and its arguments set [`POOL_SHARE_ARG`].
+/// Builds the trustline operation of the wallet's pool share `ChangeTrust`.
+///
+/// Its leg has no asset, because no asset ID of a policy names a liquidity
+/// pool. Its arguments set [`POOL_SHARE_ARG`].
 fn pool_share_operation(
     tx: &Transaction,
     source: &MuxedAccount,
@@ -1085,14 +1148,12 @@ fn pool_share_operation(
     }
 }
 
-/// Whether an operation carries no value effect of the wallet.
+/// Whether an operation has no effect, whichever account is its source.
 ///
-/// Each listed operation other than a pool share `ChangeTrust` carries none
-/// whatever its source is. A pool share `ChangeTrust` carries none only for a
-/// source other than the wallet. `decode_operation` returns for a pool share
-/// `ChangeTrust` before it calls this, so the one caller that reaches that case
-/// is [`transaction_source_candidates`]. It asks only for another source, and
-/// another source's pool share line adds no source candidate.
+/// A pool share `ChangeTrust` counts as one here, although the wallet's own is
+/// valued. [`decode_operation`] handles that case before it calls this
+/// function, and [`transaction_source_candidates`] asks only about other
+/// sources.
 fn has_no_effect(body: &OperationBody) -> bool {
     match body {
         OperationBody::ManageSellOffer(offer) => offer.amount == 0,
@@ -1128,7 +1189,7 @@ fn decode_operation(
     if let OperationBody::ChangeTrust(trust) = &operation.body
         && matches!(trust.line, ChangeTrustAsset::PoolShare(_))
     {
-        // Another source's pool share trustline is no effect of the wallet.
+        // The subentries of another source do not use the wallet's reserve.
         if !other_source {
             effects.valued.push(pool_share_operation(
                 tx,
@@ -1181,7 +1242,8 @@ fn decode_operation(
             ChangeTrustAsset::Native
             | ChangeTrustAsset::CreditAlphanum4(_)
             | ChangeTrustAsset::CreditAlphanum12(_) => value(PaymentRoute::Trustline)?,
-            // The early return above handles it; kept so a new variant fails to compile.
+            // Handled above. The arm stays, so a new variant does not compile
+            // until it is handled.
             ChangeTrustAsset::PoolShare(_) => {}
         },
         OperationBody::ClaimClaimableBalance(_) => value(PaymentRoute::Claim)?,
@@ -1191,6 +1253,9 @@ fn decode_operation(
                 amount,
                 claimants,
             } = balance;
+            // Each claimant can take the whole amount, so each one gets a full
+            // leg. A claimant that is the source itself moves no value to
+            // another account.
             let mut destinations: Vec<MuxedAccount> = claimants
                 .iter()
                 .filter_map(|claimant| {
@@ -1203,6 +1268,8 @@ fn decode_operation(
                     }
                 })
                 .collect();
+            // The wallet's own balance still leaves the account, so it keeps
+            // one leg.
             if destinations.is_empty() && !other_source {
                 destinations.push(source.clone());
             }
@@ -1223,7 +1290,6 @@ fn decode_operation(
                 )?);
             }
         }
-        // `has_no_effect` holds the offer deletions.
         OperationBody::ManageSellOffer(_)
         | OperationBody::CreatePassiveSellOffer(_)
         | OperationBody::ManageBuyOffer(_) => unvalued(UnvaluedEffect::Offer),
@@ -1234,8 +1300,9 @@ fn decode_operation(
             }
         }
         OperationBody::InvokeHostFunction(op) => {
-            // The authorization entries decide the value effect for every host function.
-            // The exhaustive match makes a new host function variant fail to compile until reviewed.
+            // Only the authorization entries decide the effect. The match lists
+            // every function, so a new variant does not compile until someone
+            // reviews it.
             match &op.host_function {
                 HostFunction::InvokeContract(_)
                 | HostFunction::CreateContract(_)

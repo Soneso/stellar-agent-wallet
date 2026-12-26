@@ -1,41 +1,31 @@
-//! `PolicyEngineV1`: typed-criteria policy evaluator.
+//! The policy engine over an owner-signed rule set.
 //!
-//! Implements [`crate::policy::PolicyEngine`] over the typed criteria in
-//! [`criteria`](crate::policy::v1::criteria). Replaces [`crate::policy::NoopPolicyEngine`] when
-//! `profile.policy.engine` is `PolicyEngineKind::V1`.
+//! [`PolicyEngineV1`](crate::policy::v1::PolicyEngineV1) implements
+//! [`crate::policy::PolicyEngine`] for a profile with `engine = "v1"`. It walks
+//! the rules of one signed
+//! [`PolicyDocument`](crate::policy::v1::PolicyDocument) in document order. The
+//! first rule whose [`RuleMatch`](crate::policy::v1::RuleMatch) fits the call
+//! decides alone:
 //!
-//! # Architecture
+//! 1. The rule's [criteria](crate::policy::v1::criteria) run in order, and the
+//!    first denial ends the evaluation.
+//! 2. An escalation of a criterion turns the decision of an `allow` rule into
+//!    [`crate::policy::Decision::RequireApproval`]. A denial wins over it.
+//! 3. Otherwise the rule's own decision is the result.
 //!
-//! ```text
-//! PolicyEngineV1
-//!   └── PolicyDocument (loaded + signature-verified from disk)
-//!         └── [PolicyRule]
-//!               ├── RuleMatch  (tool name + chain-id filter)
-//!               ├── [Box<dyn Criterion>]  (per_tx_cap, per_period_cap, etc.)
-//!               └── Decision  (Allow | Deny | RequireApproval)
-//! ```
+//! A call that no rule matches is denied with
+//! [`crate::policy::DenyReason::NoMatchingRule`].
 //!
-//! Evaluation uses first-match stop-semantics: rules are walked in
-//! declaration order; the first rule whose `RuleMatch` matches the tool
-//! call is selected.  All criteria in that rule are then evaluated in order;
-//! the first failing criterion produces a [`crate::policy::Decision::Deny`].  If all
-//! criteria pass, the rule's `decision` is returned. An escalation on an `Allow` rule with no
-//! failing criterion returns `RequireApproval`. If no rule matches,
-//! the engine returns `Decision::Deny(DenyReason::NoMatchingRule)`
-//! (default-deny).
+//! # Views
 //!
-//! # AccountReservesView / AccountIdentityView / CounterpartyCacheView
-//!
-//! `stellar-agent-network` already depends on `stellar-agent-core`, so
-//! importing `AccountView` from the network crate here would create a circular
-//! dependency.  Instead the minimum-reserve criterion takes a
-//! `&dyn AccountReservesView` trait object, the HOME_DOMAIN criterion
-//! takes a `&dyn AccountIdentityView` trait object, and the
-//! `home_domain_resolved` criterion takes a `&dyn CounterpartyCacheView`
-//! trait object. `stellar_agent_network::policy_view` provides
-//! `AccountViewAdapter` (implementing both account views) and a direct
-//! `AccountReservesView` impl on `AccountView`;
-//! `stellar_agent_mcp::policy_adapter` re-exports `AccountViewAdapter`.
+//! A criterion reads no network and no clock. The caller passes what it read
+//! as a view, such as
+//! [`AccountReservesView`](crate::policy::v1::AccountReservesView) or
+//! [`CounterpartyCacheView`](crate::policy::v1::CounterpartyCacheView). A
+//! criterion that needs an absent view refuses, but in a provisional evaluation
+//! `minimum_reserve` and `balance_floor` pass. The views are traits because
+//! the network crate, which reads the facts, depends on this one.
+//! `stellar_agent_network::policy_view` holds the account adapters.
 
 use crate::policy::v1::bundle::{BundleStateOverlay, BundleView};
 use crate::policy::v1::criteria::counterparty_allowlist::RecipientClass;
@@ -43,33 +33,12 @@ use crate::policy::{Decision, DenyReason, PolicyEngine, PolicyError, ToolDescrip
 use crate::profile::schema::Profile;
 use serde_json::Value;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// AccountReserveLookupError
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Typed error returned by [`AccountReservesView::balance_stroops`].
-///
-/// Structured error type for balance lookup failures.  Using a named struct
-/// rather than a bare `String` makes the no-secret-material invariant
-/// explicit in the type.
-///
-/// `detail` is a non-secret diagnostic string describing why the balance could
-/// not be read (e.g. `"no native balance entry"`, `"balance parse error: ..."`).
-/// It MUST NOT include key material, private keys, seeds, or user-supplied
-/// secret input.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::AccountReserveLookupError;
-///
-/// let err = AccountReserveLookupError { detail: "no native balance entry".into() };
-/// assert!(err.to_string().contains("no native balance entry"));
-/// ```
+/// Why an [`AccountReservesView`] cannot give a balance, reserve, or liability.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("account reserves view error: {detail}")]
 pub struct AccountReserveLookupError {
-    /// Non-secret diagnostic detail.
+    /// Diagnostic text. It reaches refusal messages, so it must not hold key
+    /// material or other secret input.
     pub detail: String,
 }
 
@@ -80,28 +49,26 @@ pub struct AccountReserveLookupError {
 /// injected into `EvalContext::bundle` for bundle-level criteria.
 pub mod bundle;
 
-/// Per-criterion evaluators.
+/// The conditions a rule can carry, one evaluator each.
 pub mod criteria;
 
-/// Typed value descriptor (`ValueClass` / `ValueEffects` / `ValueLeg` /
-/// `ActionKind`) consumed by the value-policy criteria and derived at the
-/// dispatch gate.
+/// The value effects of a call, which the value criteria size.
 pub mod value;
 
-/// Owner-signed policy file loader.
+/// Loader of the owner-signed policy file.
 pub mod loader;
 
-/// The signed approval credentials of a mainnet policy.
+/// The signed approval credentials of a policy with a protections table.
 pub mod approval_credentials;
 /// The signed approval origin and certificate pin.
 pub mod approval_origin;
 /// Network-aware classic and contract asset identities.
 pub mod asset_equivalence;
-/// Canonical-form serializer for owner-signature pre-image.
+/// The canonical byte form that the owner signature covers.
 pub mod canonical;
-/// The required restrictions of a mainnet policy.
+/// The restrictions a policy with a protections table must meet.
 pub mod protected_minimum;
-/// Signature verification and guarded policy pin advancement.
+/// Loading of a policy for use: signature, protected minimum, and pin.
 pub mod verified;
 
 /// Owner-signature verification.
@@ -110,8 +77,8 @@ pub mod signature;
 /// Closed key sets of the policy file, checked before the owner signature.
 pub mod schema;
 
-/// Mainnet spending presets: derivation, generated policy body, spending
-/// summary, and funding plan.
+/// Spending presets for a protected profile: derivation, generated policy
+/// body, spending summary, and funding plan.
 pub mod presets;
 
 /// Proptest strategy generators for property tests.
@@ -143,46 +110,27 @@ pub use value::{
     ActionKind, OpaqueReason, ValueClass, ValueEffects, ValueGate, ValueLeg, classify_value,
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// AccountIdentityView
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Identity view of an account, carrying fields consumed by the
-/// `HOME_DOMAIN` counterparty-allowlist criterion.
+/// Identity facts of one account, for the `HOME_DOMAIN` allowlist check and
+/// the `home_domain_resolved` criterion.
 ///
-/// This trait is intentionally **separate** from [`AccountReservesView`] so
-/// every `HOME_DOMAIN` implementation site explicitly provides both methods.
-/// This trait has **no default implementations**: every impl site must
-/// provide both methods.
-///
-/// `stellar_agent_network::policy_view::AccountViewAdapter` implements
-/// this trait over `stellar_agent_network::AccountView`, and
-/// `stellar_agent_mcp::policy_adapter` re-exports that adapter.
+/// The trait is separate from [`AccountReservesView`] and has no default
+/// methods. An implementation that forgets the home domain therefore does not
+/// compile, instead of reporting an account without one, which
+/// `home_domain_resolved` lets pass.
 pub trait AccountIdentityView: Send + Sync {
-    /// Returns the account's `home_domain` string when set on the on-chain
-    /// `AccountEntry`, `None` otherwise.
+    /// Returns the account's on-chain `home_domain`, or `None` when the account
+    /// sets none. `home_domain_resolved` lets `None` pass. The view of the network
+    /// crate also returns `None` for a value that is not a valid domain name.
     ///
-    /// Consumed by the `CounterpartyAllowlistCriterion`'s `HOME_DOMAIN` match
-    /// path.  The criterion performs a strict-ASCII byte-equality compare
-    /// against the configured allowlist to defend against IDN homoglyph attacks.
-    ///
-    /// **There is no default implementation.**  Every impl site must explicitly
-    /// decide whether `home_domain` is available and return `None` only when
-    /// the on-chain `AccountEntry.home_domain` field is absent or empty.
+    /// The value is self-asserted. Only a cached `stellar.toml` that lists the
+    /// account ties the two together; see
+    /// [`CounterpartyCacheView::is_account_listed`].
     fn home_domain(&self) -> Option<String>;
 
-    /// Returns the account's G-strkey (or C-strkey for contract accounts).
-    ///
-    /// Used by audit-log and diagnostic paths, and by the `HOME_DOMAIN`
-    /// counterparty-allowlist check's `is_account_listed` verification: the
-    /// account this call resolved `home_domain` for is the SAME account
-    /// checked against that domain's cached `ACCOUNTS` list.
+    /// Returns the strkey of the account whose [`Self::home_domain`] this view
+    /// reports, so a criterion checks both facts of one account.
     fn account_id(&self) -> &str;
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// QuorumView
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Pre-evaluated quorum satisfaction state for the `quorum_satisfied` policy
 /// criterion.
@@ -209,134 +157,53 @@ pub trait QuorumView: Send + Sync {
     fn combinator_label(&self) -> &str;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CounterpartyCacheView
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Frozen snapshot of the resolved counterparty cache, consumed by the
-/// `home_domain_resolved` policy criterion.
+/// The home domains whose `stellar.toml` is cached and live, frozen for one
+/// evaluation.
 ///
-/// This trait exists to break the would-be circular dependency between
-/// `stellar-agent-core` (policy criterion) and `stellar-agent-network`
-/// (where `CounterpartyResolver` and `StellarTomlBinding` live, and which
-/// already depends on `stellar-agent-core`).
-///
-/// The concrete implementation is `stellar_agent_network::counterparty::CounterpartyCacheSnapshot`,
-/// built once per dispatch call from `CounterpartyResolver::list_cached().await`.
-/// The snapshot is **read-only**: the criterion sees a frozen view of the
-/// cache at dispatch time.  This keeps the boundary clean: the existing async
-/// resolver stays as-is; the policy-engine evaluation layer is synchronous.
-///
-/// # Trait shape note
-///
-/// The `CounterpartyResolver` is keyed BY `home_domain` (not by account_id;
-/// no account_id index exists in the cache).  The trait therefore exposes
-/// `has_resolved(home_domain) -> bool` rather than a lookup-by-account shape.
-///
-/// # Trust-boundary note
-///
-/// The first-fetch TOFU closure model requires that `has_resolved` returns
-/// `true` only for domains whose stellar.toml has been successfully fetched
-/// and cached.  Unresolved domains must return `false` so the
-/// `home_domain_resolved` criterion can deny and prompt the operator to run
+/// Evaluation is synchronous, so the caller builds the snapshot first, as
+/// `stellar_agent_network::counterparty::CounterpartyCacheSnapshot` does. An
+/// implementation reports only domains whose `stellar.toml` was fetched
+/// successfully and whose binding has not expired. Every other domain is
+/// unresolved, and the operator adds it with
 /// `stellar-agent counterparty refresh`.
 pub trait CounterpartyCacheView: Send + Sync {
-    /// Returns `true` if a valid cached `stellar.toml` binding exists for the
-    /// given `home_domain`.
+    /// Returns whether a live binding exists for `home_domain`.
     ///
-    /// The check is based on the **key set** of the snapshot built at dispatch
-    /// time from `CounterpartyResolver::list_cached()`. A binding is resolved
-    /// only if it is live at snapshot construction time. The listing and the
-    /// snapshot both filter expired bindings before policy evaluation.
-    ///
-    /// This method is **synchronous**: criterion evaluation cannot block on
-    /// async I/O.  The snapshot must be built asynchronously before entering
-    /// the policy-evaluation loop.
-    ///
-    /// # Security note
-    ///
-    /// `home_domain` is the on-chain `AccountEntry.home_domain` string from the
-    /// `AccountIdentityView`.  The comparison is case-sensitive byte equality
-    /// (same as the counterparty allowlist criterion), which defends against
-    /// IDN homoglyph attacks.
+    /// Implementations compare bytes exactly, so a look-alike domain does not
+    /// match. A caller that wants case-insensitive matching lowercases the domain
+    /// first.
     fn has_resolved(&self, home_domain: &str) -> bool;
 
-    /// Returns `true` if `account_id` appears in the resolved `home_domain`'s
-    /// cached `stellar.toml` `ACCOUNTS` list.
+    /// Returns whether the cached `stellar.toml` of `home_domain` lists
+    /// `account_id` under `ACCOUNTS`.
     ///
-    /// This is the bidirectional proof the `HOME_DOMAIN` counterparty-allowlist
-    /// check requires: `has_resolved` alone only proves the domain's
-    /// `stellar.toml` was successfully fetched, NOT that this specific
-    /// counterparty account is the one that domain vouches for. Any account
-    /// could self-assert a resolved, allowlisted `home_domain` on-chain
-    /// (`SetOptions`) without this check.
+    /// [`Self::has_resolved`] alone proves only that the domain was fetched. Any
+    /// account can claim a resolved domain as its own on chain; this check proves
+    /// that the domain claims the account too.
     ///
-    /// Defaults to `false` (fail-closed) so implementations that only override
-    /// `has_resolved` deny rather than silently pass an unverified
-    /// account-domain binding.
-    /// `stellar_agent_network::counterparty::CounterpartyCacheSnapshot`
-    /// (the production implementation) overrides this with a real check
-    /// against the cached `ACCOUNTS` list.
+    /// The default returns `false`, so an implementation without the check
+    /// verifies no account.
     fn is_account_listed(&self, home_domain: &str, account_id: &str) -> bool {
         let _ = (home_domain, account_id);
         false
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Sep10SessionView
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Read-only view of SEP-10 sessions, consumed by the
-/// `sep10_session_active` policy criterion.
+/// The SEP-10 sessions the wallet holds, for the `sep10_session_active`
+/// criterion.
 ///
-/// The shipped CLI and MCP server pass no view, so the criterion ends their
-/// evaluation with an error and the call is refused. A library user can pass
-/// one to [`crate::policy::PolicyEngine::evaluate`].
-///
-/// This trait avoids a circular dependency between `stellar-agent-core`
-/// and `stellar-agent-sep10` (where `Sep10Session` lives, and which already
-/// depends on `stellar-agent-core`).
-///
-/// # Design rationale
-///
-/// The trait method `is_active` intentionally does NOT return or parse the
-/// JWT; it answers a single boolean question.  The criterion only cares
-/// whether a valid, non-expired session exists for the account.  JWT parsing
-/// and expiry logic are delegated to the impl (same pattern as
-/// `CounterpartyCacheView::has_resolved`).
-///
-/// # Clock anchor
-///
-/// `now_unix` is passed as a parameter (not read from `SystemTime::now()`)
-/// so that criterion evaluation is deterministic in tests.
+/// The CLI and the MCP server supply no implementation, so the criterion
+/// refuses there.
 pub trait Sep10SessionView: Send + Sync {
-    /// Returns `true` if a valid (non-expired at `now_unix`) SEP-10 session
-    /// exists for `account_id`.
+    /// Returns whether `account_id` has a session that has not expired at
+    /// `now_unix`, in Unix seconds.
     ///
-    /// `account_id` is the raw Stellar strkey (G-key, C-key, or M-key) as it
-    /// would appear in the `sub` claim of a SEP-10 JWT after splitting on `:`.
-    ///
-    /// The implementation is responsible for:
-    /// - Looking up the stored JWT by `account_id`.
-    /// - Checking `jwt.exp > now_unix` (session has not expired).
-    ///
-    /// Returns `false` when no session exists OR when the stored session has
-    /// expired at `now_unix`.
-    ///
-    /// # Security note
-    ///
-    /// The `is_active` check is based on JWT `exp` only; no JWT signature
-    /// verification is performed here (consistent with `Sep10Session::parse`:
-    /// TLS authenticates the server at acquisition time).  The
-    /// trust model is: if the session was acquired from a TLS-authenticated
-    /// server, the `exp` claim is trustworthy.
+    /// The implementation checks the token's `exp` claim against `now_unix`, not
+    /// against the clock, so the session is judged at the evaluation instant. The
+    /// claim is trusted because TLS authenticated the server that issued the token;
+    /// no signature is verified here.
     fn is_active(&self, account_id: &str, now_unix: u64) -> bool;
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Sep45SessionView
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Read-only view of SEP-45 sessions, consumed by the
 /// `sep45_session_active` policy criterion.
@@ -383,17 +250,11 @@ pub trait Sep45SessionView: Send + Sync {
     fn is_active(&self, contract_id: &str, now_unix: u64) -> bool;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// AccountReservesView
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Minimal view of an account's reserve position required by the
-/// minimum-reserve criterion.
+/// Balance and reserve facts of the source account, for the
+/// `minimum_reserve` and `balance_floor` criteria.
 ///
-/// `stellar_agent_network::policy_view` implements this trait directly for
-/// `stellar_agent_network::AccountView` and through `AccountViewAdapter`
-/// (re-exported by `stellar_agent_mcp::policy_adapter`). This local trait
-/// avoids a circular dependency.
+/// A contract has no classic account entry and therefore no such view. The
+/// strict evaluation of either criterion refuses a call without the view.
 pub trait AccountReservesView: Send + Sync {
     /// Returns the part of the native balance the network does not let the
     /// account spend, in stroops: `(2 + subentries + entries it sponsors -
@@ -405,31 +266,27 @@ pub trait AccountReservesView: Send + Sync {
     /// # Errors
     ///
     /// Returns [`AccountReserveLookupError`] when the account answer gives no
-    /// valid reserve or liability. The rule of [`Self::balance_stroops`] for
-    /// `detail` applies.
+    /// valid reserve or liability.
     fn unspendable_native_stroops(
         &self,
         base_reserve_stroops: i64,
     ) -> Result<i128, AccountReserveLookupError>;
 
-    /// Returns the account's current XLM balance in stroops. A view that
-    /// subtracts earlier debits returns a negative amount when they exceed it.
+    /// Returns the account's native balance in stroops, without subtracting
+    /// liabilities. A view that subtracts earlier debits returns a negative
+    /// amount when they exceed it.
     ///
     /// # Errors
     ///
-    /// Returns [`AccountReserveLookupError`] when the balance cannot be
-    /// determined, for example, when the account view has no native balance
-    /// entry, or when the balance string cannot be parsed.
-    ///
-    /// The `detail` field of the error MUST NOT include key material or other
-    /// secret input.
+    /// Returns [`AccountReserveLookupError`] when the view has no native balance
+    /// or cannot parse it.
     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError>;
 
     /// Returns the ledger and time facts of the live account read this view
     /// carries, or `None` when the view records no read.
     ///
-    /// The `balance_floor` criterion refuses without an observation and
-    /// checks its age. Only [`ObservedAccount`] supplies one.
+    /// The `balance_floor` criterion refuses without an observation and checks its
+    /// age. The facts originate in an [`ObservedAccount`].
     fn observation(&self) -> Option<AccountObservation> {
         None
     }
@@ -456,65 +313,21 @@ pub trait AccountReservesView: Send + Sync {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// AccountObservation / ObservedAccount / FloorInput
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// The ledger and time facts of one live account read.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::AccountObservation;
-///
-/// let observation = AccountObservation {
-///     ledger_sequence: 100,
-///     observed_at_ms: 1_700_000_000_000,
-///     close_time_floor_ms: 1_699_999_995_000,
-/// };
-/// assert_eq!(observation.ledger_sequence, 100);
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountObservation {
-    /// The ledger the account read reflects.
+    /// The latest ledger of the answer that carried the account.
     pub ledger_sequence: u32,
-    /// The host time of the read, in unix milliseconds.
+    /// The host time of the read, in Unix milliseconds.
     pub observed_at_ms: u64,
-    /// A lower bound of that ledger's close time, in unix milliseconds.
+    /// A lower bound of that ledger's close time, in Unix milliseconds.
     pub close_time_floor_ms: u64,
 }
 
 /// An account view together with the facts of the live read that produced it.
 ///
-/// [`Self::new`] records a live account read: the network crate's account
-/// fetch constructs it right after the read, from the response and the
-/// readiness report of the same client. No other source of the observation
-/// is valid, because the floor check trusts its ledger and its age.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::{
-///     AccountReserveLookupError, AccountReservesView, ObservedAccount,
-/// };
-///
-/// struct Balance(i64);
-/// impl AccountReservesView for Balance {
-///     fn unspendable_native_stroops(
-///         &self,
-///         base_reserve_stroops: i64,
-///     ) -> Result<i128, AccountReserveLookupError> {
-///         Ok(i128::from(2 * base_reserve_stroops))
-///     }
-///     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
-///         Ok(self.0)
-///     }
-/// }
-///
-/// let observed = ObservedAccount::new(Balance(50), 100, 1_000, 900);
-/// assert_eq!(observed.balance_stroops().unwrap(), 50);
-/// assert_eq!(observed.observation().unwrap().ledger_sequence, 100);
-/// ```
+/// The floor check trusts the ledger and the age recorded here. Construct the
+/// value only from a live account read, right after the read returns.
 #[derive(Debug, Clone)]
 pub struct ObservedAccount<V: AccountReservesView> {
     view: V,
@@ -524,12 +337,9 @@ pub struct ObservedAccount<V: AccountReservesView> {
 }
 
 impl<V: AccountReservesView> ObservedAccount<V> {
-    /// Records a live account read of `view` at `ledger_sequence`, made at
-    /// host time `observed_at_ms`, whose ledger closed no earlier than
+    /// Records a live account read of `view` at `ledger_sequence`, made at host
+    /// time `observed_at_ms`, whose ledger closed no earlier than
     /// `close_time_floor_ms`.
-    ///
-    /// Callers construct it only from a live account read, immediately after
-    /// the read returns.
     #[must_use]
     pub fn new(
         view: V,
@@ -577,12 +387,10 @@ impl<V: AccountReservesView> AccountReservesView for ObservedAccount<V> {
     }
 }
 
-/// The account input of the `balance_floor` criterion: an observed account
-/// and the native reservations that count against it.
+/// The account input of the `balance_floor` criterion: an observed account and
+/// the native reservations that count against it.
 ///
-/// Callers pass it as the `account_view` of an evaluation. It delegates the
-/// reserve, balance, and observation facts to `observed` and supplies
-/// `effective_reservations_stroops` as the reservation sum.
+/// Callers pass it as the `account_view` of an evaluation.
 ///
 /// # Examples
 ///
@@ -644,86 +452,35 @@ impl<V: AccountReservesView> AccountReservesView for FloorInput<'_, V> {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// EvalContext
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Context passed to each [`Criterion::evaluate`] call.
+/// Everything a [`Criterion`] may read about one call.
 ///
-/// `EvalContext` is constructed by [`PolicyEngineV1::evaluate`] for each
-/// matching rule and passed by shared reference to every criterion in that
-/// rule.  It carries everything a criterion needs to make its decision without
-/// additional I/O.
-///
-/// ## Circular-dep note
-///
-/// `account_view` is typed as `Option<&dyn AccountReservesView>` and
-/// `identity_view` as `Option<&dyn AccountIdentityView>` rather than
-/// `Option<&stellar_agent_network::AccountView>` to avoid a circular
-/// dependency between `stellar-agent-core` and `stellar-agent-network`.
-/// Dispatch populates these fields using
-/// `stellar_agent_network::policy_view::AccountViewAdapter` (re-exported by
-/// `stellar_agent_mcp::policy_adapter`) or `AccountView` directly.
-///
-/// ## State-store note
-///
-/// `state_store` holds the in-memory sliding-window state for windowed
-/// criteria. [`PolicyEngineV1`] owns its `PolicyStateStore` directly and
-/// passes a reference here at each call.
-///
-/// ## Profile-name note
-///
-/// `profile_name` is supplied separately from `profile` because
-/// [`crate::profile::schema::Profile`] does not carry a `name` field; the
-/// profile name is the TOML filename and is tracked by the loader, not by the
-/// deserialized struct.  The dispatch site supplies it from the filename
-/// it loaded.
-///
-/// ## Forward-compatibility note
-///
-/// `EvalContext` is `#[non_exhaustive]`.  External crates cannot construct
-/// it with struct-literal syntax; use [`EvalContext::new`] and the builder
-/// methods to supply optional views.  Fields default to `None`; supply them
-/// only when the corresponding criterion is active.
+/// The evaluation of a single call shares one context among the criteria of the
+/// matched rule. A bundle evaluation can build several. [`Self::new`] leaves
+/// every optional view absent; the `with_*` methods supply them for a direct
+/// criterion evaluation.
 #[non_exhaustive]
 pub struct EvalContext<'a> {
     /// The tool being called.
     pub tool: &'a ToolDescriptor,
     /// Raw JSON arguments supplied by the agent.
     pub args: &'a Value,
-    /// The name of the active profile (TOML filename without extension).
+    /// The profile name that keys the recorded spending state.
     ///
-    /// Used by scope resolution when the dispatch site calls
-    /// [`PolicyEngineV1::evaluate`]; the trait method receives the full
-    /// `Profile` struct but the name must be supplied separately because
-    /// `Profile` does not carry a `name` field.
+    /// Supplied separately because [`Profile`] holds no name.
     pub profile_name: &'a str,
     /// The active profile for this call.
     pub profile: &'a Profile,
-    /// Typed value descriptor for this call, DERIVED at the dispatch gate from
-    /// the same authoritative source the tool signs from.
+    /// The value effects of this call, which the value criteria size instead of
+    /// reading `args`.
     ///
-    /// Value criteria (`per_tx_cap`, `per_period_cap`, `minimum_reserve`,
-    /// `counterparty_allowlist`) read the typed [`value::ValueLeg`]s out of
-    /// this field instead of pattern-matching tool names against `args`.
-    /// Defaults to [`value::ValueClass::ReadOnly`] when constructed via
-    /// [`EvalContext::new`]; [`PolicyEngineV1::evaluate`] derives the concrete
-    /// class from `(tool, args)` before running the criteria, and the bundle
-    /// path populates it per inner descriptor.
+    /// They come from the material the tool signs, so a cap applies to what is
+    /// signed. [`EvalContext::new`] sets [`value::ValueClass::ReadOnly`].
     pub value: value::ValueClass,
-    /// Account reserve view, populated when the minimum-reserve criterion
-    /// is configured.  `None` when the criterion is not active or when the
-    /// dispatch site does not have account state available.
-    ///
-    /// Injected via the `account_view` parameter of [`PolicyEngineV1::evaluate`].
+    /// The source account. `None` when the caller did not read it; then
+    /// `minimum_reserve` and `balance_floor` refuse, unless `provisional` is set.
     pub account_view: Option<&'a dyn AccountReservesView>,
-    /// Account identity view, populated when the HOME_DOMAIN counterparty
-    /// criterion is active.  `None` when the criterion is not active or when
-    /// the dispatch site does not have account state available.
-    ///
-    /// Carries `home_domain` and `account_id`; kept separate from
-    /// `AccountReservesView` so every `AccountIdentityView` implementation
-    /// supplies both methods explicitly.
+    /// The account whose `home_domain` is checked. `None` when the caller did not
+    /// read it; then the home-domain checks refuse.
     pub identity_view: Option<&'a dyn AccountIdentityView>,
     /// Pre-evaluated quorum satisfaction state for the `quorum_satisfied`
     /// criterion.
@@ -743,29 +500,11 @@ pub struct EvalContext<'a> {
     /// shipped CLI and MCP paths do not supply one today.
     ///
     pub quorum: Option<&'a dyn QuorumView>,
-    /// Frozen snapshot of the resolved counterparty cache for the
-    /// `home_domain_resolved` criterion.
-    ///
-    /// `None` when the criterion is not active or when the dispatch site does
-    /// not have a resolver handle available.  Supply via
-    /// [`EvalContext::with_counterparty_cache`] when the
-    /// `home_domain_resolved` criterion is configured.
-    ///
-    /// # Circular-dep note
-    ///
-    /// Typed as `Option<&dyn CounterpartyCacheView>` rather than
-    /// `Option<&CounterpartyCacheSnapshot>` to break the circular dependency
-    /// between `stellar-agent-core` and `stellar-agent-network`
-    /// (where `CounterpartyCacheSnapshot` lives and which already depends on
-    /// `stellar-agent-core`). The MCP dispatch site and the CLI `pay` gates
-    /// construct the concrete snapshot, where both crates are in scope.
-    ///
+    /// The resolved home domains. `None` when the caller has no resolver; then the
+    /// home-domain checks refuse an account that sets a domain.
     pub counterparty_cache: Option<&'a dyn CounterpartyCacheView>,
-    /// SEP-10 session view for the `sep10_session_active` criterion.
-    ///
-    /// `None` in the shipped CLI and MCP server; the criterion then ends the
-    /// evaluation with an error and the call is refused. A library user can
-    /// supply a view with [`EvalContext::with_sep10_sessions`].
+    /// The active SEP-10 sessions. `None` in the CLI and the MCP server; then
+    /// `sep10_session_active` refuses.
     pub sep10_sessions: Option<&'a dyn Sep10SessionView>,
     /// SEP-45 session view for the `sep45_session_active` criterion.
     ///
@@ -773,12 +512,11 @@ pub struct EvalContext<'a> {
     /// evaluation with an error and the call is refused. A library user can
     /// supply a view with [`EvalContext::with_sep45_sessions`].
     pub sep45_sessions: Option<&'a dyn Sep45SessionView>,
-    /// Sliding-window state store for per-period cap and rate-limit criteria.
+    /// The recorded spending that windowed criteria read: a private image of the
+    /// persisted window, or the engine's own store.
     ///
-    /// The store that this evaluation reads: a private image of the persisted
-    /// window, or the engine's own store. Per-period cap and rate-limit criteria
-    /// read accumulated state from it; recording new entries at commit time is
-    /// the dispatch site's responsibility.
+    /// Evaluation records nothing. The caller records the call once it is
+    /// authorized or submitted.
     pub state_store: &'a PolicyStateStore,
     /// Bundle view for multicall policy evaluation.
     ///
@@ -790,71 +528,27 @@ pub struct EvalContext<'a> {
     /// overlay sum; rate limits retain the count projection.
     ///
     pub bundle: Option<&'a BundleView<'a>>,
-    /// The BLAKE3 digest of the signed policy's canonical bytes.
+    /// The BLAKE3 digest of the signed policy's canonical bytes, which is the
+    /// epoch of a `total_budget` allocation.
     ///
-    /// The epoch of a `total_budget` allocation. All zeros for an engine built
-    /// outside the verified loader; `total_budget` then refuses rather than
-    /// count against an unidentified epoch.
+    /// All zeros for an engine built outside the verified loader; `total_budget`
+    /// then refuses rather than count against an unidentified policy.
     pub policy_digest: [u8; 32],
-    /// Whether the evaluation defers the account-dependent criteria.
+    /// Whether the evaluation defers the account-dependent criteria:
+    /// `minimum_reserve` and `balance_floor` pass while it is set.
     ///
-    /// Set only by [`crate::policy::PolicyEngine::evaluate_provisional`].
-    /// `minimum_reserve` and `balance_floor` pass while it is set; no other
-    /// criterion reads it.
+    /// Set it only for an evaluation that a strict one follows before signing.
     pub provisional: bool,
     /// The evaluation instant in Unix milliseconds.
     ///
-    /// One evaluation reads time once and every criterion reads this field,
-    /// never the clock, so window queries, session expiry and recorded
-    /// timestamps all agree on a single instant.
+    /// Criteria read this field and never the clock, so window queries, session
+    /// expiry, and recorded timestamps agree on one instant.
     pub now_ms: u64,
 }
 
 impl<'a> EvalContext<'a> {
-    /// Constructs a new [`EvalContext`] for single-tx evaluation.
-    ///
-    /// This is the canonical constructor for external code that needs to build
-    /// an `EvalContext` outside this crate.  Because `EvalContext` is
-    /// `#[non_exhaustive]`, struct-literal construction is only valid within
-    /// `stellar-agent-core` itself.  External crates (e.g. integration tests,
-    /// `stellar-agent-mcp`) MUST use this constructor.
-    ///
-    /// `account_view`, `identity_view`, `quorum`, `counterparty_cache`,
-    /// `sep10_sessions`, `sep45_sessions`, and `bundle` default to `None`.
-    /// `value` defaults to [`value::ValueClass::ReadOnly`], `policy_digest`
-    /// defaults to `[0; 32]`, and `provisional` defaults to `false`. Use the
-    /// `with_*` builder methods on [`EvalContext`] to override these defaults.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[serial_test::serial]
-    /// # fn main() {
-    /// # let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    /// # let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    /// use stellar_agent_core::policy::v1::{EvalContext, PolicyStateStore};
-    /// use stellar_agent_core::policy::{McpToolRegistration, ToolDescriptor};
-    /// use stellar_agent_core::profile::schema::Profile;
-    ///
-    /// let tool = ToolDescriptor::from_registration(&McpToolRegistration {
-    ///     name: "stellar_pay",
-    ///     destructive_hint: true,
-    ///     read_only_hint: false,
-    ///     chain_id_required: true,
-    ///     value_kind: stellar_agent_core::policy::ToolValueKind::ReadOnly,
-    /// });
-    /// let profile = Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build();
-    /// let args = serde_json::Value::Null;
-    /// let store = PolicyStateStore::new();
-    /// let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000);
-    /// assert!(ctx.bundle.is_none());
-    /// assert!(ctx.account_view.is_none());
-    /// assert!(ctx.identity_view.is_none());
-    /// assert!(ctx.quorum.is_none());
-    /// assert!(ctx.counterparty_cache.is_none());
-    /// assert!(ctx.sep45_sessions.is_none());
-    /// # }
-    /// ```
+    /// Constructs a context for a read-only call with no view, an all-zero policy
+    /// digest, and strict evaluation.
     #[must_use]
     pub fn new(
         tool: &'a ToolDescriptor,
@@ -884,52 +578,36 @@ impl<'a> EvalContext<'a> {
         }
     }
 
-    /// Returns `self` with the `policy_digest` field set.
-    ///
-    /// Builder-style; consumes and returns `self`. Supply the digest of the
-    /// signed policy when a `total_budget` criterion is evaluated directly.
+    /// Sets the policy digest, which a `total_budget` evaluation requires.
     #[must_use]
     pub fn with_policy_digest(mut self, policy_digest: [u8; 32]) -> Self {
         self.policy_digest = policy_digest;
         self
     }
 
-    /// Returns `self` with the `provisional` field set.
-    ///
-    /// Builder-style; consumes and returns `self`. A provisional context lets
-    /// `minimum_reserve` and `balance_floor` pass without an account read.
+    /// Sets whether the account-dependent criteria are deferred; see
+    /// [`Self::provisional`].
     #[must_use]
     pub fn with_provisional(mut self, provisional: bool) -> Self {
         self.provisional = provisional;
         self
     }
 
-    /// Returns `self` with the `value` field set.
-    ///
-    /// Builder-style; consumes and returns `self`. Supply the derived
-    /// [`value::ValueClass`] when evaluating a call whose value effect has been
-    /// resolved at the dispatch gate.
+    /// Sets the value effects of the call.
     #[must_use]
     pub fn with_value(mut self, value: value::ValueClass) -> Self {
         self.value = value;
         self
     }
 
-    /// Returns `self` with the `account_view` field set.
-    ///
-    /// Builder-style; consumes and returns `self`.  Supply an
-    /// [`AccountReservesView`] when the minimum-reserve criterion is active.
+    /// Sets the source account.
     #[must_use]
     pub fn with_account_view(mut self, view: &'a dyn AccountReservesView) -> Self {
         self.account_view = Some(view);
         self
     }
 
-    /// Returns `self` with the `identity_view` field set.
-    ///
-    /// Builder-style; consumes and returns `self`.  Supply an
-    /// [`AccountIdentityView`] when the `HOME_DOMAIN` counterparty-allowlist
-    /// criterion is active.
+    /// Sets the account whose `home_domain` is checked.
     #[must_use]
     pub fn with_identity_view(mut self, view: &'a dyn AccountIdentityView) -> Self {
         self.identity_view = Some(view);
@@ -980,94 +658,14 @@ impl<'a> EvalContext<'a> {
         self
     }
 
-    /// Returns `self` with the `counterparty_cache` field set.
-    ///
-    /// Builder-style; consumes and returns `self`.  Supply a
-    /// [`CounterpartyCacheView`] when the `home_domain_resolved` criterion is
-    /// active.
-    ///
-    /// The view is typically a `CounterpartyCacheSnapshot` built from
-    /// `CounterpartyResolver::list_cached().await` at the dispatch site.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[serial_test::serial]
-    /// # fn main() {
-    /// # let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    /// # let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    /// use stellar_agent_core::policy::v1::{
-    ///     CounterpartyCacheView, EvalContext, PolicyStateStore,
-    /// };
-    /// use stellar_agent_core::policy::{McpToolRegistration, ToolDescriptor};
-    /// use stellar_agent_core::profile::schema::Profile;
-    ///
-    /// struct EmptyCache;
-    /// impl CounterpartyCacheView for EmptyCache {
-    ///     fn has_resolved(&self, _home_domain: &str) -> bool { false }
-    /// }
-    ///
-    /// let tool = ToolDescriptor::from_registration(&McpToolRegistration {
-    ///     name: "stellar_pay",
-    ///     destructive_hint: true,
-    ///     read_only_hint: false,
-    ///     chain_id_required: true,
-    ///     value_kind: stellar_agent_core::policy::ToolValueKind::ReadOnly,
-    /// });
-    /// let profile = Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build();
-    /// let args = serde_json::Value::Null;
-    /// let store = PolicyStateStore::new();
-    /// let cache = EmptyCache;
-    /// let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000)
-    ///     .with_counterparty_cache(&cache);
-    /// assert!(ctx.counterparty_cache.is_some());
-    /// # }
-    /// ```
+    /// Sets the resolved home domains.
     #[must_use]
     pub fn with_counterparty_cache(mut self, cache: &'a dyn CounterpartyCacheView) -> Self {
         self.counterparty_cache = Some(cache);
         self
     }
 
-    /// Returns `self` with the `sep10_sessions` field set.
-    ///
-    /// Builder-style; consumes and returns `self`.  Supply a
-    /// [`Sep10SessionView`] when the `sep10_session_active` criterion is active.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[serial_test::serial]
-    /// # fn main() {
-    /// # let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    /// # let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    /// use stellar_agent_core::policy::v1::{
-    ///     Sep10SessionView, EvalContext, PolicyStateStore,
-    /// };
-    /// use stellar_agent_core::policy::{McpToolRegistration, ToolDescriptor};
-    /// use stellar_agent_core::profile::schema::Profile;
-    ///
-    /// struct AlwaysActive;
-    /// impl Sep10SessionView for AlwaysActive {
-    ///     fn is_active(&self, _account_id: &str, _now_unix: u64) -> bool { true }
-    /// }
-    ///
-    /// let tool = ToolDescriptor::from_registration(&McpToolRegistration {
-    ///     name: "stellar_pay",
-    ///     destructive_hint: true,
-    ///     read_only_hint: false,
-    ///     chain_id_required: true,
-    ///     value_kind: stellar_agent_core::policy::ToolValueKind::ReadOnly,
-    /// });
-    /// let profile = Profile::builder_testnet("alice", "acct", "n-svc", "n-acct").build();
-    /// let args = serde_json::Value::Null;
-    /// let store = PolicyStateStore::new();
-    /// let sessions = AlwaysActive;
-    /// let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000)
-    ///     .with_sep10_sessions(&sessions);
-    /// assert!(ctx.sep10_sessions.is_some());
-    /// # }
-    /// ```
+    /// Sets the active SEP-10 sessions.
     #[must_use]
     pub fn with_sep10_sessions(mut self, view: &'a dyn Sep10SessionView) -> Self {
         self.sep10_sessions = Some(view);
@@ -1130,80 +728,36 @@ impl<'a> EvalContext<'a> {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// PolicyEngineV1
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Typed-criteria policy engine.
+/// Evaluates tool calls against one owner-signed policy document.
 ///
-/// Wraps a [`PolicyDocument`] (loaded and signature-verified by
-/// `loader::load_signed_policy`) and evaluates incoming tool calls against the
-/// document's rules using first-match stop-semantics.
+/// Production code gets an engine from
+/// [`verified::load_verified_policy`], which checks the owner signature, the
+/// protected minimum, and the policy pin. The public constructors check
+/// nothing.
 ///
-/// # Profile name
-///
-/// `PolicyEngineV1` is constructed with the `profile_name` (the TOML filename
-/// without extension) at load time.  `PolicyEngine::evaluate` uses it for
-/// scope resolution.  [`crate::profile::schema::Profile`] does not carry a
-/// `name` field; the name is managed by the loader.
-///
-/// # Project ID caching
-///
-/// `STELLAR_AGENT_PROJECT` is read from the environment **once** at engine
-/// construction time and stored in `project_id`.  Reading an env var on every
-/// `evaluate` call is non-deterministic and would make policy evaluation
-/// non-deterministic for a given engine instance.  If the env var changes
-/// after construction the engine will not observe the change; operators must
-/// restart the MCP server to pick up env var changes.
-///
-/// # Thread safety
-///
-/// `PolicyEngineV1` is `Send + Sync`: `PolicyDocument` holds
-/// `Box<dyn Criterion>` (`Send + Sync` on [`Criterion`]), `state_store`
-/// uses interior mutability via `Mutex`, and all other fields are immutable
-/// after construction.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::{PolicyEngineV1, loader::{PolicyDocument, ScopeId}};
-///
-/// let doc = PolicyDocument { version: 1, scope: ScopeId::AllProfiles, rules: vec![], signature: None };
-/// let engine = PolicyEngineV1::new(doc, "alice".into());
-/// ```
-///
+/// The engine reads the `STELLAR_AGENT_PROJECT` environment variable once, at
+/// construction, so one instance decides every call for the same project. A
+/// change takes effect after a restart.
 #[derive(Debug)]
 pub struct PolicyEngineV1 {
     document: PolicyDocument,
-    /// The profile name this engine was loaded for (TOML filename without
-    /// extension).  Used by scope resolution in [`PolicyEngine::evaluate`].
+    /// The name that a document's scope and the recorded spending state use. The
+    /// verified loader takes it from the profile's owner-key entry.
     profile_name: String,
-    /// Project ID cached at construction time from
-    /// `std::env::var("STELLAR_AGENT_PROJECT").ok()`: `None` when unset or
-    /// non-Unicode, `Some("")` when set to the empty string. Read once at
-    /// construction; post-construction changes to the env var are not observed.
-    /// Caching at construction time makes evaluation deterministic for a given
-    /// engine instance.
+    /// `STELLAR_AGENT_PROJECT` at construction: `None` when unset or not Unicode,
+    /// and `Some("")` when empty.
     project_id: Option<String>,
-    /// In-memory sliding-window state store for per-period cap and rate-limit
-    /// criteria.  Owned by the engine and shared by reference into each
-    /// [`EvalContext`] during evaluation.
-    ///
-    /// Use [`PolicyEngineV1::new_with_store`] to inject an externally-constructed
-    /// store when sharing state across engine instances.  The default constructor
-    /// allocates a fresh per-engine store.
+    /// The engine's own spending state. [`PolicyEngine::evaluate_in_snapshot`]
+    /// reads the snapshot's state instead.
     state_store: PolicyStateStore,
-    /// The BLAKE3 digest of the signed policy's canonical bytes, the epoch of
-    /// its `total_budget` allocations.
-    ///
-    /// Set by the verified loader through `new_verified`; all zeros for an
-    /// engine built with [`PolicyEngineV1::new`] or
-    /// [`PolicyEngineV1::new_with_store`].
     policy_digest: [u8; 32],
 }
 
 impl PolicyEngineV1 {
-    /// Whether a rule explicitly names `tool` or matches all tools.
+    /// Returns whether a rule names `tool` or every tool.
+    ///
+    /// The answer ignores the document's scope and the rule's chain and decision,
+    /// so it does not mean that a call is allowed.
     #[must_use]
     pub fn has_rule_for_tool(&self, tool: &str) -> bool {
         self.document
@@ -1212,55 +766,19 @@ impl PolicyEngineV1 {
             .any(|rule| rule.r#match.tool == "*" || rule.r#match.tool == tool)
     }
 
-    /// Constructs a `PolicyEngineV1` from a verified [`PolicyDocument`] and
-    /// the owning profile name.
+    /// Constructs an engine with an empty spending state.
     ///
-    /// The document MUST already have its owner signature verified by
-    /// `loader::load_signed_policy`.  Callers that construct a `PolicyEngineV1`
-    /// from an unverified document bypass the signature check.
-    ///
-    /// `profile_name` is the TOML filename without extension (e.g. `"alice"`).
-    ///
-    /// `STELLAR_AGENT_PROJECT` is read from the environment once at this call
-    /// site and cached in `self.project_id`.  Changes to the env var after
-    /// construction are not observed.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::{PolicyEngineV1, loader::{PolicyDocument, ScopeId}};
-    ///
-    /// let doc = PolicyDocument { version: 1, scope: ScopeId::AllProfiles, rules: vec![], signature: None };
-    /// let engine = PolicyEngineV1::new(doc, "alice".into());
-    /// ```
+    /// The caller must have verified the owner signature of `document`: this
+    /// constructor does not, and an unverified document can allow anything.
     #[must_use]
     pub fn new(document: PolicyDocument, profile_name: String) -> Self {
         Self::new_with_store(document, profile_name, PolicyStateStore::new())
     }
 
-    /// Constructs a `PolicyEngineV1` with an externally-supplied
-    /// [`PolicyStateStore`].
+    /// Constructs an engine over a spending state the caller has loaded.
     ///
-    /// Use this constructor when a single `PolicyStateStore` must be shared
-    /// across multiple engine instances (e.g. one engine per profile sharing
-    /// the same process-lifetime state).
-    ///
-    /// The document MUST already have its owner signature verified before
-    /// calling this constructor.
-    ///
-    /// `STELLAR_AGENT_PROJECT` is read from the environment once at this call
-    /// site and cached in `self.project_id`.  Changes to the env var after
-    /// construction are not observed.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::{PolicyEngineV1, PolicyStateStore, loader::{PolicyDocument, ScopeId}};
-    ///
-    /// let store = PolicyStateStore::new();
-    /// let doc = PolicyDocument { version: 1, scope: ScopeId::AllProfiles, rules: vec![], signature: None };
-    /// let engine = PolicyEngineV1::new_with_store(doc, "alice".into(), store);
-    /// ```
+    /// The caller must have verified the owner signature of `document`, as for
+    /// [`Self::new`].
     #[must_use]
     pub fn new_with_store(
         document: PolicyDocument,
@@ -1277,12 +795,11 @@ impl PolicyEngineV1 {
         }
     }
 
-    /// Constructs the engine of a verified policy, recording the digest of
-    /// `canonical_bytes`, the bytes its owner signature covers.
+    /// Constructs the engine of a verified policy.
     ///
-    /// The digest is the one [`crate::protected::verified_policy::VerifiedPolicy::digest`]
-    /// reports, so `total_budget` counts against the policy the loader
-    /// verified.
+    /// `canonical_bytes` are the bytes the owner signature covers. Their digest
+    /// equals [`crate::protected::verified_policy::VerifiedPolicy::digest`], so
+    /// `total_budget` counts against the policy the loader verified.
     pub(crate) fn new_verified(
         document: PolicyDocument,
         profile_name: String,
@@ -1311,52 +828,13 @@ impl PolicyEngineV1 {
         self.policy_digest
     }
 
-    /// Returns all rules from `self.document` when the document scope matches
-    /// `(profile_name, project_id)`; otherwise returns an empty `Vec`.
-    ///
-    /// Each `PolicyEngineV1` wraps exactly one [`PolicyDocument`] with exactly
-    /// one [`ScopeId`].  When the document's scope matches the given profile
-    /// and project, all rules in the document are candidates for first-match
-    /// stop evaluation.  When the scope does not match, no rules are returned
-    /// (the document is not applicable to this call context).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::{
-    ///     PolicyEngineV1,
-    ///     loader::{PolicyDocument, PolicyRule, RuleMatch, ScopeId},
-    /// };
-    /// use stellar_agent_core::policy::Decision;
-    ///
-    /// let doc = PolicyDocument {
-    ///     version: 1,
-    ///     scope: ScopeId::AllProfiles,
-    ///     rules: vec![
-    ///         PolicyRule {
-    ///             r#match: RuleMatch { tool: "*".into(), chain: "*".into() },
-    ///             criteria: vec![],
-    ///             decision: Decision::Allow,
-    ///             allow_opaque_signing: false,
-    ///         },
-    ///     ],
-    ///     signature: None,
-    /// };
-    /// let engine = PolicyEngineV1::new(doc, "alice".into());
-    /// // AllProfiles scope matches any profile.
-    /// let rules = engine.matching_rules("alice", None);
-    /// assert_eq!(rules.len(), 1);
-    ///
-    /// let rules_bob = engine.matching_rules("bob", None);
-    /// assert!(!rules_bob.is_empty());
-    /// ```
+    /// Returns the document's rules when its scope covers the profile and project,
+    /// and no rule otherwise.
     pub fn matching_rules<'a>(
         &'a self,
         profile_name: &str,
         project_id: Option<&str>,
     ) -> Vec<&'a PolicyRule> {
-        // Single-document semantics: the document's scope either matches the
-        // (profile, project) pair for all rules, or it does not match at all.
         if self.document.scope.matches(profile_name, project_id) {
             self.document.rules.iter().collect()
         } else {
@@ -1364,21 +842,19 @@ impl PolicyEngineV1 {
         }
     }
 
-    /// The rules selected by admission, using the profile and project cached
-    /// when this engine was constructed.
+    /// Returns the rules that apply to the profile and project of this engine.
     #[must_use]
     pub fn effective_rules(&self) -> Vec<&PolicyRule> {
         self.matching_rules(&self.profile_name, self.project_id.as_deref())
     }
 
-    /// Returns the first effective rule matching `tool`, in document order.
     fn first_matching_rule(&self, tool: &ToolDescriptor) -> Option<&PolicyRule> {
         self.effective_rules()
             .into_iter()
             .find(|rule| rule.matches_tool(tool))
     }
 
-    /// Delegates to [`PolicyEngineV1::matching_rules`].
+    /// Same as [`PolicyEngineV1::matching_rules`].
     #[inline]
     pub fn resolve_scope<'a>(
         &'a self,
@@ -1419,36 +895,6 @@ impl PolicyEngine for PolicyEngineV1 {
         )
     }
 
-    /// Evaluates whether the given tool call is permitted under the active profile.
-    ///
-    /// Uses first-match stop-semantics over the rules in the scope resolved
-    /// for `self.profile_name` (set at construction time).  If no rule
-    /// matches, returns `Ok(Decision::Deny(DenyReason::NoMatchingRule))`
-    /// (default-deny).
-    ///
-    /// `STELLAR_AGENT_PROJECT` env var (when set) narrows scope resolution to
-    /// the named project within the profile.
-    ///
-    /// `account_view` is injected when the minimum-reserve criterion is
-    /// configured; pass `None` when the criterion is not active.
-    ///
-    /// `identity_view` is injected when the HOME_DOMAIN counterparty criterion
-    /// is active; pass `None` when the criterion is not active.
-    ///
-    /// `counterparty_cache` is injected when the `home_domain_resolved`
-    /// criterion is active; pass `None` when the criterion is not active or
-    /// when no resolver handle is available at the dispatch site.
-    ///
-    /// `sep10_sessions` and `sep45_sessions` supply session views for
-    /// `sep10_session_active` and `sep45_session_active`. `now_ms` is the
-    /// single evaluation instant in Unix milliseconds.
-    ///
-    /// # Errors
-    ///
-    /// Propagates any [`PolicyError`] returned by a criterion's evaluation,
-    /// such as [`PolicyError::CriterionEvaluationFailed`],
-    /// [`PolicyError::AccountingInvalid`], or
-    /// [`PolicyError::AccountingOverflow`].
     fn evaluate(
         &self,
         tool: &ToolDescriptor,
@@ -1487,11 +933,8 @@ impl PolicyEngine for PolicyEngineV1 {
         sep45_sessions: Option<&dyn Sep45SessionView>,
         now_ms: u64,
     ) -> Result<crate::policy::Evaluation, PolicyError> {
-        // Derive the typed value descriptor from the same (tool, args) the
-        // criteria gate on. Two-phase classic tools carry the resolved keys in
-        // `args` (authoritative_args on the commit path); OpaqueSign tools derive
-        // Opaque; everything else derives ReadOnly. Single-shot Soroban tools
-        // supply their resolved effects via `evaluate_with_value_full` instead.
+        // The commit step of a two-step tool passes arguments bound to the signed
+        // envelope, so the effects derived here are those of the signed operation.
         let value = value::derive_value_class(&tool.name, args);
         self.evaluate_inner(
             tool,
@@ -1550,9 +993,6 @@ impl PolicyEngine for PolicyEngineV1 {
         sep45_sessions: Option<&dyn Sep45SessionView>,
         now_ms: u64,
     ) -> Result<crate::policy::Evaluation, PolicyError> {
-        // The dispatch site resolved the value from the SAME decoded requirements
-        // it signs (the single-decode invariant); use it as-is and echo it back
-        // for allowed and approval-required calls so recording uses the gate sizing.
         self.evaluate_inner(
             tool,
             args,
@@ -1569,10 +1009,6 @@ impl PolicyEngine for PolicyEngineV1 {
         )
     }
 
-    /// Evaluates with `minimum_reserve` and `balance_floor` deferred: both pass
-    /// without an account read, and every other criterion decides as in
-    /// [`PolicyEngine::evaluate_with_value_full`], escalations included. The
-    /// result is marked provisional.
     fn evaluate_provisional(
         &self,
         tool: &ToolDescriptor,
@@ -1602,8 +1038,6 @@ impl PolicyEngine for PolicyEngineV1 {
         )
     }
 
-    /// Delegates to the inherent [`PolicyEngineV1::record_confirmed`]; see
-    /// that method's documentation for the recording semantics.
     fn record_confirmed(
         &self,
         tool: &ToolDescriptor,
@@ -1673,9 +1107,9 @@ impl PolicyEngine for PolicyEngineV1 {
     }
 }
 
-/// Applies a rule's `allow_opaque_signing` exemption to `value`: an opaque
-/// value becomes [`ValueClass::ReadOnly`] when `allow_opaque_signing` is set;
-/// every other input is returned unchanged.
+/// Turns an opaque value into a read-only one for a rule with
+/// `allow_opaque_signing`, so that a value that cannot be sized does not deny
+/// the call.
 fn effective_value_class(value: ValueClass, allow_opaque_signing: bool) -> ValueClass {
     if allow_opaque_signing && matches!(value, ValueClass::Opaque(_)) {
         ValueClass::ReadOnly
@@ -1684,9 +1118,8 @@ fn effective_value_class(value: ValueClass, allow_opaque_signing: bool) -> Value
     }
 }
 
-/// Combines a rule's configured decision with the first criterion escalation:
-/// an `Allow` rule adopts the escalation, while `Deny` and `RequireApproval`
-/// keep their configured decision.
+/// Combines a rule's decision with a criterion's escalation: only an `allow`
+/// rule adopts it, so a criterion never weakens a `deny` rule.
 fn resolve_rule_decision(
     rule_decision: &Decision,
     escalation: Option<crate::policy::ApprovalRequest>,
@@ -1697,9 +1130,8 @@ fn resolve_rule_decision(
     }
 }
 
-/// Carries the resolved value effects for calls that may proceed after any
-/// required approval, with the recipient class the evaluation assigned.
-/// Denials and calls without sized value carry no effects.
+/// Returns the sized effects of a permitted call, tagged with the recipient
+/// class its evaluation assigned. A denial carries none.
 fn value_effects_on_permitted_decision(
     decision: &Decision,
     value: &value::ValueClass,
@@ -1715,8 +1147,6 @@ fn value_effects_on_permitted_decision(
 
 /// Returns the strictest recipient class the counterparty criteria of `rule`
 /// assign to the call, or `None` when no counterparty criterion classifies it.
-///
-/// The criteria are found by type, as the loader finds them.
 fn strictest_recipient_class(
     rule: &PolicyRule,
     ctx: &EvalContext<'_>,
@@ -1734,9 +1164,7 @@ fn strictest_recipient_class(
 }
 
 /// Samples the policy instant for an entry point that receives none, so the
-/// whole operation observes that one sample. A failure is a criterion
-/// evaluation failure naming the operation, since no criterion can run
-/// without an instant.
+/// whole operation uses one sample.
 fn sample_policy_instant(operation: &str) -> Result<u64, PolicyError> {
     crate::policy::policy_now_ms().map_err(|error| PolicyError::CriterionEvaluationFailed {
         detail: format!("{operation}: {error}"),
@@ -1744,12 +1172,11 @@ fn sample_policy_instant(operation: &str) -> Result<u64, PolicyError> {
 }
 
 impl PolicyEngineV1 {
-    /// Checks value-class population invariants via `debug_assert!`: a
-    /// `MovesValue` tool must carry `ValueClass::Value`, and an `OpaqueSign`
-    /// tool must carry `ValueClass::Opaque`. Without debug assertions,
-    /// [`value::classify_value`] still denies `ValueClass::ReadOnly` for a
-    /// single-call `MovesValue` tool, but does not deny `ValueClass::ReadOnly`
-    /// for an `OpaqueSign` tool.
+    /// Catches, in debug builds, a dispatch site that evaluates a value-moving or
+    /// opaque-signing tool without its value class.
+    ///
+    /// In a release build the value criteria still deny a value-moving call
+    /// classified as read-only. They do not deny an opaque-signing one.
     fn assert_value_kind_populated(&self, tool: &ToolDescriptor, value: &value::ValueClass) {
         debug_assert!(
             tool.value_kind != crate::policy::ToolValueKind::MovesValue
@@ -1765,18 +1192,10 @@ impl PolicyEngineV1 {
         );
     }
 
-    /// Shared single-tx evaluation core used by [`PolicyEngine::evaluate_in_snapshot`],
-    /// [`PolicyEngine::evaluate_full`], [`PolicyEngine::evaluate_with_value_full`],
-    /// and [`PolicyEngine::evaluate_provisional`]. Honours the per-rule
-    /// `allow_opaque_signing` exemption by treating an opaque value as read-only
-    /// for a rule that opted in.
+    /// Evaluates one call against the first rule that matches it.
     ///
-    /// Returns an [`crate::policy::Evaluation`] carrying the decision; for a
-    /// permitted decision with value effects, those effects tagged with the
-    /// strictest recipient class of the matched rule's counterparty criteria;
-    /// the `provisional` flag; and the zero-based document position of the
-    /// matching rule (`None` for default-deny). `provisional` defers the
-    /// account-dependent criteria.
+    /// Every single-call evaluation of this engine ends here, so the rule order
+    /// and the opaque-signing exemption cannot differ between entry points.
     #[allow(clippy::too_many_arguments)]
     fn evaluate_inner(
         &self,
@@ -1804,16 +1223,11 @@ impl PolicyEngineV1 {
         };
         let rules = self.effective_rules();
 
-        // First-match stop-semantics. The ordinal is taken before the tool
-        // filter so it names the rule's position in the document.
         for (ordinal, rule) in rules.into_iter().enumerate() {
             if !rule.matches_tool(tool) {
                 continue;
             }
 
-            // Opaque-signing exemption: a rule that opted in downgrades an
-            // opaque value to read-only so value criteria treat it as
-            // not-applicable and the rule's own decision governs.
             let effective_value = effective_value_class(value.clone(), rule.allow_opaque_signing);
 
             let ctx = EvalContext {
@@ -1837,6 +1251,7 @@ impl PolicyEngineV1 {
                 now_ms,
             };
 
+            // An `allow` rule adopts at most the first escalation's request.
             let mut escalation = None;
             for criterion in &rule.criteria {
                 match criterion.evaluate_decision(&ctx)? {
@@ -1859,7 +1274,6 @@ impl PolicyEngineV1 {
             return Ok(finish(decision, class, Some(ordinal)));
         }
 
-        // No matching rule: default-deny.
         Ok(finish(
             Decision::Deny(DenyReason::NoMatchingRule),
             None,
@@ -1873,43 +1287,28 @@ impl PolicyEngineV1 {
         &self.profile_name
     }
 
-    /// Returns the engine's in-memory sliding-window state store.
+    /// Returns the spending state that [`PolicyEngine::evaluate_full`] reads.
     ///
-    /// Callers use this to hydrate the store from a persisted window-state
-    /// file before evaluation, or to inspect the entries a confirmed
-    /// [`Self::record_confirmed`] / [`Self::record_confirmed_bundle`] call
-    /// appended so they can be persisted to disk.
+    /// The caller loads the persisted window into it before an evaluation.
     #[must_use]
     pub fn state_store(&self) -> &PolicyStateStore {
         &self.state_store
     }
 
-    /// Records a CONFIRMED single-tx call's contribution into the shared
-    /// window-state store, for the SAME rule and criteria `Self::evaluate_inner`
-    /// resolved when the call was originally gated (recording side of the
-    /// single-derivation invariant).
+    /// Adds a confirmed call to the engine's spending state and returns the added
+    /// entries for the caller to persist.
     ///
-    /// `value` MUST be the SAME [`value::ValueClass`] the original gate
-    /// evaluated (the `value_action_pending` audit row's `ValueEffects`
-    /// wrapped back into a `ValueClass::Value`, or `ValueClass::ReadOnly` for
-    /// a call that carries no resolved value effects); never re-derived.
-    ///
-    /// Mutates `self.state_store` in place (via each criterion's
-    /// `record_confirmed`, which appends through `&PolicyStateStore`'s
-    /// interior mutability) and returns every
-    /// [`criteria::state_store::WindowEntry`] appended for the caller to
-    /// persist to the on-disk window-state store.
-    ///
-    /// Recording is best-effort at the RULE level: only the rule that would
-    /// match `tool` is consulted (mirroring `evaluate_inner`'s first-match
-    /// semantics), so a call whose rule carries no stateful criterion appends
-    /// nothing and returns an empty vector.
+    /// Only the first rule that matches `tool` records, because it governed the
+    /// decision. `value` must carry the effects the evaluation returned in
+    /// [`crate::policy::Evaluation::value_effects`]. Effects derived again lack
+    /// the recipient class, without which an unlisted budget cannot be sized. A
+    /// rule without a windowed criterion records nothing.
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] if the policy clock
-    /// cannot be sampled or any criterion's `record_confirmed` fails
-    /// (state-store lock poisoning).
+    /// cannot be read, and the error of a criterion that cannot record the call.
+    /// Entries of earlier criteria then stay in the engine's spending state.
     pub fn record_confirmed(
         &self,
         tool: &ToolDescriptor,
@@ -1920,8 +1319,6 @@ impl PolicyEngineV1 {
         self.record_confirmed_at(tool, profile, value, now_ms)
     }
 
-    /// Records a confirmed call at the supplied instant; every criterion of the
-    /// matched rule stamps its entries with `now_ms`.
     fn record_confirmed_at(
         &self,
         tool: &ToolDescriptor,
@@ -1934,10 +1331,12 @@ impl PolicyEngineV1 {
         })
     }
 
-    /// Sizes the first matching rule's holds without changing its state store.
+    /// Returns the entries [`Self::record_confirmed`] would add at `now_ms` for
+    /// the same `value`, without adding them.
     ///
     /// # Errors
-    /// Returns the criterion's sizing error.
+    ///
+    /// Returns the error of a criterion that cannot size the call.
     pub fn size_window_entries(
         &self,
         tool: &ToolDescriptor,
@@ -1972,8 +1371,9 @@ impl PolicyEngineV1 {
     ) -> Result<Option<DenyReason>, PolicyError> {
         let effective = self.effective_unvalued(tool, reason);
         if matches!(effective, ValueClass::Opaque(_)) {
-            // Count admission uses the durable store under its lock.
-            // The value refusal walk cannot prune the engine's live entries.
+            // Only the refusal to size matters here: count limits are admitted against
+            // the durable store under its lock. The empty store keeps this walk from
+            // pruning the engine's live entries.
             let refusal_store = PolicyStateStore::new();
             let mut ctx = EvalContext::new(
                 tool,
@@ -2098,9 +1498,8 @@ impl PolicyEngineV1 {
     /// # Errors
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] if the policy clock
-    /// cannot be sampled or any criterion's `evaluate` call returns an error
-    /// (e.g. i128 overflow in `bundle_aggregate_cap`).
-    ///
+    /// cannot be sampled. An error of a criterion is returned unchanged,
+    /// accounting errors included.
     pub fn evaluate_bundle(
         &self,
         tool: &ToolDescriptor,
@@ -2136,7 +1535,6 @@ impl PolicyEngineV1 {
             ));
         }
 
-        // First-match stop-semantics: find the first rule that matches the tool.
         let Some(rule) = self.first_matching_rule(tool) else {
             return Ok(Decision::Deny(DenyReason::NoMatchingRule));
         };
@@ -2153,7 +1551,6 @@ impl PolicyEngineV1 {
             return Ok(Decision::Deny(deny));
         }
 
-        // Build a mutable overlay for accumulating per-inner state.
         let mut overlay = BundleStateOverlay::default();
 
         // Phase 1: per-inner evaluation of non-bundle-level criteria.
@@ -2312,10 +1709,10 @@ impl PolicyEngineV1 {
     /// Iterates every criterion of the matching rule (both bundle-level and
     /// per-inner) and calls [`Criterion::record_confirmed`] with a bundle-scoped
     /// [`EvalContext`]; per-inner criteria such as `PerPeriodCapCriterion` see
-    /// `ctx.value = ValueClass::ReadOnly` on the bundle path and no-op
-    /// (matching `evaluate`'s NotApplicable classification for a bundle tool),
-    /// while `BundlePerPeriodCapCriterion` / `BundleRateLimitCriterion` record
-    /// once per matching inner.
+    /// `ctx.value = ValueClass::ReadOnly` in this recording context and record
+    /// nothing, although [`Self::evaluate_bundle`] checks each transfer against
+    /// them, while `BundlePerPeriodCapCriterion` / `BundleRateLimitCriterion`
+    /// record once per matching inner.
     ///
     /// A criterion whose [`Criterion::records_bundle_inners`] is true
     /// (`total_budget`, and `counterparty_allowlist` with an unlisted budget)
@@ -2331,9 +1728,11 @@ impl PolicyEngineV1 {
     /// # Errors
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] if the policy clock
-    /// cannot be sampled, if any criterion's `record_confirmed` fails, or if a
-    /// criterion that records each inner meets an inner that is not a
-    /// recognized transfer.
+    /// cannot be sampled, or if a criterion that records each inner meets an
+    /// inner that is not a recognized transfer. An error of a criterion is
+    /// returned unchanged, accounting errors included. Entries recorded before
+    /// the failure stay in memory, so the caller reloads the state before it
+    /// tries again.
     pub fn record_confirmed_bundle(
         &self,
         tool: &ToolDescriptor,
@@ -2443,10 +1842,6 @@ impl PolicyEngineV1 {
         )?))
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

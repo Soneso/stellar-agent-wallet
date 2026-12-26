@@ -1,8 +1,7 @@
 //! Destination-specific memo requirements.
 //!
-//! [`MemoBindingCriterion`] requires a payment to a bound destination to carry
-//! a memo of the bound kind and value, as an exchange deposit address requires
-//! its customer memo:
+//! An exchange credits a deposit by its memo, so a payment without the
+//! customer's memo is lost to the sender:
 //!
 //! ```toml
 //! { kind = "memo_binding", bindings = [
@@ -11,19 +10,8 @@
 //! ] }
 //! ```
 //!
-//! A criterion carries 1 to 64 bindings with distinct G-strkey destinations.
-//! `kind` is `text`, `id`, `hash`, `return`, or `any`. `value` is required for
-//! every kind except `any`, which refuses it. A text value is UTF-8 of at most
-//! 28 bytes, and an id value a `u64` decimal without sign or leading zero. A
-//! hash or return value is 64 lowercase hex digits. `any` accepts every memo
-//! except none.
-//!
-//! A debit leg to a bound destination, or to a muxed address whose base
-//! account is bound, needs the bound memo; the memo fact is
-//! [`crate::policy::v1::ValueEffects::memo`]. An absent fact and
-//! [`ClassicMemo::None`] both refuse with
-//! [`DenyReason::MemoBindingMismatch`], which names the required kind only.
-//! Unbound and contract destinations pass.
+//! The loader accepts 1 to [`MAX_MEMO_BINDINGS`] bindings with distinct
+//! destinations.
 
 use stellar_strkey::ed25519::PublicKey;
 
@@ -38,7 +26,8 @@ use crate::policy::{DenyReason, PolicyError};
 /// The most bindings one criterion accepts.
 pub const MAX_MEMO_BINDINGS: usize = 64;
 
-/// The most bytes a text memo carries.
+/// The most bytes a text memo carries (`MEMO_TEXT` is `string<28>` in the
+/// Stellar XDR).
 pub const MAX_TEXT_MEMO_BYTES: usize = 28;
 
 /// The memo a bound destination requires.
@@ -60,10 +49,15 @@ pub enum MemoRequirement {
 impl MemoRequirement {
     /// Parses a binding's `kind` and optional `value`.
     ///
+    /// `any` takes no value and every other kind requires one. A text value is
+    /// UTF-8 of at most [`MAX_TEXT_MEMO_BYTES`] bytes. An id is a `u64` decimal
+    /// without sign or leading zero, and a hash or return value is 64 lowercase
+    /// hex digits.
+    ///
     /// # Errors
     ///
-    /// Returns a non-secret description of the first violated rule. The value
-    /// itself never appears in it.
+    /// Returns a description of the first violated rule. It never contains the
+    /// value.
     ///
     /// # Examples
     ///
@@ -105,8 +99,8 @@ impl MemoRequirement {
         }
     }
 
-    /// Whether `memo` meets the requirement. The kind and the value must both
-    /// match; `any` admits every memo except none.
+    /// Whether `memo` has the required kind and value. `any` admits every memo
+    /// except none.
     #[must_use]
     pub fn is_met_by(&self, memo: &ClassicMemo) -> bool {
         match (self, memo) {
@@ -121,7 +115,8 @@ impl MemoRequirement {
     }
 }
 
-/// Parses a `u64` decimal without sign or leading zero.
+/// Parses a `u64` decimal without sign or leading zero, so one id has one
+/// spelling in the signed policy.
 fn parse_memo_id(id: &str) -> Result<u64, &'static str> {
     let canonical = !id.is_empty()
         && id.bytes().all(|b| b.is_ascii_digit())
@@ -152,8 +147,8 @@ impl MemoBinding {
     ///
     /// # Errors
     ///
-    /// Returns a non-secret description when `destination` is not a G-strkey;
-    /// every other form is refused.
+    /// Returns a description without the value when `destination` is not a
+    /// G-strkey.
     pub fn new(destination: &str, requirement: MemoRequirement) -> Result<Self, &'static str> {
         PublicKey::from_string(destination)
             .map_err(|_| "`destination` must be a G-strkey; every other form is refused")?;
@@ -178,29 +173,16 @@ impl MemoBinding {
 
 /// Requires the bound memo on every debit leg to a bound destination.
 ///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-/// use stellar_agent_core::policy::v1::criteria::memo_binding::{
-///     MemoBinding, MemoBindingCriterion, MemoRequirement,
-/// };
-///
-/// let binding = MemoBinding::new(
-///     "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
-///     MemoRequirement::Id(7),
-/// )
-/// .unwrap();
-/// let criterion = MemoBindingCriterion::new(vec![binding]);
-/// assert_eq!(criterion.kind(), "memo_binding");
-/// ```
+/// A muxed account (M) is bound through its base account. An account without a
+/// binding and a contract address (C or W) pass.
 #[derive(Debug, Clone)]
 pub struct MemoBindingCriterion {
     bindings: Vec<MemoBinding>,
 }
 
 impl MemoBindingCriterion {
-    /// Constructs the criterion from validated bindings.
+    /// Constructs the criterion. It does not check the number of bindings or
+    /// that their destinations differ; the policy loader does.
     #[must_use]
     pub fn new(bindings: Vec<MemoBinding>) -> Self {
         Self { bindings }
@@ -219,7 +201,8 @@ impl Criterion for MemoBindingCriterion {
     }
 
     /// Refuses with [`DenyReason::MemoBindingMismatch`] when a debit leg to a
-    /// bound destination lacks the bound memo.
+    /// bound destination lacks the bound memo. The denial names the required
+    /// kind only.
     ///
     /// # Errors
     ///
@@ -245,7 +228,7 @@ impl Criterion for MemoBindingCriterion {
             })?;
             let base = match destination_form(destination) {
                 Some((CounterpartyKind::GAccount, base)) => base,
-                // A contract address, C or W, names no bound G account.
+                // A binding names a G account, so no contract address has one.
                 Some(_) => continue,
                 None => {
                     return Err(PolicyError::CriterionEvaluationFailed {

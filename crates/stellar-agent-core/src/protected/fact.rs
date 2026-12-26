@@ -1,27 +1,24 @@
-//! The fact digests of the mainnet proofs.
+//! The fact digests of the proofs behind a protected authorization.
 //!
-//! Every proof a mainnet authorization binds (the endpoint identity, the
-//! enrolled signer, the verified policy, the enablement record, the
-//! cross-check witness, the window reservation, the approval witness, and the
-//! audit readiness) reports one SHA-256 fact digest. The authorization's
-//! aggregate bindings digest is computed over these, so the layout of each is
-//! frozen.
+//! Each proof reports one SHA-256 digest of its facts, and the authorization's
+//! bindings digest covers these. A stored authorization records the bindings
+//! digest, so the layout and the labels must not change.
 //!
 //! # Layout
 //!
 //! A fact digest is SHA-256 over the proof's label, then its fields in the
 //! order the proof's `fact_digest` documents:
 //!
-//! - a fixed-width integer as its big-endian bytes;
+//! - a fixed-width integer as its big-endian bytes (`u32be`, `u64be`, `i64be`);
 //! - a fixed-length byte array as its raw bytes;
-//! - a variable-length byte string as `u32be(len) || bytes`;
+//! - a variable-length byte string as `u32be(len) || bytes`, written `lp`;
 //! - an enum as its one-byte tag;
 //! - an optional value as `0x00` when absent, or `0x01` followed by the value;
 //! - a threshold table as `u32be(count)` followed, in ascending key order, by
 //!   `u32be(len(key)) || key || i128be(value)` per entry.
 //!
-//! Labels are ASCII and carry no length prefix or terminator; each names one
-//! proof and a version, so no two proofs' digests collide.
+//! A label has no length prefix. It names one proof and a version, and so
+//! separates the digests of two proofs with equal fields.
 
 use std::collections::BTreeMap;
 
@@ -44,7 +41,7 @@ pub const FACT_LABEL_APPROVAL: &[u8] = b"stellar-agent-authz-fact:approval:v1";
 /// Label of the audit readiness's fact digest.
 pub const FACT_LABEL_AUDIT: &[u8] = b"stellar-agent-authz-fact:audit:v1";
 
-/// An incremental fact digest in the layout the module documents.
+/// Builds a fact digest in the layout of this module.
 ///
 /// # Examples
 ///
@@ -69,15 +66,19 @@ impl FactDigest {
         Self { hasher }
     }
 
-    /// Appends a fixed-length byte array as its raw bytes.
+    /// Appends a byte array as its raw bytes.
+    ///
+    /// The caller passes a field whose length never varies, because no length
+    /// is written. A field of varying length goes through [`Self::bytes`].
     pub fn fixed(&mut self, bytes: &[u8]) -> &mut Self {
         self.hasher.update(bytes);
         self
     }
 
-    /// Appends a variable-length byte string with its `u32` big-endian length.
+    /// Appends a byte string of any length behind that length.
     ///
-    /// A length beyond `u32::MAX` saturates; no proof field approaches it.
+    /// A length above `u32::MAX` is written as `u32::MAX`; no proof has such a
+    /// field.
     pub fn bytes(&mut self, bytes: &[u8]) -> &mut Self {
         let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
         self.hasher.update(len.to_be_bytes());
@@ -91,7 +92,8 @@ impl FactDigest {
         self
     }
 
-    /// Appends the presence byte of an optional value: `0x01` when present.
+    /// Appends the presence byte of an optional value. After `true` the caller
+    /// appends the value.
     pub fn present(&mut self, present: bool) -> &mut Self {
         self.hasher.update([u8::from(present)]);
         self
@@ -133,8 +135,7 @@ impl FactDigest {
         self
     }
 
-    /// Appends an optional threshold table: the presence byte, then
-    /// `u32be(count)` and each entry in ascending key order.
+    /// Appends an optional threshold table: the presence byte, then the table.
     pub fn thresholds(&mut self, table: Option<&BTreeMap<String, i128>>) -> &mut Self {
         self.present(table.is_some());
         if let Some(table) = table {

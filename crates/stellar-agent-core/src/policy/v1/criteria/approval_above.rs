@@ -13,10 +13,11 @@ use crate::policy::v1::criteria::per_tx_cap::{AssetDebitSum, checked_asset_debit
 use crate::policy::v1::loader::DEFAULT_APPROVAL_TTL_SECONDS;
 use crate::policy::{ApprovalRequest, Decision, DenyReason, PolicyError};
 
-/// Requests approval when a call exceeds the configured asset threshold.
+/// Requests approval when a call debits more of one asset than the threshold.
 ///
-/// Amount extraction and fail-closed value checks are shared with
-/// [`super::PerTxCapCriterion`]. An amount equal to the threshold passes.
+/// An amount equal to the threshold passes. A debit total that does not fit
+/// `i128` also asks for approval, where [`super::PerTxCapCriterion`] denies.
+/// Both share the amount extraction and its other refusals.
 #[derive(Debug, Clone)]
 pub struct ApprovalAboveCriterion {
     pub(in crate::policy::v1) asset: String,
@@ -24,12 +25,13 @@ pub struct ApprovalAboveCriterion {
 }
 
 impl ApprovalAboveCriterion {
-    /// Constructs an approval threshold in the same units as `per_tx_cap`.
+    /// Constructs a threshold of `max_stroops` in the smallest unit of `asset`.
     ///
-    /// `asset` accepts native aliases (`"native"` or `"XLM"`), `"CODE:Gissuer"`
-    /// credit assets, or a contract address (C-strkey); matching uses
-    /// [`crate::policy::v1::asset_equivalence::assets_equivalent`].
-    /// The policy loader validates that `max_stroops` is positive.
+    /// `asset` is a native alias (`"native"` or `"XLM"`), a `"CODE:Gissuer"`
+    /// asset, or a contract address (C-strkey).
+    /// [`crate::policy::v1::asset_equivalence::assets_equivalent`] decides the
+    /// match. This function does not check that `max_stroops` is positive; the
+    /// policy loader does.
     #[must_use]
     pub fn new(asset: String, max_stroops: i128) -> Self {
         Self { asset, max_stroops }

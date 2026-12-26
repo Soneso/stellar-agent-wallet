@@ -1,69 +1,19 @@
-//! Standard JSON wire-format envelope for CLI commands, MCP tools, and library APIs.
+//! The JSON answer of CLI commands and MCP tools.
 //!
-//! # Overview
-//!
-//! The wallet's standard JSON response wrapper is [`Envelope<T>`]. Individual
-//! surfaces may define exceptions, such as CLI table rendering via
-//! [`OutputFormat::Table`] or documented bare-payload MCP tools.
-//!
-//! Constructors emit three stable shapes with fields in fixed key order:
+//! [`Envelope`] serializes to one of three shapes, with its keys in this order:
 //!
 //! ```json
-//! { "ok": true,  "data": { ... }, "request_id": "uuid-v4-string" }
-//! { "ok": false, "error": { "code": "...", "message": "..." }, "request_id": "uuid-v4-string" }
-//! { "ok": false, "data": { ... }, "error": { "code": "...", "message": "..." }, "request_id": "uuid-v4-string" }
+//! { "ok": true,  "data": { ... }, "request_id": "..." }
+//! { "ok": false, "error": { "code": "...", "message": "..." }, "request_id": "..." }
+//! { "ok": false, "data": { ... }, "error": { "code": "...", "message": "..." }, "request_id": "..." }
 //! ```
 //!
-//! The `ok` flag appears first, followed by `data` (when present), `error`
-//! (when present), and `request_id`. Absent optional fields are omitted (not
-//! serialized as `null`) via `#[serde(skip_serializing_if = "Option::is_none")]`.
+//! The third shape reports a partial failure: some steps took effect before the
+//! operation failed. `error` also holds `details` when an error has them. An
+//! absent field is omitted, never `null`.
 //!
-//! # Key types
-//!
-//! - [`Envelope<T>`]: the outer response wrapper; `T` is the payload type for
-//!   success and partial-failure responses.
-//! - [`EnvelopeError`]: the error payload carried by a failure envelope.
-//! - [`OutputFormat`]: the `--output` flag value; parsed by CLI commands.
-//!
-//! # Constructor invariants
-//!
-//! Envelopes built through the typed constructors hold these invariants:
-//!
-//! - Success constructors set `ok: true`, `data: Some(...)`, and `error: None`.
-//! - Pure-error constructors set `ok: false`, `data: None`, and `error: Some(...)`.
-//! - Partial-failure construction ([`Envelope::partial_failure_with_request_id`])
-//!   sets `ok: false`, `data: Some(...)`, and `error: Some(...)`.
-//! - Constructors without a `request_id` parameter generate a fresh UUIDv4
-//!   string; `*_with_request_id` constructors store the caller's `String`
-//!   without validation.
-//! - Public fields and derived `Deserialize` do not enforce these invariants.
-//! - JSON key order is stable across serializations (struct field order).
-//!
-//! # Wire-format stability policy
-//!
-//! The envelope shape is part of the stable public API.  Agents and human
-//! operators parse these responses to route and display results.  The
-//! guarantees:
-//!
-//! - **Key order** is `ok`, then `data` (when present), then `error` (when
-//!   present), then `request_id`. Order is stable across `serde_json`
-//!   serializations because the struct fields are written in declaration order.
-//! - **Adding a new field** to [`Envelope<T>`] or [`EnvelopeError`] is
-//!   non-breaking via `#[non_exhaustive]` (external struct patterns must
-//!   include `..`).  New fields are appended; existing key order is
-//!   preserved.
-//! - **Removing or renaming a field silently is a breaking change** and is
-//!   forbidden pre-1.0 without a `Changed` or `Removed` CHANGELOG entry
-//!   carrying a migration note.
-//! - **`request_id` is the only non-deterministic byte** in identical-input
-//!   invocations; two calls with the same inputs produce byte-identical
-//!   JSON apart from that field.
-//! - **`Envelope::<()>::ok(())` emits `"data": null`** because standard
-//!   success constructors always set `data` to `Some(...)`, and
-//!   `skip_serializing_if` omits `"data"` only when `data` is `None`. Pure
-//!   error envelopes omit `"data"`. Omitting `"data"` on success requires an
-//!   explicit representation or serialization decision outside the standard
-//!   success constructors.
+//! Agents parse these shapes. A new field goes last, and removing or renaming a
+//! field breaks its readers.
 
 use std::fmt;
 
@@ -71,116 +21,45 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ValidationError, WalletError};
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Envelope<T>
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// The standard JSON response envelope for wallet APIs, CLI commands, and
-/// MCP tools.
+/// The JSON answer that wraps a payload `T`.
 ///
-/// Individual surfaces may define exceptions (see the module documentation).
-/// `T` is the payload type for success and partial-failure responses. For
-/// operations that produce no data on success, use `Envelope<()>` and call
-/// [`Envelope::ok`] with `()`.
+/// The constructors hold the shapes of the [module header](self). The public
+/// fields and `Deserialize` do not enforce them, so code that reads a received
+/// envelope checks `ok` and the fields it needs.
 ///
-/// The `ok` field appears first in serialized JSON, followed by `data` (when
-/// present), `error` (when present), and `request_id`. Absent optional fields
-/// are omitted rather than emitted as `null`.
-///
-/// # Construction and forward compatibility
-///
-/// `Envelope<T>` is `#[non_exhaustive]` with `pub` fields. External crates
-/// therefore cannot use struct-literal construction or functional-update
-/// syntax, and their struct patterns must include `..`. This lets the
-/// struct add fields without breaking downstream matches. Construct values
-/// through this type's constructors: constructors without a `request_id`
-/// parameter generate a fresh UUIDv4 string, while `*_with_request_id`
-/// constructors accept a caller-supplied string unchecked. Public fields and
-/// derived `Deserialize` do not enforce constructor invariants.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::envelope::Envelope;
-///
-/// let env = Envelope::ok(42_i32);
-/// assert!(env.ok);
-/// assert_eq!(env.data, Some(42));
-/// assert!(env.error.is_none());
-/// // request_id is a non-empty UUIDv4 string.
-/// assert!(!env.request_id.is_empty());
-/// ```
+/// A constructor without a `request_id` parameter generates a UUIDv4. The
+/// `*_with_request_id` constructors store the caller's text unchecked, for one
+/// ID across the steps of a flow.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Envelope<T: Serialize> {
-    /// `true` when the operation succeeded; `false` when it failed.
+    /// Whether the whole operation succeeded; `false` for a partial failure.
     pub ok: bool,
 
-    /// The success or partial-failure payload.
-    ///
-    /// Set by success constructors and [`Envelope::partial_failure_with_request_id`];
-    /// `None` on pure-error envelopes. Omitted from JSON output when `None`.
+    /// The result, or what a partial failure completed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<T>,
 
-    /// The error detail.
-    ///
-    /// Set by pure-error and partial-failure constructors; `None` on success
-    /// envelopes. Omitted from JSON output when `None`.
+    /// The failure; present when `ok` is `false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<EnvelopeError>,
 
-    /// Per-invocation correlation identifier.
-    ///
-    /// Constructors without a `request_id` parameter generate a fresh UUIDv4
-    /// string. `*_with_request_id` constructors store the caller-supplied
-    /// `String` without validation.
+    /// Correlates the answer with its invocation.
     pub request_id: String,
 }
 
 impl<T: Serialize> Envelope<T> {
-    /// Constructs a success envelope carrying `data`.
-    ///
-    /// Generates a fresh UUIDv4 `request_id`.
+    /// Builds a success envelope. A `data` of `()` serializes as `"data": null`.
     ///
     /// # Panics
     ///
-    /// Only if the OS randomness source is unavailable; see
-    /// [`uuid::Uuid::new_v4`].  UUID generation delegates to `getrandom`,
-    /// which panics on systems that cannot provide entropy (extremely rare
-    /// in the deployment targets this wallet supports).  Call
-    /// [`Envelope::ok_with_request_id`] with an externally-sourced ID to
-    /// avoid this path entirely.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::envelope::Envelope;
-    ///
-    /// let env = Envelope::ok("hello");
-    /// assert!(env.ok);
-    /// assert_eq!(env.data, Some("hello"));
-    /// assert!(env.error.is_none());
-    /// ```
+    /// When the operating system supplies no randomness for the request ID.
     #[must_use]
     pub fn ok(data: T) -> Self {
         Self::ok_with_request_id(data, new_request_id())
     }
 
-    /// Constructs a success envelope carrying `data` with a caller-supplied
-    /// `request_id`.
-    ///
-    /// Use this overload when threading a request ID through a multi-step
-    /// flow or when a deterministic ID is required in tests.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::envelope::Envelope;
-    ///
-    /// let env = Envelope::ok_with_request_id(42_i32, "fixed-id".to_owned());
-    /// assert_eq!(env.request_id, "fixed-id");
-    /// ```
+    /// [`Self::ok`] with the caller's request ID.
     #[must_use]
     pub fn ok_with_request_id(data: T, request_id: String) -> Self {
         Self {
@@ -191,111 +70,33 @@ impl<T: Serialize> Envelope<T> {
         }
     }
 
-    /// Serializes the envelope to a single-line (compact) JSON string.
-    ///
-    /// The output is a valid JSON object whose key order is stable and
-    /// matches the struct field order: `ok`, then `data` (when present), then
-    /// `error` (when present), then `request_id`. Absent optional fields are
-    /// omitted entirely.
-    ///
-    /// Suitable for scripting pipelines.
+    /// Serializes the envelope as one line of JSON.
     ///
     /// # Errors
     ///
-    /// Returns [`WalletError`] wrapping
-    /// [`crate::error::InternalError::SerialisationFailed`] if `serde_json`
-    /// fails to serialize the value (for example, an unsupported non-string map
-    /// key or a `Serialize` implementation returning an error). Panics inside
-    /// `T`'s `Serialize` implementation are not caught.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::envelope::Envelope;
-    ///
-    /// let env = Envelope::ok_with_request_id(42_i32, "id-1".to_owned());
-    /// let json = env.to_json_compact().unwrap();
-    /// assert!(json.starts_with(r#"{"ok":true"#));
-    /// assert!(json.contains(r#""request_id":"id-1""#));
-    /// assert!(!json.contains('\n'));
-    /// ```
+    /// Returns [`crate::error::InternalError::SerialisationFailed`] when `T`
+    /// does not serialize, for example for a map whose keys are tuples.
     pub fn to_json_compact(&self) -> Result<String, WalletError> {
         serde_json::to_string(self).map_err(|e| WalletError::Internal(e.into()))
     }
 
-    /// Serializes the envelope to an indented (pretty-printed) JSON string.
-    ///
-    /// Output uses two-space indentation as produced by `serde_json`'s
-    /// default pretty printer.  Suitable for human inspection.
+    /// Serializes the envelope as JSON with two-space indentation.
     ///
     /// # Errors
     ///
-    /// Returns [`WalletError`] wrapping
-    /// [`crate::error::InternalError::SerialisationFailed`] if `serde_json` fails to
-    /// serialize the value.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::envelope::Envelope;
-    ///
-    /// let env = Envelope::ok_with_request_id(42_i32, "id-1".to_owned());
-    /// let json = env.to_json_pretty().unwrap();
-    /// assert!(json.contains('\n'));
-    /// assert!(json.contains(r#""ok": true"#));
-    /// ```
+    /// The error of [`Self::to_json_compact`].
     pub fn to_json_pretty(&self) -> Result<String, WalletError> {
         serde_json::to_string_pretty(self).map_err(|e| WalletError::Internal(e.into()))
     }
 }
 
-/// Partial-failure constructor for envelopes that carry both `data` and `error`.
-///
-/// This `impl` block provides [`Envelope::partial_failure_with_request_id`],
-/// which emits `ok: false` alongside a populated `data` field.  The shape is
-/// used when some steps of an operation succeed before the overall operation
-/// fails; the partial result is forensically valuable and must appear in the
-/// same JSON root as the error.
-///
-/// # Wire-format note
-///
-/// The constructor-established envelope shapes are:
-///
-/// - `ok: true`, `data: Some(...)`, `error: None`: success.
-/// - `ok: false`, `data: None`, `error: Some(...)`: pure error.
-/// - `ok: false`, `data: Some(...)`, `error: Some(...)`: partial failure,
-///   where partial progress is returned alongside the error.
-///
-/// This shape is stable wire format.
 impl<T: Serialize> Envelope<T> {
-    /// Constructs a partial-failure envelope carrying both `data` and `error`.
+    /// Builds a partial-failure envelope from what completed and the error that
+    /// stopped the operation.
     ///
-    /// Sets `ok: false`, `data: Some(data)`, `error: Some(EnvelopeError)` built
-    /// from `err.code()` and `err.message()` with `details: None`, and the
-    /// caller-supplied `request_id` (stored unchecked).
-    ///
-    /// Use this constructor when an operation makes partial progress (some steps
-    /// succeed) but ultimately fails; the partial result is forensically
-    /// important and must appear alongside the error in a single JSON root.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::envelope::Envelope;
-    /// use stellar_agent_core::error::{WalletError, ValidationError};
-    ///
-    /// let partial_data = 42_i32;
-    /// let err = WalletError::Validation(ValidationError::AmountUnitsRequired);
-    /// let env = Envelope::partial_failure_with_request_id(
-    ///     partial_data,
-    ///     &err,
-    ///     "fixed-id".to_owned(),
-    /// );
-    /// assert!(!env.ok);
-    /// assert_eq!(env.data, Some(42));
-    /// assert!(env.error.is_some());
-    /// assert_eq!(env.request_id, "fixed-id");
-    /// ```
+    /// The caller uses it when a step already took effect, so that the reader
+    /// does not repeat that step. The error equals that of
+    /// [`Envelope::err_with_request_id`], `details` included.
     #[must_use]
     pub fn partial_failure_with_request_id(data: T, err: &WalletError, request_id: String) -> Self {
         Self {
@@ -307,70 +108,21 @@ impl<T: Serialize> Envelope<T> {
     }
 }
 
-/// Pure error-envelope constructors and unit-specialization notes.
-///
-/// `Envelope<()>` is the type used by pure-error constructors, which set
-/// `data: None` so `"data"` is omitted from JSON. Partial-failure envelopes
-/// that carry both `data` and `error` use
-/// [`Envelope::partial_failure_with_request_id`] on `Envelope<T>` instead.
-/// Calling `Envelope::<()>::ok(())` sets `data: Some(())` and serializes
-/// `"data": null`; omitting `"data"` on success requires an explicit
-/// representation or serialization decision outside the standard success
-/// constructors.
 impl Envelope<()> {
-    /// Constructs an error envelope from a [`WalletError`].
+    /// Builds an error envelope from the code and the message of `err`.
     ///
-    /// The `data` field is `None` (omitted in JSON output).  Generates a
-    /// fresh UUIDv4 `request_id`.
-    ///
-    /// `Envelope<()>` is used for pure error envelopes, which carry no `data`
-    /// payload. Partial failures with data use
-    /// [`Envelope::partial_failure_with_request_id`].
+    /// When `err` follows a signed request, `details` holds the known
+    /// `signature_expiration_ledger` and `envelope_hash`.
     ///
     /// # Panics
     ///
-    /// Only if the OS randomness source is unavailable; see
-    /// [`uuid::Uuid::new_v4`].  Call
-    /// [`Envelope::err_with_request_id`] to avoid this path.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::envelope::Envelope;
-    /// use stellar_agent_core::error::{WalletError, ValidationError};
-    ///
-    /// let err = WalletError::Validation(ValidationError::MemoRequired {
-    ///     destination: "GABC".to_owned(),
-    /// });
-    /// let env = Envelope::err(&err);
-    /// assert!(!env.ok);
-    /// assert!(env.data.is_none());
-    /// let e = env.error.as_ref().unwrap();
-    /// assert_eq!(e.code, "validation.memo_required");
-    /// assert!(e.message.contains("GABC"));
-    /// ```
+    /// When the operating system supplies no randomness for the request ID.
     #[must_use]
     pub fn err(err: &WalletError) -> Self {
         Self::err_with_request_id(err, new_request_id())
     }
 
-    /// Constructs an error envelope from a [`WalletError`] with a
-    /// caller-supplied `request_id`.
-    ///
-    /// Use this overload when threading a request ID through a multi-step
-    /// flow or when a deterministic ID is required in tests.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::envelope::Envelope;
-    /// use stellar_agent_core::error::{WalletError, ValidationError};
-    ///
-    /// let err = WalletError::Validation(ValidationError::AmountUnitsRequired);
-    /// let env = Envelope::err_with_request_id(&err, "fixed-id".to_owned());
-    /// assert_eq!(env.request_id, "fixed-id");
-    /// assert!(!env.ok);
-    /// ```
+    /// [`Self::err`] with the caller's request ID.
     #[must_use]
     pub fn err_with_request_id(err: &WalletError, request_id: String) -> Self {
         Self::err_raw_with_request_id(err.code(), err.message(), request_id).with_identifiers(err)
@@ -383,7 +135,19 @@ impl Envelope<()> {
         self
     }
 
-    /// Retains signed-request evidence across a change of error code or redaction.
+    /// Adds the retry guidance and the identifiers of a signed request to an
+    /// error envelope.
+    ///
+    /// A caller that maps an error to another code, or redacts its message, loses
+    /// both. Without them the reader could repeat an operation whose signed object
+    /// already left the wallet. A success envelope and a `request` of `None` stay
+    /// unchanged. Otherwise each call appends the guidance, so the message must not
+    /// carry it yet.
+    ///
+    /// # Panics
+    ///
+    /// When `request` holds an identifier and the envelope's `details` are
+    /// neither a JSON object nor `null`.
     #[must_use]
     pub fn after_signed_request(mut self, request: Option<&crate::error::SignedRequest>) -> Self {
         if let (Some(error), Some(request)) = (&mut self.error, request) {
@@ -396,66 +160,27 @@ impl Envelope<()> {
         self
     }
 
-    /// Constructs an error envelope from a [`WalletError`] carrying a
-    /// machine-readable `details` object alongside the redacted message.
+    /// [`Self::err`] with machine-readable `details`.
     ///
-    /// Reserved for the error codes whose recovery protocol needs a value the
-    /// message redacts. `details` holds public identifiers only.
-    ///
-    /// Generates a fresh UUIDv4 `request_id`.
+    /// They serve an error whose recovery needs a value that the message redacts,
+    /// such as the full transaction hash. Nothing checks them: the caller passes
+    /// public values only, and only for a code that defines them. The identifiers of a signed request are added.
     ///
     /// # Panics
     ///
-    /// Only if the OS randomness source is unavailable; see
-    /// [`uuid::Uuid::new_v4`]. Call [`Envelope::err_with_details_and_request_id`]
-    /// to avoid this path.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::envelope::Envelope;
-    /// use stellar_agent_core::error::{SubmissionError, WalletError};
-    ///
-    /// let err = WalletError::Submission(SubmissionError::TxTimeout {
-    ///     tx_hash: "ab".repeat(32),
-    ///     seconds: 30,
-    /// });
-    /// let env = Envelope::<()>::err_with_details(
-    ///     &err,
-    ///     serde_json::json!({ "tx_hash": "ab".repeat(32) }),
-    /// );
-    /// let e = env.error.as_ref().unwrap();
-    /// assert_eq!(e.code, "submission.tx_timeout");
-    /// assert_eq!(e.details.as_ref().unwrap()["tx_hash"], "ab".repeat(32));
-    /// ```
+    /// When the operating system supplies no randomness for the request ID, and
+    /// as [`Self::err_with_details_and_request_id`] does.
     #[must_use]
     pub fn err_with_details(err: &WalletError, details: serde_json::Value) -> Self {
         Self::err_with_details_and_request_id(err, details, new_request_id())
     }
 
-    /// Constructs an error envelope from a [`WalletError`] carrying a
-    /// machine-readable `details` object and a caller-supplied `request_id`.
+    /// [`Self::err_with_details`] with the caller's request ID.
     ///
-    /// Use this overload when threading a request ID through a multi-step flow
-    /// or when a deterministic ID is required in tests.
+    /// # Panics
     ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::envelope::Envelope;
-    /// use stellar_agent_core::error::{SubmissionError, WalletError};
-    ///
-    /// let err = WalletError::Submission(SubmissionError::TxTimeout {
-    ///     tx_hash: "ab".repeat(32),
-    ///     seconds: 30,
-    /// });
-    /// let env = Envelope::<()>::err_with_details_and_request_id(
-    ///     &err,
-    ///     serde_json::json!({ "outcome": "unknown" }),
-    ///     "fixed-id".to_owned(),
-    /// );
-    /// assert_eq!(env.request_id, "fixed-id");
-    /// ```
+    /// When `err` follows a signed request with an identifier and `details` is
+    /// neither a JSON object nor `null`.
     #[must_use]
     pub fn err_with_details_and_request_id(
         err: &WalletError,
@@ -475,58 +200,21 @@ impl Envelope<()> {
         .with_identifiers(err)
     }
 
-    /// Constructs an error envelope from a raw code string and message.
+    /// Builds an error envelope from a code and a message, for an error outside
+    /// [`WalletError`].
     ///
-    /// Use this overload when the error originates outside the [`WalletError`]
-    /// hierarchy and carries its own stable wire-code namespace (for example,
-    /// `"counterparty.fetch_failed"` or a subsystem-specific code).  Callers
-    /// are responsible for ensuring that `code` is a stable wire-format string
-    /// that does not leak secret material.
-    ///
-    /// Generates a fresh UUIDv4 `request_id`.
+    /// Nothing checks the two texts. The caller supplies a stable
+    /// lowercase `<namespace>.<subcode>` code and a message without secrets.
     ///
     /// # Panics
     ///
-    /// Only if the OS randomness source is unavailable; see
-    /// [`uuid::Uuid::new_v4`].  Call [`Envelope::err_raw_with_request_id`] to
-    /// avoid this path.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::envelope::Envelope;
-    ///
-    /// let env = Envelope::err_raw("counterparty.fetch_failed", "connection refused");
-    /// assert!(!env.ok);
-    /// assert!(env.data.is_none());
-    /// let e = env.error.as_ref().unwrap();
-    /// assert_eq!(e.code, "counterparty.fetch_failed");
-    /// assert_eq!(e.message, "connection refused");
-    /// ```
+    /// When the operating system supplies no randomness for the request ID.
     #[must_use]
     pub fn err_raw(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::err_raw_with_request_id(code, message, new_request_id())
     }
 
-    /// Constructs an error envelope from a raw code string and message with a
-    /// caller-supplied `request_id`.
-    ///
-    /// Use this overload when threading a request ID through a multi-step flow
-    /// or when a deterministic ID is required in tests.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::envelope::Envelope;
-    ///
-    /// let env = Envelope::err_raw_with_request_id(
-    ///     "counterparty.hmac_mismatch",
-    ///     "HMAC tag did not match",
-    ///     "fixed-id".to_owned(),
-    /// );
-    /// assert_eq!(env.request_id, "fixed-id");
-    /// assert_eq!(env.error.as_ref().unwrap().code, "counterparty.hmac_mismatch");
-    /// ```
+    /// [`Self::err_raw`] with the caller's request ID.
     #[must_use]
     pub fn err_raw_with_request_id(
         code: impl Into<String>,
@@ -545,36 +233,12 @@ impl Envelope<()> {
         }
     }
 
-    /// Constructs an error envelope from a raw code string and message,
-    /// carrying a machine-readable `details` object.
-    ///
-    /// For a caller that holds the code and the structured detail directly
-    /// rather than a [`WalletError`] to derive them from, which is the shape
-    /// the DeFi surfaces report an unresolved submission in. Callers are
-    /// responsible for code syntax, secret-free messages, and public-only
-    /// detail values.
-    ///
-    /// Generates a fresh UUIDv4 `request_id`.
+    /// [`Self::err_raw`] with machine-readable `details`, which hold public
+    /// values only.
     ///
     /// # Panics
     ///
-    /// Only if the OS randomness source is unavailable; see
-    /// [`uuid::Uuid::new_v4`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::envelope::Envelope;
-    ///
-    /// let env = Envelope::<()>::err_raw_with_details(
-    ///     "submission.tx_timeout",
-    ///     "transaction was not confirmed within 30s",
-    ///     serde_json::json!({ "outcome": "unknown" }),
-    /// );
-    /// let e = env.error.as_ref().unwrap();
-    /// assert_eq!(e.code, "submission.tx_timeout");
-    /// assert_eq!(e.details.as_ref().unwrap()["outcome"], "unknown");
-    /// ```
+    /// When the operating system supplies no randomness for the request ID.
     #[must_use]
     pub fn err_raw_with_details(
         code: impl Into<String>,
@@ -594,126 +258,47 @@ impl Envelope<()> {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// EnvelopeError
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// The error payload embedded in a failure [`Envelope`].
+/// The failure an [`Envelope`] reports.
 ///
-/// Carries three fields: `code`, `message`, and optional `details`. Typed
-/// constructors source `code` and `message` from [`WalletError::code`] and
-/// [`WalletError::message`]. Raw constructors accept caller-supplied strings
-/// directly without checking code syntax or redaction, and detail-bearing
-/// constructors accept any `serde_json::Value` without validating its error
-/// code or contents. Callers using raw or detail-bearing constructors are
-/// responsible for code syntax, redaction, and keeping `details` free of
-/// secrets.
-///
-/// # Non-exhaustive note
-///
-/// [`EnvelopeError`] is marked `#[non_exhaustive]`, so external crates cannot
-/// construct it with struct literals, and their struct patterns must include
-/// `..`. Construct instances through [`Envelope`] constructors.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::envelope::Envelope;
-/// use stellar_agent_core::error::{WalletError, NetworkError};
-///
-/// let err = WalletError::Network(NetworkError::FriendbotMainnetForbidden);
-/// let env = Envelope::err(&err);
-/// let e = env.error.as_ref().unwrap();
-/// assert_eq!(e.code, "network.friendbot_mainnet_forbidden");
-/// ```
+/// The constructors from a [`WalletError`] take its code and its message.
+/// Texts and `details` that a caller supplies are stored unchecked, and the
+/// caller keeps secrets out of them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct EnvelopeError {
-    /// Wire-format error code (for example, `"validation.memo_required"`).
-    ///
-    /// Typed constructors source this from [`WalletError::code`]. Raw
-    /// constructors store the caller-supplied string unchecked, so callers
-    /// must supply a stable lowercase `<category>.<subcode>` string.
+    /// The stable `<namespace>.<subcode>` code a program branches on.
     pub code: String,
 
-    /// Human-readable error message.
-    ///
-    /// Typed constructors source this from [`WalletError::message`] (which
-    /// delegates to `Display`). Raw constructors store the caller-supplied
-    /// string unchecked, so callers must ensure it contains no secret material.
+    /// The explanation for a person.
     pub message: String,
 
-    /// Optional machine-readable detail for error codes whose recovery or
-    /// preview protocol needs structured data alongside a redacted `message`.
-    ///
-    /// Omitted from serialized JSON when `None`. Constructors that accept
-    /// `details` store the supplied `serde_json::Value` unchecked; callers are
-    /// responsible for attaching it only where defined and placing only public
-    /// values inside it.
+    /// Public machine-readable values, for a code whose recovery or preview
+    /// needs more than the message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// OutputFormat
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// The value of the `--output` flag accepted by every CLI command.
-///
-/// The default is [`OutputFormat::Json`] (deterministic, scriptable output).
-/// [`OutputFormat::Table`] selects the human-readable renderer, which is
-/// per-command and deferred to individual command implementations.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::envelope::OutputFormat;
-///
-/// assert_eq!(OutputFormat::parse("json").unwrap(), OutputFormat::Json);
-/// assert_eq!(OutputFormat::parse("TABLE").unwrap(), OutputFormat::Table);
-/// assert!(OutputFormat::parse("xml").is_err());
-/// ```
+/// The value of a CLI command's `--output` flag. Each command decides what its
+/// table shows and may print JSON in its place.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
-    /// Emit the JSON envelope (default).
+    /// The JSON envelope.
     Json,
-    /// Emit a human-readable table.  The exact layout is per-command.
+    /// Text for a person.
     Table,
 }
 
 impl OutputFormat {
-    /// The default output format (JSON).
-    ///
-    /// CLI commands use this as the `clap` default value.
+    /// The format of a command called without the flag.
     pub const DEFAULT: Self = Self::Json;
 
-    /// Parses a string into an [`OutputFormat`].
-    ///
-    /// Accepted values are `"json"` and `"table"`, case-insensitive.
-    /// Leading or trailing whitespace is **not** trimmed; `" json"` is
-    /// rejected.
+    /// Parses `json` or `table` in any letter case. Whitespace is not trimmed.
     ///
     /// # Errors
     ///
-    /// Returns [`ValidationError::OutputFormatInvalid`] (code
-    /// `"validation.output_format_invalid"`) if `s` does not match any
-    /// known format.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::envelope::OutputFormat;
-    ///
-    /// assert_eq!(OutputFormat::parse("json").unwrap(),  OutputFormat::Json);
-    /// assert_eq!(OutputFormat::parse("JSON").unwrap(),  OutputFormat::Json);
-    /// assert_eq!(OutputFormat::parse("Json").unwrap(),  OutputFormat::Json);
-    /// assert_eq!(OutputFormat::parse("table").unwrap(), OutputFormat::Table);
-    /// assert_eq!(OutputFormat::parse("TABLE").unwrap(), OutputFormat::Table);
-    ///
-    /// let err = OutputFormat::parse("xml").unwrap_err();
-    /// assert_eq!(err.code(), "validation.output_format_invalid");
-    /// ```
+    /// Returns [`ValidationError::OutputFormatInvalid`] for other text. The
+    /// error does not repeat the text.
     pub fn parse(s: &str) -> Result<Self, ValidationError> {
         match s.to_ascii_lowercase().as_str() {
             "json" => Ok(Self::Json),
@@ -726,39 +311,15 @@ impl OutputFormat {
 impl std::str::FromStr for OutputFormat {
     type Err = ValidationError;
 
-    /// Parses a string into an [`OutputFormat`] via the [`std::str::FromStr`] trait.
-    ///
-    /// Delegates to [`OutputFormat::parse`] for the case-insensitive
-    /// `"json"` / `"table"` match.  `FromStr` is implemented so that `clap`
-    /// can wire `--output` via `#[arg(value_parser)]` without the caller
-    /// needing to construct a closure:
-    ///
-    /// ```ignore
-    /// use clap::Parser;
-    /// use stellar_agent_core::envelope::OutputFormat;
-    ///
-    /// #[derive(Parser)]
-    /// struct Args {
-    ///     #[arg(long, default_value_t = OutputFormat::DEFAULT)]
-    ///     output: OutputFormat,
-    /// }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError::OutputFormatInvalid`] (code
-    /// `"validation.output_format_invalid"`) if `s` does not match any
-    /// known format.
+    /// [`OutputFormat::parse`], for a `clap` argument.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse(s)
     }
 }
 
 impl fmt::Display for OutputFormat {
-    /// Formats the output format as a lowercase string (`"json"` or
-    /// `"table"`).
-    ///
-    /// Used by `clap` default-value display in help text.
+    /// Writes the text that [`OutputFormat::parse`] accepts; `clap` shows it as
+    /// the default value.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Json => f.write_str("json"),
@@ -767,18 +328,9 @@ impl fmt::Display for OutputFormat {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Private helpers
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// Generates a fresh UUIDv4 string for use as a `request_id`.
 fn new_request_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
-
-// ──────────────────────────────────────────────────────────────────────────────
-// Tests
-// ──────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

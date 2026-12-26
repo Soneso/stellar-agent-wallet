@@ -1,25 +1,32 @@
-//! Shared binding and operator-visible context for approvals.
+//! What an approving process shows the operator about a profile, and the
+//! binding it signs under.
 
 use super::AttestationBinding;
 use crate::profile::schema::Profile;
 
-/// The profile identity rendered and bound by an approving process.
+/// The profile identity an approving process shows and binds.
+///
+/// The public fields are for display and can be changed. The requirements are
+/// captured from the profile, and [`Self::check_binding`] compares the chain
+/// with them.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ApprovalContext {
     requirements: crate::profile::ProtectionRequirements,
-    /// Approval store file stem.
+    /// Profile name, which is also the file stem of its approval store.
     pub profile_name: String,
     /// CAIP-2 chain id of the environment-merged profile.
     pub chain_id: String,
-    /// RPC authority with credentials and URL paths redacted.
+    /// RPC authority without credentials and URL path.
     pub endpoint_host: String,
-    /// Enrolled signer account, absent for the enrollment placeholder.
+    /// Configured signer account; `None` while the profile holds the signer
+    /// placeholder.
     pub signer_account: Option<String>,
 }
 
 impl ApprovalContext {
-    /// Builds the rendering context and binding from the selected profile.
+    /// Captures the display fields and the protection requirements of
+    /// `profile`.
     #[must_use]
     pub fn from_profile(profile_name: &str, profile: &Profile) -> Self {
         Self {
@@ -32,16 +39,18 @@ impl ApprovalContext {
         }
     }
 
-    /// Effective requirements of the selected profile, independent of display fields.
+    /// Protection requirements captured from the profile, unaffected by the
+    /// display fields.
     #[must_use]
     pub fn requirements(&self) -> crate::profile::ProtectionRequirements {
         self.requirements
     }
 
-    /// Checks mutable display identity before using it for consent.
+    /// Checks that the displayed chain is still the profile's chain. Call it
+    /// before the context is used for consent.
     ///
     /// # Errors
-    /// Returns `approval.binding_mismatch` if the displayed chain changed.
+    /// Returns `approval.binding_mismatch` when the chains differ.
     pub fn check_binding(&self) -> Result<(), crate::WalletError> {
         if self.chain_id != self.requirements.chain().caip2_str() {
             return Err(crate::WalletError::Approval(
@@ -53,10 +62,12 @@ impl ApprovalContext {
         Ok(())
     }
 
-    /// Checks current protected authority against the selected profile scope.
+    /// Checks that `current` holds the signed policy of this protected profile.
     ///
     /// # Errors
-    /// Returns binding or policy-unavailable refusals before consent effects.
+    /// Returns `approval.binding_mismatch` as [`Self::check_binding`] does.
+    /// Returns `approval.presence_policy_unavailable` for a standard profile,
+    /// other requirements, or a policy signed for another profile name.
     pub fn check_policy(
         &self,
         current: &super::CurrentPresencePolicy,
@@ -77,8 +88,8 @@ impl ApprovalContext {
         Ok(())
     }
 
-    /// The binding of the attestation preimage, with the chain of the
-    /// requirements rather than the displayed one.
+    /// The profile and chain that enter the attestation input. The chain comes
+    /// from the captured requirements, not from the displayed one.
     #[must_use]
     pub fn binding(&self) -> AttestationBinding<'_> {
         AttestationBinding::for_requirements(&self.profile_name, self.requirements)
@@ -86,13 +97,13 @@ impl ApprovalContext {
 }
 
 /// What the owner reads after an approval whose attestation nobody passes on.
-/// The wallet reads its own record, so the agent only repeats its call.
+/// The wallet reads it from its own record, so the agent only repeats its call.
 pub const APPROVED_MESSAGE: &str = "Approved. Repeat the request, or tell your agent to go on.";
 
-/// Builds an approve command with the store profile name.
+/// The command an operator runs to approve `approval_nonce`.
 ///
-/// Quoting is POSIX. PowerShell reads the same single-quoted word literally
-/// except for an embedded apostrophe.
+/// The profile name is quoted for a POSIX shell. PowerShell reads the quoted
+/// word the same way unless the name holds an apostrophe.
 #[must_use]
 pub fn approve_hint(approval_nonce: &str, profile_name: &str) -> String {
     format!(

@@ -1,28 +1,8 @@
 //! Rate-limit criterion (calls per rolling window).
 //!
-//! [`RateLimitCriterion`] limits the number of tool calls within a rolling
-//! time window, regardless of asset or amount.  It uses the same sliding-window
-//! design as [`crate::policy::v1::criteria::per_period_cap`] but counts calls
-//! rather than amounts.
-//!
-//! # TOML shape
-//!
 //! ```toml
 //! { kind = "rate_limit", window = "1m", max_calls = 5 }
 //! ```
-//!
-//! Supported `window` values: `"1m"`, `"5m"`, `"1h"`, `"1d"`, `"1w"`.
-//!
-//! # State key
-//!
-//! State is keyed by `(profile_name, scope_specificity, "rate_limit",
-//! window_secs)`.  The fixed bucket string `"rate_limit"` keeps call-count
-//! state separate from per-asset amount state.
-//!
-//! # Read-only evaluation
-//!
-//! The criterion only reads accumulated state.  Recording a new call entry at
-//! commit time is the dispatch site's responsibility.
 
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::bundle::{BundleStateOverlay, InnerOpDescriptor};
@@ -31,43 +11,26 @@ use crate::policy::v1::criteria::per_period_cap::Window;
 use crate::policy::v1::criteria::state_store::{StateKey, WindowEntry, WindowLimit};
 use crate::policy::{DenyReason, PolicyError};
 
-/// Rate-limit criterion (calls per rolling window).
+/// Caps the number of calls within a rolling window, whatever they do.
 ///
-/// Returns [`DenyReason::RateLimitExceeded`] when the number of recorded calls
-/// in the current window plus the pending call would exceed `max_calls`.
+/// The count is not kept per rule or tool. All rate limits of a profile with
+/// the same window read one count, and each compares it with its own
+/// `max_calls`.
 ///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::rate_limit::RateLimitCriterion;
-/// use stellar_agent_core::policy::v1::criteria::per_period_cap::Window;
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-///
-/// let w = Window::parse("1m").unwrap();
-/// let criterion = RateLimitCriterion::new(w, 5);
-/// assert_eq!(criterion.kind(), "rate_limit");
-/// ```
+/// In a bundle every inner counts as one call, but this criterion does not
+/// record a confirmed bundle. A rule for bundles also needs
+/// [`super::BundleRateLimitCriterion`], or later calls do not see the bundle's
+/// calls.
 #[derive(Debug, Clone)]
 pub struct RateLimitCriterion {
     /// Rolling window duration.
     window: Window,
-    /// Maximum calls allowed per window.
+    /// Maximum calls per window, the current call included.
     max_calls: u32,
 }
 
 impl RateLimitCriterion {
-    /// Constructs a new [`RateLimitCriterion`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::rate_limit::RateLimitCriterion;
-    /// use stellar_agent_core::policy::v1::criteria::per_period_cap::Window;
-    ///
-    /// let w = Window::parse("1h").unwrap();
-    /// let criterion = RateLimitCriterion::new(w, 10);
-    /// assert_eq!(criterion.max_calls(), 10);
-    /// ```
+    /// Constructs a limit of `max_calls` within `window`.
     #[must_use]
     pub fn new(window: Window, max_calls: u32) -> Self {
         Self { window, max_calls }
@@ -79,8 +42,8 @@ impl RateLimitCriterion {
         self.max_calls
     }
 
-    /// The limit every entry this criterion records carries, so the durable
-    /// reservation write re-applies the comparison `evaluate` makes.
+    /// The limit that every recorded entry carries, so the durable reservation
+    /// write repeats the comparison of `evaluate`.
     fn window_limit(&self) -> WindowLimit {
         WindowLimit::Count {
             window: self.window.label().to_owned(),
@@ -88,8 +51,8 @@ impl RateLimitCriterion {
         }
     }
 
-    /// Derives the sliding-window `StateKey` for this criterion (scope
-    /// specificity 1, bucket `"rate_limit"`, and the configured window).
+    /// The key of the profile's shared call count. The fixed bucket keeps calls
+    /// apart from the amounts of an asset.
     fn state_key(&self, profile_name: &str) -> StateKey {
         StateKey::new(profile_name, 1, "rate_limit", self.window.as_secs())
     }
@@ -104,20 +67,13 @@ impl Criterion for RateLimitCriterion {
         "rate_limit"
     }
 
-    /// Evaluates the rate limit for the current call.
-    ///
-    /// Returns `Ok(None)` when the call is within the limit.  Returns
-    /// `Ok(Some(DenyReason::RateLimitExceeded))` when the accumulated call
-    /// count in the window is already at or above `max_calls`.
-    ///
-    /// Unlike amount caps, this criterion applies to every recognised tool call
-    /// regardless of the specific tool; the rule match clause filters which
-    /// tools the rule applies to.
+    /// Returns [`DenyReason::RateLimitExceeded`] when the recorded calls and
+    /// the earlier inners of the bundle already reach `max_calls`.
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] when the state store
-    /// detects clock skew exceeding 30 seconds against `ctx.now_ms`.
+    /// fails, for example on clock skew.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let now_ms = ctx.now_ms;
         let state_key = self.state_key(ctx.profile_name);
@@ -129,22 +85,14 @@ impl Criterion for RateLimitCriterion {
                 detail: format!("rate_limit: state store error: {e}"),
             })?;
 
-        // Add any overlay call count accumulated from earlier inners in the
-        // same multicall bundle.  The rate_limit overlay uses the same
-        // state_key derivation ("rate_limit" bucket) so each inner in a bundle
-        // contributes +1 call via the overlay.  On the single-tx path
-        // (bundle = None) the overlay contributes 0.
         let bundle_accumulated_calls: i128 = ctx
             .bundle
             .map(|view| view.overlay.get(&state_key))
             .unwrap_or(0);
 
-        // Clamp negative overlay values to 0 and saturate above u32::MAX.
         let calls_in_window = calls_in_window_recorded
             .saturating_add(u32::try_from(bundle_accumulated_calls.max(0)).unwrap_or(u32::MAX));
 
-        // Deny if the number of calls already in the window meets or exceeds
-        // max_calls (the current call would push it over).
         if calls_in_window >= self.max_calls {
             return Ok(Some(DenyReason::RateLimitExceeded {
                 window: self.window.label().to_owned(),
@@ -156,44 +104,28 @@ impl Criterion for RateLimitCriterion {
         Ok(None)
     }
 
-    /// Accumulates one call count into the overlay using the SAME `StateKey`
-    /// as `evaluate`.
-    ///
-    /// Derives `StateKey::new(ctx.profile_name, 1, "rate_limit", window_secs)`
-    /// (matching the key constructed in `evaluate`), so that the overlay write is
-    /// guaranteed to be read back correctly on the next inner's `evaluate` call.
-    ///
-    /// Each inner in a bundle that passes `evaluate` contributes exactly 1 call
-    /// to the overlay, regardless of its descriptor kind (the rate limit is
-    /// call-count-based, not amount-based).
+    /// Counts the inner as one call, whatever its kind.
     fn accumulate_overlay(
         &self,
         ctx: &EvalContext<'_>,
         _inner: &InnerOpDescriptor,
         overlay: &mut BundleStateOverlay,
     ) {
-        // Derive the same state key as evaluate() to guarantee read-key equality.
         let state_key = self.state_key(ctx.profile_name);
-        // Each passing inner counts as one call.
         overlay.accumulate(state_key, 1);
     }
 
-    /// Appends one call-count entry (unit weight 1) into `ctx.state_store` for
-    /// every confirmed call under a matched rule, using the SAME `StateKey`
-    /// derivation `evaluate` uses. Unlike [`crate::policy::v1::criteria::per_period_cap::PerPeriodCapCriterion`],
-    /// this criterion applies unconditionally (it counts calls, not value);
-    /// it fires on the single-tx path regardless of `ctx.value`. Bundle-path
-    /// per-inner counting is handled by `BundleRateLimitCriterion` instead
-    /// (this criterion's `evaluate` is not called at bundle level either; see
-    /// its per-tool-call scoping).
+    /// Records one entry of weight 1 for a single call, also for a call that
+    /// moves no value.
     fn record_confirmed(&self, ctx: &EvalContext<'_>) -> Result<Vec<WindowEntry>, PolicyError> {
         let entry = self.size(ctx, ctx.now_ms)?;
         super::append_window_entry(ctx, entry, self.kind())
     }
 
     fn size(&self, ctx: &EvalContext<'_>, now_ms: u64) -> Result<Option<WindowEntry>, PolicyError> {
-        // Bundle path: per-inner counting is BundleRateLimitCriterion's job;
-        // this criterion counts single-tx calls only.
+        // [`super::BundleRateLimitCriterion`] records the inners of a bundle.
+        // Recording them here too would count them twice under a rule with both
+        // criteria.
         if ctx.bundle.is_some() {
             return Ok(None);
         }
@@ -206,10 +138,6 @@ impl Criterion for RateLimitCriterion {
         )))
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

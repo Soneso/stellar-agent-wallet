@@ -1,30 +1,18 @@
-//! The approval witness proves that a protected approval record approves one
-//! subject. The record carries a version 5 or 6 attestation with a verified
-//! WebAuthn presence: version 5 on an envelope-text record, version 6 on an
-//! intent-digest record.
+//! The sealed proof that an operator approved one subject on a protected
+//! profile.
 //!
-//! Before returning a witness, every producer verifies the attestation of the
-//! record, the presence receipt it binds, the current owner-signed policy, and
-//! the lifetime its own documentation states. The producers over the pending
-//! store take that attestation from their caller. Those in `witness::durable`
-//! read it from the record, unless the caller passes the one that its own
-//! ceremony returned. Each producer reads the attestation key from the keyring
-//! using the profile's key coordinate and owner context, exactly as the approve
-//! path does.
-//!
-//! Producers differ in two ways. The approval record comes either from the
-//! pending store by nonce or, in `witness::durable`, from retained
-//! [`ApprovalFacts`] the caller passes. The current owner-signed policy is
-//! either loaded compare-only by the producer or read through the caller's
-//! [`super::presence_policy::PolicyAdmission`]. A witness records only facts
-//! its producer establishes, and its fields are private:
+//! A producer returns an [`ApprovalWitness`] only after it verified the
+//! attestation, the passkey receipt, the current owner-signed policy and the
+//! clocks. The record comes from the pending store, or from the durable
+//! [`ApprovalFacts`] the caller read. The witness fields are private, so no
+//! other crate can build or change one:
 //!
 //! ```compile_fail,E0451
 //! use stellar_agent_core::approval::witness::ApprovalWitness;
 //! fn forge(p: ApprovalWitness) -> ApprovalWitness { ApprovalWitness { ..p } }
 //! ```
 //!
-//! The import alone resolves:
+//! The import alone compiles:
 //!
 //! ```
 //! use stellar_agent_core::approval::witness::ApprovalWitness;
@@ -32,8 +20,7 @@
 //! need(None);
 //! ```
 //!
-//! The witness implements none of `Serialize`, `Deserialize`, `Default`, or
-//! `Clone`:
+//! A witness cannot be serialized, decoded, defaulted or cloned either:
 //!
 //! ```compile_fail,E0277
 //! use stellar_agent_core::approval::witness::ApprovalWitness;
@@ -59,43 +46,36 @@
 //! need::<ApprovalWitness>();
 //! ```
 //!
-//! # Protected consent, versions 5 and 6 only
+//! # Only a passkey consent counts
 //!
-//! A witness proves consent on the protected profile's actual chain in both
-//! builds. The record must carry a mainnet passkey approver and its
-//! presence receipt under the layout its subject kind selects. That is
-//! version 5 for the envelope text and version 6 for the intent digest. A
-//! version 4 local or remote approval, which a terminal, a same-user process
-//! or the remote allowlist can produce, is no proof, however genuine its
-//! HMAC. Each producer refuses the other subject kind with
-//! `approval.wrong_kind`.
+//! The record must carry a passkey approver and its receipt under version 5 or
+//! 6. Version 5 belongs to [`SubjectKind::EnvelopeText`], version 6 to
+//! [`SubjectKind::IntentDigest`]. A version 4 approval is no proof, however
+//! genuine its HMAC: a process of the same user or the remote allowlist can
+//! produce one.
 //!
 //! # Clocks
 //!
-//! A witness keeps the signed pending times, which its fact digest covers.
-//! It also reports the consent time, the receipt's verified time, and the
-//! exclusive execution expiry. An inbox envelope witness reports the signed
-//! expiry. Durable envelope verification also applies the retained consent's
-//! execution bound. Both require the signed lifetime to be live.
-//!
-//! An intent witness requires `created <= consent < waiting expiry` and
-//! `consent <= now < consent + min(900 s, governing TTL)`. It applies no
-//! pending-expiry check. A restart or a retry recomputes the same clocks
-//! from signed inputs, and nothing extends either one.
+//! An envelope approval must be used inside its signed lifetime. A durable
+//! envelope record adds the execution bound of its consent. An intent approval
+//! follows [`intent_clocks`]: the waiting time bounds the consent, and the
+//! execution window bounds the use. All inputs are signed, so a restart or a
+//! retry cannot extend either.
 //!
 //! # The current policy decides
 //!
-//! The producer reads the current owner-signed policy of the profile again,
-//! either by loading it compare-only without advancing the pin or through the
-//! caller's [`super::presence_policy::PolicyAdmission`]. It requires that
-//! policy to match the policy the caller authorizes under and the policy the
-//! receipt names. It then verifies the stored assertion again under the key
-//! that policy signs for the credential, over the challenge recomputed from
-//! the record. A credential the owner removed at a higher sequence, a policy
-//! signed since the consent, or an unsigned edit produces no witness. The
-//! read is fresh for every call. For non-admitted inbox producers, the
-//! pending-store lock precedes the window-state lock, and the window-state
-//! lock is released before assertion verification.
+//! Each call reads the owner-signed policy again without advancing its pin, or
+//! through the caller's [`super::presence_policy::PolicyAdmission`]. It must be
+//! the policy the caller authorizes under and the policy the receipt names. The
+//! stored assertion must verify again under the key that policy lists for the
+//! credential. A removed credential, a newly signed policy or an unsigned edit
+//! therefore ends the approval.
+//!
+//! # Lock order
+//!
+//! A producer that reads the pending store holds its lock before it takes the
+//! policy-state lock. It releases the policy-state lock before the assertion is
+//! verified. With an admission it takes no policy-state lock.
 
 use super::attest::load_attestation_key_bytes;
 mod durable;
@@ -120,21 +100,18 @@ pub use durable::{
     verify_durable_intent_approval,
 };
 
-/// The approval kinds a protected proof accepts: classic transactions and
-/// Soroban x402 payment intents.
+/// The approval kinds that can prove a protected consent.
 ///
-/// Classic kinds bind [`approval_subject_classic`] on envelope-text records
-/// (version 5) or [`ClassicIntent::digest`] on intent-digest records
-/// (version 6); account creation shares [`Self::Payment`].
-/// [`Self::X402Payment`] binds [`super::subject::verified_x402_subject`]
-/// under version 5 and carries no canonical classic intent. Every other
-/// record kind refuses as protected proof.
+/// Classic kinds bind the envelope text or the canonical intent. An x402
+/// payment binds [`super::subject::verified_x402_subject`] and no intent. Every
+/// other pending kind refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApprovedKind {
-    /// An x402 Soroban payment intent.
+    /// An `X402Payment` record.
     X402Payment,
-    /// A `PaymentSimulated` record: payments and account creation.
+    /// A `PaymentSimulated` record, which also covers account creation and
+    /// contract payments.
     Payment,
     /// A `ClaimSimulated` record.
     Claim,
@@ -143,7 +120,7 @@ pub enum ApprovedKind {
 }
 
 impl ApprovedKind {
-    /// The kind's one-byte tag in the approval fact digest.
+    /// The kind's byte in [`ApprovalWitness::fact_digest`].
     #[must_use]
     pub fn tag(self) -> u8 {
         match self {
@@ -154,7 +131,7 @@ impl ApprovedKind {
         }
     }
 
-    /// The inbox kind name of the record kind, as approval audit rows carry it.
+    /// The name of the pending kind, as attestations and audit rows carry it.
     #[must_use]
     pub fn kind_name(self) -> &'static str {
         match self {
@@ -166,94 +143,72 @@ impl ApprovedKind {
     }
 }
 
-/// What the caller requires the approval to approve.
+/// What the caller is about to authorize.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApprovalExpectation {
-    /// The record kind the action needs.
+    /// The kind the action needs.
     pub kind: ApprovedKind,
-    /// The subject the caller computed from the action it is about to
-    /// authorize.
+    /// The subject computed from the action, never read from the record.
     pub subject: [u8; 32],
 }
 
-/// Proof that a version 5 or 6 attestation with a verified presence approves
-/// `subject`.
+/// Proof that a verified passkey consent approves [`Self::subject`].
 ///
-/// Every producer verifies the attestation of the record, the presence receipt it
-/// binds, the current owner-signed policy, and the lifetime its own
-/// documentation states. See the module documentation for producer inputs and
-/// sealing.
-/// The `profile` field cannot be projected outside this crate.
+/// The module documentation states what every producer verified. The proof does
+/// not mark the approval as used: the authorization that takes it enforces
+/// single use.
 ///
+/// No field is readable or writable outside this crate except through the
+/// methods:
 /// ```compile_fail,E0616
 /// use stellar_agent_core::approval::witness::ApprovalWitness;
 /// fn inspect(p: &ApprovalWitness) { let _ = &p.profile; }
 /// ```
-///
-/// The `chain` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::approval::witness::ApprovalWitness;
 /// fn inspect(p: &ApprovalWitness) { let _ = &p.chain; }
 /// ```
 ///
-/// The `nonce` field cannot be projected outside this crate.
-///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::approval::witness::ApprovalWitness;
 /// fn inspect(p: &ApprovalWitness) { let _ = &p.nonce; }
 /// ```
-///
-/// The `kind` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::approval::witness::ApprovalWitness;
 /// fn inspect(p: &ApprovalWitness) { let _ = &p.kind; }
 /// ```
 ///
-/// The `subject` field cannot be projected outside this crate.
-///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::approval::witness::ApprovalWitness;
 /// fn inspect(p: &ApprovalWitness) { let _ = &p.subject; }
 /// ```
-///
-/// The `created_at_ms` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::approval::witness::ApprovalWitness;
 /// fn inspect(p: &ApprovalWitness) { let _ = &p.created_at_ms; }
 /// ```
 ///
-/// The `expires_at_ms` field cannot be projected outside this crate.
-///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::approval::witness::ApprovalWitness;
 /// fn inspect(p: &ApprovalWitness) { let _ = &p.expires_at_ms; }
 /// ```
-///
-/// The `subject_kind` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::approval::witness::ApprovalWitness;
 /// fn inspect(p: &ApprovalWitness) { let _ = &p.subject_kind; }
 /// ```
 ///
-/// The `consent_at_ms` field cannot be projected outside this crate.
-///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::approval::witness::ApprovalWitness;
 /// fn inspect(p: &ApprovalWitness) { let _ = &p.consent_at_ms; }
 /// ```
 ///
-/// The `execution_expires_at_ms` field cannot be projected outside this
-/// crate.
-///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::approval::witness::ApprovalWitness;
 /// fn inspect(p: &ApprovalWitness) { let _ = &p.execution_expires_at_ms; }
 /// ```
-///
 pub struct ApprovalWitness {
     profile: String,
     chain: Caip2,
@@ -270,9 +225,8 @@ pub struct ApprovalWitness {
     challenge_subject: Option<[u8; 32]>,
 }
 
-/// The longest execution window after consent, in milliseconds. An intent
-/// witness expires at the consent time plus the shorter of this and the
-/// governing lifetime.
+/// The longest time between consent and execution of an intent approval, in
+/// milliseconds. A shorter approval lifetime shortens it.
 pub const APPROVAL_EXECUTION_MAX_MS: u64 = 900_000;
 
 impl std::fmt::Debug for ApprovalWitness {
@@ -290,13 +244,13 @@ impl std::fmt::Debug for ApprovalWitness {
 }
 
 impl ApprovalWitness {
-    /// The profile the approval was attested for.
+    /// The profile the approval belongs to.
     #[must_use]
     pub fn profile(&self) -> &str {
         &self.profile
     }
 
-    /// The chain the approval was attested for.
+    /// The chain the approval belongs to.
     #[must_use]
     pub fn chain(&self) -> Caip2 {
         self.chain
@@ -308,7 +262,7 @@ impl ApprovalWitness {
         &self.nonce
     }
 
-    /// The approved record kind.
+    /// The approved kind.
     #[must_use]
     pub fn kind(&self) -> ApprovedKind {
         self.kind
@@ -320,71 +274,68 @@ impl ApprovalWitness {
         self.subject
     }
 
-    /// When the record was created, in Unix milliseconds, as the version 5
-    /// or 6 attestation covers it.
+    /// When the approval was created, in Unix milliseconds. The attestation
+    /// binds it.
     #[must_use]
     pub fn created_at_ms(&self) -> u64 {
         self.created_at_ms
     }
 
-    /// When the pending record expires, in Unix milliseconds: the stored
-    /// expiry the version 5 or 6 attestation covers.
+    /// First time after the waiting window, in Unix milliseconds. The
+    /// attestation binds it.
     #[must_use]
     pub fn expires_at_ms(&self) -> u64 {
         self.expires_at_ms
     }
 
-    /// The binding convention of [`Self::subject`]: the envelope text for a
-    /// [`verify_approval`] witness, the canonical intent digest for a
-    /// [`verify_intent_approval`] witness.
+    /// How [`Self::subject`] names the transaction.
     #[must_use]
     pub fn subject_kind(&self) -> SubjectKind {
         self.subject_kind
     }
 
-    /// The original consent challenge subject, retained for `record_consent`.
-    /// Envelope witnesses have no separate challenge subject.
+    /// For an intent approval, the envelope subject whose passkey challenge was
+    /// signed. The durable record retains it to verify the receipt again.
+    /// `None` for an envelope approval.
     #[must_use]
     pub fn challenge_subject(&self) -> Option<[u8; 32]> {
         self.challenge_subject
     }
 
-    /// When the operator consented, in Unix milliseconds: the verified time
-    /// of the presence receipt the attestation binds.
+    /// When the passkey receipt was verified, in Unix milliseconds.
     #[must_use]
     pub fn consent_at_ms(&self) -> u64 {
         self.consent_at_ms
     }
 
-    /// The exclusive execution boundary, in Unix milliseconds. An inbox envelope
-    /// witness reports its signed expiry. Durable witnesses also retain the
-    /// consent execution bound. An intent witness reports the
-    /// consent time plus the shorter of [`APPROVAL_EXECUTION_MAX_MS`] and the
-    /// governing lifetime.
+    /// First time at which execution must refuse, in Unix milliseconds.
+    ///
+    /// For a pending envelope approval this is [`Self::expires_at_ms`]. A
+    /// durable envelope approval also applies the bound its consent retained.
+    /// An intent approval applies [`intent_clocks`].
     #[must_use]
     pub fn execution_expires_at_ms(&self) -> u64 {
         self.execution_expires_at_ms
     }
 
-    /// The digest of the presence receipt the attestation binds.
+    /// The digest of the passkey receipt.
     #[must_use]
     pub fn presence_receipt_digest(&self) -> [u8; 32] {
         self.presence_receipt_digest
     }
 
-    /// The BLAKE3 digest of the owner-signed policy the witness was verified
-    /// under. An authorization under another policy refuses.
+    /// The BLAKE3 digest of the owner-signed policy the approval was verified
+    /// under.
     #[must_use]
     pub fn policy_digest(&self) -> [u8; 32] {
         self.policy_digest
     }
 
-    /// The fact digest under `stellar-agent-authz-fact:approval:v1`.
+    /// The digest that binds this approval into an authorization.
     ///
-    /// Fields, in order: `lp(profile)`, `lp(chain)` as its CAIP-2 text,
-    /// `lp(nonce)`, the kind's one-byte tag, the 32-byte subject,
-    /// `u64be(created_at_ms)`, `u64be(expires_at_ms)`, the 32-byte presence
-    /// receipt digest, and the 32-byte policy digest.
+    /// The domain label comes first, then the length-prefixed profile, CAIP-2
+    /// chain and nonce. The kind tag, the subject and the creation and expiry
+    /// times as big-endian `u64` follow. The receipt and policy digests end it.
     #[must_use]
     pub fn fact_digest(&self) -> [u8; 32] {
         let mut digest = FactDigest::new(FACT_LABEL_APPROVAL);
@@ -408,53 +359,48 @@ fn invalid(detail: &str) -> WalletError {
     })
 }
 
-/// Verifies the approval `nonce` as protected proof for `expected` under
-/// `policy` and returns its witness.
+/// Verifies the pending envelope approval `nonce` for `expected` under
+/// `policy`.
 ///
-/// In order:
+/// Each check refuses before the next:
 ///
-/// 1. `profile` must require protected consent on its actual supported chain.
-/// 2. The record is read from `pending` by `nonce`. A rejected or consumed
-///    record refuses. So does a kind other than the [`ApprovedKind`]s or
-///    other than `expected.kind`, and a record whose subject kind is not the
-///    envelope text.
-/// 3. The record must store attestation version 5 with a mainnet passkey
-///    approver and a presence receipt for the same credential.
-/// 4. The subject is recomputed from the record; it must equal the stored
-///    digest and `expected.subject`.
-/// 5. The attestation key is loaded from `profile.attestation_key_id`,
-///    refused when it is or may be the owner public key of `profile_name`,
-///    and the attestation must verify under version 5 over the record's
-///    nonce, subject, process UID, kind, lifetime, approver and receipt.
-/// 6. `created_at <= now_ms < expires_at` on the stored, attested times.
-/// 7. The current owner-signed policy of `profile_name` is loaded again
-///    without advancing the pin; it must be a protected policy for the same
-///    chain and be `policy` (sequence, digest, owner and checked scope).
-/// 8. The receipt must name `policy`, its times must satisfy the challenge
-///    bounds, and its raw assertion must verify again under the key `policy`
-///    signs for the credential, over the challenge recomputed from the
-///    record and the binding.
+/// 1. A payment recovery binding, if any, agrees with the record and was not
+///    decided or recorded as expired. This step reads no clock.
+/// 2. `profile` requires protected consent.
+/// 3. The record exists and its stored destination has the canonical form. A
+///    contract payment is on the profile's chain and matches its stored summary.
+///    A classic envelope matches its stored digest and decodes as its kind.
+/// 4. The record is neither rejected nor consumed, has the expected kind and
+///    binds the envelope text.
+/// 5. It stores version 5 with a passkey approver and a receipt of the same
+///    credential.
+/// 6. The subject recomputed from the record is `expected.subject`.
+/// 7. `attestation` verifies over the record. The key is refused when it is or
+///    may be the owner public key.
+/// 8. `now_ms` is inside the signed lifetime.
+/// 9. The current owner-signed policy is `policy`.
+/// 10. The receipt names `policy`, and its assertion verifies again under that
+///     policy's key.
 ///
-/// The witness's expiry is the stored expiry, which is also its execution
-/// expiry, and its consent time is the receipt's verified time. A caller
-/// that governs the approval by a shorter lifetime compares
-/// [`ApprovalWitness::created_at_ms`] and [`ApprovalWitness::expires_at_ms`]
-/// with it.
+/// A caller that allows a shorter lifetime compares it with
+/// [`ApprovalWitness::created_at_ms`] and [`ApprovalWitness::expires_at_ms`].
 ///
 /// # Errors
 ///
-/// - `approval.binding_mismatch` for a profile that does not require protection.
-/// - `approval.not_found`, `approval.rejected`, `approval.consumed`, or
-///   `approval.wrong_kind` for the record.
-/// - `approval.presence_required` for a record without a version 5
-///   attestation, a mainnet passkey approver and its receipt.
-/// - `approval.attestation_invalid` for a subject mismatch or an attestation
-///   that does not verify.
-/// - `approval.expired` outside the record's lifetime.
-/// - The key loader's errors, including the owner-key refusal.
-/// - `approval.presence_policy_unavailable` when the current policy cannot
-///   be loaded or is not `policy`, or the receipt names another policy.
+/// - `approval.not_found`, `approval.rejected`, `approval.consumed`,
+///   `approval.wrong_kind` or `approval.entry_inconsistent` for the record.
+/// - `approval.binding_mismatch` for a standard profile, or a contract payment
+///   on another chain.
+/// - `approval.presence_required` when step 5 fails.
+/// - `approval.attestation_invalid` for another subject, an x402 invocation
+///   that does not match its digest, or an attestation that does not verify.
+/// - `approval.expired` outside the lifetime.
+/// - `approval.presence_policy_unavailable` when the current policy cannot be
+///   loaded or is not `policy`, or the receipt names another policy.
+/// - `approval.presence_policy_busy` while another process holds the policy
+///   state.
 /// - `approval.presence_invalid` for a receipt that does not verify again.
+/// - The errors of the recovery check and of the attestation key.
 #[allow(
     clippy::too_many_arguments,
     reason = "the producer takes each input it does not derive itself"
@@ -482,12 +428,12 @@ pub fn verify_approval(
     )
 }
 
-/// [`verify_approval`] for a caller that holds `admission`: the current
-/// policy is read through its guard, and no lock is taken.
+/// [`verify_approval`] for a caller that holds `admission`. The current policy
+/// is read through the admission, so no policy-state lock is taken.
 ///
 /// # Errors
 ///
-/// As [`verify_approval`].
+/// The errors of [`verify_approval`], without `approval.presence_policy_busy`.
 #[allow(
     clippy::too_many_arguments,
     reason = "the producer takes each input it does not derive itself"
@@ -516,8 +462,7 @@ pub fn verify_approval_admitted(
     )
 }
 
-/// [`verify_approval`] with the current policy read by `current` from the
-/// profile name.
+/// [`verify_approval`] with the source of the current policy as a parameter.
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -593,47 +538,33 @@ fn verify_approval_with(
     })
 }
 
-/// Verifies the approval `nonce` as protected proof for the canonical
-/// `intent` governed by `decision` under `policy`, and returns its witness.
+/// Verifies the pending intent approval `nonce` for `intent` under `decision`
+/// and `policy`.
 ///
-/// In order:
+/// Each check refuses before the next:
 ///
-/// 1. The first steps of [`verify_approval`] run unchanged: a protected
-///    profile, the record by `nonce`, its summary consistency, and a
-///    rejected, consumed or unsupported kind. An x402 record refuses.
-/// 2. The record's subject kind must be the intent digest, and its kind
-///    must be `intent`'s [`ClassicIntent::approved_kind`].
-/// 3. The record must store attestation version 6 with a mainnet passkey
-///    approver and its receipt. The stored envelope digest must equal the
-///    digest recomputed from the record. The attestation key loads as for
-///    [`verify_approval`], and the attestation must verify under version 6
-///    over `intent`'s digest.
-/// 4. `decision` must be `RequireApproval` with classic scope for this
-///    profile, the actual chain and `policy`'s digest, which `intent` must
-///    also name. Its governing lifetime must equal the signed lifetime.
-/// 5. The clocks of [`intent_clocks`] must hold at `now_ms`, with the
-///    receipt's verified time as the consent time. No pending-expiry check
-///    applies.
-/// 6. The current owner-signed policy is loaded again as for
-///    [`verify_approval`], and the receipt must verify again with `intent`.
+/// 1. Steps 1 to 4 of [`verify_approval`] hold, except that the record must
+///    bind an intent of `intent`'s kind. An x402 record refuses.
+/// 2. The record stores version 6 with a passkey approver and a receipt of the
+///    same credential.
+/// 3. `attestation` verifies over the record and the digest of `intent`.
+/// 4. `decision` requires approval with classic scope, for this profile, chain
+///    and `policy`. `intent` names the same chain and policy. The decision's
+///    lifetime is the signed lifetime.
+/// 5. [`intent_clocks`] hold at `now_ms`, with the receipt's verified time as
+///    the consent.
+/// 6. The current owner-signed policy is `policy`, and the receipt verifies
+///    again with `intent`.
 ///
-/// The witness subject is `intent`'s digest. Its signed times are the
-/// record's, and its execution expiry is the consent time plus the shorter
-/// of [`APPROVAL_EXECUTION_MAX_MS`] and the governing lifetime.
+/// The approval may be used after its waiting time, until
+/// [`ApprovalWitness::execution_expires_at_ms`].
 ///
 /// # Errors
 ///
-/// - The errors of [`verify_approval`]'s first steps.
-/// - `approval.wrong_kind` for an x402 record, an envelope-text record, or a
-///   record of another kind than `intent`'s.
-/// - `approval.presence_required` for a record without a version 6
-///   attestation, a mainnet passkey approver and its receipt.
-/// - `approval.attestation_invalid` for a subject mismatch, an attestation
-///   that does not verify, or a decision that does not govern this
-///   approval.
-/// - `approval.expired` when the consent or execution clock fails.
-/// - `approval.presence_policy_unavailable` and `approval.presence_invalid`
-///   as for [`verify_approval`].
+/// The errors of [`verify_approval`], where step 2 returns
+/// `approval.presence_required` and step 4 returns
+/// `approval.attestation_invalid`. `approval.expired` answers a failed clock in
+/// step 5.
 #[allow(
     clippy::too_many_arguments,
     reason = "the producer takes each input it does not derive itself"
@@ -663,14 +594,17 @@ pub fn verify_intent_approval(
     )
 }
 
-/// Verifies first consent to an authenticated stored intent under `admission`.
-/// The caller validates the durable operation and approval link before calling.
-/// The signed waiting interval supplies the lifetime; this witness records
-/// consent and does not replace a fresh execution decision.
+/// Verifies the first consent to a stored intent while the caller holds
+/// `admission`.
+///
+/// No decision is checked. The witness proves the consent for its durable
+/// record; execution needs a fresh decision through [`verify_intent_approval`]
+/// or [`verify_durable_intent_approval`]. The caller must have authenticated
+/// the stored intent and its link to this approval.
 ///
 /// # Errors
-/// Returns the subject, attestation, receipt, policy and clock refusals of
-/// [`verify_intent_approval`]. No policy lock is acquired inside the inbox lock.
+/// The errors of [`verify_intent_approval`], without those of a decision and
+/// without `approval.presence_policy_busy`.
 #[allow(clippy::too_many_arguments, reason = "each ceremony input is explicit")]
 pub fn verify_intent_consent_admitted(
     pending: &PendingApprovalStore,
@@ -697,7 +631,8 @@ pub fn verify_intent_consent_admitted(
     )
 }
 
-/// Shared V6 and receipt verification for execution and admitted ceremony completion.
+/// [`verify_intent_approval`] with an optional decision and the source of the
+/// current policy as parameters.
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -803,17 +738,17 @@ fn verify_intent_approval_with(
 #[path = "witness/ceremony_tests.rs"]
 mod ceremony_tests;
 
-/// The clocks of an intent approval, from signed inputs only.
+/// Checks the two windows of an intent approval and returns the first refused
+/// execution time.
 ///
-/// Consent must fall in the waiting window, `created <= consent_at <
-/// waiting_expires`, and `now` in the execution window, `consent_at <= now <
-/// consent_at + min(APPROVAL_EXECUTION_MAX_MS, governing_ttl_ms)`. Both
-/// upper boundaries are exclusive. Returns the execution expiry, the same
-/// value at every call for the same inputs.
+/// The consent must satisfy `created <= consent_at < waiting_expires`. The use
+/// must satisfy `consent_at <= now < consent_at +
+/// min(APPROVAL_EXECUTION_MAX_MS, governing_ttl_ms)`. The result does not
+/// depend on `now`, so no retry extends it.
 ///
 /// # Errors
 ///
-/// `approval.expired` when either window fails or the arithmetic overflows.
+/// Returns `approval.expired` when either window fails or the sum overflows.
 pub fn intent_clocks(
     created: u64,
     waiting_expires: u64,
@@ -838,7 +773,7 @@ pub fn intent_clocks(
     Ok(execution_expires)
 }
 
-/// The facts every producer reads from the record before its own checks.
+/// The checked record of a pending approval and the subject recomputed from it.
 struct RecordFacts<'a> {
     binding: AttestationBinding<'a>,
     record: &'a PendingApproval,
@@ -846,11 +781,10 @@ struct RecordFacts<'a> {
     subject: [u8; 32],
 }
 
-/// The shared first steps of both producers, in order: a protected profile,
-/// the record by `nonce`, its summary consistency, and its kind. A rejected
-/// or consumed record and a kind that is no protected proof refuse. The
-/// subject is recomputed from the record: the envelope text's digest for a
-/// classic kind, the verified x402 subject for an x402 payment.
+/// The first checks of both pending verifiers, in the order [`verify_approval`]
+/// states. A classic subject comes from the stored transaction, never from the
+/// stored digest. The stored x402 digest counts only after it matches the stored
+/// invocation.
 fn read_protected_record<'a>(
     pending: &'a PendingApprovalStore,
     profile: &'a Profile,
@@ -872,8 +806,8 @@ fn read_protected_record<'a>(
             detail: "no pending approval with that nonce".to_owned(),
         })
     })?;
-    // The receipt check below also verifies the entry terms; this check is
-    // defense in depth and refuses before any digest is computed.
+    // The receipt check does not read a payment's stored destination. A
+    // destination outside the canonical form refuses here.
     super::verify_stored_destination(&record.kind)?;
     if let ApprovalKind::PaymentSimulated {
         sac_payment_context: Some(context),
@@ -958,8 +892,8 @@ fn verify_current_policy_identity(
     Ok(())
 }
 
-/// The attestation key of `profile`, refused when it is or may be the owner
-/// public key of `profile_name`.
+/// Loads the attestation key; a key that is or may be the owner public key
+/// refuses.
 fn attestation_key(
     profile: &Profile,
     profile_name: &str,

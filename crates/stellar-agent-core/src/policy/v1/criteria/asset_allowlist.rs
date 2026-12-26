@@ -8,7 +8,9 @@ use crate::policy::v1::{
 };
 use crate::policy::{DenyReason, PolicyError};
 
-/// An allowlist of native, classic issuer-pinned, or contract assets.
+/// An allowlist of native, issuer-pinned classic, or contract assets.
+///
+/// A claim leg names no asset, so the allowlist does not restrict claims.
 #[derive(Debug, Clone)]
 pub struct AssetAllowlistCriterion {
     assets: Vec<String>,
@@ -18,7 +20,7 @@ impl AssetAllowlistCriterion {
     /// Builds an allowlist of pinned identities.
     ///
     /// # Errors
-    /// Refuses empty lists or an entry without a pinned identity.
+    /// Refuses an empty list and an entry without a pinned identity.
     pub fn new(assets: Vec<String>) -> Result<Self, PolicyError> {
         if assets.is_empty() || assets.iter().any(|asset| pinned_asset(asset).is_err()) {
             return Err(PolicyError::PolicyFileParseFailed {

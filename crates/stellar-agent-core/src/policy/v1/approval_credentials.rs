@@ -1,4 +1,4 @@
-//! The `approval_credentials` array of a signed policy's protections table.
+//! The `approval_credentials` array of the protections table.
 //!
 //! ```toml
 //! approval_credentials = [
@@ -6,13 +6,10 @@
 //! ]
 //! ```
 //!
-//! The array holds 1 to 16 inline tables with exactly the two keys
-//! `credential_id_b64url` and `public_key_sec1_b64url`. Both values are canonical unpadded base64url:
-//! an ID of 16 to 64 bytes and a 65-byte SEC1 uncompressed P-256 point. The
-//! IDs are unique; two entries may share a key. The loader, the minimum
-//! evaluator, the profile-body validator and the canonicalizer all read the
-//! array through [`parse_approval_credentials`], so they agree on what is
-//! accepted.
+//! The array holds 1 to 16 inline tables with exactly these two keys. Both
+//! values are unpadded base64url in canonical form: an ID of 16 to 64 bytes,
+//! and an uncompressed SEC1 P-256 point of 65 bytes. IDs are unique, but two
+//! entries may share a key.
 
 use toml_edit::{InlineTable, Item, Value};
 
@@ -22,20 +19,19 @@ use crate::approval::presence::{
 };
 use crate::policy::PolicyError;
 
-/// The keys of one credential entry, in canonical order.
+/// Keys of one entry, in canonical order.
 const APPROVAL_CREDENTIAL_KEYS: &[&str] = &["credential_id_b64url", "public_key_sec1_b64url"];
 
-/// The minimum requirement name of the array.
 const REQUIREMENT: &str = "approval_credentials";
 
-/// The parse details, fixed so an error never reflects policy content.
+/// Fixed texts, so an error never repeats policy content.
 const DETAIL_SHAPE: &str = "approval_credentials must be an array of 1 to 16 inline tables";
 const DETAIL_UNKNOWN_FIELD: &str = "approval_credentials contains an unknown field";
 const DETAIL_DUPLICATE_ID: &str = "approval_credentials contains a duplicate credential id";
 const DETAIL_INVALID_ID: &str = "approval_credentials contains an invalid credential id";
 const DETAIL_INVALID_KEY: &str = "approval_credentials contains an invalid P-256 public key";
 
-/// The minimum report's detail for an absent or empty array.
+/// Detail of the minimum report for an absent or empty array.
 pub(super) const DETAIL_MISSING: &str =
     "approval_credentials must contain at least one approval credential";
 
@@ -45,8 +41,6 @@ fn parse_error(detail: &str) -> PolicyError {
     }
 }
 
-/// The array's inline tables, or the shape error. `Ok(None)` for an absent
-/// item.
 fn entries(item: Option<&Item>) -> Result<Option<Vec<&InlineTable>>, PolicyError> {
     let Some(item) = item else {
         return Ok(None);
@@ -75,11 +69,10 @@ fn reject_entry_unknown_fields(entry: &InlineTable) -> Result<(), PolicyError> {
     Ok(())
 }
 
-/// Refuses an entry key outside [`APPROVAL_CREDENTIAL_KEYS`].
+/// Refuses an entry with an unknown key.
 ///
-/// # Errors
-///
-/// `policy.policy_file_parse_failed` with the fixed unknown-field detail.
+/// It runs before the signature is verified. Another shape passes here, and
+/// [`parse_approval_credentials`] refuses it.
 pub(super) fn reject_unknown_fields(item: Option<&Item>) -> Result<(), PolicyError> {
     let Some(Value::Array(array)) = item.and_then(Item::as_value) else {
         return Ok(());
@@ -90,16 +83,13 @@ pub(super) fn reject_unknown_fields(item: Option<&Item>) -> Result<(), PolicyErr
     Ok(())
 }
 
-/// Parses `approval_credentials` into credentials sorted by their
-/// raw IDs.
+/// Parses the array and sorts the credentials by raw ID.
 ///
 /// # Errors
 ///
-/// - `policy.protected_minimum_unmet` with requirement `approval_credentials`
-///   for an absent or empty array.
-/// - `policy.policy_file_parse_failed` with one of the fixed details for an
-///   array of another shape or of more than 16 entries, an unknown field, a
-///   missing or invalid ID, a missing or invalid key, or a duplicate ID.
+/// - [`PolicyError::ProtectedMinimumUnmet`] for an absent or empty array.
+/// - [`PolicyError::PolicyFileParseFailed`] with a fixed text for every other
+///   defect.
 pub fn parse_approval_credentials(
     item: Option<&Item>,
 ) -> Result<Vec<PresenceApprovalCredential>, PolicyError> {
@@ -144,13 +134,8 @@ pub fn parse_approval_credentials(
     Ok(credentials)
 }
 
-/// The canonical array: entries sorted by raw ID, each an inline table with
-/// the two keys in [`APPROVAL_CREDENTIAL_KEYS`] order and canonical
-/// encodings, without decoration.
-///
-/// # Errors
-///
-/// The errors of [`parse_approval_credentials`].
+/// Returns the array in canonical form: sorted by raw ID, with the keys in
+/// [`APPROVAL_CREDENTIAL_KEYS`] order.
 pub(super) fn canonical_approval_credentials(item: &Item) -> Result<Value, PolicyError> {
     let credentials = parse_approval_credentials(Some(item))?;
     let mut array = toml_edit::Array::new();

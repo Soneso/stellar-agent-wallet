@@ -1,4 +1,8 @@
-//! Stored ownership, independent of operational readiness and environment overlays.
+//! The files and keyring entries that belong to a stored profile.
+//!
+//! `profile delete` removes what this module attributes to a profile and keeps
+//! what a sibling also names. What cannot be attributed stays, because a
+//! deleted key or store cannot be recovered.
 
 use std::path::{Path, PathBuf};
 
@@ -14,32 +18,38 @@ use super::{ProtectionRequirements, ProtectionSetting, key_scope, schema::*};
 use crate::audit_log::tip_anchor::AuditKeyringEntries;
 use crate::audit_log::writer::sidecar_path;
 
-/// The fields needed to identify a profile's resources. No endpoint URLs are retained.
+/// The parts of a profile file that name its resources.
+///
+/// It holds no endpoint URL, because a URL can contain a credential.
 #[derive(Clone)]
 pub struct OwnershipDocument {
-    /// Validated file name and stored identity.
+    /// The profile name, equal to the file name and to the name in the owner key.
     pub name: String,
-    /// Stored network.
+    /// The stored chain.
     pub chain: Caip2,
-    /// Effective protection requirements, including mainnet.
+    /// The protections that apply to the profile.
     pub protections: ProtectionRequirements,
-    /// SHA-256 of exactly the bytes read from disk.
+    /// SHA-256 of the file as lowercase hex, to detect a later change of the file.
+    /// Empty for a profile that has no file.
     pub sha256: String,
-    /// Effective keyring coordinates, including derived entries.
+    /// The stored or default key references, in the order of
+    /// `WALLET_KEY_REFERENCE_FIELDS`, followed by the entries derived from them.
     pub entries: Vec<KeyringEntryRef>,
-    /// Signer reference; its account labels an unenrolled signer or names its address.
+    /// The signer reference. Its account is the signer address, or a placeholder
+    /// before enrollment.
     pub signer: KeyringEntryRef,
-    /// Current audit chain key.
+    /// The key of the audit log.
     pub audit_key: KeyringEntryRef,
-    /// Current audit path.
+    /// The path of the audit log.
     pub audit_path: PathBuf,
-    /// Effective policy window coordinate.
+    /// The key of the policy window state.
     pub window_key: KeyringEntryRef,
-    /// Explicit operator-supplied TLS paths, never owned by deletion.
+    /// TLS files that the operator supplied. A deletion must leave them in place.
     pub external_tls: Vec<PathBuf>,
 }
 
-/// Ownership cannot be established from the stored document.
+/// Why the owner of a resource is unknown. A deletion must refuse then, or
+/// keep the resource.
 #[derive(Debug, thiserror::Error)]
 #[error("profile ownership is undetermined: {0}")]
 pub struct OwnershipError(pub &'static str);
@@ -53,11 +63,16 @@ impl From<OwnershipError> for crate::error::WalletError {
     }
 }
 
-/// Reads stored ownership without readiness checks or environment overlays.
+/// Reads the resources that the file of profile `name` in `dir` names.
+///
+/// It reads the file alone. An environment overlay must not direct a deletion
+/// at other resources, and an endpoint or key that no longer works must not
+/// prevent it.
 ///
 /// # Errors
-/// Refuses unreadable documents, unsupported versions, or a stored identity
-/// that differs from the validated file name.
+/// Returns an error for an invalid name, an unreadable or malformed file, a
+/// schema version other than 2 and 3, and an owner key that names another
+/// profile.
 pub fn read_ownership_document(
     name: &str,
     dir: &Path,
@@ -151,10 +166,11 @@ fn document_from_table(
 }
 
 impl OwnershipDocument {
-    /// Ownership of the MCP first-run fallback, using its loader's constructor.
+    /// Returns the resources of the profile that the MCP server builds when
+    /// `default` has no file.
     ///
     /// # Errors
-    /// Returns an error if the built-in profile cannot be represented as ownership.
+    /// Returns an error when [`Self::from_profile`] does.
     pub fn mcp_default(root: &Path) -> Result<Self, OwnershipError> {
         Self::from_profile(
             "default",
@@ -163,10 +179,12 @@ impl OwnershipDocument {
         )
     }
 
-    /// Ownership of an in-memory fallback, with audit storage under the supplied root.
+    /// Returns the resources of a profile that has no file, with its audit log
+    /// at the default path under `root`.
     ///
     /// # Errors
-    /// Returns an error if serialization or ownership extraction fails.
+    /// Returns an error when the profile cannot be serialized or its owner key
+    /// does not name `name`.
     pub fn from_profile(
         name: &str,
         profile: &Profile,
@@ -179,44 +197,52 @@ impl OwnershipDocument {
     }
 }
 
-/// File and keyring resources derived from stored profile ownership.
+/// The resources of one profile.
+///
+/// The deletion record stores this value, so that an interrupted deletion can
+/// resume without the profile file.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileInventory {
-    /// Keyring entries, ordered with dependents before their roots.
+    /// Keyring entries, in the order of [`Self::order_and_deduplicate`].
     pub entries: Vec<KeyringEntryRef>,
-    /// A sibling binding could not be inspected, so its possible coordinates stay.
+    /// The audit entries of this sibling are unknown. A deletion must keep every
+    /// keyring entry then.
     #[serde(skip)]
     pub keyring_undetermined: bool,
     #[serde(skip)]
     root_entries: Vec<KeyringEntryRef>,
     #[serde(skip)]
     audit_binding: Option<KeyringEntryRef>,
-    /// Directories whose contents could not be attributed; their resources stay.
+    /// Directories that could not be listed. A deletion must keep what lies in
+    /// them.
     #[serde(default)]
     pub undetermined_directories: Vec<PathBuf>,
-    /// Files to remove after keyring entries.
+    /// Store files, without lock files.
     pub files: Vec<PathBuf>,
-    /// Lock carriers; each path occurs once.
+    /// Lock files. A deletion locks each one that exists before it removes
+    /// anything. It creates only the profile lock.
     pub locks: Vec<PathBuf>,
-    /// Directories removed only when empty.
+    /// Directories that belong to the profile alone.
     pub directories: Vec<PathBuf>,
-    /// Explicit references, including external paths.
+    /// Paths that the profile file names, which can lie outside the data root.
     pub references: Vec<PathBuf>,
-    /// Current audit path, used to retain the entire shared lineage.
+    /// The audit log. When two profiles share it, each file of its lineage is
+    /// shared.
     pub audit_path: Option<PathBuf>,
-    /// Locations mapped to configured spellings for display.
+    /// The configured spelling of a resolved path, for display.
     #[serde(default)]
     pub configured_paths: std::collections::BTreeMap<PathBuf, PathBuf>,
-    /// Audit lineage files and locks, including absent standard sidecars.
+    /// The audit log, its rotated files, sidecars and locks; standard names are
+    /// listed also when the file is absent.
     pub audit_files: Vec<PathBuf>,
-    /// Operator-supplied files left in place.
+    /// Files of the operator that a deletion reports and leaves in place.
     pub left_external: Vec<String>,
-    /// Resources whose ownership cannot be attributed to a file name.
+    /// Items that a deletion reports because their names show no owner.
     pub unlocatable: Vec<String>,
 }
 
-/// MPP state path under a supplied data root.
+/// The MPP state file of profile `name` under `root`.
 #[must_use]
 pub fn mpp_state_path(root: &Path, name: &str) -> PathBuf {
     root.join("mpp").join(format!(
@@ -225,13 +251,13 @@ pub fn mpp_state_path(root: &Path, name: &str) -> PathBuf {
     ))
 }
 
-/// MPP generation coordinate shared by the writer and ownership inventory.
+/// The entry of the MPP generation counter beside the state key.
 #[must_use]
 pub fn mpp_generation_entry(key: &KeyringEntryRef) -> KeyringEntryRef {
     KeyringEntryRef::new(&key.service, generation_account(&key.account))
 }
 
-/// MPP intent coordinate, derived from the generation coordinate.
+/// The entry of the MPP intent counter beside the generation counter.
 #[must_use]
 pub fn mpp_intent_entry(generation: &KeyringEntryRef) -> KeyringEntryRef {
     KeyringEntryRef::new(&generation.service, intent_account(&generation.account))
@@ -253,7 +279,8 @@ pub fn mpp_state_absent(root: &Path, name: &str) -> bool {
             })
 }
 
-/// Generated TLS certificate and private-key paths under the data root.
+/// The TLS certificate and private key that the wallet generates for remote
+/// approval, in this order.
 #[must_use]
 pub fn generated_tls_paths(root: &Path, name: &str) -> (PathBuf, PathBuf) {
     let dir = root.join("remote-approval-tls");
@@ -263,13 +290,13 @@ pub fn generated_tls_paths(root: &Path, name: &str) -> (PathBuf, PathBuf) {
     )
 }
 
-/// Lock serializing approval producers for an inbox.
+/// The lock file that lets one process at a time add approvals to `inbox`.
 #[must_use]
 pub fn approval_producer_lock_path(inbox: &Path) -> PathBuf {
     inbox.with_extension("producer.lock")
 }
 
-/// Outbox state coordinate for a generation; zero uses the base coordinate.
+/// The entry of the audit outbox state for a generation; zero is `base`.
 #[must_use]
 pub fn outbox_generation_entry(base: &KeyringEntryRef, generation: u64) -> KeyringEntryRef {
     if generation == 0 {
@@ -278,14 +305,15 @@ pub fn outbox_generation_entry(base: &KeyringEntryRef, generation: u64) -> Keyri
     KeyringEntryRef::new(&base.service, format!("{}-g{generation}", base.account))
 }
 
-/// Outbox owner coordinate for a generation.
+/// The entry that names the owner of the audit outbox of a generation.
 #[must_use]
 pub fn outbox_owner_entry(base: &KeyringEntryRef, generation: u64) -> KeyringEntryRef {
     let entry = outbox_generation_entry(base, generation);
     KeyringEntryRef::new(entry.service, format!("{}-owner", entry.account))
 }
 
-/// Directories used by profile stores, including shared temporary-file locations.
+/// The directories under the data root that hold profile stores, each with the
+/// fixed label for a message.
 pub const PROFILE_STORAGE_DIRECTORIES: &[(&str, &str)] = &[
     ("policy", "policy directory"),
     ("profiles", "profiles directory"),
@@ -303,16 +331,25 @@ pub const PROFILE_STORAGE_DIRECTORIES: &[(&str, &str)] = &[
     ("audit", "audit directory"),
 ];
 
-/// Computes every statically derived resource and discovers attributable files.
-/// Reads directory entries only; it neither opens stores nor reads key material.
-/// The caller supplies the canonical root and its configured spelling for display.
+/// Lists the resources of `document` under the canonical data root `root`.
+///
+/// The function reads directories and file types, but no store and no key.
+/// `configured_root` is the spelling of the root for messages.
+///
+/// `default_audit` is `Some` for the profile to delete. Its paths are then
+/// built from `root` and are not resolved, so the caller must check them with
+/// [`check_deletion_path`] and [`check_deletion_directory`]. `Some(true)`
+/// includes the audit log at its default path. `Some(false)` leaves out a log
+/// that lies elsewhere.
+///
+/// `None` is for a sibling whose resources a deletion must keep. Its paths are
+/// resolved, so that a link to a file of the deleted profile is found.
 ///
 /// # Errors
-/// Refuses invalid profile names, a document that lists fewer key
-/// references than a wallet profile has, and paths whose parents cannot be resolved.
-/// Unreadable directory inventories are retained as undetermined.
-/// `Some(default_audit)` inventories code-built deletion paths, including absent targets.
-/// `None` normalizes sibling references; `Some(false)` skips audit discovery.
+/// Refuses an invalid profile name, a document that lists fewer key references
+/// than a wallet profile has and a path that [`normalized_path`] refuses. A
+/// normalized path with an absent parent is left out. A directory that cannot be
+/// listed is no error: it is in [`ProfileInventory::undetermined_directories`].
 pub fn profile_inventory(
     document: &OwnershipDocument,
     root: &Path,
@@ -560,7 +597,7 @@ pub fn profile_inventory(
 }
 
 impl ProfileInventory {
-    /// Renders a location using the configured path spelling when available.
+    /// Returns the path in the spelling that the operator configured.
     #[must_use]
     pub fn display_path(&self, path: &Path) -> String {
         self.configured_paths
@@ -570,8 +607,12 @@ impl ProfileInventory {
             .to_string()
     }
 
-    /// Adds current or prior audit companions and their staged generation.
-    /// A sibling passes `None`, which protects the outbox family without reading its carrier.
+    /// Adds an audit key and its companion entries for the log path `digest`.
+    ///
+    /// `generation` is the current outbox generation of the profile to delete.
+    /// The next one is included, because it can already be staged.
+    /// Pass `None` for a sibling: [`same_coordinate`] matches its whole outbox
+    /// family without a generation.
     pub fn add_audit_coordinates(
         &mut self,
         key: &KeyringEntryRef,
@@ -586,7 +627,8 @@ impl ProfileInventory {
                 self.entries
                     .push(outbox_owner_entry(&companions.outbox_state, n));
             }
-            // Some earlier writers used an explicit generation-zero owner spelling.
+            // The owner entry of generation zero can also stand under `-g0`, and a
+            // deletion that misses it leaves it behind.
             self.entries.push(KeyringEntryRef::new(
                 &key.service,
                 format!("{}-g0-owner", companions.outbox_state.account),
@@ -599,7 +641,10 @@ impl ProfileInventory {
         self.order_and_deduplicate();
     }
 
-    /// Places dependents before carrier records, root keys, and the audit binding.
+    /// Sorts the entries for deletion and removes duplicates.
+    ///
+    /// Dependent entries come first, then carrier records, root keys and the audit
+    /// binding. An interrupted deletion then leaves no entry whose root is gone.
     pub fn order_and_deduplicate(&mut self) {
         self.entries.sort_by_key(|entry| {
             let rank =
@@ -643,11 +688,14 @@ impl ProfileInventory {
     }
 }
 
-/// Resolves the parent on disk without following the leaf or collapsing `..`.
-/// A missing parent means the file is already absent.
+/// Resolves the parent of `path` on disk and keeps the last component.
+///
+/// A link in the last component is not followed, so the result names the link
+/// itself. `None` means that the parent does not exist.
 ///
 /// # Errors
-/// Refuses an unreadable parent or an unresolved dot component.
+/// Refuses an empty path, a last component of `.` or `..`, and a parent that
+/// cannot be resolved for another reason than its absence.
 pub fn normalized_path(path: &Path) -> Result<Option<PathBuf>, OwnershipError> {
     if path.as_os_str().is_empty() {
         return Err(OwnershipError("empty path"));
@@ -680,11 +728,15 @@ pub fn normalized_path(path: &Path) -> Result<Option<PathBuf>, OwnershipError> {
     }
 }
 
-/// Refuses links in code-built paths below the canonical data root.
-/// `kind` is a fixed item label, never a path.
+/// Refuses a deletion path that is not a plain path below `root`.
+///
+/// A link in the data root could otherwise direct the deletion at a file
+/// elsewhere. The check ends at the first component that does not exist or is
+/// no directory. `kind` is a fixed label for the message, never a path.
 ///
 /// # Errors
-/// Refuses paths outside the root, non-normal components, links, and unreadable components.
+/// Refuses a path outside the root, a `..` component, a link, and a component
+/// that cannot be read. A `.` component passes, because [`Path`] drops it.
 pub fn check_deletion_path(
     path: &Path,
     root: &Path,
@@ -717,11 +769,17 @@ pub fn check_deletion_path(
     Ok(())
 }
 
-/// Checks a deletion scan before inventory discovery; siblings do not use this check.
-/// An audit scan checks attributable lineage entries; a cache scan checks each entry.
+/// Refuses a link in a directory whose entries a deletion will remove.
+///
+/// Call it before [`profile_inventory`] lists the directory of the profile to
+/// delete. A sibling needs no such check, because its paths are only kept.
+///
+/// With `audit_stem` only the files of that audit log are checked, because the
+/// directory can hold the logs of other profiles.
 ///
 /// # Errors
-/// Refuses a linked directory or entry. An unreadable inventory remains undetermined.
+/// Refuses as [`check_deletion_path`] does. A directory that cannot be listed
+/// passes, because [`profile_inventory`] keeps its content.
 pub fn check_deletion_directory(
     path: &Path,
     root: &Path,
@@ -748,8 +806,9 @@ pub fn check_deletion_directory(
     Ok(())
 }
 
-/// Removes a lexical prefix component by component using [`same_path`]'s case rule.
-/// Windows disk and UNC prefixes also ignore case and verbatim spelling.
+/// Removes a path prefix under the case rule of [`same_path`].
+///
+/// On Windows a disk or UNC prefix also matches its verbatim spelling.
 #[must_use]
 pub fn strip_path_prefix<'a>(path: &'a Path, prefix: &Path) -> Option<&'a Path> {
     let mut components = path.components();
@@ -791,7 +850,10 @@ pub fn strip_path_prefix<'a>(path: &'a Path, prefix: &Path) -> Option<&'a Path> 
     Some(components.as_path())
 }
 
-/// Compares locations, with case-insensitive leaves on macOS and Windows.
+/// Returns whether two paths are equal, without reading the disk.
+///
+/// On macOS and Windows the last component ignores case, because the default
+/// file systems there do.
 #[must_use]
 pub fn same_path(a: &Path, b: &Path) -> bool {
     #[cfg(any(target_os = "macos", windows))]
@@ -803,17 +865,18 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     a == b
 }
 
-/// Compares locations, including absent equal paths, and existing file identities.
-/// Existing sibling symlinks and hard links can identify the same file.
+/// Returns whether two paths are equal, or name one existing file, also through a
+/// link.
 ///
 /// # Errors
-/// Returns the filesystem error when identity cannot be determined.
+/// Returns the file system error when the identity cannot be determined. A
+/// caller that would delete the file must keep it then.
 pub fn file_identity_matches(a: &Path, b: &Path) -> std::io::Result<bool> {
     if same_path(a, b) {
         return Ok(true);
     }
     let result = same_file::is_same_file(a, b);
-    // Unix stat identifies files without permission to open their contents.
+    // `is_same_file` opens both files. Their metadata needs no read permission.
     #[cfg(unix)]
     if result.is_err()
         && let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b))
@@ -824,8 +887,10 @@ pub fn file_identity_matches(a: &Path, b: &Path) -> std::io::Result<bool> {
     result
 }
 
-/// Whether file identity cannot be checked and sharing must be kept conservative.
-/// Known missing files cannot alias an existing file at a different normalized path.
+/// Returns whether two paths could name one file although no check can tell.
+///
+/// A caller must then treat the file as shared. A path that does not exist
+/// shares no file with another path.
 #[must_use]
 pub fn path_identity_undetermined(a: &Path, b: &Path) -> bool {
     if same_path(a, b) {
@@ -845,7 +910,11 @@ pub fn path_identity_undetermined(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Compares aliases and whole outbox families, including both owner spellings.
+/// Returns whether two coordinates name one entry or one audit outbox.
+///
+/// The comparison ignores case and the split between account and service, as
+/// some keyring stores do. All generations of an outbox and their owner entries
+/// are one resource, so a sibling keeps each of them.
 #[must_use]
 pub fn same_coordinate(a: &KeyringEntryRef, b: &KeyringEntryRef) -> bool {
     fn family(alias: String) -> String {

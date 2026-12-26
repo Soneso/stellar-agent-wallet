@@ -1,4 +1,4 @@
-//! Mainnet spending presets.
+//! Spending presets: policy bodies derived from a tolerated loss.
 //!
 //! A preset names an archetype, a tolerated loss `L` over `T` unattended
 //! days, a typical payment `p`, and a 1d rounding quantum `q`.
@@ -8,18 +8,19 @@
 //! checked `i128` stroop arithmetic (one unit is 10^7 stroops):
 //!
 //! - `W = L / ceil(T/7)`, `D = q·floor(min(W, 2L/T)/q)`, `P = f·D`.
-//! - `A = min(max(P/2, p), P)` for shop and business, `U = D/4` for an api preset with an
-//!   unlisted budget, and an unlisted payment of at most `P/2`.
+//! - `A = min(max(P/2, p), P)` for shop and business. An api preset with an
+//!   unlisted budget has `U = D/4` per day and `P/2` per payment.
 //! - `1h = max(6, ceil(D/(8p)))` and `1m = min(60, max(2, ceil(1h/6)))`.
 //! - `M = ceil₀.₁(reserve + (D/p)·c)`,
 //!   `R = ceil₁(max(ceil₀.₁(M + T·(D/p)·c), M + 0.1))` in whole XLM, and
 //!   `B = min(W·ceil(T/7), D·T)`, with `c` the fee cap per operation.
 //!
 //! [`policy_body`](crate::policy::v1::presets::policy_body) writes the
-//! unsigned `version = 2` body of a derivation,
+//! unsigned `version = 2` body of a derivation.
 //! [`summarize`](crate::policy::v1::presets::summarize) reads the spending
-//! bounds of any policy body, and [`plan`](crate::policy::v1::presets::plan)
-//! states the funding plan of a derivation.
+//! bounds of any policy body.
+//! [`plan`](crate::policy::v1::presets::plan) states the funding plan of a
+//! derivation.
 //!
 //! ```
 //! use stellar_agent_core::policy::v1::presets::{
@@ -71,21 +72,19 @@ use toml_edit::{DocumentMut, InlineTable, Item, Value};
 /// 100-stroop minimum base fee.
 pub const PRESET_FEE_PER_OPERATION_STROOPS: i128 = 10_000;
 
-/// The protocol minimum of a USDC operating account, in stroops: the account
-/// and one trustline at the 0.5 XLM base reserve.
+/// The account and one trustline at the 0.5 XLM base reserve.
 const USDC_RESERVE_STROOPS: i128 = 15_000_000;
 
-/// The protocol minimum of an XLM operating account, in stroops: the account
-/// at the 0.5 XLM base reserve.
+/// The account at the 0.5 XLM base reserve.
 const NATIVE_RESERVE_STROOPS: i128 = 10_000_000;
 
-/// The preset that applies when the operator names none: the first preset.
+/// The preset that applies when the operator names none.
 pub const DEFAULT_PRESET: &str = PRESETS[0].name;
 
-/// Allocation rule for `total_budget` across policy versions.
+/// The operator-facing statement of when a `total_budget` starts again: at
+/// every signing, because the counter belongs to the policy digest.
 pub const TOTAL_BUDGET_ALLOCATION_RULE: &str = "Version 1 policies refuse total_budget; every signing of a version 2 body gives it a new sequence, a new digest, and a new allocation.";
 
-/// States the `total_budget` allocation rule for `policy_version`.
 fn total_budget_allocation_note(policy_version: Option<i64>) -> &'static str {
     match policy_version {
         Some(1) => {
@@ -99,34 +98,25 @@ fn total_budget_allocation_note(policy_version: Option<i64>) -> &'static str {
     }
 }
 
-/// The rounding step of the floor: 0.1 XLM.
 const TENTH_XLM_STROOPS: i128 = 1_000_000;
 
-/// The rounding step of the recommended balance: 1 XLM.
 const WHOLE_XLM_STROOPS: i128 = STROOPS_PER_XLM as i128;
 
 const AUXILIARY_PER_MINUTE: u32 = 2;
 const AUXILIARY_PER_HOUR: u32 = 6;
 
-/// Assumed active operating hours per day when deriving hourly payment call rates.
 const ACTIVE_HOURS_PER_DAY: i128 = 8;
 
-/// Minimum hourly payment call rate derived by presets.
 const MIN_CALLS_PER_HOUR: i128 = 6;
 
-/// Number of 10-minute bursts assumed per hour when deriving per-minute call rates.
 const BURSTS_PER_HOUR: i128 = 6;
 
-/// Length of one burst window in minutes (`60 / BURSTS_PER_HOUR`).
 const BURST_WINDOW_MINUTES: i128 = 60 / BURSTS_PER_HOUR;
 
-/// Minimum per-minute payment call rate derived by presets.
 const MIN_CALLS_PER_MINUTE: i128 = 2;
 
-/// Maximum per-minute payment call rate derived by presets.
 const MAX_CALLS_PER_MINUTE: i128 = 60;
 
-/// The payment tools of a generated body, in rule order.
 const PAYMENT_TOOLS: [&str; 4] = [
     "stellar_pay",
     "stellar_pay_commit",
@@ -134,10 +124,10 @@ const PAYMENT_TOOLS: [&str; 4] = [
     "stellar_x402_authenticated_payment",
 ];
 
-/// The payment tools whose rules carry the balance floor.
 const FLOOR_TOOLS: [&str; 2] = ["stellar_pay", "stellar_pay_commit"];
 
-/// The x402 tools. Without mainnet protections they evaluate without an account view.
+/// On a standard profile these tools evaluate without an account view, so a
+/// balance floor on their rule denies every call.
 const X402_TOOLS: [&str; 2] = [
     "stellar_x402_create_payment",
     "stellar_x402_authenticated_payment",
@@ -158,8 +148,8 @@ pub enum Archetype {
 }
 
 impl Archetype {
-    /// The fraction `f` of the 1d cap one payment may take, as numerator
-    /// and denominator: 1/10, 1/4, 1/1, and 1/2.
+    /// The fraction `f` of the 1d cap one payment may take, as numerator and
+    /// denominator.
     const fn fraction(self) -> (i128, i128) {
         match self {
             Self::Api => (1, 10),
@@ -169,12 +159,10 @@ impl Archetype {
         }
     }
 
-    /// Whether payments above the derived threshold `min(max(P/2, p), P)` request approval.
     const fn requires_approval(self) -> bool {
         matches!(self, Self::Shop | Self::Business)
     }
 
-    /// Whether the archetype offers a budget for unlisted recipients.
     const fn offers_unlisted_budget(self) -> bool {
         matches!(self, Self::Api)
     }
@@ -198,8 +186,7 @@ pub struct PresetSpec {
     pub daily_quantum_stroops: i128,
 }
 
-/// A preset whose loss, typical payment, and quantum are given in hundredths
-/// of a unit.
+/// Takes the amounts in hundredths of a unit.
 const fn spec(
     name: &'static str,
     archetype: Archetype,
@@ -219,8 +206,7 @@ const fn spec(
     }
 }
 
-/// The twelve presets, in archetype order, each with a 1-day, 7-day, and
-/// 14-day period.
+/// Every preset: each archetype with a 1-day, a 7-day, and a 14-day period.
 pub const PRESETS: [PresetSpec; 12] = [
     spec("api-day", Archetype::Api, 200, 1, 1, 100),
     spec("api-week", Archetype::Api, 2_000, 7, 1, 100),
@@ -253,17 +239,8 @@ pub const PRESETS: [PresetSpec; 12] = [
 /// Returns the preset named `name`.
 ///
 /// # Errors
-/// Returns [`PresetError::Invalid`] naming the presets when no preset has
+/// Returns [`PresetError::Invalid`] with the valid names when no preset has
 /// that name.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::presets::{DEFAULT_PRESET, find_preset};
-///
-/// assert_eq!(find_preset(DEFAULT_PRESET).unwrap().unattended_days, 1);
-/// assert!(find_preset("api-month").is_err());
-/// ```
 pub fn find_preset(name: &str) -> Result<&'static PresetSpec, PresetError> {
     PRESETS
         .iter()
@@ -297,7 +274,6 @@ pub enum PresetAsset {
 }
 
 impl PresetAsset {
-    /// The policy identity: `USDC:{issuer}` or `native`.
     fn policy_id(&self) -> String {
         match self {
             Self::Usdc { issuer } => format!("USDC:{issuer}"),
@@ -305,7 +281,6 @@ impl PresetAsset {
         }
     }
 
-    /// The code shown to the operator: `USDC` or `XLM`.
     const fn code(&self) -> &'static str {
         match self {
             Self::Usdc { .. } => "USDC",
@@ -313,7 +288,6 @@ impl PresetAsset {
         }
     }
 
-    /// The protocol minimum of the operating account, in stroops of XLM.
     const fn reserve_stroops(&self) -> i128 {
         match self {
             Self::Usdc { .. } => USDC_RESERVE_STROOPS,
@@ -376,17 +350,6 @@ impl PresetError {
 /// # Errors
 /// Returns [`PresetError::Invalid`] for an empty or malformed amount, zero,
 /// a sign, more than seven decimals, or more stroops than `i128` holds.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::presets::parse_amount;
-///
-/// assert_eq!(parse_amount("2.5").unwrap(), 25_000_000);
-/// assert_eq!(parse_amount("0.0000001").unwrap(), 1);
-/// assert!(parse_amount("0").is_err());
-/// assert!(parse_amount("0.00000001").is_err());
-/// ```
 pub fn parse_amount(text: &str) -> Result<i128, PresetError> {
     let invalid = |why: &str| PresetError::Invalid(format!("amount {text:?} {why}"));
     let (whole, fraction) = match text.split_once('.') {
@@ -421,7 +384,7 @@ pub fn parse_amount(text: &str) -> Result<i128, PresetError> {
 /// The unlisted budget of an api preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DerivedUnlisted {
-    /// The largest unlisted payment, `P/2`, in stroops.
+    /// The budget's per-payment bound, `P/2`, in stroops.
     pub per_payment_stroops: i128,
     /// The unlisted total per rolling day, `U = D/4`, in stroops.
     pub per_day_stroops: i128,
@@ -476,8 +439,6 @@ fn overflow() -> PresetError {
     PresetError::Invalid("the preset amounts overflow the derivation".to_owned())
 }
 
-/// `ceil(numerator / denominator)` for a nonnegative numerator and a positive
-/// denominator.
 fn ceil_div(numerator: i128, denominator: i128) -> i128 {
     let quotient = numerator / denominator;
     if numerator % denominator == 0 {
@@ -487,7 +448,6 @@ fn ceil_div(numerator: i128, denominator: i128) -> i128 {
     }
 }
 
-/// `numerator / denominator` rounded up to a multiple of 0.1 XLM.
 fn ceil_tenth(numerator: i128, denominator: i128) -> Result<i128, PresetError> {
     let step = denominator
         .checked_mul(TENTH_XLM_STROOPS)
@@ -505,7 +465,6 @@ fn add(a: i128, b: i128) -> Result<i128, PresetError> {
     a.checked_add(b).ok_or_else(overflow)
 }
 
-/// Refuses a derived limit of zero, naming it.
 fn nonzero(value: i128, name: &str, asset: &PresetAsset) -> Result<i128, PresetError> {
     if value > 0 {
         Ok(value)
@@ -525,18 +484,17 @@ fn calls(value: i128) -> Result<u32, PresetError> {
 ///
 /// USDC uses the preset's `L`, `p`, and `q`. XLM takes `L` and `p` from the
 /// input, keeps the preset's `T` and `f`, and rounds caps down to one stroop.
-///
-/// The approval threshold of shop and business is the larger of half the
-/// per-payment cap and the typical payment, and at most the per-payment cap:
-/// `A = min(max(P/2, p), P)`, so a typical payment never needs approval.
+/// The [module](self) states the formulas.
 ///
 /// # Errors
 /// - [`PresetError::InputRequired`] when an XLM input lacks the tolerated
 ///   loss or the typical payment.
-/// - [`PresetError::Invalid`] for an amount input on a USDC preset, an
-///   unlisted budget on a preset other than api, a zero or negative amount,
-///   an overflow, a derived `D`, `P`, or `P/2` of zero, or a typical payment
-///   above `P`.
+/// - [`PresetError::Invalid`] for an amount input with USDC, an unlisted
+///   budget on a preset other than api, or a zero or negative amount.
+/// - [`PresetError::Invalid`] for an overflow, a derived `D` or `P` of zero,
+///   a typical payment above `P`, or `P/2` of zero with an unlisted budget.
+/// - [`PresetError::Invalid`] for a preset without unattended days, or with
+///   USDC for a preset without a positive quantum.
 pub fn derive(input: &PresetInput) -> Result<DerivedSpending, PresetError> {
     if input.unlisted_budget && !input.preset.archetype.offers_unlisted_budget() {
         return Err(PresetError::Invalid(format!(
@@ -554,16 +512,12 @@ pub fn derive(input: &PresetInput) -> Result<DerivedSpending, PresetError> {
     Ok(spending)
 }
 
-/// Derives the unlisted-recipient budget offered by an api preset for `input`.
-///
-/// Runs the same input validation and arithmetic as [`derive()`] with
-/// `unlisted_budget = true` and returns the derived unlisted budget directly.
+/// Derives the unlisted budget that `input` would get, whatever its
+/// `unlisted_budget` says. A caller can show the budget before the operator
+/// accepts it.
 ///
 /// # Errors
-///
-/// Returns [`PresetError`] for the same invalid or missing inputs as
-/// [`derive()`], including when `input.preset` does not offer an unlisted
-/// budget.
+/// Fails as [`derive()`] does with `unlisted_budget` set.
 pub fn derive_unlisted_budget(input: &PresetInput) -> Result<DerivedUnlisted, PresetError> {
     if !input.preset.archetype.offers_unlisted_budget() {
         return Err(PresetError::Invalid(format!(
@@ -657,8 +611,7 @@ fn derive_parts<U>(
             code = asset.code()
         )));
     }
-    // The approval threshold is never below the typical payment, so a typical
-    // payment pays unattended: A = min(max(P/2, p), P).
+    // A typical payment pays unattended, so the threshold is never below it.
     let approval = archetype
         .requires_approval()
         .then(|| (per_tx / 2).max(typical));
@@ -671,7 +624,6 @@ fn derive_parts<U>(
     // One day of fees is (D/p)·c; both bounds keep the denominator p exact.
     let daily_fees = mul(daily, fee)?;
     let floor = ceil_tenth(add(mul(reserve, typical)?, daily_fees)?, typical)?;
-    // R starts from the rounded floor, then rounds up to whole XLM.
     let tenths = ceil_tenth(add(mul(floor, typical)?, mul(days, daily_fees)?)?, typical)?
         .max(add(floor, TENTH_XLM_STROOPS)?);
     let recommended = mul(ceil_div(tenths, WHOLE_XLM_STROOPS), WHOLE_XLM_STROOPS)?;
@@ -735,23 +687,23 @@ fn rate_limits(per_minute: u32, per_hour: u32) -> [String; 2] {
 /// Writes the unsigned `version = 2` policy body of `derived` for the profile
 /// `profile_name` on `chain`.
 ///
-/// The body holds `scope = "profile:{profile_name}"` and `sequence = 1`, no
-/// protections table, and no comment. Every rule matches `chain`,
-/// decides `allow`, and sets `allow_opaque_signing = false`:
+/// The body has `scope = "profile:{profile_name}"`, `sequence = 1`, and the
+/// default contract transfer fee cap. It has no protections table. Until one
+/// is added, the body authorizes no protected write, and a protected testnet
+/// profile refuses to load it.
 ///
-/// - `stellar_pay`, `stellar_pay_commit`, and both x402 tools carry the asset
-///   allowlist, the per-payment, 1d, and 1w caps, and the 1m and 1h rate
-///   limits. Shop and business add the approval threshold when it is below
-///   the per-payment cap, a chosen total budget adds `total_budget`, and the
-///   two pay tools add the balance floor.
-/// - Each payment rule's counterparty criterion selects `G_ACCOUNT` and
-///   `C_ACCOUNT` with an empty allowlist, so G, M, C, and W recipients share
-///   one list. No listed recipient is paid until one is added.
-/// - A chosen unlisted budget writes the same `unlisted` table text on every
-///   payment rule. Equal tables share one counter per asset, so one budget
-///   bounds `stellar_pay`, `stellar_pay_commit`, and both x402 tools
-///   together.
-/// - The trustline tools of a USDC profile allow USDC alone; the claim tools
+/// Every rule matches `chain`, decides `allow`, and sets
+/// `allow_opaque_signing = false`:
+///
+/// - The four payment tools carry the asset allowlist, the per-payment, 1d,
+///   and 1w caps, and the 1m and 1h rate limits. Shop and business add the
+///   approval threshold when it is below the per-payment cap. A chosen total
+///   budget adds `total_budget`. The two pay tools add the balance floor.
+/// - The counterparty criterion of a payment rule selects `G_ACCOUNT` and
+///   `C_ACCOUNT` with an empty allowlist. No recipient counts as listed until
+///   the owner signs a body that lists one.
+/// - A chosen unlisted budget is one counter for all four payment tools.
+/// - The trustline tools of a USDC profile allow USDC alone. The claim tools
 ///   carry no asset allowlist. Both take 2 calls per 1m and 6 per 1h.
 /// - The read-only tools carry no criterion. Native account funding, and the
 ///   trustline tools of an XLM profile, have no rule and deny by default.
@@ -847,40 +799,20 @@ pub fn policy_body(profile_name: &str, chain: Caip2, derived: &DerivedSpending) 
     body
 }
 
-/// Adds a recipient to lists selecting its destination kind. G and M join
-/// `G_ACCOUNT` lists; C and W join `C_ACCOUNT` lists. This is how the engine
-/// classifies a destination. An M or W entry covers only its own mux id. A
-/// list that already names the exact recipient is unchanged. The result is an
-/// unsigned body; it takes effect once the owner signs it.
+/// Adds a recipient to every list of `body` that selects its address kind.
+///
+/// G and M addresses are of kind `G_ACCOUNT`, C and W addresses of kind
+/// `C_ACCOUNT`, as in the engine. An M or W entry covers only its own mux id.
+/// A list that already names the exact recipient is unchanged. An existing
+/// `[signature]` table stays but no longer fits an edited body, which takes
+/// effect once the owner signs it again.
+/// [`add_payment_recipient`] is the checked edit: it refuses one that admits
+/// more than the recipient.
 ///
 /// # Errors
-/// Returns [`PresetError::Invalid`] when `body` is not a policy body, when
+/// Returns [`PresetError::Invalid`] when `body` is not valid TOML, when
 /// `recipient` is not a G, M, C, or W address, or when no list of `body`
-/// checks its kind.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::presets::{
-///     PresetAsset, PresetInput, add_recipient, derive, find_preset, policy_body,
-/// };
-/// use stellar_agent_core::profile::caip2::Caip2;
-///
-/// let issuer = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
-/// let derived = derive(&PresetInput {
-///     preset: find_preset("shop-day").unwrap(),
-///     asset: PresetAsset::Usdc { issuer: issuer.into() },
-///     tolerated_loss_stroops: None,
-///     typical_payment_stroops: None,
-///     unlisted_budget: false,
-///     total_budget: false,
-/// })
-/// .unwrap();
-/// let recipient = "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S";
-/// assert!(!policy_body("agent", Caip2::Mainnet, &derived).contains(recipient));
-/// let body = add_recipient(&policy_body("agent", Caip2::Mainnet, &derived), recipient).unwrap();
-/// assert!(body.contains(recipient));
-/// ```
+/// selects its kind. The rest of the body is not checked.
 pub fn add_recipient(body: &str, recipient: &str) -> Result<String, PresetError> {
     let Some((kind, _)) = destination_form(recipient) else {
         return Err(PresetError::Invalid(
@@ -935,10 +867,10 @@ fn append_recipient(list: &mut toml_edit::Array, recipient: &str) {
     }
 }
 
-/// The address gate and base address of a payment destination.
+/// The address kind and the base address of a payment destination.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RecipientForm {
-    /// The address kind the destination requires.
+    /// The counterparty kind: `G_ACCOUNT` or `C_ACCOUNT`.
     pub kind: &'static str,
     /// The underlying G or C address.
     pub base: String,
@@ -949,7 +881,8 @@ pub struct RecipientForm {
 /// Classifies G, M, C, and W payment destinations.
 ///
 /// # Errors
-/// Returns [`RecipientRefusal::Invalid`] for any other form without echoing it.
+/// Returns [`RecipientRefusal::Invalid`] for any other form, without echoing
+/// it.
 pub fn classify_recipient(recipient: &str) -> Result<RecipientForm, RecipientRefusal> {
     let (kind, base) = destination_form(recipient).ok_or(RecipientRefusal::Invalid)?;
     Ok(RecipientForm {
@@ -959,18 +892,20 @@ pub fn classify_recipient(recipient: &str) -> Result<RecipientForm, RecipientRef
     })
 }
 
-/// The effective consumers of one edited rule.
+/// The tools that one edited rule governs, so that the owner sees each tool
+/// an edit reaches.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RuleScope {
     /// The zero-based position in `rules`.
     pub rule: usize,
-    /// The tools from the four mainnet lists, in list order.
+    /// The governed tools of the four protected tool lists, in list order.
     pub tools: Vec<String>,
-    /// Whether the rule also matches tools outside those lists.
+    /// Whether the rule matches `*`, and so also governs tools outside those
+    /// lists.
     pub wildcard: bool,
 }
 
-/// A recipient addition that requires an owner signature.
+/// A changed body that takes effect once the owner signs it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RecipientAddition {
     /// The edited policy body.
@@ -983,7 +918,7 @@ pub struct RecipientAddition {
     pub kinds_added: Vec<usize>,
     /// The sorted rule indexes where a domain criterion is split.
     pub split_rules: Vec<usize>,
-    /// Every tool governed by each target rule.
+    /// The tools that each target rule governs.
     pub scope: Vec<RuleScope>,
     /// Selected tools whose effective rules have no address gate.
     pub ungated_tools: Vec<String>,
@@ -991,14 +926,14 @@ pub struct RecipientAddition {
     pub denied_tools: Vec<String>,
 }
 
-/// An existing admission that needs no edit.
+/// A recipient that every target list already covers.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RecipientListed {
     /// The destination's address kind.
     pub kind: &'static str,
-    /// The exact entry, or the base when any list relies on it.
+    /// The recipient itself, or its base address when some list holds only that.
     pub covered_by: String,
-    /// Every tool governed by each target rule.
+    /// The tools that each target rule governs.
     pub scope: Vec<RuleScope>,
     /// Selected tools whose effective rules have no address gate.
     pub ungated_tools: Vec<String>,
@@ -1022,15 +957,17 @@ pub enum RecipientRefusal {
     Invalid,
     /// The passphrase does not identify a known network.
     UnknownNetwork,
-    /// The TOML body fails to parse at this byte position.
+    /// The body is not TOML; the value is the byte position. The parser's own
+    /// message is left out because it quotes the body.
     Body(usize),
     /// No editable address list exists for the requested scope.
     ListMissing(String),
-    /// The edit expands permissions beyond one recipient.
+    /// The edit would admit more than the one recipient.
     Unsupported(String),
-    /// The target lists or their consumers require a wider choice.
+    /// The target lists differ, or a target rule governs tools outside the
+    /// selection.
     Ambiguous(String),
-    /// Appending the kind activates these other entries.
+    /// Selecting the recipient's kind would also activate other entries.
     KindConflict(String),
 }
 
@@ -1101,11 +1038,27 @@ fn listed_set(list: &InlineTable) -> std::collections::BTreeSet<&str> {
         .collect()
 }
 
-/// Adds one recipient to every effective address list of the selected payment tools.
-/// An empty selection covers all mainnet payment tools. The owner signs the resulting body.
+/// Adds `recipient` to every address list that decides for the selected
+/// payment tools. An empty selection covers every protected payment tool and
+/// accepts the full scope of their rules.
+///
+/// An edit that would admit more than the one recipient is refused, because
+/// the owner signs the body for the recipient the command names. The caller
+/// obtains the owner signature for [`RecipientEdit::Added`]; the body has no
+/// effect before it.
 ///
 /// # Errors
-/// Refuses invalid input, absent lists, ambiguous scope, and permission changes beyond the named recipient.
+/// - [`RecipientRefusal::Invalid`], [`RecipientRefusal::UnknownNetwork`], or
+///   [`RecipientRefusal::Body`] for an input that cannot be read.
+/// - [`RecipientRefusal::ListMissing`] when a selected tool is no payment tool
+///   or has no editable rule, or when no target rule has an address list.
+/// - [`RecipientRefusal::Unsupported`] when a target list selects a reserved
+///   kind, a recipient G also becomes a known issuer, or a list with an
+///   `unlisted` mode also checks home domains.
+/// - [`RecipientRefusal::Ambiguous`] when a target rule governs a tool outside
+///   the selection, or the target lists hold different entries.
+/// - [`RecipientRefusal::KindConflict`] when selecting the recipient's kind
+///   activates other entries of a list.
 pub fn add_payment_recipient(
     body: &str,
     network_passphrase: &str,
@@ -1234,7 +1187,9 @@ fn target_recipient_lists<'a>(
     Ok(lists)
 }
 
-/// Coverage and kind conflict are disjoint because coverage requires every list to select the recipient's kind.
+/// Returns the recipient when every list names it exactly, or its base address
+/// when every list names one of the two. A list that does not select the
+/// recipient's kind covers nothing, whatever it holds.
 fn recipient_coverage(
     lists: &[(usize, &InlineTable)],
     form: &RecipientForm,
@@ -1465,7 +1420,7 @@ fn apply_recipient_edit(
     }
 }
 
-/// What the owner's signature status of a summarized body is.
+/// The owner signature status of a summarized body, as the caller found it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthorityStatus {
@@ -1483,36 +1438,39 @@ pub enum AuthorityStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeeCapStatus {
-    /// The cap awaits owner verification; enablement supplies an absent preset cap.
+    /// No signed cap applies yet: the body awaits its signature or states no cap.
+    /// A missing cap is reported as the preset cap that enablement writes.
     Planned,
-    /// The verified body's protection table holds the cap.
+    /// The protections table of the verified body holds the cap.
     Signed,
-    /// No integer cap can be reported from the unavailable or malformed body.
+    /// The authority is unavailable, or the verified cap is not an integer.
     Unavailable,
 }
 
-/// The authority or fallback governing a reported contract total fee bound.
+/// Why a contract transfer fee bound is in effect or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContractTransferFeeCapStatus {
-    /// The owner signature and policy admission checks passed.
+    /// The caller verified the body, and the body declares the cap.
     Verified,
-    /// The body declares a cap that needs owner signing and verification.
+    /// The body declares a cap that the owner has yet to sign.
     RequiresSignature,
-    /// No cap is declared; unprotected testnet uses its default.
+    /// The body declares no cap, and standard testnet uses its default.
     TestnetDefault,
-    /// Required contract fee consent is absent, including on protected testnet.
+    /// The body declares no cap, and its profile needs one: mainnet or a
+    /// protected testnet profile.
     Required,
-    /// The body or its authority could not be verified.
+    /// The declared cap is malformed, or the authority is unavailable.
     Unavailable,
 }
 
-/// Configured and effective full transaction bounds, in stroops.
+/// The bound on the total fee of one contract transfer transaction, in
+/// stroops.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ContractTransferFeeReport {
-    /// The optional root value; `None` means the body declares no cap.
+    /// The declared cap; `None` when the body declares none or a malformed one.
     pub configured_stroops: Option<u32>,
-    /// The verified cap or testnet fallback, when established.
+    /// The verified cap or the testnet default; `None` when neither applies.
     pub effective_stroops: Option<u32>,
     /// Why the effective bound is present or absent.
     pub status: ContractTransferFeeCapStatus,
@@ -1559,10 +1517,10 @@ pub fn contract_transfer_fee_report(
 
 /// A value the summary states once for several tools.
 ///
-/// It serializes tagged, so no value of `T` reads as the marker: an agreed
-/// value as `{"uniform": value}`, an agreed absence as `{"uniform": null}`,
-/// and differing values as the string `"per_tool"`; the per-tool entries
-/// then state each tool's value.
+/// It serializes tagged, so no value of `T` reads as the marker. An agreed
+/// value is `{"uniform": value}`, an agreed absence `{"uniform": null}`, and
+/// differing values the string `"per_tool"`. The per-tool entries then state
+/// each tool's value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Agreed<T> {
@@ -1573,7 +1531,6 @@ pub enum Agreed<T> {
 }
 
 impl<T: PartialEq> Agreed<T> {
-    /// The agreed value of `values`, one per contributing tool.
     fn of(values: impl IntoIterator<Item = Option<T>>) -> Self {
         let mut values = values.into_iter();
         let Some(first) = values.next() else {
@@ -1622,7 +1579,6 @@ pub enum Treatment {
 }
 
 impl Treatment {
-    /// The unlisted mode that names this treatment of an address in no list.
     const fn unlisted_mode(self) -> &'static str {
         match self {
             Self::Allowed => "unrestricted",
@@ -1654,54 +1610,48 @@ pub struct ToolLimits {
     pub decision: &'static str,
     /// The rule's per-payment cap.
     pub per_tx_cap: Option<String>,
-    /// At most the largest single payment to a listed recipient the rule
-    /// pays without the unlisted budget, or to any address under a rule
-    /// without a counterparty criterion: the smallest of the per-payment cap
-    /// and every amount counter's limit. `0` when no such recipient exists.
+    /// At most the largest single payment to a listed recipient that the rule
+    /// pays without the unlisted budget. Without a counterparty criterion it
+    /// covers every address. `0` when no such recipient exists.
     pub largest_payment: Option<String>,
-    /// At most the largest single payment through the unlisted budget or to
-    /// an address in no list; when every such payment goes through the
-    /// budget and `unlisted_exhaustion` is `deny`, also its per-payment bound
-    /// and window cap. Where it is `approval`, a payment beyond the budget's
-    /// bounds needs approval, and neither bound limits this amount. `0` when the rule pays no
-    /// such recipient.
+    /// At most the largest single payment through the unlisted budget or to an
+    /// address in no list. The budget's bounds limit it only when every such
+    /// payment goes through the budget and `unlisted_exhaustion` is `deny`. `0`
+    /// when the rule pays no such recipient.
     pub unlisted_largest_payment: Option<String>,
     /// Every period cap of the rule, one per window, shortest window first.
     pub period_caps: Vec<PeriodCap>,
     /// Every rate limit of the rule, shortest window first.
     pub rate_caps: Vec<RateCap>,
     /// The non-renewing total of the signed policy digest; see
-    /// `TOTAL_BUDGET_ALLOCATION_RULE`.
+    /// [`TOTAL_BUDGET_ALLOCATION_RULE`].
     pub total_budget: Option<String>,
     /// The amount above which a payment requests approval.
     pub approval_above: Option<String>,
-    /// At most what this tool alone pays without approval in each window of
-    /// the asset, and in `total` under the signed policy digest, to the
-    /// recipients of `largest_payment`. When it pays one, it is also at most what it
-    /// pays every recipient together. Only payments the evaluation allows
-    /// count; a payment that requests approval never does. `0` when no such
-    /// recipient is paid with `allow`, `null` for no bound.
+    /// At most what this tool alone pays without approval to the recipients of
+    /// `largest_payment`: one entry per window of the asset, and `total` for the
+    /// signed policy digest. A payment that requests approval does not count. `0`
+    /// when no such recipient is paid with `allow`, `null` for no bound.
     pub bounds: Vec<PeriodBound>,
     /// At most what this tool alone pays without approval through the
     /// unlisted budget and to addresses in no list, per window. `0` when the
     /// rule pays neither with `allow`.
     pub unlisted_bounds: Vec<PeriodBound>,
-    /// The criterion kinds and shapes of the rule the bounds do not model;
-    /// each marks the tool's bounds as not known to be reachable.
+    /// The criterion kinds and shapes of the rule that the bounds do not model.
+    /// Any entry leaves the tool's bounds above zero not known to be reachable.
     pub unmodeled_criteria: Vec<String>,
     /// How the tool treats an address in no list: `deny`, `approval`,
     /// `budget`, `approval_within_budget`, or `unrestricted` when its rule
     /// carries no counterparty criterion and allows.
     pub unlisted_mode: &'static str,
-    /// The largest payment the rule's unlisted budget admits without
-    /// approval; it bounds every recipient treated as budgeted unless
-    /// `unlisted_exhaustion` is `approval`. `null` without a budget.
+    /// The largest payment the unlisted budget admits without approval. `null`
+    /// without a budget.
     pub unlisted_per_tx_cap: Option<String>,
-    /// The rule's unlisted budget per window. `null` without a budget.
+    /// The unlisted budget over its window. `null` without a budget.
     pub unlisted_period_cap: Option<PeriodCap>,
-    /// The decision for a payment beyond the rule's unlisted budget:
-    /// `approval` under effective protected requirements, `deny` under standard requirements,
-    /// and `unbudgeted` without a budget.
+    /// The decision for a payment beyond the unlisted budget: `approval` on a
+    /// protected profile, `deny` on a standard one, and `unbudgeted` without a
+    /// budget.
     pub unlisted_exhaustion: &'static str,
     /// Every recipient a payment rule lists, with this tool's treatment.
     pub recipients: Vec<RecipientTreatment>,
@@ -1739,9 +1689,9 @@ pub struct PeriodBound {
     pub window: String,
     /// At most this amount; `null` for no bound.
     pub amount: Option<String>,
-    /// Whether a sequence of payments the evaluation allows is known to pay
-    /// exactly the amount, with the operating account funded above any
-    /// floor. Otherwise the amount reads as "at most".
+    /// Whether a sequence of allowed payments is known to pay exactly the
+    /// amount, with the operating account funded above any floor. Otherwise the
+    /// amount reads as "at most".
     pub reachable: bool,
 }
 
@@ -1762,10 +1712,12 @@ pub struct Counter {
     /// `amount` for a period cap, `total` for a total budget, `unlisted` for
     /// an unlisted budget, or `calls` for a rate limit.
     pub kind: &'static str,
-    /// The bucket the counter is keyed by: the normalized asset identifier
-    /// (`asset_normalise`) for period caps, the canonical identity
-    /// (`total_budget_identity`) for total budgets,
-    /// `unlisted:<canonical_identity>` for unlisted budgets, or `rate_limit`.
+    /// The bucket of the counter. A period cap uses the asset as written, with
+    /// native aliases normalized, so `CODE:ISSUER` and the contract address of
+    /// one asset have separate counters, each with its own limit. A total
+    /// budget uses the identity that every spelling of the asset shares. An
+    /// unlisted budget puts `unlisted:` before that identity. A rate limit uses
+    /// `rate_limit`.
     pub identifier: String,
     /// The window, or `total` for the total budget.
     pub window: String,
@@ -1786,17 +1738,17 @@ pub struct AssetBound {
     /// A rolling window, or `total` for the allocation of the signed policy
     /// digest.
     pub window: String,
-    /// At most this amount; `null` when some tool pays without a bound;
+    /// At most this amount; `null` when some tool pays without a bound.
     /// `per_tool` when the tools' bounds differ within one counter or their
-    /// counters overlap, and the per-tool bounds apply.
+    /// counters overlap; the per-tool bounds then apply.
     pub amount: Agreed<String>,
     /// The counters that bind it, one per independent group of tools.
     pub counters: Vec<String>,
     /// Whether the amount is the sum over several separate counters of the
     /// asset.
     pub summed_over_counters: bool,
-    /// Whether a sequence of payments the evaluation allows is known to pay
-    /// exactly the amount. Otherwise the amount reads as "at most".
+    /// Whether a sequence of allowed payments is known to pay exactly the
+    /// amount. Otherwise the amount reads as "at most".
     pub reachable: bool,
 }
 
@@ -1824,7 +1776,7 @@ pub struct AssetLimits {
     /// Every window any tool caps, shortest first.
     pub period_caps: Vec<AgreedPeriodCap>,
     /// The non-renewing total of the signed policy digest; see
-    /// `TOTAL_BUDGET_ALLOCATION_RULE`.
+    /// [`TOTAL_BUDGET_ALLOCATION_RULE`].
     pub total_budget: Agreed<String>,
     /// The amount above which a payment requests approval.
     pub approval_above: Agreed<String>,
@@ -1833,16 +1785,14 @@ pub struct AssetLimits {
     pub unlisted_mode: Agreed<&'static str>,
     /// The tools that admit an address in no list.
     pub unlisted_tools: Vec<String>,
-    /// The largest unlisted payment, agreed over `unlisted_tools`.
+    /// The budget's per-payment bound, agreed over `unlisted_tools`.
     pub unlisted_per_tx_cap: Agreed<String>,
     /// The unlisted budget per window, agreed over `unlisted_tools`.
     pub unlisted_period_cap: Agreed<PeriodCap>,
     /// Every counter the evaluation keeps for the asset.
     pub counters: Vec<Counter>,
-    /// At most what the asset loses without approval in every window of the
-    /// asset, and in `total`, to the recipients of [`ToolLimits::bounds`].
-    /// When every paying tool pays such a recipient, it is also at most what
-    /// every payment together loses.
+    /// At most what the asset loses without approval to the recipients of
+    /// [`ToolLimits::bounds`], per window and in `total`.
     pub bounds: Vec<AssetBound>,
     /// At most what the asset loses without approval through the unlisted
     /// budget and to addresses in no list, per window.
@@ -1870,13 +1820,14 @@ pub struct AgreedRate {
     pub calls: Agreed<u32>,
 }
 
-/// The payment call limits. Every tool counts against the same bucket per
-/// window, and each tool's rule compares that count with its own limit.
+/// The payment call limits. The tools whose rules limit a window count in one
+/// bucket for it, and each rule compares that count with its own limit. A call
+/// under a rule without a limit in the window does not count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RateLimits {
     /// Every window a payment rule limits, shortest first.
     pub windows: Vec<AgreedRate>,
-    /// Whether every tool counts against the same buckets; always `true`.
+    /// Whether the tools that limit a window share its bucket; always `true`.
     pub shared_across_tools: bool,
     /// The limits of each payment tool.
     pub tools: Vec<ToolRate>,
@@ -1913,31 +1864,31 @@ pub struct AuxiliaryRateLimit {
 /// The recipients the payment rules admit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Recipients {
-    /// The counterparty kinds checked.
+    /// The counterparty kinds the payment rules select.
     pub kinds: Vec<String>,
     /// Every recipient a payment rule lists, with its treatment.
     pub listed: Vec<ListedRecipient>,
     /// The tools whose rule carries no counterparty criterion and so admits
     /// every recipient.
     pub unrestricted_tools: Vec<String>,
-    /// The tools for which no listed recipient exists yet: their lists name
-    /// no recipient they pay, so they pay listed recipients nothing, and
-    /// their listed bounds and largest payment are 0 until one is added.
+    /// The tools whose lists name no recipient that they pay in some asset.
+    /// Their listed bounds and largest payment in that asset are 0.
     pub without_listed_recipient: Vec<String>,
 }
 
-/// The mainnet tools a body admits and the ones it denies by default.
+/// The protected tools a body admits and the ones it denies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ToolCoverage {
     /// Tools with an effective `allow` or `require_approval` rule.
     pub covered: Vec<String>,
-    /// Tools without one, which the engine denies.
+    /// Tools whose first matching rule denies, or that no rule matches.
     pub uncovered: Vec<String>,
 }
 
-/// The spending bounds of a policy body. Every bound states at most what can
-/// be spent: no sequence of payments the evaluation allows exceeds it. A
-/// bound marked `reachable` is also spent exactly by some sequence.
+/// The spending bounds of a policy body.
+///
+/// For a body the loader accepts, the amounts these bounds specify limit
+/// spending without approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SpendingSummary {
     /// The signature status supplied by the caller.
@@ -1962,16 +1913,16 @@ pub struct SpendingSummary {
     /// The fee cap in XLM, the maximum per classic operation. Soroban
     /// resource fees are outside it.
     pub max_fee_per_classic_operation_xlm: Option<String>,
-    /// The configured contract total cap and its verified or default provenance.
+    /// The fee bound of a contract transfer.
     pub contract_transfer_fee_cap: ContractTransferFeeReport,
-    /// The balance floor in XLM, agreed over paying non-x402 tools whose rule
-    /// carries a floor; see `balance_floors` when tools differ.
+    /// The balance floor in XLM, agreed over the payment tools outside x402 whose
+    /// rule carries one; see `balance_floors` when they differ.
     pub balance_floor_xlm: Agreed<String>,
     /// The balance floor of each payment tool.
     pub balance_floors: Vec<ToolFloor>,
     /// The admitted recipients.
     pub recipients: Recipients,
-    /// The covered and uncovered mainnet tools.
+    /// The covered and uncovered protected tools.
     pub tools: ToolCoverage,
     /// Statements that hold for these bounds.
     pub notes: Vec<String>,
@@ -2023,8 +1974,8 @@ fn read_rules(body: &DocumentMut) -> Vec<RuleView<'_>> {
         .collect()
 }
 
-/// The first rule matching `tool` on `chain`, the one the engine applies,
-/// when it admits calls.
+/// Returns the first rule that matches, as the engine picks it, unless it
+/// denies.
 fn effective<'r, 'a>(
     rules: &'r [RuleView<'a>],
     tool: &str,
@@ -2087,8 +2038,8 @@ fn rate_limit_caps<T: Ord>(
     caps
 }
 
-/// Every rate limit of a rule per window, shortest first: the tightest
-/// limit and the number of criteria counting each call.
+/// Keeps the tightest limit per window and counts the criteria behind it,
+/// because each of them records the call.
 fn rule_rates(rule: &RuleView<'_>) -> Vec<RateCap> {
     let mut rates = rate_limit_caps(rule, calls_of);
     rates.sort_by_key(|(window, _, _)| window.as_secs());
@@ -2106,8 +2057,6 @@ fn min_present<T: Ord + Copy>(values: impl IntoIterator<Item = Option<T>>) -> Op
     values.into_iter().flatten().min()
 }
 
-/// The display code of a policy asset identity: `XLM` for native, else the
-/// code before the issuer.
 fn asset_code(asset: &str) -> &str {
     if asset == "native" {
         "XLM"
@@ -2116,9 +2065,8 @@ fn asset_code(asset: &str) -> &str {
     }
 }
 
-/// What the counterparty criteria of a rule do with one recipient. Every
-/// criterion applies: one that denies denies the call, one in `approval`
-/// mode escalates it, and one in `budget` mode bounds it by the budget.
+/// The effects of all counterparty criteria on one recipient. They combine:
+/// a denial wins, and approval and budget apply together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Flags {
     denied: bool,
@@ -2138,16 +2086,13 @@ impl Flags {
     }
 }
 
-/// The window label of the total budget's counter, which never renews.
 const TOTAL: &str = "total";
 
-/// The bucket of the rate counters, shared by every tool's `rate_limit`.
 const RATE_BUCKET: &str = "rate_limit";
 
-/// The criterion kinds the bound computation models. Every other kind of a
-/// payment rule marks the tool's bounds as not known to be reachable; an
-/// unmodeled criterion can only refuse more, so each bound stays an upper
-/// bound.
+/// The criterion kinds the bound computation models. Any other kind can only
+/// refuse more, so each bound stays an upper bound. The tool's bounds above
+/// zero are then not known to be reachable.
 const MODELED_CRITERION_KINDS: &[&str] = &[
     "asset_allowlist",
     "per_tx_cap",
@@ -2159,42 +2104,33 @@ const MODELED_CRITERION_KINDS: &[&str] = &[
     "balance_floor",
 ];
 
-/// The counterparty kinds the recipient model reads. They are alternatives:
-/// a criterion lists a recipient when it selects the recipient's kind and
-/// its allowlist holds the recipient, for an M address its base G, or for a
-/// W address its base C.
+/// The counterparty kinds the recipient model reads. They are alternatives,
+/// as in the engine: a criterion lists a recipient through the one kind the
+/// recipient has.
 const MODELED_COUNTERPARTY_KINDS: [&str; 2] = ["G_ACCOUNT", "C_ACCOUNT"];
 
-/// Whether a list entry is a payment destination: a G, M, C, or W address,
-/// as the engine classifies a destination.
 fn is_address(entry: &str) -> bool {
     destination_form(entry).is_some()
 }
 
 /// The criterion kinds that make a recipient's class depend on a verified
-/// domain, which the summary does not model.
+/// domain, which the summary does not know.
 const CLASS_CONDITION_KINDS: [&str; 1] = ["home_domain_resolved"];
 
-/// A counter key as the evaluation builds it: the bucket and the window
-/// (`total` for the total budget). `per_period_cap` keys the identifier as
-/// written, with the native aliases normalized; `total_budget` keys the
-/// identity every spelling of its asset shares
-/// ([`total_budget_identity`]); an unlisted budget keys `unlisted:` and that
-/// identity; every `rate_limit` shares the `rate_limit` bucket of its window.
+/// The bucket and the window of a counter, as the evaluation keys it.
+/// [`Counter::identifier`] states the bucket of each kind. Two tools share a
+/// limit exactly when their keys are equal, so this must follow the engine.
 type CounterKey = (String, &'static str);
 
-/// What a counter counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CapKind {
-    /// Stroops of the asset.
     Amount,
-    /// Calls.
     Calls,
 }
 
-/// One counter a rule writes for the asset: its key, its window in seconds
-/// (`None` for the total budget), the tightest limit its criteria apply,
-/// and how many of the rule's criteria write each payment to it.
+/// One counter a rule writes for the asset. `secs` is `None` for the total
+/// budget, `limit` is the tightest its criteria apply, and `writers` is how
+/// many of them write each payment to it.
 #[derive(Debug, Clone)]
 struct CapView {
     key: CounterKey,
@@ -2207,7 +2143,6 @@ struct CapView {
     unlisted_only: bool,
 }
 
-/// The recipient class of a bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
     /// Recipients the rule lists and pays without the unlisted budget, and
@@ -2217,34 +2152,24 @@ enum Class {
     Unlisted,
 }
 
-/// One tool's effective rule, read for one asset.
 struct ToolView {
     tool: String,
     decision: &'static str,
     per_tx: Option<i128>,
     approval: Option<i128>,
-    /// Every counter the rule writes for the asset.
     caps: Vec<CapView>,
-    /// The criterion kinds and shapes of the rule the computation does not
-    /// model.
     unmodeled: Vec<String>,
-    /// The budget's per-payment bound and window cap, when the rule carries
-    /// one for the asset.
+    /// The per-payment bound and the window cap of the unlisted budget.
     budget: Option<(Option<i128>, Option<PeriodCap>)>,
-    /// A payment beyond the budget requests approval, as the evaluation on
-    /// a protected profile decides.
+    /// A payment beyond the budget requests approval, as on a protected profile.
     budget_escalates: bool,
-    /// An x402 rule with a floor denies every call on a standard profile.
+    /// The rule denies every call; see [`ToolLimits::denies_every_call`].
     blocked: bool,
-    /// The treatment of an address in no list.
     unlisted: Treatment,
-    /// The treatment of each recipient any payment rule lists.
     recipients: Vec<(String, Treatment)>,
-    /// The rule carries no counterparty criterion and pays every address.
     open: bool,
-    /// The summary models which class a recipient falls in: every
-    /// counterparty criterion lists addresses only, and no verified-domain
-    /// condition applies.
+    /// The rule decides a recipient's class by its address alone. Otherwise only
+    /// the restrictions that hold for every recipient enter a bound.
     classified: bool,
 }
 
@@ -2262,7 +2187,6 @@ impl ToolView {
             .min()
     }
 
-    /// The tightest amount cap per window, shortest window first.
     fn period_caps(&self) -> Vec<(u64, &'static str, i128)> {
         let mut caps: Vec<(u64, &'static str, i128)> = Vec::new();
         for cap in self.amount_caps() {
@@ -2278,7 +2202,6 @@ impl ToolView {
         caps
     }
 
-    /// The rate counters of the rule, shortest window first.
     fn rate_caps(&self) -> Vec<RateCap> {
         let mut caps: Vec<&CapView> = self
             .caps
@@ -2295,10 +2218,8 @@ impl ToolView {
             .collect()
     }
 
-    /// Whether every payment of the class goes through the unlisted budget:
-    /// the class has a recipient and an address in no list is budgeted or
-    /// denied. Without a modeled classification no payment is known to meet
-    /// the budget.
+    /// Whether every payment of the class goes through the unlisted budget.
+    /// Without a modeled classification no payment is known to meet the budget.
     fn budgeted(&self, class: Class) -> bool {
         self.classified
             && class == Class::Unlisted
@@ -2315,11 +2236,6 @@ impl ToolView {
             .any(|(recipient, t)| is_address(recipient) && treatments.contains(t))
     }
 
-    /// Whether some recipient of the class exists. The listed class holds a
-    /// recipient the rule lists and pays without the unlisted budget, and
-    /// every address under a rule without a counterparty criterion. The
-    /// unlisted class holds a listed recipient the rule pays through the
-    /// budget, and an address in no list the rule admits.
     fn has_recipient(&self, class: Class) -> bool {
         match class {
             Class::Listed => {
@@ -2335,14 +2251,12 @@ impl ToolView {
         }
     }
 
-    /// Whether the tool pays any recipient of the class. Without a modeled
-    /// classification any recipient may fall in either class.
+    /// Without a modeled classification any recipient may fall in either class.
     fn admits(&self, class: Class) -> bool {
         !self.blocked && (!self.classified || self.has_recipient(class))
     }
 
-    /// Whether the tool pays some recipient of the class with `allow`: its
-    /// rule allows, and the class holds a recipient no criterion escalates.
+    /// Whether the tool pays some recipient of the class without approval.
     /// Without a modeled classification any recipient may be one.
     fn pays_unattended(&self, class: Class) -> bool {
         self.decision == "allow"
@@ -2357,12 +2271,9 @@ impl ToolView {
                 })
     }
 
-    /// The largest single payment to the class the evaluation allows
-    /// without approval: the largest admitted payment, at most the approval
-    /// threshold, the budget's per-payment bound, and the limit of every
-    /// unlisted allowance counter the class pays through, which the
-    /// approved maximum omits when the budget escalates. `0` when the
-    /// tool pays no recipient of the class with `allow`.
+    /// The largest single payment to the class that the evaluation allows without
+    /// approval. The budget's bounds always count here: [`Self::largest`] omits
+    /// them when a payment beyond the budget requests approval.
     fn unattended_largest(&self, class: Class) -> Option<i128> {
         if !self.pays_unattended(class) {
             return Some(0);
@@ -2383,8 +2294,6 @@ impl ToolView {
         )
     }
 
-    /// The budget's per-payment bound when every payment of the class goes
-    /// through the budget.
     fn budget_per_tx(&self, class: Class) -> Option<i128> {
         if self.budgeted(class) {
             self.budget.as_ref().and_then(|(per_tx, _)| *per_tx)
@@ -2393,7 +2302,6 @@ impl ToolView {
         }
     }
 
-    /// The counters a payment to the class writes and must fit.
     fn class_caps(&self, class: Class) -> Vec<&CapView> {
         let budgeted = self.budgeted(class);
         self.caps
@@ -2402,10 +2310,7 @@ impl ToolView {
             .collect()
     }
 
-    /// The largest single payment to the class: the smallest of the
-    /// per-payment caps and of every amount counter's limit. The budget's
-    /// per-payment bound and its window counter are among them unless a
-    /// payment beyond the budget requests approval.
+    /// The largest single payment to the class, with or without approval.
     fn largest(&self, class: Class) -> Option<i128> {
         if !self.admits(class) {
             return Some(0);
@@ -2430,13 +2335,14 @@ impl ToolView {
     /// At most what one counter admits in a window of `window` seconds
     /// (`None` for the allocation of the signed policy digest).
     ///
-    /// An amount counter written `m` times per payment admits a total `S`
-    /// with `m·S_before + a ≤ L` for its last payment `a ≤ amax`, so `S` is at
-    /// most `⌊(L − amax)/m⌋ + amax`; `L` when `m` is one. A call counter
-    /// written `m` times admits `⌈N/m⌉` calls of at most `amax` each. A
-    /// counter whose window covers the bound's applies once, a shorter one
-    /// once per window that fits, and a renewing one bounds nothing over an
-    /// unlimited time.
+    /// An amount counter written `m` times per payment admits a total `S` with
+    /// `m·S_before + a ≤ L` for its last payment `a ≤ amax`. So `S` is at most
+    /// `⌊(L − amax)/m⌋ + amax`, which is `L` when `m` is one. A call counter
+    /// written `m` times admits `⌈N/m⌉` calls of at most `amax` each.
+    ///
+    /// A counter whose window covers the bound's applies once, a shorter one once
+    /// per window that fits. A renewing counter bounds nothing over an unlimited
+    /// time.
     fn cap_bound(cap: &CapView, window: Option<u64>, amax: Option<i128>) -> Option<i128> {
         let writers = i128::from(cap.writers.max(1));
         let once = match cap.kind {
@@ -2461,10 +2367,8 @@ impl ToolView {
         }
     }
 
-    /// At most what this tool alone can pay the class in a window without
-    /// approval: the tightest counter bound over payments the evaluation
-    /// allows, `None` without one. Zero when it pays no recipient of the
-    /// class with `allow`. A payment that requests approval never counts.
+    /// At most what this tool alone pays the class in a window without approval:
+    /// the tightest counter bound, or `None` without a counter.
     fn bound(&self, class: Class, window: Option<u64>) -> Option<i128> {
         if !self.pays_unattended(class) {
             return Some(0);
@@ -2477,8 +2381,8 @@ impl ToolView {
         )
     }
 
-    /// The counter that gives the tool's bound in the window: a counter
-    /// covering the window first, shortest first, then a shorter one.
+    /// The counter that gives the tool's bound. A counter that covers the window
+    /// goes before a shorter one, and the shortest of each group goes first.
     fn binding_cap(&self, class: Class, window: Option<u64>) -> Option<&CapView> {
         let bound = self.bound(class, window)?;
         let amax = self.unattended_largest(class);
@@ -2495,14 +2399,12 @@ impl ToolView {
             .find(|cap| Self::cap_bound(cap, window, amax) == Some(bound))
     }
 
-    /// Returns `true` when the class pays no recipient unattended, or when the
-    /// bound and the largest unattended payment are known, every criterion is
-    /// modeled, and the greedy or the staged run reaches the bound; returns
-    /// `false` otherwise, which leaves reachability unestablished.
+    /// Whether a sequence of payments is known to spend the bound exactly.
+    /// `false` means that this is not established.
     ///
-    /// The staged run first pays up to the bound less the largest payment,
-    /// then pays the largest payment, reaching the bound
-    /// `⌊(L − amax)/m⌋ + amax` of an amount counter written `m` times.
+    /// The second run holds back the largest payment and pays it last. That
+    /// reaches the bound `⌊(L − amax)/m⌋ + amax` of an amount counter written `m`
+    /// times.
     fn reachable(&self, class: Class, window: Option<u64>) -> bool {
         if !self.pays_unattended(class) {
             return true;
@@ -2520,16 +2422,14 @@ impl ToolView {
 
     /// The tool's bounds for the class, one per window and one for `total`.
     ///
-    /// A restriction enters a bound only when the summary models the
-    /// condition under which the evaluation applies it. The unlisted budget,
-    /// its per-payment cap, and every other restriction that attaches to a
-    /// recipient class need a modeled classification: every counterparty
-    /// criterion of the rule lists addresses only (`G_ACCOUNT`, `C_ACCOUNT`)
-    /// and no verified-domain condition applies. Otherwise the bounds of both
-    /// classes take only the restrictions that hold for every recipient, are
-    /// not reachable, and `unmodeled_criteria` names the cause. A classified
-    /// class without a recipient, such as an empty list under a mode that
-    /// denies or escalates, has the bound 0, reachable by paying nothing.
+    /// A restriction enters a bound only when the summary models the condition
+    /// under which the evaluation applies it. The unlisted budget attaches to a
+    /// recipient class, so it needs a rule that decides the class by address.
+    /// Otherwise both classes take only the restrictions that hold for every
+    /// recipient, and `unmodeled_criteria` names the cause.
+    ///
+    /// A classified class without a recipient has the bound 0, reachable by paying
+    /// nothing.
     fn class_bounds(&self, class: Class, windows: &[(u64, &'static str)]) -> Vec<PeriodBound> {
         windows
             .iter()
@@ -2586,19 +2486,21 @@ impl ToolView {
     }
 }
 
-/// Maximum simulation steps per `greedy_reaches` run, bounding summary work
-/// on small caps over long windows.
+/// Bounds the summary's work on small caps over long windows. A run that
+/// reaches it counts as not reachable.
 const MAX_GREEDY_STEPS: usize = 200_000;
 
-/// Whether paying greedily, the largest amount every counter admits at each
-/// instant and waiting for the earliest counter to free otherwise, spends
-/// exactly `target` within one closed `window` of seconds (`None` for no
-/// limit). The run follows the evaluation's counters: an amount counter
-/// written `m` times admits `a` while `m·sum + a ≤ L`, a call counter admits a
-/// call while `m·calls < N`, and a window holds the payments at most its
-/// length old. With a positive `reserve`, the run first pays greedily up to
-/// `target − reserve` and then on to `target`; when it can pay nothing more
-/// below that stage, it goes on to `target`.
+/// Whether greedy payments spend exactly `target` within one closed `window`
+/// of seconds (`None` for no limit).
+///
+/// The run pays the largest amount every counter admits, and otherwise waits
+/// for the earliest counter to free. It follows the evaluation's counters: an
+/// amount counter written `m` times admits `a` while `m·sum + a ≤ L`, and a
+/// call counter admits a call while `m·calls < N`. A window holds the payments
+/// at most its length old.
+///
+/// With a positive `reserve`, the run first pays up to `target − reserve`, or
+/// as far as it can, and then on to `target`.
 fn greedy_reaches(
     caps: &[&CapView],
     amax: i128,
@@ -2631,9 +2533,8 @@ fn greedy_reaches(
             let writers = i128::from(cap.writers.max(1));
             let room = match cap.kind {
                 CapKind::Amount => {
-                    // The sum is at most `target`. A saturated product is at
-                    // least every limit, so no room is left, as without the
-                    // overflow.
+                    // The sum is at most `target`, so it cannot overflow. A
+                    // saturated product is at least every limit and leaves no room.
                     let live_sum = live.clone().map(|(_, a)| a).sum::<i128>();
                     cap.limit.saturating_sub(writers.saturating_mul(live_sum))
                 }
@@ -2682,19 +2583,17 @@ fn greedy_reaches(
     false
 }
 
-/// At most what the paying `views` together pay the class in a window
-/// without approval, as the counters admit it.
+/// At most what the paying `views` together pay the class in a window without
+/// approval.
 ///
-/// A tool's payments count in every counter its rule writes, and each
-/// payment must fit every one of them. Whatever the other tools pay, a tool
-/// pays at most its own bound. The tools are grouped by the counter that
-/// gives each its bound. The bound is stated when every group's tools agree
-/// on that counter, its limit, its writers, and their largest unattended
-/// payment, and no two groups share a counter. One group spends at most its
-/// bound, and separate groups spend independently, so the asset spends at
-/// most the sum.
-/// It is reachable when every group's tool reaches its own bound. Otherwise
-/// the per-tool bounds apply.
+/// Whatever the other tools pay, a tool pays at most its own bound. The tools
+/// are grouped by the counter that gives each its bound. One group spends at
+/// most its bound, and groups without a common counter spend independently, so
+/// the asset spends at most the sum.
+///
+/// The sum is stated only when two conditions hold. The tools of a group agree
+/// on the counter's limit, its writers, and their largest unattended payment.
+/// No two groups share a counter. Otherwise the per-tool bounds apply.
 fn combined_bound(
     views: &[&ToolView],
     class: Class,
@@ -2779,13 +2678,12 @@ fn combined_bound(
     }
 }
 
-/// The flags of `recipient` under the counterparty criteria of `rule`;
-/// `None` stands for an address in no list.
+/// The effects of the counterparty criteria of `rule` on `recipient`; `None`
+/// stands for an address in no list.
 ///
-/// A criterion lists the recipient only when three things hold. The
-/// recipient is a G, M, C, or W address, the criterion's `kinds` select its
-/// kind, and its allowlist holds the recipient or its base G or C. An entry
-/// of an unselected kind leaves the recipient unlisted, as in the engine.
+/// A criterion lists the recipient when its `kinds` select the recipient's
+/// kind and its allowlist holds the recipient or its base G or C. An entry of
+/// an unselected kind leaves the recipient unlisted, as in the engine.
 fn recipient_flags(
     rule: &RuleView<'_>,
     recipient: Option<&str>,
@@ -2862,7 +2760,7 @@ fn tool_view(
     let identifier = |c: &InlineTable| {
         asset_normalise(c.get("asset").and_then(Value::as_str).unwrap_or_default())
     };
-    // Every criterion writing one key writes each payment once more; the
+    // Every criterion that writes one key writes each payment once more, and the
     // tightest of their limits applies.
     let mut caps: Vec<CapView> = Vec::new();
     let mut write = |cap: CapView| match caps.iter_mut().find(|c| c.key == cap.key) {
@@ -2984,7 +2882,6 @@ fn tool_view(
         });
     let blocked =
         X402_TOOLS.contains(&tool) && rule.of_kind("balance_floor").next().is_some() && !protected;
-    // A `require_approval` rule escalates every call it does not deny.
     let decision = if rule.decision == "require_approval" {
         "require_approval"
     } else {
@@ -3019,8 +2916,6 @@ fn tool_view(
     })
 }
 
-/// Every recipient the counterparty criteria of `rules` list, in
-/// first-appearance order.
 fn named_recipients(rules: &[&RuleView<'_>]) -> Vec<String> {
     let mut named: Vec<String> = Vec::new();
     for entry in rules
@@ -3035,7 +2930,6 @@ fn named_recipients(rules: &[&RuleView<'_>]) -> Vec<String> {
     named
 }
 
-/// The assets the payment rules name, in first-appearance order.
 fn named_assets(rules: &[&RuleView<'_>], passphrase: &str) -> Vec<String> {
     let mut assets: Vec<String> = Vec::new();
     for rule in rules {
@@ -3071,13 +2965,12 @@ fn amount_string(stroops: Option<i128>) -> Option<String> {
     stroops.map(format_amount)
 }
 
-/// One note per approval threshold of the x402 tools that admit `asset`,
-/// naming the tools that carry it.
+/// One note per approval threshold of the x402 tools that admit `asset`.
 ///
-/// Above the threshold the evaluation requires approval. What the tool then
-/// does depends on the network and the build: a build without mainnet writes
-/// refuses every mainnet payment; every other call without an approval proof
-/// returns a pending approval, on standard and protected testnet too.
+/// What a tool does above the threshold depends on the build. A build without
+/// mainnet writes refuses every mainnet payment. Any other call without an
+/// approval proof returns a pending approval, on testnet too, once its identity,
+/// payer, and persistence checks pass.
 fn x402_approval_notes(views: &[ToolView], asset: &str, mainnet: bool) -> Vec<String> {
     let mut thresholds: Vec<(i128, Vec<&str>)> = Vec::new();
     let paying = |v: &&ToolView| X402_TOOLS.contains(&v.tool.as_str()) && !v.blocked;
@@ -3139,8 +3032,7 @@ fn x402_approval_notes(views: &[ToolView], asset: &str, mainnet: bool) -> Vec<St
     notes
 }
 
-/// One signed total-budget bound: an exact allocation of one asset and the
-/// rules whose `total_budget` criteria state it.
+/// One signed total-budget allocation of an asset and the rules that state it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TotalBound {
     /// The scope specificity of the bound's bucket.
@@ -3153,12 +3045,12 @@ pub struct TotalBound {
     pub rule_indexes: Vec<usize>,
 }
 
-/// Every distinct signed total-budget bound of `body`, in the order of first
-/// appearance. Equal allocations of one asset share a bound; different
-/// allocations stay separate. Reads the raw criteria and their exact stroop
-/// amounts, never a display cap.
+/// Returns the distinct total-budget bounds of `body`, in the order of first
+/// appearance. Equal allocations of one asset share a bound, and different
+/// ones stay separate.
 ///
-/// `None` when a `total_budget` criterion has no readable asset or amount.
+/// Returns `None` when a `total_budget` criterion has no readable asset or
+/// amount. The caller must not read that as a body without a budget.
 #[must_use]
 pub fn total_bounds(body: &DocumentMut, network_passphrase: &str) -> Option<Vec<TotalBound>> {
     let mut bounds: Vec<TotalBound> = Vec::new();
@@ -3188,37 +3080,33 @@ pub fn total_bounds(body: &DocumentMut, network_passphrase: &str) -> Option<Vec<
 
 /// Summarizes the spending bounds of a policy body.
 ///
-/// Uses chain-default protections: mainnet is protected and testnet is standard.
-/// Callers with a profile use [`summarize_for_profile`] for its effective requirements.
+/// The chain decides the protections: mainnet counts as protected and testnet
+/// as standard. A caller with a profile uses [`summarize_for_profile`],
+/// because a testnet profile can be protected too.
 ///
-/// Reads only `body`. For each tool the first matching rule counts, as in
-/// the engine, and a `deny` rule contributes nothing. Every statement holds
-/// for the evaluation: each tool's limits, recipient treatments, and floor
-/// are stated per tool, and an aggregate holds a value only when every
-/// contributing tool states it, else [`Agreed::PerTool`].
+/// The function does not verify `body`. The caller passes one that the loader
+/// or [`crate::policy::v1::loader::validate_unsigned_policy_document`] accepts,
+/// because the bounds need not hold for any other. The document's scope is
+/// ignored. For each tool the first rule that matches the tool and the chain
+/// counts, and a `deny` rule contributes nothing. An aggregate holds a value
+/// only when every contributing tool states it, else [`Agreed::PerTool`].
 ///
-/// Every criterion of a rule applies. A recipient is treated per
-/// counterparty criterion, listed or by that criterion's unlisted mode. The
-/// treatments combine: a denial denies, an `approval` mode escalates, and a
-/// `budget` mode bounds the payment by the budget. As in the engine, the G
-/// and C kinds are alternatives. A criterion lists a G, M, C, or W recipient
-/// when its `kinds` select the recipient's kind. Its allowlist must also
-/// hold the recipient or, for an M or W address, its base G or C address. A
-/// rule without a counterparty criterion admits every recipient, reported as
-/// `unrestricted`. A rule's floor is its highest floor. With mainnet
-/// protections an x402 floor is a funding condition on the payer's observed
-/// balance; without them an x402 rule with a floor denies every call, since
-/// x402 tools evaluate there without an account view.
+/// - Every criterion of a rule applies. A recipient is listed or falls under
+///   the unlisted mode, per counterparty criterion. A denial denies, an
+///   `approval` mode escalates, and a `budget` mode bounds the payment.
+/// - A rule without a counterparty criterion admits every recipient. It is
+///   reported as `unrestricted`, as `approval` when the rule requires approval,
+///   and as `deny` for an x402 tool that the balance floor blocks.
+/// - The highest floor of a rule counts. On a protected profile an x402 floor
+///   is a condition on the payer's observed balance. On a standard profile the
+///   rule denies every call, because x402 tools evaluate there without an
+///   account view.
+/// - A tool's bound in a window is its tightest cap: one whose window covers
+///   it, a shorter one times the windows that fit, or the total budget.
+/// - The asset's bound is one value when the tools agree on a shared counter,
+///   the sum when separate counters bind independent tools, else per tool.
 ///
-/// Period caps use one counter per normalized asset identifier
-/// (`asset_normalise`) and window. Total budgets use one counter per canonical
-/// asset identity (`total_budget_identity`), and unlisted budgets use one per
-/// `unlisted:<canonical_identity>` and window. Every window a rule caps is stated. A tool's bound in a window is its tightest
-/// cap: a cap whose window covers it, a shorter cap times the number of its
-/// windows that fit, or the total budget. The asset's bound is stated only
-/// when it holds exactly: one value when the tools agree on a shared
-/// counter, the sum when separate counters bind independent tools, else per
-/// tool.
+/// [`Counter::identifier`] states which spellings of an asset share a counter.
 #[must_use]
 pub fn summarize(
     body: &DocumentMut,
@@ -3233,12 +3121,13 @@ pub fn summarize(
     )
 }
 
-/// Summarizes policy bounds using the profile's actual network and effective protections.
+/// Summarizes the spending bounds of a policy body under the network and the
+/// protections of `profile`.
 ///
-/// Protected profiles require approval beyond an unlisted budget and evaluate the
-/// balance floor of x402 tools. This describes policy requirements; runtime
-/// admission still determines which operations can run. Other fields follow
-/// [`summarize`].
+/// On a protected profile a payment beyond an unlisted budget needs approval,
+/// and the balance floor of the x402 tools applies. The summary describes the
+/// policy alone: other admission checks still decide whether a call runs.
+/// Everything else follows [`summarize`].
 #[must_use]
 pub fn summarize_for_profile(
     body: &DocumentMut,
@@ -3273,11 +3162,8 @@ fn summarize_with_protection(
     let mut limits = Vec::new();
     let mut approval_notes = Vec::new();
     let mut notes_extra: Vec<String> = Vec::new();
-    // The treatment of each listed recipient by every tool and asset.
     let mut listed_treatments: Vec<Vec<Option<Treatment>>> = vec![Vec::new(); named.len()];
-    // The exhaustion behavior of every tool that admits an address in no list.
     let mut exhaustion: Vec<Option<&'static str>> = Vec::new();
-    // The tools that pay no listed recipient in some asset.
     let mut without_listed: Vec<String> = Vec::new();
     for asset in named_assets(&payment_rules, network_passphrase) {
         let views: Vec<ToolView> = payment
@@ -3286,7 +3172,6 @@ fn summarize_with_protection(
                 tool_view(tool, rule, &asset, network_passphrase, &named, protected)
             })
             .collect();
-        // Every window any counter of a tool keeps, shortest first.
         let mut windows: Vec<(u64, &'static str)> = Vec::new();
         for cap in views.iter().flat_map(|v| &v.caps) {
             if let Some(secs) = cap.secs
@@ -3512,7 +3397,6 @@ fn summarize_with_protection(
         ),
     };
 
-    // Every floor of a rule applies, so a rule's floor is its highest.
     let floors: Vec<Option<i128>> = payment_rules
         .iter()
         .map(|rule| {
@@ -3662,8 +3546,8 @@ fn summarize_with_protection(
     }
 }
 
-/// The funding plan of a derivation, shown at `profile init` only. Amounts
-/// are decimal strings; XLM amounts carry the `_xlm` suffix.
+/// The funding plan of a derivation. Amounts are decimal strings, and XLM
+/// amounts carry the `_xlm` suffix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PresetPlan {
     /// The preset name.
@@ -3678,10 +3562,10 @@ pub struct PresetPlan {
     pub typical_payment: String,
     /// `L/T`, rounded down to one stroop.
     pub even_daily_spend: String,
-    /// The spend the preset fits.
+    /// One sentence with the highest daily spend that fits the preset.
     pub expected_spend_fit: String,
-    /// One sentence when the typical payment exceeds the unlisted
-    /// per-payment cap; the approval threshold is never below it.
+    /// One sentence when the typical payment exceeds the unlisted per-payment
+    /// cap, else empty.
     pub typical_use: Vec<String>,
     /// The operating balance `O` in the payment asset.
     pub operating_balance: String,

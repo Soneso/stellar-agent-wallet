@@ -1,54 +1,14 @@
-//! Profile-name resolution, reconciliation, and path-component validation.
+//! Selection of a profile by name, and the checks of that name.
 //!
-//! Both surfaces, the CLI and the MCP server, select the profile
-//! they operate on from the same two inputs, in the same order, and both turn
-//! the resulting name into a filesystem path component. Keeping the resolver
-//! and the validator here means neither the resolution order nor the safe-name
-//! rule can drift between them.
-//!
-//! # Resolution order
-//!
-//! [`resolve_profile_name`] resolves an explicit argument first, then the
-//! `STELLAR_AGENT_PROFILE` environment variable, then the literal `"default"`.
-//! The order is the one documented in `docs/cli-reference/index.md`.
-//!
-//! # Provenance is part of the result
-//!
-//! The resolver returns [`ResolvedProfileName`], carrying the name **and** the
-//! [`ProfileNameSource`] it came from. Callers that must behave differently for
-//! an explicitly-named profile (the MCP server refuses to fall back to its
-//! synthesized first-run profile when a name was given) key on the variant.
-//! Comparing the resolved name against `"default"` is not equivalent: an
-//! explicit `--profile default` is a named profile, and treating it as
-//! unnamed reintroduces the fallback the refusal exists to prevent.
-//!
-//! # A profile also carries a name, and the two must agree
-//!
-//! A loaded [`Profile`] names itself through `policy_owner_key_id.service`,
-//! whose default is `<OWNER_KEY_SERVICE_PREFIX><profile>` from
-//! [`KeyringEntryRef::default_owner_key`](crate::profile::schema::KeyringEntryRef::default_owner_key).
-//! The MCP server derives its per-profile stores from that field. The CLI
-//! derives the signed policy file and owner-key coordinate from it while
-//! keying the pending-approval store and policy-window state file on the
-//! requested name. A mismatch therefore redirects or splits state across
-//! profiles.
-//!
-//! [`profile_name_mismatch_refusal`] is the single reconciliation both surfaces
-//! apply. It lives here, beside the constructor of the coordinate it inverts,
-//! so the two cannot drift. The refusal is independent of
-//! `profile.policy.engine`: the derivations it guards run for every engine
-//! kind, so attaching it to a V1-only path would skip `Noop` profiles: the
-//! zero-ceremony configuration the getting-started flow recommends.
-//!
-//! The two surfaces do not lay their per-profile state out identically, so the
-//! refusal message is rendered per surface through
-//! [`ProfileNameMismatch::message`] and a [`ProfileStateLayout`] the caller
-//! selects. A message that describes the wrong layout tells the operator
-//! something untrue about their own files.
+//! The CLI and the MCP server share these functions, so both select the same
+//! profile from the same input and refuse the same names.
 
 use crate::profile::schema::Profile;
 
-/// Derives the approval store name from the owner key, falling back to default.
+/// Returns the name that the profile's owner coordinate holds, or `default`.
+///
+/// The fallback would open the approvals of another profile. The caller must
+/// have refused a mismatch through [`profile_name_mismatch_refusal`] first.
 #[must_use]
 pub fn profile_name_for_approval(profile: &Profile) -> String {
     derive_profile_name_from_owner_key(profile)
@@ -56,7 +16,7 @@ pub fn profile_name_for_approval(profile: &Profile) -> String {
         .to_owned()
 }
 
-/// Quotes one argument for a POSIX shell.
+/// Quotes one argument for a POSIX shell, for a command the user can paste.
 #[must_use]
 pub fn shell_word(word: &str) -> String {
     if !word.is_empty()
@@ -129,21 +89,19 @@ pub fn enroll_signer_command(profile_name: &str, options: &str) -> String {
 
 /// Where a resolved profile name came from.
 ///
-/// Returned as part of [`ResolvedProfileName`]. `Flag` and `Env` both mean the
-/// operator named a profile; `Default` means neither input was supplied and the
-/// literal `"default"` was substituted.
+/// Use this to tell a named profile from an unnamed one. The name alone does
+/// not: `--profile default` names a profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileNameSource {
     /// An explicit command-line argument (`--profile <NAME>`).
     Flag,
     /// The `STELLAR_AGENT_PROFILE` environment variable.
     Env,
-    /// Neither input was supplied; the name is the literal `"default"`.
+    /// Neither input was given, so the name is `default`.
     Default,
 }
 
 impl ProfileNameSource {
-    /// Describes the selection source in a protected profile refusal.
     pub(crate) fn selection_description(self) -> &'static str {
         match self {
             Self::Flag => "it was selected by `--profile`",
@@ -152,9 +110,7 @@ impl ProfileNameSource {
         }
     }
 
-    /// Returns the stable short token for structured-log fields.
-    ///
-    /// Values are `"flag"`, `"env"`, and `"default"`.
+    /// Returns the stable value for log fields.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -164,12 +120,10 @@ impl ProfileNameSource {
         }
     }
 
-    /// Returns `true` when the operator named a profile explicitly.
+    /// Returns `true` when the operator named a profile.
     ///
-    /// Both [`Self::Flag`] and [`Self::Env`] are explicit; only [`Self::Default`]
-    /// is not. This is the predicate the MCP server uses to decide whether a
-    /// missing profile file may be replaced by the synthesized first-run
-    /// profile.
+    /// A named profile without a file must refuse. Only an unnamed one may be
+    /// replaced by the built-in testnet profile.
     #[must_use]
     pub fn is_explicit(self) -> bool {
         !matches!(self, Self::Default)
@@ -185,14 +139,17 @@ impl std::fmt::Display for ProfileNameSource {
 /// A resolved profile name together with the input it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedProfileName {
-    /// The effective profile name.
+    /// The profile name, which is not yet checked as a path component.
     pub name: String,
     /// Which input supplied it.
     pub source: ProfileNameSource,
 }
 
 impl ResolvedProfileName {
-    /// Records an explicit profile name at a command-line argument boundary.
+    /// Creates the result for a name that the operator gave as an argument.
+    ///
+    /// This source passes [`check_explicit_selection`], so never call it with a
+    /// name from the environment or a default.
     #[must_use]
     pub fn from_flag(name: impl Into<String>) -> Self {
         Self {
@@ -202,13 +159,14 @@ impl ResolvedProfileName {
     }
 }
 
-/// Requires an explicit `--profile` flag for a protected profile.
-/// `--profile default` has source `Flag` and passes this check.
-/// The `Env` and `Default` sources never select a protected profile.
+/// Refuses a protected profile that the operator did not name with `--profile`.
+///
+/// A forgotten environment variable or the default must not direct a command
+/// at real funds.
 ///
 /// # Errors
-/// Returns `ProfileLoadError::ProtectedRequiresExplicitProfile` when a protected
-/// profile (mainnet or protected testnet) is selected without `--profile`.
+/// Returns `ProfileLoadError::ProtectedRequiresExplicitProfile` for a profile
+/// with mainnet protections whose name has another source than the flag.
 pub fn check_explicit_selection(
     profile: &Profile,
     resolved: &ResolvedProfileName,
@@ -229,30 +187,15 @@ pub fn check_explicit_selection(
     Ok(())
 }
 
-/// Resolves the effective profile name from an explicit argument or the
-/// `STELLAR_AGENT_PROFILE` environment variable, falling back to `"default"`.
+/// Resolves the profile name from `arg`, then `STELLAR_AGENT_PROFILE`, then
+/// `default`.
 ///
-/// Resolution order:
-/// 1. `arg` if `Some`.
-/// 2. `STELLAR_AGENT_PROFILE`.
-/// 3. `"default"`.
+/// The name is not checked. A caller that joins it into a path must first call
+/// [`validate_path_component_ascii_safe`]; the profile loader does so itself.
 ///
-/// A value of the variable that is not valid UTF-8 keeps its place in this
-/// order: each invalid part becomes U+FFFD, which no valid profile name holds,
-/// so it refuses instead of selecting `"default"`.
-///
-/// The returned name is **not** validated as a path component; callers that
-/// join it into a path either call [`validate_path_component_ascii_safe`]
-/// themselves to refuse before doing work, or rely on the profile loader, which
-/// validates before every join.
-///
-/// # Examples
-///
-/// ```text
-/// resolve_profile_name(Some("alice")) // → { name: "alice", source: Flag }
-/// resolve_profile_name(None)          // → env var (source: Env) or
-///                                     //   { name: "default", source: Default }
-/// ```
+/// A value of the variable that is not valid UTF-8 is not skipped, so that it
+/// cannot select `default`. Each invalid part becomes U+FFFD, which no valid name
+/// holds.
 #[must_use]
 pub fn resolve_profile_name(arg: Option<&str>) -> ResolvedProfileName {
     let env_value = std::env::var_os(PROFILE_ENV_VAR);
@@ -262,19 +205,13 @@ pub fn resolve_profile_name(arg: Option<&str>) -> ResolvedProfileName {
     )
 }
 
-/// The environment variable naming the profile when no explicit argument is
-/// supplied.
+/// The environment variable that names the profile without `--profile`.
 pub const PROFILE_ENV_VAR: &str = "STELLAR_AGENT_PROFILE";
 
-// The wallet's own bound for a profile name used as a path component.
 const MAX_PATH_COMPONENT_BYTES: usize = 64;
 
-/// Resolution table for [`resolve_profile_name`], with the environment read
-/// lifted out.
-///
-/// Split from the public entry point so the whole table is unit-testable
-/// without mutating process-global environment state, which requires unsafe
-/// code under Rust 2024. Only the seed-page allocation module may allow it.
+/// Takes the environment value as an argument, because a test cannot set the
+/// variable without unsafe code.
 fn resolve_from_parts(arg: Option<&str>, env_value: Option<String>) -> ResolvedProfileName {
     if let Some(name) = arg {
         return ResolvedProfileName::from_flag(name);
@@ -291,58 +228,20 @@ fn resolve_from_parts(arg: Option<&str>, env_value: Option<String>) -> ResolvedP
     }
 }
 
-/// Validates that a string is safe to use as a filesystem path component.
+/// Checks that a name is safe as one component of a file path.
 ///
-/// Guards against path-traversal attacks on `--profile` and similar
-/// operator-supplied arguments that become part of a file path.
+/// It stops a name that leaves the directory of the wallet or that opens a
+/// device. The rules hold on each platform, so a profile can move between them.
 ///
-/// Rules:
-/// - Non-empty.
-/// - At most 64 characters.
-/// - Only printable ASCII (0x20–0x7E), no control characters.
-/// - No `/`, `\`, `:`, `..` (path separator or traversal characters).
-/// - Not equal to `.` or `..`.
-/// - Does not begin with `-`.
-/// - Does not name a Windows reserved device.
-/// - Is not exactly `CONIN$` or `CONOUT$`.
-///
-/// A leading `-` is refused because the name has to be typed back into the
-/// commands that operate on the profile, where an argument parser reads it as
-/// the next flag rather than as the value: `stellar-agent profile init
-/// --profile -x` is an unexpected-argument error from clap, and the MCP
-/// server's parser reports the same token as a missing value. A name the wallet
-/// accepted here could not be used to select the profile it created.
-///
-/// A Windows reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`,
-/// `LPT1`-`LPT9`, in any letter case, with or without an extension, and with
-/// trailing spaces) is refused on every platform. `<profile_dir>/NUL.toml` opens
-/// the NUL device on Windows rather than a file, so a write to that path is
-/// discarded and a read returns nothing while the path itself still reports as
-/// present; refusing the name everywhere keeps a profile authored on one
-/// platform usable on the others.
-///
-/// `CONIN$` and `CONOUT$` are refused as whole names, and only as whole names.
-/// Windows resolves them through the console layer on an exact match, so
-/// `CONIN$.toml` is an ordinary file and stays a valid profile name, while a
-/// bare `CONIN$` reaches the filesystem unprefixed as the per-profile
-/// counterparty-cache directory component.
+/// The name must have 1 to 64 printable ASCII characters. It must not contain
+/// `/`, `\`, `:` or `..`, equal `.`, or begin with `-`. It must not name a
+/// Windows device. A leading `-` is refused, because an operator types the name
+/// into commands, where it would read as a flag.
 ///
 /// # Errors
 ///
-/// Returns a human-readable error description on validation failure.
-///
-/// # Examples
-///
-/// ```text
-/// validate_path_component_ascii_safe("default")   // Ok(())
-/// validate_path_component_ascii_safe("alice-prod") // Ok(())
-/// validate_path_component_ascii_safe("../etc")    // Err: path traversal
-/// validate_path_component_ascii_safe("..")        // Err: reserved name
-/// validate_path_component_ascii_safe("")          // Err: empty
-/// validate_path_component_ascii_safe("-x")        // Err: leading '-'
-/// validate_path_component_ascii_safe("nul.toml")  // Err: Windows device
-/// validate_path_component_ascii_safe("CONIN$")    // Err: console device
-/// ```
+/// Returns the rule that the name breaks, as fixed text. For a device the text
+/// shows the device name from a table, not the input.
 pub fn validate_path_component_ascii_safe(s: &str) -> Result<(), &'static str> {
     if s.is_empty() {
         return Err("must not be empty");
@@ -361,7 +260,6 @@ pub fn validate_path_component_ascii_safe(s: &str) -> Result<(), &'static str> {
             return Err(r"must not contain '/', '\', or ':' characters");
         }
     }
-    // Reject any embedded `..` (e.g. "foo../bar").
     if s.contains("..") {
         return Err("must not contain '..' (path traversal)");
     }
@@ -377,11 +275,7 @@ pub fn validate_path_component_ascii_safe(s: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Expands to a device table, pairing each device with the refusal that names
-/// it. `$kind` is the adjective the refusal uses for that family.
-///
-/// The pairing is generated rather than written out so a row's refusal cannot
-/// name a device other than the one that row matches.
+/// Pairs each device with its refusal, so that no row can name another device.
 macro_rules! windows_device_table {
     ($kind:literal; $($device:literal),+ $(,)?) => {
         [$((
@@ -391,56 +285,30 @@ macro_rules! windows_device_table {
     };
 }
 
-/// Every name NT resolves to a DOS device, paired with the refusal naming it.
+/// The names that Windows resolves to a device by their stem.
 ///
-/// `COM0`, `COM10`, and `LPT0` are absent because NT does not reserve them. The
-/// superscript `COM¹` / `COM²` / `COM³` forms are absent because both consumers
-/// of this table exclude non-ASCII input before reaching it: the validator by
-/// its printable-ASCII rule, the path builders by mapping every character
-/// outside `[A-Za-z0-9_-]` to `_`.
-///
-/// `CONIN$` and `CONOUT$` are not here. NT's DOS-device rule does not name them:
-/// the console layer resolves them on an exact, unprefixed name, with no
-/// truncation at `.` and no trailing-space trim, so matching them by stem would
-/// refuse `CONIN$.toml`: a name Windows treats as an ordinary file.
-/// [`WINDOWS_CONSOLE_DEVICES`] carries them under the rule they actually follow.
+/// The superscript forms, such as `COM¹`, are absent because both consumers
+/// remove or refuse non-ASCII characters first.
 const WINDOWS_RESERVED_DEVICES: [(&str, &str); 22] = windows_device_table![
     "reserved";
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// The console device names, paired with the refusal naming each one.
-///
-/// Separate from [`WINDOWS_RESERVED_DEVICES`] because they resolve under a
-/// different rule (exact name, no truncation, no trimming), not because they
-/// are a lesser class of device.
+/// The names that Windows resolves to a device only as a whole name.
 const WINDOWS_CONSOLE_DEVICES: [(&str, &str); 2] =
     windows_device_table!["console"; "CONIN$", "CONOUT$"];
 
-/// Returns the refusal for the Windows reserved device `name` resolves to, or
-/// `None` when it resolves to none.
+/// Returns the refusal when Windows would open a reserved device for `name`.
 ///
-/// Windows resolves a reserved name to a device in any letter case and wherever
-/// the name sits in a path. This comparison truncates at the first `.` and
-/// then strips trailing spaces from what is left, in that order.
+/// A file such as `NUL.toml` opens the device, so a write to it is lost.
 ///
-/// The order is the whole point. `"nul .toml"` ends in `l`, so trimming first
-/// would change nothing and the split would then yield `"nul "`, which matches
-/// no device: yet NT truncates it to `"nul "`, strips the space, and opens the
-/// device. Splitting first and trimming second answers every case a
-/// trim-then-split reading catches, plus that one.
+/// The name is cut at the first `.` and then loses its trailing spaces. The
+/// other order would miss `nul .toml`, which Windows also resolves to the
+/// device.
 ///
-/// [`validate_path_component_ascii_safe`] rejects `:` before this comparison.
-/// The path sanitizers replace `:` with `_` before consulting this table.
-///
-/// This is the crate's single reserved-name table, and its two consumers answer
-/// differently: [`validate_path_component_ascii_safe`] refuses the name, while
-/// the audit-log and policy-window path builders in
-/// [`crate::profile::schema`] sanitize it by prefixing `_`. Reading one table is
-/// what keeps the two from disagreeing about what is reserved. The path builders
-/// pass a stem in which every character outside `[A-Za-z0-9_-]` has already
-/// become `_`, so for them neither the split nor the trim can fire.
+/// The path builders in [`crate::profile::schema`] use this table too, but
+/// prefix such a stem with `_` instead of refusing it.
 #[must_use]
 pub(super) fn windows_reserved_device_refusal(name: &str) -> Option<&'static str> {
     let truncated = name
@@ -453,24 +321,11 @@ pub(super) fn windows_reserved_device_refusal(name: &str) -> Option<&'static str
         .map(|&(_, refusal)| refusal)
 }
 
-/// Returns the refusal for the Windows console device `name` IS, or `None` when
-/// it is neither.
+/// Returns the refusal when `name` as a whole is a Windows console device.
 ///
-/// The whole name is compared, in any letter case, with no truncation at `.`
-/// and no trailing-space trim: that is how the console layer resolves
-/// `CONIN$` and `CONOUT$`, and it is the difference from
-/// [`windows_reserved_device_refusal`]. `CONIN$.toml`, `CONIN$ `, and `myconin$`
-/// are ordinary files on Windows and stay valid profile names.
-///
-/// The shape this guards is `<data_root>/counterparty/<profile>`, the one path a
-/// profile name reaches as a bare component. Every other derived path appends an
-/// extension (`<name>.toml`, `<stem>.jsonl`, `<stem>.window`,
-/// `<profile>-cert.pem`), which is exactly why a stem match would be the wrong
-/// rule here: it would refuse names that are unreachable as devices.
-///
-/// The path builders in [`crate::profile::schema`] do not consult this and do
-/// not need to: they map every character outside `[A-Za-z0-9_-]` to `_`, so
-/// `CONIN$` reaches them as `CONIN_`, which names no device.
+/// The directory `<data_root>/counterparty/<profile>` uses the bare name. A
+/// name with an extension, such as `CONIN$.toml`, is an ordinary file and stays
+/// valid.
 #[must_use]
 fn windows_console_device_refusal(name: &str) -> Option<&'static str> {
     WINDOWS_CONSOLE_DEVICES
@@ -479,43 +334,13 @@ fn windows_console_device_refusal(name: &str) -> Option<&'static str> {
         .map(|&(_, refusal)| refusal)
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Reconciliation: the selected name vs. the name the profile carries
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// The keyring `service` prefix used in default owner-key coordinates.
-///
-/// [`KeyringEntryRef::default_owner_key`](crate::profile::schema::KeyringEntryRef::default_owner_key)
-/// builds `<prefix><profile>` with `account = "default"`. Name derivation
-/// strips this prefix from `policy_owner_key_id.service` regardless of the
-/// configured `account`, because default coordinates share `"default"` while
-/// an operator may customize `account`.
+/// The keyring service prefix of owner keys; the profile name follows it.
 pub const OWNER_KEY_SERVICE_PREFIX: &str = "stellar-agent-owner-";
 
-/// Returns the profile name `profile`'s owner-key coordinate names, or `None`
-/// when the coordinate does not carry [`OWNER_KEY_SERVICE_PREFIX`].
+/// Returns the profile name that the owner-key coordinate holds.
 ///
-/// `None` means the profile was not built by `profile init` and no name can be
-/// recovered from it. It is never equivalent to `Some("default")`: resolving a
-/// prefix-less coordinate to the default profile is exactly the silent
-/// cross-profile access [`profile_name_mismatch_refusal`] exists to refuse.
-///
-/// # Examples
-///
-/// ```
-/// # #[serial_test::serial]
-/// # fn main() {
-/// # let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("fixture sandbox");
-/// # let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-/// use stellar_agent_core::profile::name::derive_profile_name_from_owner_key;
-/// use stellar_agent_core::profile::schema::Profile;
-///
-/// let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
-///     .with_profile_name("alice")
-///     .build();
-/// assert_eq!(derive_profile_name_from_owner_key(&profile), Some("alice"));
-/// # }
-/// ```
+/// `None` means that the service lacks [`OWNER_KEY_SERVICE_PREFIX`]. The caller
+/// must refuse then and not use `default`, which can be another profile.
 #[must_use]
 pub fn derive_profile_name_from_owner_key(profile: &Profile) -> Option<&str> {
     profile
@@ -524,41 +349,26 @@ pub fn derive_profile_name_from_owner_key(profile: &Profile) -> Option<&str> {
         .strip_prefix(OWNER_KEY_SERVICE_PREFIX)
 }
 
-/// Which surface's per-profile state layout a [`ProfileNameMismatch`] message
-/// describes.
+/// What a name mismatch does to the state of a profile on one surface.
 ///
-/// The variants name the layout, not the binary, so each one can be checked
-/// against the code that implements it. Passing the wrong variant produces a
-/// refusal that misdescribes where the operator's state actually lives.
-/// `#[non_exhaustive]`: a third surface with a third layout must be an additive
-/// change for downstream crates, not a breaking one.
+/// The caller passes the layout of its own surface, so that the refusal
+/// describes the right files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProfileStateLayout {
-    /// Every per-profile store resolves through the derived name: the signed
-    /// policy file, the pending-approval store, and the policy-window state
-    /// among them. `stellar-agent-mcp`'s layout.
+    /// The layout of the MCP server: the signed policy, the approval store and
+    /// the window state all follow the derived name.
     DerivedThroughout,
-    /// The signed policy file and the owner-key keyring entry resolve through
-    /// the derived name, while the pending-approval store and the
-    /// policy-window state FILE key on the requested name. `stellar-agent`'s
-    /// layout: a mismatch splits the operator's state across two profiles
-    /// rather than moving all of it to one.
+    /// The layout of the CLI: the signed policy and the owner key follow the
+    /// derived name, the approval store and the window state file the selected
+    /// one.
     ///
-    /// Two stores are deliberately absent from that list because neither is
-    /// unconditionally requested-keyed. `audit_log_path` is a serialized field:
-    /// a copied file carries the SOURCE profile's path, and only a file that
-    /// omits the field gets a name-derived one. The window-state file is
-    /// requested-keyed, but the HMAC and anti-rollback keys that guard it come
-    /// from the file's own `policy_window_state_key_id`. Claiming either as
-    /// "stays with the requested profile" would be false for the copied-file
-    /// case this refusal exists for.
+    /// The audit log and the window-state key are in neither group, because the
+    /// profile file can name both itself.
     PolicyDerivedStateRequested,
 }
 
 impl ProfileStateLayout {
-    /// Renders the clause describing what a mismatch does to per-profile state
-    /// under this layout.
     fn consequence_clause(self) -> &'static str {
         match self {
             Self::DerivedThroughout => {
@@ -577,36 +387,26 @@ impl ProfileStateLayout {
     }
 }
 
-/// A loaded profile whose owner-key coordinate names a different profile than
-/// the one the operator selected.
+/// The owner-key coordinate of a profile does not hold the selected name.
 ///
-/// The refusal names the field the operator edits and the recovery, never the
-/// selected name, the derived name, or the stored `service` value: the field
-/// is operator-edited text that can hold anything, and the selected name is
-/// the operator's own input. Render it with [`Self::message`] to state the
-/// calling surface's own state layout; the [`std::fmt::Display`] rendering is
-/// layout-independent and omits that clause.
+/// The text repeats neither name nor the stored service: the profile file can
+/// hold anything in that field. Show [`Self::message`] to the operator, because
+/// `Display` omits the consequence and the recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileNameMismatch {
-    /// Whether `policy_owner_key_id.service` carries
-    /// [`OWNER_KEY_SERVICE_PREFIX`], so that it names some other profile.
     names_another_profile: bool,
 }
 
 impl ProfileNameMismatch {
-    /// Whether the loaded file's owner-key coordinate carries
-    /// [`OWNER_KEY_SERVICE_PREFIX`] and so names another profile; `false`
-    /// when no profile name can be derived from it.
+    /// Returns `true` when the coordinate holds the name of another profile, and
+    /// `false` when it holds none.
     #[must_use]
     pub fn names_another_profile(&self) -> bool {
         self.names_another_profile
     }
 
-    /// Renders the operator-facing refusal for a surface with the given state
-    /// layout.
-    ///
-    /// The text names the offending field, states what the mismatch does to
-    /// per-profile state under `layout`, and names the two recovery paths.
+    /// Returns the refusal text with the consequence under `layout` and the
+    /// recovery.
     #[must_use]
     pub fn message(&self, layout: ProfileStateLayout) -> String {
         format!(
@@ -620,11 +420,6 @@ impl ProfileNameMismatch {
 }
 
 impl std::fmt::Display for ProfileNameMismatch {
-    /// Renders the layout-independent half of the refusal: what the selected
-    /// profile's owner coordinate says about the profile it belongs to.
-    ///
-    /// The consequence clause is layout-dependent and therefore omitted here;
-    /// use [`ProfileNameMismatch::message`] to render it.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.names_another_profile {
             f.write_str(
@@ -641,55 +436,14 @@ impl std::fmt::Display for ProfileNameMismatch {
     }
 }
 
-/// Returns a refusal when the selected profile name disagrees with the name
-/// derived from the loaded profile's `policy_owner_key_id.service`, or `None`
-/// when the two agree.
+/// Returns a refusal when the profile does not hold the name it was selected by.
 ///
-/// The MCP server derives the signed policy file, pending-approval store, and
-/// policy-window state from `policy_owner_key_id.service`. The CLI derives the
-/// signed policy file and owner-key coordinate from it while keying the
-/// pending-approval store and policy-window state file on the requested name.
-/// When those names disagree, a profile loaded as `alice` reads another
-/// profile's policy. Reconciling them before those derivations run keeps the
-/// selected name and governed state aligned.
+/// A copied or renamed profile file still names its source. Parts of its state
+/// would then come from the other profile. The caller must refuse before it
+/// derives a store, a policy path or a key from the profile.
 ///
-/// An absent prefix is a mismatch, not a fallback: the approval-store
-/// derivation resolves a prefix-less `service` to the literal `"default"`,
-/// which is the same silent cross-profile access under a different guise.
-///
-/// The check is independent of `profile.policy.engine`. The name derivations it
-/// guards run for every engine kind, so attaching it to a V1 policy-engine path
-/// would skip `Noop` profiles: the zero-ceremony configuration the
-/// getting-started flow recommends, and precisely the case that reaches the
-/// approval-store derivation with no other guard in front of it.
-///
-/// # Examples
-///
-/// ```
-/// # #[serial_test::serial]
-/// # fn main() {
-/// # let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("fixture sandbox");
-/// # let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-/// use stellar_agent_core::profile::name::{
-///     ProfileStateLayout, profile_name_mismatch_refusal,
-/// };
-/// use stellar_agent_core::profile::schema::Profile;
-///
-/// let copied = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
-///     .with_profile_name("default")
-///     .build();
-/// assert_eq!(profile_name_mismatch_refusal(&copied, "default"), None);
-///
-/// let refusal = profile_name_mismatch_refusal(&copied, "alice")
-///     .expect("a profile naming 'default' must not serve as 'alice'");
-/// assert!(refusal.names_another_profile());
-/// assert!(
-///     refusal
-///         .message(ProfileStateLayout::DerivedThroughout)
-///         .contains("profile init --profile NAME")
-/// );
-/// # }
-/// ```
+/// The check does not depend on the policy engine, because the derivations run
+/// for each engine.
 #[must_use]
 pub fn profile_name_mismatch_refusal(
     profile: &Profile,

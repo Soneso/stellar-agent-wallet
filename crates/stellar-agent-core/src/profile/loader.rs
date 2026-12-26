@@ -1,61 +1,36 @@
-//! figment-backed profile loader.
+//! Reads and writes profile files.
 //!
-//! The profile file is the record the operator audits, and a profile's trust
-//! roots come from that file only. An overlay may set a fixed allowlist of
-//! operational fields. `submit_timeout_seconds` is overlayable on every chain.
-//! The endpoint, signer, fee, threshold, and scan-bound fields are overlayable
-//! on a testnet profile with standard protections only. `mcp_disabled` accepts
-//! only `true`. Naming any other profile key, `chain_id`, `protections`, and
-//! aliases included, is refused even with an equal value, because an overlay
-//! can hide a later edit to that record.
+//! # Sources
 //!
-//! Loads the permitted fields from three sources in priority order:
+//! The profile file is the record the operator audits, and the profile's trust
+//! roots come from it alone. An overlay may set only the keys that
+//! `OVERLAY_CLASSES` allows for the chain and the protection level. Any other
+//! profile key is refused, even with an equal value, because the overlay would
+//! hide a later edit of the file. Later sources win:
 //!
-//! 1. **Programmatic overlay**: key/value pairs a library caller passes to
-//!    [`load_with_overlay`] (highest priority).
-//! 2. **Environment variables**: `STELLAR_AGENT_<FIELD>` prefixed variables.
-//! 3. **TOML file**: `<profile_dir>/<name>.toml` (lowest priority).
+//! 1. The TOML file `<profile_dir>/<name>.toml`; see
+//!    [`default_profile_dir`].
+//! 2. Environment variables `STELLAR_AGENT_<KEY>`.
+//! 3. The map that a library caller passes to [`load_with_overlay`].
 //!
-//! # Path resolution
-//!
-//! Production builds resolve `<profile_dir>` as `<data_root>/profiles`
-//! through [`crate::profile::schema::canonical_data_root`]:
-//!
-//! | Platform | Path |
-//! |----------|------|
-//! | Linux    | `$XDG_DATA_HOME/stellar-agent/profiles/<name>.toml` (default `~/.local/share/stellar-agent/profiles/<name>.toml`) |
-//! | macOS    | `~/Library/Application Support/Soneso.stellar-agent/profiles/<name>.toml` |
-//! | Windows  | `%LOCALAPPDATA%\Soneso\stellar-agent\data\profiles\<name>.toml` |
-//!
-//! Under `cfg(test)` or the `test-helpers` feature,
-//! [`crate::profile::schema::canonical_data_root`] requires a marked
-//! `STELLAR_AGENT_HOME` directory instead of consulting platform paths.
+//! Version, chain, and protection setting are read from the file before any
+//! overlay, so an overlay cannot change which rules apply.
 //!
 //! # Name safety
 //!
-//! The profile name becomes a path component, so every read and write entry
-//! point validates it with
-//! [`crate::profile::name::validate_path_component_ascii_safe`] **before** the
-//! join, refusing with [`ProfileLoadError::InvalidName`] or
-//! [`ProfileSaveError::InvalidName`]. The guard sits at the join rather than at
-//! each caller so that a caller which does not validate still cannot address a
-//! file outside the profile directory.
+//! A profile name becomes a path component. Every function here that builds a
+//! path from a name checks it first with
+//! [`crate::profile::name::validate_path_component_ascii_safe`]. A caller that
+//! forgets to validate therefore cannot reach a file outside the directory.
+//! [`load_from_path`] takes its path from the caller and does not confine it.
 //!
-//! # Version enforcement
+//! # Writing
 //!
-//! Before reading any overlay, the loader checks `version`, `chain_id`, and
-//! `protections` from the file alone. Any `version` other than `2` or `3`
-//! returns [`ProfileLoadError::VersionUnsupported`]. A profile at version `1`
-//! must first be migrated via `stellar-agent profile migrate <name>`. A
-//! protected testnet profile requires `version = 3`; standard testnet and
-//! mainnet profiles require `version = 2`. A mismatch returns
-//! [`ProfileLoadError::ProtectionsVersionMismatch`]. A wallet binary that knows
-//! only version `2` refuses a version `3` file.
+//! Each write to a profile file holds the profile lock; see [`profile_lock_path`].
 //!
-//! # Loader dependency choice
-//!
-//! `figment` is used instead of the `config` crate because its source-merging
-//! API is more idiomatic for the three-layer model used here.
+//! To change part of a stored profile, use a `pin_*`, `set_*`, or `apply_*`
+//! function. They change the stored text only. Do not load a profile and save it
+//! again: that would make overlay values and derived defaults permanent.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -87,16 +62,15 @@ use crate::profile::caip2::Caip2;
 use crate::regular_file::{FileAccess, FinalLink, open_regular_file, read_regular_file};
 use crate::{asset_id::CanonicalAsset, cross_check::CrossCheckThresholds};
 
-/// A safe reference to the part of `[cross_check_thresholds]` a refusal
-/// names, without any rejected input.
+/// Names the part of `[cross_check_thresholds]` that a refusal is about.
 ///
-/// An entry is named by its position, never by its key: a key the loader
-/// refuses, and a key whose entry the loader refuses, are both refused input.
+/// An entry is named by position and never by key, because the key is refused
+/// input.
 #[derive(Debug, Clone)]
 pub enum Entry {
-    /// The field itself, when its value is not a table.
+    /// The value of the field is no table.
     Field,
-    /// One-based position in lexicographic key order.
+    /// One-based position in key order.
     Position(usize),
 }
 
@@ -153,10 +127,6 @@ pub const MIRRORED_MULTICALL_BUNDLE_CAP: u32 =
 /// is this value and enforces it; the profile loader does not read it.
 pub const MIRRORED_UPPER_BOUND_MULTICALL_BUNDLE_CAP: u32 = 75;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// MulticallRegistryHook
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Trait-object hook for checking whether a multicall router is registered for
 /// a given network passphrase.
 ///
@@ -190,14 +160,11 @@ pub trait MulticallRegistryHook: Send + Sync {
     fn lookup(&self, network_passphrase: &str) -> Option<()>;
 }
 
-/// The environment-variable prefix used to override profile fields.
+/// Prefix of the variables that overlay profile keys; `STELLAR_AGENT_RPC_URL` sets
+/// `rpc_url`.
 ///
-/// On a testnet profile with standard protections,
-/// `STELLAR_AGENT_RPC_URL=https://...` overrides `rpc_url`.
-/// [`OVERLAY_CLASSES`] lists the keys an overlay may set and under which
-/// protection requirements. `chain_id` and `protections` are always refused.
-/// A variable whose suffix names no profile key, such as `STELLAR_AGENT_HOME`,
-/// is not an overlay and is ignored.
+/// A variable whose suffix names no profile key, such as `STELLAR_AGENT_HOME`, is
+/// ignored.
 const ENV_PREFIX: &str = "STELLAR_AGENT_";
 
 /// The environment-variable prefix of profile overrides, `STELLAR_AGENT_`,
@@ -210,27 +177,25 @@ pub const fn env_prefix() -> &'static str {
     ENV_PREFIX
 }
 
-/// How an environment or programmatic overlay may set one profile key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OverlayClass {
-    /// Any value, on every chain.
+    /// Allowed on every profile.
     EveryChain,
-    /// Any value on a testnet profile with standard protections; refused on
-    /// protected testnet profiles and on mainnet.
+    /// Allowed on a standard testnet profile only.
     TestnetOnly,
-    /// Only the boolean `true`, on every chain, so an overlay can tighten the
+    /// Allowed on every profile, but only as `true`, so an overlay can tighten the
     /// profile and never loosen it.
     TightenOnly,
-    /// Refused on every chain. The value comes from the profile file only.
+    /// Read from the profile file only.
     Never,
 }
 
-/// Every serde key `PartialProfile` accepts, field names and aliases alike,
-/// with its overlay class.
+/// The overlay class of every profile key and alias.
 ///
-/// The loader checks overlay keys in this table's order, so the key a refusal
-/// names is deterministic. A key absent from this table is not a profile key,
-/// and an overlay naming it is ignored.
+/// `chain_id` and `protections` are not listed: [`check_overlay_keys`] refuses
+/// them first. The order decides which key a refusal names. A key that is missing
+/// here is ignored in an overlay, and a test compares the list with
+/// [`PartialProfile`].
 const OVERLAY_CLASSES: &[(&str, OverlayClass)] = &[
     ("version", OverlayClass::Never),
     ("rpc_url", OverlayClass::TestnetOnly),
@@ -269,12 +234,10 @@ const OVERLAY_CLASSES: &[(&str, OverlayClass)] = &[
     ("policy_window_state_key_id", OverlayClass::Never),
 ];
 
-/// Refuses an overlay that names a key forbidden under `requirements`.
+/// Refuses an overlay key that `requirements` do not allow.
 ///
-/// `chain_id` is checked first and `protections` second, on every chain and
-/// for every value, then each row of [`OVERLAY_CLASSES`] in order. A nested
-/// key reaches the check through its top-level name, so
-/// `wallet.mlock_required` is checked as `wallet`.
+/// A nested key is checked under its top-level name, so `wallet.mlock_required`
+/// counts as `wallet`.
 fn check_overlay_keys(
     overlay_data: &figment::value::Map<figment::Profile, figment::value::Dict>,
     requirements: ProtectionRequirements,
@@ -318,31 +281,27 @@ fn check_overlay_keys(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Errors
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Errors produced when loading a profile.
+/// Why a profile was not loaded. Texts never contain a value from the file.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProfileLoadError {
-    /// An interrupted deletion blocks loads and synthesis.
+    /// A deletion of this profile was started and not finished.
     #[error("deletion record {record} blocks this profile; resume with profile delete")]
     DeletionPending {
-        /// Validated record basename; no document text.
+        /// File name of the deletion record.
         record: String,
     },
-    /// A cross-check threshold has an invalid identity, value, or duplicate SAC.
+    /// A cross-check threshold has an invalid asset or value, or names an asset twice.
     #[error("profile '{name}': [cross_check_thresholds] {entry} {reason}")]
     InvalidCrossCheckThreshold {
         /// Validated profile name.
         name: String,
         /// Safe entry reference.
         entry: Entry,
-        /// Fixed explanation containing no rejected input.
+        /// Fixed text without refused input.
         reason: String,
     },
-    /// An overlay names a field whose value belongs to the profile file.
+    /// An overlay sets a key that this profile reads from its file only.
     #[error(
         "profile field `{field}` is read from the profile file only; remove it from the environment, the overlay, or the command line"
     )]
@@ -351,10 +310,9 @@ pub enum ProfileLoadError {
         field: &'static str,
     },
 
-    /// An overlay sets a tighten-only field to a value other than `true`.
+    /// An overlay sets a tighten-only key to a value other than `true`.
     ///
-    /// Shares the wire code `profile.non_overlayable_field` with
-    /// [`ProfileLoadError::NonOverlayableField`].
+    /// It has the wire code of [`Self::NonOverlayableField`].
     #[error(
         "profile field `{field}` may only be set to `true` outside the profile file; set it in the profile file, or remove it from the environment and the overlay"
     )]
@@ -363,7 +321,7 @@ pub enum ProfileLoadError {
         field: &'static str,
     },
 
-    /// A protected profile was selected without an explicit `--profile` flag.
+    /// A protected profile was selected without the `--profile` flag.
     #[error(
         "profile `{name}` carries mainnet protections and loads only with `--profile {word}`; {}",
         named_by.selection_description(),
@@ -376,30 +334,21 @@ pub enum ProfileLoadError {
         named_by: crate::profile::ProfileNameSource,
     },
 
-    /// No profile file exists for the requested name. Neither the name nor
-    /// the path, which ends in the name, is kept.
+    /// No profile file exists for the name. The name is left out of the text.
+    ///
+    /// For a file that cannot be inspected or read, a profile load gives
+    /// [`Self::Extraction`].
     #[error("the requested profile was not found in the wallet configuration")]
     NotFound,
 
-    /// The profile name is not safe to use as a filesystem path component.
-    ///
-    /// Every entry point that turns a name into `<dir>/<name>.toml` validates
-    /// it first, so a traversal attempt (`../../etc/passwd`) or a name carrying
-    /// path separators or control characters is refused before any path is
-    /// joined and before any file is touched. Callers do not have to remember
-    /// to validate: the join sites do it.
-    ///
-    /// # Fix
-    ///
-    /// Use a profile name of at most 64 printable-ASCII characters containing
-    /// no `/`, `\`, `:`, or `..`.
+    /// The name fails [`crate::profile::name::validate_path_component_ascii_safe`].
     #[error("the profile name is not a valid profile name: {reason}")]
     InvalidName {
         /// Why it was rejected.
         reason: &'static str,
     },
 
-    /// The OS-conventional state directory could not be determined.
+    /// The platform names no data directory.
     #[error("could not determine profile directory: {0}")]
     NoStateDir(#[from] super::schema::StateDirError),
 
@@ -411,11 +360,7 @@ pub enum ProfileLoadError {
         kind: std::io::ErrorKind,
     },
 
-    /// The profile's `version` field is not supported by this wallet.
-    ///
-    /// Fail-fast forward-compatibility: a profile written by a newer wallet is
-    /// rejected rather than silently applying stale defaults.
-    /// The version found in the file is not shown.
+    /// This wallet does not support the file's version.
     #[error(
         "the profile file has an unsupported version; \
          this wallet supports version {supported}"
@@ -425,7 +370,7 @@ pub enum ProfileLoadError {
         supported: u32,
     },
 
-    /// A mainnet profile file sets `protections = "standard"`.
+    /// A mainnet file sets `protections = "standard"`.
     #[error(
         "profile '{name}': a mainnet profile always carries mainnet protections; \
          remove `protections = \"standard\"` from the profile file"
@@ -435,7 +380,7 @@ pub enum ProfileLoadError {
         name: String,
     },
 
-    /// The profile file's `version` does not match its chain and `protections` setting.
+    /// The version does not fit the stored chain and protection setting.
     #[error(
         "profile '{name}': the profile file's `version` must be {required} for its chain and \
          `protections` setting"
@@ -447,14 +392,7 @@ pub enum ProfileLoadError {
         required: u32,
     },
 
-    /// A mainnet profile file names no `rpc_url`.
-    ///
-    /// Mainnet has no default endpoint, so the file must name one.
-    ///
-    /// # Fix
-    ///
-    /// Set `rpc_url` in the profile file to the HTTPS endpoint of a trusted
-    /// mainnet RPC provider.
+    /// A mainnet file sets no `rpc_url`; mainnet has no default endpoint.
     #[error(
         "mainnet profile '{name}' names no RPC endpoint; set `rpc_url` in the profile file, \
          because mainnet has no default endpoint"
@@ -464,11 +402,8 @@ pub enum ProfileLoadError {
         name: String,
     },
 
-    /// An endpoint field (`rpc_url`, `secondary_rpc_url`, or
-    /// `oracle_provider_url`) breaks the endpoint rule of
+    /// An endpoint URL breaks
     /// [`super::schema::check_endpoint_url_for_requirements`].
-    ///
-    /// The message names the field and the rule, never the URL.
     #[error("profile '{name}': {source}")]
     InvalidEndpointUrl {
         /// The profile name as supplied by the caller.
@@ -478,7 +413,7 @@ pub enum ProfileLoadError {
         source: super::schema::EndpointUrlError,
     },
 
-    /// A provider attestation is invalid. The source contains no file values.
+    /// A provider record is missing or invalid.
     #[error("profile '{name}': {source}")]
     InvalidProviderAttestation {
         /// The profile name supplied by the caller.
@@ -488,49 +423,43 @@ pub enum ProfileLoadError {
         source: ProviderAttestationError,
     },
 
-    /// A v2 or v3 profile omitted the required `[policy]` TOML section.
+    /// The file has no `[policy]` table.
     ///
-    /// Profiles at schema version 2 or 3 must explicitly choose
-    /// `engine = "noop"` or `engine = "v1"` so hand-edited files cannot
-    /// silently inherit `PolicyEngineKind::V1` and crash later at server
-    /// construction.
+    /// The table must be present, even when it is empty and so selects `v1`. Otherwise a
+    /// hand-edited file would get `v1` silently and fail later, when the server starts.
     #[error("profile at '{path}' is missing required [policy] section")]
     MissingPolicySection {
         /// The profile path that omitted `[policy]`.
         path: PathBuf,
     },
 
-    /// The on-disk `[mcp_signer_default]` reference could not be read
-    /// verbatim (I/O, TOML parse, or missing table/keys).
-    ///
-    /// Produced by [`read_signer_ref_on_disk`], which reads the stored
-    /// document without environment or CLI overlays.
+    /// [`read_signer_ref_on_disk`] found no usable `[mcp_signer_default]` table.
     #[error("profile signer reference unreadable: {detail}")]
     SignerRefUnreadable {
-        /// Human-readable failure detail (path and cause; no secrets).
+        /// What failed. It never holds a path or a value from the file.
         detail: String,
     },
 
-    /// The stored chain, protection identity, or RPC endpoint fields of a
-    /// profile file could not be read or validated directly from disk without
-    /// environment or CLI overlays.
+    /// The stored chain or endpoints cannot be read or are invalid.
     #[error("profile chain and endpoint unreadable: {detail}")]
     EnablementViewUnreadable {
-        /// Human-readable failure detail (path and cause; no secrets).
+        /// What failed, without a path or a value from the file. The endpoint reader gives
+        /// no cause.
         detail: String,
     },
 
-    /// The profile file contains invalid TOML syntax.
+    /// The file is not valid TOML.
     #[error("the profile file is not valid TOML: {position}")]
     TomlSyntax {
         /// The line and column, without source text.
         position: String,
     },
 
-    /// The profile document does not match the schema.
+    /// The document does not match the schema, or a file cannot be read or inspected.
     ///
-    /// Schema field names may appear; values never appear. Operator key
-    /// segments outside the safe identifier grammar appear as `<key>`.
+    /// A key segment is shown only when it is spelled like a schema key: a lowercase
+    /// ASCII letter, then lowercase letters, digits, and `_`, up to 64 bytes. Any other
+    /// segment is shown as `<key>`, because it can be a value typed in the wrong place.
     #[error("the profile document is not valid: {class}{}{}",
         key.as_ref().map(|key| format!(" at `{key}`")).unwrap_or_default(),
         if *count > 1 { format!(" (and {} more)", count - 1) } else { String::new() })]
@@ -584,17 +513,8 @@ pub enum ProfileLoadError {
         upper_bound: u32,
     },
 
-    /// `[served_pages] display_name` is longer than the render bound.
-    ///
-    /// The served pages truncate a name to
-    /// [`MAX_SERVED_PAGE_DISPLAY_NAME_CHARS`] characters, so a longer value
-    /// would render as a prefix of what the operator wrote without saying so.
-    ///
-    /// # Fix
-    ///
-    /// Shorten `display_name` to at most
-    /// [`MAX_SERVED_PAGE_DISPLAY_NAME_CHARS`] characters, or remove the field
-    /// to serve pages with no name.
+    /// `[served_pages] display_name` is longer than
+    /// [`MAX_SERVED_PAGE_DISPLAY_NAME_CHARS`].
     #[error(
         "profile '{name}': [served_pages] display_name is {chars} characters, \
          exceeding the {upper_bound}-character bound the served pages render"
@@ -634,26 +554,24 @@ pub enum ProfileLoadError {
     },
 }
 
-/// How an operator-facing surface must report a [`ProfileLoadError`].
+/// How a surface reports a [`ProfileLoadError`].
 ///
-/// Surfaces render their own wording. One embeds a path it must redact;
-/// another names the verb that refused. The disposition is decided here,
-/// so a single malformed profile cannot draw one
-/// wire code from `profile show` and a different one from every other verb.
+/// It is decided here, so one broken profile gets one code from every command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProfileLoadDisposition {
     /// No profile of that name exists.
     NotFound,
-    /// The operator can repair this without a code change, by editing the
-    /// profile file, choosing a different name, or fixing the environment that
-    /// supplies the state directory.
+    /// The operator can repair it: the file, the name, or the environment.
     OperatorCorrectable,
 }
 
 impl ProfileLoadError {
-    /// Maps a loader refusal to its operator-facing validation error.
-    /// Absolute paths are redacted once in the generic configuration message.
+    /// The refusal as the operator sees it.
+    ///
+    /// For a variant without a code of its own, an eligible home directory (no bare
+    /// root) is shown as `<HOME>` where it begins and ends at a path boundary. Other
+    /// paths stay readable.
     #[must_use]
     pub fn to_validation_error(&self) -> crate::error::ValidationError {
         use crate::error::ValidationError;
@@ -695,23 +613,15 @@ impl ProfileLoadError {
         }
     }
 
-    /// The disposition an operator-facing surface reports this failure under.
+    /// How a surface must report this failure.
     ///
-    /// The match is exhaustive and lives in the crate that owns the enum, so a
-    /// new variant fails to compile here until it is classified. That is the
-    /// point: [`ProfileLoadError`] is `#[non_exhaustive]`, so a consumer crate
-    /// cannot match it exhaustively and a variant added without a matching arm
-    /// would silently fall into whatever that consumer's catch-all reports.
-    ///
-    /// No variant is a wallet defect. Every way a profile load can fail is
-    /// either a missing file or something the operator controls, so none of
-    /// them may be reported as an internal error.
+    /// No variant is a wallet defect, so none may be reported as an internal error.
+    /// The match has no wildcard, so a new variant must be classified here. A
+    /// consumer crate cannot do that, because the enum is `#[non_exhaustive]`.
     #[must_use]
     pub fn disposition(&self) -> ProfileLoadDisposition {
         match self {
             Self::NotFound => ProfileLoadDisposition::NotFound,
-            // Operator-authored input: the name, the file's syntax, its
-            // version, or a field whose value is out of bounds.
             Self::DeletionPending { .. }
             | Self::NonOverlayableField { .. }
             | Self::OverlayMayOnlyTighten { .. }
@@ -735,9 +645,7 @@ impl ProfileLoadError {
             | Self::MulticallRequiresSecondaryRpc { .. } => {
                 ProfileLoadDisposition::OperatorCorrectable
             }
-            // The environment supplies no state directory, or the profiles
-            // directory denies the read. Not the profile's contents, but still
-            // the operator's to fix and still not a defect.
+            // The cause lies outside the profile file, but the operator can still fix it.
             Self::NoStateDir(_) | Self::ProfilesDirUnreadable { .. } => {
                 ProfileLoadDisposition::OperatorCorrectable
             }
@@ -745,66 +653,23 @@ impl ProfileLoadError {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Path-component guards
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Refuses a profile name that is unsafe as a filesystem path component.
-///
-/// Called by every entry point that builds a path from a profile name, before
-/// the join. Placing the guard at the join rather than at each caller is what
-/// makes the rule hold for all of them: a caller that forgets to validate still
-/// cannot reach outside the directory.
 pub(super) fn guard_name_for_load(name: &str) -> Result<(), ProfileLoadError> {
     validate_path_component_ascii_safe(name)
         .map_err(|reason| ProfileLoadError::InvalidName { reason })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public API
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Loads the named profile from its TOML file, applying env-var overlays.
 ///
-/// Profile files live at `<profile_dir>/<name>.toml`. `<profile_dir>` is
-/// resolved through [`default_profile_dir`] and
-/// [`crate::profile::schema::canonical_data_root`] (platform paths via
-/// `directories::ProjectDirs` in production, or a marked `STELLAR_AGENT_HOME`
-/// under `cfg(test)` or `test-helpers`).
+/// These rules hold for every load function, unless one says otherwise:
 ///
-/// Steps:
-/// 1. Resolve the profile-file path via `default_profile_dir()`.
-/// 2. Fail fast if the file does not exist or cannot be inspected; a dangling
-///    link counts as a file that cannot be read, never as an absent one.
-/// 3. From the file body alone, verify `version` is `2` or `3`
-///    ([`ProfileLoadError::VersionUnsupported`]), derive
-///    [`ProtectionRequirements`] from `chain_id` and `protections`
-///    ([`ProfileLoadError::MainnetRequiresProtections`]), and verify `version`
-///    matches `requirements.schema_version()`
-///    ([`ProfileLoadError::ProtectionsVersionMismatch`]).
-/// 4. Refuse an overlay that names `chain_id` or `protections`, then check
-///    every other overlay key against its class under the derived
-///    [`ProtectionRequirements`]. `submit_timeout_seconds` is overlayable on
-///    every chain. `rpc_url`, `secondary_rpc_url`, `oracle_provider_url`,
-///    `mcp_signer_default`, `cross_check_threshold_stroops` (alias
-///    `usd_threshold`), `cross_check_thresholds`, the two classic fee fields,
-///    `smart_account_max_context_rule_scan_id`, and
-///    `session_rule_max_horizon_ledgers` are overlayable on a testnet profile
-///    with standard protections only. `mcp_disabled` accepts only `true`,
-///    refusing any other value with
-///    [`ProfileLoadError::OverlayMayOnlyTighten`]. Every other profile key
-///    refuses with [`ProfileLoadError::NonOverlayableField`]. A variable that
-///    names no profile key is ignored.
-/// 5. Merge sources: TOML file, then the permitted env-var overlay (env wins).
-/// 6. Resolve the testnet `rpc_url` default if the TOML omitted it; a mainnet
-///    file without `rpc_url` refuses with
-///    [`ProfileLoadError::MainnetRpcUrlRequired`].
-/// 7. Resolve `network_passphrase` from `chain_id` (always derived; not
-///    overridable from profile config).
-/// 8. Resolve `audit_log_path` default if the TOML omitted it.
-/// 9. Check `rpc_url`, `secondary_rpc_url`, and `oracle_provider_url` against
-///    the endpoint rule of [`super::schema::check_endpoint_url_for_requirements`], refusing
-///    with [`ProfileLoadError::InvalidEndpointUrl`].
+/// - With a known directory, a name that fails the guard or an unfinished deletion
+///   is refused first.
+/// - A dangling link counts as a file that cannot be read, not as an absent one.
+/// - `[policy]` is required.
+/// - A testnet file may omit `rpc_url`; a mainnet file may not.
+/// - `network_passphrase` always comes from the chain.
+/// - Endpoints, provider records, thresholds, and the served-page name are
+///   checked.
 ///
 /// # Multicall guard
 ///
@@ -817,7 +682,7 @@ pub(super) fn guard_name_for_load(name: &str) -> Result<(), ProfileLoadError> {
 ///
 /// # Errors
 ///
-/// See [`ProfileLoadError`] for the full list of failure modes.
+/// See [`ProfileLoadError`].
 pub fn load(
     name: &str,
     multicall_hook: Option<&dyn MulticallRegistryHook>,
@@ -825,13 +690,11 @@ pub fn load(
     load_from_dir(name, &default_profile_dir()?, multicall_hook)
 }
 
-/// Loads the named profile from an explicit directory path.
-///
-/// Identical to [`load`] except the profile-directory path is caller-supplied.
+/// [`load`] from an explicit directory.
 ///
 /// # Errors
 ///
-/// See [`ProfileLoadError`] for the full list of failure modes.
+/// See [`ProfileLoadError`].
 pub fn load_from_dir(
     name: &str,
     profile_dir: &Path,
@@ -844,13 +707,13 @@ pub fn load_from_dir(
     )
 }
 
-/// The path of the named profile's file in `profile_dir`, after the name
-/// guard, refusing a pending deletion and a file that does not exist.
+/// The path of a stored profile, after the name guard and the deletion check.
 ///
 /// # Errors
 ///
-/// [`ProfileLoadError::NotFound`] only when [`stands_at`] finds the file
-/// absent, so that a file nobody can read never selects a fallback.
+/// [`ProfileLoadError::NotFound`] means that [`stands_at`] proved the file absent. A
+/// caller may then use a fallback. A file that cannot be inspected gives
+/// [`ProfileLoadError::Extraction`].
 pub(super) fn stored_profile_path(
     name: &str,
     profile_dir: &Path,
@@ -866,13 +729,9 @@ pub(super) fn stored_profile_path(
 
 /// Whether something stands at `path`, a dangling link included.
 ///
-/// `Ok(false)` holds only when the nearest ancestor that exists resolves to a
-/// directory. Below a dangling link or a file nothing can be found either, and
-/// that says nothing about what the path held.
-///
-/// # Errors
-///
-/// The I/O error that keeps the question open.
+/// `Ok(false)` proves the path absent: the nearest ancestor that exists is a
+/// directory. Below a dangling link or a file nothing can be found either, but that
+/// does not show what the path held, so it is an error.
 pub(super) fn stands_at(path: &Path) -> std::io::Result<bool> {
     for (depth, place) in path.ancestors().enumerate() {
         match std::fs::symlink_metadata(place) {
@@ -887,7 +746,6 @@ pub(super) fn stands_at(path: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// The refusal of a profile file that cannot be inspected or read.
 fn unreadable_profile_file() -> ProfileLoadError {
     ProfileLoadError::Extraction {
         class: "the profile file cannot be read",
@@ -896,10 +754,12 @@ fn unreadable_profile_file() -> ProfileLoadError {
     }
 }
 
-/// Loads and validates the stored profile without environment overlays.
+/// [`load_from_dir`] without the environment, for decisions that must rest on the
+/// stored file.
 ///
 /// # Errors
-/// Returns [`ProfileLoadError`] for a missing or invalid profile.
+///
+/// See [`ProfileLoadError`].
 pub fn load_from_dir_without_overlays(
     name: &str,
     profile_dir: &Path,
@@ -913,7 +773,11 @@ pub fn load_from_dir_without_overlays(
     )
 }
 
-/// Loads a profile from an explicit file path, applying env-var overlays.
+/// [`load`] from an explicit file.
+///
+/// `name` appears in errors, in derived defaults, and in the deletion check beside
+/// `path`. A missing file refuses with [`ProfileLoadError::Extraction`], not with
+/// `NotFound`.
 ///
 /// # Multicall guard
 ///
@@ -926,7 +790,7 @@ pub fn load_from_dir_without_overlays(
 ///
 /// # Errors
 ///
-/// See [`ProfileLoadError`] for the full list of failure modes.
+/// See [`ProfileLoadError`].
 pub fn load_from_path(
     name: &str,
     path: &Path,
@@ -935,16 +799,12 @@ pub fn load_from_path(
     load_from_path_with_overlays(name, path, Env::prefixed(ENV_PREFIX), multicall_hook)
 }
 
-// The wallet bounds schema-key segments rendered in extraction diagnostics.
+// Longest key segment that an error shows, in bytes.
 const MAX_SCHEMA_KEY_SEGMENT_BYTES: usize = 64;
 
-/// Converts extraction errors to classes and sanitized schema paths.
-/// Schema field names may appear; rejected values never appear.
+/// Reduces an extraction error to a fixed class and a checked key path.
 ///
-/// A `figment::Error` is its own first error, so the head of the chain is the
-/// first error and [`figment::Error::count`] counts the whole chain. A missing
-/// field is named by its full key path: the path of the table it belongs to
-/// followed by the field.
+/// The parser's own text can quote a refused value, which can be a credential.
 pub(super) fn extraction_error(e: figment::Error) -> ProfileLoadError {
     use figment::error::Kind;
     let count = e.count();
@@ -985,12 +845,11 @@ pub(super) fn extraction_error(e: figment::Error) -> ProfileLoadError {
     ProfileLoadError::Extraction { class, key, count }
 }
 
-/// Reads one profile document and checks syntax without retaining parser errors.
+/// Reads a profile file and refuses invalid TOML.
 ///
 /// # Errors
 ///
-/// [`ProfileLoadError::Extraction`] when the file cannot be read, a missing
-/// file, a dangling link and a directory included, and
+/// [`ProfileLoadError::Extraction`] when the file is missing or cannot be read, and
 /// [`ProfileLoadError::TomlSyntax`].
 pub(super) fn read_profile_toml(path: &Path) -> Result<String, ProfileLoadError> {
     let body = std::fs::read_to_string(path).map_err(|_| unreadable_profile_file())?;
@@ -998,28 +857,27 @@ pub(super) fn read_profile_toml(path: &Path) -> Result<String, ProfileLoadError>
     Ok(body)
 }
 
-/// Refuses `body` when it is not valid TOML, keeping only the error position.
 fn check_toml_syntax(body: &str) -> Result<(), ProfileLoadError> {
     toml::from_str::<toml::Value>(body)
         .map(drop)
         .map_err(|e| toml_syntax_error(body, e.span()))
 }
 
-/// Parses `body` for an edit that keeps its layout and comments.
 fn parse_toml_document(body: &str) -> Result<toml_edit::DocumentMut, ProfileLoadError> {
     body.parse::<toml_edit::DocumentMut>()
         .map_err(|e| toml_syntax_error(body, e.span()))
 }
 
-/// The refusal of invalid TOML in `body`, naming the start of `span` only.
+/// Keeps only the position of the error, because the parser's text can quote a
+/// credential from the file.
 fn toml_syntax_error(body: &str, span: Option<std::ops::Range<usize>>) -> ProfileLoadError {
     ProfileLoadError::TomlSyntax {
         position: super::toml_diagnostic::toml_error_position(body, span.map(|s| s.start)),
     }
 }
 
-/// Reads the stored version, chain, and protection setting from `body` alone,
-/// deriving the profile's immutable [`ProtectionRequirements`].
+/// Reads version, chain, and protection setting from the file text and checks that
+/// they match.
 fn stored_identity(
     name: &str,
     body: &str,
@@ -1056,10 +914,14 @@ fn stored_identity(
     Ok((on_disk, requirements))
 }
 
-/// Derives the profile's [`ProtectionRequirements`] from its file body alone.
+/// Derives the protections from the text of a profile file alone.
+///
+/// `name` appears in errors only.
 ///
 /// # Errors
-/// Refuses malformed stored version, chain, or protection settings.
+///
+/// Refuses an unsupported version, a malformed chain or protection setting, and
+/// values that do not match each other.
 pub fn stored_requirements(
     name: &str,
     body: &str,
@@ -1067,7 +929,6 @@ pub fn stored_requirements(
     stored_identity(name, body).map(|(_, requirements)| requirements)
 }
 
-/// Reads the profile file at `path` and checks it with [`check_profile_text`].
 fn load_from_path_with_overlays(
     name: &str,
     path: &Path,
@@ -1079,13 +940,11 @@ fn load_from_path_with_overlays(
     check_profile_text(name, path, &body, overlays, multicall_hook)
 }
 
-/// Builds the profile that `body`, the text of the file at `path`, states.
+/// Builds the profile that `body` states, with the permitted overlays.
 ///
-/// Reads identity from the text before applying permitted overlays.
-/// The file is the operator's audited record. An overlay key is checked
-/// against `chain_id`, then `protections`, then [`OVERLAY_CLASSES`], after
-/// stored version and requirements validation and before any merge.
-/// `path` only names the file in a refusal; nothing is read from it.
+/// The order must hold: the identity comes from `body` alone, it decides which
+/// overlay keys pass, and only then are the overlays merged. `path` names the file in
+/// a refusal and is not read.
 fn check_profile_text(
     name: &str,
     path: &Path,
@@ -1093,11 +952,10 @@ fn check_profile_text(
     overlays: impl Provider,
     multicall_hook: Option<&dyn MulticallRegistryHook>,
 ) -> Result<Profile, ProfileLoadError> {
-    // ── Step 1: validate stored version, chain, and protections before any overlay is read.
     let (on_disk, requirements) = stored_identity(name, body)?;
 
-    // ── Step 2: refuse non-overlayable keys and extract the profile. The
-    // source is read once, so the values checked are the values merged.
+    // Read once, so the values that are checked are the values that are merged, even
+    // when the environment changes meanwhile.
     let overlays = Figment::from(overlays);
     let overlay_data = overlays.data().map_err(extraction_error)?;
     check_overlay_keys(&overlay_data, requirements)?;
@@ -1117,8 +975,6 @@ fn check_profile_text(
         .map_err(extraction_error)?;
     let policy = require_policy_section(partial.policy, path)?;
 
-    // ── Step 3: resolve derived fields.  Only testnet has a default endpoint;
-    // a mainnet file that names none is refused.
     let chain_id = on_disk.chain_id;
     let rpc_url = match (partial.rpc_url, chain_id.default_rpc_url()) {
         (Some(explicit), _) => explicit,
@@ -1130,10 +986,6 @@ fn check_profile_text(
         }
     };
     let network_passphrase = chain_id.network_passphrase().to_owned();
-    // Unset audit_log_path resolves to the PER-PROFILE location the field's
-    // contract documents (`<root>/audit/<name>.jsonl`), never a host-global
-    // shared file: hash-chained logs from unrelated profiles must not
-    // interleave.
     let audit_log_path = partial
         .audit_log_path
         .unwrap_or_else(|| default_audit_log_path_for(name));
@@ -1158,9 +1010,8 @@ fn check_profile_text(
         });
     }
 
-    // Validate the served-page display name's length bound. The renderer
-    // truncates, so an over-long value would silently render as a prefix of
-    // what the operator wrote; refusing at load says so instead.
+    // The renderer truncates a long name. Refusing here tells the operator, who would
+    // otherwise see only a part of it.
     if let Some(name_value) = partial
         .served_pages
         .as_ref()
@@ -1176,9 +1027,8 @@ fn check_profile_text(
         }
     }
 
-    // ── Step 4: check the three endpoint fields against the endpoint rule.
-    // The raw strings are checked, so the endpoint rule also reports a
-    // malformed `oracle_provider_url`.
+    // The raw strings are checked, so a malformed `oracle_provider_url` gets the
+    // endpoint refusal too.
     let invalid_endpoint = |source| ProfileLoadError::InvalidEndpointUrl {
         name: name.to_owned(),
         source,
@@ -1206,9 +1056,6 @@ fn check_profile_text(
         .transpose()
         .map_err(invalid_endpoint)?;
 
-    // The provider credential rules compare against the wallet key references
-    // of the merged profile and of the file alone, because a standard testnet
-    // overlay can replace `mcp_signer_default`.
     let file_key_refs = wallet_key_references_from_toml(body)?;
     let mut profile = Profile {
         overlaid_fields,
@@ -1281,10 +1128,6 @@ fn check_profile_text(
     Ok(profile)
 }
 
-/// Derives the network name used in loader errors.
-///
-/// Lowercases a network passphrase for an error message, replacing non-alphanumeric
-/// characters with underscores and collapsing consecutive underscores.
 fn network_safename_from_passphrase(passphrase: &str) -> String {
     let raw: String = passphrase
         .to_lowercase()
@@ -1307,20 +1150,19 @@ fn network_safename_from_passphrase(passphrase: &str) -> String {
     result
 }
 
-/// Lists profile names available in the default profile directory.
-///
-/// Returns a sorted `Vec<String>` of profile names (without the `.toml`
-/// extension).  Returns an empty vector when the directory does not exist.
+/// [`list_profiles_in_dir`] in the default directory.
 ///
 /// # Errors
 ///
-/// [`ProfileLoadError::NoStateDir`] if the OS-conventional state directory
-/// cannot be determined, and the error of [`list_profiles_in_dir`].
+/// As [`list_profiles_in_dir`], and [`ProfileLoadError::NoStateDir`].
 pub fn list_profiles() -> Result<Vec<String>, ProfileLoadError> {
     list_profiles_in_dir(&default_profile_dir()?)
 }
 
-/// Lists profiles in an explicit directory.
+/// Sorted stems of the `.toml` files in `dir`; empty when `dir` does not exist.
+///
+/// The names are not checked and the files are not opened, so a listed profile can
+/// still fail to load. A file name that is not UTF-8 is left out.
 ///
 /// # Errors
 ///
@@ -1330,16 +1172,13 @@ pub fn list_profiles_in_dir(dir: &Path) -> Result<Vec<String>, ProfileLoadError>
     names_in_dir(dir, PROFILE_FILE_EXTENSION)
 }
 
-/// The extension of a profile file, after the name of the profile. The file holds
-/// TOML.
+/// Extension of a profile file, `<name>.toml`.
 pub const PROFILE_FILE_EXTENSION: &str = "toml";
 
-/// The extension of the record that a deletion of a profile leaves beside its
-/// file, under the name of the profile, until it is finished.
+/// Extension of the record that an unfinished deletion leaves beside the profile
+/// file, `<name>.delete.json`.
 pub const DELETION_RECORD_EXTENSION: &str = "delete.json";
 
-/// The sorted profile names of the files `<name>.<extension>` in `dir`, with the
-/// errors of [`list_profiles_in_dir`].
 fn names_in_dir(dir: &Path, extension: &str) -> Result<Vec<String>, ProfileLoadError> {
     let list = || {
         if !stands_at(dir)? {
@@ -1355,8 +1194,6 @@ fn names_in_dir(dir: &Path, extension: &str) -> Result<Vec<String>, ProfileLoadE
     )
 }
 
-/// The sorted profile names of the files `<name>.<extension>` among `entries`,
-/// or the first error.
 fn profile_names(
     entries: impl Iterator<Item = std::io::Result<PathBuf>>,
     extension: &str,
@@ -1376,57 +1213,45 @@ fn profile_names(
     Ok(names)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Profile lock
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The lock file that every write to the profile file `name` in `dir` holds.
+/// The lock file that a write to the profile file `name` in `dir` holds.
 ///
-/// The name is the state-file stem of the profile, which two profile names can
-/// share. The lock then covers both, so that two creations cannot both find the
-/// stem free.
+/// Its name is the state-file stem of the profile, which two profile names can
+/// share. The lock then covers both, so two creations cannot both find the stem
+/// free.
 #[must_use]
 pub fn profile_lock_path(dir: &Path, name: &str) -> PathBuf {
-    // `dir` is the directory of the lock file itself, so no subdirectory follows.
     profile_state_path(dir, "", name, "profile.lock")
 }
 
 /// Takes the profile lock of `name` in `dir` for a deletion.
 ///
-/// A resumed deletion already has its record, so this does not refuse one.
-/// Every other writer takes the lock through `lock_profile`. The lock comes
-/// last in the lock order: pool initialization, policy authoring, policy state,
-/// profile. Its holder takes no other lock, asks no question and sends nothing.
+/// It accepts a pending deletion, because a resumed one already has its record. The
+/// profile lock comes last in the lock order: pool initialization, policy authoring,
+/// policy state, profile. While you hold it, take no other lock, wait for no
+/// operator, and send nothing.
 ///
 /// # Errors
 ///
-/// - [`ProfileSaveError::InvalidName`] when `name` is not safe as a path
-///   component.
-/// - [`ProfileSaveError::Busy`] when the lock stays held through the last
-///   attempt, and on Windows when another process keeps the lock file from being
-///   opened that long.
-/// - [`ProfileSaveError::LockUnusable`] when the lock file cannot be opened or is
-///   no regular file. A link at its place is refused and its target stays as it
-///   is.
+/// - [`ProfileSaveError::InvalidName`].
+/// - [`ProfileSaveError::Busy`] when the lock stays held through the last attempt.
+///   On Windows also when another process blocks the lock file that long.
+/// - [`ProfileSaveError::LockUnusable`] when the lock file cannot be opened or is no
+///   regular file, for example a link.
 pub fn lock_profile_for_deletion(name: &str, dir: &Path) -> Result<HeldFileLock, ProfileSaveError> {
     guard_name_for_load(name)?;
     with_retry(is_busy, || try_lock_profile(name, dir))
 }
 
-/// Takes the profile lock of `name` in `dir` for a write that `check` allows,
-/// and returns what `check` found under the lock.
-///
-/// # Errors
-///
-/// Those of [`lock_profile_for_deletion`], and the refusals of `check`.
+/// Takes the profile lock for a write that `check` allows, and returns what `check`
+/// found under the lock.
 fn lock_profile<T>(
     name: &str,
     dir: &Path,
     check: impl Fn() -> Result<T, ProfileLoadError>,
 ) -> Result<(HeldFileLock, T), ProfileSaveError> {
     with_retry(is_busy, || {
-        // Before the open, so that a mistyped name and a writer that waited for
-        // a deletion leave no lock file behind.
+        // Before the open, so that a mistyped name and a writer that waited for a
+        // deletion leave no lock file behind.
         check()?;
         let lock = try_lock_profile(name, dir)?;
         let found = check()?;
@@ -1434,12 +1259,10 @@ fn lock_profile<T>(
     })
 }
 
-/// Whether another command holds the profile lock.
 fn is_busy(error: &ProfileSaveError) -> bool {
     matches!(error, ProfileSaveError::Busy)
 }
 
-/// Tries once to take the profile lock.
 fn try_lock_profile(name: &str, dir: &Path) -> Result<HeldFileLock, ProfileSaveError> {
     let path = profile_lock_path(dir, name);
     let file = open_regular_file(&path, FinalLink::Refuse, FileAccess::Lock)
@@ -1475,16 +1298,13 @@ fn check_lock_is_current(lock: &HeldFileLock, path: &Path) -> Result<(), Profile
     }
 }
 
-/// The Windows error of an open that conflicts with the access or the share mode
-/// of another handle. The standard library gives it no [`std::io::ErrorKind`] of
-/// its own.
+/// Windows error of an open that conflicts with another handle. The standard library
+/// has no [`std::io::ErrorKind`] for it.
 #[cfg(windows)]
 const ERROR_SHARING_VIOLATION: i32 = 32;
 
-/// The error of a lock file that cannot be opened.
-///
-/// Windows refuses the open while another process removes the file or keeps it to
-/// itself. Both pass, so the lock counts as busy.
+/// On Windows, another process that removes the file or keeps it to itself blocks the
+/// open. Both pass, so the lock counts as busy.
 fn unopened_lock(error: &std::io::Error) -> ProfileSaveError {
     #[cfg(windows)]
     if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
@@ -1493,27 +1313,21 @@ fn unopened_lock(error: &std::io::Error) -> ProfileSaveError {
     unusable_lock(error)
 }
 
-/// The error of a lock file that cannot be opened, locked or inspected.
 fn unusable_lock(error: &std::io::Error) -> ProfileSaveError {
     ProfileSaveError::LockUnusable { kind: error.kind() }
 }
 
-/// Creates `dir` when it is absent and takes the profile lock of `name` in it,
-/// refusing a pending deletion.
+/// Creates `dir` when it is absent, and refuses a pending deletion.
 fn lock_profile_for_save(name: &str, dir: &Path) -> Result<HeldFileLock, ProfileSaveError> {
     guard_name_for_load(name)?;
     std::fs::create_dir_all(dir).map_err(ProfileSaveError::Io)?;
     lock_profile(name, dir, || ensure_no_deletion_record(name, dir)).map(|(lock, ())| lock)
 }
 
-/// Takes the profile lock of an existing profile and reads its file under it.
+/// Locks an existing profile and reads its file under the lock.
 ///
-/// The lock must stay held until the changed file is written.
-///
-/// # Errors
-///
-/// The refusals of [`stored_profile_path`] and [`read_profile_toml`], and those
-/// of [`lock_profile`].
+/// Hold the lock until the changed file is written. Otherwise a change of another
+/// command can be lost.
 pub(super) fn lock_stored_profile(
     name: &str,
     dir: &Path,
@@ -1523,27 +1337,11 @@ pub(super) fn lock_stored_profile(
     Ok((lock, path, body))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Saving
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Saves a profile to its canonical path in the default profile directory.
-///
-/// Creates the directory if it does not exist, takes the profile lock and
-/// writes the file as `write_profile_text` describes.
-///
-/// **Atomicity caveat:** `rename` is atomic on single-host POSIX filesystems.
-/// Networked filesystem mounts (NFSv3, SMB, FUSE) have weaker rename
-/// semantics. On Windows, `tempfile`'s `persist()` uses
-/// `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`, which is not strictly atomic
-/// against a crash between write and rename.
+/// [`save_to_dir`] in the default directory.
 ///
 /// # Errors
 ///
-/// - [`ProfileSaveError::InvalidName`] when `name` is not safe as a path
-///   component; refused before the destination path is built.
-/// - [`ProfileSaveError::Busy`] while another command holds the profile lock.
-/// - Any other [`ProfileSaveError`] on I/O or serialization failure.
+/// As [`save_to_dir`], and [`ProfileSaveError::NoStateDir`].
 pub fn save(name: &str, profile: &Profile) -> Result<PathBuf, ProfileSaveError> {
     save_to_dir(
         name,
@@ -1552,7 +1350,6 @@ pub fn save(name: &str, profile: &Profile) -> Result<PathBuf, ProfileSaveError> 
     )
 }
 
-/// The text of the file that a save of `profile` writes.
 fn profile_file_text(profile: &Profile) -> Result<String, ProfileSaveError> {
     toml::to_string_pretty(profile).map_err(ProfileSaveError::Serialize)
 }
@@ -1560,19 +1357,19 @@ fn profile_file_text(profile: &Profile) -> Result<String, ProfileSaveError> {
 /// What [`write_profile_text`] does with a file that is already there.
 #[derive(Clone, Copy)]
 enum WriteMode {
-    /// Replaces it.
     Replace,
     /// Keeps it and refuses with [`ProfileSaveError::AlreadyExists`].
     New,
 }
 
-/// Writes `text` to the file of the profile `name` in `dir`.
+/// Writes a profile file so that it survives a crash.
 ///
-/// The caller holds the profile lock. The text goes into a temporary file in
-/// `dir`, which is flushed to disk and renamed to its place, so a reader sees
-/// either the old file or the new one. On Unix the directory is flushed as
-/// well, so the rename survives a crash. An error of that last flush leaves the
-/// new file in place.
+/// The caller holds the profile lock. The text is flushed to a temporary file in
+/// `dir` before the rename, so a reader sees the old file or the new one. A network
+/// filesystem, or Windows in a crash, may not keep that promise.
+///
+/// On Unix the directory is flushed too. When only that flush fails, the call returns
+/// an error although the new file is in place.
 fn write_profile_text(
     name: &str,
     dir: &Path,
@@ -1597,8 +1394,7 @@ fn write_profile_text(
     Ok(dest)
 }
 
-/// Replaces the file of the profile `name` in `dir`. The caller holds the
-/// profile lock.
+/// The caller holds the profile lock.
 pub(super) fn replace_profile_file(
     name: &str,
     profile: &Profile,
@@ -1607,28 +1403,32 @@ pub(super) fn replace_profile_file(
     write_profile_text(name, dir, &profile_file_text(profile)?, WriteMode::Replace)
 }
 
-/// Saves a profile to an explicit directory.
+/// Writes the whole profile to `<dir>/<name>.toml` and replaces an existing file.
+///
+/// Creates `dir` when it is absent. The values are written as they stand in
+/// `profile`, overlay values and derived defaults included. To change part of a
+/// stored profile, use the functions that the [module](self#writing) names.
 ///
 /// # Errors
 ///
-/// Those of [`save`].
+/// - [`ProfileSaveError::InvalidName`] or [`ProfileSaveError::DeletionPending`].
+/// - [`ProfileSaveError::Busy`] while another command holds the profile lock.
+/// - [`ProfileSaveError::Load`] when the deletion record cannot be inspected.
+/// - [`ProfileSaveError::Serialize`] or [`ProfileSaveError::Io`]. After an `Io` error
+///   the new file can already be in place, but not yet safe against a crash.
 pub fn save_to_dir(name: &str, profile: &Profile, dir: &Path) -> Result<PathBuf, ProfileSaveError> {
     let _lock = lock_profile_for_save(name, dir)?;
     replace_profile_file(name, profile, dir)
 }
 
-/// Saves a NEW profile to an explicit directory, refusing atomically when the
-/// destination already exists.
-///
-/// [`save_to_dir`]'s rename-based persist replaces an existing destination;
-/// creation paths use this variant so the no-overwrite guarantee holds even
-/// against a file appearing between an existence check and the write.
+/// Writes a new profile and never replaces a file, even one that appears during the
+/// call.
 ///
 /// # Errors
 ///
 /// - [`ProfileSaveError::AlreadyExists`] when `<name>.toml` exists in `dir`.
 /// - The refusals of [`check_state_name_in_dir`].
-/// - Any other error of [`save`].
+/// - The errors of [`save_to_dir`].
 pub fn save_new_to_dir(
     name: &str,
     profile: &Profile,
@@ -1638,26 +1438,23 @@ pub fn save_new_to_dir(
     write_new_profile_file(name, dir, &profile_file_text(profile)?)
 }
 
-/// Writes the file of a new profile. The caller holds the profile lock, so no
-/// other creation can take the state-file stem between the check and the write.
+/// The caller holds the profile lock, so no other creation can take the state-file
+/// stem between the check and the write.
 fn write_new_profile_file(name: &str, dir: &Path, text: &str) -> Result<PathBuf, ProfileSaveError> {
     check_state_name_in_dir(name, dir)?;
     write_profile_text(name, dir, text, WriteMode::New)
 }
 
-/// Saves a new profile as [`save_new_to_dir`] does, or keeps the file that is
-/// already there when it equals the one this save would write.
+/// [`save_new_to_dir`], but an existing file with the same bytes is accepted.
 ///
-/// The write never replaces a file, so one that appears between
-/// [`check_new_or_equal_in_dir`] and this call gets the same comparison. A kept
-/// file is flushed to disk with its directory, because the run that wrote it
-/// can have failed after its rename.
+/// A repeated run can therefore succeed. It flushes the kept file, because the run that
+/// wrote it can have failed before the file was safe against a crash.
 ///
 /// # Errors
 ///
-/// - [`ProfileSaveError::AlreadyExists`] when `<name>.toml` exists in `dir`
-///   with other content or is no regular file.
-/// - Any other error of [`save_new_to_dir`].
+/// - [`ProfileSaveError::AlreadyExists`] when the file differs or is no regular
+///   file.
+/// - The other errors of [`save_new_to_dir`].
 pub fn save_new_or_equal_to_dir(
     name: &str,
     profile: &Profile,
@@ -1669,8 +1466,8 @@ pub fn save_new_or_equal_to_dir(
         Err(ProfileSaveError::AlreadyExists { path }) if holds_exactly(&path, text.as_bytes()) => {
             std::fs::OpenOptions::new()
                 .read(true)
-                // The flush needs write access on Windows. Elsewhere it does
-                // not, and a read-only file stays usable.
+                // Windows needs write access for a flush. Elsewhere read access is enough,
+                // so a read-only file stays usable.
                 .write(cfg!(windows))
                 .open(&path)
                 .and_then(|file| sync_file(&file, &path))
@@ -1682,23 +1479,20 @@ pub fn save_new_or_equal_to_dir(
     }
 }
 
-/// Checks that no other profile in `dir`, and no unfinished deletion of one,
-/// uses the state files of the new profile `name`.
+/// Refuses a new profile name whose state files belong to another profile.
 ///
-/// The audit log and the policy window are named by a stem that several profile
-/// names can share: `a.b` and `a_b` both use `a_b`. The names are compared under
-/// the case rule of the platform. An existing `<name>.toml` passes, so a pair
-/// that is already there stays usable.
+/// Audit log and policy window are named by a stem that several names can share:
+/// `a.b` and `a_b` both use `a_b`. Two such profiles would mix their records. When
+/// `<name>.toml` already exists, the check passes, so an existing pair stays usable.
 ///
 /// # Errors
 ///
-/// - [`ProfileSaveError::DeletionPending`] when a profile with the stem has a
-///   deletion record: the state files belong to that deletion until it ends.
 /// - [`ProfileSaveError::StateNameTaken`] when another profile has the stem.
-/// - [`ProfileSaveError::InvalidName`] when `name` is not safe as a path
-///   component.
-/// - [`ProfileSaveError::Load`] when the profiles cannot be listed, and
-///   [`ProfileSaveError::Io`] when the place of the file cannot be inspected.
+/// - [`ProfileSaveError::DeletionPending`] when an unfinished deletion has the stem,
+///   because the state files belong to it until it ends.
+/// - [`ProfileSaveError::InvalidName`].
+/// - [`ProfileSaveError::Load`] or [`ProfileSaveError::Io`] when the directory cannot
+///   be read or inspected.
 pub fn check_state_name_in_dir(name: &str, dir: &Path) -> Result<(), ProfileSaveError> {
     guard_name_for_load(name)?;
     if stands_at(&dir.join(format!("{name}.{PROFILE_FILE_EXTENSION}")))
@@ -1723,16 +1517,18 @@ pub fn check_state_name_in_dir(name: &str, dir: &Path) -> Result<(), ProfileSave
     }
 }
 
-/// Checks, without writing, that [`save_new_or_equal_to_dir`] finds no file
-/// for `name` in `dir`, or an equal one.
+/// Checks, without writing, that no file stands in the way of
+/// [`save_new_or_equal_to_dir`].
+///
+/// It does not check for a pending deletion or for a shared state-file stem, so the
+/// save can still refuse.
 ///
 /// # Errors
 ///
-/// - [`ProfileSaveError::InvalidName`] when `name` is not safe as a path
-///   component; refused before the destination path is built.
-/// - [`ProfileSaveError::AlreadyExists`] when something else stands at the
-///   destination, or when the destination cannot be inspected.
-/// - [`ProfileSaveError::Serialize`] when `profile` cannot be serialized.
+/// - [`ProfileSaveError::InvalidName`].
+/// - [`ProfileSaveError::AlreadyExists`] when another file stands there, or the
+///   path cannot be inspected.
+/// - [`ProfileSaveError::Serialize`].
 pub fn check_new_or_equal_in_dir(
     name: &str,
     profile: &Profile,
@@ -1748,8 +1544,8 @@ pub fn check_new_or_equal_in_dir(
     }
 }
 
-/// Whether an inspection of a path failed because nothing can be found there.
-/// [`stands_at`] decides whether that proves the path absent.
+/// Whether nothing can be found at an inspected path. Only [`stands_at`] proves it
+/// absent.
 fn means_absent(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -1757,10 +1553,8 @@ fn means_absent(error: &std::io::Error) -> bool {
     )
 }
 
-/// Whether `path` is a regular file that holds exactly `expected`.
-///
-/// A file that cannot be opened or read counts as different, because nothing
-/// then shows that it is equal. At most one byte more than `expected` is read.
+/// Whether `path` is a regular file with exactly these bytes. A link or an unreadable
+/// file counts as different.
 fn holds_exactly(path: &Path, expected: &[u8]) -> bool {
     read_regular_file(path, FinalLink::Refuse, expected.len() as u64)
         .ok()
@@ -1768,24 +1562,20 @@ fn holds_exactly(path: &Path, expected: &[u8]) -> bool {
         .is_some_and(|found| found == expected)
 }
 
-/// Canonical-directory wrapper for [`read_signer_ref_on_disk`].
+/// [`read_signer_ref_on_disk`] in the default directory.
 ///
 /// # Errors
 ///
-/// See [`read_signer_ref_on_disk`]; additionally
-/// [`ProfileLoadError::NoStateDir`] when the OS-conventional profile
-/// directory cannot be determined.
+/// As [`read_signer_ref_on_disk`], and [`ProfileLoadError::NoStateDir`].
 pub fn read_signer_ref(name: &str) -> Result<super::schema::KeyringEntryRef, ProfileLoadError> {
     read_signer_ref_on_disk(name, &default_profile_dir()?)
 }
 
-/// Canonical-directory wrapper for [`pin_signer_account_on_disk`].
+/// [`pin_signer_account_on_disk`] in the default directory.
 ///
 /// # Errors
 ///
-/// See [`pin_signer_account_on_disk`]; additionally
-/// [`ProfileSaveError::NoStateDir`] when the OS-conventional profile
-/// directory cannot be determined.
+/// As [`pin_signer_account_on_disk`], and [`ProfileSaveError::NoStateDir`].
 pub fn pin_signer_account(name: &str, account: &str) -> Result<PathBuf, ProfileSaveError> {
     pin_signer_account_on_disk(
         name,
@@ -1794,13 +1584,11 @@ pub fn pin_signer_account(name: &str, account: &str) -> Result<PathBuf, ProfileS
     )
 }
 
-/// Canonical-directory wrapper for [`set_pool_state_on_disk`].
+/// [`set_pool_state_on_disk`] in the default directory.
 ///
 /// # Errors
 ///
-/// See [`set_pool_state_on_disk`]; additionally
-/// [`ProfileSaveError::NoStateDir`] when the OS-conventional profile
-/// directory cannot be determined.
+/// As [`set_pool_state_on_disk`], and [`ProfileSaveError::NoStateDir`].
 pub fn set_pool_state(
     name: &str,
     pool_master_key_id: &super::schema::KeyringEntryRef,
@@ -1814,19 +1602,16 @@ pub fn set_pool_state(
     )
 }
 
-/// Records the pool initialization checkpoint `pending` and the keyring
-/// coordinate of the pool seed in the stored document, or removes the
-/// checkpoint when `pending` is `None`.
+/// Stores the checkpoint of a pool initialization with the reference of the pool
+/// seed, in the default directory. `None` removes the checkpoint.
 ///
-/// `[pool_config]` is removed while the creation is pending, so no command uses
-/// a pool that does not exist yet; a checkpoint with a completion ledger, and
-/// the removal of the checkpoint, keep it. The caller serializes the pool
-/// lifecycle across processes.
+/// While the checkpoint has no completion ledger, `[pool_config]` is removed, so no
+/// command uses a pool that does not exist yet. The profile lock covers this one
+/// write. The caller must keep other pool commands out for the whole initialization.
 ///
 /// # Errors
 ///
-/// Those of `edit_profile_on_disk`, and [`ProfileSaveError::NoStateDir`] when
-/// the profile directory cannot be determined.
+/// As [`set_pool_state_on_disk`], and [`ProfileSaveError::NoStateDir`].
 pub fn set_pool_initialization(
     name: &str,
     master: &super::schema::KeyringEntryRef,
@@ -1855,35 +1640,28 @@ pub fn set_pool_initialization(
     .map(|(path, _)| path)
 }
 
-/// The profile key of the pool seed's keyring reference.
 const POOL_MASTER_KEY: &str = "pool_master_key_id";
-/// The profile key of the finished pool.
 const POOL_CONFIG_KEY: &str = "pool_config";
-/// The profile key of the checkpoint of a pool that is not finished.
 const POOL_INITIALIZATION_KEY: &str = "pool_initialization";
 
-/// The pool tables as a document, with a blank line before the first one.
+/// The leading line break leaves a blank line before the first table in the file.
 fn pool_fragment(tables: &toml::Table) -> Result<toml_edit::DocumentMut, ProfileSaveError> {
     let text = format!("\n{}", toml::to_string_pretty(tables)?);
     Ok(parse_toml_document(&text)?)
 }
 
-/// Reads the `[mcp_signer_default]` keyring reference exactly as stored in
-/// the profile's on-disk TOML, with NO environment or CLI overlays applied.
+/// Reads `[mcp_signer_default]` as stored, without overlays.
 ///
-/// The signer reference is part of the persistent trust root: enrollment
-/// decisions (placeholder vs pinned identity) and the on-disk pin written by
-/// `profile enroll-signer` are derived from the stored document alone, so a
-/// transient `STELLAR_AGENT_*` environment overlay can never influence what
-/// gets persisted. Environment overlays remain load-time-only ([`load`]).
+/// Enrollment decides from it, so an environment variable cannot influence which
+/// key is pinned.
 ///
 /// # Errors
 ///
-/// - [`ProfileLoadError::InvalidName`] when `name` is not safe as a path
-///   component; refused before the path is built.
-/// - [`ProfileLoadError::NotFound`] when the profile file does not exist.
-/// - [`ProfileLoadError::SignerRefUnreadable`] on I/O or TOML parse failure,
-///   or when the table or its `service`/`account` string keys are absent.
+/// - [`ProfileLoadError::InvalidName`], [`ProfileLoadError::DeletionPending`], or
+///   [`ProfileLoadError::NotFound`].
+/// - [`ProfileLoadError::Extraction`] when the file cannot be inspected.
+/// - [`ProfileLoadError::SignerRefUnreadable`] when the file cannot be read or
+///   parsed, or the table lacks a string `service` or `account`.
 pub fn read_signer_ref_on_disk(
     name: &str,
     dir: &Path,
@@ -1920,28 +1698,29 @@ pub fn read_signer_ref_on_disk(
     Ok(super::schema::KeyringEntryRef::new(service, account))
 }
 
-/// The enablement fields read directly from the profile file, without overlays.
+/// Chain and endpoints that an enablement is bound to, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnDiskEnablementView {
-    /// The stored chain identity.
+    /// The stored chain.
     pub chain_id: super::caip2::Caip2,
-    /// The stored RPC endpoint.
+    /// The stored primary URL, or the testnet default. Its form is not checked.
     pub rpc_url: String,
-    /// The stored oracle endpoint, when the file sets one.
+    /// The stored oracle URL. Its form is not checked.
     pub oracle_provider_url: Option<String>,
 }
 
-/// Reads the stored chain, endpoint, and oracle endpoint without applying
-/// environment overlays. A missing oracle endpoint reads as `None`. An omitted
-/// testnet RPC URL uses the normal chain default without writing it.
+/// Reads chain, primary endpoint, and oracle endpoint as stored, without overlays.
+///
+/// An enablement binds these values, so the environment must not influence them.
 ///
 /// # Errors
 ///
-/// - [`ProfileLoadError::InvalidName`] for a name the loader refuses.
-/// - [`ProfileLoadError::NotFound`] when the profile file is absent.
-/// - [`ProfileLoadError::EnablementViewUnreadable`] on I/O or TOML parse
-///   failure, an invalid chain or RPC field, an omitted mainnet RPC URL, or an
-///   oracle endpoint that is not a string.
+/// - [`ProfileLoadError::InvalidName`], [`ProfileLoadError::DeletionPending`], or
+///   [`ProfileLoadError::NotFound`].
+/// - [`ProfileLoadError::Extraction`] when the file cannot be inspected.
+/// - [`ProfileLoadError::EnablementViewUnreadable`] when the file cannot be read or
+///   parsed, the chain is invalid, a URL is not a string, or a mainnet file has no
+///   `rpc_url`.
 pub fn read_enablement_view_on_disk(
     name: &str,
     dir: &Path,
@@ -1982,23 +1761,19 @@ pub fn read_enablement_view_on_disk(
     })
 }
 
-/// Reads the stored version, chain, and `protections` setting from the profile
-/// file alone and derives its effective [`ProtectionRequirements`], without
-/// applying overlays or validating other fields.
+/// Derives the protections of a stored profile without checking its other fields.
+///
+/// Use it where the protection level must be known even though the profile may not
+/// load.
 ///
 /// # Errors
 ///
-/// - [`ProfileLoadError::InvalidName`] for a name the loader refuses.
-/// - [`ProfileLoadError::NotFound`] only when no directory entry exists at the
-///   profile path. A lookup that fails for any other reason, such as a
-///   directory without search permission or a dangling link to the profiles
-///   directory, returns [`ProfileLoadError::Extraction`].
-/// - [`ProfileLoadError::TomlSyntax`] or [`ProfileLoadError::Extraction`] when
-///   the file cannot be read or parsed, a dangling symlink included.
-/// - [`ProfileLoadError::VersionUnsupported`],
-///   [`ProfileLoadError::MainnetRequiresProtections`], or
-///   [`ProfileLoadError::ProtectionsVersionMismatch`] when the stored version,
-///   chain, and `protections` setting are invalid.
+/// - [`ProfileLoadError::InvalidName`] or [`ProfileLoadError::DeletionPending`].
+/// - [`ProfileLoadError::NotFound`] when the file is proven absent. A dangling link or
+///   a directory without search permission gives [`ProfileLoadError::Extraction`].
+/// - [`ProfileLoadError::TomlSyntax`] or [`ProfileLoadError::Extraction`] when the
+///   file cannot be read or parsed.
+/// - The refusals of [`stored_requirements`].
 pub fn read_protections_on_disk(
     name: &str,
     dir: &Path,
@@ -2007,15 +1782,14 @@ pub fn read_protections_on_disk(
     stored_requirements(name, &body)
 }
 
-/// Reads the stored [`ProtectionRequirements`] of `name` in `dir`, returning
-/// `Ok(None)` when no directory entry exists at `<dir>/<name>.toml`.
+/// [`read_protections_on_disk`] with `Ok(None)` for an absent file.
 ///
-/// Every other refusal of [`read_protections_on_disk`] is returned unchanged,
-/// so a file that cannot be looked up, read, parsed, or validated fails closed.
+/// Every other failure stays an error. A caller must not treat it as an absent
+/// profile, because the file can belong to a protected one.
 ///
 /// # Errors
 ///
-/// As for [`read_protections_on_disk`], except [`ProfileLoadError::NotFound`].
+/// As [`read_protections_on_disk`], except [`ProfileLoadError::NotFound`].
 pub fn read_stored_protections_on_disk(
     name: &str,
     dir: &Path,
@@ -2027,18 +1801,18 @@ pub fn read_stored_protections_on_disk(
     }
 }
 
-/// The stored chain and endpoints, without environment or programmatic overlays.
+/// The stored chain and endpoints, without overlays.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OnDiskRpcEndpoints {
-    /// The stored chain identity.
+    /// The stored chain.
     pub chain_id: super::caip2::Caip2,
-    /// The complete stored primary URL.
+    /// The primary URL, or the testnet default. It can embed a credential.
     pub rpc_url: String,
-    /// The complete stored secondary URL, when configured.
+    /// The secondary URL, when configured. It can embed a credential.
     pub secondary_rpc_url: Option<String>,
 }
 
-/// Reads both endpoint roles directly from the selected profile file.
+/// Reads the primary and secondary endpoint as stored and checks the endpoint rule.
 ///
 /// # Errors
 /// Refuses an invalid name, an absent or unreadable file, malformed TOML,
@@ -2079,40 +1853,28 @@ pub fn read_rpc_endpoints_on_disk(
     })
 }
 
-/// Changes the stored file of the profile `name` in `dir` with `edit` and
-/// returns its path and the profile the new text states.
+/// Changes the stored text of a profile with `edit` and returns the path and the
+/// profile that the new text states.
 ///
-/// The one way to change an existing file. It holds the profile lock from the
-/// read to the write, so that no edit of another command is lost, and `edit`
-/// gets the parsed document itself, so that comments, key order and layout of
-/// the rest of the file stay. It does NOT round-trip through [`load`] +
-/// [`save`]: that pair would merge `STELLAR_AGENT_*` environment overlays and
-/// materialize derived defaults into the stored document, turning transient
-/// overrides into persistent trust-root state.
+/// The lock is held from the read to the write, so no edit of another command is
+/// lost. Comments, key order, and layout of the untouched parts stay. The file keeps
+/// CRLF line endings when each of its lines has one; otherwise it gets LF.
 ///
-/// The new text must load without overlays, because a file that loads only
-/// under the environment of this command would refuse every other one. It is
-/// checked before a temporary file exists.
-///
-/// The line endings follow the file. When every line of the file ends in CRLF,
-/// every written line does too. Any other file is written as `toml_edit`
-/// renders it, which ends every line in LF.
+/// The new text must load without overlays, because a file that needs this
+/// command's environment would fail for the next command. This is checked before
+/// anything is written.
 ///
 /// # Errors
 ///
-/// - [`ProfileSaveError::InvalidName`] when `name` is not safe as a path
-///   component; refused before the path is built.
-/// - [`ProfileSaveError::DeletionPending`] when a deletion of the profile is
-///   not finished.
+/// - [`ProfileSaveError::InvalidName`] or [`ProfileSaveError::DeletionPending`].
 /// - [`ProfileSaveError::Busy`] while another command holds the profile lock.
-/// - [`ProfileSaveError::Load`] when the file is absent or cannot be read or
-///   parsed, or when the new text does not load.
-/// - The error of `edit`.
-/// - [`ProfileSaveError::LockUnusable`] when the lock file cannot be used.
-/// - [`ProfileSaveError::Io`] when the profile file cannot be written.
+/// - [`ProfileSaveError::Load`] when the file is absent, cannot be read or parsed, or
+///   would not load after the change.
+/// - [`ProfileSaveError::LockUnusable`], [`ProfileSaveError::Io`], and the error of
+///   `edit`.
 ///
-/// Every error leaves the file unchanged, except a failed flush of the directory
-/// after the rename.
+/// An error leaves the file unchanged, except a failed directory flush after the
+/// rename.
 fn edit_profile_on_disk(
     name: &str,
     dir: &Path,
@@ -2128,21 +1890,20 @@ fn edit_profile_on_disk(
     Ok((path, profile))
 }
 
-/// Sets ONLY `mcp_signer_default.account` in the profile's on-disk TOML
-/// document, through `edit_profile_on_disk`.
+/// Pins the enrolled signer: sets `mcp_signer_default.account`.
 ///
-/// This is the persistence half of `profile enroll-signer`'s
-/// placeholder-population step. It replaces only the placeholder: an account
-/// that is already pinned is the signer identity of the profile. The same
-/// address is accepted, so an interrupted enrollment can continue.
+/// It replaces the placeholder of a new profile only, because a pinned account is the
+/// signer identity of the profile. The same address is accepted, so an interrupted
+/// enrollment can continue. `account` is not checked.
 ///
 /// # Errors
 ///
-/// - [`ProfileSaveError::SignerAlreadyPinned`] when the file names another
-///   account.
-/// - [`ProfileSaveError::Load`] when the file has no string
+/// - [`ProfileSaveError::SignerAlreadyPinned`] when the file names another account.
+/// - [`ProfileSaveError::Load`] when the file is absent, cannot be read or parsed
+///   before the change, does not load afterward, or has no string
 ///   `mcp_signer_default.account`.
-/// - The errors of `edit_profile_on_disk`.
+/// - [`ProfileSaveError::InvalidName`], [`ProfileSaveError::DeletionPending`],
+///   [`ProfileSaveError::Busy`], or [`ProfileSaveError::Io`].
 pub fn pin_signer_account_on_disk(
     name: &str,
     dir: &Path,
@@ -2172,17 +1933,15 @@ pub fn pin_signer_account_on_disk(
     .map(|(path, _)| path)
 }
 
-/// Sets ONLY `pool_master_key_id` and `[pool_config]` in the profile's
-/// on-disk TOML document, through `edit_profile_on_disk`.
-///
-/// This is the persistence half of `pool init`. Both keys are replaced
-/// wholesale: a re-initialization (`pool init --force`) overwrites any previous
-/// pool bookkeeping rather than merging with it.
+/// Stores `pool_master_key_id` and `[pool_config]`, and replaces older values whole.
 ///
 /// # Errors
 ///
-/// - [`ProfileSaveError::Serialize`] on TOML value conversion failure.
-/// - The errors of `edit_profile_on_disk`.
+/// - [`ProfileSaveError::Load`] when the file is absent, cannot be read or parsed
+///   before the change, or does not load afterward.
+/// - [`ProfileSaveError::InvalidName`], [`ProfileSaveError::DeletionPending`],
+///   [`ProfileSaveError::Busy`], [`ProfileSaveError::Serialize`], or
+///   [`ProfileSaveError::Io`].
 pub fn set_pool_state_on_disk(
     name: &str,
     dir: &Path,
@@ -2205,13 +1964,11 @@ pub fn set_pool_state_on_disk(
     .map(|(path, _)| path)
 }
 
-/// Canonical-directory wrapper for [`set_provider_credential_on_disk`].
+/// [`set_provider_credential_on_disk`] in the default directory.
 ///
 /// # Errors
 ///
-/// See [`set_provider_credential_on_disk`]; additionally
-/// [`ProfileSaveError::NoStateDir`] when the OS-conventional profile
-/// directory cannot be determined.
+/// As [`set_provider_credential_on_disk`], and [`ProfileSaveError::NoStateDir`].
 pub fn set_provider_credential(
     name: &str,
     role: ProviderRole,
@@ -2227,23 +1984,23 @@ pub fn set_provider_credential(
     )
 }
 
-/// Adds ONLY `credential` and `placement` to the `[providers.<role>]` table
-/// of the profile's on-disk TOML document, through `edit_profile_on_disk`.
+/// Adds `credential` and `placement` to the record of `role`.
 ///
-/// This is the persistence half of `profile enroll-rpc-credential`. The two
-/// keys follow the record's last key as inline tables: `credential = { service
-/// = "...", account = "..." }` and `placement = { kind = "...", name = "..." }`,
-/// with no `name` for a path placement.
+/// The record must exist, as a table or an inline table. A record that already has one
+/// of the two is refused, so the call never replaces a reference of the operator.
 ///
-/// The record may be a `[providers.<role>]` table or an inline table. It
-/// must exist and hold neither key: the command adds a reference to a record
-/// the operator wrote and never replaces one.
+/// Run [`check_provider_credential_for_write_in_dir`] first. This call checks the new
+/// text without overlays, so it does not see an endpoint that the environment sets.
 ///
 /// # Errors
 ///
-/// - [`ProfileSaveError::ProviderRecordRefused`] when the file lacks
-///   `[providers.<role>]` or already sets `credential` or `placement`.
-/// - The errors of `edit_profile_on_disk`.
+/// - [`ProfileSaveError::ProviderRecordRefused`] when the record is missing or already
+///   has one of the two keys.
+/// - [`ProfileSaveError::Load`] when the file is absent, cannot be read or parsed
+///   before the change, or does not load afterward.
+/// - [`ProfileSaveError::InvalidName`], [`ProfileSaveError::DeletionPending`],
+///   [`ProfileSaveError::Busy`], [`ProfileSaveError::LockUnusable`], or
+///   [`ProfileSaveError::Io`].
 pub fn set_provider_credential_on_disk(
     name: &str,
     dir: &Path,
@@ -2277,9 +2034,8 @@ pub fn set_provider_credential_on_disk(
         let credential = credential_inline_table(credential);
         let placement = placement_inline_table(placement);
         if let Some(inline) = record.as_inline_table_mut() {
-            // The space before an inline table's closing brace is the suffix of
-            // its last value; it moves to the new last value so the existing
-            // pairs keep their exact text.
+            // The space before the closing brace belongs to the last value. It moves to
+            // the new last value, so the existing pairs keep their text.
             let closing = inline.iter_mut().last().and_then(|(_, value)| {
                 let decor = value.decor_mut();
                 let suffix = decor.suffix().cloned();
@@ -2300,8 +2056,7 @@ pub fn set_provider_credential_on_disk(
     .map(|(path, _)| path)
 }
 
-/// Gives `rendered` the line endings of `raw`, as [`edit_profile_on_disk`]
-/// describes.
+/// `toml_edit` renders LF only.
 fn restore_line_endings(raw: &str, rendered: String) -> String {
     if uses_crlf_throughout(raw) {
         rendered.replace("\r\n", "\n").replace('\n', "\r\n")
@@ -2310,7 +2065,6 @@ fn restore_line_endings(raw: &str, rendered: String) -> String {
     }
 }
 
-/// Whether `text` holds at least one CRLF and no LF without a CR before it.
 fn uses_crlf_throughout(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut saw_crlf = false;
@@ -2325,8 +2079,6 @@ fn uses_crlf_throughout(text: &str) -> bool {
     saw_crlf
 }
 
-/// A credential reference as the inline table the loader decodes:
-/// `{ service = "...", account = "..." }`.
 fn credential_inline_table(credential: &KeyringEntryRef) -> toml_edit::InlineTable {
     let mut table = toml_edit::InlineTable::new();
     table.insert("service", credential.service.as_str().into());
@@ -2334,8 +2086,6 @@ fn credential_inline_table(credential: &KeyringEntryRef) -> toml_edit::InlineTab
     table
 }
 
-/// A placement as the inline table of its serde form: `kind`, then `name`
-/// for a header or query placement.
 fn placement_inline_table(placement: &RpcCredentialPlacement) -> toml_edit::InlineTable {
     let (kind, name) = match placement {
         RpcCredentialPlacement::Header { name } => ("header", Some(name)),
@@ -2350,18 +2100,18 @@ fn placement_inline_table(placement: &RpcCredentialPlacement) -> toml_edit::Inli
     table
 }
 
-/// A refusal or I/O failure while applying a profile fragment.
+/// Why a profile fragment was not applied.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProfileFragmentError {
-    /// The fragment contains a key outside the allowed set.
+    /// The fragment sets a key that it may not change.
     #[error("the fragment names a protected profile field")]
     KeyRefused,
     /// The fragment is not valid TOML.
     #[error("the profile fragment is not valid TOML")]
     Syntax,
-    /// The stored file cannot be loaded or changed, or the candidate fails the
-    /// profile loader.
+    /// The name is refused, a deletion is pending, the profile cannot be read or parsed
+    /// before the change, or it does not load afterward.
     #[error("the candidate profile fails validation: {0}")]
     Load(#[from] ProfileLoadError),
     /// Another command holds the profile lock.
@@ -2387,16 +2137,21 @@ impl From<ProfileSaveError> for ProfileFragmentError {
     }
 }
 
-/// Replaces allowed fields with a fragment through `edit_profile_on_disk`.
+/// Applies a TOML fragment to the stored profile.
 ///
-/// Only `oracle_provider_url`, `providers`, and `remote_approval` are accepted.
-/// Each supplied field replaces its whole stored value. Other text stays intact.
-/// The returned profile is what the written file states, without runtime
-/// overlays.
+/// Only `oracle_provider_url`, `providers`, and `remote_approval` are accepted, so a
+/// fragment cannot change the chain, the protections, a wallet key, or the policy.
+/// Each given key replaces its whole stored value; other text stays. The returned
+/// profile is what the new file states, without overlays.
 ///
 /// # Errors
-/// Refuses malformed TOML, protected keys, loader failures, a held profile
-/// lock, and filesystem errors.
+///
+/// - [`ProfileFragmentError::Syntax`] or [`ProfileFragmentError::KeyRefused`] for the
+///   fragment.
+/// - [`ProfileFragmentError::Load`] for a refused name, a pending deletion, or a
+///   profile that cannot be read or parsed before the change or does not load
+///   afterward.
+/// - [`ProfileFragmentError::Busy`] or [`ProfileFragmentError::Save`].
 pub fn apply_fragment_on_disk(
     name: &str,
     dir: &Path,
@@ -2419,12 +2174,11 @@ pub fn apply_fragment_on_disk(
     Ok(profile)
 }
 
-/// Replaces each top-level key of `doc` that `fragment` names with the value
-/// the fragment gives it.
+/// Replaces each top-level key of `doc` that `fragment` names.
 ///
-/// Comments of the stored file stay: those before a replaced value, unless both
-/// are tables and the fragment brings its own, and those at the end of the
-/// file, which come before a table that is added behind them.
+/// The operator's comments at untouched entries stay. A comment before a replaced
+/// table gives way only to one that the fragment brings. Comments at the end of the
+/// file come before a table that is added there.
 fn place_fragment(doc: &mut toml_edit::DocumentMut, fragment: &toml_edit::DocumentMut) {
     let adds_table = fragment
         .iter()
@@ -2469,9 +2223,8 @@ fn place_fragment(doc: &mut toml_edit::DocumentMut, fragment: &toml_edit::Docume
     }
 }
 
-/// The text before the top-level entry `key` of `doc`, when it holds a comment.
-/// It stands before the first header of a table and before the key of another
-/// value.
+/// The text before the entry `key`, when it holds a comment. For a table it stands
+/// before the first header, otherwise before the key.
 fn comment_before(doc: &toml_edit::DocumentMut, key: &str) -> Option<String> {
     let (key, item) = doc.get_key_value(key)?;
     let text = match item.as_table() {
@@ -2481,8 +2234,8 @@ fn comment_before(doc: &toml_edit::DocumentMut, key: &str) -> Option<String> {
     text.contains('#').then(|| text.to_owned())
 }
 
-/// The first table in `table` that has a header in the file: `table` itself, or
-/// a table below it when only that one is written, as `[providers.primary]`.
+/// The first table with a header in the file. `providers` has none when only
+/// `[providers.primary]` is written.
 fn first_header(table: &toml_edit::Table) -> Option<&toml_edit::Table> {
     if !table.is_implicit() {
         return Some(table);
@@ -2492,7 +2245,6 @@ fn first_header(table: &toml_edit::Table) -> Option<&toml_edit::Table> {
         .find_map(|(_, child)| first_header(child.as_table()?))
 }
 
-/// The text before the header of `table`: blank lines and comments.
 fn table_prefix(table: &toml_edit::Table) -> &str {
     table
         .decor()
@@ -2501,10 +2253,8 @@ fn table_prefix(table: &toml_edit::Table) -> &str {
         .unwrap_or_default()
 }
 
-/// Removes the table `key` from `doc`.
-///
-/// Comments before it move to the end of the file: [`place_fragment`] can have
-/// put the last comments of the operator there.
+/// Comments before the table move to the end of the file, because
+/// [`place_fragment`] can have put the operator's last comments there.
 fn remove_table(doc: &mut toml_edit::DocumentMut, key: &str) {
     let comment = comment_before(doc, key);
     doc.remove(key);
@@ -2514,8 +2264,8 @@ fn remove_table(doc: &mut toml_edit::DocumentMut, key: &str) {
     }
 }
 
-/// Clears the position every table in `item` had in its fragment, so that it
-/// renders where its key stands, and puts `trailing` before the first header.
+/// Clears the position that each table had in its fragment, so that it renders where
+/// its key stands, and puts `trailing` before the first header.
 fn place_fragment_tables(item: &mut toml_edit::Item, trailing: &mut Option<String>) {
     match item {
         toml_edit::Item::Table(table) => place_fragment_table(table, trailing),
@@ -2528,7 +2278,6 @@ fn place_fragment_tables(item: &mut toml_edit::Item, trailing: &mut Option<Strin
     }
 }
 
-/// [`place_fragment_tables`] for one table and the tables in it.
 fn place_fragment_table(table: &mut toml_edit::Table, trailing: &mut Option<String>) {
     table.set_position(None);
     if !table.is_implicit()
@@ -2542,31 +2291,27 @@ fn place_fragment_table(table: &mut toml_edit::Table, trailing: &mut Option<Stri
     }
 }
 
-/// Errors produced when saving a profile.
+/// Why a profile was not written.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProfileSaveError {
-    /// A deletion record prevents recreating or changing this profile.
+    /// A deletion of this profile was started and not finished.
     #[error(transparent)]
     DeletionPending(ProfileLoadError),
-    /// The profile name is not safe to use as a filesystem path component.
-    ///
-    /// The write half enforces the same rule as the read half
-    /// ([`ProfileLoadError::InvalidName`]): a name is validated before it is
-    /// joined into a destination path, so no file outside the profile
-    /// directory can be created or patched.
+    /// The name fails [`crate::profile::name::validate_path_component_ascii_safe`].
     #[error("the profile name is not a valid profile name: {reason}")]
     InvalidName {
         /// Why it was rejected. The rejected name is not kept.
         reason: &'static str,
     },
-    /// The OS-conventional state directory could not be determined.
+    /// The platform names no data directory.
     #[error("could not determine profile directory: {0}")]
     NoStateDir(#[from] super::schema::StateDirError),
-    /// Serialization to TOML failed.
+    /// The document cannot be serialized as TOML.
     #[error("failed to serialize profile to TOML: {0}")]
     Serialize(#[from] toml::ser::Error),
-    /// An I/O error occurred.
+    /// The profile file or its directory cannot be created, inspected, written or
+    /// flushed. The new file can already be in place.
     #[error("I/O error writing profile: {0}")]
     Io(std::io::Error),
     /// The lock file of the profile cannot be opened, locked or inspected, or
@@ -2580,15 +2325,15 @@ pub enum ProfileSaveError {
     /// Another command holds the profile lock.
     #[error("{PROFILE_BUSY_REASON}; run the command again")]
     Busy,
-    /// The stored file or the text a change would write does not load, or the
-    /// profiles cannot be listed. Nothing is written.
+    /// The stored file or the text of a change does not load, or the profiles or a
+    /// deletion record cannot be inspected. The profile file stays unchanged.
     #[error(transparent)]
     Load(ProfileLoadError),
     /// The file names a signer other than the one to pin.
     #[error("the profile already names another signer")]
     SignerAlreadyPinned,
-    /// The provider record that a credential reference goes into is missing, or
-    /// it already names a credential or a placement. Nothing is written.
+    /// The provider record is missing, or it already names a credential or a
+    /// placement. Nothing is written.
     #[error("[{field}] {problem}")]
     ProviderRecordRefused {
         /// The table of the record, such as `providers.primary`.
@@ -2596,7 +2341,7 @@ pub enum ProfileSaveError {
         /// What is wrong with it and what to do. Holds no text of the file.
         problem: &'static str,
     },
-    /// Another profile uses the state files that belong to the new name.
+    /// Another profile uses the state files of the new name.
     #[error(
         "profile `{other}` already uses the state files this name would use; choose another --profile name"
     )]
@@ -2604,15 +2349,13 @@ pub enum ProfileSaveError {
         /// The profile that uses them.
         other: String,
     },
-    /// The destination profile file already exists.
+    /// A file stands at the destination, or its absence cannot be established.
     ///
-    /// Produced by [`save_new_to_dir`], whose no-clobber persist makes the
-    /// refusal atomic (no check-then-write window). [`save_new_or_equal_to_dir`]
-    /// and [`check_new_or_equal_in_dir`] return it only for a destination that
-    /// differs from the file the save would write.
+    /// [`save_new_or_equal_to_dir`] and [`check_new_or_equal_in_dir`] return it only when
+    /// that file differs, or cannot be compared.
     #[error("profile file already exists at '{path}'")]
     AlreadyExists {
-        /// The destination path that already exists.
+        /// Path of that file.
         path: PathBuf,
     },
 }
@@ -2628,11 +2371,11 @@ impl From<ProfileLoadError> for ProfileSaveError {
 }
 
 impl ProfileSaveError {
-    /// Maps a refusal that the operator can resolve to its validation error, a
-    /// loader refusal under the loader's own code.
+    /// The refusal as the operator sees it, with the loader's own code for a loader
+    /// refusal.
     ///
-    /// `None` is an unknown profile directory, an unusable lock file, a failed
-    /// write or a failed serialization. [`Self::to_wallet_error`] reports it with the operation.
+    /// `None` means an unknown profile directory, an unusable lock file, or a failed
+    /// write or serialization. [`Self::to_wallet_error`] reports it with the operation.
     #[must_use]
     pub fn to_validation_error(&self) -> Option<crate::error::ValidationError> {
         use crate::error::ValidationError;
@@ -2663,8 +2406,8 @@ impl ProfileSaveError {
     /// A refusal of [`Self::to_validation_error`] comes back unchanged. Any other
     /// error reads `<operation>: <cause>`. A failed write, an unusable lock file
     /// and an unknown profile directory report `io.profile_save`, a failed
-    /// serialization `internal.unexpected_state`. A failed write does not show that the old
-    /// file is still in place: the flush of the directory follows the rename.
+    /// serialization `internal.unexpected_state`. A failed write does not show that
+    /// the old file is still in place: the flush of the directory follows the rename.
     #[must_use]
     pub fn to_wallet_error(&self, operation: &str) -> crate::error::WalletError {
         use crate::error::{InternalError, IoSource, WalletError};
@@ -2706,15 +2449,9 @@ impl ProfileSaveError {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CLI overlay support
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Loads a profile with an additional programmatic overlay map (highest
-/// priority source).
+/// [`load`] with a map of overlay values that wins over the environment.
 ///
-/// The overlay keys pass the same class check as the environment overlay,
-/// described in [`load`].
+/// The map passes the same key check as the environment.
 ///
 /// # Multicall guard
 ///
@@ -2724,7 +2461,7 @@ impl ProfileSaveError {
 ///
 /// # Errors
 ///
-/// See [`ProfileLoadError`] for the full list of failure modes.
+/// See [`ProfileLoadError`].
 pub fn load_with_overlay(
     name: &str,
     overlay: HashMap<&'static str, serde_json::Value>,
@@ -2733,10 +2470,7 @@ pub fn load_with_overlay(
     load_with_overlay_from_dir(name, &default_profile_dir()?, overlay, multicall_hook)
 }
 
-/// Loads a profile from an explicit directory with a CLI overlay.
-///
-/// The environment and programmatic overlays are checked together against the
-/// overlay classes described in [`load`].
+/// [`load_with_overlay`] from an explicit directory.
 ///
 /// # Multicall guard
 ///
@@ -2746,7 +2480,7 @@ pub fn load_with_overlay(
 ///
 /// # Errors
 ///
-/// See [`ProfileLoadError`] for the full list of failure modes.
+/// See [`ProfileLoadError`].
 pub fn load_with_overlay_from_dir(
     name: &str,
     profile_dir: &Path,
@@ -2765,44 +2499,30 @@ pub fn load_with_overlay_from_dir(
     )
 }
 
-/// Loads the `default` profile, or returns a synthetic testnet profile if no
-/// profile file exists yet.
+/// Loads the `default` profile, or builds a testnet profile in memory when none is
+/// stored.
 ///
-/// This is the startup convenience path for `stellar-agent-mcp`.  On first run,
-/// before the operator has created any profile, the MCP server falls back to a
-/// minimal testnet configuration so that it can still serve `stellar_balances`
-/// requests against the testnet RPC endpoint.
-///
-/// The fallback is the testnet profile that `Profile::builder_testnet` builds
-/// for the name `default` with the default keyring coordinates, with the
-/// [`crate::profile::schema::PolicyEngineKind::Noop`] policy engine.
-///
-/// The returned [`ProfileOrigin`] says which arm answered: a `default.toml`
-/// that exists is [`ProfileOrigin::Persisted`], and only the synthesized
-/// fallback is [`ProfileOrigin::Synthesized`]. The audit binding check keys
-/// on it through [`ProfileOrigin::binding_check`].
+/// The MCP server uses it at startup, so it can read testnet before any profile
+/// exists. The built profile runs the no-op engine, because no owner key exists yet,
+/// and is not saved. Only a file that is proven absent selects it: a stored profile
+/// that fails to load, or a file that cannot be read, is an error.
 ///
 /// # Errors
 ///
-/// Returns [`ProfileLoadError::NoStateDir`] if [`default_profile_dir`] cannot
-/// determine the profile directory (see
-/// [`crate::profile::schema::canonical_data_root`] for production and
-/// `test`/`test-helpers` rules), or any other [`ProfileLoadError`] if
-/// `default.toml` exists and fails to load.
+/// Returns [`ProfileLoadError`] when the directory cannot be determined or the
+/// stored file does not load.
 pub fn load_default_or_testnet_fallback() -> Result<(Profile, ProfileOrigin), ProfileLoadError> {
     load_default_or_testnet_fallback_from_dir(&default_profile_dir()?)
 }
 
-/// [`load_default_or_testnet_fallback`] over an explicit profile directory.
+/// [`load_default_or_testnet_fallback`] from an explicit directory.
 ///
 /// # Errors
 ///
-/// Returns an error if the `default.toml` in `profile_dir` exists but fails to
-/// load.
+/// See [`ProfileLoadError`].
 pub fn load_default_or_testnet_fallback_from_dir(
     profile_dir: &Path,
 ) -> Result<(Profile, ProfileOrigin), ProfileLoadError> {
-    // No multicall registry is available on the testnet-fallback path.
     match load_from_dir("default", profile_dir, None) {
         Ok(profile) => Ok((profile, ProfileOrigin::Persisted)),
         Err(ProfileLoadError::NotFound) => Ok((
@@ -2813,22 +2533,20 @@ pub fn load_default_or_testnet_fallback_from_dir(
     }
 }
 
-/// Where a loaded profile came from.
+/// Where a profile value came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileOrigin {
-    /// Loaded from a profile file.
+    /// A profile file.
     Persisted,
-    /// Synthesized in memory because no profile file exists.
+    /// Built in memory, because no file exists.
     Synthesized,
 }
 
 impl ProfileOrigin {
-    /// The audit binding check a keyed writer applies to a profile of this
-    /// origin.
+    /// The audit binding check for a keyed writer of this profile.
     ///
-    /// A persisted profile records an absent binding; a synthesized one only
-    /// compares, so a profile held only in memory leaves the coordinate
-    /// unrecorded.
+    /// A profile that exists only in memory must not record a binding, so for it the
+    /// writer only compares.
     #[must_use]
     pub fn binding_check(self) -> crate::audit_log::BindingCheck {
         match self {
@@ -2838,27 +2556,6 @@ impl ProfileOrigin {
     }
 }
 
-/// Synthesises the first-run testnet fallback profile.
-///
-/// Returns a profile with `policy.engine = Noop` so that `WalletServer::new`
-/// can succeed without an owner-key keyring entry.  See
-/// [`load_default_or_testnet_fallback`].
-///
-/// The asymmetry between this fallback and a newly-minted profile is
-/// intentional: newly-minted profiles default to `V1`, but the synthesised
-/// first-run fallback retains `Noop` because no owner-key has been minted yet.
-/// V1 setup requires an enrolled owner key, an attestation key, and an
-/// existing policy file signed with `sign-policy`. MCP payment simulation
-/// requires a nonce key. MCP signing requires an audit key and an enrolled signer.
-/// The CLI reference's `profile init` entry links the complete setup sequence.
-///
-/// # Design note
-///
-/// The synthesised profile is never persisted: it is in-memory only for the
-/// duration of the current process.  A newly-initialised deployment creates
-/// an explicit `default.toml` via `stellar-agent profile init` (which writes
-/// `engine = "v1"` by default, or `engine = "noop"` with `--engine noop`);
-/// from that point the fallback arm is no longer taken.
 pub(super) fn synthesise_default_first_run_profile() -> Profile {
     let signer = super::schema::KeyringEntryRef::default_signer("default");
     let nonce = super::schema::KeyringEntryRef::default_nonce("default");
@@ -2873,18 +2570,13 @@ pub(super) fn synthesise_default_first_run_profile() -> Profile {
     .build()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal deserialization helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Lightweight version-check struct for pre-validation before full extraction.
+/// Read before the other fields, so an unknown version refuses as such and not for a
+/// field it lacks.
 #[derive(serde::Deserialize)]
 struct RawVersion {
     version: u32,
 }
 
-/// The chain and protection setting read from the profile file alone; overlays
-/// never reach them.
 #[derive(serde::Deserialize)]
 struct OnDiskIdentity {
     chain_id: Caip2,
@@ -2892,16 +2584,14 @@ struct OnDiskIdentity {
     protections: Option<ProtectionSetting>,
 }
 
-/// Reads the wallet key references the profile file names, without overlays.
-///
-/// Each field of [`WALLET_KEY_REFERENCE_FIELDS`] is decoded on its own and a
-/// malformed one is skipped, so this read never refuses a file the merged
-/// extraction accepts.
 fn file_wallet_key_references(path: &Path) -> Result<Vec<KeyringEntryRef>, ProfileLoadError> {
     let body = read_profile_toml(path)?;
     wallet_key_references_from_toml(&body)
 }
 
+/// Reads the wallet key references that the file names, without overlays.
+///
+/// A malformed one is skipped here; the full extraction judges it.
 fn wallet_key_references_from_toml(body: &str) -> Result<Vec<KeyringEntryRef>, ProfileLoadError> {
     let fields: serde_json::Map<String, serde_json::Value> = Figment::new()
         .merge(Toml::string(body))
@@ -2914,8 +2604,11 @@ fn wallet_key_references_from_toml(body: &str) -> Result<Vec<KeyringEntryRef>, P
         .collect())
 }
 
-/// The wallet key references the provider credential rules compare against:
-/// those of `profile` followed by those the file alone names.
+/// The wallet keys that a provider credential may not name: those of the loaded
+/// profile and those of the file.
+///
+/// Both are needed. On standard testnet an overlay can replace `mcp_signer_default`,
+/// and the stored signer must stay protected.
 fn wallet_refs_with_file<'a>(
     profile: &'a Profile,
     file_refs: &'a [KeyringEntryRef],
@@ -2928,13 +2621,12 @@ fn wallet_refs_with_file<'a>(
         .collect()
 }
 
-/// Canonical-directory wrapper for [`check_provider_credential_for_write_in_dir`].
+/// [`check_provider_credential_for_write_in_dir`] in the default directory.
 ///
 /// # Errors
 ///
-/// See [`check_provider_credential_for_write_in_dir`]; additionally
-/// [`ProfileLoadError::NoStateDir`] when the OS-conventional profile directory
-/// cannot be determined.
+/// As [`check_provider_credential_for_write_in_dir`], and
+/// [`ProfileLoadError::NoStateDir`].
 pub fn check_provider_credential_for_write(
     name: &str,
     profile: &Profile,
@@ -2952,24 +2644,19 @@ pub fn check_provider_credential_for_write(
     )
 }
 
-/// Runs the loader's credential checks on a provider record of `role` that a
-/// caller is about to write into the profile file `name` in `dir`.
+/// Runs the loader's credential checks before a command writes `credential` and
+/// `placement` into a provider record.
 ///
-/// `profile` is the loaded profile. The checks are the loader's credential
-/// checks in the loader's order, against the role's merged endpoint URL and
-/// the wallet key references of both the loaded profile and the file alone,
-/// the same references the loader compares. A record that passes loads.
+/// `profile` is the loaded profile. The rules for operator, host, and independence
+/// are not checked here; loading `profile` has checked them for a stored record.
 ///
 /// # Errors
 ///
-/// - [`ProfileLoadError::InvalidName`] when `name` is not safe as a path
-///   component.
-/// - [`ProfileLoadError::TomlSyntax`] when the file is not valid TOML.
-/// - [`ProfileLoadError::Extraction`] when the file cannot be read or does not
-///   match the schema.
-/// - [`ProfileLoadError::InvalidProviderAttestation`] with the refused field,
-///   including [`ProviderAttestationRejection::UrlRequired`] when the role has
-///   no endpoint URL.
+/// - [`ProfileLoadError::InvalidName`] or [`ProfileLoadError::DeletionPending`].
+/// - [`ProfileLoadError::TomlSyntax`] or [`ProfileLoadError::Extraction`] when the
+///   file cannot be read or parsed.
+/// - [`ProfileLoadError::InvalidProviderAttestation`] with the refused field, also
+///   when the role has no endpoint URL.
 pub fn check_provider_credential_for_write_in_dir(
     name: &str,
     dir: &Path,
@@ -3004,14 +2691,13 @@ pub fn check_provider_credential_for_write_in_dir(
     .map_err(invalid)
 }
 
-/// The merged endpoint URLs of the three roles.
+/// The endpoint URLs after the overlay merge.
 struct RoleUrls<'a> {
     primary: &'a str,
     secondary: Option<&'a str>,
     oracle: Option<&'a str>,
 }
 
-/// One provider record as the file states it, before the role checks.
 struct DecodedRecord {
     operator: String,
     host: String,
@@ -3020,21 +2706,12 @@ struct DecodedRecord {
     placement: Option<RpcCredentialPlacement>,
 }
 
-/// Checks the `providers` table and returns the validated records.
+/// Checks the `[providers]` table against the endpoints.
 ///
-/// The checks run in a fixed order and the first refusal wins:
-///
-/// 1. The container is a table with no key besides `primary`, `secondary`,
-///    and `oracle`.
-/// 2. The primary record: its decode, the credential pairing, the
-///    reserved-entry rule, its operator, its host against `rpc_url`, and the
-///    credential endpoint rules.
-/// 3. For the secondary, then the oracle record: its decode, the credential
-///    pairing, the reserved-entry rule, the endpoint presence, its operator,
-///    its host, the credential endpoint rules, the protected independence
-///    assertion, and the distinct primary host.
-/// 4. On protected profiles, a primary record when a secondary or oracle URL is set.
-/// 5. On protected profiles, a secondary or oracle operator other than the primary's.
+/// The first refusal wins, in this order: unknown roles, the primary record, the
+/// secondary record, the oracle record. On a protected profile the missing primary
+/// record and a shared operator follow. A record is needed there for every
+/// configured second endpoint; without a record, a standard profile passes.
 fn validate_providers(
     raw: Option<&serde_json::Value>,
     requirements: ProtectionRequirements,
@@ -3146,8 +2823,8 @@ fn validate_providers(
     Ok(raw.map(|_| providers))
 }
 
-/// Checks that a record names a credential and a placement together, and
-/// that the credential is no wallet key's entry.
+/// Requires a credential and a placement together, and refuses a credential that is
+/// a wallet key's entry.
 fn check_record_credential(
     record: &DecodedRecord,
     role: ProviderRole,
@@ -3180,8 +2857,6 @@ fn check_record_credential(
     }
 }
 
-/// Checks a record's operator and host against the role's endpoint URL, then
-/// the endpoint rules of a record that names a credential.
 fn check_record_endpoint(
     record: &DecodedRecord,
     role: ProviderRole,
@@ -3194,7 +2869,7 @@ fn check_record_endpoint(
     Ok(())
 }
 
-// Decode each member without carrying serde's input-bearing diagnostics.
+/// Decodes by hand, because a serde error can quote the refused value.
 fn decode_provider_record(
     value: &serde_json::Value,
     role: ProviderRole,
@@ -3252,8 +2927,6 @@ fn decode_provider_record(
     })
 }
 
-/// Decodes a credential reference: a table with exactly the string keys
-/// `service` and `account`, both passing [`check_rpc_credential_entry`].
 fn decode_credential(
     value: &serde_json::Value,
 ) -> Result<KeyringEntryRef, ProviderAttestationRejection> {
@@ -3273,8 +2946,6 @@ fn decode_credential(
     Ok(entry)
 }
 
-/// Decodes a placement: `kind = "header"` or `kind = "query"` with a string
-/// `name`, or `kind = "path"` alone.
 fn decode_placement(
     value: &serde_json::Value,
 ) -> Result<RpcCredentialPlacement, ProviderAttestationRejection> {
@@ -3302,21 +2973,12 @@ fn decode_placement(
     }
 }
 
-/// Partial profile with optional fields that have derived defaults.
+/// The profile as extraction reads it, before derived defaults.
 ///
-/// `audit_log_path` is optional in the TOML and resolves from OS conventions
-/// at load time.  `rpc_url` is optional on testnet, which resolves the chain's
-/// default endpoint; a mainnet file must set it.  `network_passphrase` is NOT
-/// present in the TOML: it is always derived from `chain_id`.
-///
-/// The security-substrate key fields (`audit_log_hash_chain_key_id`,
-/// `policy_owner_key_id`, `attestation_key_id`, `counterparty_cache_key_id`)
-/// are required in v2 and v3 profiles; `migrate_v1_to_v2` populates them with
-/// default-derived names.  `oracle_provider_url` defaults to `None` and is read
-/// as a string, so the endpoint rule reports a malformed value.
-/// `[policy]` is required; omitting it returns `MissingPolicySection`.
-/// `classic_fee_per_op_stroops`, `classic_max_fee_per_op_stroops`, and
-/// `submit_timeout_seconds` default to `None`.
+/// `rpc_url`, `audit_log_path`, `policy`, and `policy_window_state_key_id` are
+/// optional here, so the loader can derive them or name what is missing. A stored
+/// `network_passphrase` is ignored. `oracle_provider_url` and `providers` stay raw,
+/// so that their refusals name the field and not the value.
 #[derive(serde::Deserialize)]
 struct PartialProfile {
     version: u32,
@@ -3359,41 +3021,35 @@ struct PartialProfile {
     /// Required when a supplied hook reports a registered router; otherwise optional.
     #[serde(default)]
     secondary_rpc_url: Option<String>,
-    /// Keyring entry reference for the channel-account pool master seed.
-    /// `None` when the pool has not been initialised for this profile.
     #[serde(default)]
     pool_master_key_id: Option<super::schema::KeyringEntryRef>,
-    /// Persisted channel-account pool configuration (public bookkeeping only).
-    /// `None` when the pool has not been initialised.
     #[serde(default)]
     pool_config: Option<super::schema::PoolConfig>,
     #[serde(default)]
     pool_initialization: Option<super::schema::PoolInitialization>,
-    /// Remote-approval HTTP surface configuration; defaults to `None` (off).
     #[serde(default)]
     remote_approval: Option<super::schema::RemoteApprovalConfig>,
-    /// Served-page identity. Absent means the pages carry no identity.
     #[serde(default)]
     served_pages: Option<super::schema::ServedPagesConfig>,
-    /// Keyring entry for the persisted policy-window-state HMAC key.
-    /// The loader derives the conventional per-profile coordinate when `None`.
     #[serde(default)]
     policy_window_state_key_id: Option<super::schema::KeyringEntryRef>,
 }
 
-/// Refuses any present deletion record, including unreadable or corrupt records.
+/// Refuses a profile whose deletion was started and not finished.
+///
+/// The record alone counts, even when it is damaged, because state may already be
+/// gone. Check this before any load, save, or in-memory default for `name`.
+///
+/// `Ok` means that no record can be found. When `dir` is a dangling link or no
+/// directory, that does not rule out a deletion. The caller must then also fail to
+/// reach the profile file, as [`load_from_dir`] does.
 ///
 /// # Errors
 ///
-/// - [`ProfileLoadError::InvalidName`] when `name` is not safe as a path
-///   component.
+/// - [`ProfileLoadError::InvalidName`].
 /// - [`ProfileLoadError::DeletionPending`] when a record stands in `dir`.
-/// - [`ProfileLoadError::Extraction`] when the place of the record cannot be
-///   inspected, as without search permission for `dir`.
-///
-/// `Ok` means that no record can be found. When `dir` is a link without a target
-/// or no directory, that says nothing about a deletion, and the profile file
-/// cannot be found there either: the caller's look at that file refuses.
+/// - [`ProfileLoadError::Extraction`] when the record cannot be inspected, for example
+///   without search permission for `dir`.
 pub fn ensure_no_deletion_record(name: &str, dir: &Path) -> Result<(), ProfileLoadError> {
     guard_name_for_load(name)?;
     let record = format!("{name}.{DELETION_RECORD_EXTENSION}");
@@ -3408,12 +3064,11 @@ pub fn ensure_no_deletion_record(name: &str, dir: &Path) -> Result<(), ProfileLo
     }
 }
 
-/// Lists every field of [`PartialProfile`] once.
+/// Names every field of [`PartialProfile`] once.
 ///
-/// The list expands into a destructure with no rest pattern, so a field added
-/// to the struct and missing here fails to compile. The test build also gets
-/// the field names, which a test compares with the field rows of
-/// [`OVERLAY_CLASSES`].
+/// The destructuring has no rest pattern, so a new field that is missing here does
+/// not compile. A test then compares the names with [`OVERLAY_CLASSES`], so no field
+/// stays without an overlay class.
 macro_rules! partial_profile_fields {
     ($($field:ident),+ $(,)?) => {
         const _: fn(PartialProfile) = |PartialProfile { $($field: _),+ }| {};
@@ -3502,7 +3157,6 @@ fn parse_cross_check_thresholds(
         positions.entry(asset.clone()).or_insert(position);
         result.insert(asset, value);
     }
-    // Conflicts only name identities inserted into both maps above.
     let entry_of = |asset: &CanonicalAsset| Entry::Position(positions[asset]);
     if let Some(conflict) =
         threshold_identity_conflict(&result.keys().cloned().collect::<Vec<_>>(), passphrase)
@@ -3519,19 +3173,17 @@ fn parse_cross_check_thresholds(
             ),
         });
     }
-    // Parsing above admits only non-native identities and nonnegative thresholds.
     Ok(CrossCheckThresholds::new(result).expect("validated threshold identities and values"))
 }
 
-/// Two threshold entries that name one asset under the network passphrase.
+/// Two threshold entries for one asset on the given network.
 pub(crate) enum ThresholdIdentityConflict {
-    /// `asset` is the native asset's contract, which the native threshold
-    /// already covers.
+    /// The entry is the native asset's contract, which the native threshold covers.
     NativeContract {
         /// The contract entry.
         asset: CanonicalAsset,
     },
-    /// `asset` is the contract of the classic asset `other`.
+    /// The contract entry `asset` wraps the classic asset `other`.
     SameAsset {
         /// The contract entry.
         asset: CanonicalAsset,
@@ -3540,9 +3192,10 @@ pub(crate) enum ThresholdIdentityConflict {
     },
 }
 
-/// Returns the first contract entry that aliases the native asset or another
-/// entry's classic asset, so each caller can name the conflict in its own
-/// configuration terms.
+/// Finds two threshold entries that mean one asset.
+///
+/// Without this check, the lookup would pick one of two thresholds and the operator
+/// would not see which.
 pub(crate) fn threshold_identity_conflict(
     assets: &[CanonicalAsset],
     passphrase: &str,
@@ -3576,10 +3229,6 @@ fn require_policy_section(
         path: path.to_path_buf(),
     })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -6205,7 +5854,7 @@ mod tests {
     }
 
     /// When `classic_fee_per_op_stroops` is `None`, it is omitted from the
-    /// serialised TOML and reloads as `None`.
+    /// serialized TOML and reloads as `None`.
     #[test]
     fn classic_fee_none_round_trips_as_none() {
         let dir = tempfile::tempdir().unwrap();
@@ -6380,7 +6029,7 @@ mod tests {
 
     /// The patched document loads through the normal loader and yields the
     /// pool state as typed schema values (serde-shape parity with
-    /// [`save`]'s full-profile serialisation).
+    /// [`save`]'s full-profile serialization).
     #[test]
     #[serial_test::serial]
     fn set_pool_state_on_disk_round_trips_through_load() {
@@ -11208,6 +10857,7 @@ mod tests {
     #[test]
     fn a_lock_file_that_another_process_removes_is_busy() {
         use std::os::windows::fs::OpenOptionsExt as _;
+        // The `DELETE` access right of Windows.
         const DELETE: u32 = 0x0001_0000;
         let dir = tempfile::tempdir().unwrap();
         drop(try_lock_profile("p", dir.path()).unwrap());

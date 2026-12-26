@@ -1,75 +1,46 @@
-//! Wallet-owned approval spine: storage and cryptographic substrate.
+//! Approvals: how the wallet queues an action, records the operator's consent,
+//! and proves that consent to the code that signs.
 //!
-//! Provides the `stellar-agent approve --id <nonce> --profile <name>` CLI half and the MCP
-//! commit-path verifier. Pending records carry a kinded payload defined by
-//! [`ApprovalKind`](crate::approval::ApprovalKind).
+//! # Flow
 //!
-//! # Security posture
+//! 1. A tool or a command queues a [`PendingApproval`] in the profile's
+//!    [`PendingApprovalStore`].
+//! 2. An approval surface shows the terms decoded from the entry. The agent
+//!    controls its own user interface, so only what the wallet shows here
+//!    counts.
+//! 3. [`attest`](crate::approval::attest) records the consent as an HMAC
+//!    attestation over the entry. A protected profile also needs a passkey
+//!    assertion, which [`presence`](crate::approval::presence) verifies.
+//! 4. The committing code verifies the consent. A standard profile verifies a
+//!    version 4 attestation with [`verify_attestation`]. A protected profile
+//!    takes an [`ApprovalWitness`](crate::approval::witness::ApprovalWitness)
+//!    and refuses version 4. The MCP commit reads the attestation from the
+//!    entry; only a rule proposal commit takes it from its caller.
 //!
-//! Three properties:
+//! Passkey ceremonies of smart accounts use the same store. The bridge records
+//! their result with [`PendingApprovalStore::record_passkey_assertion`] or
+//! [`PendingApprovalStore::record_passkey_registration`].
 //!
-//! 1. **Keyring-holder attestation, NOT user-attestation.** The attestation
-//!    key lives in the platform keyring (macOS Keychain / Linux Secret Service).
-//!    Approving `stellar-agent approve --id <nonce> --profile <name>` proves that the keyring
-//!    holder (the wallet owner) ran the approve command, not that a
-//!    human clicked "yes" in the agent UI.  The UI rendering at step 3 of
-//!    the flow is agent-controlled; the wallet-controlled rendering at step 4
-//!    (`stellar-agent approve`) is the binding attestation.
+//! # What an attestation proves
 //!
-//! 2. **Cross-account-on-host non-replay.** The HMAC input binds
-//!    `process_uid_for_attestation()` (numeric UID on Unix).  An attestation
-//!    blob minted by user 1000 cannot be replayed by user 2000, even on the
-//!    same host.
+//! - A standard attestation proves that a process with access to the
+//!   attestation key approved the entry. It does not prove that a person did.
+//! - A protected attestation also binds a passkey receipt. It proves user
+//!   presence and verification under a credential the owner-signed policy
+//!   lists.
+//! - The attestation binds the process user recorded in the entry, so an edited
+//!   user refuses. The MCP commit does not compare that user with its own.
+//! - The key is only in the keyring. A process that can write the pending file
+//!   can remove or edit an entry, but cannot attest one.
+//! - Rotating the attestation key invalidates the attested entries. An entry
+//!   that is not yet attested can still be approved under the new key.
 //!
-//! 3. **No multi-process isolation.** The pending-approvals store is a TOML
-//!    file on disk.  An attacker with write access to that file can remove
-//!    entries (forcing re-approval), but cannot forge an attestation blob
-//!    because the HMAC key lives only in the keyring.
+//! # Refusals
 //!
-//! # Indistinguishability boundary
-//!
-//! This internal layer DOES distinguish `Expired`, `NotFound`, and
-//! `AlreadyAttested`.  The MCP `_commit` boundary collapses all three to the
-//! single wire code `policy.approval_required` (indistinguishability
-//! invariant).  Internal `tracing::debug!` distinguishes for operator
-//! forensics.
-//!
-//! # File lock discipline
-//!
-//! [`PendingApprovalStore::open`] acquires an exclusive advisory lock on a
-//! sidecar `<profile>.toml.lock` file via [`std::fs::File::try_lock`] (stable
-//! Rust 1.89).  The lock is held for the lifetime of the store and released on
-//! `Drop`.  A second opener on the same path returns
-//! [`ApprovalError::WriterLocked`] immediately.
-//!
-//! # Integration consumers
-//!
-//! - **CLI** `stellar-agent approve --id <nonce> --profile <name>`: loads the store, renders
-//!   the wallet-controlled summary, and records consent through
-//!   [`attest::attest_and_persist_with_row`](crate::approval::attest::attest_and_persist_with_row).
-//!   A standard profile takes a y/n
-//!   answer or `--yes`; a protected profile runs the presence ceremony with no
-//!   prompt.
-//! - **Standard testnet MCP `_commit` verifier**: calls [`verify_attestation`]
-//!   for a version 4 scope with the attestation recorded in the entry. Other
-//!   scopes, including retained protected consent, refuse with
-//!   `policy.approval_required`. The commit of a rule proposal instead verifies
-//!   the attestation that its caller presents.
-//! - **Protected consent**: [`presence`](crate::approval::presence) issues a WebAuthn challenge for a
-//!   pending entry and verifies the assertion against the credential keys of
-//!   the owner-signed protected policy. The attester records a version 5
-//!   attestation on an envelope-text record and a version 6 attestation on
-//!   an intent-digest record, each bound to the retained receipt.
-//! - **Protected proof**: [`witness::verify_approval`](crate::approval::witness::verify_approval)
-//!   accepts only a version 5 attestation, and
-//!   [`witness::verify_intent_approval`](crate::approval::witness::verify_intent_approval)
-//!   only a version 6 attestation, each with a passkey approver.
-//!   Each loads the record and the key itself, reads the current signed
-//!   policy through [`presence_policy`](crate::approval::presence_policy), and verifies the stored assertion
-//!   again under it.
-//! - **Bridge POST handler**: calls
-//!   [`PendingApprovalStore::record_passkey_assertion`] after verifying the
-//!   WebAuthn assertion from the browser ceremony.
+//! This module returns distinct errors for an absent, expired or decided entry.
+//! The MCP commit falls back to `policy.approval_required`. A spent, rejected or
+//! revoked approval, an undelivered consent and an inconsistent entry can have
+//! their own codes.
 
 pub mod assertion_input;
 pub mod attest;
@@ -169,16 +140,17 @@ pub use toolset_grant::{
 pub use user_id::{ApproverIdentity, VerifiedPasskeyAssertion, process_uid_for_attestation};
 pub use view::{ApprovalSummaryView, IntentPayloadView, IntentView, PendingApprovalView};
 
-/// Checks that displayed approval terms agree with their authorization binding.
+/// Checks that the terms an entry displays agree with what it authorizes.
+/// Entries without such a binding pass.
+///
+/// A payment's stored destination is not read here: its consent terms come from
+/// the envelope, and [`verify_stored_destination`] checks the stored text.
 ///
 /// # Errors
 ///
-/// Returns `approval.entry_inconsistent` when a stored binding disagrees,
-/// when an x402 invocation has no readable terms ([`x402_entry_terms`]), or
-/// when a `sign-payment` request destination is not a canonical G, M, or
-/// C address. A payment summary destination is not read here: a payment's
-/// consent terms come from its envelope, and approval and use check the
-/// stored summary through [`verify_stored_destination`].
+/// Returns `approval.entry_inconsistent` when an x402 invocation has no
+/// readable terms, or a charge, rule proposal or toolset request disagrees with
+/// its binding.
 pub fn verify_entry_terms(kind: &ApprovalKind) -> Result<(), crate::error::WalletError> {
     if let ApprovalKind::X402Payment {
         root_invocation_xdr,
@@ -192,13 +164,12 @@ pub fn verify_entry_terms(kind: &ApprovalKind) -> Result<(), crate::error::Walle
     toolset_grant::verify_toolset_gate_entry_terms(kind)
 }
 
-/// The payee, the amount and the token contract of a stored x402 entry,
-/// decoded from the invocation its approval binds.
+/// Decodes the payee, amount and token of a stored x402 invocation.
 ///
 /// # Errors
 ///
-/// Returns `approval.entry_inconsistent` when `root_invocation_xdr` does not
-/// decode or is no token transfer ([`store::x402_transfer_terms`]).
+/// Returns `approval.entry_inconsistent` when the invocation does not decode or
+/// is no token transfer ([`store::x402_transfer_terms`]).
 pub fn x402_entry_terms(
     root_invocation_xdr: &str,
 ) -> Result<store::X402TransferTerms, crate::error::WalletError> {
@@ -213,16 +184,16 @@ pub fn x402_entry_terms(
     .ok_or_else(|| inconsistent("its invocation is not a readable token transfer"))
 }
 
-/// Checks the stored payment destination before a use reads it.
+/// Checks that a stored destination has its canonical form. Call it before a
+/// use reads the destination.
 ///
-/// A stored payment summary must name a canonical G account or M address,
-/// or a canonical C contract when it records a contract payment context. A
-/// `sign-payment` request must name a canonical G, M, or C address.
-/// Every other kind passes.
+/// A payment names a G or M address, a contract payment a C address, and a
+/// `sign-payment` request any of the three. Entries of other kinds pass. The
+/// destination is not compared with the envelope.
 ///
 /// # Errors
 ///
-/// Returns `approval.entry_inconsistent` for any other stored destination.
+/// Returns `approval.entry_inconsistent` for any other text.
 pub fn verify_stored_destination(kind: &ApprovalKind) -> Result<(), crate::error::WalletError> {
     if store::holds_refused_destination(kind) {
         return Err(inconsistent(

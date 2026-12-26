@@ -1,42 +1,32 @@
-//! Total wall-clock budget for a SEQUENCE of RPC round-trips.
+//! One wall-clock budget for a sequence of RPC calls.
 //!
-//! A single RPC call against the workspace's Soroban-RPC transport
-//! (`jsonrpsee`, via `StellarRpcClient`) is already bounded at 60 seconds by
-//! the transport itself; a bare `.await` on one call needs no additional
-//! wrapping. The defect this module addresses is a SEQUENCE of round-trips
-//! (a loop, a poll, or a multi-stage flow) with no bound on the TOTAL wall
-//! time: N sequential calls cost up to N x 60s, unbounded in N when the
-//! iteration count is a loop bound, a poll condition, or a caller-supplied
-//! list rather than a small fixed constant.
-//!
-//! [`crate::rpc_budget::SequentialRpcBudget`] computes ONE deadline once, at the top of the
-//! flow; [`crate::rpc_budget::bound_stage`] wraps each stage/iteration against that SAME
-//! deadline, so time already spent in an earlier stage shrinks the budget
-//! left for a later one, rather than each stage re-arming a fresh timeout.
-//! `stellar-agent-smart-account`'s `PreSubmitBudget` adapts
-//! [`crate::rpc_budget::SequentialRpcBudget`] and [`crate::rpc_budget::bound_stage`]
-//! for pre-submit deadline checks and timing diagnostics.
+//! The HTTP client under `StellarRpcClient` bounds a single call at 60 seconds.
+//! A loop, a poll, or a flow of several stages has no such bound: N calls can
+//! take N times 60 seconds. [`SequentialRpcBudget`] fixes one deadline at the
+//! start of the flow, and [`bound_stage`] holds each stage to it.
 
 use std::time::Duration;
 
 use tokio::time::Instant;
 
-/// A wall-clock budget shared across every stage or iteration of one
-/// multi-RPC-call flow.
+/// The deadline that every stage of one flow shares.
 ///
-/// `Copy`, so it threads through call sites (including recursive helpers)
-/// as a plain argument.
+/// Build it once at the start of the flow. A budget built per stage gives each
+/// stage a fresh timeout and leaves the flow unbounded.
 #[derive(Debug, Clone, Copy)]
 pub struct SequentialRpcBudget {
-    /// Shared deadline passed to [`bound_stage`] via `tokio::time::timeout_at`.
+    /// The instant from which a stage that still waits times out.
     pub deadline: Instant,
-    /// The total duration `deadline` was derived from, carried only for the
-    /// budget figure in [`SequentialRpcBudgetElapsed`]'s message.
+    /// The duration `deadline` was derived from, for the error message only.
     pub total: Duration,
 }
 
 impl SequentialRpcBudget {
-    /// Computes a budget of `total` starting now.
+    /// Starts a budget of `total` now.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `total` is too large to add to the current instant.
     #[must_use]
     pub fn new(total: Duration) -> Self {
         Self {
@@ -46,35 +36,29 @@ impl SequentialRpcBudget {
     }
 }
 
-/// The shared [`crate::rpc_budget::SequentialRpcBudget`] elapsed before a stage completed.
+/// The shared deadline passed before a stage completed.
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 #[error("collective RPC-sequence budget of {total_secs}s elapsed during stage \"{stage}\"")]
 pub struct SequentialRpcBudgetElapsed {
-    /// The stage tag passed to [`crate::rpc_budget::bound_stage`] at the call site that timed out.
+    /// The stage tag the caller passed to [`bound_stage`].
     pub stage: &'static str,
-    /// The [`SequentialRpcBudget::total`] the deadline was derived from.
+    /// The budget's [`total`](SequentialRpcBudget::total), in whole seconds.
     pub total_secs: u64,
 }
 
-/// Bounds one stage of a multi-RPC sequence against the shared `budget`.
+/// Runs one stage of a flow until the shared deadline.
 ///
-/// Every stage of a flow shares ONE `budget.deadline` rather than each
-/// re-arming a fresh per-call timeout, so time spent in an earlier stage
-/// (including any non-RPC work between stages) shrinks the budget left for
-/// a later one. Map [`SequentialRpcBudgetElapsed`] to the flow's own typed
-/// timeout/deadline error at the call site; this module mints no error
-/// taxonomy of its own beyond the elapsed marker.
+/// `Ok` holds the output of `fut`, also when that output is itself an error.
+/// The caller maps [`SequentialRpcBudgetElapsed`] to its own timeout error.
+///
+/// The deadline is checked only when `fut` is not ready. A future that never
+/// yields completes even after the deadline, so a caller that must not send
+/// late also compares the clock with `budget.deadline`.
 ///
 /// # Errors
 ///
-/// Delegates to `tokio::time::timeout_at` and returns
-/// [`SequentialRpcBudgetElapsed`] when `budget.deadline` elapses before
-/// `fut` resolves. Because `timeout_at` is cooperative, an immediately
-/// ready or non-yielding future can still complete after `budget.deadline`;
-/// callers that require a strict send-by check must compare against
-/// `budget.deadline` separately. Never returns an error for any other
-/// reason: a `fut` that itself fails still resolves to `Ok(fut_output)`
-/// here.
+/// Returns [`SequentialRpcBudgetElapsed`] when the deadline passes first. `fut`
+/// is then dropped, but a request it already sent can still take effect.
 pub async fn bound_stage<T>(
     budget: SequentialRpcBudget,
     stage: &'static str,
@@ -87,10 +71,6 @@ pub async fn bound_stage<T>(
             total_secs: budget.total.as_secs(),
         })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

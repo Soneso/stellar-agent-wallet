@@ -1,18 +1,11 @@
-//! Variant names for XDR [`stellar_xdr::ScVal`] values.
-//!
-//! An `ScVal` read from the ledger or returned by a contract is untrusted and
-//! may be large (a string or byte payload up to the XDR length limit) or carry
-//! addresses. Error messages and log lines that describe an unexpected value
-//! name its variant through [`crate::scval::scval_variant_name`] and never
-//! render the value.
+//! Names of contract values for messages.
 
 use stellar_xdr::ScVal;
 
-/// Returns the XDR variant name of `val` (for example `"String"` or `"Map"`).
+/// Returns the XDR variant name of a value, such as `Map`.
 ///
-/// The result is a fixed string drawn from the 23 `ScVal` variants, so it is
-/// bounded in length and carries no byte of the value's payload. Callers use
-/// it to describe an unexpected value in an error message or log line.
+/// A message about an unexpected value shows this name in place of the value.
+/// The value is untrusted, can be large and can hold addresses.
 #[must_use]
 pub fn scval_variant_name(val: &ScVal) -> &'static str {
     val.name()

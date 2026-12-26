@@ -1,11 +1,10 @@
-//! Authenticated consent evidence snapshots beside the audit outbox.
+//! Authenticated consent evidence beside the audit outbox.
 //!
-//! # Files
-//!
-//! Two fixed files sit beside the log: `<log>.outbox.evidence.0` and
+//! Evidence proves, after a restart, that a consent row reached the audit log.
+//! Two fixed files hold it: `<log>.outbox.evidence.0` and
 //! `<log>.outbox.evidence.1`. Each holds one complete snapshot of exactly
-//! [`SLOT_BYTES`] bytes. The owner value commits the evidence generation and
-//! the head of one of them; no row ever supplies a file name.
+//! [`SLOT_BYTES`] bytes. The owner state in the keyring commits the evidence
+//! generation and the head of one of them. No row ever supplies a file name.
 //!
 //! # Layout
 //!
@@ -13,30 +12,26 @@
 //! padding through [`MAX_EVIDENCE_ENTRIES`] records. The header holds
 //! `SAEV0001`, the scope digest, the evidence generation, the time floor in
 //! milliseconds, the record count, the predecessor head, and the tag. A record
-//! holds the approval identity, the row digest, the conservative expiry, the
+//! holds the approval identity, the row digest, the expiry in milliseconds, the
 //! queue generation, the sequence, and one state byte. Integers are
-//! big-endian.
-//!
-//! Records sort strictly by identity. The states are Reserved, Queued,
-//! Delivered, and LegacyPin. A LegacyPin carries a digest the v1 owner kept
-//! as recent evidence; its identity derives from that digest.
+//! big-endian. Records sort strictly by identity.
 //!
 //! # Authentication
 //!
 //! The tag is HMAC-SHA256 under the audit key over
 //! `stellar-agent-consent-evidence-tag:v1` and the whole slot with its own
 //! 32 tag bytes zeroed. The head is SHA-256 over
-//! `stellar-agent-consent-evidence:v1` and the whole tagged slot. A read
-//! checks length, then the tag, then the layout.
+//! `stellar-agent-consent-evidence:v1` and the whole tagged slot.
 //!
 //! # Selection
 //!
-//! Any tag-valid image of the owner's scope above the committed generation
-//! proves an older owner entry. Selection takes the highest such generation
-//! and the caller recommits the owner to it. Two distinct images of that
-//! generation refuse with `owner rollback`. Without a newer image, the image
-//! matching the committed generation and head is the evidence; an older image
-//! never stands in for it.
+//! A change writes the slot first and the owner state second. A tag-valid image
+//! of the owner's scope above the committed generation therefore comes from a
+//! change that stopped between the two, or shows that the owner state was set
+//! back. Selection takes the highest such generation, and the caller commits
+//! the owner to it. Two distinct images of that generation refuse with
+//! `owner rollback`. An image older than the committed one never stands in for
+//! it.
 
 use std::collections::HashSet;
 use std::io::{self, Read};
@@ -51,12 +46,12 @@ use super::outbox::OutboxRowRef;
 use super::verify::open_regular_file_io;
 use crate::regular_file::FileAccess;
 
-/// The most records one owner scope holds: reservations, queued and
-/// delivered records, and migration pins together.
+/// The most records one owner scope holds, in all states together.
 pub const MAX_EVIDENCE_ENTRIES: usize = 4096;
 
-/// A retained slot for an authenticated approval identity and immutable expiry.
-/// Only the owning outbox can create this value.
+/// Proof that the evidence holds a record for this approval identity and expiry.
+///
+/// Only the audit outbox creates it, once that record is durable and committed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvidenceReservation {
     scope: [u8; 32],
@@ -77,11 +72,16 @@ impl EvidenceReservation {
         (self.scope, self.identity, self.expires_at_ms)
     }
 
-    /// Computes retention through waiting expiry and the bounded execution window.
-    /// Callers supply authenticated waiting expiry and rule duration.
+    /// The time until which an approval's evidence must be kept: its waiting
+    /// expiry plus its execution window, capped at
+    /// [`APPROVAL_EXECUTION_MAX_MS`](crate::approval::witness::APPROVAL_EXECUTION_MAX_MS).
+    ///
+    /// The caller supplies authenticated values. This function checks neither.
     ///
     /// # Errors
-    /// Refuses a deadline that overflows milliseconds.
+    ///
+    /// [`WriterError::OutboxEvidenceUnusable`](super::WriterError::OutboxEvidenceUnusable)
+    /// with `expiry overflow` when the sum exceeds a `u64`.
     pub fn deadline(
         waiting_expires_at_ms: u64,
         rule_ttl_ms: u64,
@@ -99,7 +99,6 @@ const RECORD_BYTES: usize = 89;
 const MAGIC: &[u8; 8] = b"SAEV0001";
 const TAG_START: usize = 92;
 
-// Header field byte ranges in the 124-byte slot header.
 const HEADER_MAGIC_RANGE: Range<usize> = 0..8;
 const HEADER_SCOPE_RANGE: Range<usize> = 8..40;
 const HEADER_GENERATION_RANGE: Range<usize> = 40..48;
@@ -109,7 +108,6 @@ const HEADER_PREDECESSOR_RANGE: Range<usize> = 60..TAG_START;
 #[cfg(test)]
 pub(super) const HEADER_TAG_RANGE: Range<usize> = TAG_START..HEADER_BYTES;
 
-// Record field byte ranges in each 89-byte evidence record.
 const RECORD_IDENTITY_RANGE: Range<usize> = 0..32;
 const RECORD_DIGEST_RANGE: Range<usize> = 32..64;
 const RECORD_EXPIRES_AT_RANGE: Range<usize> = 64..72;
@@ -117,10 +115,12 @@ const RECORD_GENERATION_RANGE: Range<usize> = 72..80;
 const RECORD_SEQUENCE_RANGE: Range<usize> = 80..88;
 const RECORD_STATE_OFFSET: usize = 88;
 
-/// The exact size of one evidence slot.
 pub(crate) const SLOT_BYTES: usize = HEADER_BYTES + RECORD_BYTES * MAX_EVIDENCE_ENTRIES;
 
-/// The lifecycle state of one evidence record.
+/// `Reserved` keeps a slot for a consent row that is not queued yet. `Queued`
+/// names a row in the outbox, and `Delivered` a row in the audit log.
+/// `LegacyPin` keeps a digest that v1 owner state held, until an authenticated
+/// grant adopts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RecordState {
     Reserved = 0,
@@ -129,7 +129,8 @@ pub(super) enum RecordState {
     LegacyPin = 3,
 }
 
-/// One approval's evidence record.
+/// `generation` and `sequence` name the queued row. Both are zero, like the
+/// digest of a reservation, while no such row is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct EvidenceRecord {
     pub(super) identity: [u8; 32],
@@ -141,7 +142,8 @@ pub(super) struct EvidenceRecord {
 }
 
 impl EvidenceRecord {
-    /// The pin of a digest a v1 owner kept as recent evidence.
+    /// The pin of a digest that v1 owner state kept. Its identity derives from
+    /// the digest, and it never expires.
     pub(super) fn legacy_pin(digest: [u8; 32]) -> Self {
         let mut hash = Sha256::new();
         hash.update(b"stellar-agent-evidence-legacy:v1");
@@ -157,7 +159,6 @@ impl EvidenceRecord {
     }
 }
 
-/// The facts of one decoded snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct EvidenceImage {
     pub(super) scope: [u8; 32],
@@ -168,7 +169,10 @@ pub(super) struct EvidenceImage {
 }
 
 impl EvidenceImage {
-    /// Advances the persistent clock and removes only expired live records.
+    /// Raises the time floor to `now_ms`, never lowers it, and removes the
+    /// records that expired by it. Pins stay.
+    ///
+    /// The floor is stored, so a clock set back revives no expired record.
     pub(super) fn advance_floor(&mut self, now_ms: u64) {
         self.floor_ms = self.floor_ms.max(now_ms);
         self.records.retain(|record| {
@@ -176,9 +180,8 @@ impl EvidenceImage {
         });
     }
 
-    /// The first image of a scope: generation one, zero predecessor, floor
-    /// zero, and `records` stably sorted by identity with later duplicate
-    /// identities discarded without merging fields.
+    /// The first image of a scope. Of several records with one identity only
+    /// the first is kept.
     pub(super) fn initial(scope: [u8; 32], mut records: Vec<EvidenceRecord>) -> Self {
         records.sort_by_key(|record| record.identity);
         records.dedup_by(|a, b| a.identity == b.identity);
@@ -191,7 +194,10 @@ impl EvidenceImage {
         }
     }
 
-    /// The complete tagged slot bytes under `key`.
+    /// The complete slot bytes, tagged under `key`.
+    ///
+    /// The caller keeps the records sorted, distinct, and at most
+    /// [`MAX_EVIDENCE_ENTRIES`]. A slot that breaks this does not decode.
     pub(super) fn seal(&self, key: &[u8; 32]) -> Vec<u8> {
         let mut slot = vec![0; SLOT_BYTES];
         slot[HEADER_MAGIC_RANGE].copy_from_slice(MAGIC);
@@ -216,13 +222,11 @@ impl EvidenceImage {
     }
 }
 
-/// Writes the tag of `slot` under `key` into its tag field.
 pub(crate) fn apply_tag(slot: &mut [u8], key: &[u8; 32]) {
     let tag = slot_mac(slot, key).finalize().into_bytes();
     slot[TAG_START..HEADER_BYTES].copy_from_slice(&tag);
 }
 
-/// The MAC over the domain and the slot with its tag field zeroed.
 fn slot_mac(slot: &[u8], key: &[u8; 32]) -> Hmac<Sha256> {
     #[allow(clippy::expect_used, reason = "HMAC accepts every key length")]
     let mut mac =
@@ -234,8 +238,6 @@ fn slot_mac(slot: &[u8], key: &[u8; 32]) -> Hmac<Sha256> {
     mac
 }
 
-/// The head that the owner value commits: SHA-256 over the domain and the
-/// whole tagged slot.
 pub(super) fn head(slot: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"stellar-agent-consent-evidence:v1");
@@ -243,8 +245,8 @@ pub(super) fn head(slot: &[u8]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-/// Whether the tag of `slot` verifies under `key`. The caller has checked
-/// that the slot holds a complete header.
+/// Whether the tag of `slot` verifies under `key`. The caller has checked the
+/// length of `slot`: a shorter one than the header panics.
 pub(super) fn tag_verifies(slot: &[u8], key: &[u8; 32]) -> bool {
     slot_mac(slot, key)
         .verify_slice(&slot[TAG_START..HEADER_BYTES])
@@ -263,11 +265,11 @@ fn hash32(bytes: &[u8]) -> [u8; 32] {
     hash
 }
 
-/// Decodes one slot: length, then tag, then layout.
+/// Decodes one slot. Nothing of its layout is read before its tag verifies.
 ///
 /// # Errors
 ///
-/// The static reason `length`, `tag`, or `layout`.
+/// The static reason `length`, `tag`, or `layout`, checked in that order.
 pub(super) fn decode(slot: &[u8], key: &[u8; 32]) -> Result<EvidenceImage, &'static str> {
     if slot.len() != SLOT_BYTES {
         return Err("length");
@@ -278,7 +280,8 @@ pub(super) fn decode(slot: &[u8], key: &[u8; 32]) -> Result<EvidenceImage, &'sta
     decode_layout(slot)
 }
 
-/// Checks the complete layout of bytes authenticated by a committed head.
+/// Checks and decodes the layout of a slot whose bytes the caller has
+/// authenticated, by its tag or by a committed head.
 pub(super) fn decode_layout(slot: &[u8]) -> Result<EvidenceImage, &'static str> {
     if slot.len() != SLOT_BYTES {
         return Err("length");
@@ -350,8 +353,9 @@ pub(super) fn decode_layout(slot: &[u8]) -> Result<EvidenceImage, &'static str> 
 
 /// The evidence scope of one owner coordinate, a keyring service and account.
 ///
-/// SHA-256 over `stellar-agent-evidence-scope:v1`, then each string after
-/// its big-endian 64-bit length.
+/// It keeps an image of one log from standing in for another log under the same
+/// audit key. The scope is SHA-256 over `stellar-agent-evidence-scope:v1`, then
+/// each string after its big-endian 64-bit length.
 #[must_use]
 pub fn evidence_scope(service: &str, account: &str) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -363,14 +367,14 @@ pub fn evidence_scope(service: &str, account: &str) -> [u8; 32] {
     hash.finalize().into()
 }
 
-/// The two slot paths of the log at `log_path`.
 pub(super) fn slot_paths(log_path: &Path) -> [PathBuf; 2] {
     let outbox = super::outbox::outbox_path(log_path);
     [".evidence.0", ".evidence.1"].map(|suffix| super::outbox::append_path_suffix(&outbox, suffix))
 }
 
-/// Reads at most one byte more than a slot holds. A missing file reads as
-/// `None`, and an entry that is not a regular file fails without waiting.
+/// Reads at most one byte more than a slot holds, enough for [`decode`] to
+/// refuse a longer file. A missing file reads as `None`, and an entry that is
+/// not a regular file fails without waiting.
 pub(super) fn read_slot(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match open_regular_file_io(path, FileAccess::Read) {
         Ok(file) => {
@@ -383,7 +387,6 @@ pub(super) fn read_slot(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-/// Whether either slot of the log at `log_path` exists.
 pub(super) fn any_slot_exists(log_path: &Path) -> io::Result<bool> {
     for path in slot_paths(log_path) {
         if entry_exists(&path)? {
@@ -393,12 +396,12 @@ pub(super) fn any_slot_exists(log_path: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-/// The outcome of an authenticated selection.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Selected {
     /// The image the owner commits.
     Current(EvidenceImage),
-    /// A newer authenticated image, with its head, for the owner to commit.
+    /// A newer authenticated image and its head. The caller commits the owner
+    /// to it before using it as evidence, or refuses.
     Newer {
         image: EvidenceImage,
         head: [u8; 32],
@@ -467,9 +470,7 @@ pub(super) fn select(
         .unwrap_or("missing image"))
 }
 
-/// The authenticated consent evidence an owner commits.
-///
-/// It is the complete selected image, never an uncommitted candidate.
+/// The authenticated consent evidence that the owner state commits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxEvidence {
     records: Vec<EvidenceRecord>,
@@ -486,8 +487,8 @@ impl From<EvidenceImage> for OutboxEvidence {
 }
 
 impl OutboxEvidence {
-    /// Whether the record of `identity` is Delivered with the generation,
-    /// sequence and full digest of `reference`. All three must match.
+    /// Whether the row `reference` was delivered for the approval `identity`:
+    /// state, generation, sequence, and full digest must all match.
     #[must_use]
     pub fn contains_delivered(&self, identity: &[u8; 32], reference: &OutboxRowRef) -> bool {
         self.records
@@ -502,7 +503,8 @@ impl OutboxEvidence {
             })
     }
 
-    /// The persistent time floor in milliseconds.
+    /// The persistent time floor in milliseconds. Every record except a pin
+    /// expires after it.
     #[must_use]
     pub fn time_floor_ms(&self) -> u64 {
         self.floor_ms
@@ -516,7 +518,7 @@ impl OutboxEvidence {
             .is_ok()
     }
 
-    /// Whether a migration pin no authenticated grant adopted remains.
+    /// Whether a migration pin remains that no authenticated grant has adopted.
     #[must_use]
     pub fn holds_migration_pins(&self) -> bool {
         self.records

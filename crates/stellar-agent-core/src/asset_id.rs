@@ -1,4 +1,9 @@
-//! Canonical identities for cross-check thresholds and ledger observations.
+//! The identity of an asset: native, issued, or a token contract.
+//!
+//! Parsing maps each accepted spelling of an asset to one value, so thresholds,
+//! payments and ledger observations compare. A classic asset and its contract stay
+//! two values; [`assets_equivalent`](crate::policy::v1::asset_equivalence::assets_equivalent)
+//! relates them.
 
 use std::fmt;
 
@@ -12,14 +17,14 @@ use stellar_xdr::{
 use crate::amount::StellarAmount;
 use crate::error::ValidationError;
 
-/// Maximum byte length of a short classic Stellar asset code (`stellar_xdr::AssetCode4`).
+/// The longest code an `AlphaNum4` asset holds.
 pub(crate) const CLASSIC_ASSET_CODE_SHORT_MAX_LEN: usize = 4;
 
-/// Maximum byte length of a classic Stellar asset code (`stellar_xdr::AssetCode12`).
+/// The longest code a classic asset holds.
 pub const MAX_CLASSIC_ASSET_CODE_LEN: usize = 12;
 
-/// Packed classic alphanumeric XDR payload shared by `Asset`, `TrustLineAsset`
-/// and `ChangeTrustAsset`.
+/// A packed issued asset, for `Asset`, `TrustLineAsset` and `ChangeTrustAsset`
+/// alike.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClassicAssetPayload {
     /// A code of at most 4 bytes.
@@ -54,14 +59,15 @@ fn parse_canonical_issuer(
     Ok(key)
 }
 
-/// Zero-pads a classic asset code into its `AlphaNum4` or `AlphaNum12` payload.
+/// Packs an asset code with zero padding, by its length, as the protocol
+/// requires.
 ///
-/// The bytes of `code` stay as written, in their case. The caller has checked
-/// the code, as [`validate_classic_code`] does.
+/// The caller has passed `code` through [`validate_classic_code`]; other
+/// characters are packed unchecked.
 ///
 /// # Panics
 ///
-/// Panics if `code` is longer than [`MAX_CLASSIC_ASSET_CODE_LEN`] bytes.
+/// When `code` is longer than [`MAX_CLASSIC_ASSET_CODE_LEN`] bytes.
 #[must_use]
 pub fn pack_classic_asset(code: &str, issuer: AccountId) -> ClassicAssetPayload {
     if code.len() <= CLASSIC_ASSET_CODE_SHORT_MAX_LEN {
@@ -81,53 +87,57 @@ pub fn pack_classic_asset(code: &str, issuer: AccountId) -> ClassicAssetPayload 
     }
 }
 
-/// A native asset, classic asset, or token contract, preserving asset-code case.
+/// The identity of an asset.
+///
+/// The constructors accept only valid codes and canonical addresses, and
+/// `Deserialize` only the text that `Display` writes. The variants are public, so
+/// a value built directly can hold anything.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CanonicalAsset {
-    /// Native XLM.
+    /// XLM.
     Native,
-    /// An issued classic asset.
+    /// An issued asset.
     Classic {
-        /// Case-sensitive asset code.
+        /// The case-sensitive code.
         code: String,
-        /// Canonical issuer account address.
+        /// The G account of the issuer.
         issuer: String,
     },
-    /// Canonical contract address.
+    /// The C address of a token contract.
     Contract(String),
 }
 
-/// A safe explanation of an invalid asset identity, without the rejected input.
+/// Why a text names no asset. It does not repeat the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AssetIdError {
-    /// Native thresholds belong in their dedicated field.
+    /// The threshold key names XLM, whose threshold has its own profile field.
     #[error(
         "is the native asset, whose threshold is cross_check_threshold_stroops; remove the entry"
     )]
     Native,
-    /// The key has no recognized identity form.
+    /// The text is neither `CODE:ISSUER` nor a contract address.
     #[error("is not CODE:ISSUER or a contract address (C...)")]
     Form,
-    /// The code violates the classic asset alphabet or length.
+    /// The code is not 1 to 12 ASCII letters and digits.
     #[error("has an asset code that is not 1 to 12 ASCII letters and digits")]
     Code,
-    /// The issuer is not a canonical G-strkey.
+    /// The issuer is no canonical G account.
     #[error("has an issuer that is not a valid account address (G...)")]
     Issuer,
-    /// The contract is not a canonical C-strkey.
+    /// The contract is no canonical C address.
     #[error("is not a valid contract address (C...)")]
     Contract,
 }
 
 impl CanonicalAsset {
-    /// Parses a human amount using this asset's unit.
+    /// Parses a human amount whose unit is this asset.
     ///
-    /// Native `XLM` labels are case-insensitive for compatibility. Issued asset
-    /// codes match exactly because Stellar asset codes are case-sensitive.
+    /// `XLM` matches in any letter case; an issued code matches exactly.
     ///
     /// # Errors
-    /// Returns the amount parser's validation error, or
-    /// [`ValidationError::AssetInvalid`] for a contract without a classic unit.
+    ///
+    /// The errors of [`StellarAmount::parse_with_unit_for`], or
+    /// [`ValidationError::AssetInvalid`] for a contract, which has no unit label.
     pub fn parse_amount(&self, input: &str) -> Result<StellarAmount, ValidationError> {
         match self {
             Self::Native => StellarAmount::parse_with_unit(input),
@@ -138,10 +148,11 @@ impl CanonicalAsset {
         }
     }
 
-    /// Parses a classic identity without trimming or changing code case.
+    /// Builds an issued asset from its code and its issuer.
     ///
     /// # Errors
-    /// Returns a safe code or issuer defect.
+    ///
+    /// Returns [`AssetIdError::Code`] or [`AssetIdError::Issuer`].
     pub fn classic(code: &str, issuer: &str) -> Result<Self, AssetIdError> {
         validate_classic_code(code)?;
         parse_canonical_issuer(issuer)?;
@@ -151,10 +162,11 @@ impl CanonicalAsset {
         })
     }
 
-    /// Parses a canonical contract address.
+    /// Builds the identity of a token contract.
     ///
     /// # Errors
-    /// Returns a contract defect without the rejected address.
+    ///
+    /// Returns [`AssetIdError::Contract`] for text that is no canonical C address.
     pub fn contract(id: &str) -> Result<Self, AssetIdError> {
         let key = stellar_strkey::Contract::from_string(id).map_err(|_| AssetIdError::Contract)?;
         if key.to_string() != id {
@@ -163,10 +175,13 @@ impl CanonicalAsset {
         Ok(Self::Contract(id.to_owned()))
     }
 
-    /// Parses a threshold key. Native aliases belong in the native threshold field.
+    /// Parses the asset key of a cross-check threshold: `CODE:ISSUER` or a C
+    /// address.
     ///
     /// # Errors
-    /// Returns the first identity defect without the rejected input.
+    ///
+    /// Returns [`AssetIdError::Native`] for `native` or `xlm` in any letter case,
+    /// and otherwise the defect of the text.
     pub fn parse_threshold_key(key: &str) -> Result<Self, AssetIdError> {
         if key.eq_ignore_ascii_case("native") || key.eq_ignore_ascii_case("xlm") {
             return Err(AssetIdError::Native);
@@ -180,11 +195,12 @@ impl CanonicalAsset {
         Err(AssetIdError::Form)
     }
 
-    /// Parses the asset of an authoritative payment decode: `XLM` and
-    /// `native` name the native asset, and any other text is a threshold key.
+    /// Parses the `asset` fact of a decoded payment, where `XLM` or `native`
+    /// names the native asset.
     ///
     /// # Errors
-    /// Returns the threshold-key error of any other text.
+    ///
+    /// The errors of [`Self::parse_threshold_key`] for any other text.
     pub fn parse_payment_asset(text: &str) -> Result<Self, AssetIdError> {
         match text {
             "XLM" | "native" => Ok(Self::Native),
@@ -192,8 +208,10 @@ impl CanonicalAsset {
         }
     }
 
-    /// Derives the Stellar Asset Contract address on the supplied network.
-    /// Returns `None` for a contract identity or an invalid directly constructed asset.
+    /// Derives the address of the asset's Stellar Asset Contract on a network.
+    ///
+    /// Returns `None` for a token contract, and for an issued asset that was
+    /// built directly with an invalid code or issuer.
     #[must_use]
     pub fn sac_contract_id(&self, network_passphrase: &str) -> Option<String> {
         let asset = match self {
@@ -222,6 +240,7 @@ impl CanonicalAsset {
     }
 }
 
+/// Writes the stored text form. The native asset reads `native`, not `XLM`.
 impl fmt::Display for CanonicalAsset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

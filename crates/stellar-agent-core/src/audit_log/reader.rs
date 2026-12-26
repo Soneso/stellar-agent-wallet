@@ -1,91 +1,56 @@
-//! Audit-log readers for verified-tip bounded scans and recovery lookups.
-//!
-//! Provides [`AuditReader`] and bounded lookup functions that reconstruct
-//! state from the retained, verified active and rotated log chain.
-//!
-//! # Shared-mutex discipline
-//!
-//! `AuditReader` holds a clone of the same `Arc<Mutex<AuditWriter>>` that the
-//! write path uses. The reader acquires the mutex for the entire duration of a
-//! scan, which eliminates intra-process reader/writer races: a writer cannot
-//! append a new entry while the reader is traversing the log.
-//!
-//! Because the writer holds the file-system advisory lock for its lifetime, and
-//! the reader acquires the writer mutex before reading, multi-process isolation
-//! is also guaranteed for the single-writer invariant.
+//! Lookups over the retained audit log: the active file and its archives.
 //!
 //! # The verified-tip bound
 //!
-//! Every scan reads under the caller's writer guard and stops at that
-//! writer's verified tip. The active file is read only up to
-//! `AuditWriter::end_offset`; its first row must chain from the segment start
-//! the writer holds, and its last row read must hash to the writer's
-//! `last_entry_hash`. Each archive's in-file chain must verify, and its last
-//! row must hash to the `previous_entry_hash` of the first row of the next
-//! newer file. A broken link is [`AuditLogIntegrityError::ChainBroken`] with
-//! reason `bridge_mismatch`, `tip_mismatch` or `oldest_root_mismatch`.
-//! The oldest retained file starts at the zero seed or a prune-marker seed;
-//! a keyed walk also authenticates that marker. Rows that an
-//! `audit_entries_quarantined` row covers are dropped. No key is read.
+//! A lookup that takes a writer runs under that writer's guard and reads the
+//! history the writer verified:
 //!
-//! A row appended to the file outside the writer therefore never reaches a
-//! scan: it lies past the bound. The one exception is
+//! - The active file is read only up to `AuditWriter::end_offset`. Its first
+//!   row must chain from the segment start the writer holds, and its last row
+//!   must hash to the writer's `last_entry_hash`.
+//! - Each archive's in-file chain must verify, and its last row must hash to
+//!   the `previous_entry_hash` of the first row of the next newer file, or to
+//!   the segment start while the active file is empty.
+//! - The oldest retained file must start at the zero seed or at the seed the
+//!   prune marker records.
+//! - Rows that an `audit_entries_quarantined` row covers are dropped.
+//!
+//! A row appended to the file outside the writer lies past the bound, so it
+//! never reaches a lookup. The one exception is
 //! [`scan_all_context_rule_pin_records_unanchored`], which takes no writer,
 //! reads the whole active file, and feeds only operator-facing warnings.
 //!
-//! # Scan order
-//!
-//! Scans visit the active file first, then rotated files from newest to
-//! oldest. Signer-set and context-rule pin scans read entries first to last
-//! within each file and keep the latest match. Value-action settlement and
-//! index lookups scan rows in reverse order within a file, and settlement
-//! queries can answer from the writer's settlement index without re-reading
-//! older files.
+//! No lookup here reads the anchor. Only an [`AuditReader`] with a key checks
+//! chain-root tags and the tag of the prune marker, and only
+//! [`AuditReader::pool_initialization_exists`] checks entry tags. The other
+//! lookups rely on the check the keyed writer makes on each acquisition.
 //!
 //! # Integrity contract
 //!
-//! Integrity errors (`ChainBroken`, `RotationGap`, `HmacMismatch`,
-//! `HmacSidecarMissing`, `ParseError`) MUST propagate and MUST NOT be
-//! reinterpreted as `Ok(None)`. `Ok(None)` is reserved for "full chain
-//! traversal completed cleanly with no matching row"; it never silently masks
-//! integrity violations.
+//! A caller must refuse on an integrity error and never read it as "no row
+//! found". A walk answers that no row matches only after every retained file
+//! passed the checks above. A walk that stops at the first file with a match has
+//! not checked the older files. [`try_value_action_settlement`] can also answer
+//! from an index; its limits are stated there.
 //!
 //! # Reader consistency posture
 //!
-//! `AuditWriter` places no OS lock on the log file itself (the exclusive lock
-//! lives on a sidecar file; see `writer::lock_sidecar_path` and
-//! `crate::audit_log::lock`), so a reader may observe the log directory
-//! mid-write or mid-rotation, on every platform:
+//! `AuditWriter` locks a carrier file and not the log itself, so a reader can
+//! see the log directory while a rotation is half done:
 //!
-//! - **Mid-append** (a write in progress): the guard the scan holds keeps
-//!   this process's writer from appending, and the bound stops at the last
-//!   row that writer committed. A bound that ends inside a line refuses with
-//!   [`AuditLogIntegrityError::ChainBroken`] reason `tip_mismatch`, never
-//!   `Ok(None)`.
+//! - **Mid-append**: the guard keeps this process's writer from appending, and
+//!   the writer's own lock keeps other wallet processes from it. A bound that
+//!   ends inside a line is refused with reason `tip_mismatch`.
+//! - **Mid-rotation**: `AuditWriter::rotate` renames the active file and then
+//!   creates a new one, so for a moment no active file exists. The listing is
+//!   then repeated a bounded number of times while a writer holds the lock. A
+//!   file still absent after that is reported as
+//!   [`AuditLogIntegrityError::RotationGap`] when archives exist.
 //!
-//! - **Mid-rotation** (the active file transiently absent): `AuditWriter::rotate`
-//!   renames the active file to its archive name and then creates the new
-//!   active file as two separate filesystem operations; a reader can observe
-//!   the directory in the microsecond-scale window between them, in which the
-//!   active path does not exist even though the log is not actually empty.
-//!   `collect_files_newest_first` tolerates this: when the active file is
-//!   absent but rotated siblings are present, it re-scans the directory a
-//!   small bounded number of times (never indefinitely) WHILE the writer's
-//!   sidecar lock is observably held by a live writer (probed by
-//!   `writer::wait_out_transient_rotation_window`, shared with
-//!   `verify::verify_log`'s equivalent tolerance), on the theory that the
-//!   combination of "no active file" + "a writer is currently alive" is far
-//!   more likely to be this transient window than out-of-band tampering. If
-//!   the file reappears, the scan proceeds normally with the fresh file
-//!   listing. If the bound is exhausted, or no writer is alive to begin with,
-//!   a missing archive or an absent active file with rotated siblings returns
-//!   [`AuditLogIntegrityError::RotationGap`]. An absent active file with no
-//!   rotated siblings returns [`AuditLogIntegrityError::ChainBroken`] with
-//!   reason `tip_mismatch` when the bound writer expects entries
-//!   (`end_offset != 0` or `last_hash != segment_start`), and an empty log
-//!   otherwise. This bounded tolerance never turns a genuine integrity
-//!   violation into `Ok`; it only delays, by a few milliseconds at most, the
-//!   point at which a still-absent file is reported as a gap.
+//! `BoundedFiles` reads an absent active file with no archive as an empty log,
+//! unless the writer holds entries. The refusal is then `tip_mismatch`.
+//! [`AuditReader::pool_initialization_exists`] verifies first and refuses with
+//! [`AuditLogIntegrityError::LogNotFound`].
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -594,42 +559,25 @@ impl DeletedRules {
     }
 }
 
-/// Type alias of [`VerifyError`] for audit-log read paths.
-///
-/// [`VerifyError::wire_code`] defines the stable wire code of each variant.
+/// The error of every lookup in this module.
 pub type AuditLogIntegrityError = VerifyError;
-
-// ── AuditReader ───────────────────────────────────────────────────────────────
-
-/// Read-side companion to [`AuditWriter`] for verified-tip bounded scans.
+/// Bounded lookups over the log of a shared [`AuditWriter`].
 ///
-/// Holds a clone of the shared `Arc<Mutex<AuditWriter>>` to serialize scans
-/// with intra-process writes. Obtain via [`AuditReader::new`] and call its
-/// scan methods.
+/// Each lookup holds the writer's mutex for its whole walk, so this process
+/// appends nothing while it reads.
 pub struct AuditReader {
-    /// Shared writer mutex, acquired for the full duration of each scan.
-    ///
-    /// Sharing the writer's mutex eliminates intra-process reader/writer races:
-    /// a writer cannot append while the reader traverses the log. Because the
-    /// writer also holds the OS advisory lock for its lifetime, multi-process
-    /// isolation is guaranteed by the single-writer invariant.
     writer: Arc<Mutex<AuditWriter>>,
 
-    /// Optional HMAC key for chain-root sidecar verification.
-    ///
-    /// When `Some`, every scan checks each walked file's chain-root sidecar
-    /// under it, with the check `verify_log` applies. When `None`, the
-    /// sidecars are not checked; the hash chain still is.
     hmac_key: Option<Zeroizing<[u8; 32]>>,
 }
 
 impl AuditReader {
-    /// Constructs a new `AuditReader` from the shared writer mutex and an
-    /// optional HMAC key.
+    /// Returns a reader over the log of `writer`.
     ///
-    /// Construction takes no lock. Each scan holds the writer's mutex for its
-    /// whole traversal and reads the log path and the bound from the guard;
-    /// a poisoned mutex fails that scan with [`AuditLogIntegrityError::Io`].
+    /// Each lookup locks `writer`, so the caller must not hold its guard. With
+    /// `hmac_key`, a lookup also checks the chain-root sidecar of each file with
+    /// entries that it walks. It checks the tag of the prune marker when it
+    /// reaches the oldest file.
     #[must_use]
     pub fn new(writer: Arc<Mutex<AuditWriter>>, hmac_key: Option<[u8; 32]>) -> Self {
         Self {
@@ -638,11 +586,10 @@ impl AuditReader {
         }
     }
 
-    /// Acquires the shared writer's guard for one scan.
+    /// Locks the shared writer for one lookup.
     ///
-    /// A poisoned mutex is an [`AuditLogIntegrityError::Io`]: the reader may
-    /// see a half-written state from the panicking writer, so silent recovery
-    /// via `into_inner()` is unsound.
+    /// A poisoned mutex is refused with [`AuditLogIntegrityError::Io`]: the
+    /// writer that panicked may have left a half-written state.
     fn lock_writer(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, AuditWriter>, AuditLogIntegrityError> {
@@ -654,17 +601,16 @@ impl AuditReader {
         })
     }
 
-    /// Finds the completion event for one pool lifecycle across the verified
-    /// active and rotated log. The shared writer excludes concurrent appends.
+    /// Whether the log holds the completion row of the pool initialization
+    /// `request_id`.
     ///
-    /// The log is verified first, with the active file read only up to the
-    /// writer's verified tip, so bytes appended past that tip outside the
-    /// writer change neither the verification nor the result; the rows are
-    /// then read through the writer's bound (see the module documentation).
+    /// The whole retained history is verified first, up to the writer's
+    /// verified tip. With a key that includes the entry tags.
     ///
     /// # Errors
-    /// Propagates integrity, parse, and I/O failures. Completion lookup requires
-    /// a verified audit chain.
+    ///
+    /// Every error of that verification and of the bounded walk. A caller must
+    /// not write a completion row after one, since a row may already exist.
     pub fn pool_initialization_exists(
         &self,
         request_id: &str,
@@ -687,69 +633,43 @@ impl AuditReader {
         Ok(false)
     }
 
-    /// Scans the rotated chain backwards for the most-recent signer-set state
-    /// row of rule `rule_id` of one smart account, of either row version.
+    /// Finds the newest signer-set state row of rule `rule_id` of one smart
+    /// account, of either row version.
     ///
     /// A version-1 row (`SaSignerAdded`, `SaSignerRemoved`,
     /// `SaThresholdChanged`, `SaSignerSetBaselined`) matches on
     /// `(rule_id, smart_account_redacted)` and is returned as
-    /// [`SignerSetView::V1`], reconstructed from its `resulting_*` /
-    /// `observed_*` fields. A version-2 row (`SaSignerAddedV2`,
+    /// [`SignerSetView::V1`]. A version-2 row (`SaSignerAddedV2`,
     /// `SaSignerRemovedV2`, `SaThresholdChangedV2`, `SaSignerSetBaselinedV2`)
     /// matches on `(rule_id, account_digest)` and is returned as
     /// [`SignerSetView::V2`]. The keys differ because a version-1 row names
-    /// the account only by its first-5-last-5 redacted strkey, which many
-    /// accounts share and which names no network, while a version-2 row
-    /// carries the account digest of the network passphrase and the full
-    /// strkey (`signer_set::account_digest`), whose domain-separated,
-    /// length-prefixed preimage distinguishes `(network, account)` pairs under
-    /// SHA-256 collision resistance.
+    /// the account only by its redacted strkey, which many accounts share and
+    /// which names no network. `signer_set::account_digest` binds both.
     ///
-    /// Every version-2 state row the scan reads, for any rule or account,
-    /// must pass [`super::signer_set::SignerSetSnapshotV2::validate`]; a row
-    /// that fails is a [`AuditLogIntegrityError::ParseError`] at its line,
-    /// as a malformed JSON line is.
+    /// Every version-2 state row in the files read, for any rule or account,
+    /// must pass [`super::signer_set::SignerSetSnapshotV2::validate`].
     ///
-    /// # Scan semantics
-    ///
-    /// The scan reads the writer's bounded walk: the active file up to the
-    /// writer's verified tip, then rotated files newest-first, with
-    /// quarantined rows removed. Within each file entries are read
-    /// first-to-last. The most-recent matching entry across the chain is
-    /// returned. HMAC integrity is checked when `hmac_key` is set.
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(Some(payload))`: matching row found; `payload.row_hash()` is the
-    ///   SHA-256 of the canonical JSON body of the row (body with
-    ///   `previous_entry_hash = ""` and no entry tag), suitable for binding
-    ///   into `FrozenChainStateTuple`, and `payload.file()` /
-    ///   `payload.line()` name the row.
-    /// - `Ok(None)`: the walk completed cleanly with no matching row
-    ///   (reserved for "no baseline"; never silently masks integrity errors).
+    /// `Ok(None)` means that the retained history records no baseline.
     ///
     /// # Errors
     ///
-    /// - [`AuditLogIntegrityError::ChainBroken`]: hash chain break at a
-    ///   specific line, or a broken bridge or tip (integrity violation, not a
-    ///   configuration error).
-    /// - [`AuditLogIntegrityError::RotationGap`]: a rotated file in the chain
-    ///   is missing, or the active file is missing while archives exist.
-    /// - [`AuditLogIntegrityError::HmacMismatch`]: chain-root HMAC tag did
-    ///   not verify (only when `hmac_key` is `Some`).
-    /// - [`AuditLogIntegrityError::HmacSidecarMissing`]: HMAC key provided
-    ///   but per-file sidecar is absent (integrity violation).
-    /// - [`AuditLogIntegrityError::ParseError`]: a log line inside the bound
-    ///   is not a row the writer writes, or a version-2 state row
-    ///   carries a malformed snapshot.
+    /// - [`AuditLogIntegrityError::ChainBroken`]: a broken link in a file,
+    ///   between two files, at the writer's tip or at the oldest file.
+    /// - [`AuditLogIntegrityError::RotationGap`]: a listed archive is gone, or
+    ///   the active file is missing while archives exist.
+    /// - [`AuditLogIntegrityError::HmacMismatch`]: with a key, a chain-root
+    ///   tag or the tag of the prune marker does not verify.
+    /// - [`AuditLogIntegrityError::HmacSidecarMissing`]: with a key, a file
+    ///   with entries has no chain-root sidecar.
+    /// - [`AuditLogIntegrityError::ParseError`]: a line inside the bound is not
+    ///   a row the writer writes, the prune marker does not parse, or a
+    ///   version-2 state row carries a malformed snapshot.
     /// - [`AuditLogIntegrityError::PathContract`]: the log path is a root or
     ///   empty path, or has no valid UTF-8 file name.
-    /// - [`AuditLogIntegrityError::NonRegularFileLogPath`]: the active log or a
-    ///   rotated sibling is not a regular file (for example, a directory or
-    ///   symlink).
-    /// - [`AuditLogIntegrityError::Io`]: ambient filesystem failure, or a
-    ///   poisoned writer mutex (a prior writer thread panicked while holding
-    ///   the lock; process restart is the only safe recovery).
+    /// - [`AuditLogIntegrityError::NonRegularFileLogPath`]: the active log or an
+    ///   archive is a directory, a symlink or another special file.
+    /// - [`AuditLogIntegrityError::Io`]: a filesystem failure, or a poisoned
+    ///   writer mutex, which only a restart of the process clears.
     pub fn find_latest_signer_set_view(
         &self,
         rule_id: u32,
@@ -771,44 +691,29 @@ impl AuditReader {
         Ok(None)
     }
 
-    /// Scans the rotated chain for the rule's pin record: the newest pin row
-    /// of `rule_id` with the digest of `account`, in any file. Only when the
-    /// log holds none, it is the newest pin row without a digest that names the
-    /// redacted account and, where the entry has one, the chain id. Pin rows are
-    /// `SaContextRuleCreated`, `SaContextRulePinsUpdated`,
-    /// `SaContextRuleCreatedV2` and `SaContextRulePinsUpdatedV2`.
+    /// Finds the pin record of rule `rule_id` of `account`.
+    ///
+    /// The record is the newest pin row with the digest of `account`, in any
+    /// file. Only when the log holds none, it is the newest pin row without a
+    /// digest that names the redacted account and, where the entry has one,
+    /// the chain id. Pin rows are `SaContextRuleCreated`,
+    /// `SaContextRulePinsUpdated`, `SaContextRuleCreatedV2` and
+    /// `SaContextRulePinsUpdatedV2`.
     ///
     /// A row without a digest comes from an earlier release and can belong to
     /// another account with the same redacted form, so a newer one never
     /// replaces a row with the digest.
     ///
-    /// Used by `managers::verifiers::verify_pinned_verifier_against_chain` and
-    /// `verify_pinned_policy_against_chain` to derive the audit-log-expected hash
-    /// at signing time. An incomplete record is returned as such and never
-    /// replaced by an older row without a digest, and a row past the writer's
-    /// verified tip or a quarantined row is never read.
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(Some(ContextRulePinRecord::Complete(record)))`: the selected row
-    ///   is a version-2 row, or a version-1 row that pins no hash; the
-    ///   record carries every pinned hash in full. Either list may be empty.
-    /// - `Ok(Some(ContextRulePinRecord::Incomplete(record)))`: the selected
-    ///   row is a version-1 row that pins at least one hash by its first
-    ///   eight bytes.
-    /// - `Ok(None)`: no matching row of any pin kind found. Callers treat this
-    ///   as "no pin recorded" and may skip drift-detection.
-    ///
-    /// # Integrity contract
-    ///
-    /// Integrity errors propagate the same as `find_latest_signer_set_view`;
-    /// `Ok(None)` is NEVER used to mask an integrity failure.
+    /// An incomplete record is returned as [`ContextRulePinRecord::Incomplete`]
+    /// and never replaced by an older row, because the caller must refuse to
+    /// sign on it. `Ok(None)` means that no pin is recorded; the signing-time
+    /// check then has nothing to compare with.
     ///
     /// # Errors
     ///
-    /// Returns the bounded-walk errors listed in
-    /// [`AuditReader::find_latest_signer_set_view`], validating context-rule
-    /// pin rows instead of signer-set snapshots.
+    /// The errors of [`AuditReader::find_latest_signer_set_view`], with
+    /// [`AuditLogIntegrityError::ParseError`] for a malformed pin row in place
+    /// of a malformed snapshot.
     pub fn find_latest_context_rule_pinned_hashes(
         &self,
         rule_id: u32,
@@ -827,41 +732,32 @@ impl AuditReader {
         Ok(without_digest)
     }
 
-    /// Scans the full rotated chain and returns the pin records of installed
-    /// rules (the pin rows of both versions), one per rule.
-    ///
-    /// Reads the writer's bounded walk, so rows past the writer's verified tip
-    /// and quarantined rows are not part of the result. Unlike
-    /// `find_latest_context_rule_pinned_hashes`, this method takes no account:
-    /// it collects all installed rules across the full log chain.
+    /// Returns the newest pin record of every installed rule of every account.
     ///
     /// # Grouping
     ///
     /// Rows with an account digest belong to one rule when they share the rule
     /// id and the digest. Rows without one belong to one rule when they share
-    /// the rule id, the redacted account and the entry's `chain_id`. The most
-    /// recent row of each rule gives its record and account. A record without a
-    /// digest is left out when one with a digest has the same rule id and
-    /// redacted account, and the row without a digest names the same chain or
-    /// none.
+    /// the rule id, the redacted account and the entry's `chain_id`.
+    ///
+    /// A record without a digest gives way to one with a digest of the same rule
+    /// id and redacted account. The row without a digest must then name the same
+    /// chain or none.
+    ///
+    /// A rule is left out when a `SaContextRuleDeleted` row removes it. A
+    /// deletion with a digest removes the rows with that digest and the rows
+    /// without one that count for its account. A deletion without a digest
+    /// removes only rows without one.
     ///
     /// # Returns
     ///
-    /// A `Vec` of `(rule_id, smart_account_redacted, ContextRulePinRecord)` tuples,
-    /// sorted by `(rule_id, smart_account)` ascending for deterministic output.
-    /// Two accounts with the same redacted form give two tuples with equal
-    /// first and second fields. A rule is left out when a
-    /// `SaContextRuleDeleted` row removes it: a deletion with a digest removes
-    /// the rows with that digest and the rows without one that count for its
-    /// account, a deletion without a digest only rows without one. Empty when
-    /// the log is absent, contains no pin-record rows, or every pinned rule has
-    /// been deleted.
+    /// Tuples of rule id, redacted account and record, sorted by the first two.
+    /// Two accounts with the same redacted form give two tuples that are equal
+    /// in both.
     ///
     /// # Errors
     ///
-    /// Returns the bounded-walk errors listed in
-    /// [`AuditReader::find_latest_signer_set_view`], validating context-rule
-    /// pin rows instead of signer-set snapshots.
+    /// The errors of [`AuditReader::find_latest_context_rule_pinned_hashes`].
     pub fn scan_all_context_rule_pin_records(
         &self,
     ) -> Result<Vec<(u32, String, ContextRulePinRecord)>, AuditLogIntegrityError> {
@@ -869,34 +765,22 @@ impl AuditReader {
         all_pin_records(bounded_files(&writer, self.hmac_key.as_deref())?)
     }
 
-    /// Returns the set of context-rule IDs that the local audit log records as
-    /// installed on `account` but NOT subsequently deleted.
+    /// Returns the ids of the context rules the log records as installed on
+    /// `account` and not as deleted, in ascending order.
     ///
-    /// Reads the writer's bounded walk for all `SaContextRuleCreated` and
-    /// `SaContextRuleCreatedV2` rows with the digest of `account`, and for
-    /// those without a digest that name its redacted form and chain id. It
-    /// leaves out each row that a `SaContextRuleDeleted` row removes, as
-    /// [`AuditReader::scan_all_context_rule_pin_records`] describes. The result
-    /// is the audit-log's best view of "live" rule IDs on this smart account.
+    /// It reads the `SaContextRuleCreated` and `SaContextRuleCreatedV2` rows
+    /// with the digest of `account`, and those without a digest that name its
+    /// redacted form and chain id. Deletions apply as
+    /// [`AuditReader::scan_all_context_rule_pin_records`] describes.
     ///
-    /// Used by `ContextRuleManager::list_active_context_rules` to cross-check
-    /// the on-chain enumeration against the local audit record: a malicious RPC
-    /// that drops a live rule from its enumeration response will cause that
-    /// rule's ID to appear in `ActiveContextRuleEnumeration::audit_log_missing`.
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(ids)`: sorted `Vec<u32>` of rule IDs the audit log believes are
-    ///   installed. Empty when no matching rows exist or when a deletion
-    ///   removes each of them.
-    /// - `Err(AuditLogIntegrityError)`: integrity violation or I/O error; MUST
-    ///   NOT be silently mapped to `Ok(vec![])`.
+    /// The rule enumeration compares its on-chain answer with this list, so an
+    /// RPC server that hides a live rule is noticed. A caller must therefore
+    /// refuse on an error and never take it for an empty list.
     ///
     /// # Errors
     ///
-    /// Returns the bounded-walk errors listed in
-    /// [`AuditReader::find_latest_signer_set_view`], without signer-set
-    /// snapshot validation.
+    /// The errors of [`AuditReader::find_latest_signer_set_view`], without the
+    /// check of signer-set snapshots.
     pub fn find_installed_context_rule_ids(
         &self,
         account: &RuleAccount,
@@ -927,39 +811,25 @@ impl AuditReader {
         Ok(live.into_iter().collect())
     }
 
-    /// Scans the audit log for pending timelock operations on a given timelock
-    /// contract and returns them as `(operation_id_full_hex, request_id, timelock_redacted)`
-    /// tuples.
+    /// Returns the timelock operations that the log records as scheduled and
+    /// neither as cancelled nor as executed, in no particular order.
     ///
-    /// A "pending" operation is one that has a `SaTimelockScheduled` row but
-    /// no corresponding `SaTimelockCancelled` or `SaTimelockExecuted` row with
-    /// the same `operation_id_full_hex`, inside the writer's bounded walk.
+    /// Each tuple holds the full operation id in hex, the request id of the
+    /// scheduling row, and the redacted timelock contract.
     ///
-    /// The `timelock_contract_redacted` parameter is matched against the
-    /// `timelock_contract_redacted` field in each row. Because the audit log
-    /// stores the redacted form, callers MUST supply the redacted form of the
-    /// timelock contract address (first-5-last-5 C-strkey).
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(vec)`: a possibly-empty list of `(operation_id_full_hex,
-    ///   scheduled_request_id, timelock_redacted)` tuples for operations that
-    ///   do not have a corresponding cancel or execute row.
+    /// The caller must pass the contract in its first-5-last-5 redacted form,
+    /// as the rows store it; a full strkey matches no row. Contracts that share
+    /// a redacted form also share a result.
     ///
     /// # Errors
     ///
-    /// Returns the bounded-walk errors listed in the `# Errors` section of
-    /// [`AuditReader::find_latest_signer_set_view`], excluding the `ParseError`
-    /// that scan raises for malformed signer-set state rows, because this scan
-    /// matches rows by event kind and decodes no snapshot.
+    /// The errors of [`AuditReader::find_latest_signer_set_view`], without the
+    /// check of signer-set snapshots.
     pub fn find_pending_timelock_operations(
         &self,
         timelock_contract_redacted: &str,
     ) -> Result<Vec<(String, String, String)>, AuditLogIntegrityError> {
         let writer = self.lock_writer()?;
-        // scheduled_ops: map from operation_id_full_hex → (request_id, timelock_redacted).
-        // cancelled_or_executed: operation ids that have been cancelled or
-        // executed.
         let mut scheduled_ops: std::collections::HashMap<String, (String, String)> =
             std::collections::HashMap::new();
         let mut cancelled_or_executed: std::collections::HashSet<String> =
@@ -979,9 +849,7 @@ impl AuditReader {
                                 (audit_request_id.clone(), tl_redacted.as_str().to_owned())
                             });
                     }
-                    // Cancel and execute rows carry `operation_id_full_hex`,
-                    // so dedupe uses the exact 64-hex match instead of the
-                    // redacted form.
+                    // The full id is compared, since redacted ids can collide.
                     EventKind::SaTimelockCancelled {
                         operation_id_full_hex,
                         timelock_contract_redacted: tl_redacted,
@@ -1028,8 +896,6 @@ fn all_pin_records(
                 this_file.insert((row.rule_id, row.account.group()), (row.account, record));
             }
         }
-        // Keep the first-seen (newest) row per key, so a pins update in a
-        // newer file wins over an older file's row.
         for (key, newest) in this_file {
             latest.entry(key).or_insert(newest);
         }
@@ -1058,57 +924,29 @@ fn all_pin_records(
 /// [`AuditReader::scan_all_context_rule_pin_records`] returns them, read
 /// without a writer and without its bound.
 ///
-/// Takes no lock: it serves the startup advisory when no writer can be
-/// opened, for example on a keyed log whose key did not load, and its result
-/// feeds operator-facing warnings only. Each file's in-file chain, the bridge
-/// between consecutive files, and quarantine rows are applied; rows past the
-/// last verified tip are read like every other row, since there is no writer
-/// to name that tip.
+/// It serves the startup advisory, also when no writer can be opened. A row
+/// appended outside the wallet is read like every other row, so the result may
+/// feed operator-facing warnings only, and no decision to sign.
 ///
 /// # Errors
 ///
-/// Returns the integrity, path-contract, non-regular-file, parse, and I/O
-/// errors of the unkeyed file walk (as
-/// [`AuditReader::find_latest_signer_set_view`] documents them, excluding HMAC
-/// sidecar checks and signer-set snapshot validation).
+/// The errors of [`AuditReader::find_latest_context_rule_pinned_hashes`]
+/// without a key. No tip is checked.
 pub fn scan_all_context_rule_pin_records_unanchored(
     log_path: &Path,
 ) -> Result<Vec<(u32, String, ContextRulePinRecord)>, AuditLogIntegrityError> {
     all_pin_records(unbounded_files(log_path)?)
 }
 
-// ── Internal helpers ──────────────────────────────────────────────────────────
-
-/// Returns log files in scan order: active file first, then rotated siblings
-/// newest-first (by filename / timestamp, descending).
+/// Lists the active file first and then the archives, newest first.
 ///
-/// This is the reverse of `verify.rs::collect_file_chain` (which returns
-/// oldest-first). We want newest-first to stop at the first match without
-/// scanning the entire chain.
+/// Archive names sort in the order the archives were created in, which
+/// `next_archive_suffix` in `writer.rs` keeps also when the clock is set back.
 ///
-/// # Filename-ordering invariant
-///
-/// Rotated filenames use the strict `<stem>.<YYYYMMDDTHHMMSSmmm>` pattern,
-/// with a fixed-width counter appended when the clock does not place a
-/// rotation after the newest archive. The writer names each archive so it
-/// sorts after every existing one (`audit_log/writer.rs::next_archive_suffix`),
-/// so the lexicographic order equals the order the archives were created in.
-/// Consequently, `rotated.sort(); rotated.reverse()` correctly yields
-/// newest-first ordering.
-///
-/// This invariant is verified by the `rotation_suffix_lex_sort_matches_chronological`
-/// unit test in `audit_log/rotation.rs::tests`.
-///
-/// # Rotation-window tolerance
-///
-/// If the active file is absent from the listing but rotated siblings are
-/// present, re-scans the directory a small bounded number of times while the
-/// writer's sidecar lock is observably held by a live writer, tolerating the
-/// microsecond-scale window `AuditWriter::rotate` opens between archiving the
-/// old active file and creating the new one (see the module-level "Reader
-/// consistency posture" section). This never masks a genuine gap: callers
-/// still see the active file missing (and, when siblings are present, still
-/// get `RotationGap`) if it never reappears within the bound.
+/// While the active file is absent beside archives and a writer holds the
+/// lock, the listing is repeated a bounded number of times (see "Reader
+/// consistency posture" in the module documentation). The active path is
+/// always listed, so the walk itself reports a file that stays absent.
 pub(super) fn collect_files_newest_first(
     log_path: &Path,
 ) -> Result<Vec<PathBuf>, AuditLogIntegrityError> {
@@ -1126,9 +964,6 @@ pub(super) fn collect_files_newest_first(
     Ok(chain)
 }
 
-/// Performs one directory scan, returning the active file first followed by
-/// rotated siblings newest-first. See `collect_files_newest_first` for the
-/// scan-order contract; this function performs no retry.
 fn scan_files_newest_first(log_path: &Path) -> Result<Vec<PathBuf>, AuditLogIntegrityError> {
     let dir = effective_parent(log_path).map_err(|_| AuditLogIntegrityError::PathContract {
         detail: "audit log path must not be a root or empty path".to_owned(),
@@ -1243,8 +1078,6 @@ fn read_audit_dir_for_test(
     read_dir()
 }
 
-// ── Bounded walk ─────────────────────────────────────────────────────────────
-
 /// [`AuditLogIntegrityError::ChainBroken`] reason for a file whose last entry
 /// is not the entry the next newer file chains from, or whose first entry
 /// does not chain from the segment start the writer holds.
@@ -1258,12 +1091,11 @@ pub(super) const PREVIOUS_HASH_MISMATCH_REASON: &str = "previous_entry_hash_mism
 /// last entry inside the bound is not the writer's tip.
 const TIP_MISMATCH_REASON: &str = "tip_mismatch";
 
-/// The oldest retained file must start at the zero seed or a prune boundary.
+/// [`AuditLogIntegrityError::ChainBroken`] reason for an oldest file that
+/// starts neither at the zero seed nor at the seed of the prune marker.
 const OLDEST_ROOT_MISMATCH_REASON: &str = "oldest_root_mismatch";
 
-/// One file of a reader walk, newest file first.
 struct BoundedFile {
-    /// The file's basename.
     name: String,
     /// The file's entries inside the walk's bound, oldest first, with their
     /// line and byte spans, and without the entries an `audit_entries_quarantined`
@@ -1271,8 +1103,8 @@ struct BoundedFile {
     rows: Vec<(RowSpan, AuditEntry)>,
 }
 
-/// Where one entry lies in its file: its one-based line, the byte offset of
-/// its first byte, and its length with the newline.
+/// Where one entry lies in its file. `line` is one-based, `offset` is the
+/// entry's first byte, and `len` includes the newline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RowSpan {
     line: usize,
@@ -1280,8 +1112,8 @@ struct RowSpan {
     len: u64,
 }
 
-/// What the writer verified about the active file: where it ends, what its
-/// first entry chains from, and its last entry's hash.
+/// What the writer verified about the active file. `segment_start` is what the
+/// first entry chains from, and `last_hash` is the hash of the last entry.
 struct WriterBound {
     end_offset: u64,
     segment_start: String,
@@ -1298,11 +1130,10 @@ impl WriterBound {
     }
 }
 
-/// The files of one log, newest first, read and checked one at a time.
+/// A walk over the files of one log, newest first.
 ///
-/// Built by [`bounded_files`] under a writer guard, or by
-/// [`unbounded_files`] without one. Each item is one file's rows; the first
-/// error ends the walk.
+/// Each file is read and checked when the walk reaches it. The first error
+/// ends the walk.
 struct BoundedFiles<'k> {
     log_path: PathBuf,
     files: std::vec::IntoIter<PathBuf>,
@@ -1314,27 +1145,14 @@ struct BoundedFiles<'k> {
     failed: bool,
 }
 
-/// The writer-bounded walk of the log `writer` holds, under the caller's guard
-/// of that writer.
+/// The walk of the log `writer` holds, with the checks of "The verified-tip
+/// bound" in the module documentation.
 ///
-/// The active file is read only up to [`AuditWriter::end_offset`]. Its first
-/// entry must chain from the segment start the writer holds and its last
-/// entry inside the bound must hash to [`AuditWriter::last_entry_hash`]; an
-/// empty bound must have the segment start as the writer's tip. Each archive's
-/// in-file chain must verify, and its last entry must hash to the
-/// `previous_entry_hash` of the first entry of the next newer file, or to the
-/// segment start when the active file is empty. A broken link is
-/// [`AuditLogIntegrityError::ChainBroken`] with reason `bridge_mismatch` or
-/// `tip_mismatch`. Rows an `audit_entries_quarantined` row inside the bound
-/// covers are dropped. No key is read; `hmac_key` checks each file's
-/// chain-root sidecar and prune marker when given. The oldest file must start
-/// at the zero seed or the marker's seed, or the walk refuses with
-/// `oldest_root_mismatch`.
+/// The caller holds the guard of `writer` until the walk ends.
 ///
 /// # Errors
 ///
-/// [`AuditLogIntegrityError::PathContract`] and the listing errors of the
-/// file walk.
+/// The errors of the listing. Each file's errors come from the walk itself.
 fn bounded_files<'k>(
     writer: &AuditWriter,
     hmac_key: Option<&'k [u8; 32]>,
@@ -1347,13 +1165,11 @@ fn bounded_files<'k>(
 }
 
 /// The walk of the log at `log_path` without a writer: the whole active file
-/// is read, and no tip is checked. Chains, bridges and quarantine rows apply
-/// as in [`bounded_files`].
+/// is read, and neither a tip nor a key is checked.
 ///
 /// # Errors
 ///
-/// [`AuditLogIntegrityError::PathContract`] and the listing errors of the
-/// file walk.
+/// As [`bounded_files`].
 fn unbounded_files(log_path: &Path) -> Result<BoundedFiles<'static>, AuditLogIntegrityError> {
     walk_files(log_path, None, None)
 }
@@ -1375,11 +1191,11 @@ fn walk_files<'k>(
     })
 }
 
-/// The writer-bounded walk of [`bounded_files`], resumed at the file
-/// `listing[covered]` of a listing the caller already read.
+/// The walk of [`bounded_files`], resumed at `listing[covered]`.
 ///
-/// `expected_tip` is what the walk held after the newer files: the hash the
-/// next older file must end on. Every check runs as in an unbroken walk.
+/// `expected_tip` is the hash the next older file must end on, as the walk of
+/// the newer files left it. Without it the bridge between the covered and the
+/// uncovered files would go unchecked.
 fn resumed_bounded_files(
     writer: &AuditWriter,
     listing: &[PathBuf],
@@ -1417,7 +1233,11 @@ impl Iterator for BoundedFiles<'_> {
 }
 
 impl BoundedFiles<'_> {
-    /// The last file visited starts at the authenticated retention boundary.
+    /// Refuses the oldest file when it does not start at the retention
+    /// boundary, so archives removed outside the wallet's own prune are noticed.
+    ///
+    /// Newer files pass unchecked. The tag of the marker is checked only with a
+    /// key.
     fn check_oldest_root(&self, name: &str, read: &FileRows) -> Result<(), AuditLogIntegrityError> {
         if self.files.len() != 0 {
             return Ok(());
@@ -1447,7 +1267,7 @@ impl BoundedFiles<'_> {
         Ok(())
     }
 
-    /// Reads the active file, the first item of every walk.
+    /// Reads the active file, the first file of a walk from its start.
     fn read_active(&mut self, path: &Path) -> Result<BoundedFile, AuditLogIntegrityError> {
         let name = basename(path);
         if !entry_exists(path)? {
@@ -1510,26 +1330,26 @@ impl BoundedFiles<'_> {
     }
 }
 
-/// One file's entries as read, before quarantine filtering.
+/// One file's entries before the quarantined ones are dropped.
 #[derive(Debug)]
 struct FileRows {
     rows: Vec<(RowSpan, AuditEntry)>,
-    /// The first entry's `previous_entry_hash`.
+    /// What the first entry chains from.
     first_prev: Option<String>,
-    /// The last entry's chain hash.
     last_hash: Option<String>,
     /// The last entry's one-based line, or 1 for a file with no entry.
     last_line: usize,
 }
 
-/// Reads the entries of `path`, up to `limit` bytes when given, verifying the
-/// in-file chain: every entry after the first names the hash of the entry
-/// before it, and the first names `first_prev` when given. With `hmac_key`,
-/// the first entry's chain-root sidecar must verify.
+/// Reads the entries of `path` and verifies the in-file chain.
 ///
-/// A `limit` is where the writer's last entry ends, just past its newline, so
-/// bytes there that do not end a line show the file changed inside the bound:
-/// [`AuditLogIntegrityError::ChainBroken`] with reason `tip_mismatch`.
+/// With `limit`, only that many bytes are read. With `first_prev`, the first
+/// entry must chain from it. With `hmac_key`, the chain-root sidecar must
+/// verify.
+///
+/// A `limit` lies just past the newline of the writer's last entry. A line cut
+/// by it shows that the file changed inside the bound, which is refused with
+/// reason `tip_mismatch`.
 fn read_file_rows(
     path: &Path,
     limit: Option<u64>,
@@ -1617,10 +1437,8 @@ fn read_file_rows(
     })
 }
 
-/// Drops the entries the `audit_entries_quarantined` rows of one file cover,
-/// as [`super::verify::quarantine_coverage`] decides it: a quarantine row
-/// covers the entries directly before it only when no later quarantine row
-/// that takes effect covers it.
+/// Drops the entries that quarantine rows of the same file cover, as
+/// [`super::verify::quarantine_coverage`] decides.
 fn drop_quarantined(rows: Vec<(RowSpan, AuditEntry)>) -> Vec<(RowSpan, AuditEntry)> {
     let quarantine: Vec<Option<u64>> = rows
         .iter()
@@ -1636,7 +1454,6 @@ fn drop_quarantined(rows: Vec<(RowSpan, AuditEntry)>) -> Vec<(RowSpan, AuditEntr
         .collect()
 }
 
-/// The basename of `path`, or an empty string.
 fn basename(path: &Path) -> String {
     path.file_name()
         .and_then(|s| s.to_str())
@@ -1863,21 +1680,15 @@ fn extract_signer_set_view(kind: &EventKind, key: SignerSetKey<'_>) -> Option<Si
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Pending value-action lookup
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// What a `value_action_pending` row recorded for one submission.
+/// The facts of a `value_action_pending` row that is still open.
 ///
-/// A pending row no submitted or failed row closes stays owed. A closing row
-/// written from it, such as the failed row of a pool attempt never
-/// transmitted, has to carry the SAME value legs the gate sized. Those legs
-/// were written once, by the pending row, so they are read
-/// back from it rather than re-derived.
+/// The row that closes it must carry the same value legs. They are read back
+/// from here and not derived again, because only the pending row holds what the
+/// policy gate sized.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PendingValueAction {
-    /// Witness preserved from the pending row during reconciliation.
+    /// The cross-check record of the pending row.
     pub witness: Option<super::schema::CrossCheckRecord>,
     /// The verb that made the submission, as it appears on the outer entry.
     pub tool: String,
@@ -1887,103 +1698,63 @@ pub struct PendingValueAction {
     pub legs: Vec<ValueLegRecord>,
     /// The commit nonce prefix the pending row carried.
     pub nonce_id: Option<String>,
-    /// The submission gate's decision from the pending row.
+    /// The decision of the submission gate.
     pub policy_decision: super::PolicyDecision,
-    /// Approval nonce bound to the pending submission.
+    /// The nonce of the approval the submission used.
     pub approval_nonce: Option<String>,
 }
 
-/// What a submission's value action still owes the retained audit history.
+/// What the value action of a submission still owes the log.
 ///
-/// The newest retained row for the submission (`value_action_pending`,
-/// `value_action_submitted`, or `value_action_failed`) determines the result:
-/// a newer pending row yields [`Self::Owed`] even if an older settled row
-/// appears earlier in the history. [`try_value_action_settlement`] states
-/// which files the lookup reads and the limits of that read.
+/// The newest retained `value_action_pending`, `value_action_submitted` or
+/// `value_action_failed` row decides. A newer pending row is owed even when an
+/// older settled row exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(
     clippy::large_enum_variant,
     reason = "one owned pending row preserves the recovery API"
 )]
 pub enum ValueActionSettlement {
-    /// A retained pending row is unsettled. Its value legs are the ones the
-    /// policy gate sized.
+    /// The newest row is pending, and no row closes it yet.
     Owed(PendingValueAction),
-    /// No settlement row and no pending row for the submission survives in the
-    /// retained history, so no row is open for it and its legs are not
-    /// recoverable.
+    /// The retained history holds none of the three rows, so no value legs can
+    /// be read back.
     ///
     /// This answer authorizes no row on its own: a caller appends only for an
     /// open pending row it can name.
     OwedWithoutLegs,
-    /// A settled row already accounts for the submission.
+    /// The newest row is submitted or failed.
     Settled,
 }
 
 /// Reports what the value action for `envelope_hash` still owes the log.
 ///
-/// A match is a `value_action_pending`, `value_action_submitted`, or
-/// `value_action_failed` row carrying the hash. Tool-invocation and
-/// operator-clear rows that carry it are skipped. The answer is the latest
-/// match: files newest first, the last match in the newest file holding one.
+/// The caller holds the guard of `writer` across this lookup and the append
+/// that follows it. Otherwise another thread could settle the action between
+/// the two.
 ///
-/// `writer` is the caller's guard of the profile's writer, held across the
-/// lookup and the append that follows it. The lookup reads the writer's
-/// bounded walk: the active file only up to the writer's verified tip, each
-/// archive bridged to the file after it, and quarantined rows dropped. A row
-/// appended outside the writer, past that tip, is never read. No key is read
-/// and no chain-root sidecar is checked.
+/// Rows of other kinds that carry the hash, such as tool invocations and
+/// operator clears, do not count.
 ///
-/// # The bound
+/// # Limits
 ///
-/// The writer keeps an index of the latest match of every envelope hash in
-/// the files it covers. Let F be the active file plus every retained archive.
-/// Every lookup lists the log directory, with the rotation-window retries of
-/// the walk, and compares the listing and the writer's tip with the index.
-/// Every answer is given under the index lock, after the lookup opens the
-/// active file under that lock. When the file does not open as a regular
-/// file, is not the file the writer holds, or is shorter than the writer's
-/// verified tip, the lookup discards the index and answers through the walk,
-/// with the walk's refusal.
+/// - The answer covers the retained history alone. A submission whose rows were
+///   all in a pruned archive reads as
+///   [`ValueActionSettlement::OwedWithoutLegs`].
+/// - An answer can come from an index in memory. An edit inside an archive that
+///   keeps the file's name is then not seen here. The next keyed acquisition of
+///   the writer refuses it, since that verifies every retained file.
 ///
-/// - Every lookup opens the active file under the lock and checks its
-///   identity and length. That open reads no row bytes.
-/// - With a complete index and both unchanged, an absent or settled answer
-///   reads no row bytes and parses no row. An owed answer opens the file
-///   holding its pending row and reads and parses that one row at the
-///   recorded offset.
-/// - Otherwise the lookup walks newest first from the first uncovered file,
-///   at most F files, and stops at the first file holding a match. The walk's
-///   errors propagate, and the files read before an error stay covered.
-/// - Memory: one entry per distinct envelope hash with a match in the covered
-///   history, holding the hash, a file number, and a row offset and length,
-///   plus one path per listed file.
+/// # Cost
 ///
-/// A keyed checked writer that drains publishes a complete index from the
-/// verification walk of each acquisition and tip verification, which read
-/// all F files for their own checks. That walk applies the same tip bound
-/// and quarantine rule, and a failed walk leaves no index.
-///
-/// # Why the bound holds
-///
-/// The index holds only rows this walk reads under the writer's guard, up to
-/// its tip. A committed append, rotation, or prune of the writer updates it,
-/// and any other change of the listing or the tip discards it. A quarantine
-/// row discards it too, since it changes what earlier rows mean. An oldest
-/// retained obligation leaves the index only when the writer prunes its file.
-/// A recorded pending row that fails to read back as that row discards the
-/// index and answers from the walk. Content edits under unchanged names are refused by
-/// the next keyed acquisition, which verifies every retained file.
-///
-/// The eleventh rotation deletes the oldest archive, so a submission whose
-/// rows only that archive held reads as
-/// [`ValueActionSettlement::OwedWithoutLegs`]. A prune that stops keeps its
-/// archives, and their rows keep answering.
+/// Each lookup lists the directory and opens the active file. An index that
+/// knows the hash, or covers every file, answers without a walk; an owed answer
+/// reads one row back. Otherwise files are read newest first up to the first
+/// match, at most every retained file.
 ///
 /// # Errors
 ///
-/// Returns a read, parse, rotation-gap, in-file chain, bridge, or tip
-/// integrity error.
+/// The errors of the bounded walk, without a key.
 pub fn try_value_action_settlement(
     writer: &AuditWriter,
     envelope_hash: &str,
@@ -1991,8 +1762,7 @@ pub fn try_value_action_settlement(
     writer.settlement_index().lookup(writer, envelope_hash)
 }
 
-/// The settlement answer one matching row gives, or `None` for a row that is
-/// not a match.
+/// The answer `entry` gives, or `None` for a row that does not count.
 fn settlement_of(entry: &AuditEntry) -> Option<ValueActionSettlement> {
     match &entry.event_kind {
         EventKind::ValueActionSubmitted { .. } | EventKind::ValueActionFailed { .. } => {
@@ -2016,8 +1786,7 @@ fn settlement_of(entry: &AuditEntry) -> Option<ValueActionSettlement> {
     }
 }
 
-/// The lookup of [`try_value_action_settlement`] as one walk of the writer's
-/// bounded files, with no index.
+/// The answer of [`try_value_action_settlement`] without the index.
 pub(super) fn settlement_walk(
     writer: &AuditWriter,
     envelope_hash: &str,
@@ -2026,24 +1795,19 @@ pub(super) fn settlement_walk(
         .unwrap_or(ValueActionSettlement::OwedWithoutLegs))
 }
 
-// ── Settlement index ─────────────────────────────────────────────────────────
-
-/// What one row means to the settlement lookup.
+/// What one row means to the settlement index. A pending or settled row
+/// carries its envelope hash, a quarantine row the number of rows it covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RowSettlement {
-    /// A `value_action_pending` row carrying this envelope hash.
     Pending(String),
-    /// A `value_action_submitted` or `value_action_failed` row carrying this
-    /// envelope hash.
     Settled(String),
-    /// An `audit_entries_quarantined` row covering this many entries.
     Quarantine(u64),
-    /// Any other row.
     Other,
 }
 
 impl RowSettlement {
-    /// Classifies `entry` as the settlement lookup matches it.
+    /// Classifies `entry`. A value-action row without an envelope hash is
+    /// [`Self::Other`], since no lookup can ask for it.
     pub(super) fn of(entry: &AuditEntry) -> Self {
         match (&entry.event_kind, &entry.envelope_hash) {
             (EventKind::AuditEntriesQuarantined { quarantined_count }, _) => {
@@ -2059,9 +1823,7 @@ impl RowSettlement {
     }
 }
 
-/// The writer state an index view describes: the active file's verified end,
-/// the writer's tip hash, the hash the active file's first entry chains from,
-/// and the identity of the active file the writer holds.
+/// The writer state an index view describes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct IndexedTip {
     end_offset: u64,
@@ -2073,7 +1835,6 @@ pub(super) struct IndexedTip {
 }
 
 impl IndexedTip {
-    /// The tip `writer` holds now.
     pub(super) fn of(writer: &AuditWriter) -> Self {
         Self {
             end_offset: writer.end_offset(),
@@ -2083,8 +1844,8 @@ impl IndexedTip {
         }
     }
 
-    /// Whether `file`, opened at the active path, is the file this tip names
-    /// and holds at least the bytes the tip covers.
+    /// Whether `file` is the file this tip names and holds at least the bytes
+    /// the tip covers.
     fn names_opened(&self, file: &std::fs::File) -> bool {
         self.active
             .as_ref()
@@ -2095,43 +1856,40 @@ impl IndexedTip {
     }
 }
 
-/// The latest matching row of one envelope hash: the file holding it and
-/// what it says.
+/// The latest counting row of one envelope hash, in the file with id `file`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LatestRow {
     file: u64,
     kind: LatestKind,
 }
 
+/// What the row says. The `len` of a pending row counts its newline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LatestKind {
-    /// A submitted or failed row.
     Settled,
-    /// A pending row at `offset`, `len` bytes long.
     Pending { offset: u64, len: u64 },
 }
 
-/// One file of an index view's listing.
+/// One listed file. The `id` stays with the file when a rotation renames it.
 #[derive(Debug, Clone)]
 struct IndexedFile {
     path: PathBuf,
     id: u64,
 }
 
-/// The settlement facts of a newest-first prefix of one listing.
+/// The settlement rows of the newest files of one listing.
 #[derive(Debug)]
 struct IndexView {
-    /// The active file, always present as the first file of the listing.
     active: IndexedFile,
-    /// Rotated archives in the listing, newest first.
+    /// Newest first.
     archives: Vec<IndexedFile>,
     /// How many files, from the newest, the view covers.
     covered: usize,
-    /// The hash the next uncovered file must end on, as the walk held it.
+    /// The hash the next uncovered file must end on, from the walk.
     expected_tip: Option<String>,
     /// The writer tip the covered rows end at.
     tip: IndexedTip,
-    /// The latest matching row of every envelope hash a covered file holds.
+    /// By envelope hash.
     latest: HashMap<String, LatestRow>,
 }
 
@@ -2163,9 +1921,8 @@ impl IndexView {
                 .all(|(file, path)| file.path == *path)
     }
 
-    /// Records the matches of one file older than every covered file: a hash
-    /// a newer file already answers keeps that answer, and otherwise the
-    /// file's last match wins.
+    /// Adds the rows of one file, which must be older than every covered file:
+    /// a hash that a newer file answers keeps that answer.
     fn absorb<'r>(
         &mut self,
         file: u64,
@@ -2225,16 +1982,20 @@ fn fresh_view(
     }
 }
 
-/// The writer's in-memory index of the latest settlement row of every
-/// envelope hash in the retained history, which
-/// [`try_value_action_settlement`] answers from.
+/// The writer's index in memory of the latest settlement row of each envelope
+/// hash, from which [`try_value_action_settlement`] answers.
 ///
-/// The index holds a view of a newest-first prefix of the retained files,
-/// the writer tip it ends at, and the listing it describes. A keyed
-/// verification walk publishes a complete view; a lookup without one extends
-/// the prefix through the bounded walk. Committed appends, rotations and
-/// prunes of the holding writer update the view; any other change of the tip
-/// or the listing discards it.
+/// The index holds rows of the bounded walk alone, together with the listing
+/// and the writer tip they were read at. A verification of the retained history
+/// that read the same rows publishes a complete view; see
+/// [`Self::publish_verified`]. A lookup without one extends the view file by
+/// file.
+///
+/// Appends, rotations and prunes of the writer update the view. Any other
+/// change of the file names or the tip discards it. The view answers for the
+/// history as last read: an edit inside an archive changes neither.
+///
+/// It holds one entry per envelope hash and one path per file.
 #[derive(Debug, Default)]
 pub(super) struct SettlementIndex {
     state: Mutex<IndexState>,
@@ -2245,6 +2006,7 @@ impl SettlementIndex {
         match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => {
+                // A panic may have left the view half updated, so it is dropped.
                 let mut state = poisoned.into_inner();
                 state.view = None;
                 self.state.clear_poison();
@@ -2253,18 +2015,15 @@ impl SettlementIndex {
         }
     }
 
-    /// Discards the view, so the next lookup walks the bounded files again.
     pub(super) fn clear(&self) {
         self.state().view = None;
     }
 
-    /// Publishes the complete view a keyed verification walk of the writer's
-    /// bounded log produced, or discards the view when the walk does not
-    /// match what the bounded walk of the lookup reads.
+    /// Publishes the complete view of a keyed verification walk.
     ///
-    /// The walk matches when every line reads the same, its active file is
-    /// the writer's path, chains from the writer's segment start and ends on
-    /// the writer's tip.
+    /// The view is discarded instead when the walk differs from the bounded
+    /// walk of a lookup. Both must read every line the same way, start at the
+    /// writer's segment start and end on the writer's tip.
     pub(super) fn publish_verified(
         &self,
         log_path: &Path,
@@ -2305,12 +2064,11 @@ impl SettlementIndex {
         state.view = Some(view);
     }
 
-    /// Records a row the writer committed at `offset`, `len` bytes long,
-    /// moving its tip from `before` to `after`.
+    /// Records a row the writer committed at `offset`, which moved its tip from
+    /// `before` to `after`.
     ///
-    /// A view that does not end at `before` is discarded, and so is every
-    /// view when the row is a quarantine row, which can change what earlier
-    /// rows mean.
+    /// A view that does not end at `before` is discarded. A quarantine row
+    /// discards every view, since it changes what earlier rows mean.
     pub(super) fn appended(
         &self,
         before: &IndexedTip,
@@ -2340,9 +2098,8 @@ impl SettlementIndex {
         view.tip = after;
     }
 
-    /// Records a rotation that renamed the active file to `archive` and
-    /// started an empty active file, moving the writer's tip from `before`
-    /// to `after`.
+    /// Records a rotation of the active file to `archive`. A view that does not
+    /// end at `before` is discarded.
     pub(super) fn rotated(&self, before: &IndexedTip, archive: &Path, after: IndexedTip) {
         let mut state = self.state();
         let IndexState { view, next_id } = &mut *state;
@@ -2372,8 +2129,8 @@ impl SettlementIndex {
         }
     }
 
-    /// Records the writer's prune of `archive`, the oldest retained file:
-    /// the rows it held stop answering.
+    /// Records the prune of `archive`, whose rows stop answering. A view in
+    /// which `archive` is not the oldest file is discarded.
     pub(super) fn pruned(&self, archive: &Path) {
         let mut state = self.state();
         let Some(view) = state.view.as_mut() else {
@@ -2392,8 +2149,6 @@ impl SettlementIndex {
         }
     }
 
-    /// Answers [`try_value_action_settlement`] for `envelope_hash` under the
-    /// caller's guard of `writer`.
     fn lookup(
         &self,
         writer: &AuditWriter,
@@ -2404,11 +2159,10 @@ impl SettlementIndex {
         let mut state = self.state();
         #[cfg(test)]
         lookup_hook::run_before_open();
-        // Every answer below is given under this lock, with the active file
-        // opened here. The bounded walk refuses a missing, non-regular,
-        // replaced, or shortened active file, so a file that does not open,
-        // is not the one the tip names, or is shorter than the tip discards
-        // the view, and the walk answers with its own refusal.
+        // The index answers only for the file the writer holds. When the path
+        // names another file, a shortened one or none, the view is discarded
+        // and the walk decides, which refuses unless the content still matches
+        // the writer's bound.
         let opened = listing.split_first().and_then(|(active, archives)| {
             open_regular_file(active, FileAccess::Read)
                 .ok()
@@ -2420,8 +2174,8 @@ impl SettlementIndex {
             drop(state);
             return settlement_walk(writer, envelope_hash);
         };
-        // The validated handle stays open, and the lock held, through every
-        // answer below; a later change of the path reaches the next lookup.
+        // The lock is held through every answer below, so no other lookup
+        // changes the view in between.
         #[cfg(test)]
         lookup_hook::run_after_validation();
         let IndexState { view, next_id } = &mut *state;
@@ -2449,8 +2203,9 @@ impl SettlementIndex {
         match pending {
             Some(pending) => Ok(ValueActionSettlement::Owed(pending)),
             None => {
-                // The file lacks the row the view names, so the view does
-                // not describe the history on disk.
+                // The pending row could not be confirmed. Answering that no
+                // legs can be read back could hide an open obligation, so the
+                // walk decides.
                 state.view = None;
                 drop(state);
                 settlement_walk(writer, envelope_hash)
@@ -2459,10 +2214,10 @@ impl SettlementIndex {
     }
 }
 
-/// Walks the files `view` does not cover yet, newest first, until one holds
-/// a match for `envelope_hash` or none is left. Each file read joins the
-/// view; the first error ends the walk and leaves the view at the files
-/// read before it.
+/// Extends `view` by the files it does not cover, newest first, until one holds
+/// `envelope_hash` or none is left.
+///
+/// On an error the view keeps the files read before it.
 fn extend_view(
     view: &mut IndexView,
     writer: &AuditWriter,
@@ -2552,7 +2307,7 @@ pub(super) mod lookup_hook {
 }
 
 /// Reads back the pending row of `envelope_hash` at `offset` in `path`, or
-/// `None` when the bytes there are not that row.
+/// `None` when that row cannot be read there.
 fn read_pending_row(
     path: &Path,
     offset: u64,
@@ -2678,7 +2433,7 @@ pub(super) mod row_file_visits {
     }
 }
 
-/// The settlement row that closes a submission's value action.
+/// How a submission's value action was closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SettledValueAction {
@@ -2691,21 +2446,17 @@ pub enum SettledValueAction {
     },
 }
 
-/// Reports the latest settlement row for `envelope_hash`: the last
-/// `value_action_submitted` or `value_action_failed` row carrying the hash.
+/// Returns the latest `value_action_submitted` or `value_action_failed` row for
+/// `envelope_hash`.
 ///
-/// [`try_value_action_settlement`] answers whether a row is owed; this lookup
-/// tells a failed settlement from a submitted one where the caller decides on
-/// that difference. It holds the writer guard and reads the writer's bounded
-/// walk as [`try_value_action_settlement`] does, with those two row kinds as
-/// the only matches. It uses no index: each call walks the bounded files
-/// newest first and stops at the first file holding a match, so it reads up
-/// to every retained file and gets no index-based read bound.
+/// It serves a caller that must tell a failed submission from a confirmed one,
+/// and does not say whether a newer pending row is open:
+/// [`try_value_action_settlement`] does. It uses no index, so a call can read
+/// every retained file.
 ///
 /// # Errors
 ///
-/// Returns a read, parse, rotation-gap, in-file chain, bridge, or tip
-/// integrity error.
+/// The errors of the bounded walk, without a key.
 pub fn try_value_action_settled_row(
     writer: &AuditWriter,
     envelope_hash: &str,
@@ -2719,28 +2470,18 @@ pub fn try_value_action_settled_row(
     })
 }
 
-/// Reports whether the verified retained history carries a
-/// `submission_accounting_expired` row whose `decision_id` is exactly
+/// Whether the retained history holds a `submission_accounting_expired` row for
 /// `decision_id`.
 ///
-/// Accounting audit delivery appends that row only when this lookup answers
-/// `false`, so the retained history holds at most one row per decision
-/// identifier. The lookup matches the event's own identifier: an envelope
-/// hash, a receipt status, or a settled value-action row acknowledges no
-/// expiry.
-///
-/// Unlike [`try_value_action_settlement`], this lookup uses no settlement
-/// index. It walks retained files newest first through the writer's bounded
-/// walk under the caller's guard, stopping at the first file holding a
-/// matching `decision_id` and visiting every retained file only when none
-/// matches. The walk reads the active file up to the writer's verified tip,
-/// bridges each archive to the next newer file, and drops quarantined rows. A
-/// row in an archive that retention already deleted is not read.
+/// Accounting delivery appends that row only when this answers `false`, so an
+/// interrupted delivery adds no second row. The caller holds the guard of
+/// `writer` across both steps. Only the event's own identifier counts: no
+/// envelope hash, receipt status or settled value action acknowledges an
+/// expiry. A row in a pruned archive is not seen.
 ///
 /// # Errors
 ///
-/// Returns a read, parse, rotation-gap, in-file chain, bridge, or tip
-/// integrity error.
+/// The errors of the bounded walk, without a key.
 pub fn try_accounting_expiry_recorded(
     writer: &AuditWriter,
     decision_id: &str,
@@ -2759,11 +2500,11 @@ pub fn try_accounting_expiry_recorded(
     Ok(false)
 }
 
-/// The refusal for a retained history a lookup of this module cannot read.
+/// The refusal for a history that a lookup of this module cannot read.
 ///
-/// The error is [`ValidationError::AuditLogUnusable`] for `profile`, code
-/// `audit.chain_key_unavailable`, whose detail leads with the integrity
-/// error's own `audit.*` code.
+/// It is [`ValidationError::AuditLogUnusable`], whose code is
+/// `audit.chain_key_unavailable`. The detail starts with the integrity error's
+/// own `audit.*` code.
 ///
 /// [`ValidationError::AuditLogUnusable`]: crate::error::ValidationError::AuditLogUnusable
 #[must_use]
@@ -2777,26 +2518,18 @@ pub fn audit_history_refusal(
     })
 }
 
-/// Reports whether the retained history carries an operator-clear row for
+/// Whether the retained history holds an operator-clear row for
 /// `envelope_hash`.
 ///
-/// `stellar-agent tx receipt clear` writes its row before it marks the
-/// receipt, so that a failure at the mark leaves a reservation already
-/// released rather than one stranded under a receipt no verb accepts again.
-/// The cost of that order is that a re-run after such a failure would append a
-/// second row for one clear. This lookup is what makes the re-run complete the
-/// mark instead.
+/// `stellar-agent tx receipt clear` writes that row before it marks the
+/// receipt, so a failure between the two strands no reservation. A second run
+/// asks here and completes the mark without a second row.
 ///
-/// It holds the writer guard and reads the writer's bounded walk as
-/// [`try_value_action_settlement`] does, with a `submission_receipt_cleared`
-/// row as the only match. It uses no index: each call walks the bounded files
-/// newest first and stops at the first file holding a match, so it reads up
-/// to every retained file and gets no index-based read bound.
+/// It uses no index, so a call can read every retained file.
 ///
 /// # Errors
 ///
-/// Returns a read, parse, rotation-gap, in-file chain, bridge, or tip
-/// integrity error.
+/// The errors of the bounded walk, without a key.
 pub fn try_submission_receipt_cleared_exists(
     writer: &AuditWriter,
     envelope_hash: &str,
@@ -2807,25 +2540,16 @@ pub fn try_submission_receipt_cleared_exists(
     .is_some())
 }
 
-/// Reports whether the retained history carries an operator-clear row for
-/// `envelope_hash` that records the unbounded acknowledgement and the release
-/// of the hold.
+/// Whether the retained history holds an operator-clear row for `envelope_hash`
+/// that records both the unbounded acknowledgement and the release of the hold.
 ///
-/// Such a row records an untimed clear that released capacity. The resume of
-/// an interrupted clear reads [`try_unbounded_submission_receipt_cleared`],
-/// which also answers a recorded clear that released nothing.
-///
-/// It holds the writer guard and reads the writer's bounded walk as
-/// [`try_value_action_settlement`] does, with such a
-/// `submission_receipt_cleared` row as the only match. It uses no index: each
-/// call walks the bounded files newest first and stops at the first file
-/// holding a match, so it reads up to every retained file and gets no
-/// index-based read bound.
+/// A clear that released nothing does not count here.
+/// [`try_unbounded_submission_receipt_cleared`] reports it, and the resume of an
+/// interrupted clear reads that one.
 ///
 /// # Errors
 ///
-/// Returns a read, parse, rotation-gap, in-file chain, bridge, or tip
-/// integrity error.
+/// The errors of the bounded walk, without a key.
 pub fn try_unbounded_submission_receipt_cleared_exists(
     writer: &AuditWriter,
     envelope_hash: &str,
@@ -2844,22 +2568,17 @@ pub fn try_unbounded_submission_receipt_cleared_exists(
     .is_some())
 }
 
-/// Returns the `reservation_released` value of the latest operator-clear row
-/// for `envelope_hash` that records the unbounded acknowledgement, or `None`
-/// when the retained history holds no such row.
+/// Returns whether the latest operator clear of `envelope_hash` with the
+/// unbounded acknowledgement released its reservation, or `None` when the
+/// retained history holds no such row.
 ///
-/// Such a row is the durable decision of an untimed clear whether or not it
-/// released capacity, so a re-run after its accounting transition finishes
-/// the mark on it and reports the recorded value. A clear row without the
-/// unbounded acknowledgement never matches.
-///
-/// It reads the writer's bounded walk as
-/// [`try_unbounded_submission_receipt_cleared_exists`] does.
+/// The row is the durable decision of an untimed clear, whether or not it
+/// released capacity. A second run therefore completes the mark on it and
+/// reports the recorded value.
 ///
 /// # Errors
 ///
-/// Returns a read, parse, rotation-gap, in-file chain, bridge, or tip
-/// integrity error.
+/// The errors of the bounded walk, without a key.
 pub fn try_unbounded_submission_receipt_cleared(
     writer: &AuditWriter,
     envelope_hash: &str,
@@ -2874,12 +2593,8 @@ pub fn try_unbounded_submission_receipt_cleared(
     })
 }
 
-/// Walks the writer's bounded files newest first and returns what `select`
-/// maps from the last matching row of the first file that holds one.
-///
-/// A missing active file is an empty log only while no archive exists. With
-/// archives it is a rotation gap, so archived rows never stand in for the
-/// active file.
+/// Returns what `select` maps from the newest row that carries `envelope_hash`
+/// and that `select` accepts.
 fn find_latest_value_row<T>(
     writer: &AuditWriter,
     envelope_hash: &str,
@@ -2898,8 +2613,6 @@ fn find_latest_value_row<T>(
     }
     Ok(None)
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

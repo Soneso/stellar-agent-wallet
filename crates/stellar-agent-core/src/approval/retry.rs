@@ -1,14 +1,8 @@
-//! Bounded-retry helper for cross-process [`PendingApprovalStore::open`]
-//! contention.
+//! Bounded retry for opening a pending store that another process holds.
 //!
-//! [`PendingApprovalStore::open`] holds its exclusive advisory lock for the
-//! entire lifetime of the store, so two processes that legitimately need to
-//! touch the same profile's store within a short window (an MCP tool
-//! persisting a fresh pending entry while the operator runs `approve` or
-//! `approve gc`, or two MCP tool calls racing on the same profile) can
-//! observe a transient [`ApprovalError::WriterLocked`] even though neither
-//! side holds the store for long. [`open_with_retry`] absorbs that window
-//! with a short, bounded backoff instead of surfacing the collision to the
+//! [`PendingApprovalStore`] keeps its exclusive lock while it is open. A tool
+//! call and an `approve` command on one profile can therefore collide for a
+//! moment. A short wait can resolve that collision without an error for the
 //! agent or the operator.
 
 use std::path::Path;
@@ -17,37 +11,24 @@ use std::time::Duration;
 use super::error::ApprovalError;
 use super::store::PendingApprovalStore;
 
-/// Default number of open attempts for [`open_with_retry`].
+/// Default number of attempts of [`open_with_retry`].
 pub const DEFAULT_RETRY_ATTEMPTS: u32 = 5;
 
-/// Default backoff between open attempts for [`open_with_retry`].
+/// Default wait between two attempts of [`open_with_retry`].
 pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(20);
 
-/// Opens the pending-approval store at `path`, retrying on
-/// [`ApprovalError::WriterLocked`] with a fixed `backoff` between attempts.
+/// Opens the pending store at `path` and retries while another handle holds its
+/// lock.
 ///
-/// Only lock contention is transient: any other [`ApprovalError`] (I/O,
-/// TOML parse, permission, invalid entry) is returned immediately on the
-/// first attempt without retrying, since retrying would not change the
-/// outcome.
-///
-/// Runs at least one attempt even when `attempts` is `0`. Backoff uses
-/// [`std::thread::sleep`] with no elapsed-time deadline. At the default
-/// `5 x 20ms` settings, the four inter-attempt sleeps request 80ms of
-/// backoff, plus scheduling jitter and synchronous open I/O. Call sites inside
-/// an async tool handler already perform the same class of blocking synchronous
-/// file I/O for the store open, insert, and persist calls this function wraps;
-/// the bounded retry keeps that same profile rather than introducing a new one.
+/// Waits `backoff` between two attempts and makes at least one attempt, even
+/// when `attempts` is `0`. The defaults schedule at most 80 ms of backoff. The
+/// wait blocks the calling thread, as the store's own file access does.
 ///
 /// # Errors
 ///
-/// Returns [`ApprovalError::WriterLocked`] if every attempt still observes
-/// the lock held by another writer. Returns any other [`ApprovalError`]
-/// immediately from the first attempt that produces it.
-///
-/// # Panics
-///
-/// Never panics.
+/// Returns [`ApprovalError::WriterLocked`] when the last attempt still finds
+/// the lock held. Returns any other [`ApprovalError`] at once, because a retry
+/// would not change it.
 pub fn open_with_retry(
     path: &Path,
     attempts: u32,

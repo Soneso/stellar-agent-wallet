@@ -1,24 +1,26 @@
-//! Compile-time build reporting for the `mainnet-write` Cargo feature, which is
-//! disabled by default.
+//! Reports whether the `mainnet-write` Cargo feature is compiled in.
 //!
-//! The network, CLI, and MCP features of the same name forward to this one, and
-//! together they gate the authorized mainnet write paths. Cargo unifies features
-//! per build, so a crate that enables `mainnet-write` on core turns the marker on
-//! for every crate linked against that core.
+//! The feature is off by default in this crate and on by default in the CLI and
+//! MCP crates. Features of the same name in the other wallet crates forward to
+//! this one, and together they gate the authorized mainnet write paths.
+//!
+//! Cargo unifies the features of one core instance. If one crate enables
+//! `mainnet-write` on it, every consumer of that core instance sees these
+//! constants on. The gates in the other crates still follow their own features.
 
-/// Version-output line for a build with the `mainnet-write` feature enabled.
+/// Line of the version output that the binary marker check of a release reads.
 #[cfg(feature = "mainnet-write")]
 pub const MAINNET_WRITE_MARKER: &str = "STELLAR_AGENT_BUILD_MAINNET_WRITE=on";
 
-/// Version-output line for a build with the `mainnet-write` feature disabled.
+/// Line of the version output that the binary marker check of a release reads.
 #[cfg(not(feature = "mainnet-write"))]
 pub const MAINNET_WRITE_MARKER: &str = "STELLAR_AGENT_BUILD_MAINNET_WRITE=off";
 
-/// Whether this core instance has the `mainnet-write` feature enabled.
+/// Whether this build of core has the `mainnet-write` feature.
 #[cfg(feature = "mainnet-write")]
 pub const MAINNET_WRITE: bool = true;
 
-/// Whether this core instance has the `mainnet-write` feature enabled.
+/// Whether this build of core has the `mainnet-write` feature.
 #[cfg(not(feature = "mainnet-write"))]
 pub const MAINNET_WRITE: bool = false;
 

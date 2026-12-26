@@ -1,47 +1,13 @@
-//! In-memory sliding-window state store for per-period cap and rate-limit
-//! criteria.
+//! In-memory accounting state that the stateful criteria read.
 //!
-//! [`PolicyStateStore`] is the runtime state holder injected into
-//! [`crate::policy::v1::EvalContext`].  It maintains per-key `VecDeque` records
-//! carrying a timestamp, amount, and pending status. Confirmed entries age out
-//! of their window; unresolved entries hold headroom until settlement.
+//! This store does not persist anything. The `policy_state` module of
+//! `stellar-agent-network` keeps the durable copy and loads it into this store.
+//! It also repeats each limit comparison under its own lock when it reserves
+//! the spending of a submission.
 //!
-//! The store is in-process only; persistence across restarts is not provided,
-//! so every entry is populated fresh at process start.
-//!
-//! # Accumulator width
-//!
-//! The recorded amount is `i128`, exact across the full range a token
-//! quantity or an aggregated per-period stroop total can take (a Soroban SAC
-//! transfer, or a rolling-window sum across many legs, can exceed
-//! `i64::MAX`). `query_window` sums the amounts of every bucket, including the
-//! retained fallback totals, with checked addition and refuses an overflow
-//! with `StateStoreError::SumOverflow`. An `unlisted:` bucket also refuses a
-//! negative contributor with `StateStoreError::NegativeAmount`. The call-count
-//! field stays `u32`, accumulates with checked addition, and refuses an
-//! overflow with `StateStoreError::CountOverflow`.
-//!
-//! # Sliding-window API pattern
-//!
-//! Records accumulate and are evicted lazily on each call (no background
-//! sweeper).  The criterion evaluator reads the accumulated total; the dispatch
-//! site is responsible for appending new entries at commit time.
-//!
-//! # Carrying the limit with the entry
-//!
-//! [`WindowEntry`] is what a stateful criterion hands back from
-//! [`crate::policy::v1::criteria::Criterion::record_confirmed`]: the key, the
-//! timestamp, the amount, and the [`WindowLimit`] that governs the bucket.
-//! The durable store behind this one holds its own lock at the moment a
-//! submission's spend is reserved, and re-applies the criterion's comparison
-//! there via [`WindowEntry::refusal`]. The limit is policy rather than
-//! history, so it travels with the entry and is never written to the file.
-//!
-//! # Thread safety
-//!
-//! `PolicyStateStore` wraps all mutable state in `std::sync::Mutex` so it is
-//! `Send + Sync` and can live behind `Arc<PolicyEngineV1>`.
-//!
+//! An amount bucket holds stroops and a call bucket holds entries of weight 1.
+//! Sums and counts use checked addition: a sum that does not fit is an error
+//! and never a smaller number.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -52,30 +18,14 @@ use crate::wallet::WalletLifecycleError;
 /// Maximum tolerated future clock skew for host-dated pending entries, in milliseconds.
 pub const CLOCK_SKEW_TOLERANCE_MS: u64 = 30_000;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// StateKey
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Composite key for the state store.
+/// Names one accounting bucket of a profile.
 ///
-/// Groups sliding-window entries by (profile_name, scope_specificity, bucket,
-/// window_secs) where `bucket` is typically an asset identifier for per-period
-/// caps or the literal string `"rate_limit"` for rate-limit criteria.
+/// `bucket` is an asset for a period cap, `rate_limit` for a call count,
+/// `unlisted:<asset>` for an unlisted-recipient budget, or `total:<asset>` for
+/// a total budget. A total budget has a `window_secs` of zero.
 ///
-/// `scope_specificity` is a caller-supplied key component distinguishing
-/// buckets by [`crate::policy::v1::loader::ScopeId`] specificity. Current
-/// built-in criteria pass specificity `1` (`ScopeId::AllProfiles.specificity()`)
-/// so scopes share one per-profile window bucket.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::state_store::StateKey;
-///
-/// let key = StateKey::new("alice", 2, "native", 86_400);
-/// assert_eq!(key.profile_name(), "alice");
-/// assert_eq!(key.window_secs(), 86_400);
-/// ```
+/// The built-in criteria all pass scope specificity 1, so policies of different
+/// scopes share the buckets of a profile.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StateKey {
     profile_name: String,
@@ -85,19 +35,7 @@ pub struct StateKey {
 }
 
 impl StateKey {
-    /// Constructs a new [`StateKey`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::state_store::StateKey;
-    ///
-    /// let key = StateKey::new("default", 1, "native", 3_600);
-    /// assert_eq!(key.profile_name(), "default");
-    /// assert_eq!(key.bucket(), "native");
-    /// assert_eq!(key.scope_specificity(), 1);
-    /// assert_eq!(key.window_secs(), 3_600);
-    /// ```
+    /// Constructs a key from its components.
     #[must_use]
     pub fn new(profile_name: &str, scope_specificity: u8, bucket: &str, window_secs: u64) -> Self {
         Self {
@@ -120,7 +58,7 @@ impl StateKey {
         self.scope_specificity
     }
 
-    /// Returns the bucket component (asset identifier or `"rate_limit"`).
+    /// Returns the bucket name; see [`StateKey`] for its forms.
     #[must_use]
     pub fn bucket(&self) -> &str {
         &self.bucket
@@ -133,18 +71,19 @@ impl StateKey {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// WindowLimit / WindowEntry
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// The operator limit governing one window bucket.
 ///
-/// A stateful criterion compares a call against this limit when it evaluates,
-/// and carries the same limit on every entry it records. The reservation write
-/// re-applies the comparison under the store's lock against the state the file
-/// holds at that moment, so two calls that were each admissible against the
-/// state they read cannot both reserve past the bucket. The limit is policy,
-/// not history: it travels with the entry and is never persisted.
+/// A stateful criterion compares a call with this limit and carries the limit
+/// on every entry it records. The durable store repeats the comparison under
+/// its lock, against the state its file holds then. Two calls that each fit the
+/// state they read therefore cannot both reserve past the limit.
+///
+/// The exception is [`WindowLimit::Unlisted`]. A payment that the owner approved
+/// may exceed it and still counts in full
+/// (`stellar_agent_network::policy_state::store::admit_as`).
+///
+/// The limit is policy and not history, so the durable store never writes it to
+/// its file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowLimit {
     /// An aggregate-amount bucket, as `per_period_cap` and
@@ -188,31 +127,8 @@ pub enum WindowLimit {
 
 /// One window record a call contributes, with the limit that governs it.
 ///
-/// Produced by the stateful criteria from the same fields their `evaluate`
-/// compares against, so the key, the amount and the limit on the entry are the
-/// ones the gate decided with.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::state_store::{
-///     StateKey, WindowEntry, WindowLimit,
-/// };
-///
-/// let entry = WindowEntry::new(
-///     StateKey::new("alice", 1, "native", 86_400),
-///     1_000_000,
-///     400,
-///     WindowLimit::Amount {
-///         asset: "native".to_owned(),
-///         window: "1d".to_owned(),
-///         max_stroops: 1_000,
-///     },
-/// );
-/// assert_eq!(entry.amount(), 400);
-/// assert!(entry.refusal(500, 1).is_none());
-/// assert!(entry.refusal(700, 1).is_some());
-/// ```
+/// A criterion builds it from the fields its `evaluate` compares, so the
+/// durable store repeats that comparison. [`WindowLimit`] names the exception.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowEntry {
     key: StateKey,
@@ -225,11 +141,9 @@ pub struct WindowEntry {
 impl WindowEntry {
     /// Constructs a window entry for `key` at `timestamp_ms`.
     ///
-    /// `amount` is the stroop total for an amount bucket and `1` for a
-    /// call-count bucket, matching what the criterion appends to the
-    /// in-memory store.
-    ///
-    /// The entry carries no epoch; [`Self::with_epoch`] sets one.
+    /// `amount` is in stroops for an amount bucket and must be `1` for a
+    /// call-count bucket. The entry carries no epoch; [`Self::with_epoch`] sets
+    /// one.
     #[must_use]
     pub fn new(key: StateKey, timestamp_ms: u64, amount: i128, limit: WindowLimit) -> Self {
         Self {
@@ -244,28 +158,8 @@ impl WindowEntry {
     /// Returns the entry with `epoch` set.
     ///
     /// A total-budget entry carries the digest of the signed policy that sized
-    /// it. Accounting counts it against that policy's allocation only, and
-    /// regardless of its age.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::state_store::{
-    ///     StateKey, WindowEntry, WindowLimit,
-    /// };
-    ///
-    /// let entry = WindowEntry::new(
-    ///     StateKey::new("operator", 1, "total:native", 0),
-    ///     1_000,
-    ///     5,
-    ///     WindowLimit::Total {
-    ///         asset: "native".to_owned(),
-    ///         max_stroops: 10,
-    ///     },
-    /// )
-    /// .with_epoch(Some([7; 32]));
-    /// assert_eq!(entry.epoch(), Some([7; 32]));
-    /// ```
+    /// it. It counts against that policy's allocation only, regardless of its
+    /// age.
     #[must_use]
     pub fn with_epoch(mut self, epoch: Option<[u8; 32]>) -> Self {
         self.epoch = epoch;
@@ -303,14 +197,13 @@ impl WindowEntry {
         &self.limit
     }
 
-    /// Returns the denial this entry's limit produces against a window that
-    /// already holds `used_stroops` across `calls` entries, or `None` when the
-    /// window admits it.
+    /// Returns the denial of this entry in a window that already holds
+    /// `used_stroops` and `calls`, or `None` when the entry fits.
     ///
-    /// The comparison is the gate's own: an amount, unlisted, or total entry
-    /// is refused when `used_stroops + amount > max_stroops`, a count entry
-    /// when `calls + 1 > max_calls`. For a total entry `used_stroops` is the
-    /// use within the entry's epoch.
+    /// This is the comparison the criterion makes. An amount is refused when
+    /// `used_stroops + amount` exceeds the limit or does not fit `i128`. A call
+    /// is refused when `calls + 1` exceeds the limit. For a total entry
+    /// `used_stroops` must be the use within the entry's epoch.
     ///
     /// # Examples
     ///
@@ -350,8 +243,8 @@ impl WindowEntry {
                     period_used_stroops: used_stroops,
                 })
             }
-            // `calls >= max_calls` is `calls + 1 > max_calls` over the whole
-            // `u32` range, and is the comparison the rate-limit criteria make.
+            // `calls >= max_calls` is `calls + 1 > max_calls` without an
+            // overflow at `u32::MAX`.
             WindowLimit::Count { window, max_calls } => {
                 (calls >= *max_calls).then(|| DenyReason::RateLimitExceeded {
                     window: window.clone(),
@@ -370,7 +263,6 @@ impl WindowEntry {
                     max_stroops: *max_stroops,
                     attempted_stroops: self.amount,
                 }),
-            // An overflowing sum exceeds every allocation, so it refuses.
             WindowLimit::Total { asset, max_stroops } => used_stroops
                 .checked_add(self.amount)
                 .is_none_or(|would_use| would_use > *max_stroops)
@@ -382,9 +274,10 @@ impl WindowEntry {
         }
     }
 
-    /// Refuses an unrepresentable amount sum under this entry's governing limit.
-    /// No usage total is invented for the diagnostic. Count-only buckets have
-    /// no amount limit and retain a typed evaluation failure.
+    /// Returns the denial for recorded usage whose sum does not fit `i128`.
+    ///
+    /// The denial states no usage total, because none can be represented. A
+    /// call-count entry has no amount limit and returns an evaluation error.
     #[must_use]
     pub fn overflow_refusal(&self) -> DenyReason {
         match &self.limit {
@@ -416,21 +309,23 @@ impl WindowEntry {
     }
 }
 
-/// Composes the holds of two evaluations of the same payment.
+/// Composes the entries of two evaluations of the same payment, so the payment
+/// is charged once.
 ///
-/// `None` preserves the routed entries exactly, including repeated criteria.
-/// `Some` matches occurrences across the two vectors only: each outer entry
-/// pairs with the first unpaired routed entry of the same complete key and
-/// epoch, which keeps one debit and the tighter compatible limit. Each vector
-/// keeps its own multiplicity, so a key repeated in either input keeps the
-/// larger count, and the composed admission is never looser than either
-/// input's own. Routed entries keep their order; unpaired outer entries
-/// follow in outer order. Equal caps retain the routed entry's labels. Each
-/// descriptor must be sized with its own evaluated recipient class.
+/// `None` returns the routed entries unchanged. With `Some`, each outer entry
+/// pairs with the first unpaired routed entry of the same key and epoch. The
+/// pair keeps one debit and the tighter limit; with equal limits it keeps the
+/// routed entry's labels. Unpaired outer entries follow the routed ones.
+///
+/// Entries pair only across the two inputs, so a key that one input repeats
+/// keeps its larger count. The result is never looser than either input. The
+/// caller must size each input with the recipient class of its own evaluation.
 ///
 /// # Errors
-/// Returns [`PolicyError::Internal`] for inconsistent amounts, timestamps,
-/// limit variants, or count entries that do not represent one call.
+///
+/// With `Some`, returns [`PolicyError::Internal`] when a pair differs in
+/// amount, timestamp, or kind of limit, and when a count entry does not have
+/// the amount `1`. `None` checks nothing.
 pub fn compose_window_entries(
     routed: &[WindowEntry],
     outer: Option<&[WindowEntry]>,
@@ -490,56 +385,24 @@ pub fn compose_window_entries(
     Ok(composed)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// PolicyStateStore
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// In-memory sliding-window state store for per-period cap and rate-limit
-/// criteria.
+/// In-memory accounting entries of the stateful criteria, by [`StateKey`].
 ///
-/// Entries are stored in a `VecDeque` keyed by [`StateKey`]. Timestamp
-/// eviction removes ordinary confirmed entries with `timestamp_ms` older than
-/// `now_ms - window_ms` (`window_ms = window_secs * 1_000`). Pending,
-/// exposure, and epoch entries are retained: exposure accounting follows
-/// [`exposure_is_live`], and total-budget epoch entries never expire.
+/// A confirmed entry leaves the store when it is older than its window.
+/// Pending, exposure, and epoch entries stay: a pending entry counts at any
+/// age, an exposure entry counts while [`exposure_is_live`] holds, and an epoch
+/// entry counts through [`Self::query_epoch`].
 ///
-/// Pending entries are dated by the host. A pending timestamp more than
-/// 30 seconds ahead of the host clock causes [`StateStoreError::ClockSkewExceeded`].
-/// Confirmed entries are exempt from that check and count while they are
-/// inside the window. A confirmed timestamp ahead of the host clock is either
-/// a ledger close time from a chain clock ahead of the host, or a host-dated
-/// authorization recorded before the host clock stepped back; both hold the cap
-/// until the host clock passes the timestamp plus the window.
+/// Pending and exposure timestamps come from the host clock. One that is more
+/// than [`CLOCK_SKEW_TOLERANCE_MS`] ahead of the evaluation instant means that
+/// the clock moved back, and [`Self::query_window`] refuses.
 ///
-/// The store is read-only from the criterion evaluator's perspective.
-/// Recording new entries after a successful commit is the dispatch site's
-/// responsibility.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::state_store::{PolicyStateStore, StateKey};
-///
-/// let store = PolicyStateStore::new();
-/// let key = StateKey::new("alice", 2, "native", 3_600);
-///
-/// // No entries yet; query returns 0 / empty counts.
-/// let now_ms = 1_000_000;
-/// let (sum, count) =
-///     store.query_window(&key, now_ms).expect("query should succeed");
-/// assert_eq!(sum, 0);
-/// assert_eq!(count, 0);
-/// ```
-///
+/// A confirmed entry may lie ahead of the host clock, because a ledger close
+/// time comes from the chain. It holds the cap until the host clock passes its
+/// timestamp plus the window.
 #[derive(Debug)]
 pub struct PolicyStateStore {
-    /// Map from state key to entries in insertion order. Ledger close times
-    /// need not follow that order. The amount is `i128`
-    /// (see the module-level "Accumulator width" section): exact across the
-    /// full range a per-period stroop total can take.
-    ///
-    /// `Mutex<HashMap<...>>` provides `Send + Sync`; the lock is never held
-    /// across an await point.
+    /// Entries in insertion order, which ledger close times need not follow.
+    /// The mutex is synchronous, so it must never be held across an `await`.
     inner: Mutex<HashMap<StateKey, VecDeque<StateEntry>>>,
 }
 
@@ -549,8 +412,7 @@ struct StateEntry {
     amount: i128,
     pending: bool,
     exposure: Option<Exposure>,
-    /// The policy digest a total-budget entry counts against. Retention keeps
-    /// every entry that carries one.
+    /// The policy digest a total-budget entry counts against.
     epoch: Option<[u8; 32]>,
 }
 
@@ -564,21 +426,19 @@ struct Exposure {
 /// Error variants for [`PolicyStateStore`] operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StateStoreError {
-    /// An accounting duration or horizon exceeds its representation.
+    /// A window length or an exposure horizon does not fit `u64` milliseconds.
     #[error("signed intent horizon overflows")]
     HorizonOverflow,
 
-    /// The state store lock is poisoned (internal invariant violation).
+    /// A thread panicked while it held the store lock.
     #[error("state store lock poisoned: {detail}")]
     LockPoisoned {
         /// Non-secret diagnostic detail.
         detail: String,
     },
 
-    /// A host-dated pending timestamp is more than 30 seconds ahead of the host clock.
-    ///
-    /// Indicates excessive clock skew; the caller should surface a
-    /// `PolicyError::CriterionEvaluationFailed` to the engine.
+    /// A pending or exposure timestamp is more than 30 seconds ahead of the
+    /// evaluation instant.
     #[error(
         "host clock is {offset_ms} ms behind a pending reservation timestamp; maximum tolerated offset is {max_ms} ms (host={now_ms} ms, reservation={entry_ts_ms} ms)",
         offset_ms = entry_ts_ms.saturating_sub(*now_ms),
@@ -587,20 +447,22 @@ pub enum StateStoreError {
     ClockSkewExceeded {
         /// The offending entry timestamp in unix-milliseconds.
         entry_ts_ms: u64,
-        /// The wall-clock time at the moment of detection in unix-milliseconds.
+        /// The evaluation instant in unix-milliseconds.
         now_ms: u64,
     },
 
-    /// The checked sum of amounts in a window bucket (including retained
-    /// fallback totals) or a total-budget epoch overflows `i128`.
+    /// The amounts of a window bucket or of a total-budget epoch do not fit
+    /// `i128`.
     #[error("the spending sum overflows")]
     SumOverflow,
 
-    /// An unlisted-recipient window holds a negative amount.
+    /// An unlisted-recipient window holds a negative amount, which would raise
+    /// the remaining budget.
     #[error("the unlisted-recipient window holds a negative amount")]
     NegativeAmount,
 
-    /// The call count of one window or total-budget epoch overflows `u32`.
+    /// The number of entries of a window or of a total-budget epoch does not
+    /// fit `u32`.
     #[error("the call count overflows")]
     CountOverflow,
 }
@@ -611,6 +473,11 @@ fn checked_add_count(total: u32, delta: u32) -> Result<u32, StateStoreError> {
         .ok_or(StateStoreError::CountOverflow)
 }
 
+/// Adds the exposure of reservations that have no entry under the queried
+/// window length.
+///
+/// One reservation can have entries under several other lengths. Each length
+/// holds the same debit, so only the largest counts.
 fn accumulate_retained_fallback<'a>(
     mut sum: i128,
     mut count: u32,
@@ -630,10 +497,17 @@ fn accumulate_retained_fallback<'a>(
     Ok((sum, count))
 }
 
-/// Checks inclusive exposure accounting for the queried window.
+/// Returns whether an exposure entry counts at `now_ms` for a window of
+/// `window_secs`.
+///
+/// It counts until the later of `accounting_at_ms` plus the window and
+/// `accounting_until_ms`, both inclusive. Without `accounting_at_ms` it counts
+/// at any time, because nothing shows when the exposure ended.
 ///
 /// # Errors
-/// Refuses a duration or horizon that overflows milliseconds.
+///
+/// Returns [`StateStoreError::HorizonOverflow`] when the window or the horizon
+/// does not fit `u64` milliseconds.
 pub fn exposure_is_live(
     accounting_at_ms: Option<u64>,
     accounting_until_ms: Option<u64>,
@@ -654,15 +528,7 @@ pub fn exposure_is_live(
 }
 
 impl PolicyStateStore {
-    /// Creates a new, empty [`PolicyStateStore`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::state_store::PolicyStateStore;
-    ///
-    /// let store = PolicyStateStore::new();
-    /// ```
+    /// Creates an empty store.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -670,30 +536,27 @@ impl PolicyStateStore {
         }
     }
 
-    /// Queries the current window for a given key, evicting stale entries and
-    /// returning `(sum_of_amounts, count_of_entries)` for the surviving window.
+    /// Returns the sum and the number of the entries that count for `key` at
+    /// `now_ms`, and evicts stale confirmed entries of every key.
     ///
-    /// Eviction removes ordinary confirmed entries with `timestamp_ms < now_ms -
-    /// (window_secs * 1_000)`. Plain pending entries count regardless of age,
-    /// while exposure entries count only while [`exposure_is_live`] holds.
-    ///
-    /// Clock-skew check: a host-dated pending entry with
-    /// `timestamp_ms > now_ms + 30_000` (30-second tolerance) causes
-    /// [`StateStoreError::ClockSkewExceeded`].
+    /// An exposure entry of the same bucket under another window length also
+    /// counts, unless its reservation has an entry under `key`. A policy that
+    /// changes the window length therefore does not free the headroom of an
+    /// unresolved submission.
     ///
     /// # Errors
     ///
-    /// - [`StateStoreError::LockPoisoned`]: the mutex was poisoned by a
-    ///   previous panic.
-    /// - [`StateStoreError::ClockSkewExceeded`]: a pending entry is more than 30
-    ///   seconds in the future relative to `now_ms`.
-    /// - [`StateStoreError::SumOverflow`]: the checked sum of a bucket's
-    ///   amounts, including the retained fallback totals, overflows.
+    /// - [`StateStoreError::LockPoisoned`]: a thread panicked while it held the
+    ///   lock.
+    /// - [`StateStoreError::ClockSkewExceeded`]: a pending or exposure entry of
+    ///   the bucket, under any window length, is more than 30 seconds later
+    ///   than `now_ms`.
+    /// - [`StateStoreError::SumOverflow`] and
+    ///   [`StateStoreError::CountOverflow`]: the sum or the count does not fit.
     /// - [`StateStoreError::NegativeAmount`]: an `unlisted:` bucket holds a
-    ///   negative contributor.
-    /// - [`StateStoreError::CountOverflow`]: the checked call count overflows `u32`.
-    /// - [`StateStoreError::HorizonOverflow`]: converting the window duration or
-    ///   computing an exposure horizon overflows `u64` milliseconds.
+    ///   negative amount.
+    /// - [`StateStoreError::HorizonOverflow`]: the window or the horizon of an
+    ///   exposure entry does not fit `u64` milliseconds.
     ///
     /// # Examples
     ///
@@ -701,15 +564,12 @@ impl PolicyStateStore {
     /// use stellar_agent_core::policy::v1::criteria::state_store::{PolicyStateStore, StateKey};
     ///
     /// let store = PolicyStateStore::new();
-    /// let key = StateKey::new("alice", 2, "native", 3_600);
-    ///
-    /// // Seed one entry inside the window.
+    /// let key = StateKey::new("alice", 1, "native", 3_600);
     /// store.append(&key, 500_000, 100).unwrap();
     ///
-    /// // Query one second later; the entry is within the 1-hour window.
-    /// let (sum, count) = store.query_window(&key, 501_000).unwrap();
-    /// assert_eq!(sum, 100);
-    /// assert_eq!(count, 1);
+    /// assert_eq!(store.query_window(&key, 501_000).unwrap(), (100, 1));
+    /// // One hour and one millisecond later the entry has left the window.
+    /// assert_eq!(store.query_window(&key, 500_000 + 3_600_001).unwrap(), (0, 0));
     /// ```
     pub fn query_window(
         &self,
@@ -740,7 +600,6 @@ impl PolicyStateStore {
                     .map(|exposure| exposure.reservation_id.clone())
             })
             .collect();
-        // Every bucket checks its sum; unlisted buckets also reject negative amounts.
         let reject_negative = key.bucket.starts_with("unlisted:");
         let add = |total: i128, amount: i128| {
             if reject_negative && amount < 0 {
@@ -810,28 +669,12 @@ impl PolicyStateStore {
         Ok((sum, count))
     }
 
-    /// Appends an entry to the store for the given key.
-    ///
-    /// This method is called by the dispatch site after a successful commit to
-    /// record the transaction amount or a single call-count token (pass `1`
-    /// for rate-limit accounting).
+    /// Appends a confirmed entry: an amount in stroops, or `1` for a call.
     ///
     /// # Errors
     ///
-    /// Returns [`StateStoreError::LockPoisoned`] if the mutex is poisoned.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::state_store::{PolicyStateStore, StateKey};
-    ///
-    /// let store = PolicyStateStore::new();
-    /// let key = StateKey::new("alice", 2, "native", 3_600);
-    /// store.append(&key, 1_000_000, 500_000_000).unwrap();
-    /// let (sum, count) = store.query_window(&key, 1_001_000).unwrap();
-    /// assert_eq!(sum, 500_000_000);
-    /// assert_eq!(count, 1);
-    /// ```
+    /// Returns [`StateStoreError::LockPoisoned`] when a thread panicked while
+    /// it held the lock.
     pub fn append(
         &self,
         key: &StateKey,
@@ -844,7 +687,9 @@ impl PolicyStateStore {
     /// Appends an unresolved debit that counts regardless of its age.
     ///
     /// # Errors
-    /// Returns [`StateStoreError::LockPoisoned`] if the mutex is poisoned.
+    ///
+    /// Returns [`StateStoreError::LockPoisoned`] when a thread panicked while
+    /// it held the lock.
     pub fn append_pending(
         &self,
         key: &StateKey,
@@ -854,13 +699,22 @@ impl PolicyStateStore {
         self.append_entry(key, timestamp_ms, amount_or_count, true)
     }
 
-    /// Appends conservative exposure with a separate accounting horizon.
+    /// Appends the debit of a submission or an authorization whose outcome is
+    /// unknown.
     ///
-    /// Missing accounting time means indefinite exposure. A changed window cannot
-    /// shorten the admitted horizon; future execution bounds are not clock skew.
+    /// [`exposure_is_live`] decides how long it counts. `accounting_until_ms`
+    /// covers the window under which the debit was admitted, so a policy with a
+    /// shorter window does not end the count earlier. `accounting_at_ms` can be
+    /// a future execution bound. That is not clock skew, because the clock
+    /// check reads only `timestamp_ms`.
+    ///
+    /// `reservation_id` ties together the entries of one debit under several
+    /// window lengths, so [`Self::query_window`] counts them once.
     ///
     /// # Errors
-    /// Returns [`StateStoreError::LockPoisoned`] if the mutex is poisoned.
+    ///
+    /// Returns [`StateStoreError::LockPoisoned`] when a thread panicked while
+    /// it held the lock.
     pub fn append_exposure(
         &self,
         key: &StateKey,
@@ -890,13 +744,13 @@ impl PolicyStateStore {
         Ok(())
     }
 
-    /// Appends a confirmed total-budget entry that counts against `epoch`.
-    ///
-    /// The entry never ages out: [`Self::query_epoch`] counts it regardless of
-    /// time, and retention keeps it.
+    /// Appends a confirmed total-budget entry that counts against `epoch` and
+    /// never ages out.
     ///
     /// # Errors
-    /// Returns [`StateStoreError::LockPoisoned`] if the mutex is poisoned.
+    ///
+    /// Returns [`StateStoreError::LockPoisoned`] when a thread panicked while
+    /// it held the lock.
     ///
     /// # Examples
     ///
@@ -932,19 +786,15 @@ impl PolicyStateStore {
         Ok(())
     }
 
-    /// Returns `(sum_of_amounts, count_of_entries)` of the entries under
-    /// exactly `key` that carry `epoch`, pending or confirmed, regardless of
-    /// their age.
-    ///
-    /// Entries of another epoch, entries without an epoch, and entries under
-    /// any other key never count. The allocation follows the signed body
-    /// digest: another digest starts at zero, and the same digest keeps its
-    /// charge. Assigning a new sequence changes the body digest.
+    /// Returns the sum and the number of the entries under exactly `key` that
+    /// carry `epoch`, regardless of their age.
     ///
     /// # Errors
-    /// Returns [`StateStoreError::LockPoisoned`] if the mutex is poisoned,
-    /// [`StateStoreError::SumOverflow`] when the epoch's amounts overflow, and
-    /// [`StateStoreError::CountOverflow`] when the call count overflows `u32`.
+    ///
+    /// Returns [`StateStoreError::LockPoisoned`] when a thread panicked while
+    /// it held the lock. Returns [`StateStoreError::SumOverflow`] or
+    /// [`StateStoreError::CountOverflow`] when the sum or the count does not
+    /// fit.
     pub fn query_epoch(
         &self,
         key: &StateKey,
@@ -994,29 +844,16 @@ impl PolicyStateStore {
         Ok(())
     }
 
-    /// Removes every entry for every key, resetting the store to empty.
+    /// Removes every entry.
     ///
-    /// A process that evaluates its engine's own store clears it before it
-    /// loads the persisted window again. A load on top would keep entries that
-    /// another process has superseded on disk.
+    /// A process that loads the durable window again into the same store must
+    /// clear it first. Otherwise the store keeps entries that another process
+    /// has superseded on disk.
     ///
     /// # Errors
     ///
-    /// Returns [`StateStoreError::LockPoisoned`] if the mutex was poisoned by
-    /// a previous panic.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::state_store::{PolicyStateStore, StateKey};
-    ///
-    /// let store = PolicyStateStore::new();
-    /// let key = StateKey::new("alice", 1, "native", 3_600);
-    /// store.append(&key, 1_000, 500).unwrap();
-    /// store.clear().unwrap();
-    /// let (sum, count) = store.query_window(&key, 2_000).unwrap();
-    /// assert_eq!((sum, count), (0, 0));
-    /// ```
+    /// Returns [`StateStoreError::LockPoisoned`] when a thread panicked while
+    /// it held the lock.
     pub fn clear(&self) -> Result<(), StateStoreError> {
         let mut guard = self
             .inner
@@ -1034,10 +871,6 @@ impl Default for PolicyStateStore {
         Self::new()
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[path = "state_store_composition_tests.rs"]
@@ -1546,29 +1379,17 @@ pub fn set_policy_clock_error_for_test() -> PolicyClockErrorGuard {
 
 /// Samples the policy evaluation instant in Unix milliseconds.
 ///
-/// Every policy evaluation reads time exactly once, through this function or
-/// through an instant its caller supplies, and hands that one sample to every
+/// A caller samples once per evaluation and passes the instant to every
 /// criterion. A criterion never reads the clock itself, so one evaluation
 /// cannot observe two instants.
 ///
-/// Under `cfg(any(test, feature = "test-helpers"))`, checks
-/// `set_policy_clock_error_for_test` first, then `set_query_time_for_test`
-/// on the calling thread, and then the `STELLAR_AGENT_TEST_POLICY_NOW_MS`
-/// environment variable (parsed as `u64`).
+/// A build with the test helpers first consults the test overrides of this
+/// module, then the variable `STELLAR_AGENT_TEST_POLICY_NOW_MS`.
 ///
 /// # Errors
 ///
-/// Returns [`WalletLifecycleError::ClockError`] when the system clock is
-/// before the Unix epoch or its millisecond count overflows `u64`.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::policy_now_ms;
-///
-/// let now = policy_now_ms().expect("system clock should be valid");
-/// assert!(now > 0);
-/// ```
+/// Returns [`WalletLifecycleError::ClockError`] when the system clock is before
+/// the Unix epoch or its milliseconds do not fit `u64`.
 pub fn policy_now_ms() -> Result<u64, WalletLifecycleError> {
     #[cfg(any(test, feature = "test-helpers"))]
     {

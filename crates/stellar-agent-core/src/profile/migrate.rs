@@ -1,36 +1,6 @@
-//! Profile-config schema migration.
+//! Migration of a version 1 profile file to schema version 2.
 //!
-//! The migration mechanism is invoked by `stellar-agent profile migrate <name>`.
-//! It reads the profile at version N, applies the chain of migration functions to
-//! reach the current supported version, then writes back atomically (temp-file +
-//! rename).
-//!
-//! # Atomicity contract
-//!
-//! The file is written as every save of a profile is; see
-//! [`crate::profile::loader::save`] for the guarantee and its limit on
-//! networked filesystems and Windows. A refused migration leaves the original
-//! file in place, because the rename comes after the migration function
-//! completes. After a failed save the file can be the old or the new one: the
-//! flush of the directory follows the rename.
-//!
-//! # Unknown keys
-//!
-//! A version 1 file that holds a key version 1 does not have is refused, because
-//! the migration would drop the key. The refusal comes before anything is
-//! written and shows no key from the file.
-//!
-//! # Concurrent commands
-//!
-//! [`migrate`] holds the profile lock from the read of the file to its write,
-//! so it cannot overwrite an edit of another wallet command. A program that
-//! does not take the lock, such as an editor, is not held back.
-//!
-//! # Supported migrations
-//!
-//! | From → To | Function |
-//! |-----------|----------|
-//! | v1 → v2   | `migrate_v1_to_v2` |
+//! The loader refuses version 1, so the operator migrates such a file once.
 
 use std::path::{Path, PathBuf};
 
@@ -40,20 +10,9 @@ use super::loader::{
 use super::protections::{PROTECTED_SCHEMA_VERSION, STANDARD_SCHEMA_VERSION};
 use super::schema::{KeyringEntryRef, PolicyConfig, PolicyEngineKind, Profile};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal: v1-only partial loader used exclusively by migrate_v1_to_v2.
-//
-// The main loader accepts only schema versions 2 and 3.  To migrate a v1
-// profile we need a loader that accepts version 1 without requiring the
-// v2-specific fields.  This partial struct and the associated figment
-// extraction are intentionally private to this module.
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// The schema version this module migrates from.
 const V1_SCHEMA_VERSION: u32 = 1;
 
-/// The top-level keys of a version 1 file: `version` and the fields of
-/// [`PartialV1Profile`].
 const V1_KEYS: [&str; 8] = [
     "version",
     "chain_id",
@@ -65,25 +24,22 @@ const V1_KEYS: [&str; 8] = [
     "mcp_disabled",
 ];
 
-/// The table of a version 1 file that names the signer entry.
 const V1_SIGNER_TABLE: &str = "mcp_signer_default";
 
-/// The table of a version 1 file that names the nonce key entry.
 const V1_NONCE_TABLE: &str = "mcp_nonce_key_alias";
 
-/// The keys of [`V1_SIGNER_TABLE`] and [`V1_NONCE_TABLE`]: the fields of
-/// [`KeyringEntryRef`].
+/// The fields of [`KeyringEntryRef`].
 const V1_ENTRY_KEYS: [&str; 2] = ["service", "account"];
 
-/// The fields of a version 1 file. [`V1_KEYS`] names them all.
+/// The fields a migration keeps. [`V1_KEYS`] must name each of them, because a
+/// file with any other key is refused.
 #[derive(serde::Deserialize)]
 struct PartialV1Profile {
     chain_id: super::caip2::Caip2,
     rpc_url: Option<String>,
     mcp_signer_default: KeyringEntryRef,
     mcp_nonce_key_alias: KeyringEntryRef,
-    /// `usd_threshold` is the v1 wire key name; it maps onto the v2
-    /// `Profile::cross_check_threshold_stroops` field during migration.
+    /// Holds stroops despite its name.
     #[serde(default)]
     usd_threshold: u64,
     audit_log_path: Option<std::path::PathBuf>,
@@ -91,15 +47,6 @@ struct PartialV1Profile {
     mcp_disabled: bool,
 }
 
-/// Extracts a v1 profile from the profile body, bypassing the loader version
-/// check.
-///
-/// This is the ONLY call site that should accept version `1`; the production
-/// loader accepts only versions `2` and `3`.
-///
-/// # Errors
-///
-/// Returns [`ProfileLoadError`] on figment extraction failure.
 fn load_v1(body: &str) -> Result<PartialV1Profile, ProfileLoadError> {
     use figment::{
         Figment,
@@ -112,51 +59,46 @@ fn load_v1(body: &str) -> Result<PartialV1Profile, ProfileLoadError> {
         .map_err(super::loader::extraction_error)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public types
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Errors produced during profile migration.
+/// Why [`migrate`] did not migrate a profile.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum MigrateError {
     /// The profile could not be loaded, or the migrated profile breaks a load
     /// rule.
     ///
-    /// The outer message adds no profile name, though the formatted `source`
-    /// still includes the supplied profile name for
-    /// [`ProfileLoadError::MainnetRpcUrlRequired`] and
+    /// The message holds the profile name when `source` is
+    /// [`ProfileLoadError::MainnetRpcUrlRequired`] or
     /// [`ProfileLoadError::InvalidEndpointUrl`].
     #[error("migration failed to load the profile: {source}")]
     Load {
-        /// The underlying load error (boxed to keep the enum variant small).
+        /// The load error, boxed to keep the enum small.
         #[source]
         source: Box<ProfileLoadError>,
     },
 
-    /// Another command holds the profile lock, or the profile could not be
-    /// saved after migration.
+    /// Another command holds the profile lock, or the migrated profile could not
+    /// be saved.
+    ///
+    /// The message can hold the full path of a temporary file, so redact it before
+    /// an agent sees it.
     #[error("migration failed to save the profile: {source}")]
     Save {
-        /// The underlying save error.
+        /// The save error.
         #[source]
         source: ProfileSaveError,
     },
 
-    /// The profile file's `version` is neither already supported (`2` or `3`)
-    /// nor a version with a migration path (`1`).
+    /// The file's `version` is not 1, 2 or 3.
     ///
-    /// Returned directly after reading the file's `version` field when no
-    /// migration step matches it (for example, version `0` or version `4`).
-    /// The text never states the version found in the file.
+    /// The message never shows the version found in the file.
     #[error(
         "this wallet reads profile versions {STANDARD_SCHEMA_VERSION} and \
          {PROTECTED_SCHEMA_VERSION} and migrates version {V1_SCHEMA_VERSION}"
     )]
     UnknownVersion,
 
-    /// A version 1 file holds keys that version 1 does not have. Nothing is
-    /// written.
+    /// A version 1 file holds keys that version 1 does not have, which the
+    /// migration would drop. Nothing is written.
     ///
     /// The text shows no unknown key and no value: a misplaced key can be
     /// secret text.
@@ -176,65 +118,59 @@ pub enum MigrateError {
     },
 }
 
-/// Result of a migration attempt.
+/// What [`migrate`] did.
 ///
-/// Callers match every variant without a wildcard arm, so a new outcome fails
-/// their build instead of being reported as another one.
+/// The enum is exhaustive, so that a new outcome fails the build of callers that
+/// match exhaustively.
 #[derive(Debug)]
 pub enum MigrateOutcome {
-    /// The profile is already at a supported schema version (2 or 3); the file
-    /// was not touched.
+    /// The file already has a supported version and was not touched.
     NoOp {
-        /// The profile's current schema version (`2` or `3`).
+        /// The version of the file, 2 or 3.
         version: u32,
     },
-    /// The profile was migrated from `from_version` to `to_version`.
+    /// The file was replaced by its migrated form.
     Migrated {
-        /// The schema version before migration.
+        /// The version before the migration.
         from_version: u32,
-        /// The schema version after migration.
+        /// The version after the migration.
         to_version: u32,
-        /// The path to the migrated profile file.
+        /// The path of the profile file.
         path: PathBuf,
     },
 }
 
-/// Target schema version for v1 profile migration.
 const CURRENT_VERSION: u32 = STANDARD_SCHEMA_VERSION;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public API
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Migrates a v1 profile in the given directory to schema version 2.
+/// Migrates the version 1 profile `name` in `profile_dir` to version 2.
 ///
-/// If the profile is already at schema version 2 or 3, returns
-/// [`MigrateOutcome::NoOp`] without touching the file.
+/// The migrated profile keeps the chain, endpoint, signer and nonce references,
+/// cross-check threshold, audit log path and `mcp_disabled`. The comments of the
+/// file are lost.
 ///
-/// On success, the original file is atomically replaced with the migrated
-/// content (temp-file + rename).  Every refusal before the save leaves the
-/// original file in place.  A failed save can come after the replacement,
-/// when the flush of the directory fails.
+/// The profile lock is held from the read to the write, so no edit of another
+/// wallet command is overwritten. A program that does not take the lock, such as
+/// an editor, is not held back.
 ///
 /// # Errors
 ///
-/// - [`MigrateError::Load`] if the profile file does not exist
-///   ([`ProfileLoadError::NotFound`]), cannot be read, is being deleted, names no `rpc_url` on
-///   mainnet ([`ProfileLoadError::MainnetRpcUrlRequired`]), or carries an
-///   endpoint URL that breaks
-///   [`check_endpoint_url`](super::schema::check_endpoint_url)
-///   ([`ProfileLoadError::InvalidEndpointUrl`]).  Nothing is written, and the
-///   file stays as it was.
-/// - [`MigrateError::Save`]: another command holds the profile lock
-///   ([`ProfileSaveError::Busy`]), or the migrated profile could not be saved.
+/// - [`MigrateError::Load`]: the name is invalid, a deletion record exists, or the
+///   file is missing, unreadable or malformed. For a version 1 file also: a
+///   mainnet file names no `rpc_url`, or an endpoint breaks
+///   [`check_endpoint_url`](super::schema::check_endpoint_url).
 /// - [`MigrateError::UnknownKeys`]: a version 1 file holds a key that version 1
 ///   does not have.
-/// - [`MigrateError::UnknownVersion`]: no migration path exists from the
-///   profile's current version (can only happen when the profile is at a
-///   version the wallet does not know how to migrate from).
+/// - [`MigrateError::UnknownVersion`]: the file has a version other than 1, 2
+///   and 3.
+/// - [`MigrateError::Save`]: another command holds the profile lock
+///   ([`ProfileSaveError::Busy`]), or the migrated profile cannot be saved.
+///
+/// The file stays as it was, except when the save fails after the new file took
+/// its place, because the flush of the directory follows the rename. A crash can
+/// then still bring the old file back.
 pub fn migrate(name: &str, profile_dir: &Path) -> Result<MigrateOutcome, MigrateError> {
-    // The file is read once; the version peek and the v1 extraction both
-    // work on this body, so they cannot observe two different files.
+    // One read serves the version check and the extraction, so the two cannot
+    // see different files.
     let (_lock, _, body) = lock_stored_profile(name, profile_dir).map_err(|error| match error {
         ProfileSaveError::Load(source) | ProfileSaveError::DeletionPending(source) => {
             load_refusal(source)
@@ -245,7 +181,6 @@ pub fn migrate(name: &str, profile_dir: &Path) -> Result<MigrateOutcome, Migrate
         source => MigrateError::Save { source },
     })?;
 
-    // Peek at the version field without requiring v2-specific fields.
     let raw_version = peek_version(&body)?;
 
     if matches!(
@@ -271,19 +206,12 @@ pub fn migrate(name: &str, profile_dir: &Path) -> Result<MigrateOutcome, Migrate
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Internal helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Wraps a load refusal as [`MigrateError::Load`].
 fn load_refusal(source: ProfileLoadError) -> MigrateError {
     MigrateError::Load {
         source: Box::new(source),
     }
 }
 
-/// Reads only the `version` field from the profile body without requiring
-/// any other fields to be present.
 fn peek_version(body: &str) -> Result<u32, MigrateError> {
     use figment::{
         Figment,
@@ -302,8 +230,6 @@ fn peek_version(body: &str) -> Result<u32, MigrateError> {
         .map_err(|e| load_refusal(super::loader::extraction_error(e)))
 }
 
-/// Applies the chain of migration functions from `from_version` to
-/// [`CURRENT_VERSION`], taking the v1 fields from the profile `body`.
 fn apply_migrations(name: &str, body: &str, from_version: u32) -> Result<Profile, MigrateError> {
     match from_version {
         V1_SCHEMA_VERSION => {
@@ -315,11 +241,9 @@ fn apply_migrations(name: &str, body: &str, from_version: u32) -> Result<Profile
     }
 }
 
-/// Refuses the first table of a version 1 `body` that holds keys version 1 does
-/// not have, the top level first.
+/// Refuses a version 1 `body` with a key that the migration would drop.
 ///
-/// A missing keyring table, or a value in its place that is no table, passes:
-/// [`load_v1`] names it.
+/// A keyring table that is missing or is no table passes: [`load_v1`] names it.
 fn refuse_unknown_v1_keys(body: &str) -> Result<(), MigrateError> {
     use figment::{
         Figment,
@@ -355,50 +279,15 @@ fn refuse_unknown_v1_keys(body: &str) -> Result<(), MigrateError> {
     Ok(())
 }
 
-/// Migrates a v1 profile to v2.
+/// Builds the version 2 profile; the endpoint checks here run before the save,
+/// because the loader would refuse the saved file.
 ///
-/// All v1 fields are preserved unchanged.  The lazy-mint v2 fields are
-/// populated with default-derived keyring entry references and unset values.
-/// `classic_fee_per_op_stroops` and `classic_max_fee_per_op_stroops` are
-/// initialized to `None` so migrated profiles keep using the protocol default
-/// per-operation classic fee with no cap. No key material is created here;
-/// actual key material is created by the rotate-key CLI commands.
-///
-/// # Lazy-mint semantics
-///
-/// | New field | Default value | Key minted by |
-/// |-----------|---------------|---------------|
-/// | `audit_log_hash_chain_key_id` | `stellar-agent-audit-<name>/default` | `rotate-audit-key` |
-/// | `policy_owner_key_id` | `stellar-agent-owner-<name>/default` | `enroll-owner-key` |
-/// | `attestation_key_id` | `stellar-agent-attestation-<name>/default` | `rotate-attestation-key` |
-/// | `counterparty_cache_key_id` | `stellar-agent-counterparty-<name>/default` | `rotate-counterparty-key` |
-/// | `policy_window_state_key_id` | `stellar-agent-policy-window-<name>/default` | lazy-mint on first store write, or `rotate-policy-state-key` |
-/// | `oracle_provider_url` | `None` | operator action |
-/// | `policy.engine` | `Noop` | operator action |
-/// | `classic_fee_per_op_stroops` | `None` | operator action |
-/// | `classic_max_fee_per_op_stroops` | `None` | operator action |
-///
-/// # Endpoint
-///
-/// An explicit v1 `rpc_url` is carried verbatim; a testnet file without one
-/// receives the testnet default.  Mainnet has no default, so a mainnet file
-/// without `rpc_url` refuses with [`ProfileLoadError::MainnetRpcUrlRequired`].
-/// The migrated profile must pass [`Profile::validate_endpoint_urls`]; a URL
-/// that breaks the endpoint rule refuses with
-/// [`ProfileLoadError::InvalidEndpointUrl`].  Both refusals happen before
-/// anything is written.
-///
-/// # Idempotency
-///
-/// The public [`migrate`] function guards on schema versions 2 and 3 before
-/// calling into [`apply_migrations`], so re-running on a v2 or v3 profile
-/// returns `MigrateOutcome::NoOp` without ever reaching this function.
-///
+/// The new key references name the default entries of the profile. No key is
+/// created here: the operator enrolls the owner key and creates the audit and
+/// attestation keys.
 fn migrate_v1_to_v2(profile_name: &str, v1: PartialV1Profile) -> Result<Profile, MigrateError> {
     use super::schema::default_audit_log_path_for;
 
-    // Unset v1 audit_log_path migrates to the PER-PROFILE v2 location the
-    // field's contract documents; an explicit v1 value is carried verbatim.
     let audit_log_path = v1
         .audit_log_path
         .unwrap_or_else(|| default_audit_log_path_for(profile_name));
@@ -431,7 +320,6 @@ fn migrate_v1_to_v2(profile_name: &str, v1: PartialV1Profile) -> Result<Profile,
         submit_timeout_seconds: None,
         audit_log_path,
         mcp_disabled: v1.mcp_disabled,
-        // ── Lazy-mint defaults for new v2 fields ─────────────────────────────
         audit_log_hash_chain_key_id: KeyringEntryRef::default_audit_key(profile_name),
         policy_owner_key_id: KeyringEntryRef::default_owner_key(profile_name),
         attestation_key_id: KeyringEntryRef::default_attestation_key(profile_name),
@@ -439,6 +327,8 @@ fn migrate_v1_to_v2(profile_name: &str, v1: PartialV1Profile) -> Result<Profile,
         policy_window_state_key_id: KeyringEntryRef::default_policy_window_state_key(profile_name),
         oracle_provider_url: None,
         providers: None,
+        // The V1 engine needs an owner key and a signed policy, which a
+        // version 1 profile does not have.
         policy: PolicyConfig {
             engine: PolicyEngineKind::Noop,
         },
@@ -446,13 +336,10 @@ fn migrate_v1_to_v2(profile_name: &str, v1: PartialV1Profile) -> Result<Profile,
         smart_account_max_context_rule_scan_id: None,
         session_rule_max_horizon_ledgers: None,
         secondary_rpc_url: None,
-        // Pool not yet initialized in v1→v2 migrations.
         pool_master_key_id: None,
         pool_config: None,
         pool_initialization: None,
-        // Remote approval is off by default for migrated profiles.
         remote_approval: None,
-        // Served pages stay neutral for migrated profiles.
         served_pages: None,
     };
 
@@ -464,10 +351,6 @@ fn migrate_v1_to_v2(profile_name: &str, v1: PartialV1Profile) -> Result<Profile,
     })?;
     Ok(profile)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -1,42 +1,33 @@
-//! Sidecar advisory-lock substrate for the audit-log writer.
-//!
-//! Mirrors `stellar_agent_network::policy_state::lock::WindowStoreLock` and
-//! `stellar_agent_network::counterparty::lock::CacheLock`: an exclusive
-//! `File::try_lock` held on a small sidecar file next to the resource it
-//! protects, rather than on the resource itself.
+//! The advisory locks of the audit log: the writer, drain and outbox carriers.
 //!
 //! # Why the log file itself is never locked
 //!
-//! `File::try_lock()` maps to `LockFileEx` on Windows, whose exclusivity is
-//! enforced against ALL I/O issued through any OTHER handle to the SAME file,
-//! including reads and a second handle opened by the SAME
-//! process. POSIX advisory locks (OFD/flock) never restrict I/O through a
-//! different descriptor, only other lock requests. Sidecar locking preserves
-//! cross-process single-writer exclusivity without locking the data file
-//! readers open.
+//! On Windows, `File::try_lock` maps to `LockFileEx`. That lock blocks reads
+//! and writes through every other handle to the file, even in the same process.
+//! The lock therefore sits on a sidecar file, so readers can open the log while
+//! a writer lives. POSIX advisory locks stop other lock requests only.
 //!
 //! # Lifetime across rotation
 //!
-//! The sidecar lock's path is derived from the active log path's stem (see
-//! `lock_sidecar_path`) and never changes when the
-//! active file is renamed to a rotated archive. [`AuditWriterLock`] is
-//! acquired once in `AuditWriter::open` and held for the writer's entire
-//! lifetime, including across every rotation: rotation never releases or
-//! re-acquires it. This is what guarantees the archive rename in
-//! `AuditWriter::rotate` is safe against a concurrent second writer: no other
-//! process can ever hold the writer role while the current one is rotating.
+//! The writer sidecar keeps its path when the log is renamed to an archive. A
+//! writer takes it once at open and holds it until it drops, across every
+//! rotation. No second writer that takes the same sidecar file can therefore
+//! open the log while a rotation renames it.
 //!
 //! # Carrier identity
 //!
-//! A keyed log has three carriers: the writer sidecar `<log>.lock`, the drain
-//! lock `<log>.drain.lock` and the outbox lock `<log>.outbox.lock`. The
-//! protected audit state records the file identity of each in a
-//! [`CarrierRecord`]. [`AuditWriterLock::acquire_bound`] opens a carrier,
-//! locks that handle, and only then reads the record and compares the
-//! identity of the locked handle with it. The identity comes from the handle,
-//! never from the path, so a lock file renamed or replaced after the record
-//! was written refuses with `audit.carrier_replaced` instead of admitting a
-//! second holder of the same role.
+//! A log opened with an anchor store has three carriers: `<log>.lock`,
+//! `<log>.drain.lock` and `<log>.outbox.lock`. An enrollment or a binding stores
+//! the file identity of each in the [`CarrierRecord`] of the protected audit
+//! state.
+//!
+//! A lock on a path excludes nobody once that path names another file. A bound
+//! acquisition therefore locks the file first, then reads the record and
+//! compares the identity of the locked handle with it. Another file at the path
+//! refuses instead of admitting a second holder of the role.
+//!
+//! A writer without an anchor store has no record to compare with. It takes the
+//! file it finds at the sidecar path.
 
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
@@ -48,14 +39,14 @@ use super::writer::WriterError;
 use crate::file_lock::{FileIdentity, HeldFileLock};
 use crate::regular_file::FileAccess;
 
-/// The protected coordination role of a lock file.
+/// The coordination role of a carrier, as the refusals name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Carrier {
-    /// The writer role.
+    /// The writer role: `<log>.lock`.
     Writer,
-    /// The drain role.
+    /// The drain role: `<log>.drain.lock`.
     Drain,
-    /// The outbox role.
+    /// The outbox role: `<log>.outbox.lock`.
     Outbox,
 }
 
@@ -71,12 +62,12 @@ impl std::fmt::Display for Carrier {
 
 /// A held carrier whose identity matched the protected record under the lock.
 ///
-/// Cooperating holders of the recorded carriers keep the record stable.
-/// Carrier replacement requires generation rechecks before using the data.
-/// Enrollment and binding store carrier identities while holding all three
-/// carriers. Acknowledgement holds all three while updating only the retired
-/// watch. The guard keeps the generation that record named, so the holder
-/// reads and writes the outbox commitment of that generation only.
+/// Every command that changes the [`CarrierRecord`] holds all three carriers.
+/// The record is therefore stable while a recorded carrier is held. A carrier
+/// file replaced on disk breaks that exclusion, so a holder calls
+/// [`check_generation`](Self::check_generation) before it relies on outbox
+/// data. The guard names one generation, and its holder uses the outbox state
+/// of that generation only.
 #[derive(Debug)]
 pub(crate) struct BoundCarrierLock {
     lock: AuditWriterLock,
@@ -84,7 +75,6 @@ pub(crate) struct BoundCarrierLock {
 }
 
 impl BoundCarrierLock {
-    /// The outbox generation the record named when the lock was taken.
     #[must_use]
     pub(super) fn generation(&self) -> u64 {
         self.generation
@@ -92,9 +82,9 @@ impl BoundCarrierLock {
 
     /// Checks that the record still names the generation of this guard.
     ///
-    /// A binding can retire the generation between the acquisition and the
-    /// open of the outbox data file. A holder calls this after it opens the
-    /// data file: a matching generation then fixes which file the handle holds.
+    /// A binding can retire the generation between the acquisition and the open
+    /// of the outbox file. A holder calls this after it opens that file: a
+    /// matching generation then fixes which file the handle holds.
     ///
     /// # Errors
     ///
@@ -115,54 +105,48 @@ impl BoundCarrierLock {
         Ok(())
     }
 
-    /// Releases the identity check and keeps the held lock.
     pub(super) fn into_lock(self) -> AuditWriterLock {
         self.lock
     }
 
-    /// A carrier whose identity the caller just recorded under the record of
-    /// `generation` while holding `lock`.
+    /// Wraps `lock` without a check.
+    ///
+    /// The caller must have stored the identity of `lock` in the record of
+    /// `generation` while it held `lock`.
     pub(super) fn enrolled(lock: AuditWriterLock, generation: u64) -> Self {
         Self { lock, generation }
     }
 }
 
-/// An exclusive advisory lock over an audit carrier's sidecar file:
-/// writer, drain, or outbox.
-///
-/// Acquired via [`AuditWriterLock::acquire`]; explicitly unlocked when the guard drops.
+/// An exclusive advisory lock on a carrier file, released when the guard drops.
 #[derive(Debug)]
 pub(super) struct AuditWriterLock {
-    /// The locked handle. Its identity is read for the carrier record, and
-    /// the guard releases the lock on drop.
     file: HeldFileLock,
 }
 
 impl AuditWriterLock {
-    /// Acquires the exclusive advisory lock for the given lock-file path.
+    /// Creates the lock file when it is missing and locks it without waiting. The
+    /// file is not compared with the [`CarrierRecord`].
     ///
-    /// Opens (or creates) the file at `path` with mode `0o600`, then calls
-    /// `File::try_lock()`. If another holder already owns the lock,
-    /// `try_lock` returns `WouldBlock`, mapped to [`WriterError::FileLocked`].
-    /// The content of the file is irrelevant and stays as it is.
+    /// The file stays when the lock is refused. A file created on Unix gets
+    /// mode `0o600`. An existing file keeps its mode and its content.
     ///
-    /// A link at the path is never followed and a FIFO never waited for: a link
-    /// would let two paths name one lock, or create a file elsewhere.
+    /// A link at the path is refused, and a FIFO never makes the call wait. A
+    /// link would let two paths name one lock, or create a file elsewhere.
     ///
     /// On Windows a held carrier cannot be renamed or deleted (see
     /// [`FileAccess::Lock`]).
     ///
     /// # Errors
     ///
-    /// - [`WriterError::FileLocked`]: another process or task holds the
-    ///   exclusive lock.
-    /// - [`WriterError::Io`]: the lock file could not be created, opened, or
-    ///   locked for a reason other than contention. The kind is `InvalidInput`
-    ///   when something other than a regular file stands at the path.
+    /// - [`WriterError::FileLocked`] when another handle holds the lock, in
+    ///   this process or another.
+    /// - [`WriterError::Io`] when the file cannot be opened or locked for
+    ///   another reason. The kind is `InvalidInput` when the path names
+    ///   something other than a regular file.
     pub(super) fn acquire(path: &Path) -> Result<Self, WriterError> {
         let file = open_regular_file_io(path, FileAccess::Lock)?;
 
-        // acquire_bound checks the carrier-record identity after taking this lock.
         let file = HeldFileLock::try_lock(file).map_err(|e| match e {
             std::fs::TryLockError::WouldBlock => WriterError::FileLocked,
             std::fs::TryLockError::Error(io_err) => WriterError::Io(io_err),
@@ -171,12 +155,12 @@ impl AuditWriterLock {
         Ok(Self { file })
     }
 
-    /// Identifies the locked handle.
+    /// Reads the file identity from the locked handle, never from the path.
     ///
     /// # Errors
     ///
     /// [`WriterError::CarrierIdentityUnavailable`] when the platform cannot
-    /// identify the file. The underlying error is logged at `warn`.
+    /// identify the file. The cause goes to the log at `warn`.
     pub(super) fn identity(&self) -> Result<FileIdentity, WriterError> {
         self.file.identity().map_err(|error| {
             tracing::warn!(%error, "audit carrier identity unavailable");
@@ -184,8 +168,11 @@ impl AuditWriterLock {
         })
     }
 
-    /// Syncs the lock file, so its creation is durable before its identity is
-    /// recorded.
+    /// Makes the lock file durable.
+    ///
+    /// An enrollment and a binding run this before they record the identity, and
+    /// then sync the directory. On Unix the record then names no file that a crash
+    /// can lose.
     ///
     /// # Errors
     ///
@@ -194,25 +181,20 @@ impl AuditWriterLock {
         Ok(self.file.sync_all()?)
     }
 
-    /// Locks a carrier and checks its identity under that lock.
+    /// Locks a carrier, then checks its identity under that lock.
     ///
-    /// Opens and try-locks the path first, then loads the record and compares
-    /// the identity of the locked handle with the record's identity for
-    /// `carrier`. An outbox acquisition also runs the retired watch.
+    /// The lock comes before the record is read. While the recorded files stay at
+    /// their paths, no binding can then change the record between the check and
+    /// the use. An outbox acquisition also runs [`check_retired`].
     ///
     /// # Errors
     ///
-    /// - [`WriterError::FileLocked`] and [`WriterError::Io`] as
-    ///   [`AuditWriterLock::acquire`] returns them.
+    /// - The errors of [`acquire`](Self::acquire) and
+    ///   [`check_identity`](Self::check_identity).
     /// - [`WriterError::CarriersUnbound`] when no record exists.
-    /// - [`WriterError::CarrierReplaced`] when the locked file is not the
-    ///   recorded one.
-    /// - [`WriterError::CarrierIdentityUnavailable`] when the platform cannot
-    ///   identify the locked file.
-    /// - [`WriterError::RetiredOutboxChanged`] when an outbox acquisition finds
-    ///   the retired generation's watched owner state or legacy commitment changed.
-    /// - [`WriterError::TipAnchorStore`] when the record or its watched state cannot
-    ///   be read.
+    /// - [`WriterError::RetiredOutboxChanged`] from an outbox acquisition.
+    /// - [`WriterError::TipAnchorStore`] when the record or the watched state
+    ///   cannot be read.
     pub(super) fn acquire_bound(
         path: &Path,
         carrier: Carrier,
@@ -221,12 +203,12 @@ impl AuditWriterLock {
         Self::acquire_checked(path, carrier, store, carrier == Carrier::Outbox)
     }
 
-    /// Locks the outbox carrier for a keyed queue append and checks its
-    /// identity under that lock, without the retired watch.
+    /// Locks the outbox carrier for a keyed queue append, without the retired
+    /// watch.
     ///
-    /// A keyed append stores no commitment and reads at most the one of its own
-    /// generation, so the retired watch belongs to the drain, which runs it on
-    /// every acquisition.
+    /// A keyed append stores no commitment of the queue and reads only the state
+    /// of its own generation, so it cannot act on a changed retired one. The
+    /// drain runs the watch.
     ///
     /// # Errors
     ///
@@ -284,24 +266,21 @@ impl AuditWriterLock {
     }
 }
 
-/// A retired generation whose owner-state watch or legacy v1 commitment
-/// differs from the value captured at retirement.
+/// A change to the store value of a retired generation since its retirement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RetiredChange {
-    /// The retired generation.
     generation: u64,
-    /// The current v1 keyring commitment (empty when absent), or the
-    /// owner-state watch `owner:sha256:<hex>:0`, including for absent owner state.
+    /// The current value in the form the record stores: the v1 commitment,
+    /// empty when absent, or the owner-state watch with a row count of zero.
     pub(super) observed: String,
     /// Rows the watched value counted at retirement.
     recorded_rows: u64,
-    /// Current v1 commitment count, or zero for an owner-state watch.
+    /// Rows the current v1 commitment counts. Zero for an owner-state watch.
     observed_rows: u64,
 }
 
 impl RetiredChange {
-    /// The change as a loss of queued rows: the rows counted at retirement
-    /// against the rows counted now.
+    /// The change as a loss of queued rows, for the acknowledgement row.
     pub(super) fn loss(&self) -> OutboxLoss {
         OutboxLoss {
             expected_rows: self.recorded_rows,
@@ -310,16 +289,18 @@ impl RetiredChange {
     }
 }
 
-/// Compares the retired generation's owner-state watch or legacy v1 commitment
-/// with its value captured at retirement.
+/// Compares the store value of the retired generation with the value captured
+/// at retirement.
 ///
-/// Detects changes to the watched store value. It does not read the retired
-/// data file; unreserved keyed queue writes need not change the watched value.
+/// A holder of the old carriers can still commit to the retired generation, and
+/// no writer drains those rows. Such a commit changes the value. A deleted or
+/// restored value looks the same. An unreserved keyed append changes no store
+/// value, so this check does not see it.
 ///
 /// # Errors
 ///
-/// [`WriterError::TipAnchorStore`] when the watched value cannot be read or
-/// its captured representation is invalid.
+/// [`WriterError::TipAnchorStore`] when a value cannot be read, or the captured
+/// value is malformed.
 pub(super) fn retired_changed(
     store: &dyn TipAnchorStore,
     record: &CarrierRecord,
@@ -377,7 +358,8 @@ pub(super) fn retired_changed(
     }))
 }
 
-/// Captures the raw retired owner value and the selected row count.
+/// Builds the retirement watch of an owner state: the hash of its raw store
+/// value and the rows the binding selected.
 pub(super) fn owner_watch(raw: &str, rows: u64) -> String {
     format_owner_watch(&crate::hex::encode(&Sha256::digest(raw.as_bytes())), rows)
 }
@@ -386,7 +368,7 @@ fn format_owner_watch(hash: &str, rows: u64) -> String {
     format!("owner:sha256:{hash}:{rows}")
 }
 
-/// Refuses when the record's retired generation changed after the binding.
+/// Refuses when the retired generation changed after its retirement.
 ///
 /// # Errors
 ///

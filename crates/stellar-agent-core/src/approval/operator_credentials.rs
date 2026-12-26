@@ -1,61 +1,44 @@
-//! Operator-approval credential store: WebAuthn passkeys authorized to
-//! consent to pending approvals from a device other than the wallet host.
+//! The passkeys that may answer pending approvals from another device.
 //!
-//! # Trust-role separation
+//! # Separate from signer passkeys
 //!
-//! This registry is deliberately distinct from the smart-account signer
-//! passkey registry (`stellar_agent_smart_account::managers::credentials`).
-//! A smart-account signer passkey authorizes on-chain transaction signing; an
-//! operator-approval credential only authorizes consenting to (approving or
-//! rejecting) a pending wallet-controlled approval over the remote-approval
-//! HTTP surface. The two registries never share a record type, a file, or a
-//! lookup path; conflating them would let enrolling a passkey for one
-//! purpose silently grant the other.
+//! A passkey in `stellar_agent_smart_account::managers::credentials` signs
+//! on-chain transactions. A credential in this store can only log in to the remote
+//! listener and approve or reject a pending approval. The two registries share no
+//! record type, file or lookup, so an enrollment for one purpose never grants the
+//! other.
 //!
-//! Enrollment in this store alone does not authorize anything: the profile's
-//! `allowed_credentials` allowlist
-//! (`crate::profile::schema::RemoteApprovalConfig::allowed_credentials`) is
-//! the authorization gate that
-//! `crate::approval::user_id::ApproverIdentity::is_authorized_for_entry`
-//! consults. This store supplies the public key (for assertion verification)
-//! and the sign counter (for cloned-authenticator detection); it does not
-//! itself decide who may attest.
+//! # Enrollment is not authorization
+//!
+//! On a standard profile, the profile's
+//! [`RemoteApprovalConfig::allowed_credentials`] list decides who may approve, see
+//! [`super::remote_authorization`]. This store adds the public key and the
+//! signature counter. A path that can only enroll a passkey therefore cannot give
+//! it authority.
 //!
 //! # Policy counter rows
 //!
-//! A credential the owner-signed mainnet policy lists is authorized by that
-//! signature alone. [`OperatorApprovalCredentialStore::check_policy_sign_count`]
-//! keeps its sign counter in a row whose [`OperatorApprovalCredential::source`]
-//! is [`OperatorCredentialSource::Policy`], created at the first verified
-//! assertion. Such a row grants no trust: [`OperatorApprovalCredentialStore::list`]
-//! and [`OperatorApprovalCredentialStore::find_by_credential_id`] skip it, and
-//! only the counter method reads it. Every other method acts on enrolled rows
-//! alone, so an enrolled row and a policy row of one credential ID are two
-//! independent records.
+//! On a protected profile, the owner-signed policy alone authorizes a credential.
+//! Its counter is kept here in a row with [`OperatorCredentialSource::Policy`].
+//! Such a row grants no trust, and only
+//! [`OperatorApprovalCredentialStore::check_policy_sign_count`] reads it. An
+//! enrolled row and a policy row of one credential ID are independent.
 //!
-//! # On-disk format
+//! # File and lock
 //!
-//! Stored as `<dir>/<profile>.toml` with mode `0o600` on Unix. Each write
-//! replaces the file atomically and syncs the file and its directory, so a
-//! crash never brings an earlier sign counter back. No private-key bytes are ever
-//! stored: only the public metadata produced by a WebAuthn registration
-//! ceremony.
+//! The store is `<dir>/<profile>.toml`, with mode `0o600` on Unix. It holds public
+//! data only.
 //!
-//! # Write serialization
+//! Each mutation holds an exclusive lock on the sidecar `<profile>.toml.lock` from
+//! the load to the end of the sync. The TOML file is replaced on each write, so it cannot
+//! be the lock target. Two concurrent writers therefore see each other's writes:
+//! no enrollment is lost, no removal is undone and no counter goes back.
 //!
-//! Every mutation ([`OperatorApprovalCredentialStore::enroll`],
-//! [`OperatorApprovalCredentialStore::update_sign_count`],
-//! [`OperatorApprovalCredentialStore::check_policy_sign_count`] and
-//! [`OperatorApprovalCredentialStore::remove`]) holds an exclusive advisory
-//! lock on the sidecar `<profile>.toml.lock` file. The lock covers the registry
-//! load through the sync of the replacement file and its directory. The sidecar stays at the same
-//! inode, so every writer locks that inode. The TOML file is replaced on each
-//! write and is never the lock target. Two concurrent writers therefore always see each other's
-//! successful writes: an enrollment is never lost, a removal is never
-//! undone, and a stored sign counter never decreases. A writer that cannot
-//! take the lock within a short bounded retry refuses with
-//! [`ApprovalError::WriterLocked`] and changes nothing. Reads take no lock:
-//! the rename makes every observed file a complete earlier or later version.
+//! A read takes no lock and sees a complete earlier or later file. Each write also
+//! syncs the file, and its directory on Unix, so a confirmed counter or removal
+//! survives a crash of the host.
+//!
+//! [`RemoteApprovalConfig::allowed_credentials`]: crate::profile::schema::RemoteApprovalConfig::allowed_credentials
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -76,143 +59,83 @@ use super::store::{LockHandle, lock_path};
 use crate::audit_log::outbox::create_private_dir;
 use crate::redact_first5_last5;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Default wait expressed as attempts, with a backoff between each pair.
+/// The default write-lock timeout is one backoff between each pair of attempts:
+/// 80 ms. A critical section is one small load, edit and rename.
 const WRITE_LOCK_ATTEMPTS: u32 = 5;
 
-/// Pause between two attempts at taking the write lock. With
-/// [`WRITE_LOCK_ATTEMPTS`] the default timeout is 80 ms; every critical section
-/// is one small TOML load, edit and durable write.
+/// The pause between two attempts at the write lock.
 const WRITE_LOCK_BACKOFF: Duration = Duration::from_millis(20);
 
-// ─────────────────────────────────────────────────────────────────────────────
-// OperatorApprovalCredential
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Metadata for one enrolled operator-approval passkey credential.
+/// One row of the store: an enrolled passkey or a policy counter.
 ///
-/// # Field stability policy
-///
-/// `credential_id_b64url`, `public_key_sec1_b64`, `rp_id`, `label`, and
-/// `registered_at_unix_ms` are always required for a non-corrupt registry
-/// entry. `sign_count` is additive (`#[serde(default)]`): absent in registry
-/// entries written before sign-counter tracking existed, treated as "counter
-/// unsupported or not yet observed" on load. `source` is additive too:
-/// absent means [`OperatorCredentialSource::Enrolled`], and an enrolled row
-/// is written without it, so every enrolled row keeps its bytes.
-///
-/// # Debug redaction
-///
-/// `Debug` is hand-implemented (not derived) to redact `credential_id_b64url`
-/// to first-5-last-5 form and omit `public_key_sec1_b64` entirely, matching
-/// the redaction discipline used by the smart-account signer passkey
-/// registry's `CredentialMetadata`.
+/// `Debug` shortens the credential ID and hides the public key.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OperatorApprovalCredential {
-    /// Base64url-encoded WebAuthn credential ID.
+    /// The WebAuthn credential ID in unpadded base64url.
     ///
-    /// 16–64 raw bytes → 22–86 base64url characters. This is the value
-    /// compared against a profile's `RemoteApprovalConfig::allowed_credentials`
-    /// allowlist and against the credential ID an
-    /// `ApproverIdentity::PasskeyCredential` carries.
+    /// An enrolled ID has 16 to 64 raw bytes. The profile's allowlist and
+    /// [`super::ApproverIdentity::PasskeyCredential`] name a credential by this
+    /// text.
     pub credential_id_b64url: String,
 
-    /// Base64url-no-pad encoded uncompressed SEC1 P-256 public key
-    /// (`0x04 || X (32 bytes) || Y (32 bytes)`): exactly 65 raw bytes, 87
-    /// base64url characters. Required for WebAuthn assertion verification.
+    /// The uncompressed SEC1 P-256 public key, `0x04 || X || Y`, in unpadded
+    /// base64url.
     pub public_key_sec1_b64: String,
 
-    /// WebAuthn Relying Party ID this credential was registered against.
+    /// The relying-party ID that the passkey was created for.
     ///
-    /// Must equal the profile's `RemoteApprovalConfig::rp_id` for an
-    /// assertion using this credential to verify; a credential registered
-    /// under one RP-ID cannot be used to authenticate against another.
+    /// An assertion for another ID fails the RP-ID check. Two listeners can share an
+    /// ID, so the origin is checked separately.
     pub rp_id: String,
 
-    /// Operator-chosen human-readable label (e.g. `"laptop"`, `"phone"`).
+    /// The operator's name for the credential, for example `phone`.
     pub label: String,
 
-    /// Unix epoch milliseconds of the registration ceremony completion.
+    /// When the row was created, in Unix milliseconds.
     pub registered_at_unix_ms: u64,
 
-    /// WebAuthn signature counter last observed for this credential, if one has
-    /// been recorded.
+    /// The last accepted signature counter, or `None` before the first one.
     ///
-    /// `None` when no verified assertion has updated this record yet and
-    /// enrollment did not seed a baseline; in that state any first counter is
-    /// accepted. Every accepted counter, including `0`, is stored as
-    /// `Some(value)`. An existing `Some(0)` accepts `0` and any positive
-    /// counter; an existing nonzero counter must strictly increase. See
-    /// [`OperatorApprovalCredentialStore::update_sign_count`].
+    /// The first counter after `None` is accepted whatever its value. After that,
+    /// the rule of [`OperatorApprovalCredentialStore::update_sign_count`] applies.
     ///
-    /// # Registration-time seeding is advisory, never authorization-bearing
+    /// An enrollment may seed the counter with the one of the registration. No
+    /// signature covers that value, so a client can report any number. A false seed
+    /// weakens only the clone detection of that one credential, and never its
+    /// authorization.
     ///
-    /// A caller may seed this field at enrollment time with the counter of
-    /// the registration ceremony. The interactive loopback enrollment server
-    /// parses it from the authenticator data of the registration response it
-    /// verified; argument import takes the operator's `--sign-count`. Either
-    /// value comes from the client and, unlike an assertion-time counter, is
-    /// never checked against a signature: nothing stops a caller from
-    /// reporting any number here. This is acceptable because the field feeds
-    /// only the clone-detection regression check in
-    /// [`OperatorApprovalCredentialStore::update_sign_count`]: lying about
-    /// the seed weakens that one credential's own clone-detection baseline
-    /// and nothing else. Authorization is decided solely by the profile's
-    /// `allowed_credentials` allowlist, which this field never influences.
-    ///
-    /// # Seeded verbatim, never clamped
-    ///
-    /// Enrollment preserves the supplied registration-time counter verbatim
-    /// as the initial baseline, and subsequent assertions must satisfy the
-    /// sign-counter regression rule in
-    /// [`OperatorApprovalCredentialStore::update_sign_count`]. Authorization
-    /// is decided solely by the profile's `allowed_credentials` allowlist.
-    ///
-    /// # Seeding is best-effort
-    ///
-    /// An authenticator that reports the same counter value at registration
-    /// and at its first subsequent assertion, rather than a strictly
-    /// greater one, trips the regression check on that first assertion.
-    /// Most platform authenticators report `0` at every ceremony, which is
-    /// exempt from the check under the zero-counter rule above, so this
-    /// edge is rare in practice; when it does occur the assertion is
-    /// refused (never silently accepted), and the operator re-enrolls.
+    /// The seed is stored unchanged. An authenticator that repeats a nonzero
+    /// registration counter in its first assertion is refused. It is accepted again
+    /// once its counter exceeds the seed. If the counter never rises, the operator
+    /// must enroll it again with a lower seed or none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_count: Option<u32>,
 
-    /// Where the row comes from: an enrollment, or the sign counter of a
-    /// credential the owner-signed mainnet policy lists. A policy row grants
-    /// no trust (see the module documentation).
+    /// Where the row comes from. A row without the field is an enrollment.
     #[serde(default, skip_serializing_if = "OperatorCredentialSource::is_enrolled")]
     pub source: OperatorCredentialSource,
 }
 
-/// The origin of an [`OperatorApprovalCredential`] row.
+/// Where an [`OperatorApprovalCredential`] row comes from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum OperatorCredentialSource {
-    /// An operator enrollment, the only source the allowlist checks consult.
+    /// An operator enrollment. The allowlist checks read no other source.
     #[default]
     Enrolled,
-    /// The sign counter of a credential the owner-signed mainnet policy
-    /// lists; written only by
-    /// [`OperatorApprovalCredentialStore::check_policy_sign_count`].
+    /// The counter of a credential that the owner-signed policy lists.
     Policy,
 }
 
 impl OperatorCredentialSource {
-    /// Whether this is [`Self::Enrolled`], which a serialized row omits.
+    /// Returns whether this is [`Self::Enrolled`], which a stored row omits.
     #[must_use]
     pub fn is_enrolled(&self) -> bool {
         *self == Self::Enrolled
     }
 }
 
-/// The label of a policy counter row.
 const POLICY_ROW_LABEL: &str = "policy-credential";
 
 impl std::fmt::Debug for OperatorApprovalCredential {
@@ -232,16 +155,8 @@ impl std::fmt::Debug for OperatorApprovalCredential {
     }
 }
 
-/// Validates the field-level invariants for a new
-/// [`OperatorApprovalCredential`] before it is written to the store.
-///
-/// # Errors
-///
-/// Returns [`ApprovalError::Invalid`] when `credential_id_b64url` fails to
-/// decode as base64url or [`check_credential_id_len`] refuses its length; or
-/// when `public_key_sec1_b64` is not exactly
-/// [`PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN`] raw bytes with a leading `0x04`
-/// marker.
+/// Checks the lengths and the SEC1 marker, not that the key is a curve point. A key
+/// off the curve fails each later assertion.
 fn validate_credential_invariants(
     credential_id_b64url: &str,
     public_key_sec1_b64: &str,
@@ -305,22 +220,13 @@ fn advance_sign_count(
     Ok(earlier != Some(presented_counter))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// On-disk schema
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct OperatorCredentialStoreFile {
     #[serde(default)]
     credentials: Vec<OperatorApprovalCredential>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// OperatorApprovalCredentialStore
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// TOML-file-backed store of enrolled operator-approval credentials, one file
-/// per profile.
+/// The operator-approval credentials of one profile.
 pub struct OperatorApprovalCredentialStore {
     path: PathBuf,
     write_lock_timeout: Duration,
@@ -335,11 +241,9 @@ impl std::fmt::Debug for OperatorApprovalCredentialStore {
 }
 
 impl OperatorApprovalCredentialStore {
-    /// Opens (without yet reading) the store at `path`.
+    /// Creates a handle on the store at `path` without touching the filesystem.
     ///
-    /// Does not touch the filesystem: the file and its sidecar lock file are
-    /// created lazily by the first mutation. Reads return an empty registry
-    /// when the file does not yet exist.
+    /// A missing file reads as an empty store. The first mutation creates it.
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
         Self {
@@ -348,28 +252,24 @@ impl OperatorApprovalCredentialStore {
         }
     }
 
-    /// Sets the maximum wait for this handle's write lock, using 20 ms backoff steps.
-    /// Mutations block the calling thread while waiting.
+    /// Sets how long a mutation waits for the write lock.
+    ///
+    /// The wait blocks the calling thread, so an async caller must run the mutation
+    /// on a blocking thread.
     #[must_use]
     pub fn with_write_lock_timeout(mut self, timeout: Duration) -> Self {
         self.write_lock_timeout = timeout;
         self
     }
 
-    /// Returns the path to this store's TOML file.
+    /// Returns the path of the TOML file.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Loads the registry from disk, returning an empty registry if the file
-    /// does not exist yet.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ApprovalError::Io`] on any other read failure, so a registry
-    /// the wallet may not read never looks empty, or [`ApprovalError::Toml`]
-    /// if the file cannot be parsed.
+    /// A missing file is an empty store. Any other read failure is an error, so a file
+    /// that the wallet may not read never looks empty.
     fn load(&self) -> Result<OperatorCredentialStoreFile, ApprovalError> {
         let content = match fs::read_to_string(&self.path) {
             Ok(content) => content,
@@ -386,15 +286,7 @@ impl OperatorApprovalCredentialStore {
         })
     }
 
-    /// Replaces the registry file through [`write_durably`].
-    ///
-    /// Called only with the store's write lock held, by
-    /// [`Self::with_write_lock`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ApprovalError::Toml`] on serialization failure and the errors
-    /// of [`write_durably`].
+    /// [`Self::with_write_lock`] is the only caller, with the lock held.
     fn persist(&self, file: &OperatorCredentialStoreFile) -> Result<(), ApprovalError> {
         let toml_str = toml::to_string_pretty(file).map_err(|e| ApprovalError::Toml {
             detail: format!("operator_credentials: serialise error: {e}"),
@@ -402,14 +294,6 @@ impl OperatorApprovalCredentialStore {
         write_durably(&self.path, &toml_str)
     }
 
-    /// Takes the store's write lock, retrying every 20 ms until this handle's
-    /// write-lock timeout elapses.
-    ///
-    /// # Errors
-    ///
-    /// - [`ApprovalError::WriterLocked`] when the lock stays held past the timeout.
-    /// - [`ApprovalError::Io`] when the directory or the lock file cannot be
-    ///   created or locked.
     fn acquire_write_lock(&self) -> Result<LockHandle, ApprovalError> {
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
         create_private_dir(parent).map_err(ApprovalError::from_io)?;
@@ -432,25 +316,15 @@ impl OperatorApprovalCredentialStore {
         }
     }
 
-    /// Runs one mutation of the registry under the store's write lock.
+    /// Runs one mutation under the write lock.
     ///
-    /// The lock is taken before the registry is loaded and released after
-    /// the replacement file and its directory are synced, so `update` always sees
-    /// the latest successful write and no other writer can replace the file
-    /// between the load and the rename. Nothing is written when `update`
-    /// returns an error or reports no change. No WebAuthn verification,
-    /// terminal input, network operation or `.await` happens inside the
-    /// critical section.
+    /// `update` returns its value and whether it changed the registry. Nothing is
+    /// written after an error or without a change. `update` must not wait for a
+    /// person, the network or a signature check, because it blocks each other
+    /// writer.
     ///
-    /// # Errors
-    ///
-    /// - [`ApprovalError::WriterLocked`] when the lock stays held by another
-    ///   writer; nothing is loaded or written.
-    /// - The error `update` returns; nothing is written.
-    /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on load or persist
-    ///   failure.
-    /// - [`ApprovalError::UnconfirmedWrite`] if the file was replaced but not
-    ///   synced. The next call loads the file the rename left.
+    /// After [`ApprovalError::UnconfirmedWrite`] the file already holds the change. The
+    /// next call loads what the file holds then.
     fn with_write_lock<T>(
         &self,
         update: impl FnOnce(&mut OperatorCredentialStoreFile) -> Result<(T, bool), ApprovalError>,
@@ -467,12 +341,12 @@ impl OperatorApprovalCredentialStore {
         Ok(value)
     }
 
-    /// Returns all enrolled operator-approval credentials. Policy counter
-    /// rows are not enrollments and are never returned.
+    /// Returns the enrolled credentials, without policy counter rows.
     ///
     /// # Errors
     ///
-    /// Returns [`ApprovalError`] on registry I/O or parse failure.
+    /// [`ApprovalError::Io`] or [`ApprovalError::Toml`] when the file cannot be read
+    /// or parsed.
     pub fn list(&self) -> Result<Vec<OperatorApprovalCredential>, ApprovalError> {
         Ok(self
             .load()?
@@ -482,12 +356,11 @@ impl OperatorApprovalCredentialStore {
             .collect())
     }
 
-    /// Returns the enrolled credential matching `credential_id_b64url`, if
-    /// any. A policy counter row under that ID is never returned.
+    /// Returns the enrolled credential with this ID, never a policy counter row.
     ///
     /// # Errors
     ///
-    /// Returns [`ApprovalError`] on registry I/O or parse failure.
+    /// As [`Self::list`].
     pub fn find_by_credential_id(
         &self,
         credential_id_b64url: &str,
@@ -499,39 +372,28 @@ impl OperatorApprovalCredentialStore {
             .find(|c| c.source.is_enrolled() && c.credential_id_b64url == credential_id_b64url))
     }
 
-    /// Enrolls a new operator-approval credential and persists the store.
+    /// Enrolls a credential.
     ///
-    /// Enrollment alone does not authorize anything; the operator must also
-    /// add `credential_id_b64url` to the profile's
-    /// `RemoteApprovalConfig::allowed_credentials`. Keeping enrollment and
-    /// allowlisting as two separate steps means a compromised enrollment
-    /// path cannot silently grant approval authority; the profile TOML edit
-    /// is the operator-controlled authorization act.
-    ///
-    /// Runs under the store's write lock (see the module docs), so a
-    /// concurrent enrollment or counter update never drops this record.
-    ///
-    /// The label is shown to the operator, so no label that holds a control
-    /// character ([`char::is_control`]: C0, DEL, C1) is ever stored, whatever
-    /// path supplies it. Loading a store does not check labels.
+    /// The operator must also add its ID to the profile's allowlist before it can
+    /// approve anything.
     ///
     /// # Errors
     ///
-    /// - [`ApprovalError::Invalid`] if `credential.credential_id_b64url` or
-    ///   `credential.public_key_sec1_b64` fails format validation, if
-    ///   `credential.label` holds a control character, or if
-    ///   `credential.source` is not [`OperatorCredentialSource::Enrolled`].
-    ///   The check runs before the write lock is taken; nothing is created
-    ///   or written.
-    /// - [`ApprovalError::DuplicateCredentialId`] if a credential with the
-    ///   same `credential_id_b64url` is already enrolled. [`Self::remove`] it
-    ///   first to re-enroll under the same ID.
-    /// - [`ApprovalError::WriterLocked`] if another writer holds the store's
-    ///   write lock; nothing is written.
-    /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence
-    ///   failure.
-    /// - [`ApprovalError::UnconfirmedWrite`] if the file was replaced but not
-    ///   synced. The next call loads the file the rename left.
+    /// Nothing is enrolled after any of these:
+    ///
+    /// - [`ApprovalError::Invalid`] for a malformed ID or key, a row that is not
+    ///   [`OperatorCredentialSource::Enrolled`], or a label with a control
+    ///   character. A terminal that shows such a label could be made to display
+    ///   something else.
+    /// - [`ApprovalError::DuplicateCredentialId`] when the ID is enrolled already.
+    ///   [`Self::remove`] it first.
+    /// - [`ApprovalError::WriterLocked`] when another writer keeps the lock past the
+    ///   timeout.
+    /// - [`ApprovalError::Io`] or [`ApprovalError::Toml`] when the file cannot be
+    ///   read or replaced.
+    ///
+    /// After [`ApprovalError::UnconfirmedWrite`] the file holds the enrollment, but a
+    /// crash of the host can still undo it.
     pub fn enroll(&self, credential: OperatorApprovalCredential) -> Result<(), ApprovalError> {
         validate_credential_invariants(
             &credential.credential_id_b64url,
@@ -561,37 +423,28 @@ impl OperatorApprovalCredentialStore {
         })
     }
 
-    /// Updates the stored sign counter for `credential_id_b64url` after a
-    /// verified WebAuthn assertion, enforcing the WebAuthn Level 2
-    /// cloned-authenticator regression check.
+    /// Records the counter of a verified assertion by an enrolled credential.
     ///
-    /// If either the presented counter or the previously stored counter is
-    /// non-zero and the presented value does not strictly exceed the stored
-    /// value, the update is refused (the credential may have been cloned)
-    /// and the stored counter is left unchanged. In particular, a presented
-    /// counter of `0` against a non-zero stored counter is refused: an
-    /// authenticator that has reported counters must keep advancing, and
-    /// accepting `0` there would reset the stored value and permanently
-    /// disarm the check. Only when both values are `0` is there no
-    /// regression check: the authenticator does not report counters at
-    /// all, which is valid under WebAuthn Level 2.
+    /// A counter that does not rise can reveal a cloned authenticator, so it is
+    /// refused. The one exception is `0` after `0`, from an authenticator without a
+    /// counter. A `0` after a nonzero counter is refused, because storing it would
+    /// switch the check off.
     ///
-    /// The check runs against the counter loaded under the store's write
-    /// lock, so of two concurrent successful updates the later one always
-    /// carries the higher counter.
+    /// The caller must refuse the assertion when this fails.
     ///
     /// # Errors
     ///
-    /// - [`ApprovalError::NotFound`] if no credential with
-    ///   `credential_id_b64url` is enrolled.
-    /// - [`ApprovalError::SignCounterRegression`] if the regression check
-    ///   above fails. The stored counter is NOT updated in this case.
-    /// - [`ApprovalError::WriterLocked`] if another writer holds the store's
-    ///   write lock; nothing is written.
-    /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence
-    ///   failure.
-    /// - [`ApprovalError::UnconfirmedWrite`] if the file was replaced but not
-    ///   synced. The next call loads the file the rename left.
+    /// The stored counter is unchanged after any of these:
+    ///
+    /// - [`ApprovalError::NotFound`] when no such credential is enrolled.
+    /// - [`ApprovalError::SignCounterRegression`] when the counter did not rise.
+    /// - [`ApprovalError::WriterLocked`] when another writer keeps the lock past the
+    ///   timeout.
+    /// - [`ApprovalError::Io`] or [`ApprovalError::Toml`] when the file cannot be
+    ///   read or replaced.
+    ///
+    /// After [`ApprovalError::UnconfirmedWrite`] the file holds the new counter, but a
+    /// crash of the host can still undo it.
     pub fn update_sign_count(
         &self,
         credential_id_b64url: &str,
@@ -609,31 +462,31 @@ impl OperatorApprovalCredentialStore {
         })
     }
 
-    /// Checks and records the sign counter of an assertion `credential`, a
-    /// credential the owner-signed policy lists, verified at the
-    /// relying party `rp_id`.
+    /// Records the counter of a verified assertion by a credential of the
+    /// owner-signed policy.
     ///
-    /// Under the store's write lock, a credential without a policy row gets
-    /// one: its ID and key, `rp_id`, the label `policy-credential`, the
-    /// current time as `registered_at_unix_ms`, `presented_counter` and
-    /// [`OperatorCredentialSource::Policy`]. A credential with a policy row
-    /// runs the regression check of [`Self::update_sign_count`] against that
-    /// row and stores the presented counter. Enrolled rows are neither read
-    /// nor written. The row authorizes nothing; the signed policy is the
-    /// whole authority.
+    /// The rule is the one of [`Self::update_sign_count`], on the credential's policy
+    /// row. The first assertion creates that row with `rp_id`. Enrolled rows are
+    /// neither read nor changed.
+    ///
+    /// The credential ID alone selects the row. If the policy later lists another key
+    /// or relying party under the same ID, the stored counter still applies.
+    /// The original row metadata also stays unchanged.
+    ///
+    /// The caller must refuse the assertion when this fails.
     ///
     /// # Errors
     ///
-    /// - [`ApprovalError::SignCounterRegression`] when the presented counter
-    ///   does not strictly exceed a stored counter and either of them is not
-    ///   `0`; nothing is written.
-    /// - [`ApprovalError::Io`] when the clock cannot be read.
-    /// - [`ApprovalError::WriterLocked`] if another writer holds the store's
-    ///   write lock; nothing is written.
-    /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence
-    ///   failure.
-    /// - [`ApprovalError::UnconfirmedWrite`] if the file was replaced but not
-    ///   synced. The next call loads the file the rename left.
+    /// The stored counter is unchanged after any of these:
+    ///
+    /// - [`ApprovalError::SignCounterRegression`] when the counter did not rise.
+    /// - [`ApprovalError::WriterLocked`] when another writer keeps the lock past the
+    ///   timeout.
+    /// - [`ApprovalError::Io`] or [`ApprovalError::Toml`] when the clock or the file
+    ///   cannot be read, or the file cannot be replaced.
+    ///
+    /// After [`ApprovalError::UnconfirmedWrite`] the file holds the new counter, but a
+    /// crash of the host can still undo it.
     pub fn check_policy_sign_count(
         &self,
         credential: &PresenceApprovalCredential,
@@ -668,26 +521,17 @@ impl OperatorApprovalCredentialStore {
         })
     }
 
-    /// Removes the enrolled credential `credential_id_b64url`.
+    /// Removes an enrolled credential and returns whether it was enrolled.
     ///
-    /// Returns `true` when a record was removed and `false` when none was
-    /// enrolled under that ID, in which case nothing is written. Runs under
-    /// the store's write lock, so a concurrent counter update or enrollment
-    /// cannot write the removed record back.
-    ///
-    /// Removal deletes the enrollment only. The profile's
-    /// `RemoteApprovalConfig::allowed_credentials` list is a separate file
-    /// this method never edits; an allowlisted ID with no enrolled record
-    /// authorizes nothing. A policy counter row under the ID stays.
+    /// The profile's allowlist is not edited. An ID that stays in it authorizes
+    /// nothing without an enrolled row. A policy counter row of the ID stays.
     ///
     /// # Errors
     ///
-    /// - [`ApprovalError::WriterLocked`] if another writer holds the store's
-    ///   write lock; nothing is written.
-    /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on load or
-    ///   persistence failure.
-    /// - [`ApprovalError::UnconfirmedWrite`] if the file was replaced but not
-    ///   synced. The next call loads the file the rename left.
+    /// Nothing is removed after [`ApprovalError::WriterLocked`], when another writer
+    /// keeps the lock past the timeout, or after [`ApprovalError::Io`] or
+    /// [`ApprovalError::Toml`]. After [`ApprovalError::UnconfirmedWrite`] the file no
+    /// longer holds the credential, but a crash of the host can bring it back.
     pub fn remove(&self, credential_id_b64url: &str) -> Result<bool, ApprovalError> {
         self.with_write_lock(|file| {
             let before = file.credentials.len();
@@ -700,21 +544,14 @@ impl OperatorApprovalCredentialStore {
     }
 }
 
-/// Returns the default path for a profile's operator-approval credential
-/// store: `<dir>/<profile>.toml` under
+/// Returns the default store path of a profile, in
 /// [`crate::profile::schema::default_operator_approval_credentials_dir`].
-///
-/// The returned path always names a file directly inside that directory:
-/// `profile_name` must pass
-/// [`crate::profile::name::validate_path_component_ascii_safe`], so an
-/// absolute path, a separator or a `..` component never reaches the join.
 ///
 /// # Errors
 ///
-/// - [`ApprovalError::Invalid`] if `profile_name` is not a safe path
-///   component; nothing is resolved.
-/// - [`ApprovalError::Io`] if the OS-conventional state directory cannot be
-///   resolved.
+/// - [`ApprovalError::Invalid`] when `profile_name` is not a safe path component.
+///   So no name can lead out of that directory.
+/// - [`ApprovalError::Io`] when the directory cannot be resolved.
 pub fn default_operator_approval_credentials_path(
     profile_name: &str,
 ) -> Result<PathBuf, ApprovalError> {

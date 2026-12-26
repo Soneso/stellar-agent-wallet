@@ -1,45 +1,27 @@
-//! Shared timestamp formatting helpers.
+//! UTC timestamps and the wall clock.
 //!
-//! Provides [`crate::timefmt::current_iso8601_utc`],
-//! [`crate::timefmt::epoch_to_datetime`], and [`crate::timefmt::now_unix_ms`]
-//! for use by audit logging, observability, wallet lifecycle, and MCP expiry
-//! checks.
-//!
-//! # Local dependency choice
-//!
-//! This crate avoids adding a `chrono` or `time` dependency solely for UTC
-//! timestamp formatting and epoch decomposition. [`epoch_to_datetime`](crate::timefmt::epoch_to_datetime)
-//! implements Gregorian calendar conversion from 1970 onward (its tests cover
-//! dates in 2024, 2100, and 2400) and narrows the day count to `u32`, so
-//! arbitrary `u64` timestamps above `u32::MAX` days are not supported
-//! faithfully.
+//! The calendar is computed here, so this crate needs no date-time dependency.
 
 use std::sync::Arc;
 
 use crate::wallet::WalletLifecycleError;
 
-// ── Public API ────────────────────────────────────────────────────────────────
-
-/// Wall-clock source for wallet lifecycle and approval-expiry checks.
+/// A source of the wall-clock time.
 ///
-/// The trait exists because `std::time::SystemTime::now()` is not mockable and
-/// Tokio's paused time controls runtime timers, not host wall-clock reads.
-///
-/// # Errors
-///
-/// Returns [`WalletLifecycleError::ClockError`] when the underlying wall-clock
-/// read or conversion fails.
+/// The MCP server holds one for its approval expiry checks. Other code calls
+/// [`now_unix_ms`]. A test supplies its own implementation, because the paused
+/// time of Tokio does not affect [`std::time::SystemTime`].
 pub trait Clock: Send + Sync {
-    /// Return the current Unix timestamp in milliseconds.
+    /// Returns milliseconds since the Unix epoch.
     ///
     /// # Errors
     ///
-    /// Returns [`WalletLifecycleError::ClockError`] when the clock cannot be read
-    /// or converted to milliseconds.
+    /// Returns [`WalletLifecycleError::ClockError`] when the clock cannot be
+    /// read.
     fn now_unix_ms(&self) -> Result<u64, WalletLifecycleError>;
 }
 
-/// Default [`Clock`] implementation backed by [`std::time::SystemTime`].
+/// The [`Clock`] that reads [`now_unix_ms`].
 #[derive(Debug, Default)]
 pub struct SystemClock;
 
@@ -49,7 +31,7 @@ impl Clock for SystemClock {
     }
 }
 
-/// Returns the default system wall-clock implementation.
+/// Returns [`SystemClock`] as a shared [`Clock`].
 #[must_use]
 pub fn default_clock() -> Arc<dyn Clock> {
     Arc::new(SystemClock)
@@ -81,11 +63,10 @@ impl Clock for MockClock {
     }
 }
 
-/// Formats a [`std::time::SystemTime`] as an RFC 3339 UTC string with second
-/// precision: `YYYY-MM-DDTHH:MM:SSZ`.
+/// Formats a time as `YYYY-MM-DDTHH:MM:SSZ`, dropping the fraction of a second.
 ///
-/// Subsecond resolution is truncated. Returns the Unix epoch string
-/// (`1970-01-01T00:00:00Z`) when `t` precedes `UNIX_EPOCH`.
+/// A time before the Unix epoch gives `1970-01-01T00:00:00Z`. A year above 9999
+/// takes at least five digits, a form that [`parse_rfc3339_utc`] refuses.
 ///
 /// # Examples
 ///
@@ -93,14 +74,9 @@ impl Clock for MockClock {
 /// use std::time::{Duration, UNIX_EPOCH};
 /// use stellar_agent_core::timefmt::format_rfc3339_utc;
 ///
-/// // 2026-04-30T12:34:56Z = 1_777_552_496 seconds since epoch.
 /// let t = UNIX_EPOCH + Duration::from_secs(1_777_552_496);
 /// assert_eq!(format_rfc3339_utc(t), "2026-04-30T12:34:56Z");
 /// ```
-///
-/// # Panics
-///
-/// Never panics.
 #[must_use]
 pub fn format_rfc3339_utc(t: std::time::SystemTime) -> String {
     let secs = t
@@ -113,19 +89,8 @@ pub fn format_rfc3339_utc(t: std::time::SystemTime) -> String {
 
 /// Parses exactly `YYYY-MM-DDTHH:MM:SSZ` as Unix seconds.
 ///
-/// Accepts valid Gregorian dates with four-digit years from 1970, and seconds
-/// from 00 through 59. Other forms and invalid calendar fields return `None`.
-///
-/// # Examples
-///
-/// ```
-/// use std::time::{Duration, UNIX_EPOCH};
-/// use stellar_agent_core::timefmt::{format_rfc3339_utc, parse_rfc3339_utc};
-///
-/// let seconds = 1_777_552_496;
-/// let text = format_rfc3339_utc(UNIX_EPOCH + Duration::from_secs(seconds));
-/// assert_eq!(parse_rfc3339_utc(&text), Some(seconds));
-/// ```
+/// Returns `None` for any other form, a year before 1970, a date the calendar
+/// lacks, and second 60.
 #[must_use]
 pub fn parse_rfc3339_utc(text: &str) -> Option<u64> {
     let bytes = text.as_bytes();
@@ -142,18 +107,19 @@ pub fn parse_rfc3339_utc(text: &str) -> Option<u64> {
     parse_utc_datetime_prefix(text, 9999).ok()
 }
 
-/// Errors from parsing a `YYYY-MM-DDTHH:MM:SS` UTC calendar prefix.
+/// Why a `YYYY-MM-DDTHH:MM:SS` text is no UTC time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CalendarParseError {
-    /// A numeric field contained a non-ASCII-digit byte.
+    /// The named field holds a byte that is no ASCII digit.
     NonDecimal(&'static str),
-    /// Year, month, hour, minute, or second was outside the allowed range.
+    /// The year, month, hour, minute or second is out of range.
     ComponentOutOfRange,
-    /// Day was zero or exceeded the month's length for that year.
+    /// The month of that year lacks the day.
     DayOutOfRange,
 }
 
-/// Parses a bounded ASCII decimal field (at most 4 digits, so `u32` cannot overflow).
+/// Parses an ASCII decimal field. The caller passes at most nine digits, which
+/// fit in `u32`.
 pub(crate) fn parse_ascii_decimal(
     bytes: &[u8],
     field: &'static str,
@@ -168,8 +134,10 @@ pub(crate) fn parse_ascii_decimal(
     Ok(value)
 }
 
-/// Parses a 19-byte `YYYY-MM-DDTHH:MM:SS` prefix (whose separators the caller
-/// has checked) with `year <= max_year` into Unix seconds.
+/// Parses the first 19 bytes of `text` as `YYYY-MM-DDTHH:MM:SS` in Unix seconds.
+///
+/// The caller has checked the separators and the length; a shorter text panics.
+/// The year lies between 1970 and `max_year`.
 pub(crate) fn parse_utc_datetime_prefix(
     text: &str,
     max_year: u32,
@@ -204,21 +172,11 @@ pub(crate) fn parse_utc_datetime_prefix(
     Ok(days * 86_400 + u64::from(hour) * 3_600 + u64::from(minute) * 60 + u64::from(second))
 }
 
-/// Returns the current UTC time as an ISO-8601 string with millisecond
-/// precision: `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+/// Returns the current time as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
 ///
-/// Uses [`std::time::SystemTime`] directly so this crate avoids adding a
-/// date-time dependency for UTC formatting.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::timefmt::current_iso8601_utc;
-///
-/// let ts = current_iso8601_utc();
-/// assert!(ts.ends_with('Z'), "timestamp must end with Z: {ts}");
-/// assert_eq!(ts.len(), 24, "length must be 24: {ts}");
-/// ```
+/// A clock before the Unix epoch gives `1970-01-01T00:00:00.000Z` instead of an
+/// error, and a test clock does not affect it. A decision about time uses
+/// [`now_unix_ms`].
 #[must_use]
 pub fn current_iso8601_utc() -> String {
     let now = std::time::SystemTime::now()
@@ -231,30 +189,16 @@ pub fn current_iso8601_utc() -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
 }
 
-/// Returns the current Unix timestamp in milliseconds.
+/// Returns the wall-clock time in milliseconds since the Unix epoch.
+///
+/// The value can step backward when the host clock is corrected. It suits a
+/// comparison with a stored expiry; a duration uses [`std::time::Instant`].
 ///
 /// # Errors
 ///
-/// Returns [`WalletLifecycleError::ClockError`] when the system clock is before
-/// the Unix epoch or when the millisecond count overflows `u64`.
-///
-/// # Notes
-///
-/// Returns wall-clock milliseconds. Not monotonic: successive calls may return
-/// decreasing values across NTP steps or manual clock changes. Code that needs
-/// monotonic timing (e.g. duration measurement, deadline tracking) should use
-/// `std::time::Instant::now()` instead. Approval-GC TTL comparison
-/// (`crates/stellar-agent-cli/src/commands/approve/gc.rs`) uses wall-clock here
-/// because the persisted approval expiry is itself a wall-clock timestamp.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::timefmt::now_unix_ms;
-///
-/// let now = now_unix_ms().expect("system clock should be valid");
-/// assert!(now > 0);
-/// ```
+/// Returns [`WalletLifecycleError::ClockError`] when the clock is before the
+/// Unix epoch or its milliseconds exceed `u64`. The caller refuses, because
+/// without a time it cannot tell whether a stored expiry has passed.
 pub fn now_unix_ms() -> Result<u64, WalletLifecycleError> {
     #[cfg(any(test, feature = "test-helpers"))]
     if let Some(clock) = test_clock::current() {
@@ -312,28 +256,17 @@ pub mod test_clock {
     }
 }
 
-/// Convert Unix epoch seconds to `(year, month, day, hour, min, sec)`.
+/// Splits Unix seconds into `(year, month, day, hour, minute, second)` in UTC.
 ///
-/// Implements Gregorian calendar decomposition from 1970 onward (tested across
-/// century and quadricentennial leap-year boundaries such as 2024, 2100, and
-/// 2400). Internally narrows `secs / 86_400` to `u32`, so arbitrary `u64`
-/// timestamps whose day count exceeds `u32::MAX` wrap and are not supported
-/// faithfully.
+/// The day count is cut to 32 bits, so a time beyond `u32::MAX` days gives a
+/// wrong date.
 ///
 /// # Examples
 ///
 /// ```
 /// use stellar_agent_core::timefmt::epoch_to_datetime;
 ///
-/// // 2026-04-29T00:00:00 UTC
-/// // Verified via calendar.timegm((2026,4,29,0,0,0,0,0,0)) in Python 3.
-/// let (y, mo, d, h, mi, s) = epoch_to_datetime(1_777_420_800);
-/// assert_eq!(y, 2026);
-/// assert_eq!(mo, 4);
-/// assert_eq!(d, 29);
-/// assert_eq!(h, 0);
-/// assert_eq!(mi, 0);
-/// assert_eq!(s, 0);
+/// assert_eq!(epoch_to_datetime(1_777_420_800), (2026, 4, 29, 0, 0, 0));
 /// ```
 #[must_use]
 pub fn epoch_to_datetime(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
@@ -383,13 +316,10 @@ fn days_in_month(year: u32) -> [u32; 12] {
     ]
 }
 
-/// Returns `true` if `year` is a Gregorian leap year.
 #[must_use]
 pub(crate) fn is_leap_year(year: u32) -> bool {
     (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -1,30 +1,19 @@
 //! Observed operating-balance floor criterion.
 //!
-//! [`BalanceFloorCriterion`] refuses a call that would leave the operating
-//! account's native balance below an absolute floor:
-//!
 //! ```toml
 //! { kind = "balance_floor", min_stroops = "20000000" }
 //! ```
-//!
-//! # Logic
 //!
 //! ```text
 //! after = balance - effective_reservations - (native_debit + fee)
 //! if after < min_stroops → DenyReason::AccountFloorRefused
 //! ```
 //!
-//! The balance comes from a live account read the caller supplies as an
+//! The caller supplies a live account read as a
 //! [`crate::policy::v1::FloorInput`]: the observed account and the native
-//! reservations of the profile's open authorizations. A missing view,
-//! observation, reservation sum, balance, or a future observation refuses with
-//! [`DenyReason::AccountUnread`]; an observation older than 120 seconds
-//! refuses with [`DenyReason::AccountStale`]. The debit and the fee are
-//! resolved as `minimum_reserve` resolves them.
-//!
-//! `minimum_reserve` adds a margin to the protocol reserve; this floor is
-//! absolute. A provisional evaluation skips the check, and the strict
-//! evaluation before signing applies it.
+//! reservations of the profile's open authorizations. The debit and the fee are
+//! the ones `minimum_reserve` uses. That criterion adds a margin to the
+//! protocol reserve; this floor is absolute.
 
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::criteria::Criterion;
@@ -39,17 +28,6 @@ pub const MAX_OBSERVATION_AGE_MS: u64 = 120_000;
 
 /// Refuses a call that would leave the observed operating balance below a
 /// signed floor.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-/// use stellar_agent_core::policy::v1::criteria::balance_floor::BalanceFloorCriterion;
-///
-/// let criterion = BalanceFloorCriterion::new(20_000_000);
-/// assert_eq!(criterion.kind(), "balance_floor");
-/// assert_eq!(criterion.min_stroops(), 20_000_000);
-/// ```
 #[derive(Debug, Clone)]
 pub struct BalanceFloorCriterion {
     min_stroops: i128,
@@ -77,16 +55,20 @@ impl Criterion for BalanceFloorCriterion {
     /// Checks the observed balance after reservations, the native debit, and
     /// the fee against the floor. Equality passes.
     ///
-    /// Returns `Ok(None)` without reading the account when the evaluation is
-    /// provisional.
+    /// A provisional evaluation passes without reading the account; the strict
+    /// evaluation before signing applies the floor. A strict evaluation returns
+    /// [`DenyReason::AccountUnread`] when the view, its observation, its
+    /// reservation sum, or its balance is missing, or when the observation is
+    /// later than `ctx.now_ms`. It returns [`DenyReason::AccountStale`] when
+    /// the observation is older than [`MAX_OBSERVATION_AGE_MS`].
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] when a native debit
-    /// leg carries no resolvable amount, [`PolicyError::AccountingInvalid`]
-    /// for negative or malformed debit/fee facts, and
-    /// [`PolicyError::AccountingOverflow`] on unrepresentable arithmetic.
-    /// The observation's age is measured at the evaluation instant `ctx.now_ms`.
+    /// leg carries no resolvable amount. Returns
+    /// [`PolicyError::AccountingInvalid`] for a negative or malformed debit or
+    /// fee, and [`PolicyError::AccountingOverflow`] when the arithmetic does
+    /// not fit.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         if ctx.provisional {
             return Ok(None);

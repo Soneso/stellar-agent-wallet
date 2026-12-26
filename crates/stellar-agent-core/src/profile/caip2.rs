@@ -1,27 +1,5 @@
-//! CAIP-2 chain-ID enum and network-resolution helpers.
-//!
-//! [`Caip2`] is the canonical network selector for MCP tools and profile-config
-//! fields.  It maps a CAIP-2 string (`stellar:testnet`, `stellar:mainnet`) to
-//! the network passphrase and, for testnet, a default RPC URL at profile-load
-//! time.
-//!
-//! # Invariants
-//!
-//! - Testnet has a compile-time default RPC URL, which an explicit `rpc_url`
-//!   field in the profile TOML overrides.  Mainnet has no default: a mainnet
-//!   profile names its endpoint in `rpc_url`.
-//! - Network passphrases are protocol constants derived from the chain ID.
-//!   Profile config cannot override them.
-//!
-//! # Examples
-//!
-//! ```
-//! use stellar_agent_core::profile::caip2::Caip2;
-//!
-//! let chain = Caip2::Testnet;
-//! assert_eq!(chain.network_passphrase(), "Test SDF Network ; September 2015");
-//! assert_eq!(chain.caip2_str(), "stellar:testnet");
-//! ```
+//! The CAIP-2 chain IDs of the Stellar networks that a profile or a tool call
+//! can select.
 
 use std::fmt;
 use std::str::FromStr;
@@ -30,37 +8,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::profile::schema::Profile;
 
-/// Default RPC URL for Stellar testnet (Soroban/RPC endpoint).
+/// The RPC endpoint of a testnet profile that names no `rpc_url`.
 pub const TESTNET_RPC_URL: &str = "https://soroban-testnet.stellar.org";
 
-/// Canonical wire-format passphrase for Stellar testnet.
-/// This is the workspace definition.
+/// The network passphrase of Stellar testnet, which every transaction hash
+/// covers.
 pub const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 
-/// Canonical wire-format passphrase for Stellar mainnet.
-/// This is the workspace definition.
+/// The network passphrase of Stellar mainnet, which every transaction hash
+/// covers.
 pub const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
 
-/// Canonical wire-format passphrase for Stellar futurenet, defined by the
-/// Stellar Development Foundation network specification.
-/// This is the workspace definition.
+/// The network passphrase of Stellar futurenet, for which [`Caip2`] has no
+/// chain.
 pub const FUTURENET_PASSPHRASE: &str = "Test SDF Future Network ; October 2022";
 
-/// CAIP-2 chain identifier for the Stellar blockchain networks.
-///
-/// The enum is `#[non_exhaustive]` so future variants (`stellar:futurenet`,
-/// `stellar:custom`) can be added without breaking existing match arms.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::profile::caip2::Caip2;
-/// use std::str::FromStr;
-///
-/// let c = Caip2::from_str("stellar:testnet").unwrap();
-/// assert_eq!(c, Caip2::Testnet);
-/// assert_eq!(c.to_string(), "stellar:testnet");
-/// ```
+/// A Stellar network that a profile can select, named by its CAIP-2 chain ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Caip2 {
@@ -73,17 +36,10 @@ pub enum Caip2 {
 }
 
 impl Caip2 {
-    /// Returns the chain whose canonical passphrase matches the input exactly.
-    /// Returns `None` for any other byte sequence.
+    /// Returns the chain whose passphrase equals `passphrase` exactly.
     ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::caip2::{Caip2, TESTNET_PASSPHRASE};
-    ///
-    /// assert_eq!(Caip2::from_passphrase(TESTNET_PASSPHRASE), Some(Caip2::Testnet));
-    /// assert_eq!(Caip2::from_passphrase("unknown"), None);
-    /// ```
+    /// `None` also covers futurenet and custom networks, so it does not mean
+    /// testnet.
     #[must_use]
     pub fn from_passphrase(passphrase: &str) -> Option<Self> {
         match passphrase {
@@ -99,16 +55,7 @@ impl Caip2 {
         matches!(self, Self::Mainnet)
     }
 
-    /// Returns the canonical CAIP-2 string representation.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::caip2::Caip2;
-    ///
-    /// assert_eq!(Caip2::Testnet.caip2_str(), "stellar:testnet");
-    /// assert_eq!(Caip2::Mainnet.caip2_str(), "stellar:mainnet");
-    /// ```
+    /// Returns the CAIP-2 string that [`FromStr`] accepts.
     #[must_use]
     pub fn caip2_str(self) -> &'static str {
         match self {
@@ -117,21 +64,10 @@ impl Caip2 {
         }
     }
 
-    /// Returns the Stellar network passphrase for this chain.
+    /// Returns the network passphrase of this chain.
     ///
-    /// Network passphrases are protocol constants and cannot be overridden per
-    /// profile config.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::caip2::Caip2;
-    ///
-    /// assert_eq!(
-    ///     Caip2::Testnet.network_passphrase(),
-    ///     "Test SDF Network ; September 2015",
-    /// );
-    /// ```
+    /// The chain alone decides it, so a profile file cannot pair a chain with
+    /// the passphrase of another network.
     #[must_use]
     pub fn network_passphrase(self) -> &'static str {
         match self {
@@ -140,20 +76,10 @@ impl Caip2 {
         }
     }
 
-    /// Returns the default Soroban RPC URL for this chain, if it has one.
+    /// Returns the RPC URL for a profile that names no `rpc_url`.
     ///
-    /// Testnet returns [`TESTNET_RPC_URL`], which a testnet profile uses when
-    /// it omits `rpc_url`.  Mainnet returns `None`: no provider is implied for
-    /// mainnet, so a mainnet profile names its endpoint explicitly.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::profile::caip2::{Caip2, TESTNET_RPC_URL};
-    ///
-    /// assert_eq!(Caip2::Testnet.default_rpc_url(), Some(TESTNET_RPC_URL));
-    /// assert_eq!(Caip2::Mainnet.default_rpc_url(), None);
-    /// ```
+    /// Mainnet has none: the wallet chooses no provider for real funds, so a
+    /// caller must require an explicit `rpc_url`.
     #[must_use]
     pub fn default_rpc_url(self) -> Option<&'static str> {
         match self {
@@ -172,13 +98,11 @@ impl fmt::Display for Caip2 {
 impl FromStr for Caip2 {
     type Err = Caip2ParseError;
 
-    /// Parses a CAIP-2 chain ID string.
-    ///
-    /// Accepted values (case-sensitive): `"stellar:testnet"`, `"stellar:mainnet"`.
+    /// Parses a CAIP-2 chain ID, which is case-sensitive.
     ///
     /// # Errors
     ///
-    /// Returns [`Caip2ParseError::Unknown`] for any unrecognised string.
+    /// Returns [`Caip2ParseError::Unknown`] for any other string.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "stellar:testnet" => Ok(Self::Testnet),
@@ -192,52 +116,25 @@ impl FromStr for Caip2 {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Caip2ParseError {
-    /// The CAIP-2 string was not recognised.
+    /// The string names no supported chain.
     ///
-    /// Supported values: `stellar:testnet` and `stellar:mainnet`. The
-    /// refused string is not stored: it can come from a file or a tool
-    /// argument that holds other text.
+    /// The error does not carry the refused string, because a file or a tool
+    /// argument can hold a secret in that place.
     #[error("unknown CAIP-2 chain ID; supported values: stellar:testnet, stellar:mainnet")]
     Unknown,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Chain-ID validator
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Validates that the CAIP-2 `chain_id` argument matches the profile's
-/// configured chain ID.
+/// Refuses a tool call whose chain is not the chain of the profile.
 ///
-/// Parses `chain_id_arg` via [`Caip2::from_str`] and compares the result
-/// against `profile.chain_id`.  Rejects mismatches so agents cannot address
-/// a testnet tool call at a mainnet profile or vice versa.
-///
-/// Used by MCP tool handlers such as `stellar_balances` and `stellar_friendbot`;
-/// callers map the returned error to `rmcp::ErrorData::invalid_params`.
+/// An agent that means testnet must not reach a mainnet profile, and the
+/// reverse.
 ///
 /// # Errors
 ///
-/// - [`ChainIdValidationError::ParseError`]: `chain_id_arg` is not a
-///   recognised CAIP-2 string.
-/// - [`ChainIdValidationError::Mismatch`]: the parsed chain ID does not
-///   match `profile.chain_id`.
-///
-/// # Examples
-///
-/// ```
-/// # #[serial_test::serial]
-/// # fn main() {
-/// # let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-/// # let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-/// use stellar_agent_core::profile::caip2::validate_chain_id_matches_profile;
-/// use stellar_agent_core::profile::schema::Profile;
-///
-/// let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct").build();
-/// assert!(validate_chain_id_matches_profile("stellar:testnet", &profile).is_ok());
-/// assert!(validate_chain_id_matches_profile("stellar:mainnet", &profile).is_err());
-/// assert!(validate_chain_id_matches_profile("invalid", &profile).is_err());
-/// # }
-/// ```
+/// - [`ChainIdValidationError::ParseError`]: `chain_id_arg` names no supported
+///   chain.
+/// - [`ChainIdValidationError::Mismatch`]: it names another chain than the
+///   profile.
 pub fn validate_chain_id_matches_profile(
     chain_id_arg: &str,
     profile: &Profile,
@@ -253,29 +150,22 @@ pub fn validate_chain_id_matches_profile(
 }
 
 /// Errors returned by [`validate_chain_id_matches_profile`].
-///
-/// Callers in `stellar-agent-mcp` map these to
-/// `rmcp::ErrorData::invalid_params` (not `internal_error`).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ChainIdValidationError {
-    /// The CAIP-2 chain ID argument could not be parsed.
+    /// The argument names no supported chain.
     #[error("invalid CAIP-2 chain_id argument: {0}")]
     ParseError(#[from] Caip2ParseError),
 
-    /// The parsed chain ID does not match the profile's chain ID.
+    /// The argument names another chain than the profile.
     #[error("chain_id argument '{arg}' does not match profile chain_id '{profile}'")]
     Mismatch {
-        /// The chain ID supplied in the tool call argument.
+        /// The chain ID of the call, which is a supported one and safe to show.
         arg: String,
-        /// The chain ID configured in the profile.
+        /// The chain ID of the profile.
         profile: String,
     },
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -2,13 +2,10 @@
 
 /// The position of a TOML syntax error that starts at byte `start` of `body`.
 ///
-/// The result is `line {l}, column {c}` and never the text; each caller adds
-/// its own prefix naming the file. The line is the number of newlines before
-/// `start` plus one, and the column is the number of characters after the
-/// last of them plus one. An error without a start, or with a start that is
-/// not a character boundary of `body`, gives `position unknown`. The `Display`
-/// of the parser's error prints the offending line, which can hold a
-/// credential, so it is not used.
+/// Returns `line {l}, column {c}`, both one-based, with columns counted in
+/// characters. Returns `position unknown` without a start, or for a start that
+/// is no character boundary of `body`. Use this instead of the `Display` of the
+/// parser's error, which prints the offending line and can leak a credential.
 pub fn toml_error_position(body: &str, start: Option<usize>) -> String {
     match toml_error_coordinates(body, start) {
         Some((line, column)) => format!("line {line}, column {column}"),
@@ -16,7 +13,6 @@ pub fn toml_error_position(body: &str, start: Option<usize>) -> String {
     }
 }
 
-/// Returns the one-based line and character column at a valid byte boundary.
 pub(crate) fn toml_error_coordinates(body: &str, start: Option<usize>) -> Option<(usize, usize)> {
     let prefix = body.get(..start?)?;
     let line = prefix.matches('\n').count() + 1;

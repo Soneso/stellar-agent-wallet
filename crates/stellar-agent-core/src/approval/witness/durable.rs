@@ -1,33 +1,40 @@
-//! Read-only durable approval facts and their proof verification.
+//! Verification of a protected approval against its durable record instead of
+//! the pending store.
 
 use super::*;
 use crate::approval::attestation::{AttestedApprover, AttestedLifetime};
 use crate::approval::presence::PresenceReceipt;
 use crate::audit_log::OutboxRowRef;
 
-/// The durable disposition; expiry is determined from the retained clocks.
+/// The stored state of a durable approval. Expiry is no state: verification
+/// derives it from the clocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDisposition {
-    /// Consent or execution can still occur.
+    /// Not consumed and not revoked.
     Pending,
-    /// The bound operation has consumed the approval.
+    /// The bound operation consumed the approval.
     Consumed,
-    /// Further proof admission refuses.
+    /// The approval was revoked, and verification refuses it.
     Revoked,
 }
 
-/// Retained inputs authenticated by the consent attestation.
+/// What a durable record keeps to verify its consent again.
+///
+/// The attestation authenticates the receipt and the process user. The
+/// challenge subject and the outbox row are not part of it: the authenticated
+/// store vouches for them.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApprovalPayloadFacts {
-    /// The retained attestation bytes.
+    /// The attestation the operator's approval produced.
     pub attestation: [u8; 32],
-    /// The original WebAuthn receipt.
+    /// The WebAuthn receipt of the consent.
     pub receipt: PresenceReceipt,
-    /// The signed process identifier.
+    /// The process user the attestation binds.
     pub process_uid: String,
-    /// The original envelope subject for an intent challenge.
+    /// For an intent approval, the subject of the envelope whose passkey
+    /// challenge was signed.
     pub challenge_subject: Option<[u8; 32]>,
-    /// The queued consent reference, when retained.
+    /// The outbox row of the consent, when it was queued.
     pub outbox_row: Option<OutboxRowRef>,
 }
 
@@ -38,54 +45,60 @@ impl std::fmt::Debug for ApprovalPayloadFacts {
     }
 }
 
-/// Immutable consent clocks and receipt identity, including after release.
+/// The times and receipt digest of a consent. They stay after the payload is
+/// released.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalConsentFacts {
-    /// The original receipt's verified time.
+    /// When the receipt was verified.
     pub consent_at_ms: u64,
-    /// The exclusive execution boundary.
+    /// First time at which execution refuses.
     pub execution_expires_at_ms: u64,
-    /// The retained receipt digest.
+    /// Digest of the receipt.
     pub receipt_sha256: [u8; 32],
-    /// Reconstruction inputs; absent after release.
+    /// The inputs of verification, or `None` after their release.
     pub payload: Option<ApprovalPayloadFacts>,
 }
 
-/// A durable record's fields, without granting approval authority.
+/// The fields of a durable approval record. They grant no authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRecordFacts {
-    /// The record identity.
+    /// Record id.
     pub id: [u8; 32],
-    /// The bound operation identity.
+    /// Id of the operation the approval belongs to.
     pub operation_id: [u8; 16],
-    /// The signed approval nonce.
+    /// The approval nonce, which the attestation binds.
     pub nonce: String,
     /// The stored disposition.
     pub disposition: ApprovalDisposition,
-    /// The first consumption time.
+    /// When the approval was first consumed.
     pub consumed_at_ms: Option<u64>,
-    /// The revocation time.
+    /// When the approval was revoked.
     pub revoked_at_ms: Option<u64>,
     /// The approved action kind.
     pub kind: ApprovedKind,
-    /// The signed subject convention.
+    /// How the subject names its transaction.
     pub subject_kind: SubjectKind,
-    /// The signed subject digest.
+    /// The digest the attestation binds.
     pub subject: [u8; 32],
-    /// The operation's intent digest.
+    /// Intent digest of the operation.
     pub intent_digest: [u8; 32],
-    /// The signed creation time.
+    /// When the approval was created; the attestation binds it.
     pub created_at_ms: u64,
-    /// The signed waiting expiry.
+    /// Until when consent can be given; the attestation binds it.
     pub expires_at_ms: u64,
-    /// The signed rule lifetime.
+    /// Lifetime the policy rule gave the approval. Verification requires it to
+    /// equal expiry minus creation.
     pub rule_ttl_ms: u64,
-    /// The write-once consent, when recorded.
+    /// The consent, once recorded. It is written once.
     pub consent: Option<ApprovalConsentFacts>,
 }
 
-/// A projection from authenticated storage. Construction grants no authority;
-/// only the durable verifiers construct an [`ApprovalWitness`].
+/// A record read from the authenticated store, with the profile and chain of
+/// that store.
+///
+/// Building one grants nothing: only [`verify_durable_approval`] and
+/// [`verify_durable_intent_approval`] turn it into an [`ApprovalWitness`]. The
+/// caller must take the record from the authenticated store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalFacts {
     profile: String,
@@ -94,7 +107,7 @@ pub struct ApprovalFacts {
 }
 
 impl ApprovalFacts {
-    /// Projects `record` in the authenticated store's profile and chain scope.
+    /// Joins `record` to the profile and chain of the store it was read from.
     #[must_use]
     pub fn new(profile: String, chain: Caip2, record: ApprovalRecordFacts) -> Self {
         Self {
@@ -104,19 +117,19 @@ impl ApprovalFacts {
         }
     }
 
-    /// The authenticated profile scope.
+    /// The profile of the store.
     #[must_use]
     pub fn profile(&self) -> &str {
         &self.profile
     }
 
-    /// The authenticated chain scope.
+    /// The chain of the store.
     #[must_use]
     pub fn chain(&self) -> Caip2 {
         self.chain
     }
 
-    /// The retained record fields.
+    /// The record.
     #[must_use]
     pub fn record(&self) -> &ApprovalRecordFacts {
         &self.record
@@ -135,20 +148,35 @@ fn expired(detail: &str) -> WalletError {
     })
 }
 
-/// Verifies retained envelope consent under the current policy, using the
-/// `presented` proof, or the record's own attestation without one.
-/// No inbox read is performed. `operation` names the caller's admitted operation.
-/// Consumed records can verify retained consent only for that operation.
-/// A witness proves consent; the locked authorization transaction decides reuse.
+/// Verifies the consent of a durable envelope approval against `expected`.
+///
+/// `presented` is the attestation the caller's own ceremony returned. Without
+/// it, the attestation of the record is verified.
+///
+/// The pending store is not read. `operation` is the operation the caller was
+/// admitted for, and the record must belong to it in every state. A consumed
+/// record still verifies: the witness proves consent, and the locked
+/// authorization transaction decides reuse.
 ///
 /// # Errors
 ///
-/// Returns `approval.not_found` for absent facts, `approval.binding_mismatch`
-/// for scope mismatches, and `approval.revoked` for revoked records.
-/// Missing consent, released payloads, clocks, proof and policy failures refuse
-/// with the corresponding approval error, as in [`verify_approval`].
-/// After those checks, an absent operation returns `approval.binding_mismatch`;
-/// another operation returns `approval.consumed`.
+/// Each check refuses before the next:
+///
+/// 1. `approval.not_found` for absent facts.
+/// 2. `approval.binding_mismatch` for a standard profile, or another profile or
+///    chain.
+/// 3. `approval.revoked`; `approval.presence_required` or, after the waiting
+///    time, `approval.expired` without consent; `approval.expired` for a
+///    released payload.
+/// 4. `approval.wrong_kind` for another kind or subject kind, and
+///    `approval.attestation_invalid` for another subject.
+/// 5. The refusals of the attestation key, then `approval.attestation_invalid`
+///    for a proof or a stored clock that does not verify.
+/// 6. `approval.expired` outside the waiting or the execution window.
+/// 7. The refusals of the current policy and of the receipt, as in
+///    [`verify_approval`].
+/// 8. `approval.binding_mismatch` without an operation, and `approval.consumed`
+///    for another operation.
 #[allow(clippy::too_many_arguments, reason = "explicit verification boundary")]
 pub fn verify_durable_approval(
     facts: Option<&ApprovalFacts>,
@@ -173,17 +201,21 @@ pub fn verify_durable_approval(
     )
 }
 
-/// Verifies retained canonical intent consent under a fresh classic decision.
-/// Allow preserves the signed lifetime; RequireApproval must match that lifetime.
-/// The resulting witness keeps the original signed times and consent clock.
-/// `operation` names the caller's admitted operation, including for consumed facts.
-/// Consent verification grants no new authorization outside the locked transaction.
+/// Verifies the consent of a durable intent approval under a fresh policy
+/// decision.
+///
+/// `presented` is used as in [`verify_durable_approval`]. The signed lifetime
+/// stands when the decision is Allow. A decision that requires approval must
+/// give the same lifetime. The envelope may have been rebuilt since the consent,
+/// so the waiting time bounds only the consent; the execution window bounds the
+/// use.
 ///
 /// # Errors
 ///
-/// The errors of [`verify_durable_approval`], plus `approval.attestation_invalid`
-/// for a decision that does not govern the intent and `approval.wrong_kind`
-/// for envelope or x402 facts.
+/// The refusals of [`verify_durable_approval`], in its order. In step 4 an
+/// envelope approval returns `approval.wrong_kind`. After step 5,
+/// `approval.attestation_invalid` answers a decision that does not govern the
+/// intent.
 #[allow(
     clippy::too_many_arguments,
     reason = "each input belongs to the verification boundary"
@@ -379,8 +411,8 @@ fn verify(
     })
 }
 
-/// Whether an admitted operation equals the approval's retained operation.
-/// This predicate grants no authority; each caller preserves its refusal order.
+/// Whether the caller was admitted for the operation the approval belongs to.
+/// An absent operation never matches.
 #[must_use]
 pub fn approval_operation_matches(recorded: &[u8; 16], admitted: Option<&[u8; 16]>) -> bool {
     admitted == Some(recorded)

@@ -1,24 +1,23 @@
-//! Shared audit-log redaction helpers for audit decision reasons and
-//! observability fields.  Sibling callers include
-//! [`crate::audit_log::entry::redact_free_text`] and the observability
-//! redaction layer; candidates are accepted only after `stellar-strkey`
-//! validation, so prefix-only prose such as `"My account is on hold"` is not
-//! redacted.
+//! Redaction of account-like strkeys in free text, for audit decision reasons
+//! and observability fields.
+//!
+//! A candidate is redacted only when `stellar-strkey` validates it, so prose
+//! such as `"My account is on hold"` stays readable.
 
-// SEP-23 base32-encoded strkey lengths: 35 raw bytes (1 version + 32 payload + 2 CRC16)
-// encode to 56 chars for G, C, and T keys; 43 raw bytes (1 + 32 + 8 id + 2 CRC16) encode
-// to 69 chars for M and W keys.
+// SEP-23 lengths in base32: 35 raw bytes (version, 32-byte payload, CRC16) give
+// 56 characters, and 43 raw bytes (with an 8-byte id) give 69.
 const STANDARD_STRKEY_LEN: usize = 56;
 const MUXED_STRKEY_LEN: usize = 69;
 
-/// Replaces each substring in `input` that `stellar_strkey` validates as one of
-/// the kinds this function's match accepts with its first five characters,
-/// `...`, and its last five.
+/// Replaces each valid `G`, `C`, `T`, `M`, `W`, or `P` strkey in `input` with
+/// its first five characters, `...`, and its last five.
 ///
-/// # Returns
+/// Every other kind passes through unchanged, a secret seed (`S`) included. Text
+/// that can hold one goes through
+/// [`redact_free_text`](crate::audit_log::entry::redact_free_text), which removes
+/// seeds after this step.
 ///
-/// Returns `(redacted, did_redact)`, where `did_redact` is `true` iff at least
-/// one validated strkey was replaced.
+/// Returns the text and whether anything was replaced.
 pub(crate) fn redact_account_strkeys_first5_last5(input: &str) -> (String, bool) {
     use stellar_strkey::Strkey;
 
@@ -76,16 +75,9 @@ fn account_strkey_candidate_lengths(first: u8) -> &'static [usize] {
     match first {
         b'G' | b'C' | b'T' => &[STANDARD_STRKEY_LEN],
         b'M' | b'W' => &[MUXED_STRKEY_LEN],
-        // SignedPayloadEd25519 (`P`) is variable length in stellar-strkey.
-        // The on-wire binary form is `1 + 32 + 4 + padded_payload + 2`
-        // bytes, where `padded_payload ∈ {4, 8, ..., 64}` (inner payload
-        // length is padded to the next multiple of 4 per the SEP-23 strkey
-        // spec).  The base32-no-pad encoded length is
-        // `(binary_len * 8 + 4) / 5`, yielding 16 distinct canonical lengths.
-        // Scanning only these (descending for greedy-longest-first) avoids
-        // 81 impossible `Strkey::from_string` attempts on `P`-prefix paths.
-        // The 16 values are verified by the
-        // `signed_payload_all_canonical_lengths_are_redacted` test.
+        // Only 16 lengths can validate. The raw form holds a version byte, a
+        // 32-byte key, a 4-byte payload length, the payload padded to a
+        // multiple of 4 from 4 to 64 bytes, and a CRC16.
         b'P' => &[
             165, 159, 152, 146, 140, 133, 127, 120, 114, 108, 101, 95, 88, 82, 76, 69,
         ],

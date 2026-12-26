@@ -1,56 +1,34 @@
-//! Typed hex-codec and hex-redaction helpers.
-//!
-//! Centralizes lowercase hex encoding, 32-byte hex decoding, and
-//! fixed-length hex display and redaction helpers across workspace crates.
-//! The implementation uses no external `hex` crate, keeping typed errors
-//! and avoiding an extra dependency.
+//! Hexadecimal text of hashes and other bytes: encoding, decoding and shortened
+//! forms for display.
 
 use thiserror::Error;
 
-/// SHA-256 produces 256 bits (FIPS 180-4, section 6.2): 32 bytes, two hex characters each.
+/// Hex digits of a SHA-256 digest: 32 bytes (FIPS 180-4).
 pub const SHA256_HEX_LEN: usize = 64;
 
-// ── Error type ────────────────────────────────────────────────────────────────
-
-/// Errors from hex decoding operations.
-///
-/// Errors carry only lengths and positions, never input bytes.
+/// Why a text is not the expected hex. It holds lengths and positions, never
+/// input bytes.
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HexDecodeError {
-    /// Input UTF-8 byte length was not `expected * 2` bytes.
+    /// The input does not have two digits per expected byte.
     #[error("hex input has wrong length: expected {expected} bytes ({} hex chars), got {actual} input bytes", expected * 2)]
     InvalidLength {
-        /// Expected number of decoded output bytes.
+        /// The number of bytes to decode.
         expected: usize,
-        /// Actual input length in UTF-8 bytes (`str::len`).
+        /// The length of the input in bytes.
         actual: usize,
     },
 
-    /// The byte at `offset` is not a valid ASCII hexadecimal digit.
-    ///
-    /// `offset` is the 0-based UTF-8 byte offset into the input string.
+    /// The input holds a byte that is not an accepted hex digit.
     #[error("invalid hex digit at offset {offset}")]
     InvalidChar {
-        /// 0-based UTF-8 byte offset into the input string.
+        /// The byte offset, from zero.
         offset: usize,
     },
 }
 
-// ── Public functions ──────────────────────────────────────────────────────────
-
-/// Encodes `bytes` as lowercase hex without external `hex` crate dependency.
-///
-/// Allocates exactly `bytes.len() * 2` chars.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::hex::encode;
-///
-/// assert_eq!(encode(&[0x0f, 0xab]), "0fab");
-/// assert_eq!(encode(&[]), "");
-/// ```
+/// Encodes bytes as lowercase hex.
 #[must_use]
 pub fn encode(bytes: &[u8]) -> String {
     bytes
@@ -62,15 +40,12 @@ pub fn encode(bytes: &[u8]) -> String {
         })
 }
 
-/// Decodes a 64-byte ASCII hex literal into 32 bytes at compile time.
-///
-/// Accepts both lowercase and uppercase ASCII hex digits. Intended for
-/// compile-time constant hashes such as pinned contract WASM hashes.
+/// Decodes a 64-digit hex literal of either letter case in a constant.
 ///
 /// # Panics
 ///
-/// Panics (causing a compile error in `const` evaluation) if `hex.len() != 64`
-/// or if any byte is not an ASCII hexadecimal digit.
+/// On another length or another byte, which stops the build when the call is in
+/// a constant. Run-time input goes to [`decode_hex32`].
 ///
 /// # Examples
 ///
@@ -106,45 +81,24 @@ pub const fn decode_hex32_const(hex: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Decodes a 64-byte ASCII hex string into 32 bytes.
+/// Decodes 64 hex digits of either letter case into 32 bytes.
 ///
-/// Accepts both lowercase and uppercase ASCII hex digits.
+/// Two texts can decode to the same bytes. Where the text itself is an identity,
+/// use [`decode_lower_hex32`].
 ///
 /// # Errors
 ///
-/// - [`HexDecodeError::InvalidLength`] if `hex.len() != 64` (in UTF-8 bytes).
-/// - [`HexDecodeError::InvalidChar`] if any byte is not an ASCII hex digit,
-///   reporting its 0-based UTF-8 byte offset.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::hex::decode_hex32;
-///
-/// let result = decode_hex32("0000000000000000000000000000000000000000000000000000000000000000");
-/// assert_eq!(result.unwrap(), [0u8; 32]);
-///
-/// let err = decode_hex32("short");
-/// assert!(err.is_err());
-/// ```
+/// Returns [`HexDecodeError::InvalidLength`], or [`HexDecodeError::InvalidChar`]
+/// for the first byte that is no hex digit.
 pub fn decode_hex32(hex: &str) -> Result<[u8; 32], HexDecodeError> {
     decode_hex32_with(hex, char_to_nibble)
 }
 
-/// Decodes exactly 32 bytes from lowercase hexadecimal, rejecting uppercase.
+/// Decodes 64 lowercase hex digits into 32 bytes, so each value has one text.
 ///
 /// # Errors
 ///
-/// Returns the wrong input length or the first invalid byte's offset.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::hex::decode_lower_hex32;
-///
-/// assert_eq!(decode_lower_hex32(&"ab".repeat(32)).unwrap(), [0xab; 32]);
-/// assert!(decode_lower_hex32(&"AB".repeat(32)).is_err());
-/// ```
+/// The errors of [`decode_hex32`]; an uppercase digit is an invalid byte.
 pub fn decode_lower_hex32(hex: &str) -> Result<[u8; 32], HexDecodeError> {
     decode_hex32_with(hex, |b| {
         char_to_nibble(b).filter(|_| !b.is_ascii_uppercase())
@@ -171,54 +125,26 @@ fn decode_hex32_with(
     Ok(out)
 }
 
-/// Returns `true` when `s` has byte length `len` and contains only lowercase
-/// ASCII hex digits (`0-9`, `a-f`).
-///
-/// Uppercase digits, non-ASCII input and any other length return `false`.
-/// The function never panics.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::hex::{is_lower_hex, SHA256_HEX_LEN};
-///
-/// assert!(is_lower_hex(&"ab".repeat(32), SHA256_HEX_LEN));
-/// assert!(!is_lower_hex(&"AB".repeat(32), SHA256_HEX_LEN));
-/// ```
+/// Returns whether `s` is exactly `len` lowercase hex digits.
 #[must_use]
 pub fn is_lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Renders the first 8 bytes of a 32-byte Wasm hash as 16 lowercase hex
-/// characters.
+/// Renders the first 8 bytes of a Wasm hash as 16 hex digits, for display.
 ///
-/// This is the encoding of every `*_first8` display value: audit fields,
-/// log fields and error details whose name carries the `first8` label. Two
-/// hashes that share their first eight bytes render equal, so a rendering
-/// identifies a hash for display only and never takes part in a pin
-/// comparison; pins compare all 32 bytes
-/// ([`crate::audit_log::WasmHashPin`]).
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::hex::wasm_hash_first8_hex;
-///
-/// let mut hash = [0u8; 32];
-/// hash[..8].copy_from_slice(&[0x67, 0x80, 0x06, 0x90, 0x9b, 0x50, 0xc6, 0xc3]);
-/// assert_eq!(wasm_hash_first8_hex(&hash), "678006909b50c6c3");
-/// ```
+/// The text identifies no code: another hash can share these bytes. A pin
+/// compares all 32 bytes ([`crate::audit_log::WasmHashPin`]).
 #[must_use]
 pub fn wasm_hash_first8_hex(hash: &[u8; 32]) -> String {
     encode(&hash[..8])
 }
 
-/// Redacts a hex string to `"first8...last8"` form.
+/// Shortens a hex text to its first and last 8 characters, for logs and tables.
 ///
-/// Used for WASM hashes, transaction hashes, and salt values in audit-log
-/// entries and tracing events. Returns `"<short>"` for inputs shorter than
-/// 16 hex characters.
+/// A text below 16 characters gives `<short>`. A text of exactly 16 characters
+/// appears in full, so this hides nothing of a short secret. The input is not
+/// checked to be hex.
 ///
 /// # Examples
 ///
@@ -227,7 +153,6 @@ pub fn wasm_hash_first8_hex(hash: &[u8; 32]) -> String {
 ///
 /// let h = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 /// assert_eq!(redact_hex_first8_last8(h), "00112233...ccddeeff");
-/// assert_eq!(redact_hex_first8_last8("short"), "<short>");
 /// ```
 #[must_use]
 pub fn redact_hex_first8_last8(hex: &str) -> String {
@@ -239,8 +164,6 @@ pub fn redact_hex_first8_last8(hex: &str) -> String {
     format!("{}...{}", &hex[..prefix_end], &hex[suffix_start..])
 }
 
-// ── Private helpers ───────────────────────────────────────────────────────────
-
 const fn char_to_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -249,8 +172,6 @@ const fn char_to_nibble(b: u8) -> Option<u8> {
         _ => None,
     }
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

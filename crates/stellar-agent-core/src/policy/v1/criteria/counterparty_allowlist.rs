@@ -1,163 +1,29 @@
 //! Counterparty allowlist criterion.
 //!
-//! `CounterpartyAllowlistCriterion` checks that the destination account or
-//! asset issuer in the current tool call appears on a configured allowlist.
-//!
-//! # Supported kinds
-//!
-//! - `G_ACCOUNT`: G or M destination address.
-//! - `C_ACCOUNT`: C or W destination address.
-//! - `KNOWN_ISSUER`: asset issuer G-strkey for non-native payments.
-//! - `HOME_DOMAIN`: the `home_domain` field of the destination's on-chain
-//!   `AccountEntry`, resolved via `AccountIdentityView::home_domain`.
-//!
-//! Unsupported kinds (`SEP10_IDENTITY`, `ONE_TIME_ADDRESS`) return
-//! [`DenyReason::CounterpartyKindUnsupported`] rather than silently allowing;
-//! these kinds are reserved for future wiring.
-//!
 //! # TOML shape
 //!
 //! ```toml
 //! { kind = "counterparty_allowlist", kinds = ["G_ACCOUNT"], allowlist = ["GABC...", "GXYZ..."] }
-//! { kind = "counterparty_allowlist", kinds = ["KNOWN_ISSUER"], allowlist = ["USDC:GA5Z..."] }
 //! { kind = "counterparty_allowlist", kinds = ["KNOWN_ISSUER"], allowlist = ["USDC:GA5Z..."], gate_inflows = true }
 //! { kind = "counterparty_allowlist", kinds = ["HOME_DOMAIN"], allowlist = ["circle.com", "stellar.org"] }
-//! ```
-//!
-//! `kinds` selects address alternatives and other required checks.
-//! `allowlist` is the approved set for all listed kinds. `gate_inflows` (bool, default
-//! `false`) is a `KNOWN_ISSUER`-only opt-in; see the KNOWN_ISSUER section
-//! below.
-//!
-//! # Address kinds
-//!
-//! G and C kinds are alternatives in one address check. A destination is
-//! listed only when its kind is selected and its exact string or base address
-//! occurs in the list. M uses G_ACCOUNT and its G base; W uses C_ACCOUNT
-//! and its C base. Entries compare byte for byte. An exact M or W entry
-//! covers only that mux id. Payment-envelope decoding supplies the full M.
-//! The check runs at the first address kind; duplicates add no check.
-//! Issuer and domain checks remain required before the unlisted mode applies.
-//! With no address kind, no address check runs.
-//!
-//! Missing destinations are unverifiable. Other strkey forms and malformed
-//! strings return an evaluation error without the input or decoder detail.
-//! Raw arguments receive a denial for an unlisted address in every mode.
-//! The opaque own-rule check of SEP-43 signing, undecodable staged pay or claim
-//! envelopes, and generic bundle inners refuse even under `allow_opaque_signing`.
-//! That check has no evaluated effects: no recipient class or amount exists for
-//! a budget or approval threshold to bind. Each decoded SEP-43 payment then
-//! reaches its payment tool's rule with evaluated effects.
-//! A budget refuses generic bundle inners before evaluating any inner.
-//!
-//! # KNOWN_ISSUER logic
-//!
-//! Reads each checked leg's asset from [`crate::policy::v1::ValueEffects`],
-//! falling back to `args["asset"]` only when `classify_value` returns
-//! `NotApplicable`. For non-native assets (`"CODE:G...issuer"`), the issuer
-//! G-strkey matches allowlist entries written as either `"CODE:Gissuer"` or a
-//! bare issuer G-strkey. Native assets pass through.
-//!
-//! ## Debit-only scoping (default) and the `gate_inflows` opt-in
-//!
-//! By default `KNOWN_ISSUER` checks only DEBIT legs (an outflow leaving the
-//! wallet); an inflow leg (e.g. a vault withdraw or a DEX trade's receive
-//! withdrawal, [`ActionKind::carries_debit`](crate::policy::v1::value::ActionKind::carries_debit)
-//! `== false`) is never scrutinised, so tokens received from an
-//! un-allowlisted issuer are not gated. Setting the criterion's `gate_inflows`
-//! flag to `true` (TOML: `gate_inflows = true`; default `false`, debit-only)
-//! extends `KNOWN_ISSUER` to evaluate EVERY leg of the descriptor,
-//! debit and inflow alike: an inflow leg whose asset issuer is not
-//! allowlisted denies with the same [`DenyReason::CounterpartyDenied`] shape,
-//! with an inflow-specific `value` detail so an operator can distinguish an
-//! inflow denial from a debit denial in triage. An inflow leg whose asset is
-//! `None` (unresolved, e.g. a share-denominated withdrawal with no
-//! resolvable underlying asset) denies fail-closed when `gate_inflows` is
-//! `true`, matching the asset-`None` debit handling.
-//! `gate_inflows` affects `KNOWN_ISSUER` only; the other counterparty kinds
-//! (`G_ACCOUNT` / `C_ACCOUNT` / `HOME_DOMAIN`) apply their own leg
-//! scoping regardless of this flag.
-//!
-//! # HOME_DOMAIN logic: trust model
-//!
-//! `home_domain` on `AccountEntry` is a **self-asserted** field: any account
-//! can set it to an allowlisted string via `SetOptions` at zero cost. Matching
-//! the self-assertion alone (the behavior for the other kinds) lets an attacker-controlled
-//! account impersonate an allowlisted operator simply by copying that
-//! operator's `home_domain` string onto its own `AccountEntry`; the homoglyph
-//! defence below bounds which BYTES the string may contain, not whether the
-//! assertion is true.
-//!
-//! `HOME_DOMAIN` therefore requires a **verified, bidirectional** binding
-//! before the allowlist is even consulted:
-//!
-//! 1. The destination account's on-chain `home_domain` resolves via
-//!    [`crate::policy::v1::AccountIdentityView::home_domain`] (self-asserted;
-//!    the same shape as every other kind's deny).
-//! 2. Strict-ASCII homoglyph defence on the resolved value.
-//! 3. **Domain verification**: [`EvalContext::counterparty_cache`] must be
-//!    populated AND report a live binding for the domain
-//!    ([`crate::policy::v1::CounterpartyCacheView::has_resolved`]): proof the
-//!    wallet operator has independently fetched a real `stellar.toml` at that
-//!    domain (via `stellar-agent counterparty warm-up` or
-//!    `stellar-agent counterparty refresh <domain>`), not merely that the
-//!    on-chain field contains a plausible-looking string.
-//! 4. **Account-listing verification**: the resolved domain's cached
-//!    `stellar.toml` `ACCOUNTS` list must name THIS account
-//!    ([`crate::policy::v1::CounterpartyCacheView::is_account_listed`]), the
-//!    bidirectional half of the proof.  Without it, step 3 alone would still
-//!    let any account that copies an ALREADY-cached, legitimate operator's
-//!    `home_domain` string pass, since `has_resolved` is keyed by domain only.
-//! 5. Only once steps 3–4 both pass does the resolved domain get checked
-//!    against the operator's `allowlist`; a verified-but-non-allowlisted
-//!    domain still denies, distinctly from an unverified one (see the `value`
-//!    field on each deny below).
-//!
-//! # Cache freshness
-//!
-//! `HOME_DOMAIN` rules require a live entry that lists the counterparty account.
-//! A binding is evidence for one hour from its fetch. Operators run
-//! `stellar-agent counterparty warm-up` on a schedule shorter than one hour.
-//! Warm-up refreshes domain candidates from criteria containing `HOME_DOMAIN`,
-//! skipping Stellar strkeys and `CODE:ISSUER` values. The command
-//! `stellar-agent counterparty refresh <domain>` refreshes one domain.
-//! Warm-up covers only `counterparty_allowlist` criteria, so a policy that uses
-//! the `home_domain_resolved` criterion keeps each domain it relies on live
-//! with a scheduled `stellar-agent counterparty refresh <domain>`.
-//!
-//! # Deny detail
-//!
-//! All `HOME_DOMAIN` denials use [`DenyReason::CounterpartyDenied`] with
-//! `kind = "HOME_DOMAIN"`; the `value` field text distinguishes the failure
-//! mode for operator triage: no on-chain domain, non-ASCII homoglyph, cache
-//! not populated, no live domain binding in the cache, account not listed by the
-//! domain's `stellar.toml`, or (only once verified) not on the allowlist.
-//!
-//! # Unlisted recipients
-//!
-//! A version 2 policy can give one criterion per rule an `unlisted` table,
-//! and every table of the policy equals the first. Equal budget tables share
-//! one counter per asset across the rules that carry them. A rule without a
-//! table, its allow list, and its caps are unaffected. A table decides a call
-//! whose only failure is a debit recipient that is well-formed, verified, and
-//! outside this criterion's own list ([`RecipientClass::Unlisted`]):
-//!
-//! ```toml
 //! { kind = "counterparty_allowlist", kinds = ["G_ACCOUNT"], allowlist = ["GABC..."], unlisted = { mode = "approval" } }
 //! { kind = "counterparty_allowlist", kinds = ["G_ACCOUNT"], allowlist = ["GABC..."], unlisted = { mode = "budget", per_tx_stroops = 2000000, per_period_stroops = 5000000, asset = "native", window = "1d" } }
 //! ```
 //!
-//! - `deny`, the default, returns the criterion's denial.
-//! - `approval` requires approval at any amount.
-//! - `budget` admits the call when its debit in `asset` stays within
-//!   `per_tx_stroops` and, with the window's earlier unlisted debits, within
-//!   `per_period_stroops`. Every rule's budget in one asset and window shares
-//!   the bucket `unlisted:<asset>`.
+//! `kinds` selects the checks and `allowlist` is the one approved set for all
+//! of them. The address kinds are alternatives; the issuer check and the domain
+//! check apply in addition. [`CounterpartyKind`] describes each check.
 //!
-//! A missing destination or asset, an unverified home domain, or an
-//! unsupported kind is [`RecipientClass::Unverifiable`] and keeps the denial in
-//! every mode, as do an inflow-leg denial and the raw-argument path. The
-//! strictest class over the debit legs governs the call.
+//! A call with evaluated effects is checked leg by leg. A call to which value
+//! criteria do not apply is checked by its raw arguments, and an unlisted
+//! counterparty is then denied in every mode.
+//!
+//! # Cache freshness
+//!
+//! `HOME_DOMAIN` needs a live entry in the counterparty cache, which expires
+//! one hour after its fetch by default. `stellar-agent counterparty warm-up`
+//! refreshes the domains of these criteria, so it must run more often than
+//! hourly.
 
 use stellar_strkey::{Strkey, ed25519::PublicKey};
 
@@ -184,25 +50,27 @@ thread_local! {
     static ADDRESS_CHECK_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CounterpartyKind
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The dimension(s) along which a counterparty is identified.
+/// One check of a counterparty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CounterpartyKind {
-    /// A classic or muxed Stellar account address (G or M strkey).
+    /// The destination is a classic account (G) or a muxed account (M). An M
+    /// destination matches its exact string or its G base account.
     GAccount,
-    /// A Soroban contract or muxed contract address (C or W strkey).
+    /// The destination is a contract (C) or a muxed contract (W). A W
+    /// destination matches its exact string or its C base contract.
     CAccount,
-    /// The issuer of the asset being transferred (G-strkey).
+    /// The issuer of a non-native asset is listed, as a G-strkey or as
+    /// `CODE:Gissuer`. The code is not compared, so a `CODE:Gissuer` entry
+    /// admits every asset of that issuer. Only debit legs are checked unless
+    /// [`CounterpartyAllowlistCriterion::with_gate_inflows`] is set.
     KnownIssuer,
-    /// SEP-10 authenticated identity (reserved; not currently evaluated).
+    /// SEP-10 identity. Not supported: a rule that names it refuses.
     Sep10Identity,
-    /// Verified `home_domain` of the destination account.
+    /// The destination account's `home_domain` is listed, and the domain's
+    /// cached `stellar.toml` lists the account.
     HomeDomain,
-    /// Single-use or unverified address (reserved; not currently evaluated).
+    /// Single-use address. Not supported: a rule that names it refuses.
     OneTimeAddress,
 }
 
@@ -216,18 +84,7 @@ impl CounterpartyKind {
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::PolicyFileParseFailed`] for unrecognised strings.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::counterparty_allowlist::CounterpartyKind;
-    ///
-    /// assert_eq!(
-    ///     CounterpartyKind::parse("G_ACCOUNT").unwrap(),
-    ///     CounterpartyKind::GAccount,
-    /// );
-    /// ```
+    /// Returns [`PolicyError::PolicyFileParseFailed`] for an unknown string.
     pub fn parse(s: &str) -> Result<Self, PolicyError> {
         match s {
             "G_ACCOUNT" => Ok(Self::GAccount),
@@ -256,29 +113,18 @@ impl CounterpartyKind {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// RecipientClass / UnlistedMode
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// The class a counterparty criterion assigns to the recipients of a call.
 ///
-/// Only debit legs are classified; an inflow leg has no recipient class. The
-/// strictest class over the legs and kinds governs the call:
-/// `Unverifiable`, then `Unlisted`, then `Listed`. Address alternatives
-/// contribute one class. Reserved kinds are unverifiable even without debits.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::counterparty_allowlist::RecipientClass;
-///
-/// assert_ne!(RecipientClass::Listed, RecipientClass::Unlisted);
-/// ```
+/// Only debit legs are classified. The strictest class over the legs and kinds
+/// governs the call: `Unverifiable`, then `Unlisted`, then `Listed`.
+/// Unsupported kinds are unverifiable even without a debit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecipientClass {
-    /// Each required check passes, including the selected address kind and entry.
+    /// The debit legs pass the configured checks. An inflow, or a domain check
+    /// of a call without a debit, can still deny the call.
     Listed,
-    /// A well-formed, verified recipient that fails a kind or entry requirement.
+    /// A well-formed, verified recipient whose kind is not selected or whose
+    /// value is not listed.
     Unlisted,
     /// A recipient the criterion cannot establish: a missing destination or
     /// asset, an unverified home domain, or an unsupported kind.
@@ -308,8 +154,9 @@ impl RecipientClass {
 /// How a `counterparty_allowlist` criterion treats a well-formed, verified
 /// recipient outside its list.
 ///
-/// A missing or unverified recipient never reaches the mode: it is refused
-/// with the criterion's own denial in every mode.
+/// A missing or unverified recipient never reaches the mode: every mode refuses
+/// it with the criterion's own denial. The loader accepts at most one table per
+/// rule, and all tables of a policy must be equal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UnlistedMode {
@@ -322,17 +169,6 @@ pub enum UnlistedMode {
 }
 
 /// The bounds of an unlisted-recipient budget.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::counterparty_allowlist::UnlistedBudget;
-/// use stellar_agent_core::policy::v1::criteria::per_period_cap::Window;
-///
-/// let budget = UnlistedBudget::new("native".into(), 10, 40, Window::parse("1d").unwrap());
-/// assert_eq!(budget.per_tx_stroops(), 10);
-/// assert_eq!(budget.per_period_stroops(), 40);
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnlistedBudget {
     asset: String,
@@ -383,10 +219,10 @@ impl UnlistedBudget {
         self.window
     }
 
-    /// The bucket every rule's unlisted budget in this asset and window
-    /// shares, at scope specificity 1 as `per_period_cap` uses. Every
-    /// spelling of the asset on the network of `network_passphrase`, its
-    /// asset contract included, names one bucket.
+    /// The bucket that every rule's unlisted budget in this asset and window
+    /// shares. All spellings of the asset on this network, its asset contract
+    /// included, name one bucket. The key holds no policy digest, so re-signing
+    /// the policy keeps the usage.
     fn state_key(&self, profile_name: &str, network_passphrase: &str) -> StateKey {
         StateKey::new(
             profile_name,
@@ -399,8 +235,8 @@ impl UnlistedBudget {
         )
     }
 
-    /// The limit every recorded entry carries, so the durable reservation
-    /// write re-applies the rolling-window bound.
+    /// The limit that every recorded entry carries, so the durable reservation
+    /// write repeats the rolling-window comparison.
     fn window_limit(&self) -> WindowLimit {
         WindowLimit::Unlisted {
             asset: self.asset.clone(),
@@ -414,67 +250,31 @@ impl UnlistedBudget {
 const UNLISTED_APPROVAL_REASON: &str =
     "counterparty_allowlist: an unlisted recipient requires approval";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CounterpartyAllowlistCriterion
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Counterparty allowlist criterion.
+/// Checks the destination and the asset issuer of a call against one approved
+/// set.
 ///
-/// Checks that the destination account or asset issuer is present in the
-/// configured `allowlist`. Address kinds are alternatives; issuer and domain
-/// checks are conjoined with them. The first denial follows `kinds`.
-///
-/// An optional [`UnlistedMode`] decides a call whose only failure is a
-/// well-formed, verified recipient outside the list. Every other failure keeps
-/// the criterion's first denial in every mode.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::counterparty_allowlist::{
-///     CounterpartyAllowlistCriterion, CounterpartyKind,
-/// };
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-///
-/// let criterion = CounterpartyAllowlistCriterion::new(
-///     vec![CounterpartyKind::GAccount],
-///     vec!["GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN".to_owned()],
-/// );
-/// assert_eq!(criterion.kind(), "counterparty_allowlist");
-/// ```
+/// The address kinds form one check, and every other kind must pass as well. An
+/// optional [`UnlistedMode`] decides a call whose only failure is a
+/// well-formed, verified recipient outside the list.
 #[derive(Debug, Clone)]
 pub struct CounterpartyAllowlistCriterion {
-    /// Counterparty dimensions to check.
+    /// The checks; the first denial follows this order.
     kinds: Vec<CounterpartyKind>,
-    /// Approved counterparty entries. For `G_ACCOUNT`/`C_ACCOUNT` these are
-    /// strkeys; for `KNOWN_ISSUER` these are `"CODE:Gissuer"` strings or bare
-    /// issuer G-strkeys.
+    /// Entries compare byte for byte. An M or W entry covers only that mux id.
     allowlist: Vec<String>,
-    /// `KNOWN_ISSUER`-only opt-in: when `true`, evaluates every leg of the
-    /// descriptor (debit and inflow alike) instead of debit legs only.  See
-    /// the module-level `# KNOWN_ISSUER logic` section.  Defaults to `false`.
+    /// Whether `KNOWN_ISSUER` also checks inflow legs.
     gate_inflows: bool,
     /// The treatment of an unlisted recipient; `None` keeps the denial.
     unlisted: Option<UnlistedMode>,
 }
 
 impl CounterpartyAllowlistCriterion {
-    /// Constructs a new [`CounterpartyAllowlistCriterion`] with `gate_inflows`
-    /// defaulted to `false` (debit-only `KNOWN_ISSUER` scoping). Use
-    /// [`Self::with_gate_inflows`] to opt in.
+    /// Constructs a criterion that checks the issuer of debit legs only and
+    /// denies an unlisted recipient.
     ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::counterparty_allowlist::{
-    ///     CounterpartyAllowlistCriterion, CounterpartyKind,
-    /// };
-    ///
-    /// let criterion = CounterpartyAllowlistCriterion::new(
-    ///     vec![CounterpartyKind::GAccount],
-    ///     vec!["GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN".to_owned()],
-    /// );
-    /// ```
+    /// With `HOME_DOMAIN`, a domain entry must be lowercase, because it is
+    /// compared with the lowercased on-chain value. The policy loader enforces
+    /// that.
     #[must_use]
     pub fn new(kinds: Vec<CounterpartyKind>, allowlist: Vec<String>) -> Self {
         Self {
@@ -485,21 +285,11 @@ impl CounterpartyAllowlistCriterion {
         }
     }
 
-    /// Sets the `KNOWN_ISSUER`-only `gate_inflows` opt-in.
+    /// Sets whether `KNOWN_ISSUER` also checks the assets the call receives.
     ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::counterparty_allowlist::{
-    ///     CounterpartyAllowlistCriterion, CounterpartyKind,
-    /// };
-    ///
-    /// let criterion = CounterpartyAllowlistCriterion::new(
-    ///     vec![CounterpartyKind::KnownIssuer],
-    ///     vec!["USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN".to_owned()],
-    /// )
-    /// .with_gate_inflows(true);
-    /// ```
+    /// By default a token received from an unlisted issuer passes. With `true`
+    /// an inflow leg is denied when its issuer is not listed or its asset is
+    /// unresolved. The other kinds ignore this flag.
     #[must_use]
     pub fn with_gate_inflows(mut self, gate_inflows: bool) -> Self {
         self.gate_inflows = gate_inflows;
@@ -507,28 +297,13 @@ impl CounterpartyAllowlistCriterion {
     }
 
     /// Sets the treatment of an unlisted recipient.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::counterparty_allowlist::{
-    ///     CounterpartyAllowlistCriterion, CounterpartyKind, UnlistedMode,
-    /// };
-    ///
-    /// let criterion = CounterpartyAllowlistCriterion::new(
-    ///     vec![CounterpartyKind::GAccount],
-    ///     vec!["GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN".to_owned()],
-    /// )
-    /// .with_unlisted(UnlistedMode::Approval);
-    /// assert_eq!(criterion.unlisted(), Some(&UnlistedMode::Approval));
-    /// ```
     #[must_use]
     pub fn with_unlisted(mut self, mode: UnlistedMode) -> Self {
         self.unlisted = Some(mode);
         self
     }
 
-    /// Returns whether the `KNOWN_ISSUER`-only inflow-gating opt-in is set.
+    /// Returns whether `KNOWN_ISSUER` also checks inflow legs.
     #[must_use]
     pub fn gate_inflows(&self) -> bool {
         self.gate_inflows
@@ -549,19 +324,15 @@ impl CounterpartyAllowlistCriterion {
         }
     }
 
-    /// Classifies the recipients of the call against this criterion's own
-    /// list.
+    /// Classifies the recipients of the call against this criterion's own list.
     ///
-    /// Returns `None` unless the call carries resolved value effects. Debit
-    /// legs only are classified, with the same per-kind checks the criterion
-    /// applies. With no debit, address, issuer and domain kinds leave `Listed`;
-    /// a reserved kind makes it `Unverifiable`. An M entry matches exactly,
-    /// and a G entry covers its muxed destinations.
+    /// Returns `None` unless the call carries resolved value effects. A call
+    /// without a debit is `Listed`, except under an unsupported kind.
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] for a malformed
-    /// destination strkey or asset issuer, as the criterion's evaluation does.
+    /// destination strkey or asset issuer.
     pub fn recipient_class(
         &self,
         ctx: &EvalContext<'_>,
@@ -573,13 +344,13 @@ impl CounterpartyAllowlistCriterion {
     }
 }
 
-/// The result of an evaluation before it maps to the deny-only or the
-/// decision interface.
+/// The result of an evaluation before it maps to the deny-only or the decision
+/// interface.
 enum Outcome {
     Pass,
     Deny(DenyReason),
-    /// An unlisted recipient under `approval`, with the denial the deny-only
-    /// interface returns.
+    /// The unlisted mode asks for approval. The deny-only interface returns the
+    /// denial.
     Escalate(DenyReason),
 }
 
@@ -684,33 +455,22 @@ impl Criterion for CounterpartyAllowlistCriterion {
         self.budget().is_some()
     }
 
-    /// Evaluates address alternatives once and conjoins the other checks.
+    /// Returns the first denial of the configured checks, unless the unlisted
+    /// mode passes the call or replaces the denial.
     ///
-    /// Returns `Ok(None)` when required checks pass or the budget admits the call.
-    /// Returns `Ok(Some(DenyReason::CounterpartyDenied))` when a destination
-    /// is not on the allowlist.
-    /// `HOME_DOMAIN` is evaluated against the account's on-chain home domain via
-    /// the identity view. Returns
-    /// `Ok(Some(DenyReason::CounterpartyKindUnsupported))` when an unsupported
-    /// kind (`SEP10_IDENTITY`, `ONE_TIME_ADDRESS`) is listed.
-    ///
-    /// Under `unlisted.mode = "approval"` an unlisted recipient returns the
-    /// denial here; [`Criterion::evaluate_decision`] escalates it. Under
-    /// `budget` an unlisted recipient passes within both bounds and returns
-    /// [`DenyReason::UnlistedBudgetExceeded`] beyond either. On a protected
-    /// profile [`Criterion::evaluate_decision`] escalates that excess.
+    /// The deny-only interface also returns a denial where
+    /// [`Criterion::evaluate_decision`] asks for approval. That concerns an
+    /// unlisted recipient in approval mode, and a payment beyond a budget bound
+    /// on a protected profile.
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::CriterionEvaluationFailed`] for a missing
-    /// raw-argument `args["destination"]`, an invalid destination or issuer
-    /// strkey, an unresolvable debit amount in budget mode, or a state-store
-    /// failure. A missing leg destination in
-    /// [`crate::policy::v1::ValueEffects`] denies with
-    /// [`DenyReason::CounterpartyDenied`] instead. Budget mode also returns
-    /// [`PolicyError::AccountingOverflow`] or
-    /// [`PolicyError::AccountingInvalid`] on checked-sum overflow or invalid
-    /// accounting state.
+    /// Returns [`PolicyError::CriterionEvaluationFailed`] for an invalid
+    /// destination or issuer strkey, and for a raw argument `destination` that
+    /// is missing or not a string. In budget mode an unresolvable debit amount
+    /// and a state-store failure return it too. Budget mode returns
+    /// [`PolicyError::AccountingOverflow`] when a sum does not fit, and
+    /// [`PolicyError::AccountingInvalid`] for a negative amount.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         Ok(match self.outcome(ctx)? {
             Outcome::Pass => None,
@@ -718,9 +478,8 @@ impl Criterion for CounterpartyAllowlistCriterion {
         })
     }
 
-    /// Escalates an unlisted recipient under `approval`, and on a protected
-    /// profile an unlisted payment beyond a budget bound, with the default
-    /// approval lifetime and a fixed reason that names no address.
+    /// Asks for approval with the default lifetime and a fixed reason that
+    /// names no address.
     fn evaluate_decision(&self, ctx: &EvalContext<'_>) -> Result<Decision, PolicyError> {
         Ok(match self.outcome(ctx)? {
             Outcome::Pass => Decision::Allow,
@@ -732,11 +491,11 @@ impl Criterion for CounterpartyAllowlistCriterion {
         })
     }
 
-    /// Accumulates an unlisted inner's transfer into the budget's bundle
-    /// overlay, under the key the budget check reads.
+    /// Adds an unlisted inner transfer to the budget's running total. A listed
+    /// inner consumes no budget.
     ///
-    /// The inner is classified against the list without account views, as the
-    /// bundle evaluation checks it. A listed inner consumes no budget.
+    /// The inner is classified without account views, as the bundle evaluation
+    /// classified it.
     fn accumulate_overlay(
         &self,
         ctx: &EvalContext<'_>,
@@ -782,8 +541,7 @@ impl Criterion for CounterpartyAllowlistCriterion {
         );
     }
 
-    /// Records the confirmed debit to unlisted recipients into the budget's
-    /// window, under the key the budget check reads.
+    /// Records the debit to unlisted recipients into the budget's window.
     fn record_confirmed(&self, ctx: &EvalContext<'_>) -> Result<Vec<WindowEntry>, PolicyError> {
         if self.budget().is_none() {
             return Ok(Vec::new());
@@ -792,17 +550,18 @@ impl Criterion for CounterpartyAllowlistCriterion {
         super::append_window_entry(ctx, entry, self.kind())
     }
 
-    /// Sizes the budget entry of a call the evaluation classified `Unlisted`.
+    /// Sizes the budget entry of a call that the evaluation classified
+    /// `Unlisted`.
     ///
-    /// Reads the class the evaluation carried on the effects and never
-    /// classifies again; a listed call sizes no entry.
+    /// The class comes from the effects and is not determined again, so the
+    /// entry follows the decision that admitted the call.
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] when the effects
-    /// carry no recipient class, and [`PolicyError::AccountingOverflow`]
-    /// when the debit legs overflow their sum. A negative contributing debit
-    /// returns [`PolicyError::AccountingInvalid`].
+    /// carry no recipient class. Returns [`PolicyError::AccountingInvalid`] for
+    /// a negative debit and [`PolicyError::AccountingOverflow`] when the sum
+    /// does not fit.
     fn size(&self, ctx: &EvalContext<'_>, now_ms: u64) -> Result<Option<WindowEntry>, PolicyError> {
         let Some(budget) = self.budget() else {
             return Ok(None);
@@ -854,11 +613,11 @@ impl Criterion for CounterpartyAllowlistCriterion {
 }
 
 impl CounterpartyAllowlistCriterion {
-    /// Evaluates the call: the per-kind checks in order, then the unlisted
-    /// mode for a call whose only failure is an unlisted debit recipient.
+    /// Applies the checks in order, then the unlisted mode to a call whose only
+    /// failure is an unlisted debit recipient.
     fn outcome(&self, ctx: &EvalContext<'_>) -> Result<Outcome, PolicyError> {
-        // Opaque effects and missing value effects refuse. Calls classified
-        // as not applicable use raw arguments and keep denials in every mode.
+        // Raw arguments carry no evaluated recipient or amount for a budget or
+        // an approval to bind, so their denials stand in every mode.
         let effects = match classify_value(ctx) {
             ValueGate::Deny(reason) => return Ok(Outcome::Deny(reason)),
             ValueGate::Effects(effects) => effects,
@@ -909,17 +668,18 @@ impl CounterpartyAllowlistCriterion {
 
     /// Checks an unlisted call against both budget bounds.
     ///
-    /// The attempt sums the debit legs in the budget asset. A debit leg in
-    /// another asset, or without an asset, keeps the criterion's denial. The
-    /// recorded window, the bundle overlay, and the attempt sum without
-    /// overflow before either bound applies. A call beyond a bound escalates
-    /// when the profile's effective requirements are protected, and is denied
-    /// under standard requirements. This decision grants no signing authority.
+    /// A debit leg in another asset, or without an asset, keeps the criterion's
+    /// denial. The recorded window, the bundle overlay, and the debits are
+    /// summed before either bound applies, so an overflow refuses first. Beyond
+    /// a bound, a protected profile asks for approval and a standard profile
+    /// denies.
     ///
     /// # Errors
     ///
-    /// [`PolicyError::AccountingOverflow`] when a sum overflows, or
-    /// [`PolicyError::AccountingInvalid`] for a negative accounting contributor.
+    /// Returns [`PolicyError::AccountingOverflow`] when a sum does not fit and
+    /// [`PolicyError::AccountingInvalid`] for a negative amount. Returns
+    /// [`PolicyError::CriterionEvaluationFailed`] when a debit amount is
+    /// unresolvable or the state store fails.
     fn check_budget(
         &self,
         ctx: &EvalContext<'_>,
@@ -995,7 +755,9 @@ impl CounterpartyAllowlistCriterion {
         Ok(Outcome::Pass)
     }
 
-    /// Classifies every leg of `effects` against each configured kind.
+    /// Classifies the legs of `effects` against each configured kind. Without a
+    /// debit there is no recipient whose domain could be classified, so that
+    /// kind is skipped.
     fn classify_effects(
         &self,
         ctx: &EvalContext<'_>,
@@ -1012,7 +774,8 @@ impl CounterpartyAllowlistCriterion {
         Ok(classification)
     }
 
-    /// Keeps one address check at the first address kind's position.
+    /// The configured kinds, with only the first address kind: G and C are
+    /// alternatives of one check.
     fn check_kinds(&self) -> impl Iterator<Item = &CounterpartyKind> {
         let mut address_seen = false;
         self.kinds.iter().filter(move |kind| {
@@ -1029,7 +792,7 @@ impl CounterpartyAllowlistCriterion {
         })
     }
 
-    /// Dispatches raw arguments when value classification is not applicable.
+    /// Checks the raw arguments of a call to which value criteria do not apply.
     fn evaluate_kind(
         &self,
         kind: &CounterpartyKind,
@@ -1050,9 +813,10 @@ impl CounterpartyAllowlistCriterion {
         }
     }
 
-    /// Checks one dimension over the effects, retaining its first denial.
-    /// Address and issuer checks classify debit legs. A domain check can deny
-    /// without a debit, and reserved kinds always classify as unverifiable.
+    /// Checks one kind over the effects and keeps its first denial.
+    ///
+    /// A domain check can deny a call without a debit, but it then leaves the
+    /// recipient class unchanged.
     fn evaluate_kind_over_effects(
         &self,
         kind: &CounterpartyKind,
@@ -1093,9 +857,10 @@ impl CounterpartyAllowlistCriterion {
         Ok(result)
     }
 
-    /// Matches a destination's kind and its exact string or base address.
-    /// `first_address_kind` is the address kind [`Self::check_kinds`] keeps;
-    /// a missing destination is unverifiable and carries its tag.
+    /// Matches the kind of a destination and its exact string or base address.
+    ///
+    /// `first_address_kind` labels the denial of a missing destination. The
+    /// error for a malformed destination omits the value.
     fn address_check(
         &self,
         ctx: &EvalContext<'_>,
@@ -1157,14 +922,12 @@ impl CounterpartyAllowlistCriterion {
         ctx: &EvalContext<'_>,
         is_debit: bool,
     ) -> Result<Check, PolicyError> {
-        // Native asset has no issuer to check.
         if asset_str.eq_ignore_ascii_case("native") || asset_str.eq_ignore_ascii_case("xlm") {
             return Ok(Check::Listed);
         }
 
         let issuer = parse_asset_issuer(asset_str, ctx)?;
 
-        // Match on the issuer portion of each "CODE:Gissuer" entry or bare G-strkey entry.
         let on_list = self.allowlist.iter().any(|entry| {
             if let Some(list_issuer) = entry.split_once(':').map(|(_, i)| i) {
                 list_issuer == issuer
@@ -1194,11 +957,8 @@ impl CounterpartyAllowlistCriterion {
         leg: &ValueLeg,
         is_debit: bool,
     ) -> Result<Check, PolicyError> {
-        // A checked leg whose asset the dispatch site could not resolve
-        // cannot be checked against the issuer allowlist, so it denies
-        // fail-closed, mirroring the None-destination
-        // posture in `address_check`. A `None` here is never a
-        // silent pass, for either direction.
+        // A leg whose asset is unresolved cannot be checked, so it never
+        // passes.
         let Some(asset_str) = leg.asset.as_deref() else {
             return Ok(Check::Unverifiable(DenyReason::CounterpartyDenied {
                 kind: "KNOWN_ISSUER".to_owned(),
@@ -1219,18 +979,19 @@ impl CounterpartyAllowlistCriterion {
         Ok(self.check_issuer_str(&asset_str, ctx, true)?.denial())
     }
 
-    /// Checks the destination account's `home_domain` against the allowlist,
-    /// requiring a VERIFIED (not merely self-asserted) domain-account binding.
+    /// Checks the destination account's `home_domain` against the allowlist
+    /// after verifying it.
     ///
-    /// See the module-level `# HOME_DOMAIN logic: trust model` section for
-    /// the full 5-step rationale. Reads `home_domain` via
-    /// [`crate::policy::v1::AccountIdentityView::home_domain`] (supplied in
-    /// [`EvalContext::identity_view`]) and cross-checks it against
-    /// [`EvalContext::counterparty_cache`]. Every failure mode denies with
-    /// [`DenyReason::CounterpartyDenied`] and `kind = "HOME_DOMAIN"`; the
-    /// `value` field distinguishes which step failed for operator triage.
-    /// Every unverified step is `Unverifiable`; only a verified domain outside
-    /// the allowlist is `Unlisted`.
+    /// Any account can set `home_domain` to any string at no cost, so a match
+    /// alone would admit an impostor. Two facts prove the binding: the operator
+    /// fetched a real `stellar.toml` from the domain, and that file lists this
+    /// account. Without the second fact, an account could copy a domain that is
+    /// already cached.
+    ///
+    /// The `value` of the denial usually tells an operator which check failed.
+    /// It is empty both without an identity view and without a domain. Only a
+    /// verified domain outside the allowlist is `Unlisted`; every earlier
+    /// failure is `Unverifiable`.
     fn home_domain_check(&self, ctx: &EvalContext<'_>) -> Check {
         fn deny(value: impl Into<String>) -> DenyReason {
             DenyReason::CounterpartyDenied {
@@ -1239,10 +1000,6 @@ impl CounterpartyAllowlistCriterion {
             }
         }
 
-        // Step 1: retrieve the (self-asserted) home_domain from the identity
-        // view. AccountIdentityView has no default home_domain()
-        // implementation, so forgetting to implement it at the dispatch site
-        // is a compile error.
         let Some(identity) = ctx.identity_view else {
             return Check::Unverifiable(deny(String::new()));
         };
@@ -1250,27 +1007,18 @@ impl CounterpartyAllowlistCriterion {
             return Check::Unverifiable(deny(String::new()));
         };
 
-        // Step 2: strict-ASCII enforcement (the homoglyph defence). If the
-        // resolved home_domain contains non-ASCII bytes (e.g. Cyrillic
-        // lookalikes, digit substitutions encoded outside the ASCII range),
-        // the domain cannot satisfy any allowlist entry and is immediately
-        // denied. Non-ASCII bytes are REDACTED from the value to avoid leaking
-        // potentially sensitive data in error/audit envelopes.
+        // A domain with non-ASCII bytes can look like a listed one. The denial
+        // redacts it, so it does not reach output or the audit log.
         if !resolved.bytes().all(|b| b.is_ascii()) {
             return Check::Unverifiable(deny("<non-ascii-redacted>"));
         }
 
-        // Case-insensitive ASCII comparison per RFC 4343. Lowercase the
-        // resolved home_domain so that on-chain entries like "Circle.com"
-        // correctly match a "circle.com" allowlist/cache entry. The homoglyph
-        // defence is not relaxed: Cyrillic lookalikes were already rejected
-        // above; only ASCII-lowercase normalisation is applied here.
+        // Domain names compare without ASCII case (RFC 4343). The cache and the
+        // allowlist hold lowercase names.
         let resolved_lower = resolved.to_ascii_lowercase();
 
-        // Step 3: domain verification. `has_resolved` proves the wallet
-        // operator independently fetched a real stellar.toml at this domain;
-        // it does NOT (by itself) prove this specific account belongs to it,
-        // since the cache is keyed by domain alone.
+        // The cache is keyed by domain, so this proves the domain and not the
+        // account.
         let Some(cache) = ctx.counterparty_cache else {
             return Check::Unverifiable(deny(format!(
                 "{resolved_lower}: not verified (counterparty cache not populated)"
@@ -1284,20 +1032,12 @@ impl CounterpartyAllowlistCriterion {
             )));
         }
 
-        // Step 4: account-listing verification, the bidirectional half of
-        // the proof. Closes the gap step 3 alone would leave open: without
-        // this, any account could self-assert an ALREADY-cached, legitimate
-        // operator's home_domain and pass, since has_resolved does not
-        // distinguish which account a resolved domain belongs to.
         if !cache.is_account_listed(&resolved_lower, identity.account_id()) {
             return Check::Unverifiable(deny(format!(
                 "{resolved_lower}: not verified (account not listed by domain's stellar.toml)"
             )));
         }
 
-        // Step 5: only a VERIFIED domain is checked against the operator's
-        // allowlist. A verified-but-non-allowlisted domain still denies, with
-        // a distinct value text from every unverified-domain deny above.
         if !self.allowlist.iter().any(|entry| entry == &resolved_lower) {
             return Check::Unlisted(deny(resolved_lower));
         }
@@ -1306,11 +1046,8 @@ impl CounterpartyAllowlistCriterion {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Identifies a destination's kind and base address.
+/// Returns the address kind of a destination and its base address, or `None`
+/// for any string that is not a G, M, C, or W strkey.
 pub(in crate::policy::v1) fn destination_form(d: &str) -> Option<(CounterpartyKind, String)> {
     match Strkey::from_string(d).ok()? {
         Strkey::PublicKeyEd25519(_) => Some((CounterpartyKind::GAccount, d.to_owned())),
@@ -1331,14 +1068,11 @@ pub(in crate::policy::v1) fn destination_form(d: &str) -> Option<(CounterpartyKi
     }
 }
 
-/// Resolves the counterparty destination for the current call from raw
-/// `ctx.args`.
+/// Reads the destination from the raw arguments.
 ///
-/// The raw path serves read-only registry tools, Friendbot, rule creation,
-/// and toolset actions whose outer gate carries no payment effects.
-/// Exempted opaque SEP-43 calls, undecodable staged pay or claim envelopes,
-/// and exempted generic bundle inners also reach it. They have no destination
-/// and refuse because no evaluated recipient or amount binds their signing.
+/// A call that signs unread effects under `allow_opaque_signing` also reaches
+/// this path. It carries no destination and is refused here, because no
+/// evaluated recipient binds what it signs.
 ///
 /// # Errors
 ///
@@ -1358,11 +1092,7 @@ fn resolve_destination(ctx: &EvalContext<'_>) -> Result<String, PolicyError> {
         })
 }
 
-/// Resolves the asset for the KNOWN_ISSUER check from raw `ctx.args`.
-///
-/// `None` means the criterion does not apply, matching an absent
-/// `args["asset"]`. See [`resolve_destination`] for why this path is reached
-/// only for tools not classified as value-moving.
+/// Reads the asset from the raw arguments. Without one the issuer check passes.
 fn resolve_asset(ctx: &EvalContext<'_>) -> Option<String> {
     ctx.args
         .get("asset")
@@ -1370,12 +1100,11 @@ fn resolve_asset(ctx: &EvalContext<'_>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Parses `"CODE:G…ISSUER"` and returns the issuer G-strkey.
+/// Returns the issuer of a `"CODE:Gissuer"` asset.
 ///
-/// A refusal names the check, the expected form and the tool; the asset
-/// string and the strkey parser's error stay out of the detail, because the
-/// asset comes from the tool arguments and a refused value can hold a seed
-/// or a credential.
+/// A contract address is refused here, also when it is the asset contract of a
+/// listed issuer. The error omits the asset and the parser's text, because a
+/// refused argument can hold a seed or a credential.
 fn parse_asset_issuer(asset_str: &str, ctx: &EvalContext<'_>) -> Result<String, PolicyError> {
     let issuer = asset_str.split_once(':').map(|(_, i)| i).ok_or_else(|| {
         PolicyError::CriterionEvaluationFailed {
@@ -1386,7 +1115,6 @@ fn parse_asset_issuer(asset_str: &str, ctx: &EvalContext<'_>) -> Result<String, 
         }
     })?;
 
-    // Validate the issuer is a proper G-strkey.
     PublicKey::from_string(issuer).map_err(|_| PolicyError::CriterionEvaluationFailed {
         detail: format!(
             "counterparty_allowlist: asset issuer must be a valid G-strkey for tool '{}'",
@@ -1396,10 +1124,6 @@ fn parse_asset_issuer(asset_str: &str, ctx: &EvalContext<'_>) -> Result<String, 
 
     Ok(issuer.to_owned())
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

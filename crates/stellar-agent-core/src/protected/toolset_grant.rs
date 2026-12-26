@@ -1,17 +1,4 @@
-//! The checked toolset grant facts and protection scope a restricted
-//! payment binds.
-//!
-//! The toolsets runtime implements
-//! [`ToolsetGrantEvidence`](crate::protected::toolset_grant::ToolsetGrantEvidence) for its grant
-//! lease, which derives every fact from its checked invocation and token.
-//! The evidence also reports the effective
-//! [`ProtectionRequirements`](crate::profile::ProtectionRequirements) its
-//! resolution captured, so a consumer compares one scope on mainnet and on a
-//! protected testnet profile alike.
-//! Implementing the trait is a trusted contract: an implementation must own
-//! the coordination locks that keep its grant and installation unchanged
-//! while it lives, and must never take a fact or a requirement from handler
-//! arguments.
+//! What a payment made under a toolset grant takes from that grant.
 
 use crate::asset_id::{AssetIdError, CanonicalAsset};
 use crate::protected::fact::FactDigest;
@@ -20,12 +7,13 @@ use crate::protected::fact::FactDigest;
 pub const FACT_LABEL_TOOLSET_RESTRICTION: &[u8] =
     b"stellar-agent-authz-fact:toolset-restriction:v1";
 
-/// The facts of one checked grant and the exact invocation it was leased for.
+/// The facts of one checked grant and of the invocation it was checked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolsetGrantFacts<'a> {
     /// The stored grant identifier.
     pub grant_id: &'a str,
-    /// The grant's original expiry in Unix milliseconds; nothing renews it.
+    /// The grant's expiry in Unix milliseconds. Nothing extends it, and the
+    /// consumer compares it with the clock.
     pub expires_at_unix_ms: u64,
     /// The authenticated installation identifier.
     pub install_id: &'a str,
@@ -37,22 +25,24 @@ pub struct ToolsetGrantFacts<'a> {
     pub profile_name: &'a str,
     /// The CAIP-2 chain the grant is attested for.
     pub chain_id: &'a str,
-    /// The raw toolset name of the invocation.
+    /// The toolset name as the invocation spells it.
     pub toolset_name: &'a str,
-    /// The raw action name of the invocation.
+    /// The action name as the invocation spells it.
     pub action: &'a str,
-    /// The invocation's exact destination, including any muxed ID.
+    /// The invocation's exact destination, including any muxed ID. The stored
+    /// grant can name the base account instead.
     pub destination: &'a str,
-    /// The invocation's asset spelling.
+    /// The asset as the invocation spells it.
     pub asset: &'a str,
     /// The invocation's amount in stroops.
     pub amount_stroops: i64,
 }
 
 impl ToolsetGrantFacts<'_> {
-    /// The invocation's asset identity, with `XLM` and `native` one asset.
+    /// The invocation's asset. `XLM` and `native` are one asset.
     ///
     /// # Errors
+    ///
     /// Returns the asset parser's error for an unrecognized spelling.
     pub fn canonical_asset(&self) -> Result<CanonicalAsset, AssetIdError> {
         CanonicalAsset::parse_payment_asset(self.asset)
@@ -60,11 +50,13 @@ impl ToolsetGrantFacts<'_> {
 
     /// The fact digest under [`FACT_LABEL_TOOLSET_RESTRICTION`].
     ///
-    /// Fields, in order: `lp` of the grant ID, `u64be` of the original
-    /// expiry, `lp` of the install ID, version, and shasum, `lp` of the
-    /// profile, chain, toolset, action, and destination, `lp` of the
-    /// canonical asset's display form, and `i64be` of the amount. Equivalent
-    /// asset spellings therefore give one digest.
+    /// The caller passes the result of [`Self::canonical_asset`]; the digest
+    /// does not compare `asset` with the invocation. Equivalent spellings of an
+    /// asset then give one digest.
+    ///
+    /// Fields, in order: `lp` of the grant ID, `u64be` of the expiry, `lp` of
+    /// the install ID, version, shasum, profile, chain, toolset, action,
+    /// destination, and the asset's display form, and `i64be` of the amount.
     #[must_use]
     pub fn fact_digest(&self, asset: &CanonicalAsset) -> [u8; 32] {
         let mut digest = FactDigest::new(FACT_LABEL_TOOLSET_RESTRICTION);
@@ -87,19 +79,22 @@ impl ToolsetGrantFacts<'_> {
 
 /// Evidence of a live, checked toolset grant.
 ///
-/// The value owns whatever keeps the grant and its installation unchanged
-/// while it lives; dropping it releases them. The facts and the requirements
-/// describe one checked scope: a consumer compares both with its own checked
-/// context before it relies on the grant.
+/// The authorization trusts an implementation. It holds the locks that keep the
+/// grant and the installation unchanged while it lives, and it takes no fact
+/// and no requirement from handler arguments. The grant lease of the toolsets
+/// runtime meets both.
+///
+/// The locks do not stop the clock. A consumer checks the expiry, and compares
+/// the facts and the requirements with its own checked context, before it
+/// relies on the grant.
 pub trait ToolsetGrantEvidence: Send + Sync {
-    /// The facts the evidence was checked for.
+    /// The facts the grant was checked for.
     fn facts(&self) -> ToolsetGrantFacts<'_>;
 
-    /// The effective protection requirements the grant was resolved and
-    /// rechecked under.
+    /// The protection requirements of the profile the grant was checked under.
     ///
-    /// The value is the one the checked invocation captured from its
-    /// profile. The requirements are admission scope: they are no field of
-    /// the attested grant and no input of [`ToolsetGrantFacts::fact_digest`].
+    /// The attested grant does not store them and
+    /// [`ToolsetGrantFacts::fact_digest`] does not cover them, so the consumer
+    /// compares them itself.
     fn requirements(&self) -> crate::profile::ProtectionRequirements;
 }

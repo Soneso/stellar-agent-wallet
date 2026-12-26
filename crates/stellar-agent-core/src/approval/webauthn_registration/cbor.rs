@@ -1,49 +1,45 @@
-//! A bounded decoder for the CBOR subset a WebAuthn attestation object uses.
+//! A bounded decoder for the CBOR that a WebAuthn attestation object uses.
 //!
-//! The decoder accepts only definite-length items with minimal-length
-//! arguments, no tags, no floating-point or undefined values, no duplicate
-//! map keys, a bounded nesting depth and item count, and no trailing bytes.
-//! It imposes no order on map keys.
+//! The input comes from a browser, so nesting and item count are limited. Each
+//! announced length is checked against the remaining input before anything is
+//! allocated for it.
+//!
+//! The decoder accepts only definite lengths and shortest-form arguments. It refuses
+//! tags, floating-point and undefined values, and two keys of one map with the same
+//! encoded bytes. Map keys may have any order. [`decode_complete`] also refuses
+//! trailing bytes, and [`decode_prefix`] leaves them to its caller.
 
-/// Deepest CBOR nesting the decoder accepts. The attestation object nests
-/// two levels, an extension map at most three.
+/// The deepest nesting, counted from 0 for the outer item. The attestation object
+/// nests two levels, and the rest is room for an extension map.
 const CBOR_MAX_DEPTH: usize = 4;
 
-/// Most CBOR items one decode accepts.
+/// The most items that one decode accepts, nested ones included.
 const CBOR_MAX_ITEMS: usize = 64;
 
-// CBOR additional-information argument-width selectors (RFC 8949 section 3):
-// 0 to 23 carries the argument itself; 24, 25, 26 and 27 announce 1, 2, 4 and
-// 8 following big-endian bytes.
+// Additional-information values of an item head (RFC 8949): up to 23 is the argument
+// itself, and 24 to 27 announce 1, 2, 4 or 8 big-endian bytes.
 pub(super) const INFO_DIRECT_MAX: u8 = 23;
 pub(super) const INFO_ONE_BYTE: u8 = 24;
 pub(super) const INFO_TWO_BYTES: u8 = 25;
 const INFO_FOUR_BYTES: u8 = 26;
 const INFO_EIGHT_BYTES: u8 = 27;
 
-/// A decoded CBOR item of the subset the attestation object uses.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Cbor<'a> {
-    /// Major type 0.
     Unsigned(u64),
-    /// Major type 1: the value is `-1 - n`.
+    /// The value is `-1 - n`.
     Negative(u64),
-    /// Major type 2.
     Bytes(&'a [u8]),
-    /// Major type 3, valid UTF-8.
     Text(&'a str),
-    /// Major type 4.
     Array,
-    /// Major type 5, keys unique.
+    /// The keys are unique.
     Map(Vec<(Cbor<'a>, Cbor<'a>)>),
-    /// Simple values 20 and 21.
     Bool,
-    /// Simple value 22.
     Null,
 }
 
 impl Cbor<'_> {
-    /// The item as an integer, when it is one that fits `i64`.
+    /// Returns the value of an integer that fits `i64`.
     pub(super) fn as_integer(&self) -> Option<i64> {
         match self {
             Self::Unsigned(n) => i64::try_from(*n).ok(),
@@ -53,11 +49,10 @@ impl Cbor<'_> {
     }
 }
 
-/// Why the CBOR decoder refused its input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Malformed;
 
-/// Decodes exactly one item that spans all of `input`.
+/// Decodes one item that must span all of `input`.
 pub(super) fn decode_complete(input: &[u8]) -> Result<Cbor<'_>, Malformed> {
     let (value, used) = decode_prefix(input)?;
     if used == input.len() {
@@ -67,8 +62,8 @@ pub(super) fn decode_complete(input: &[u8]) -> Result<Cbor<'_>, Malformed> {
     }
 }
 
-/// Decodes one item from the start of `input` and returns it with the
-/// number of bytes it spans.
+/// Decodes the first item of `input` and returns the number of bytes it spans. The
+/// caller must account for the bytes that follow.
 pub(super) fn decode_prefix(input: &[u8]) -> Result<(Cbor<'_>, usize), Malformed> {
     let mut decoder = Decoder {
         input,
@@ -97,8 +92,8 @@ impl<'a> Decoder<'a> {
         self.input.len() - self.pos
     }
 
-    /// Reads the argument of an item head, refusing indefinite lengths,
-    /// reserved encodings, and any argument not in its shortest form.
+    /// Refuses indefinite lengths, reserved values and arguments that are not in their
+    /// shortest form, so one value has one encoding.
     fn argument(&mut self, info: u8) -> Result<u64, Malformed> {
         let (value, minimum) = match info {
             0..=INFO_DIRECT_MAX => return Ok(u64::from(info)),
