@@ -1,8 +1,9 @@
-//! Non-consuming verification of strictly loaded approval evidence.
+//! Read-only verification of a stored approval, for status output.
 //!
-//! Inspection grants no signing or retry authority. A commit still compares
-//! its independent expected subject and checks receipt and nonce single use.
-//! Expiry is a view at the supplied time, with no durable clock watermark.
+//! An inspection reports whether the retained consent verifies at one time. It
+//! is no permission to sign or retry: a commit compares its own expected
+//! subject and checks single use. The time comes from the caller, and no stored
+//! clock floor is read or raised.
 
 use zeroize::Zeroizing;
 
@@ -16,40 +17,43 @@ use crate::policy::v1::{PolicyStateStore, verified};
 use crate::profile::{caip2::Caip2, owner_key::OwnerKeyContext, schema::Profile};
 use crate::protected::verified_policy::VerifiedPolicy;
 
-/// The closed diagnostic reasons, ordered by the inspection boundary.
+/// Why an inspection gave its result. One entry can fail several checks; the
+/// result names the first check that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InspectionReason {
-    /// The stored approval was consumed.
+    /// The approval was consumed.
     Consumed,
-    /// The operator rejected the stored approval.
+    /// The operator rejected the approval.
     Rejected,
     /// The durable approval was revoked.
     Revoked,
-    /// Stored proof or its bindings do not verify.
+    /// The proof, or a fact it binds, does not verify.
     AttestationInvalid,
-    /// Required provenance, retained proof, key or policy is unavailable.
+    /// Evidence, the attestation key or the current policy cannot be read, or
+    /// the entry has no form this inspection can verify.
     VerificationUnavailable,
-    /// The applicable stored upper clock boundary has passed.
+    /// The stored expiry or execution boundary has passed.
     Expired,
-    /// The receipt names another policy signature.
+    /// The receipt names another signature of the policy than the current one.
     PolicyResigned,
-    /// The policy has no key for the receipt's credential.
+    /// The current policy no longer lists the receipt's credential.
     CredentialRemoved,
-    /// The attestation layout does not belong to this subject kind.
+    /// The attestation version or the kind does not belong to the subject kind.
     KindMismatch,
-    /// Consent or inspection falls outside the signed execution window.
+    /// The consent or the supplied time is outside the signed or supplied
+    /// window.
     WindowClosed,
-    /// Every applicable check passed.
+    /// Every check passed.
     Ok,
 }
 
-/// A diagnostic result, without an approval witness or consumption effect.
+/// The result of one inspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Inspection {
     /// Whether the retained evidence verifies at the supplied time.
     pub valid: bool,
-    /// The first applicable diagnostic reason.
+    /// The first failed check, or [`InspectionReason::Ok`].
     pub reason: InspectionReason,
 }
 
@@ -61,34 +65,35 @@ impl Inspection {
         }
     }
 
-    /// Required evidence or verification context could not be loaded.
+    /// The result when evidence or its verification context cannot be loaded.
     #[must_use]
     pub fn unavailable() -> Self {
         Self::because(InspectionReason::VerificationUnavailable)
     }
 }
 
-/// Stored evidence from the inbox or the authenticated durable reader.
+/// The stored evidence to inspect.
 #[derive(Debug, Clone, Copy)]
 pub enum InspectionEntry<'a> {
-    /// A strictly decoded inbox entry, cloned before releasing its lock.
+    /// An entry of the pending store. Clone it with [`read_pending_approval`],
+    /// so its lock is free during the inspection.
     Pending(&'a PendingApproval),
-    /// Facts from the authenticated durable store, selected by public nonce.
+    /// The authenticated durable record of the nonce.
     Durable(&'a ApprovalFacts),
 }
 
-/// Additional authenticated execution bounds. They can only narrow the
-/// lifetime verified from the retained consent.
+/// Execution bounds from another authenticated source. They can only narrow the
+/// window of the retained consent.
 #[derive(Debug, Clone, Copy)]
 pub struct ExecutionWindow {
-    /// The inclusive consent boundary.
+    /// First allowed time in Unix milliseconds.
     pub consent_at_ms: u64,
-    /// The exclusive execution boundary.
+    /// First refused time in Unix milliseconds.
     pub expires_at_ms: u64,
 }
 
-/// One verification context, loaded after kind and structural checks.
-/// The key is zeroized on drop; debug output contains no key or proof bytes.
+/// The key and policy one inspection verifies under. The key is zeroized on
+/// drop, and debug output names no field.
 pub struct InspectionContext<'a> {
     key: Zeroizing<[u8; 32]>,
     policy: Option<VerifiedPolicy>,
@@ -104,12 +109,15 @@ impl std::fmt::Debug for InspectionContext<'_> {
 }
 
 impl<'a> InspectionContext<'a> {
-    /// Prechecks stored evidence before loading the gate's HMAC key and one
-    /// compare-only signed policy when the profile requires protected consent.
-    /// `Ok(None)` identifies an unsupported inbox kind.
+    /// Checks the structure of `entry`, then loads the attestation key and, for
+    /// a protected profile, the current signed policy. A consumed, rejected or
+    /// malformed entry therefore answers without a keyring prompt.
+    ///
+    /// Returns `Ok(None)` for a pending kind that inspection does not support.
     ///
     /// # Errors
-    /// Returns the first tombstone, structural or unavailable inspection.
+    /// Returns the inspection result when the structure refuses, or when the
+    /// key or the policy cannot be loaded.
     pub fn for_entry(
         entry: InspectionEntry<'_>,
         profile_name: &'a str,
@@ -167,8 +175,10 @@ fn load_policy(name: &str, profile: &Profile) -> Option<VerifiedPolicy> {
     Some(policy)
 }
 
-/// Inspects stored evidence using a freshly loaded context. Unsupported inbox
-/// kinds return `None`; callers must report unsupported validity as null.
+/// Inspects stored evidence under a freshly loaded context.
+///
+/// Returns `None` for a pending kind that inspection does not support. Report
+/// its validity as unknown, not as invalid.
 #[must_use]
 pub fn inspect_stored_approval(
     entry: InspectionEntry<'_>,
@@ -184,10 +194,12 @@ pub fn inspect_stored_approval(
     }
 }
 
-/// Verifies stored proof without loading, consuming, repairing or auditing.
-/// The context supplies no independent commit expectation or spend permission.
-/// An unsupported inbox kind reports unavailable here; identify it through
-/// [`inspect_stored_approval`] or [`InspectionContext::for_entry`].
+/// Verifies stored evidence under `ctx` and changes nothing.
+///
+/// A pending kind that inspection does not support reports
+/// [`InspectionReason::VerificationUnavailable`]. Use
+/// [`inspect_stored_approval`] or [`InspectionContext::for_entry`] to tell it
+/// apart.
 #[must_use]
 pub fn inspect_approval(
     entry: InspectionEntry<'_>,
@@ -273,8 +285,9 @@ fn precheck<'a>(
                 .attested_approver
                 .clone()
                 .ok_or_else(Inspection::unavailable)?;
-            // The inbox retains the envelope, but no canonical intent digest.
-            // That digest and the original challenge subject need durable facts.
+            // A pending entry holds no intent digest and no challenge subject.
+            // An intent approval therefore verifies only from its durable
+            // record.
             if entry.subject_kind == SubjectKind::IntentDigest {
                 return Err(Inspection::unavailable());
             }
@@ -455,11 +468,12 @@ fn inspect_proof(
     R::Ok
 }
 
-/// Strictly opens and clones the first matching nonce, releasing the inbox
-/// sidecar before the caller reads policy or durable state. It never collects.
+/// Opens the pending store, clones the entry of `nonce` and releases the lock,
+/// so the caller can read policy or durable state without holding it.
 ///
 /// # Errors
-/// Every open failure is `approval.store_open_failed` with a safe cause class.
+/// Every failure to open the store returns `approval.store_open_failed`, as
+/// [`store_open_error`] states.
 pub fn read_pending_approval(
     path: &std::path::Path,
     nonce: &str,
@@ -496,7 +510,8 @@ pub fn read_live_rejection(
         })
 }
 
-/// Maps status opening failures without exposing stored values or paths.
+/// Maps a failure to open the store to `approval.store_open_failed`. The detail
+/// names the cause, never a path or a stored value.
 #[must_use]
 pub fn store_open_error(error: &ApprovalError) -> WalletError {
     let cause = match error {

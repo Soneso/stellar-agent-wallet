@@ -1,29 +1,9 @@
 //! Per-transaction amount cap criterion.
 //!
-//! [`PerTxCapCriterion`] enforces that a single tool call does not transfer
-//! more than a configured maximum in stroops for a given asset.  The criterion
-//! matches only when the tool's asset matches the configured asset; if the
-//! assets differ the criterion returns `Ok(None)` (does not apply).
-//!
-//! # TOML shape
-//!
 //! ```toml
 //! { kind = "per_tx_cap", asset = "native", max_stroops = 1000_0000000 }
 //! { kind = "per_tx_cap", asset = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN", max_stroops = 100_0000000 }
 //! ```
-//!
-//! # Value sizing
-//!
-//! Evaluation is driven by the typed value descriptor in `ctx.value` via
-//! [`crate::policy::v1::value::classify_value`]. It sums every debit leg whose
-//! asset matches this criterion under
-//! [`crate::policy::v1::asset_equivalence::assets_equivalent`].
-//!
-//! Read-only calls are not applicable unless a single-call `MovesValue` tool
-//! lacks populated value effects, which fails closed with
-//! [`DenyReason::UnsizableValueEffect`]. Opaque calls also fail closed with
-//! [`DenyReason::UnsizableValueEffect`].
-//!
 
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::asset_equivalence::assets_equivalent;
@@ -32,53 +12,20 @@ use crate::policy::v1::criteria::descriptor::{BucketDescriptor, BucketKind};
 use crate::policy::v1::value::{ValueGate, asset_normalise, classify_value};
 use crate::policy::{DenyReason, PolicyError};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// PerTxCapCriterion
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Per-transaction amount cap criterion.
+/// Caps the amount of one asset that a single call debits.
 ///
-/// Checks that the attempted transfer in a single tool call does not exceed
-/// `max_stroops` for the configured `asset`.  Returns `Ok(None)` when the
-/// criterion does not apply to the current tool or asset.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::per_tx_cap::PerTxCapCriterion;
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-///
-/// let criterion = PerTxCapCriterion::new("native".into(), 1_000_0000000);
-/// assert_eq!(criterion.kind(), "per_tx_cap");
-/// ```
+/// The cap leaves a debit in another asset unrestricted.
 #[derive(Debug, Clone)]
 pub struct PerTxCapCriterion {
-    /// The asset this cap applies to.  `"native"` for XLM; `"CODE:Gissuer"`
-    /// for non-native assets.
+    /// A native alias, `"CODE:Gissuer"`, or a contract address.
     asset: String,
-    /// The maximum allowed amount in stroops for a single transaction.
-    ///
-    /// `i128` because a single leg's token quantity (e.g. a Soroban SAC
-    /// transfer) can exceed `i64::MAX`.
+    /// Maximum debit of one call, in stroops.
     max_stroops: i128,
 }
 
 impl PerTxCapCriterion {
-    /// Constructs a new [`PerTxCapCriterion`].
-    ///
-    /// `asset` is `"native"` for XLM or `"CODE:G…ISSUER"` for a non-native
-    /// asset.  `max_stroops` is the per-transaction ceiling inclusive:
-    /// an `attempted_stroops == max_stroops` is **allowed**; only
-    /// `attempted_stroops > max_stroops` is denied.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::per_tx_cap::PerTxCapCriterion;
-    ///
-    /// let cap = PerTxCapCriterion::new("native".into(), 5_000_0000000);
-    /// assert_eq!(cap.max_stroops(), 5_000_0000000);
-    /// ```
+    /// Constructs a cap of `max_stroops` for `asset`. A debit of exactly
+    /// `max_stroops` passes.
     #[must_use]
     pub fn new(asset: String, max_stroops: i128) -> Self {
         Self { asset, max_stroops }
@@ -110,20 +57,17 @@ impl Criterion for PerTxCapCriterion {
         )]
     }
 
-    /// Evaluates the per-transaction cap against the current tool call.
+    /// Compares the sum of the matching debits with the cap.
     ///
-    /// Returns `Ok(None)` when the call is not applicable or has no debit leg
-    /// matching the configured asset. Denies with
-    /// [`DenyReason::UnsizableValueEffect`] for opaque or unpopulated
-    /// `MovesValue` calls, [`DenyReason::PerTxCapOverflow`] on checked-sum
-    /// overflow, and [`DenyReason::PerTxCapExceeded`] when the total exceeds
-    /// `max_stroops`.
+    /// A call without a debit in the asset passes. A call whose value cannot be
+    /// sized returns [`DenyReason::UnsizableValueEffect`], whatever its asset.
+    /// A sum that does not fit `i128` returns [`DenyReason::PerTxCapOverflow`].
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::CriterionEvaluationFailed`] when a debit leg
-    /// lacks `asset` or when a matching debit leg lacks `amount`, and
-    /// [`PolicyError::AccountingInvalid`] when a matching amount is negative.
+    /// Returns [`PolicyError::CriterionEvaluationFailed`] when a debit leg has
+    /// no asset or a matching debit leg has no amount, and
+    /// [`PolicyError::AccountingInvalid`] for a negative matching debit.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let overflow = DenyReason::PerTxCapOverflow {
             asset: self.asset.clone(),
@@ -147,21 +91,24 @@ impl Criterion for PerTxCapCriterion {
     }
 }
 
-/// The matching debit total or the value-sizing refusal.
+/// The matching debit total, or the reason there is none.
 pub(super) enum AssetDebitSum {
     NotApplicable,
     Deny(DenyReason),
     Amount(i128),
 }
 
-/// Sums matching debit legs with checked addition and preserves sizing
-/// failures.
+/// Sums the debit legs of the call that match `asset`.
+///
+/// A call that cannot be sized is denied before its assets are compared. An
+/// overflow returns the caller's `overflow` denial.
 ///
 /// # Errors
 ///
-/// Returns sizing errors for missing assets or amounts and
-/// [`PolicyError::AccountingInvalid`] for a negative matching amount. Overflow
-/// returns the caller's governing-limit denial without inventing a debit total.
+/// Returns [`PolicyError::CriterionEvaluationFailed`] when a debit leg has no
+/// asset or a matching debit leg has no amount, because such a debit has no
+/// bound. Returns [`PolicyError::AccountingInvalid`] for a negative matching
+/// debit.
 pub(super) fn checked_asset_debit_sum(
     ctx: &EvalContext<'_>,
     asset: &str,
@@ -172,15 +119,12 @@ pub(super) fn checked_asset_debit_sum(
 
     let criterion_asset = asset_normalise(asset);
 
-    // Unsizable value effects deny before asset matching.
     let effects = match classify_value(ctx) {
         ValueGate::NotApplicable => return Ok(AssetDebitSum::NotApplicable),
         ValueGate::Deny(reason) => return Ok(AssetDebitSum::Deny(reason)),
         ValueGate::Effects(effects) => effects,
     };
 
-    // Debit legs contribute to the configured asset's total. Missing assets
-    // or matching amounts fail closed because the debit cannot be bounded.
     let mut matched = false;
     let mut sum: i128 = 0;
     for leg in effects.legs() {
@@ -212,17 +156,12 @@ pub(super) fn checked_asset_debit_sum(
         sum = next;
     }
 
-    // A call with no matching debit leaves this asset unconstrained.
     if !matched {
         return Ok(AssetDebitSum::NotApplicable);
     }
 
     Ok(AssetDebitSum::Amount(sum))
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -1,33 +1,7 @@
-//! Per-criterion evaluators for `PolicyEngineV1`.
+//! Per-criterion evaluators for [`crate::policy::v1::PolicyEngineV1`].
 //!
-//! Each criterion implements [`Criterion`]. Its rule evaluation returns
-//! [`Decision::Allow`] on pass, [`Decision::Deny`] on failure, or
-//! [`Decision::RequireApproval`] on escalation. Evaluator errors fail closed.
-//!
-//! # Criterion inventory
-//!
-//! | Module | Struct | Kind tag |
-//! |---|---|---|
-//! | `asset_allowlist` | `AssetAllowlistCriterion` | `"asset_allowlist"` |
-//! | `per_tx_cap` | `PerTxCapCriterion` | `"per_tx_cap"` |
-//! | `approval_above` | `ApprovalAboveCriterion` | `"approval_above"` |
-//! | `per_period_cap` | `PerPeriodCapCriterion` | `"per_period_cap"` |
-//! | `rate_limit` | `RateLimitCriterion` | `"rate_limit"` |
-//! | `counterparty_allowlist` | `CounterpartyAllowlistCriterion` | `"counterparty_allowlist"` |
-//! | `minimum_reserve` | `MinimumReserveCriterion` | `"minimum_reserve"` |
-//! | `inner_invocation_count_cap` | `InnerInvocationCountCapCriterion` | `"inner_invocation_count_cap"` |
-//! | `bundle_aggregate_cap` | `BundleAggregateCapCriterion` | `"bundle_aggregate_cap"` |
-//! | `restrict_bundle_to_recognised_kinds` | `RestrictBundleToRecognisedKindsCriterion` | `"restrict_bundle_to_recognised_kinds"` |
-//! | `bundle_per_period_cap` | `BundlePerPeriodCapCriterion` | `"bundle_per_period_cap"` |
-//! | `bundle_per_tx_cap` | `BundlePerTxCapCriterion` | `"bundle_per_tx_cap"` |
-//! | `bundle_rate_limit` | `BundleRateLimitCriterion` | `"bundle_rate_limit"` |
-//! | `quorum_satisfied` | `QuorumSatisfiedCriterion` | `"quorum_satisfied"` |
-//! | `home_domain_resolved` | `HomeDomainResolvedCriterion` | `"home_domain_resolved"` |
-//! | `sep10_session_active` | `Sep10SessionActiveCriterion` | `"sep10_session_active"` |
-//! | `sep45_session_active` | `Sep45SessionActiveCriterion` | `"sep45_session_active"` |
-//! | `total_budget` | `TotalBudgetCriterion` | `"total_budget"` |
-//! | `balance_floor` | `BalanceFloorCriterion` | `"balance_floor"` |
-//! | `memo_binding` | `MemoBindingCriterion` | `"memo_binding"` |
+//! A criterion passes, denies, or asks for approval. The engine returns an
+//! evaluator error instead of a decision, so no call passes on one.
 
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::bundle::{BundleStateOverlay, InnerOpDescriptor};
@@ -35,7 +9,6 @@ use crate::policy::{Decision, DenyReason, PolicyError};
 
 pub(super) mod amount_extract;
 pub mod approval_above;
-/// Restricts every valued leg to pinned asset identities.
 pub mod asset_allowlist;
 pub mod balance_floor;
 pub mod bundle_aggregate_cap;
@@ -81,44 +54,22 @@ pub use total_budget::TotalBudgetCriterion;
 
 /// A single policy criterion evaluated against an [`EvalContext`].
 ///
-/// Implement this trait for each supported criterion kind.  The engine calls
-/// [`Criterion::evaluate_decision`] for every criterion in a matching rule,
-/// in declaration order. A denial stops evaluation. An escalation requires
-/// approval for an `Allow` rule only when no criterion denies.
+/// The engine calls [`Criterion::evaluate_decision`] for the criteria of the
+/// matching rule in declaration order. A bundle takes two passes, each in that
+/// order: the per-inner criteria for each inner, then the bundle-level ones
+/// ([`Self::is_bundle_level`]). The first denial stops the evaluation. An
+/// escalation counts only when no criterion denies, and only an `Allow` rule
+/// adopts it.
 ///
-/// Type inspection lets the loader validate related bounds on parsed criteria.
-/// Implementations MUST be `Send + Sync` because the engine holds criteria
-/// behind `Box<dyn Criterion>` inside an `Arc<PolicyEngineV1>`.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-/// use stellar_agent_core::policy::v1::EvalContext;
-/// use stellar_agent_core::policy::{DenyReason, PolicyError};
-///
-/// /// A criterion that always passes.
-/// #[derive(Debug)]
-/// struct AlwaysPass;
-///
-/// impl Criterion for AlwaysPass {
-///     fn kind(&self) -> &'static str { "always_pass" }
-///
-///     fn evaluate(&self, _ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
-///         Ok(None)
-///     }
-/// }
-///
-/// // Trait object usage:
-/// let c: Box<dyn Criterion> = Box::new(AlwaysPass);
-/// assert_eq!(c.kind(), "always_pass");
-/// ```
-///
+/// The `Any` bound lets the loader compare the bounds of parsed criteria and
+/// lets the engine find a rule's counterparty criteria.
 pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
-    /// Returns the snake_case kind tag (e.g. `"per_tx_cap"`).
+    /// Returns the kind tag as the policy file spells it, for example
+    /// `"per_tx_cap"`.
     ///
-    /// Used by the loader to map TOML criterion entries to the correct concrete
-    /// type.
+    /// The engine and the loader compare this tag with literals. The implicit
+    /// generic-inner refusal of the value-summing bundle caps depends on it,
+    /// and so does the `allow` requirement of `total_budget`.
     fn kind(&self) -> &'static str;
 
     /// Returns whether this criterion holds windowed accounting state.
@@ -126,28 +77,26 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
         false
     }
 
-    /// Checks the criterion using the deny-only interface.
+    /// Checks the criterion with the deny-only interface.
     ///
-    /// An unmet threshold fails closed here. Rule evaluation uses
-    /// [`Self::evaluate_decision`] to distinguish escalation from denial.
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(None)`: criterion passes; continue to the next criterion.
-    /// - `Ok(Some(reason))`: criterion failed; deny with the given reason.
-    /// - `Err(e)`: evaluator error; propagated as [`PolicyError`].
+    /// `Ok(None)` passes and `Ok(Some(reason))` denies. A criterion that can
+    /// ask for approval returns its unmet threshold as a denial here, so a
+    /// caller of this interface fails closed. Rule evaluation uses
+    /// [`Self::evaluate_decision`].
     ///
     /// # Errors
     ///
-    /// Propagates the [`PolicyError`] returned by the criterion, including
-    /// [`PolicyError::CriterionEvaluationFailed`],
-    /// [`PolicyError::AccountingInvalid`], and
-    /// [`PolicyError::AccountingOverflow`].
+    /// Returns a [`PolicyError`] when the criterion cannot be decided: a fact
+    /// is missing or invalid, the state store fails, or an amount does not fit.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError>;
 
-    /// Sizes one accounting entry without changing the state store.
+    /// Sizes the window entry this call would record, without changing the
+    /// state store.
+    ///
+    /// `None` means that the criterion records nothing for the call.
     ///
     /// # Errors
+    ///
     /// Returns an evaluation error when the entry cannot be sized.
     fn size(
         &self,
@@ -157,11 +106,10 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
         Ok(None)
     }
 
-    /// Evaluates this criterion's pass, denial, or approval escalation.
+    /// Evaluates the criterion as a pass, a denial, or a request for approval.
     ///
-    /// `Allow` passes the criterion. `RequireApproval` escalates the rule only
-    /// if the rule allows and every other criterion passes or escalates. `Deny` takes precedence.
-    /// The default maps the deny-only check to `Allow` or `Deny`.
+    /// The default maps [`Self::evaluate`] to `Allow` or `Deny`. A criterion
+    /// that asks for approval overrides it.
     ///
     /// # Errors
     ///
@@ -173,113 +121,74 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
         })
     }
 
-    /// Whether this criterion fires at bundle-level (after all inner
-    /// evaluations complete, with the full inners slice and populated overlay
-    /// available) rather than once per inner.
+    /// Whether this criterion runs once per bundle instead of once per inner.
     ///
-    /// Default `false`: most criteria are per-inner only.
-    ///
-    /// Bundle-level criteria (`inner_invocation_count_cap`,
-    /// `bundle_aggregate_cap`, `restrict_bundle_to_recognised_kinds`, and
-    /// the `bundle_*` variants) override to `true`. These criteria inspect
-    /// the full bundle and run once per bundle; they do NOT participate in
-    /// per-inner evaluation (their `evaluate` impl already short-circuits when
-    /// `ctx.bundle` is `None`).
-    ///
-    /// A criterion that returns `true` here is SKIPPED at per-inner evaluation
-    /// entirely.  Implementations must ensure their `evaluate` is well-defined
-    /// when called at bundle level (the short-circuit on `ctx.bundle.is_none()`
-    /// is the standard approach for criteria that are purely bundle-scoped).
+    /// A bundle-level criterion runs after every inner passed, with all inners
+    /// in `ctx.bundle`. A single call also evaluates it, with `ctx.bundle` set
+    /// to `None`, so `evaluate` must handle that case.
     ///
     /// # Security note
     ///
-    /// Implementations MUST NOT return `true` here unless `evaluate` is
-    /// genuinely bundle-scoped: a criterion that returns `true` is never called
-    /// at per-inner evaluation, which means per-inner state (e.g. per-inner
-    /// amount caps) is never enforced for that criterion. A windowed per-inner
-    /// criterion (see [`Self::windowed`]) MUST keep the default `false`.
+    /// The engine never runs a criterion that returns `true` for a single
+    /// inner. A per-inner limit that returned `true` would go unenforced, so a
+    /// windowed per-inner criterion (see [`Self::windowed`]) keeps the default
+    /// `false`.
     fn is_bundle_level(&self) -> bool {
         false
     }
 
-    /// Whether this criterion records each inner transfer of a confirmed
-    /// bundle as a call of its own.
+    /// Whether this criterion records each inner transfer of a confirmed bundle
+    /// as a call of its own.
     ///
     /// [`crate::policy::v1::PolicyEngineV1::record_confirmed_bundle`] gives
-    /// such a criterion one context per inner, valued and classified as
-    /// [`crate::policy::v1::PolicyEngineV1::evaluate_bundle`] evaluated it, and
-    /// fails when an inner cannot be sized. The bundle evaluation therefore
-    /// refuses an unrecognized inner under a rule carrying such a criterion
-    /// before it evaluates any inner.
-    ///
-    /// Default `false`.
+    /// such a criterion one context per inner and fails when an inner is not a
+    /// recognized transfer.
+    /// [`crate::policy::v1::PolicyEngineV1::evaluate_bundle`] therefore refuses
+    /// a bundle with such an inner before it evaluates any criterion.
     fn records_bundle_inners(&self) -> bool {
         false
     }
 
-    /// Accumulates this criterion's per-inner state into the bundle overlay.
+    /// Adds this criterion's share of `inner` to the bundle overlay.
     ///
-    /// Called by [`crate::policy::v1::PolicyEngineV1::evaluate_bundle`] after
-    /// per-inner [`Self::evaluate_decision`] produces no denial (whether
-    /// `Allow` or `RequireApproval`). The criterion derives its own state key
-    /// and amount to accumulate, matching the read key used in
-    /// [`Self::evaluate`].
+    /// The engine calls this after an inner produced no denial, so the next
+    /// inner is checked against the running total. `ctx.bundle` is `None` here
+    /// and `ctx.value` does not describe the inner.
     ///
-    /// # Design
-    ///
-    /// Each criterion derives its own state key and amount to accumulate,
-    /// ensuring that the write key in `accumulate_overlay` matches the read key
-    /// used in `evaluate`.  This prevents the engine from having to know the
-    /// key shape of each criterion.
-    ///
-    /// # Default implementation
-    ///
-    /// No-op.  Stateless criteria and bundle-level criteria (which inspect the
-    /// full bundle rather than accumulating per-inner) need not override this.
-    /// Every windowed criterion (see [`Self::windowed`]) that is not
-    /// bundle-level overrides this method.
+    /// The default does nothing. Every windowed criterion (see
+    /// [`Self::windowed`]) that is not bundle-level overrides it.
     ///
     /// # Security note
     ///
-    /// Implementations MUST derive the state key in `accumulate_overlay`
-    /// identically to the state key derived in `evaluate`.  Cross-criterion key
-    /// pollution is the implementer's responsibility to avoid.
+    /// The implementation must use the state key that [`Self::evaluate`] reads.
+    /// Under another key the earlier inners of the bundle would not count. The
+    /// key must not collide with that of a criterion that counts something
+    /// else, because the overlay adds up all amounts under one key.
     fn accumulate_overlay(
         &self,
         _ctx: &EvalContext<'_>,
         _inner: &InnerOpDescriptor,
         _overlay: &mut BundleStateOverlay,
     ) {
-        // Default: no-op.
     }
 
-    /// Records this criterion's contribution to persisted window state after a
-    /// CONFIRMED submit.
+    /// Records this criterion's share of the call in `ctx.state_store` and
+    /// returns the appended entries.
     ///
-    /// Called by [`crate::policy::v1::PolicyEngineV1::record_confirmed`] (single-tx
-    /// path) and [`crate::policy::v1::PolicyEngineV1::record_confirmed_bundle`]
-    /// (multicall path) for every criterion of the rule that governed the
-    /// decision, mirroring the SAME rule/criteria resolution `evaluate_inner`
-    /// used, so recording only touches criteria that actually governed the call.
+    /// The engine calls this for the criteria of the rule that governed the
+    /// decision, and its caller persists the returned entries. Each entry has
+    /// the [`state_store::StateKey`] that [`Self::evaluate`] reads. It carries
+    /// the [`state_store::WindowLimit`] the call was compared against, so the
+    /// durable store repeats the comparison under its own lock.
     ///
-    /// Implementations append into `ctx.state_store` via the SAME [`state_store::StateKey`]
-    /// derivation their `evaluate` uses (the read-key/write-key identity
-    /// invariant, same discipline as [`Self::accumulate_overlay`]), and return
-    /// every [`state_store::WindowEntry`] appended so the caller can persist
-    /// the identical entries to the on-disk store.
-    ///
-    /// Each entry carries the [`state_store::WindowLimit`] this criterion
-    /// compared the call against, built from the same fields its `evaluate`
-    /// reads, so the durable reservation write re-applies that comparison
-    /// under its own lock.
-    ///
-    /// Default: no-op. Every windowed criterion (see [`Self::windowed`])
-    /// overrides this method.
+    /// The default records nothing. Every windowed criterion (see
+    /// [`Self::windowed`]) overrides it.
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::CriterionEvaluationFailed`] on a state-store
-    /// error (e.g. clock-skew or lock-poisoning) or a clock read failure.
+    /// Returns [`PolicyError::CriterionEvaluationFailed`] when the lock of the
+    /// state store is poisoned, and the errors of [`Self::size`]. Window queries
+    /// check pending timestamps for clock skew.
     fn record_confirmed(
         &self,
         _ctx: &EvalContext<'_>,
@@ -289,15 +198,13 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
 
     /// The amount limits this criterion configures, from its signed fields.
     ///
-    /// Default: none. `per_tx_cap`, `per_period_cap`, `total_budget`, and the
-    /// `budget` mode of `counterparty_allowlist` override this.
+    /// The default is none. [`descriptor::BucketKind`] names the limits that
+    /// are reported; the `bundle_*` caps are not among them.
     fn descriptors(&self) -> Vec<descriptor::BucketDescriptor> {
         Vec::new()
     }
 }
 
-/// Appends an optional sized window entry to `ctx.state_store`, returning it
-/// as a one-element vector when present.
 pub(super) fn append_window_entry(
     ctx: &EvalContext<'_>,
     entry: Option<state_store::WindowEntry>,
@@ -313,8 +220,9 @@ pub(super) fn append_window_entry(
     Ok(entry.into_iter().collect())
 }
 
-/// Adds the `amount` of one debit leg to `sum`, or returns `Ok(None)` when the
-/// sum overflows, which each criterion refuses in its own way.
+/// Adds the `amount` of one debit leg to `sum`.
+///
+/// `None` means that the sum does not fit, and the caller must refuse.
 ///
 /// # Errors
 ///
@@ -327,10 +235,12 @@ pub(super) fn add_debit(sum: i128, amount: i128) -> Result<Option<i128>, PolicyE
     Ok(sum.checked_add(amount))
 }
 
-/// Sums matching debit legs of `ctx.value` for `asset` without mutating state.
+/// Sums the debit legs of `ctx.value` that match `asset`.
 ///
-/// Returns `Ok(None)` when `ctx.value` has no effects or no debit leg matches
-/// `asset` with a resolved amount.
+/// Returns `None` when no such leg has an amount. The caller must have
+/// evaluated the same effects successfully: a leg without an asset or an amount
+/// is skipped here, and only [`per_tx_cap::checked_asset_debit_sum`] refuses
+/// it.
 ///
 /// # Errors
 ///
@@ -371,8 +281,6 @@ pub(super) fn size_matching_debit(
     Ok(matched.then_some(sum))
 }
 
-/// Returns the transfer amount when `inner` is a `TokenTransfer` whose asset
-/// matches `configured_asset` under `ctx.profile.network_passphrase`.
 pub(super) fn matching_inner_transfer_amount(
     ctx: &EvalContext<'_>,
     inner: &InnerOpDescriptor,

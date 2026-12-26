@@ -1,34 +1,26 @@
-//! Hash-chain primitives for SHA-256 chain computation and HMAC root signing.
+//! Hash-chain, root-tag and entry-tag primitives of the audit log.
 //!
-//! Provides:
-//! - [`ZERO_BLOCK_HASH`]: the `previous_entry_hash` used by the first entry
-//!   per file (SHA-256 of 32 zero bytes).
-//! - [`compute_entry_hash`]: computes `SHA-256(canonical_body || prev_hash)`.
-//! - [`sign_chain_root`]: HMAC-SHA256 signature over the first entry's body
-//!   (the chain root) using the per-profile audit key.
-//! - [`verify_chain_root`]: verifies the HMAC tag on a chain root.
-//! - [`derive_entry_tag_key`], [`compute_entry_tag`] and [`check_entry_tag`]:
-//!   the keyed per-entry tag that authenticates an entry and, through its hash,
-//!   the whole chain before it.
-//!
-//! # Hash chain mechanism
+//! # Hash chain
 //!
 //! ```text
-//! current_entry_hash = SHA-256(canonical_json_body(entry) || decode_hash(previous_entry_hash))
+//! entry_hash = SHA-256(canonical_body || decode_hash(previous_entry_hash))
 //! ```
 //!
-//! `canonical_json_body` serializes the entry with `previous_entry_hash` set to
-//! `""` and `entry_tag` omitted. `decode_hash` decodes the `sha256:<hex>`
-//! predecessor hash string into 32 raw bytes.
+//! `canonical_body` is
+//! [`AuditEntry::canonical_json_body`](super::entry::AuditEntry::canonical_json_body),
+//! and `decode_hash` turns `sha256:<hex>` into 32 raw bytes. The first entry of
+//! a chain names [`ZERO_BLOCK_HASH`] as its predecessor. The first entry after a
+//! rotation names the hash of the archive's last entry instead.
 //!
-//! The very first file's first entry uses `previous_entry_hash = SHA-256([0u8; 32])`.
+//! # Root tag
 //!
-//! # HMAC root signature
+//! A writer holding the audit key signs the first entry of each file:
 //!
-//! The first entry per file (the chain root) is additionally signed with
-//! `HMAC-SHA256(audit_key, canonical_body)` where `audit_key` is fetched from
-//! the keyring entry `stellar-agent-audit-<profile>`. The root tag covers that
-//! first entry only.
+//! ```text
+//! root_tag = "sha256:" || hex(HMAC-SHA256(audit_key, canonical_body))
+//! ```
+//!
+//! The root tag covers that entry only.
 //!
 //! # Entry tags
 //!
@@ -39,14 +31,13 @@
 //! entry_tag = "sha256:" || hex(HMAC-SHA256(K_e, "stellar-agent-audit-entry:v1" || entry_hash))
 //! ```
 //!
-//! `entry_hash` is the 32 raw bytes of the entry's chain hash, which covers its
-//! canonical body and its predecessor's hash. A valid tag on an entry therefore
-//! authenticates every entry before it in the chain, and binds the entry to its
-//! position: the same body and tag re-chained onto another predecessor has a
-//! different hash and fails the check. The tag sits outside the canonical body,
-//! so it changes no entry hash, anchor, root tag or outbox head. `K_e` keeps
-//! entry tags apart from root tags, which are an HMAC over a body under the
-//! audit key itself.
+//! The tag covers the 32 raw bytes of `entry_hash`, and that hash covers the
+//! body and the predecessor's hash. A valid tag therefore fixes the entry, its
+//! position and every entry before it in the chain. The same body and tag moved
+//! onto another predecessor have a different hash and fail the check.
+//!
+//! The tag sits outside the canonical body, so it changes no entry hash and no
+//! root tag.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -55,52 +46,34 @@ use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
 
-// ── Constants ─────────────────────────────────────────────────────────────────
-
-/// `previous_entry_hash` for the first entry per file.
+/// The `previous_entry_hash` of the first entry of a chain: the SHA-256 of 32
+/// zero bytes, as `sha256:<hex>`.
 ///
-/// Computed as `SHA-256([0u8; 32])` (32 zero bytes).
-/// Pre-computed at compile time as a `&str` in the format `sha256:<hex>`.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::audit_log::chain::ZERO_BLOCK_HASH;
-///
-/// assert!(ZERO_BLOCK_HASH.starts_with("sha256:"));
-/// assert_eq!(ZERO_BLOCK_HASH.len(), 71); // "sha256:" + 64 hex chars
-/// ```
+/// Only the first file of a log starts from it. A file created by a rotation
+/// continues from the last entry of the archive before it.
 pub const ZERO_BLOCK_HASH: &str =
     "sha256:66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925";
 
-// Verified: SHA-256([0u8; 32]) = 66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925
-
-// ── Hash computation ──────────────────────────────────────────────────────────
-
-/// Computes the current entry hash from its canonical body and the previous
-/// entry hash.
+/// Computes the chain hash of an entry, as `sha256:<hex>`.
 ///
-/// `current_entry_hash = SHA-256(canonical_body || prev_hash_bytes)`
-///
-/// where `canonical_body` is the result of
-/// [`AuditEntry::canonical_json_body`](super::entry::AuditEntry::canonical_json_body)
-/// and `prev_hash_bytes` is the 32-byte decoded form of `previous_entry_hash`.
-///
-/// Returns `"sha256:<hex>"`.
+/// `canonical_body` must be the output of
+/// [`AuditEntry::canonical_json_body`](super::entry::AuditEntry::canonical_json_body):
+/// the stored line also holds the predecessor's hash and, once written with the
+/// audit key, the entry tag.
 ///
 /// # Errors
 ///
-/// Returns an error if `previous_entry_hash` does not have the format
-/// `sha256:<64-hex-chars>`.
+/// [`HashError`] when `previous_entry_hash` is not `sha256:` followed by 64
+/// lowercase hex digits.
 ///
 /// # Examples
 ///
 /// ```
 /// use stellar_agent_core::audit_log::chain::{compute_entry_hash, ZERO_BLOCK_HASH};
 ///
-/// let body = b"{}";
-/// let hash = compute_entry_hash(body, ZERO_BLOCK_HASH).unwrap();
-/// assert!(hash.starts_with("sha256:"));
+/// let first = compute_entry_hash(b"{}", ZERO_BLOCK_HASH).unwrap();
+/// let second = compute_entry_hash(b"{}", &first).unwrap();
+/// assert_ne!(first, second);
 /// ```
 pub fn compute_entry_hash(
     canonical_body: &[u8],
@@ -116,26 +89,20 @@ pub fn compute_entry_hash(
     Ok(encode_hash(&digest))
 }
 
-// ── HMAC root signing ─────────────────────────────────────────────────────────
-
-/// Signs the chain-root canonical body with `HMAC-SHA256(key, body)`.
+/// Computes the root tag `HMAC-SHA256(key_bytes, canonical_body)`, as
+/// `sha256:<hex>`.
 ///
-/// The tag is returned as a `sha256:<hex>` string for storage alongside the
-/// first entry.  The caller is responsible for storing the tag in a trusted
-/// location (e.g. the per-profile `.root_hmac` sidecar file in the audit
-/// directory).
+/// `key_bytes` is the 32-byte audit key of the profile. The function does not
+/// check that length, because HMAC accepts a key of any length. The secret key
+/// is what protects the tag, so the tag can be stored beside the log.
 ///
-/// # Arguments
-///
-/// - `key_bytes`: the 32-byte HMAC key from the keyring entry
-///   `stellar-agent-audit-<profile>`.
-/// - `canonical_body`: the canonical JSON body of the first entry.
+/// The same key signs the prune marker. The two bodies cannot be confused: a
+/// canonical body starts with `{`, and a marker body starts with its own label.
 ///
 /// # Errors
 ///
-/// Returns [`HmacError::InvalidKeyLength`] if `key_bytes` is not exactly
-/// 32 bytes (the expected key length for HMAC-SHA256).
-///
+/// The signature carries [`HmacError::InvalidKeyLength`] for a key that HMAC
+/// refuses. HMAC-SHA256 refuses none.
 pub fn sign_chain_root(key_bytes: &[u8], canonical_body: &[u8]) -> Result<String, HmacError> {
     let mut mac = HmacSha256::new_from_slice(key_bytes).map_err(|_| HmacError::InvalidKeyLength)?;
     mac.update(canonical_body);
@@ -143,17 +110,17 @@ pub fn sign_chain_root(key_bytes: &[u8], canonical_body: &[u8]) -> Result<String
     Ok(encode_hash(&tag))
 }
 
-/// Verifies an HMAC-SHA256 chain-root tag.
+/// Checks a root tag against `canonical_body`.
 ///
-/// Performs constant-time comparison of the expected tag against the provided
-/// `tag_hex` (format: `sha256:<hex>`).
+/// The format is checked first. A well-formed tag is compared in constant time.
+/// `key_bytes` carries the same obligation as in [`sign_chain_root`].
 ///
 /// # Errors
 ///
-/// - [`HmacError::InvalidKeyLength`] if `key_bytes` is not 32 bytes.
-/// - [`HmacError::InvalidTagFormat`] if `tag_hex` is malformed.
-/// - [`HmacError::TagMismatch`] if the tag does not match (constant-time).
-///
+/// - [`HmacError::InvalidTagFormat`] when `tag_hex` is not `sha256:` followed
+///   by 64 lowercase hex digits.
+/// - [`HmacError::TagMismatch`] when the tag does not verify.
+/// - [`HmacError::InvalidKeyLength`] as in [`sign_chain_root`].
 pub fn verify_chain_root(
     key_bytes: &[u8],
     canonical_body: &[u8],
@@ -165,7 +132,6 @@ pub fn verify_chain_root(
     mac.update(canonical_body);
     let expected = mac.finalize().into_bytes();
 
-    // Constant-time comparison via `subtle`.
     if expected.ct_eq(&tag_bytes).into() {
         Ok(())
     } else {
@@ -173,18 +139,13 @@ pub fn verify_chain_root(
     }
 }
 
-// ── Entry tags ───────────────────────────────────────────────────────────────
-
-/// Label the entry-tag key is derived under.
 const ENTRY_TAG_KEY_LABEL: &[u8] = b"stellar-agent-audit-entry-key:v1";
 
-/// Label that prefixes the entry hash in every entry tag.
 const ENTRY_TAG_LABEL: &[u8] = b"stellar-agent-audit-entry:v1";
 
-/// The key entry tags are computed under, derived from the audit key.
+/// The key of the entry tags, derived from the audit key.
 ///
-/// The bytes are zeroed on drop and never printed: `Debug` shows
-/// `EntryTagKey(..)`.
+/// The bytes are zeroed on drop, and `Debug` never prints them.
 #[derive(Clone)]
 pub struct EntryTagKey(Zeroizing<[u8; 32]>);
 
@@ -202,11 +163,10 @@ impl EntryTagKey {
     }
 }
 
-/// Derives the entry-tag key `K_e = HMAC-SHA256(audit_key,
-/// "stellar-agent-audit-entry-key:v1")`.
+/// Derives the entry-tag key from the audit key.
 ///
-/// The derivation keeps entry tags apart from chain-root tags, which are an
-/// HMAC under the audit key itself.
+/// The derivation keeps entry tags apart from root tags, which use the audit
+/// key itself.
 #[must_use]
 pub fn derive_entry_tag_key(audit_key: &[u8; 32]) -> EntryTagKey {
     let mut mac = keyed_mac(audit_key);
@@ -216,9 +176,6 @@ pub fn derive_entry_tag_key(audit_key: &[u8; 32]) -> EntryTagKey {
     EntryTagKey(key)
 }
 
-/// An HMAC-SHA256 instance keyed with the 32 bytes of `key`.
-///
-/// HMAC accepts a key of any length, so the keyed constructor cannot fail.
 #[allow(
     clippy::expect_used,
     reason = "HMAC-SHA256 key initialisation with a 32-byte key is infallible"
@@ -227,7 +184,6 @@ fn keyed_mac(key: &[u8; 32]) -> HmacSha256 {
     HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts a key of any length")
 }
 
-/// The raw entry-tag MAC over the 32 bytes of `entry_hash`.
 fn entry_tag_bytes(key: &EntryTagKey, entry_hash: &[u8; 32]) -> [u8; 32] {
     let mut mac = keyed_mac(&key.0);
     mac.update(ENTRY_TAG_LABEL);
@@ -235,34 +191,31 @@ fn entry_tag_bytes(key: &EntryTagKey, entry_hash: &[u8; 32]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-/// Computes the entry tag of the entry whose chain hash is `entry_hash`.
-///
-/// Returns `"sha256:"` followed by the lowercase hex of
-/// `HMAC-SHA256(K_e, "stellar-agent-audit-entry:v1" || entry_hash_bytes)`,
-/// where `entry_hash_bytes` are the 32 bytes `entry_hash` encodes.
+/// Computes the entry tag of the entry whose chain hash is `entry_hash`, as
+/// `sha256:<hex>`.
 ///
 /// # Errors
 ///
-/// [`HashError`] when `entry_hash` is not `sha256:<64 lowercase hex>`.
+/// [`HashError`] when `entry_hash` is not `sha256:` followed by 64 lowercase
+/// hex digits.
 pub fn compute_entry_tag(key: &EntryTagKey, entry_hash: &str) -> Result<String, HashError> {
     let hash = decode_hash(entry_hash)?;
     Ok(encode_hash(&entry_tag_bytes(key, &hash)))
 }
 
-/// The outcome of checking one entry's tag.
+/// The outcome of [`check_entry_tag`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryTagCheck {
     /// The tag verifies under the key.
     Valid,
     /// The entry carries no tag.
     Missing,
-    /// The entry carries a tag that is malformed or does not verify.
+    /// The tag is malformed or does not verify.
     Mismatch,
 }
 
 impl EntryTagCheck {
-    /// `missing` or `mismatch`, the reason a failing check reports; `None`
-    /// for a valid tag.
+    /// The reason a failed check reports, or `None` for a valid tag.
     #[must_use]
     pub fn failure_reason(self) -> Option<&'static str> {
         match self {
@@ -273,12 +226,13 @@ impl EntryTagCheck {
     }
 }
 
-/// Checks `tag` against the tag of the entry whose chain hash is `entry_hash`.
+/// Checks the tag of the entry whose chain hash is `entry_hash`.
 ///
-/// `None` is [`EntryTagCheck::Missing`]. A tag that is not `sha256:` followed
-/// by 64 lowercase hex digits, and a tag that does not verify, are
-/// [`EntryTagCheck::Mismatch`]; so is any tag when `entry_hash` itself does not
-/// decode. The comparison is constant time.
+/// Two well-formed tags are compared in constant time.
+///
+/// An absent tag is [`EntryTagCheck::Missing`]. A malformed tag, a tag that
+/// does not verify, and any tag beside a malformed `entry_hash` are
+/// [`EntryTagCheck::Mismatch`].
 #[must_use]
 pub fn check_entry_tag(key: &EntryTagKey, entry_hash: &str, tag: Option<&str>) -> EntryTagCheck {
     let Some(tag) = tag else {
@@ -294,15 +248,10 @@ pub fn check_entry_tag(key: &EntryTagKey, entry_hash: &str, tag: Option<&str>) -
     }
 }
 
-// ── Hex helpers ───────────────────────────────────────────────────────────────
-
-/// Encodes 32 bytes as the `"sha256:<64 lowercase hex chars>"` string every
-/// entry hash uses; the inverse of [`decode_hash`].
 pub(super) fn encode_hash(bytes: &[u8; 32]) -> String {
     format!("sha256:{}", crate::hex::encode(bytes))
 }
 
-/// Decode a `"sha256:<64-hex-chars>"` string to 32 bytes.
 pub(super) fn decode_hash(s: &str) -> Result<[u8; 32], HashError> {
     let hex_part = s.strip_prefix("sha256:").ok_or(HashError::InvalidFormat)?;
     if hex_part.len() != crate::hex::SHA256_HEX_LEN {
@@ -311,29 +260,28 @@ pub(super) fn decode_hash(s: &str) -> Result<[u8; 32], HashError> {
     crate::hex::decode_lower_hex32(hex_part).map_err(|_| HashError::InvalidHex)
 }
 
-// ── Errors ────────────────────────────────────────────────────────────────────
-
-/// Errors that can occur during hash computation.
+/// The error for a hash string that is not `sha256:` followed by 64 lowercase
+/// hex digits.
 #[derive(Debug, thiserror::Error)]
 pub enum HashError {
-    /// The hash string was not in the expected `sha256:<hex>` format.
+    /// The `sha256:` prefix is missing, or the rest is not 64 bytes long.
     #[error("invalid hash format: expected 'sha256:<64-hex-chars>'")]
     InvalidFormat,
-    /// The hex part of the hash string was not valid hexadecimal.
+    /// The 64 bytes after the prefix are not all lowercase hex digits.
     #[error("invalid hex in hash string")]
     InvalidHex,
 }
 
-/// Errors that can occur during HMAC signing or verification.
+/// The errors of [`sign_chain_root`] and [`verify_chain_root`].
 #[derive(Debug, thiserror::Error)]
 pub enum HmacError {
-    /// The HMAC key was not the expected length.
+    /// The HMAC implementation refused the key length.
     #[error("invalid HMAC key length")]
     InvalidKeyLength,
-    /// The tag format was invalid.
+    /// The tag is not `sha256:` followed by 64 lowercase hex digits.
     #[error("invalid HMAC tag format")]
     InvalidTagFormat,
-    /// The HMAC tag did not match (constant-time comparison failed).
+    /// The tag does not verify under the key.
     #[error("HMAC tag mismatch")]
     TagMismatch,
 }

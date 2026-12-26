@@ -1,18 +1,24 @@
-//! An exclusive or shared file lock ends when its guard drops.
+//! File locks that end when their guard drops, and file identities.
 //!
-//! A `flock` belongs to the open file description, so closing one descriptor
-//! ends it only when the last copy of that descriptor closes. A spawned child
-//! can hold such a copy, and the guard therefore unlocks explicitly when it
-//! drops.
+//! On Unix a lock belongs to the open file description, so closing one
+//! descriptor ends it only when the last copy of that descriptor closes. A
+//! spawned child can hold such a copy. The guard therefore unlocks explicitly
+//! when it drops.
 
 use std::fs::{File, Metadata, TryLockError};
 
-/// Tries once to lock an existing file without creating or changing it.
+/// Tries once to lock an existing file exclusively, without creating it or
+/// changing its content.
 ///
-/// Windows omits delete sharing, as the audit carriers require.
+/// Returns `None` when the file is missing; no lock is held then. The open
+/// follows a symbolic link, so the caller validates the path first. On Windows
+/// the held file can be neither renamed nor deleted, as the lock files of the
+/// audit log require.
 ///
 /// # Errors
-/// Returns contention or an I/O error; a missing file returns `None`.
+///
+/// Returns [`TryLockError::WouldBlock`] when another handle holds a lock, or
+/// the I/O error of the open or the lock.
 pub fn try_lock_existing(path: &std::path::Path) -> Result<Option<HeldFileLock>, TryLockError> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true);
@@ -40,10 +46,10 @@ pub(crate) const FILE_SHARE_READ: u32 = 1;
 #[cfg(windows)]
 pub(crate) const FILE_SHARE_WRITE: u32 = 2;
 
-/// POSIX owner-only read/write file creation mode (`rw-------`, `0o600`).
+/// Unix mode of a file that only its owner reads and writes (`rw-------`).
 pub const OWNER_READ_WRITE_MODE: u32 = 0o600;
 
-/// Stable identity of an open file on a supported platform.
+/// Identity of an open file, independent of its path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileIdentity {
     /// Unix device and inode.
@@ -63,7 +69,10 @@ pub enum FileIdentity {
 }
 
 impl FileIdentity {
-    /// Canonical protected-store representation.
+    /// The stored text form, which [`Self::parse`] reads back.
+    ///
+    /// `unix:<dev>:<ino>` is decimal. `windows:<volume>:<index>` is lowercase
+    /// hexadecimal, padded to 8 and 16 digits.
     #[must_use]
     pub fn wire(&self) -> String {
         match self {
@@ -75,10 +84,12 @@ impl FileIdentity {
         }
     }
 
-    /// Parses a canonical file identity.
+    /// Parses the text form [`Self::wire`] writes.
     ///
     /// # Errors
-    /// Returns an invalid-data error for any noncanonical representation.
+    ///
+    /// Returns an invalid-data error for any other spelling, so equal
+    /// identities have equal text.
     pub fn parse(value: &str) -> std::io::Result<Self> {
         let invalid =
             || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid file identity");
@@ -100,9 +111,11 @@ impl FileIdentity {
         Ok(identity)
     }
 
-    /// Reads the platform identity of an open file handle, independently of its path.
+    /// Reads the identity from the open handle, never from the path, so a file
+    /// replaced at the path is not taken for the open one.
     ///
     /// # Errors
+    ///
     /// Returns an error when the platform cannot identify the file.
     pub(crate) fn of_file(file: &File) -> std::io::Result<Self> {
         #[cfg(unix)]
@@ -147,25 +160,29 @@ impl<'de> serde::Deserialize<'de> for FileIdentity {
     }
 }
 
-/// An exclusive or shared advisory file lock released on drop.
+/// A held file lock, exclusive or shared, released on drop.
+///
+/// On Unix the lock binds only processes that also lock the file; it stops no
+/// read or write.
 #[must_use]
 pub struct HeldFileLock {
     file: File,
 }
 
 impl HeldFileLock {
-    /// Takes an exclusive advisory lock without blocking.
+    /// Takes an exclusive lock on `file` without blocking.
     ///
     /// # Errors
     ///
-    /// Returns [`TryLockError::WouldBlock`] on contention, or the underlying I/O error.
+    /// Returns [`TryLockError::WouldBlock`] when another handle holds a lock,
+    /// also one of this process, or the underlying I/O error.
     pub fn try_lock(file: File) -> Result<Self, TryLockError> {
         file.try_lock()?;
         Ok(Self { file })
     }
 
-    /// Takes a shared advisory lock without blocking. Shared locks on one
-    /// file coexist, and an exclusive lock excludes them.
+    /// Takes a shared lock on `file` without blocking. Shared locks coexist,
+    /// and an exclusive lock excludes them.
     ///
     /// # Errors
     ///
@@ -176,7 +193,7 @@ impl HeldFileLock {
         Ok(Self { file })
     }
 
-    /// Reads metadata from the locked file descriptor.
+    /// Reads the metadata of the locked file, not of the file at its path.
     ///
     /// # Errors
     ///
@@ -194,9 +211,10 @@ impl HeldFileLock {
         self.file.sync_all()
     }
 
-    /// Reads identity from the held handle, independently of its path.
+    /// Reads the identity of the locked file, not of the file at its path.
     ///
     /// # Errors
+    ///
     /// Returns an error when the platform cannot identify the file.
     pub fn identity(&self) -> std::io::Result<FileIdentity> {
         FileIdentity::of_file(&self.file)

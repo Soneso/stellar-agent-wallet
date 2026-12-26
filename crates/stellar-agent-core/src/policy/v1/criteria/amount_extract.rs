@@ -1,20 +1,11 @@
-//! Shared amount-extraction helper for the pay/create-account tool family.
+//! Debit amount of the pay and create-account tools.
 //!
-//! `args` is either the caller-supplied simulate-time `args_value` or the
-//! HMAC-bound commit-time `authoritative_args`
-//! ([`crate::envelope_decode::decode_authoritative_args`]). For
-//! `stellar_pay(_commit)` and `stellar_create_account(_commit)` both shapes
-//! always carry the resolved key (`amount_stroops` / `starting_balance_stroops`,
-//! a decimal string). The legacy unit-string keys (`amount`, `starting_balance`)
-//! are read only as a fallback, for callers whose args predate the resolved
-//! key.
+//! `args` holds the caller's arguments at simulate time and the HMAC-bound
+//! arguments at commit time
+//! ([`crate::envelope_decode::decode_authoritative_args`]).
 
 use crate::amount::StellarAmount;
 use crate::asset_id::{AssetIdError, CanonicalAsset};
-/// Reads a stroop amount from a `serde_json::Value`, tolerating both the
-/// decimal-string wire encoding and a legacy JSON number (and rejecting a
-/// negative value, since every resolved-key consumer here expects a
-/// non-negative amount).
 use crate::wire_stroops::value_as_stroops_i64;
 
 /// Tool family handled by [`resolve_pay_or_create_account_stroops`].
@@ -26,21 +17,17 @@ pub(crate) enum AmountTool {
     CreateAccount,
 }
 
-/// Resolves the debit amount in stroops for `stellar_pay(_commit)` /
-/// `stellar_create_account(_commit)` directly from `(tool, args)`.
+/// Resolves the debit amount in stroops from the tool's arguments.
 ///
-/// This is the [`crate::policy::v1::EvalContext`]-free core the descriptor
-/// derivation ([`crate::policy::v1::value::derive_value_class`]) calls before
-/// an `EvalContext` exists.
+/// The resolved stroop key wins: `amount_stroops` for a payment and
+/// `starting_balance_stroops` for a new account. Only when that key is absent
+/// does the unit-string key count (`amount` or `starting_balance`), so a
+/// malformed resolved amount is never replaced by the other one. A payment
+/// amount uses the unit of its asset, and a starting balance uses `XLM`.
 ///
-/// Tries the resolved key first (`amount_stroops` for pay, or
-/// `starting_balance_stroops` for create_account; accepts a decimal string or
-/// JSON number). Falls back to the legacy unit-string key (`amount` /
-/// `starting_balance`) only when the resolved key is absent. Payment units
-/// match the asset; starting balances use `XLM`.
-///
-/// Returns `None` when both keys are absent, a present key does not parse, or
-/// its amount is negative.
+/// Returns `None` when both keys are absent, or when the key that counts is
+/// negative or does not parse. The caller must treat that as an unresolved
+/// amount, not as zero.
 pub(in crate::policy::v1) fn resolve_pay_or_create_account_stroops(
     tool: AmountTool,
     args: &serde_json::Value,
@@ -79,10 +66,6 @@ pub(in crate::policy::v1) fn resolve_pay_or_create_account_stroops(
 
     None
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

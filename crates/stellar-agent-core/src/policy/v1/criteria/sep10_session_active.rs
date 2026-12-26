@@ -1,95 +1,28 @@
 //! SEP-10 session-active policy criterion.
 //!
-//! [`Sep10SessionActiveCriterion`] verifies that an active SEP-10 session
-//! exists for the agent's account (as identified by the profile) before
-//! allowing a tool call.
-//!
-//! # TOML shape
-//!
 //! ```toml
 //! { kind = "sep10_session_active" }
 //! ```
-//!
-//! # Logic
-//!
-//! ```text
-//! if ctx.sep10_sessions is None
-//!     → Err(CriterionEvaluationFailed)   [fail-closed; view required]
-//!
-//! let account_id = ctx.profile.mcp_signer_default.account
-//! let now_unix   = ctx.now_ms / 1_000
-//!
-//! if ctx.sep10_sessions.is_active(account_id, now_unix)
-//!     → Ok(None)                          [pass; active session present]
-//!
-//! else
-//!     → Ok(Some(DenyReason::Sep10SessionMissing { account_id }))
-//! ```
-//!
-//! # Fail-closed posture
-//!
-//! Without a `sep10_sessions` view the criterion cannot determine the session
-//! state, so it returns an error and the call is refused. The shipped CLI and
-//! MCP server pass no view; a library user can pass one. Signing refuses a
-//! policy with this criterion
-//! ([`crate::policy::v1::schema::refuse_unmeetable_criteria`]).
-//!
-//! # Account identity
-//!
-//! The criterion checks `ctx.profile.mcp_signer_default.account`, the agent's own G-strkey.
-//! SEP-10 sessions are issued to the requesting account by the anchor, so the
-//! relevant identity is the agent's profile account, not a counterparty.
-//!
-//! # Clock source
-//!
-//! The `now_unix` timestamp is the whole seconds of the evaluation instant
-//! [`EvalContext::now_ms`], so the session check and every other criterion of
-//! one evaluation observe the same instant.
 
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::criteria::Criterion;
 use crate::policy::{DenyReason, PolicyError};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Sep10SessionActiveCriterion
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Verifies that an active SEP-10 session exists for the agent's profile
-/// account before permitting the tool call.
+/// Requires an active SEP-10 session of the profile's own account.
 ///
-/// Configured with `{ kind = "sep10_session_active" }` in the policy TOML.
-/// No additional fields.
+/// An anchor issues the session to the requesting account, so the counterparty
+/// is not checked.
 ///
-/// # Missing view (fail-closed)
-///
-/// When `ctx.sep10_sessions` is `None`, the criterion returns
-/// [`PolicyError::CriterionEvaluationFailed`] and the call is refused. This is
-/// the case in the shipped CLI and MCP server, which pass no view.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::sep10_session_active::Sep10SessionActiveCriterion;
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-///
-/// let criterion = Sep10SessionActiveCriterion::new();
-/// assert_eq!(criterion.kind(), "sep10_session_active");
-/// ```
+/// The CLI and the MCP server supply no session view, so a rule with this
+/// criterion refuses every call it matches there. `profile sign-policy` refuses
+/// to sign such a policy
+/// ([`crate::policy::v1::schema::refuse_unmeetable_criteria`]). A library user
+/// can supply a view.
 #[derive(Debug, Clone)]
 pub struct Sep10SessionActiveCriterion;
 
 impl Sep10SessionActiveCriterion {
-    /// Constructs a new [`Sep10SessionActiveCriterion`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::sep10_session_active::Sep10SessionActiveCriterion;
-    /// use stellar_agent_core::policy::v1::criteria::Criterion as _;
-    ///
-    /// let c = Sep10SessionActiveCriterion::new();
-    /// assert_eq!(c.kind(), "sep10_session_active");
-    /// ```
+    /// Constructs the criterion.
     #[must_use]
     pub fn new() -> Self {
         Self
@@ -107,22 +40,15 @@ impl Criterion for Sep10SessionActiveCriterion {
         "sep10_session_active"
     }
 
-    /// Evaluates the SEP-10 session-active guard.
-    ///
-    /// Returns `Ok(None)` when a valid (non-expired) SEP-10 session exists for
-    /// the profile account.
-    ///
-    /// Returns `Ok(Some(DenyReason::Sep10SessionMissing { account_id }))` when
-    /// the session is absent, expired, or otherwise inactive.
+    /// Returns [`DenyReason::Sep10SessionMissing`] when the account has no
+    /// unexpired session.
     ///
     /// # Errors
     ///
-    /// - [`PolicyError::CriterionEvaluationFailed`] when `ctx.sep10_sessions`
-    ///   is `None`: the criterion requires a session view.  **Fail-closed**:
-    ///   absent view does not silently bypass the session guard.
+    /// Returns [`PolicyError::CriterionEvaluationFailed`] when
+    /// `ctx.sep10_sessions` is `None`. A missing view must not bypass the
+    /// check.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
-        // Fail-closed: without a view the session state is unknown, and passing
-        // would bypass the guard.
         let sessions =
             ctx.sep10_sessions
                 .ok_or_else(|| PolicyError::CriterionEvaluationFailed {
@@ -134,29 +60,19 @@ impl Criterion for Sep10SessionActiveCriterion {
                     ),
                 })?;
 
-        // The session is checked for the agent's profile account, the entity
-        // that authenticates to the anchor via SEP-10.
         let account_id = &ctx.profile.mcp_signer_default.account;
 
-        // Clock anchor: whole seconds of the evaluation instant.
         let now_unix = ctx.now_ms / 1_000;
 
         if sessions.is_active(account_id, now_unix) {
             return Ok(None);
         }
 
-        // No active session: deny and surface the account_id for diagnostics.
-        // The dispatch gate redacts sensitive fields before placing this value
-        // on the wire.
         Ok(Some(DenyReason::Sep10SessionMissing {
             account_id: account_id.clone(),
         }))
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -1,11 +1,5 @@
-//! Typed bundle decomposition and state overlays for multicall policy evaluation.
-//!
-//! A valued call is exactly `transfer(Address from, Address to, I128 amount)`
-//! on a contract address, with a nonnegative amount and `from` equal to the
-//! wallet. The recipient has an account or contract strkey. Every other call
-//! is generic.
-//! The gate values the calls the wallet authorizes. A transfer between other
-//! addresses needs their authorization and contributes no sized wallet outflow.
+//! Typed inner calls of a multicall bundle and the running totals of its
+//! evaluation.
 
 use crate::sc_address::scaddress_to_strkey;
 use std::collections::{HashMap, HashSet};
@@ -13,17 +7,11 @@ use stellar_xdr::{InvokeContractArgs, ScAddress, ScVal};
 
 use crate::policy::v1::criteria::state_store::StateKey;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// InnerOpDescriptor
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Typed descriptor for a call in a multicall bundle.
-///
-/// Produced by [`decompose_bundle_calls`], which includes an example.
+/// One call of a multicall bundle, as [`decompose_bundle_calls`] classifies it.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub enum InnerOpDescriptor {
-    /// A token transfer from the wallet, with a nonnegative amount.
+    /// A token transfer out of the wallet, with a nonnegative amount.
     TokenTransfer {
         /// Called token contract address (C-strkey).
         asset: String,
@@ -31,60 +19,28 @@ pub enum InnerOpDescriptor {
         from: String,
         /// Recipient address (account or contract strkey).
         to: String,
-        /// Transfer amount in raw token units (`i128`; typically stroop-scale).
+        /// Transfer amount in the token's smallest unit.
         amount: i128,
     },
-    /// An inner operation whose ABI shape does not match any recognized pattern.
+    /// Any other call. The wallet cannot size what it moves.
     ///
-    /// Any inner that fails token-transfer ABI recognition falls through to
-    /// `Generic`.
-    /// [`crate::policy::v1::criteria::restrict_bundle_to_recognised_kinds::RestrictBundleToRecognisedKindsCriterion`]
-    /// denies bundles containing this variant when enabled.
+    /// [`crate::policy::v1::PolicyEngineV1::evaluate_bundle`] refuses such a
+    /// call under a rule whose limits could miss its value.
     Generic {
-        /// Target strkey, or the name of an unsupported address variant.
+        /// Target strkey, or the name of an address variant without one.
         target: String,
-        /// Raw function name.
+        /// Function name. Bytes that are not UTF-8 are replaced.
         fn_name: String,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// BundleStateOverlay
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Per-`StateKey` `i128` accumulator for in-flight bundle evaluation.
+/// Running totals of the inners that a bundle evaluation has already passed.
 ///
-/// Windowed per-inner criteria read from both the persistent
-/// [`crate::policy::v1::criteria::state_store::PolicyStateStore`] and this
-/// overlay, without writing to the persistent store mid-bundle.
-/// This applies to criteria where
-/// [`crate::policy::v1::criteria::Criterion::windowed`] is `true` and
-/// [`crate::policy::v1::criteria::Criterion::is_bundle_level`] is `false`,
-/// accounting for earlier inners of the same bundle.
-///
-/// # Overflow discipline
-///
-/// Accumulation uses `i128` end-to-end (no clamp): each `TokenTransfer`
-/// inner's amount is already `i128` at the descriptor layer, so it is
-/// accumulated directly. Amount criteria read a checked total. Count readers
-/// retain the saturated projection when an amount exceeds its representation.
-///
-/// # Single-tx path
-///
-/// When `bundle` is `None` in [`crate::policy::v1::EvalContext`], stateful
-/// criteria see `bundle_accumulated_stroops = 0` (the `unwrap_or(0)` guard at
-/// the call site), preserving byte-identical behaviour with single-tx
-/// evaluation.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::bundle::BundleStateOverlay;
-///
-/// let overlay = BundleStateOverlay::default();
-/// // Overlay is constructed via Default; individual read-back is crate-internal.
-/// assert!(format!("{overlay:?}").contains("BundleStateOverlay"));
-/// ```
+/// A stateful per-inner criterion adds them to the recorded usage, so the
+/// inners of one bundle cannot each use the same headroom. The evaluation never
+/// writes them to
+/// [`crate::policy::v1::criteria::state_store::PolicyStateStore`], so a refused
+/// bundle leaves the recorded usage unchanged.
 #[derive(Debug, Default)]
 pub struct BundleStateOverlay {
     per_key_accumulated_stroops: HashMap<StateKey, i128>,
@@ -92,10 +48,9 @@ pub struct BundleStateOverlay {
 }
 
 impl BundleStateOverlay {
-    /// Returns the accumulated stroops for `state_key`, or `0` when absent.
+    /// Returns the total for `state_key`, or `0` when nothing was added.
     ///
-    /// Called by `rate_limit` and [`Self::checked_get`] to read back values
-    /// written via [`Self::accumulate`]; `per_period_cap` reads through
+    /// After an overflow the total is saturated. An amount check must use
     /// [`Self::checked_get`].
     #[must_use]
     pub(super) fn get(&self, state_key: &StateKey) -> i128 {
@@ -105,17 +60,16 @@ impl BundleStateOverlay {
             .unwrap_or(0)
     }
 
-    /// Returns the exact amount, refusing a previously overflowing accumulation.
+    /// Returns the exact total, or `None` when an addition overflowed. The
+    /// caller must refuse on `None`.
     pub(super) fn checked_get(&self, state_key: &StateKey) -> Option<i128> {
         (!self.overflowed.contains(state_key)).then(|| self.get(state_key))
     }
 
-    /// Adds `attempted_stroops` to the running total for `state_key`.
+    /// Adds an amount or a call count to the total for `state_key`.
     ///
-    /// Remembers overflow for amount admission even if later additions would
-    /// make the saturated projection representable again.
-    ///
-    /// Criteria populate this overlay during bundle evaluation.
+    /// An overflow is remembered, because a later negative amount could bring
+    /// the saturated total back into range.
     pub(super) fn accumulate(&mut self, state_key: StateKey, attempted_stroops: i128) {
         let entry = self
             .per_key_accumulated_stroops
@@ -128,52 +82,27 @@ impl BundleStateOverlay {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// BundleView
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Read-only view of a multicall bundle passed into [`crate::policy::v1::EvalContext`].
+/// The bundle that [`crate::policy::v1::EvalContext`] shows to a criterion.
 ///
-/// `BundleView` is constructed fresh for each inner evaluation inside
-/// [`crate::policy::v1::PolicyEngineV1::evaluate_bundle`] and also for the
-/// final bundle-level criteria pass.  The `inners` slice always covers the
-/// **full** bundle regardless of which inner is currently being evaluated, so
-/// bundle-level criteria (count cap, aggregate cap) can inspect all inners.
-///
-/// # Lifetime
-///
-/// Both `inners` and `overlay` are borrows with lifetime `'a` tied to the
-/// `evaluate_bundle` stack frame.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::bundle::{BundleView, BundleStateOverlay, InnerOpDescriptor};
-///
-/// let overlay = BundleStateOverlay::default();
-/// let inners: Vec<InnerOpDescriptor> = vec![];
-/// let view = BundleView { inners: &inners, overlay: &overlay };
-/// assert_eq!(view.inners.len(), 0);
-/// ```
+/// `inners` holds the whole bundle, also while the engine evaluates one inner.
+/// A per-inner criterion reads the current inner from
+/// [`crate::policy::v1::EvalContext::value`].
 #[derive(Debug)]
 pub struct BundleView<'a> {
-    /// All inner operation descriptors in the bundle.
+    /// All inner calls of the bundle.
     pub inners: &'a [InnerOpDescriptor],
-    /// In-flight state overlay (amounts accumulated from already-evaluated inners).
+    /// The totals of the inners evaluated so far.
     pub overlay: &'a BundleStateOverlay,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// decompose_bundle_calls
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Decomposes encoded calls into wallet transfers and unsized calls.
+/// Classifies the calls of a bundle as transfers out of the wallet or as
+/// generic calls.
 ///
-/// Only `transfer` on a contract address, with exactly two addresses and an
-/// `I128` amount, counts: the token is the called contract, so a call whose
-/// target is any other address variant names no token to value. The sender
-/// equals `wallet`, the recipient has a strkey, and the amount is
-/// nonnegative. Every other shape is [`InnerOpDescriptor::Generic`].
+/// A transfer is exactly `transfer(Address from, Address to, I128 amount)` on a
+/// contract, with `from` equal to `wallet`, a recipient that has a strkey, and
+/// a nonnegative amount. Every other shape is [`InnerOpDescriptor::Generic`],
+/// also a transfer from another address: it needs that address's authorization,
+/// so it is no outflow the wallet can size.
 ///
 /// # Examples
 ///

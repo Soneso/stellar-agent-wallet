@@ -1,4 +1,4 @@
-//! Privately owned state and borrowed observations for one policy instant.
+//! The state and the observations of one policy evaluation at a fixed instant.
 
 use super::ToolDescriptor;
 use super::v1::{
@@ -7,11 +7,11 @@ use super::v1::{
 };
 use crate::profile::schema::Profile;
 
-/// A private window image evaluated at one fixed policy instant.
+/// The window state of one evaluation at a fixed instant.
 ///
-/// Ownership consumes the hydrated store, leaving no external writer. Queries
-/// retain the store's exposure, epoch and rolling-window semantics. This image
-/// does not reserve headroom; durable admission must still recheck it.
+/// It owns the hydrated store, so nothing else can change the usage during the
+/// evaluation. It reserves nothing. Another process can use the same headroom,
+/// so the durable admission must check the limits again.
 #[derive(Debug)]
 pub struct PolicyEvaluationSnapshot {
     pub(super) state: PolicyStateStore,
@@ -19,40 +19,42 @@ pub struct PolicyEvaluationSnapshot {
 }
 
 impl PolicyEvaluationSnapshot {
-    /// Takes ownership of state hydrated at `now_ms`.
+    /// Takes ownership of a store that was hydrated at `now_ms`. Another
+    /// instant would count the wrong entries.
     #[must_use]
     pub fn new(state: PolicyStateStore, now_ms: u64) -> Self {
         Self { state, now_ms }
     }
 
-    /// The instant used by hydration and every criterion in this image.
+    /// Returns the instant of the hydration, which every criterion uses.
     #[must_use]
     pub fn now_ms(&self) -> u64 {
         self.now_ms
     }
 }
 
-/// Immutable, descriptor-specific observations for a snapshot evaluation.
+/// The observations for the evaluation of one tool call.
 pub struct PolicyEvaluationInputs<'a> {
-    /// The descriptor being evaluated.
+    /// The tool that is called.
     pub tool: &'a ToolDescriptor,
-    /// Validated arguments for this descriptor.
+    /// The validated arguments of the call.
     pub args: &'a serde_json::Value,
-    /// Active profile.
+    /// The active profile.
     pub profile: &'a Profile,
-    /// Already derived value, or `None` to derive it from the arguments.
+    /// The decoded value, or `None` to derive it from the arguments.
     pub value: Option<ValueClass>,
-    /// Source reserve observation.
+    /// The reserves of the source account.
     pub account_view: Option<&'a dyn AccountReservesView>,
-    /// Destination identity observation.
+    /// The identity of the destination account.
     pub identity_view: Option<&'a dyn AccountIdentityView>,
-    /// Frozen counterparty bindings; `None` means unavailable.
+    /// The counterparty bindings, or `None` when they are unavailable.
     pub counterparty_cache: Option<&'a dyn CounterpartyCacheView>,
-    /// SEP-10 sessions.
+    /// The SEP-10 sessions.
     pub sep10_sessions: Option<&'a dyn Sep10SessionView>,
     /// SEP-45 sessions.
     pub sep45_sessions: Option<&'a dyn Sep45SessionView>,
-    /// Whether account-dependent criteria may defer to final resolution.
+    /// Whether a criterion that needs account data may defer to the final
+    /// evaluation.
     pub provisional: bool,
 }
 

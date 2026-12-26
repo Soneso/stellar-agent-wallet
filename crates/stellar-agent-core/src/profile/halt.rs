@@ -1,62 +1,26 @@
 //! Per-profile emergency stop: the halt marker.
 //!
-//! A halted profile refuses every agent action that signs or submits, on the
-//! CLI and on the MCP server, and every MCP tool that is not read-only, until
-//! the operator lifts the halt. The CLI verbs that only record or reconcile
-//! local state (`mpp receipt record`, `mpp settlement reconcile`,
-//! `mpp state prune`, `tx status`) stay usable for the operator. The halt is
-//! a marker file beside the profile file:
-//!
-//! ```text
-//! <data_root>/profiles/<name>.halt
-//! ```
-//!
-//! `<data_root>` is [`canonical_data_root`], so the marker sits in the same
-//! directory as [`default_profile_dir`](crate::profile::schema::default_profile_dir)
-//! places `<name>.toml`. The content is TOML:
+//! The marker is a TOML file beside the profile file:
 //!
 //! ```toml
 //! halted_at = "2026-10-31T12:00:00Z"
 //! reason = "suspected prompt injection"
 //! ```
 //!
-//! `halted_at` is an RFC 3339 UTC timestamp with second precision, a date
-//! that exists in the calendar, from 1970 to 2099. `reason` is optional; when
-//! present, it must contain non-whitespace text, be at most
-//! [`HALT_REASON_MAX_CHARS`] characters, and hold no control character. A new
-//! marker holds the reason after [`redact_free_text`], because every refusal
-//! and every status of the halted profile shows it.
+//! While the marker exists, the MCP server refuses an action that is not
+//! read-only. The CLI refuses the commands that call [`ensure_write_admitted`].
+//! Approval, key ceremonies and commands that only record local state stay
+//! usable, so the operator can repair a halted profile.
 //!
-//! # Fail-closed reads
-//!
-//! [`read_halt`] maps an absent file to `Ok(None)`. Every other outcome that
-//! is not a valid marker is `Err`: an I/O error, a directory, a link or a
-//! special file at the path, an unreadable file, or content that does not parse
-//! or validate. Every caller treats `Err` as a refusal, so a marker that cannot
-//! be read stops the profile the same way a valid marker does. The read never
-//! waits for a writer of a FIFO.
-//!
-//! # Writes
-//!
-//! [`write_halt`] writes a temporary file in the profile directory and renames
-//! it over the marker path, the way [`crate::profile::loader::save_to_dir`]
-//! writes a profile file, so a reader sees either the previous marker or the
-//! new one. No handle on the marker stays open after a write, a read, or a
-//! removal returns, which keeps the rename and the removal free of sharing
-//! violations on Windows.
-//!
-//! # Stored protection
-//!
-//! Admission checks the halt marker before reading the stored profile.
-//! A profile path with no directory entry is admitted. A lookup or read
-//! failure and an invalid profile file refuse with their validation error.
+//! Each check reads the file again. A halt written while a server runs refuses
+//! the next action that is checked; one that already passed its last check can
+//! finish.
 //!
 //! # Trust boundary
 //!
-//! Neither the halt marker nor the profile file carries a MAC. A process that
-//! can write the data root can remove the profile file, as it can remove the
-//! halt marker. The check stops the agent surfaces of this wallet; it does not
-//! defend against a process that already writes the operator's data directory.
+//! The marker carries no MAC. A process that can write the data root can remove
+//! it. The halt stops an agent that acts through this wallet, not a compromised
+//! host account.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -78,17 +42,15 @@ pub const HALT_UNREADABLE_CODE: &str = "profile.halt_unreadable";
 
 /// Maximum number of characters in a halt reason.
 ///
-/// Equal to the audit log's bound on recorded operator text, so the reason
-/// in the marker and the reason in the audit row are the same string.
+/// Equal to the audit log's bound on recorded operator text, so the audit row
+/// keeps the whole reason.
 pub const HALT_REASON_MAX_CHARS: usize = crate::audit_log::schema::RECORDED_STR_MAX;
 
-/// Upper bound on the size of a marker file a read accepts.
+/// Bounds what a read loads into memory.
 ///
-/// A valid marker is well under this size; a larger file is refused as
-/// unreadable without reading it whole.
+/// A marker that [`write_halt`] writes is well under this size.
 const HALT_MARKER_MAX_BYTES: u64 = 4096;
 
-/// File extension of the halt marker.
 const HALT_EXTENSION: &str = "halt";
 
 /// The content of a halt marker.
@@ -96,9 +58,10 @@ const HALT_EXTENSION: &str = "halt";
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct HaltMarker {
-    /// When the halt was set, RFC 3339 UTC with second precision.
+    /// When the halt was set, as `YYYY-MM-DDTHH:MM:SSZ` with a year from 1970
+    /// to 2099.
     pub halted_at: String,
-    /// The operator's reason, when one was given. [`Self::new`] redacts it.
+    /// The operator's reason, redacted by [`Self::new`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -108,9 +71,9 @@ impl HaltMarker {
     ///
     /// # Errors
     ///
-    /// [`HaltError::InvalidReason`] when `reason` is empty after trimming,
-    /// longer than [`HALT_REASON_MAX_CHARS`] characters, or holds a control
-    /// character.
+    /// [`HaltError::InvalidReason`] when `reason` breaks
+    /// [`validate_halt_reason`], and [`HaltError::InvalidTimestamp`] when the
+    /// system clock is past 2099.
     pub fn now(reason: Option<String>) -> Result<Self, HaltError> {
         Self::new(
             crate::timefmt::format_rfc3339_utc(std::time::SystemTime::now()),
@@ -118,16 +81,16 @@ impl HaltMarker {
         )
     }
 
-    /// Builds a marker from its parts, validating both. The reason is validated
-    /// as typed and then redacted with [`redact_free_text`], which never makes it
-    /// longer.
+    /// Builds a marker from its parts, validating both.
+    ///
+    /// The reason is then redacted with [`redact_free_text`], because each refusal
+    /// of the halted profile shows it. The redaction never makes it longer.
     ///
     /// # Errors
     ///
-    /// [`HaltError::InvalidTimestamp`] when `halted_at` is not an RFC 3339
-    /// UTC timestamp of the form `YYYY-MM-DDTHH:MM:SSZ` naming a date that
-    /// exists, and
-    /// [`HaltError::InvalidReason`] as for [`Self::now`].
+    /// [`HaltError::InvalidTimestamp`] when `halted_at` breaks the form of
+    /// [`Self::halted_at`], and [`HaltError::InvalidReason`] when `reason`
+    /// breaks [`validate_halt_reason`].
     pub fn new(halted_at: String, reason: Option<String>) -> Result<Self, HaltError> {
         let mut marker = Self { halted_at, reason };
         marker.validate()?;
@@ -153,8 +116,9 @@ impl HaltMarker {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HaltError {
-    /// The profile name is not safe as a path component. The refused name is
-    /// not shown.
+    /// The profile name is not safe as a path component.
+    ///
+    /// The message does not repeat the refused name.
     #[error("the profile name is not a valid profile name: {reason}")]
     InvalidName {
         /// Why the name was refused.
@@ -197,18 +161,16 @@ pub enum HaltError {
     Malformed {
         /// The marker path.
         path: PathBuf,
-        /// The position of a parse failure or the rule a field breaks; the
-        /// marker content is not shown.
+        /// The position of a parse failure or the rule a field breaks, never
+        /// the marker content.
         detail: String,
     },
-    /// `halted_at` is not an RFC 3339 UTC timestamp with second precision
-    /// naming a date that exists.
+    /// [`HaltMarker::halted_at`] breaks its form or names no existing date.
     #[error(
         "halted_at must be an RFC 3339 UTC timestamp of the form YYYY-MM-DDTHH:MM:SSZ naming a date that exists"
     )]
     InvalidTimestamp,
-    /// The reason is empty after trimming, too long, or holds a control
-    /// character. The field holds the rule the reason breaks.
+    /// The reason breaks the named rule of [`validate_halt_reason`].
     #[error("reason {0}")]
     InvalidReason(String),
     /// The marker could not be serialized.
@@ -216,10 +178,7 @@ pub enum HaltError {
     Serialize(#[from] toml::ser::Error),
 }
 
-/// Failure to validate an operator-supplied halt reason.
-///
-/// Carries the rule the reason breaks so callers can format it without matching
-/// unrelated marker-storage errors.
+/// The rule that a halt reason breaks.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("reason {0}")]
 pub struct HaltReasonError(String);
@@ -238,7 +197,7 @@ impl From<HaltReasonError> for HaltError {
     }
 }
 
-/// Validates an operator-supplied halt reason.
+/// Checks a halt reason before it is stored or shown.
 ///
 /// # Errors
 ///
@@ -276,14 +235,19 @@ pub fn halt_path(data_root: &Path, name: &str) -> Result<PathBuf, HaltError> {
         .join(format!("{name}.{HALT_EXTENSION}")))
 }
 
-/// Reads the halt marker of `name`.
+/// Reads the halt marker of `name`; `None` when no file exists.
+///
+/// The caller must treat an error as a halt. Otherwise a damaged marker would
+/// lift the emergency stop.
 ///
 /// # Errors
 ///
-/// Every outcome other than a valid marker or an absent path is an error:
-/// [`HaltError::InvalidName`], [`HaltError::NotRegular`], [`HaltError::Io`]
-/// (missing read permission or any other I/O failure),
-/// [`HaltError::TooLarge`], and [`HaltError::Malformed`].
+/// - [`HaltError::InvalidName`]: `name` is not safe as a path component.
+/// - [`HaltError::NotRegular`]: the path is a directory, a link or a special
+///   file. A FIFO is refused without waiting for a writer.
+/// - [`HaltError::Io`]: the file cannot be read.
+/// - [`HaltError::TooLarge`]: the file exceeds the size of any valid marker.
+/// - [`HaltError::Malformed`]: the content is not a valid marker.
 pub fn read_halt(data_root: &Path, name: &str) -> Result<Option<HaltMarker>, HaltError> {
     let path = halt_path(data_root, name)?;
     let bytes = match read_regular_file(&path, FinalLink::Refuse, HALT_MARKER_MAX_BYTES) {
@@ -314,16 +278,18 @@ pub fn read_halt(data_root: &Path, name: &str) -> Result<Option<HaltMarker>, Hal
 /// Writes `marker` as the halt marker of `name`, replacing any marker, link or
 /// special file there. A directory at the path stays and fails the write.
 ///
-/// Creates the profile directory when it does not exist. Writes a temporary
-/// file in that directory and renames it over the marker path.
+/// The synced temporary file is renamed over the marker, so a reader sees the
+/// previous marker or the new one. The profile need not exist.
 ///
 /// # Errors
 ///
-/// [`HaltError::InvalidName`] when `name` is not a valid profile name,
-/// [`HaltError::InvalidTimestamp`] or [`HaltError::InvalidReason`] when
-/// `marker` fails validation, [`HaltError::Serialize`] when the marker cannot
-/// be serialized, and [`HaltError::Io`] on any directory, write, or rename
-/// failure.
+/// A failure leaves a previous marker in place.
+///
+/// - [`HaltError::InvalidName`]: `name` is not safe as a path component.
+/// - [`HaltError::InvalidTimestamp`] or [`HaltError::InvalidReason`]: a public
+///   field of `marker` was set to an invalid value.
+/// - [`HaltError::Serialize`]: the marker cannot be serialized.
+/// - [`HaltError::Io`]: a directory, write or rename operation fails.
 pub fn write_halt(data_root: &Path, name: &str, marker: &HaltMarker) -> Result<PathBuf, HaltError> {
     let path = halt_path(data_root, name)?;
     marker.validate()?;
@@ -343,10 +309,11 @@ pub fn write_halt(data_root: &Path, name: &str, marker: &HaltMarker) -> Result<P
     Ok(path)
 }
 
-/// Removes the halt marker of `name`.
+/// Lifts the halt of `name`; `false` when no marker existed.
 ///
-/// Returns `true` when a marker was removed and `false` when none existed.
-/// An absent marker is success.
+/// The marker is removed without reading it, also when it is not valid. A
+/// caller that records the resume must do so before this call, so that no agent
+/// action runs before the record exists.
 ///
 /// # Errors
 ///
@@ -361,7 +328,9 @@ pub fn clear_halt(data_root: &Path, name: &str) -> Result<bool, HaltError> {
     }
 }
 
-/// The halt state of a profile as the agent surfaces see it.
+/// The halt state of a profile, for display.
+///
+/// A write checks [`ensure_write_admitted`] instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HaltState {
@@ -369,19 +338,19 @@ pub enum HaltState {
     Running,
     /// A valid marker exists.
     Halted(HaltMarker),
-    /// A marker path exists and cannot be read as a valid marker; every
-    /// agent action refuses as for a halt.
+    /// The marker cannot be read as valid, which refuses like a halt. Holds the
+    /// message of the [`HaltError`].
     Unreadable(String),
 }
 
 impl HaltState {
-    /// Whether agent actions refuse in this state.
+    /// Whether agent actions refuse: true for a valid and an unreadable marker.
     #[must_use]
     pub fn is_halted(&self) -> bool {
         !matches!(self, Self::Running)
     }
 
-    /// The marker's `halted_at`, when a valid marker exists.
+    /// When the halt was set, for a valid marker.
     #[must_use]
     pub fn halted_at(&self) -> Option<&str> {
         match self {
@@ -390,7 +359,7 @@ impl HaltState {
         }
     }
 
-    /// The marker's reason, when a valid marker carries one.
+    /// The operator's reason, when a valid marker carries one.
     #[must_use]
     pub fn reason(&self) -> Option<&str> {
         match self {
@@ -400,8 +369,9 @@ impl HaltState {
     }
 }
 
-/// Reads the halt state of `name` under `data_root`, folding every read
-/// failure into [`HaltState::Unreadable`].
+/// Reads the halt state of `name` under `data_root`.
+///
+/// A failure of [`read_halt`] is [`HaltState::Unreadable`].
 #[must_use]
 pub fn halt_state_in(data_root: &Path, name: &str) -> HaltState {
     match read_halt(data_root, name) {
@@ -423,8 +393,13 @@ pub fn halt_state(name: &str) -> HaltState {
     }
 }
 
-/// Checks the halt marker and validates any stored protection requirements.
-/// A missing profile is permitted for first-run testnet use.
+/// Refuses an agent action on a halted profile, or on one whose file names no
+/// valid version, chain and protections.
+///
+/// The other fields of the file are not checked. An absent file passes, because
+/// the first testnet use has none; a marker or a deletion record still refuses.
+/// The marker is checked first, so a halted profile with a damaged file still
+/// reports the halt.
 ///
 /// # Errors
 ///
@@ -432,7 +407,8 @@ pub fn halt_state(name: &str) -> HaltState {
 /// - [`ValidationError::ProfileHaltUnreadable`] (`profile.halt_unreadable`)
 ///   for a marker that cannot be read.
 /// - The load error's [`ValidationError`] when the stored profile path has a
-///   directory entry that cannot be looked up, read, or validated.
+///   directory entry that cannot be looked up, read, or validated, or when a
+///   deletion record exists.
 pub fn ensure_not_halted_in(data_root: &Path, name: &str) -> Result<(), WalletError> {
     checked_protections(data_root, name).map(|_| ())
 }
@@ -446,13 +422,18 @@ fn checked_protections(
         .map_err(|error| WalletError::Validation(error.to_validation_error()))
 }
 
-/// Checks halt and prevents a standard session from writing after the stored
-/// profile acquires protections. Protected sessions retain their own checks.
+/// Refuses a write on a halted profile, or in a session that is older than the
+/// protections of its profile.
+///
+/// A session that loaded a standard profile would write without the mainnet
+/// checks after the operator turned them on. A session that loaded a protected
+/// profile keeps its own checks, also when the file no longer names them.
 ///
 /// # Errors
 ///
-/// As for [`ensure_not_halted`], plus [`ValidationError::ProtectionsEnablementInvalid`] when the
-/// stored profile requires protections the loaded profile lacks.
+/// As for [`ensure_not_halted`], plus
+/// [`ValidationError::ProtectionsEnablementInvalid`] when the stored profile
+/// has mainnet protections and `profile` has none.
 pub fn ensure_write_admitted(profile: &super::Profile, name: &str) -> Result<(), WalletError> {
     let root = admission_root(name)?;
     if let Some(stored) = checked_protections(&root, name)?
@@ -468,7 +449,7 @@ pub fn ensure_write_admitted(profile: &super::Profile, name: &str) -> Result<(),
     Ok(())
 }
 
-/// [`ensure_not_halted_in`] under [`canonical_data_root`].
+/// Runs [`ensure_not_halted_in`] under [`canonical_data_root`].
 ///
 /// # Errors
 ///

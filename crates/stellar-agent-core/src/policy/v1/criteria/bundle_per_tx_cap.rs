@@ -1,34 +1,8 @@
-//! Bundle-aware per-transaction amount cap criterion.
-//!
-//! `BundlePerTxCapCriterion` enforces that each individual `TokenTransfer`
-//! inner within a multicall bundle does not exceed a configured maximum in
-//! stroops for a given asset.
-//!
-//! This criterion is **bundle-level** (`is_bundle_level() = true`): it runs once
-//! with the full `BundleView` available and inspects all `TokenTransfer` inners
-//! in the bundle.
-//!
-//! # TOML shape
+//! Per-inner amount cap for the transfers of a bundle.
 //!
 //! ```toml
 //! { kind = "bundle_per_tx_cap", asset = "native", max_stroops = 1_000_000_000 }
 //! ```
-//!
-//! # Generic-inner coupling
-//!
-//! This criterion inspects only [`InnerOpDescriptor::TokenTransfer`] inners; a
-//! [`InnerOpDescriptor::Generic`] inner is not checked against the cap. A rule
-//! carrying this criterion therefore implicitly enforces
-//! [`crate::policy::v1::criteria::restrict_bundle_to_recognised_kinds::RestrictBundleToRecognisedKindsCriterion`]'s
-//! Generic-rejection check at evaluation time
-//! ([`crate::policy::v1::PolicyEngineV1::evaluate_bundle`]), independent of
-//! whether that criterion is configured on the rule, so a bundle cannot bypass
-//! the cap with an invocation whose ABI shape decodes as `Generic` but whose
-//! on-chain effect is a token transfer.
-//!
-//! # Single-tx path
-//!
-//! When `ctx.bundle` is `None`, the criterion passes unconditionally.
 
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::asset_equivalence::assets_equivalent;
@@ -36,53 +10,22 @@ use crate::policy::v1::bundle::InnerOpDescriptor;
 use crate::policy::v1::criteria::Criterion;
 use crate::policy::{DenyReason, PolicyError};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// BundlePerTxCapCriterion
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Bundle-aware per-inner transaction amount cap criterion.
+/// Caps the amount of one asset that a single inner transfer moves.
 ///
-/// Checks that each `TokenTransfer` inner in the bundle does not exceed
-/// `max_stroops` for the configured asset.  Returns
-/// [`DenyReason::BundleDenied`] wrapping [`DenyReason::PerTxCapExceeded`] at
-/// the first offending inner.
-///
-/// # Bundle semantics
-///
-/// This criterion is bundle-level (`is_bundle_level() = true`).  It runs once
-/// with the full [`crate::policy::v1::bundle::BundleView`] available.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::bundle_per_tx_cap::BundlePerTxCapCriterion;
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-///
-/// let c = BundlePerTxCapCriterion::new("native".into(), 1_000_000_000);
-/// assert_eq!(c.kind(), "bundle_per_tx_cap");
-/// ```
+/// A single call has no bundle and passes. A `Generic` inner is not compared
+/// with the cap, although it may move tokens on chain.
+/// [`crate::policy::v1::PolicyEngineV1::evaluate_bundle`] therefore refuses a
+/// bundle with a generic inner under any rule that carries this cap.
 #[derive(Debug, Clone)]
 pub struct BundlePerTxCapCriterion {
-    /// Asset identifier: `"native"` or `"CODE:G…ISSUER"`.
+    /// A native alias, `"CODE:GISSUER"`, or a contract address.
     asset: String,
-    /// Maximum stroops per single inner transfer.
-    ///
-    /// `i128` because a single inner's token quantity (e.g. a Soroban SAC
-    /// transfer) can exceed `i64::MAX`.
+    /// Maximum of one inner transfer, in stroops.
     max_stroops: i128,
 }
 
 impl BundlePerTxCapCriterion {
-    /// Constructs a new [`BundlePerTxCapCriterion`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::bundle_per_tx_cap::BundlePerTxCapCriterion;
-    ///
-    /// let c = BundlePerTxCapCriterion::new("native".into(), 5_000_000_000);
-    /// assert_eq!(c.max_stroops(), 5_000_000_000);
-    /// ```
+    /// Constructs a cap of `max_stroops` for each transfer of `asset`.
     #[must_use]
     pub fn new(asset: String, max_stroops: i128) -> Self {
         Self { asset, max_stroops }
@@ -100,24 +43,17 @@ impl Criterion for BundlePerTxCapCriterion {
         "bundle_per_tx_cap"
     }
 
-    /// Returns `true`: this criterion runs once at bundle-level with the full
-    /// bundle available.  It is skipped at per-inner evaluation.
+    /// `true`: the inners are only visible in the bundle view.
     fn is_bundle_level(&self) -> bool {
         true
     }
 
-    /// Evaluates the bundle per-inner transaction cap.
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(None)`: `ctx.bundle` is `None`, or no matching `TokenTransfer`
-    ///   inner exceeds `max_stroops`.
-    /// - `Ok(Some(DenyReason::BundleDenied { inner_index, deny_reason: PerTxCapExceeded { .. } }))`:
-    ///   the first inner whose amount exceeds `max_stroops`.
+    /// The first transfer above the cap returns [`DenyReason::BundleDenied`]
+    /// with its index around [`DenyReason::PerTxCapExceeded`].
     ///
     /// # Errors
     ///
-    /// This criterion never returns `Err`; the return type satisfies [`Criterion`].
+    /// Never returns an error.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let Some(view) = ctx.bundle else {
             return Ok(None);
@@ -149,10 +85,6 @@ impl Criterion for BundlePerTxCapCriterion {
         Ok(None)
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

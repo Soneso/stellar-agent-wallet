@@ -1,11 +1,11 @@
-//! The authenticated sink handoff of a strict protected consent.
+//! The authenticated record of where a protected consent row was written.
 //!
-//! The inbox file is editable, so a stored attestation cannot vouch for an
-//! edited sink. The strict protected attester therefore seals the successful
-//! sink, and for a queued row its full reference, under the attestation key
-//! with its own domain. It stores the seal in the same inbox replacement as
-//! the blob and the receipt. Recovery reads the sink only through
-//! [`verify_consent_publication`].
+//! The inbox file is editable, so a stored attestation cannot vouch for the
+//! audit sink named beside it. The strict attester therefore seals the sink
+//! that accepted the row. For a queued row the seal covers the full outbox
+//! reference. The seal uses the attestation key with its own domain and is
+//! stored in the same file replacement as the attestation and the receipt. Read
+//! the sink only through [`verify_consent_publication`].
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -17,24 +17,27 @@ use super::subject::SubjectKind;
 use crate::audit_log::OutboxRowRef;
 use crate::error::{ApprovalFailure, WalletError};
 
-/// The MAC domain of a consent publication handoff.
+/// MAC domain of a publication handoff, so no other tag under the attestation
+/// key can stand for one.
 pub const CONSENT_PUBLICATION_DOMAIN: &[u8] = b"stellar-agent-consent-publication:v1";
 
-/// Subject-kind tag bytes of the publication MAC input defined by this module.
+/// Subject-kind bytes of the MAC input. Changing one invalidates stored
+/// handoffs.
 const SUBJECT_KIND_TAG_ENVELOPE_TEXT: u8 = 1;
 const SUBJECT_KIND_TAG_INTENT_DIGEST: u8 = 2;
 
-/// The sink that accepted a strict consent row.
+/// The audit sink that accepted the consent row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum PublicationSink {
-    /// The direct writer anchored the row.
+    /// The direct writer appended the row and advanced its anchor.
     DirectAnchored,
-    /// The keyed outbox queued the row under the handoff's reference.
+    /// The keyed outbox queued the row under the stored reference.
     Queued,
 }
 
-/// The stored handoff of one inbox entry, authenticated by its tag.
+/// The stored handoff of one inbox entry. Its fields are untrusted until
+/// [`verify_consent_publication`] returns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsentPublicationV1 {
@@ -74,7 +77,7 @@ mod hex32 {
     }
 }
 
-/// The signed entry facts a handoff binds, beside its sink.
+/// The entry facts a handoff binds beside its sink.
 pub(super) struct PublicationFacts<'a> {
     pub(super) binding: &'a AttestationBinding<'a>,
     pub(super) entry: &'a PendingApproval,
@@ -83,15 +86,17 @@ pub(super) struct PublicationFacts<'a> {
     pub(super) receipt: [u8; 32],
 }
 
-/// The canonical MAC input, in exact encoded order.
+/// The MAC input, in encoded order. Text is prefixed with its `u32` big-endian
+/// length; other integers are big-endian `u64`.
 ///
-/// Starts with the domain and version byte `1`, followed by length-prefixed
-/// (`u32` big-endian) profile, chain, nonce, and kind name. Next come the
-/// 1-byte `subject_kind` tag, 32-byte `subject`, and big-endian `u64`
-/// `created_at_unix_ms` and `expires_at_unix_ms`. Then the length-prefixed
-/// `process_uid`, the 32-byte `SHA-256(attestation)` and the 32-byte `receipt`
-/// digest. The sink ends it: byte `1` for a direct anchor, or byte `2` with
-/// big-endian `u64` generation, `u64` sequence, and 32-byte row digest.
+/// 1. [`CONSENT_PUBLICATION_DOMAIN`] and the version byte `1`.
+/// 2. Profile, chain, nonce and kind name, each as text.
+/// 3. The subject-kind byte and the 32-byte subject.
+/// 4. Creation and expiry in Unix milliseconds.
+/// 5. The process user as text.
+/// 6. SHA-256 of the attestation and the receipt digest, 32 bytes each.
+/// 7. The sink: byte `1` for a direct anchor. For a queued row, byte `2`, the
+///    generation, the sequence and the 32-byte row digest.
 fn publication_input(facts: &PublicationFacts<'_>, outbox_row: Option<&OutboxRowRef>) -> Vec<u8> {
     let mut input = CONSENT_PUBLICATION_DOMAIN.to_vec();
     let prefixed = |input: &mut Vec<u8>, bytes: &[u8]| {
@@ -139,7 +144,8 @@ fn publication_mac(key: &[u8; 32], input: &[u8]) -> Hmac<Sha256> {
 }
 
 impl ConsentPublicationV1 {
-    /// Seals the sink implied by `outbox_row` over `facts`.
+    /// Seals `facts` with the queued sink when `outbox_row` is present, else
+    /// with the direct sink.
     pub(super) fn seal(
         key: &[u8; 32],
         facts: &PublicationFacts<'_>,
@@ -161,9 +167,8 @@ impl ConsentPublicationV1 {
     }
 }
 
-/// A handoff whose tag verified over its inbox entry.
-///
-/// Only [`verify_consent_publication`] creates it.
+/// A handoff whose tag verified over its inbox entry. Only
+/// [`verify_consent_publication`] creates one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedConsentPublication {
     outbox_row: Option<OutboxRowRef>,
@@ -171,7 +176,7 @@ pub struct VerifiedConsentPublication {
 }
 
 impl VerifiedConsentPublication {
-    /// The queued reference, absent for a direct anchor.
+    /// The reference of the queued row, or `None` for a direct anchor.
     #[must_use]
     pub fn outbox_row(&self) -> Option<&OutboxRowRef> {
         self.outbox_row.as_ref()
@@ -183,21 +188,28 @@ impl VerifiedConsentPublication {
         self.outbox_row.is_none()
     }
 
-    /// The signed subject the handoff binds.
+    /// The subject the handoff was sealed over. [`verify_consent_publication`]
+    /// does not compare it with the entry: the caller compares it with the
+    /// subject it expects.
     #[must_use]
     pub fn subject(&self) -> [u8; 32] {
         self.subject
     }
 }
 
-/// Verifies the handoff of the attested `entry` under `key_bytes` and
-/// `binding`.
+/// Verifies the publication handoff of the attested `entry`.
+///
+/// The tag covers the entry's nonce, kind, times, process user, attestation and
+/// receipt, so an edit to any of them refuses. The attestation itself is not
+/// verified here. The subject comes from the handoff, so the caller must
+/// compare [`VerifiedConsentPublication::subject`].
 ///
 /// # Errors
 ///
-/// `approval.attestation_invalid` for a missing handoff, blob or receipt, a
-/// key that is not 32 bytes, a queued sink without its reference or a direct
-/// sink with one, and a tag that does not verify.
+/// Returns `approval.attestation_invalid` when the handoff, the attestation or
+/// the receipt is missing or malformed. The same code answers a key that is not
+/// 32 bytes, a sink that disagrees with its reference, and a tag that does not
+/// verify.
 pub fn verify_consent_publication(
     entry: &PendingApproval,
     key_bytes: &[u8],

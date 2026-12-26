@@ -1,65 +1,22 @@
-//! `MlockRequired` configuration enum for the short-in-memory-unlock window.
-//!
-//! Provides [`MlockRequired`]: the typed form of the TOML profile field
-//! `wallet.mlock_required = true | false | "true" | "false" | "warn"`.
-//! Platform defaults differ: Linux and macOS default to `True` (fail-closed);
-//! Windows defaults to `Warn` (degraded-but-operable) because `VirtualLock`
-//! semantics on Windows impose tighter per-process quotas that operators are
-//! less likely to have tuned.
-//!
-//! # TOML serialization shape
-//!
-//! The TOML field accepts three postures, written as a boolean or as one of
-//! the strings `"true"`, `"false"`, and `"warn"`:
-//!
-//! ```toml
-//! wallet.mlock_required = true      # → MlockRequired::True
-//! wallet.mlock_required = false     # → MlockRequired::False
-//! wallet.mlock_required = "warn"    # → MlockRequired::Warn
-//! ```
-//!
-//! Serialization emits native booleans (`true` / `false`) for `True` and
-//! `False`, and the string `"warn"` for `Warn`. The custom deserializer
-//! `MlockRequiredVisitor` accepts native booleans (`true` / `false`) as well
-//! as the strings `"true"`, `"false"`, and `"warn"`.
+//! The `wallet.mlock_required` setting of a profile.
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 
-/// The `wallet.mlock_required` profile-config posture.
+/// What an unlock does when the operating system refuses to lock the seed's
+/// page in RAM.
 ///
-/// Controls how the wallet responds when the operating system refuses the
-/// `mlock(2)` (POSIX) or `VirtualLock` (Windows) memory-pinning call at
-/// unlock time.
+/// The default is `True`, and `Warn` on Windows, where the lock quota of a
+/// process is small and operators rarely raise it. Only the profile file sets
+/// the value; the loader refuses it from an overlay.
 ///
-/// # Platform defaults
-///
-/// | Platform | Default |
-/// |----------|---------|
-/// | Linux | `True` |
-/// | macOS | `True` |
-/// | Windows | `Warn` |
-/// | Other | `True` |
-///
-/// # TOML field
-///
-/// ```toml
-/// [wallet]
-/// mlock_required = true       # fail-closed (default on Linux/macOS)
-/// mlock_required = "warn"     # degraded-but-operable (default on Windows)
-/// mlock_required = false      # no lock attempted (operator opt-out)
-/// ```
-///
-/// The strings `"true"` and `"false"` act as `true` and `false`.
+/// The profile field takes `true`, `false`, or `"warn"`. The strings `"true"`
+/// and `"false"` are accepted too.
 ///
 /// # Examples
 ///
 /// ```
 /// use stellar_agent_core::wallet::MlockRequired;
 ///
-/// // The default on the current platform:
-/// let default_posture = MlockRequired::default();
-///
-/// // JSON serialization and deserialization:
 /// let as_json = serde_json::to_string(&MlockRequired::True).unwrap();
 /// assert_eq!(as_json, "true");
 ///
@@ -69,43 +26,24 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MlockRequired {
-    /// `mlock` failure → typed `WalletLifecycleError::MlockUnavailable` (default
-    /// on Linux and macOS).
-    ///
-    /// The wallet refuses to start the unlock window if the OS refuses to pin
-    /// the seed bytes in RAM.  Operators must either raise `RLIMIT_MEMLOCK` or
-    /// opt into `Warn` mode.
+    /// Refuse the unlock with `WalletLifecycleError::MlockUnavailable`, before
+    /// the seed is copied.
     True,
 
-    /// `mlock` failure → unprotected memory + structured `tracing::warn!`
-    /// (default on Windows; opt-in elsewhere).
+    /// Continue in memory that can be swapped out, and log a warning.
     ///
-    /// The wallet proceeds with the unlock window even if memory pinning
-    /// fails, but emits a `tracing::warn!` with the structured fields
-    /// `profile`, `reason`, and `errno`, and exposes the same details via
-    /// [`crate::wallet::Wallet::mlock_degradation`].  The CLI secret-env
-    /// signer ceremony records this as a `WalletMlockFailed` audit-log entry
-    /// when an audit writer is available at the call site.
+    /// The caller reads [`mlock_degradation`](crate::wallet::Wallet::mlock_degradation)
+    /// and records the failure where it holds an audit writer.
     Warn,
 
-    /// `mlock` is not attempted at all (operator opt-out).
-    ///
-    /// Use only on platforms where memory locking is unavailable AND the
-    /// operator explicitly accepts the residual swap-disclosure risk.
-    /// The posture is set in the profile file and is not overlayable.
+    /// Attempt no lock and log nothing. The operator accepts that the seed can
+    /// reach swap.
     False,
 }
 
 impl Default for MlockRequired {
-    // Manual impl required because the default differs by platform (True on
-    // Linux/macOS, Warn on Windows).  `#[derive(Default)]` does not support
-    // platform-conditional defaults; suppressing the clippy lint is the correct
-    // approach here.
     #[allow(clippy::derivable_impls, reason = "platform-conditional default")]
     fn default() -> Self {
-        // Windows defaults to Warn because VirtualLock quotas are tighter and
-        // less likely to be tuned by operators out-of-box.  All other platforms
-        // (Linux, macOS, BSD, etc.) default to True (fail-closed).
         #[cfg(target_os = "windows")]
         {
             Self::Warn
@@ -116,16 +54,6 @@ impl Default for MlockRequired {
         }
     }
 }
-
-// ── Custom deserialiser ───────────────────────────────────────────────────────
-//
-// TOML / JSON can represent this field as a native boolean (true / false) OR
-// as one of the strings "true", "false", or "warn".  serde's standard enum
-// deserialiser does not handle that mixed shape, so we implement a custom
-// visitor.
-//
-// The Serialize implementation below emits native booleans for True and False,
-// and the string "warn" for Warn.
 
 impl Serialize for MlockRequired {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -149,8 +77,8 @@ impl<'de> Deserialize<'de> for MlockRequired {
     }
 }
 
-/// Visitor that accepts native booleans (`true`/`false`) or the strings
-/// `"true"`, `"false"`, and `"warn"` when deserializing [`MlockRequired`].
+/// Accepts the boolean and the string forms of one field, which a derived
+/// enum deserializer cannot.
 struct MlockRequiredVisitor;
 
 impl de::Visitor<'_> for MlockRequiredVisitor {
@@ -188,8 +116,6 @@ impl de::Visitor<'_> for MlockRequiredVisitor {
         }
     }
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -1,7 +1,12 @@
-//! Offline verification of classic-asset transfers to contract recipients.
+//! The offline check of a classic-asset payment to a contract (C) address.
 //!
-//! Verified facts grant no signing authority. Callers must separately validate
-//! the transaction data, policy, signatures and submission boundary.
+//! Such a payment is a `transfer` call of the asset's Stellar Asset Contract.
+//! This module proves that an envelope is exactly that call. It never contacts the
+//! network.
+//!
+//! Verified facts grant no signing authority. The caller must also run
+//! [`validate_sac_payment_data`] before signing, and separately check the
+//! policy, the approval where one is needed, the signatures and the submission.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -13,7 +18,10 @@ use crate::envelope_decode::{EnvelopeReadError, read_envelope};
 use crate::error::{ValidationError, WalletError};
 use crate::profile::caip2::Caip2;
 
-/// Validated, owned network and classic-asset facts, never authority.
+/// The network and the classic asset that a contract payment must match.
+///
+/// Both come from the request, not from the envelope. An approval record keeps
+/// them, so that a later display or use verifies the envelope again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ContextFacts")]
 pub struct SacPaymentContext {
@@ -37,11 +45,12 @@ impl TryFrom<ContextFacts> for SacPaymentContext {
 }
 
 impl SacPaymentContext {
-    /// Validates native or issued asset facts on the selected chain.
+    /// Binds an asset to a network.
     ///
     /// # Errors
-    /// Returns `validation.contract_payment_invalid` for an invalid asset code
-    /// or noncanonical issuer account.
+    ///
+    /// Returns `validation.contract_payment_invalid` for an invalid code or an
+    /// issuer that is no canonical G account.
     pub fn new(chain: Caip2, asset: IntentAsset) -> Result<Self, WalletError> {
         if let IntentAsset::Issued { code, issuer } = &asset {
             CanonicalAsset::classic(code, issuer).map_err(|_| SacPaymentError::Invalid)?;
@@ -49,19 +58,19 @@ impl SacPaymentContext {
         Ok(Self { chain, asset })
     }
 
-    /// Network used in forward SAC derivation.
+    /// Returns the network whose passphrase the contract address derives from.
     #[must_use]
     pub fn chain(&self) -> Caip2 {
         self.chain
     }
 
-    /// Validated classic asset.
+    /// Returns the classic asset.
     #[must_use]
     pub fn asset(&self) -> &IntentAsset {
         &self.asset
     }
 
-    /// The validated asset as a canonical classic asset.
+    /// Returns the asset as a [`CanonicalAsset`], always native or issued.
     #[must_use]
     pub fn canonical_asset(&self) -> CanonicalAsset {
         match &self.asset {
@@ -80,55 +89,62 @@ impl std::fmt::Display for SacPaymentContext {
     }
 }
 
-/// Closed, safe contract-payment refusal reasons.
+/// Why a contract payment is refused. No variant repeats rejected input.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SacPaymentError {
-    /// The recipient is a W muxed contract address.
+    /// The recipient is a muxed contract (W) address.
     #[error(
         "Payments to a W muxed contract address are not supported. Pay the C contract address."
     )]
     Unavailable,
-    /// A SourceAccount witness is unavailable.
+    /// The required check of a second endpoint is missing, or the supplied one does
+    /// not cover both the payer's account and the simulation.
     #[error("A contract payment SourceAccount witness is not available.")]
     WitnessUnavailable,
-    /// The instance failure does not establish either possible cause.
+    /// The simulation failed, and the RPC endpoint returned no live instance of the
+    /// asset's contract. Both are observations of one endpoint, not proof about the
+    /// ledger.
     #[error(
         "Asset contract for {context} is unavailable: it may never have been deployed or may not be restorable. This is not a diagnosis."
     )]
     AssetContractNotDeployed {
-        /// Validated asset and network named by the failed request.
+        /// The requested asset and network.
         context: SacPaymentContext,
     },
-    /// An identified archived key could not be restored atomically.
+    /// The simulation asks to restore an archived entry that this payment may not
+    /// restore.
     #[error("An archived contract payment entry cannot be restored in this transaction.")]
     ArchivedEntry {
-        /// SHA-256 of the canonical ledger-key XDR.
+        /// The SHA-256 of the XDR of the entry's ledger key.
         key_sha256: [u8; 32],
     },
-    /// The network forbids a memo on this invocation.
+    /// The transaction carries a memo, which the network rejects on a contract
+    /// call.
     #[error("The network rejects a memo on a contract invocation. Remove the memo.")]
     MemoUnsupported,
-    /// The active policy must consent to a total fee cap.
+    /// A required total fee cap is missing: a protected profile has none in its
+    /// signed policy, or the intent of the payment holds no bound.
     #[error("A signed total contract transfer fee cap is required.")]
     FeeConsentRequired,
-    /// The full transaction fee exceeds the supplied cap.
+    /// The transaction fee exceeds the cap.
     #[error("The contract transfer total fee exceeds the supplied cap.")]
     FeeExceeded,
-    /// Footprint keys, permissions or restoration indices are invalid.
+    /// The footprint or the list of entries to restore goes beyond the payment.
     #[error("The contract payment footprint or restoration indices are invalid.")]
     Footprint,
-    /// The context, transfer, authorization or fee arithmetic is invalid.
+    /// The asset, the call, its authorization or its fee is not that of one
+    /// payment.
     #[error(
         "The contract call or its inputs are invalid. A payment accepts one transfer of the named asset to a C address, and signing needs an unsigned envelope. A claim accepts no contract call. Prepare the operation again."
     )]
     Invalid,
-    /// The simulation cannot establish a usable transaction.
+    /// The simulation response does not yield a usable transaction.
     #[error("The contract payment simulation response is invalid.")]
     SimulationInvalid,
 }
 
 impl SacPaymentError {
-    /// Stable wire code, preserved through [`WalletError`].
+    /// Returns the stable wire code. [`WalletError`] keeps it.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -152,43 +168,42 @@ impl From<SacPaymentError> for WalletError {
     }
 }
 
-/// Caller-supplied total fee bound; `signed` is descriptive, not authority.
+/// The highest fee the caller accepts for one contract payment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContractTransferFeeCap {
-    /// Maximum full transaction fee in stroops.
+    /// The cap on the whole transaction fee, in stroops.
     pub stroops: u32,
-    /// Whether the caller obtained the cap from a signed policy.
+    /// Whether the caller reports a signed policy as the source of the cap. The flag
+    /// proves no consent and grants no authority, and [`validate_sac_payment_data`]
+    /// ignores it. A caller that needs a signed cap reads it from the verified
+    /// policy.
     pub signed: bool,
 }
 
-/// Fee limits consumed by the pure data validator.
+/// The fee limits of [`validate_sac_payment_data`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContractTransferFeeLimits {
-    /// The single bound covering inclusion, resources and restoration.
+    /// The cap on inclusion, resources and restoration together.
     pub total: ContractTransferFeeCap,
 }
 
-/// Checked decomposition of the envelope's full fee.
+/// The two parts of a transaction fee.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SacTransferFee {
-    /// Full transaction fee.
+    /// The whole transaction fee.
     pub total_stroops: u32,
-    /// Full fee minus resource fee.
+    /// The part that bids for inclusion in a ledger.
     pub inclusion_bid_stroops: u32,
-    /// Nonnegative resource fee, including any restoration charge.
+    /// The part that pays for resources, including a restoration.
     pub resource_stroops: u32,
 }
 
-/// Semantically verified transfer facts, privately constructed from bounded XDR.
+/// A transaction that [`verify_sac_payment`] or [`verify_contract_call`] found to
+/// be exactly one contract payment.
 ///
-/// Signatures may be present but are not authenticated by this type.
-/// [`validate_sac_payment_data`] validates resource data and checks the fee
-/// against a caller-supplied numeric cap; callers separately establish policy
-/// consent.
-///
-/// # Examples
-///
-/// Checked facts cannot be modified through field access:
+/// Its fields are private and it has no deserializer, so other code can copy one
+/// but neither build nor change one. It says nothing about signatures, the ledger or the policy.
+/// Resource data and fee are unchecked until [`validate_sac_payment_data`] passes.
 ///
 /// ```compile_fail
 /// use stellar_agent_core::sac_payment::VerifiedSacPayment;
@@ -196,8 +211,6 @@ pub struct SacTransferFee {
 ///     payment.transaction.fee = 0;
 /// }
 /// ```
-///
-/// Deserialization cannot create verified facts:
 ///
 /// ```compile_fail
 /// use stellar_agent_core::sac_payment::VerifiedSacPayment;
@@ -215,29 +228,29 @@ pub struct VerifiedSacPayment {
 }
 
 impl VerifiedSacPayment {
-    /// Validated context used to prove the invoked SAC.
+    /// Returns the network and asset it was verified against.
     #[must_use]
     pub fn context(&self) -> &SacPaymentContext {
         &self.context
     }
 
-    /// Exact transaction inspected by the verifier.
+    /// Returns the verified transaction.
     #[must_use]
     pub fn transaction(&self) -> &Transaction {
         &self.transaction
     }
 
-    /// Exact transfer invocation inspected by the verifier.
+    /// Returns the verified `transfer` call.
     #[must_use]
     pub fn invoke(&self) -> &InvokeContractArgs {
         &self.invoke
     }
 
-    /// Authoritative facts of the `stellar_pay_commit` policy schema.
+    /// Returns the facts the policy judges, in the form of a decoded classic
+    /// payment.
     ///
-    /// The destination is the full C recipient, `total_fee_stroops` is the
-    /// whole transaction fee and `sequence_number` is numeric. The memo is
-    /// always absent because verification refuses any other memo.
+    /// `total_fee_stroops` is the whole fee of the transaction, resources
+    /// included. The memo facts state that there is no memo.
     #[must_use]
     pub fn policy_args(&self) -> serde_json::Value {
         let mut args = serde_json::json!({
@@ -254,10 +267,10 @@ impl VerifiedSacPayment {
         args
     }
 
-    /// The approval summary of the verified transfer.
+    /// Returns the approval summary.
     ///
-    /// The inclusion and resource fees are present when the Soroban
-    /// resource fee fits in `u32` and does not exceed the transaction fee.
+    /// Its two fee parts are absent when the transaction holds no Soroban data or
+    /// a resource fee outside the range from zero to the whole fee.
     #[must_use]
     pub fn summary(&self) -> crate::envelope_decode::ClassicSummary {
         use crate::envelope_decode::{ClassicMemo, ClassicOperation, ClassicSummary};
@@ -281,10 +294,10 @@ impl VerifiedSacPayment {
         }
     }
 
-    /// The canonical intent payload of the verified transfer.
+    /// Returns the payment as the user requested it, for the intent record.
     ///
-    /// `explicit_inclusion_bid_stroops` records whether the caller chose the
-    /// inclusion bid; `None` and `Some(0)` encode differently.
+    /// `explicit_inclusion_bid_stroops` is the bid the user chose. `None` and
+    /// `Some(0)` are different requests.
     #[must_use]
     pub fn intent_payload(
         &self,
@@ -298,25 +311,23 @@ impl VerifiedSacPayment {
         }
     }
 
-    /// The G payer, which is also the transaction source.
     fn source(&self) -> String {
         let AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(payer))) = &self.payer;
         format!("{}", stellar_strkey::ed25519::PublicKey(*payer))
     }
 
-    /// The full C recipient.
+    /// Returns the complete C address of the recipient.
     #[must_use]
     pub fn destination(&self) -> String {
         format!("{}", stellar_strkey::Contract(self.recipient.0.0))
     }
 
-    /// The transfer amount in stroops.
+    /// Returns the amount in stroops, above zero.
     #[must_use]
     pub fn amount_stroops(&self) -> i64 {
         self.amount
     }
 
-    /// `"XLM"` or `"CODE:ISSUER"`, the classic payment asset text.
     pub(crate) fn asset_text(&self) -> String {
         match &self.context.asset {
             IntentAsset::Native => "XLM".to_owned(),
@@ -325,19 +336,18 @@ impl VerifiedSacPayment {
     }
 }
 
-/// Whether `text` is a canonical C contract strkey.
+/// Returns whether `text` is a C address in its canonical spelling.
 #[must_use]
 pub fn is_canonical_contract(text: &str) -> bool {
     stellar_strkey::Contract::from_string(text).is_ok_and(|key| format!("{key}") == text)
 }
 
-/// Whether `text` is a canonical W muxed contract strkey.
 fn is_canonical_muxed_contract(text: &str) -> bool {
     stellar_strkey::MuxedContract::from_string(text).is_ok_and(|key| format!("{key}") == text)
 }
 
-/// The transfer operation and its arguments when `tx` holds exactly one
-/// `transfer(Account, Contract, I128)` contract invocation.
+/// The operation, its host function, the call, and the arguments of `transfer`:
+/// payer, recipient and amount.
 type TransferParts<'a> = (
     &'a Operation,
     &'a InvokeHostFunctionOp,
@@ -371,14 +381,14 @@ fn transfer_parts(tx: &Transaction) -> Option<TransferParts<'_>> {
     Some((op, host, invoke, payer, recipient, amount))
 }
 
-/// Refuses a payment request to a canonical W muxed contract, and one to a
-/// canonical C contract that carries a memo.
+/// Refuses a W destination, and a memo on a payment to a C or W destination.
 ///
-/// Other destinations pass, and their own checks still apply.
+/// Any other text passes, also an invalid address. The caller checks it.
 ///
 /// # Errors
-/// `validation.contract_payment_memo_unsupported` when `memo` is set,
-/// otherwise `validation.contract_payment_unavailable`.
+///
+/// Returns [`SacPaymentError::MemoUnsupported`] when `memo` is set, otherwise
+/// [`SacPaymentError::Unavailable`].
 pub fn refuse_contract_destination(destination: &str, memo: bool) -> Result<(), SacPaymentError> {
     let muxed = is_canonical_muxed_contract(destination);
     if memo && (muxed || is_canonical_contract(destination)) {
@@ -390,18 +400,23 @@ pub fn refuse_contract_destination(destination: &str, memo: bool) -> Result<(), 
     Ok(())
 }
 
-/// Classifies an envelope a payment surface receives by its contract calls.
+/// Finds out whether an envelope calls a contract, and verifies the call as a
+/// payment.
 ///
-/// An envelope with an `InvokeHostFunction` operation, also one in a v0
-/// transaction or inside a fee bump, passes only as one verified transfer for
-/// `context`. Every other envelope gives `None`, and so does text that is not
-/// readable XDR, which the signer refuses under the same decode limits.
+/// A payment surface calls this before it reads an account, records an approval or
+/// signs. Then no policy setting can admit another contract call. A claim passes no
+/// `context`, so that even a valid transfer refuses there. The search
+/// covers v0 and fee-bump envelopes, which are refused when they call a contract.
+///
+/// `None` means that no operation calls a contract, or that the text is no
+/// readable XDR. The caller still has to decode and check such an envelope.
 ///
 /// # Errors
-/// `validation.contract_payment_memo_unsupported` for one transfer with a
-/// memo. `validation.contract_payment_invalid` for every other contract call,
-/// for any contract call without a context, and for an envelope above the
-/// input limit.
+///
+/// Returns [`SacPaymentError::MemoUnsupported`] when `context` is set and the
+/// envelope has the memo defect that [`verify_sac_payment`] describes. Returns
+/// [`SacPaymentError::Invalid`] for any other refused contract call, a contract
+/// call without `context`, and a text above the input limit.
 pub fn verify_contract_call(
     envelope_xdr: &str,
     context: Option<&SacPaymentContext>,
@@ -428,14 +443,19 @@ pub fn verify_contract_call(
     verify(envelope, context.ok_or(SacPaymentError::Invalid)?).map(Some)
 }
 
-/// Proves a single classic-asset transfer from a G payer to a C recipient.
+/// Proves that an envelope is one payment of the context's asset to a C address.
 ///
-/// This bounded offline inspection accepts signed or unsigned v1 envelopes.
-/// It authenticates neither signatures nor ledger state.
+/// The payer is the plain G source of the transaction. The call goes to the
+/// asset's own contract on the context's network. Its only authorization covers
+/// exactly this transfer, so the payer's signature allows no other call.
+/// Signatures in the envelope are ignored.
 ///
 /// # Errors
-/// Returns a closed [`SacPaymentError`] through [`WalletError`] for malformed
-/// XDR, transfer facts, source, SAC identity, authorization or memo.
+///
+/// Returns `validation.contract_payment_memo_unsupported` for a v1 transaction with
+/// a memo whose only operation is a `transfer` call with an account payer, a
+/// contract recipient and an `I128` amount. Returns
+/// `validation.contract_payment_invalid` for any other difference.
 pub fn verify_sac_payment(
     envelope_xdr: &str,
     context: &SacPaymentContext,
@@ -500,6 +520,7 @@ fn verify(
     })
 }
 
+/// The ledger entries a payment can touch. A footprint may leave some out.
 struct AllowedKeys {
     instance: LedgerKey,
     balance: LedgerKey,
@@ -509,6 +530,8 @@ struct AllowedKeys {
 }
 
 impl AllowedKeys {
+    /// Derives the keys from the verified payment, never from the footprint. A
+    /// payer that is the issuer holds no trustline to its own asset.
     fn derive(payment: &VerifiedSacPayment) -> Result<Self, WalletError> {
         let contract_data = |key| {
             LedgerKey::ContractData(LedgerKeyContractData {
@@ -557,6 +580,9 @@ impl AllowedKeys {
         Ok(keys)
     }
 
+    /// Refuses a duplicate key and a key outside the payment. Only the contract
+    /// instance and the issuer's account may be read-only, because a transfer
+    /// writes the other entries.
     fn check_footprint(&self, footprint: &LedgerFootprint) -> Result<(), WalletError> {
         let mut seen = std::collections::BTreeSet::new();
         for key in footprint
@@ -585,6 +611,9 @@ impl AllowedKeys {
         Ok(())
     }
 
+    /// Refuses indices that are not strictly ascending positions of the instance
+    /// or the recipient's balance. A writable instance is allowed only when it is
+    /// restored, because a transfer does not write it.
     fn check_restoration(&self, data: &SorobanTransactionData) -> Result<(), WalletError> {
         let indices = match &data.ext {
             SorobanTransactionDataExt::V0 => &[][..],
@@ -631,17 +660,28 @@ fn decompose_sac_fee(total_stroops: u32, resource_fee: i64) -> Option<SacTransfe
     })
 }
 
-/// Checks forward footprint permissions, atomic restoration and the full fee.
+/// Checks the resource data and the fee that a simulation gave a payment.
 ///
-/// Keys are optional allowances. Supplied footprint and restoration order are
-/// preserved. The cap's `signed` flag grants no policy or signing authority.
+/// The simulating endpoint is not trusted. The footprint may name only the
+/// entries of this payment, and only its contract instance and the recipient's
+/// balance may be restored. The data is checked as it stands, never sorted or
+/// repaired. `limits` caps the whole fee. The caller chooses the cap and
+/// checks that the policy consents to it.
+///
+/// A pass shows only that the data names permitted entries. The footprint can still
+/// be incomplete and the simulation can have failed, so a caller that relies on a
+/// simulation checks its answer separately.
 ///
 /// # Errors
-/// Returns `validation.contract_payment_footprint` for invalid keys or indices,
-/// `validation.contract_payment_archived_entry` for an indexed key other than the
-/// instance or the recipient balance,
-/// `validation.contract_payment_invalid` for absent Soroban data or invalid fee
-/// arithmetic, and `validation.contract_transfer_fee_exceeded` above the cap.
+///
+/// - `validation.contract_payment_archived_entry` when another entry is to be
+///   restored.
+/// - `validation.contract_payment_footprint` for another defect of the footprint
+///   or the indices.
+/// - `validation.contract_payment_invalid` without Soroban data, for a resource
+///   fee outside the whole fee, and for an inclusion part that differs from
+///   `explicit_inclusion_bid_stroops`.
+/// - `validation.contract_transfer_fee_exceeded` above the cap.
 pub fn validate_sac_payment_data(
     payment: &VerifiedSacPayment,
     explicit_inclusion_bid_stroops: Option<u32>,
@@ -651,7 +691,7 @@ pub fn validate_sac_payment_data(
         return Err(SacPaymentError::Invalid.into());
     };
     let keys = AllowedKeys::derive(payment)?;
-    // An archived key outside the allowances is named before the footprint refuses it.
+    // This check goes first, so that a foreign archived entry is named.
     keys.check_restoration(data)?;
     keys.check_footprint(&data.resources.footprint)?;
     let fee = decompose_sac_fee(payment.transaction.fee, data.resource_fee)

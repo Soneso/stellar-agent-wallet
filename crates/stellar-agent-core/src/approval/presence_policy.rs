@@ -1,41 +1,32 @@
-//! The current owner-signed protected approval policy of a named profile.
+//! The current owner-signed policy of a protected profile, for consent.
 //!
-//! [`PresenceApprovalAuthority`] names a persisted protected profile;
-//! [`PresenceApprovalAuthority::load_current`] reads that profile's owner key,
-//! signed policy, pin and enablement from the wallet's own locations and
-//! returns the verified policy whose `approval_credentials` decide
-//! which assertions are protected consent on its actual chain. No HTTP request, overlay, or caller
-//! path enters the load, and no constructor accepts a path or a key.
+//! [`PresenceApprovalAuthority`] names a persisted profile and reads its owner
+//! key, signed policy, pin and enablement from the wallet's own locations. No
+//! request, environment overlay or caller supplies a path or a key.
 //!
-//! # When it is read
+//! # When to read it
 //!
-//! A consent surface reads the policy before it issues a challenge, again
-//! after every browser, keyring, or audit wait and before it persists, and
-//! the commit witness reads it once more. Each read compares the sequence,
-//! digest, owner and checked scope with the policy the challenge bound; any difference
-//! requires a fresh consent, even when the same credential appears in both.
+//! A consent surface reads the policy before it issues a challenge, and again
+//! after its browser, keyring and audit waits. The consumer of the approval
+//! reads it once more. A policy that differs from the challenged one needs a
+//! fresh consent, also when both list the same credential.
+//!
+//! The load that precedes a challenge is [`PresenceApprovalAuthority::load_current`],
+//! which advances the pin. After that, wallet commands cannot bring back an
+//! earlier policy, for example one with a credential that the owner removed.
+//!
+//! The loads that verify a stored approval in [`super::witness`] only compare, so
+//! the use of an approval never moves the pin.
 //!
 //! # Locks
 //!
-//! A load takes the policy window-state lock shared for the pin comparison,
-//! and exclusive only to advance the pin, and releases it before returning.
-//! A lock that a writer holds through the final retry refuses the load as
-//! `approval.presence_policy_busy`. The signature and body checks may have
-//! run, but the pin freshness check has not, so the answer invites a retry.
-//!
-//! [`PresenceApprovalAuthority::admit`] holds the lock shared across one
-//! request, and [`PresenceApprovalAuthority::admit_exclusive`] holds it
-//! exclusively for a request that also writes window state. The request
-//! takes it while it holds no other lock and before it consumes a challenge,
-//! so a busy answer leaves stored state unchanged. The policy-state lock
-//! comes before the pending approval store. Every later read of the request
-//! goes through [`PresenceApprovalAuthority::load_admitted`], and its write
-//! runs under [`PolicyAdmission::exclusive`], so the request takes the lock
-//! once.
-//!
-//! The issuing load advances the pin, so an observed credential removal at a
-//! higher signed sequence cannot be rolled back through wallet commands. The
-//! witness load compares only.
+//! The pin is compared under the policy-state lock of
+//! [`crate::policy::state_lock`]. A request that consumes a challenge or writes
+//! window state must hold that lock until its result is published, through
+//! [`PresenceApprovalAuthority::admit`] or
+//! [`PresenceApprovalAuthority::admit_exclusive`]. It takes the lock before the
+//! pending approval store and before it consumes the challenge, so a busy lock
+//! changes no stored state.
 
 use crate::error::{ApprovalFailure, WalletError};
 use crate::policy::PolicyError;
@@ -49,10 +40,7 @@ use crate::policy::v1::verified::{
 use crate::profile::schema::{PolicyEngineKind, Profile};
 use crate::protected::verified_policy::{ProtectionsBody, VerifiedPolicy};
 
-/// The profile whose owner-signed protected policy holds the approval
-/// credentials.
-///
-/// `Debug` shows the profile name only.
+/// A protected profile whose signed policy lists the approval credentials.
 #[derive(Clone)]
 pub struct PresenceApprovalAuthority {
     profile_name: String,
@@ -66,7 +54,7 @@ impl std::fmt::Debug for PresenceApprovalAuthority {
     }
 }
 
-/// A verified protected policy with the persisted profile it was loaded for.
+/// A verified policy with the persisted profile that it was loaded for.
 #[derive(Debug, Clone)]
 pub struct CurrentPresencePolicy {
     profile: Profile,
@@ -74,35 +62,32 @@ pub struct CurrentPresencePolicy {
 }
 
 impl CurrentPresencePolicy {
-    /// The persisted profile, read without overlays.
+    /// Returns the persisted profile, without environment overlays.
     #[must_use]
     pub fn profile(&self) -> &Profile {
         &self.profile
     }
 
-    /// The verified owner-signed policy.
+    /// Returns the verified policy.
     #[must_use]
     pub fn policy(&self) -> &VerifiedPolicy {
         &self.policy
     }
 
-    /// The policy, consumed.
+    /// Returns the verified policy and drops the profile.
     #[must_use]
     pub fn into_policy(self) -> VerifiedPolicy {
         self.policy
     }
 
-    /// Whether this policy is `other`: the same sequence, digest, owner and scope.
+    /// Returns whether [`same_policy`] holds for this policy and `other`.
     #[must_use]
     pub fn is(&self, other: &VerifiedPolicy) -> bool {
         same_policy(&self.policy, other)
     }
 }
 
-/// A guard on the policy-state lock of one profile, from
-/// [`PresenceApprovalAuthority::admit`] (shared) or
-/// [`PresenceApprovalAuthority::admit_exclusive`]. Dropping it releases the
-/// lock. [`PresenceApprovalAuthority::load_admitted`] reads the pin through it.
+/// A held policy-state lock of one profile. Dropping it releases the lock.
 #[derive(Debug)]
 pub struct PolicyAdmission {
     guard: AdmissionGuard,
@@ -115,7 +100,7 @@ enum AdmissionGuard {
 }
 
 impl PolicyAdmission {
-    /// The exclusive guard, which a write of the same request runs under.
+    /// Returns the exclusive guard that a write of this request runs under, or
     /// `None` for a shared admission.
     #[must_use]
     pub fn exclusive(&self) -> Option<&WindowStoreLock> {
@@ -125,8 +110,7 @@ impl PolicyAdmission {
         }
     }
 
-    /// Reads the pin of `profile` under the held guard. A guard for another
-    /// window-state entry refuses with the pin's wrong-guard error.
+    /// A guard for another window-state entry is refused.
     fn read_pin(
         &self,
         window_path: &std::path::Path,
@@ -141,15 +125,16 @@ impl PolicyAdmission {
     }
 }
 
-/// How a load reads the pin: by taking the lock in `PinMode`, or through
-/// the guard of an admission the caller holds.
+/// Whether a load takes the lock itself or reads under a held admission. A second
+/// lock in one request would conflict with an exclusive guard it already holds.
 #[derive(Clone, Copy)]
 enum PinRead<'a> {
     Mode(PinMode),
     Held(&'a PolicyAdmission),
 }
 
-/// Whether two verified policies have the same sequence, digest, owner and scope.
+/// Returns whether two verified policies have the same sequence, digest, owner and
+/// scope.
 #[must_use]
 pub fn same_policy(a: &VerifiedPolicy, b: &VerifiedPolicy) -> bool {
     a.sequence() == b.sequence()
@@ -158,8 +143,8 @@ pub fn same_policy(a: &VerifiedPolicy, b: &VerifiedPolicy) -> bool {
         && a.checked_requirements() == b.checked_requirements()
 }
 
-/// Checks a protected policy's loader-retained scope before interpreting consent
-/// and returns its protections body.
+/// Returns the protections body of a policy that the loader checked for this
+/// profile and chain.
 pub(super) fn require_policy_scope<'a>(
     policy: &'a VerifiedPolicy,
     binding: &super::AttestationBinding<'_>,
@@ -197,7 +182,6 @@ fn busy() -> WalletError {
     WalletError::Approval(ApprovalFailure::PresencePolicyBusy)
 }
 
-/// The refusal of an admission whose lock acquisition failed.
 fn lock_refusal(error: StateLockError) -> WalletError {
     match error {
         StateLockError::WriterLocked => busy(),
@@ -206,12 +190,12 @@ fn lock_refusal(error: StateLockError) -> WalletError {
 }
 
 impl PresenceApprovalAuthority {
-    /// The authority of the persisted profile `name`.
+    /// Creates the authority of the persisted profile `name`.
     ///
     /// # Errors
     ///
-    /// `approval.presence_policy_unavailable` for a name that is not a safe
-    /// path component, and for `default`, which never enables protected consent.
+    /// `approval.presence_policy_unavailable` for a name that is not a safe path
+    /// component, and for `default`, which cannot be protected.
     pub fn for_profile(name: &str) -> Result<Self, WalletError> {
         crate::profile::name::validate_path_component_ascii_safe(name)
             .map_err(|_| unavailable("profile.invalid_name"))?;
@@ -223,7 +207,7 @@ impl PresenceApprovalAuthority {
         })
     }
 
-    /// The profile name.
+    /// Returns the profile name.
     #[must_use]
     pub fn profile_name(&self) -> &str {
         &self.profile_name
@@ -233,56 +217,62 @@ impl PresenceApprovalAuthority {
     ///
     /// # Errors
     ///
-    /// `approval.presence_policy_busy` when the policy-state lock stays held
-    /// by a writer through the final retry, and
-    /// `approval.presence_policy_unavailable` when any other step the module
-    /// documents fails.
+    /// `approval.presence_policy_busy` when a conflicting lock stays held through
+    /// the final retry. A held shared lock conflicts only when the pin must move.
+    /// The caller may retry.
+    ///
+    /// `approval.presence_policy_unavailable` for any other failure. The pin may
+    /// have advanced by then, because the enablement is checked after it.
     pub fn load_current(&self) -> Result<CurrentPresencePolicy, WalletError> {
         self.load(PinRead::Mode(PinMode::Advance))
     }
 
-    /// Loads the current policy and compares it with the pin without writing
-    /// the pin or creating a lock file.
+    /// Loads the current policy and compares it with the pin, without writing the
+    /// pin or creating a lock file.
     ///
     /// # Errors
     ///
-    /// As [`Self::load_current`].
+    /// `approval.presence_policy_busy` when a writer holds the lock through the
+    /// final retry, and `approval.presence_policy_unavailable` for any other
+    /// failure.
     pub fn load_current_compare_only(&self) -> Result<CurrentPresencePolicy, WalletError> {
         self.load(PinRead::Mode(PinMode::CompareOnly))
     }
 
-    /// Takes the policy-state lock of the profile shared and holds it until
-    /// the returned admission drops.
+    /// Takes the policy-state lock shared until the returned admission drops.
     ///
-    /// A request takes it before it consumes a challenge or records a
-    /// counter, and keeps it until it publishes its result. While it lives,
-    /// no writer takes the lock, so every compare-only load under it reads
-    /// the same pin. An advancing load under it answers busy. The admission
-    /// does not stop an edit of the policy file, which each load verifies.
+    /// A request takes it before it consumes a challenge or records a counter, and
+    /// holds it until its result is published. No writer can move the pin in
+    /// between. The policy file itself can still change, so each load verifies it
+    /// again.
+    ///
+    /// Under this admission, the request reads the policy through
+    /// [`Self::load_admitted`]. A [`Self::load_current`] that must move the pin
+    /// would find the lock busy.
     ///
     /// # Errors
     ///
-    /// The admission runs the checks every load runs before its lock: the
-    /// profile, the owner key, and the policy signature and body. Each
-    /// refuses as `approval.presence_policy_unavailable`. Then
-    /// `approval.presence_policy_busy` when a writer holds the lock through
-    /// the final retry. A busy lock wins over a refusal that needs the pin,
-    /// such as a rollback. An absent or unreadable lock file is unavailable.
+    /// `approval.presence_policy_unavailable` when the profile, the owner key, or
+    /// the policy's signature or body is refused, or when the lock file is absent.
+    /// [`Self::load_current`] creates that file.
+    ///
+    /// `approval.presence_policy_busy` when a writer holds the lock through the
+    /// final retry. The pin is not compared yet, so a busy lock hides a rollback
+    /// until the next attempt.
     pub fn admit(&self) -> Result<PolicyAdmission, WalletError> {
         self.admit_with(false)
     }
 
-    /// Takes the policy-state lock of the profile exclusively, for a request
-    /// that writes window state under it, and holds it until the returned
-    /// admission drops.
+    /// Takes the policy-state lock exclusively until the returned admission drops,
+    /// for a request that writes window state.
     ///
-    /// The request reads the policy only through
-    /// [`Self::load_admitted`] and writes only under
-    /// [`PolicyAdmission::exclusive`], so it never takes the lock twice.
+    /// The request reads the policy only through [`Self::load_admitted`] and writes
+    /// only under [`PolicyAdmission::exclusive`]. Any other acquisition would
+    /// conflict with its own lock.
     ///
     /// # Errors
     ///
-    /// As [`Self::admit`]; any held guard, shared or exclusive, is busy.
+    /// As [`Self::admit`], but a held shared lock is busy too.
     pub fn admit_exclusive(&self) -> Result<PolicyAdmission, WalletError> {
         self.admit_with(true)
     }
@@ -309,13 +299,12 @@ impl PresenceApprovalAuthority {
         }
     }
 
-    /// Loads the current policy and compares it with the pin read through
-    /// `admission`, without taking the lock.
+    /// Loads the current policy and compares it with the pin under `admission`.
     ///
     /// # Errors
     ///
-    /// As [`Self::load_current_compare_only`]. An admission for another
-    /// window-state entry refuses as `approval.presence_policy_unavailable`.
+    /// `approval.presence_policy_unavailable`, also for an admission of another
+    /// window-state entry.
     pub fn load_admitted(
         &self,
         admission: &PolicyAdmission,
@@ -323,8 +312,6 @@ impl PresenceApprovalAuthority {
         self.load(PinRead::Held(admission))
     }
 
-    /// The persisted profile and its directory, after the profile checks
-    /// every load makes before it reads the policy.
     fn persisted_profile(&self) -> Result<(Profile, std::path::PathBuf), WalletError> {
         let name = self.profile_name.as_str();
         let profile_dir = crate::profile::schema::default_profile_dir()
@@ -349,8 +336,7 @@ impl PresenceApprovalAuthority {
         Ok((profile, profile_dir))
     }
 
-    /// The profile, owner key and paths a load, admission or inspection reads.
-    /// This does not acquire the policy-state lock.
+    /// Takes no policy-state lock and does not compare the pin.
     pub(super) fn load_inputs(&self) -> Result<LoadInputs, WalletError> {
         let name = self.profile_name.as_str();
         let (profile, profile_dir) = self.persisted_profile()?;
@@ -393,11 +379,8 @@ impl PresenceApprovalAuthority {
             &crate::protected::enablement::read_enablement_nonce,
         )
         .map_err(|error| unavailable(error.code()))?;
-        // `protected::enablement::verify_enablement_bindings` already refuses a
-        // policy without a protections body, and `parse_approval_credentials`
-        // refuses fewer than `PRESENCE_APPROVAL_CREDENTIALS_MIN` credentials;
-        // this check restates that the returned policy lists a credential and
-        // fails closed.
+        // The policy parser already refuses an empty list. This repeats the check,
+        // because an empty list would make every assertion fail without a reason.
         if policy
             .protections()
             .is_none_or(|body| body.approval_credentials.is_empty())
@@ -411,7 +394,6 @@ impl PresenceApprovalAuthority {
     }
 }
 
-/// What a load reads besides the policy file and the pin.
 pub(super) struct LoadInputs {
     pub(super) profile: Profile,
     pub(super) profile_dir: std::path::PathBuf,
@@ -433,8 +415,8 @@ impl LoadInputs {
     }
 }
 
-/// Reads and decodes the owner public key at the profile's owner coordinate,
-/// without rewriting it or rendering its bytes.
+/// Reads the owner public key. An entry in an older or undecodable form has its own
+/// log code.
 fn read_owner_key(profile: &Profile) -> Result<[u8; 32], WalletError> {
     match crate::profile::owner_key::read_enrolled_owner(profile) {
         Ok(Some(key)) => Ok(key),

@@ -1,112 +1,34 @@
 //! Home-domain-resolved policy criterion.
 //!
-//! [`HomeDomainResolvedCriterion`] verifies that the destination account's
-//! on-chain `home_domain` has a valid cached `stellar.toml` binding before
-//! allowing a tool call.
-//!
-//! # TOML shape
-//!
 //! ```toml
 //! { kind = "home_domain_resolved" }
 //! ```
 //!
-//! # Logic
-//!
-//! ```text
-//! if ctx.identity_view is None
-//!     → Err(CriterionEvaluationFailed)   [fail-closed; identity required]
-//!
-//! if ctx.identity_view.home_domain() is None
-//!     → Ok(None)                          [pass; no home_domain to resolve]
-//!
-//! if ctx.counterparty_cache is None
-//!     → Err(CriterionEvaluationFailed)   [fail-closed; cache required when
-//!                                          home_domain is present]
-//!
-//! if ctx.counterparty_cache.has_resolved(home_domain)
-//!     → Ok(None)                          [pass; binding cached]
-//!
-//! else
-//!     → Ok(Some(DenyReason::HomeDomainNotResolved { home_domain }))
-//! ```
-//!
-//! # Fail-closed posture
-//!
-//! When the criterion is configured:
-//!
-//! - A missing `identity_view` is an evaluator error (the criterion cannot
-//!   determine the `home_domain` without an identity view).  Same fail-closed
-//!   posture as `minimum_reserve`.
-//! - A missing `counterparty_cache` is an evaluator error when a `home_domain`
-//!   is present.  If the operator has configured this criterion, they intend
-//!   the cache to be wired; absence is a dispatch-site bug.
-//!
-//! When the account has **no** `home_domain` set on-chain (field is `None`),
-//! the criterion passes unconditionally; no `stellar.toml` resolution is
-//! possible for accounts without a `home_domain`.
-//!
-//! # Cache keying
-//!
-//! The `CounterpartyCacheView` is keyed by `home_domain` string (not by
-//! account_id).  A `CounterpartyCacheSnapshot` is constructed at dispatch time
-//! from `CounterpartyResolver::list_cached()` so the criterion receives a
-//! point-in-time view of domains with live bindings. A binding is evidence
-//! for one hour from its fetch. `stellar-agent counterparty warm-up` refreshes
-//! only the domains named in `counterparty_allowlist` criteria that contain
-//! `HOME_DOMAIN`. A policy that uses this criterion therefore keeps each domain
-//! it relies on live with a scheduled `stellar-agent counterparty refresh <domain>`.
+//! A cache entry expires one hour after its fetch by default. `stellar-agent
+//! counterparty warm-up` covers only `counterparty_allowlist` criteria, so a
+//! policy that uses this criterion needs a scheduled `stellar-agent
+//! counterparty refresh <domain>` for each domain.
 
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::criteria::Criterion;
 use crate::policy::{DenyReason, PolicyError};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// HomeDomainResolvedCriterion
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Verifies that the destination account's `home_domain` has a cached
-/// `stellar.toml` binding before permitting the tool call.
+/// Requires a live cached `stellar.toml` for the `home_domain` of the
+/// destination account.
 ///
-/// Configured with `{ kind = "home_domain_resolved" }` in the policy TOML.
-/// No additional fields.
-///
-/// # Missing views (fail-closed)
-///
-/// - When `ctx.identity_view` is `None`, the criterion returns
-///   [`PolicyError::CriterionEvaluationFailed`]: it cannot determine the
-///   `home_domain` without an identity view.
-/// - When `ctx.counterparty_cache` is `None` AND the account has a
-///   `home_domain`, the criterion returns
-///   [`PolicyError::CriterionEvaluationFailed`]: the operator configured this
-///   criterion, so the cache MUST be wired at the dispatch site.
-///
-/// When the account has no `home_domain` set on-chain, the criterion passes
-/// unconditionally.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::home_domain_resolved::HomeDomainResolvedCriterion;
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-///
-/// let criterion = HomeDomainResolvedCriterion::new();
-/// assert_eq!(criterion.kind(), "home_domain_resolved");
-/// ```
+/// This criterion does not prove who the account belongs to. It does not
+/// compare the account with the domain's `ACCOUNTS` list, so an account that
+/// copies a cached domain passes. An account without a `home_domain` passes
+/// too. An account read gives none for an invalid domain
+/// (`stellar_agent_network::AccountView::home_domain`): refusing it would stop
+/// nobody, because removing the domain passes as well. Proof of identity
+/// is the `HOME_DOMAIN` check of
+/// [`counterparty_allowlist`](crate::policy::v1::criteria::counterparty_allowlist).
 #[derive(Debug, Clone)]
 pub struct HomeDomainResolvedCriterion;
 
 impl HomeDomainResolvedCriterion {
-    /// Constructs a new [`HomeDomainResolvedCriterion`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::home_domain_resolved::HomeDomainResolvedCriterion;
-    /// use stellar_agent_core::policy::v1::criteria::Criterion as _;
-    ///
-    /// let c = HomeDomainResolvedCriterion::new();
-    /// assert_eq!(c.kind(), "home_domain_resolved");
-    /// ```
+    /// Constructs the criterion.
     #[must_use]
     pub fn new() -> Self {
         Self
@@ -124,27 +46,16 @@ impl Criterion for HomeDomainResolvedCriterion {
         "home_domain_resolved"
     }
 
-    /// Evaluates the home-domain-resolved guard.
-    ///
-    /// Returns `Ok(None)` when:
-    /// - The account has no `home_domain` on-chain (pass; nothing to resolve).
-    /// - The account's `home_domain` is present in the counterparty cache.
-    ///
-    /// Returns `Ok(Some(DenyReason::HomeDomainNotResolved { home_domain }))`
-    /// when the account has a `home_domain` that is not in the cache.
+    /// Returns [`DenyReason::HomeDomainNotResolved`] when the cache has no live
+    /// entry for the account's domain.
     ///
     /// # Errors
     ///
-    /// - [`PolicyError::CriterionEvaluationFailed`] when `ctx.identity_view`
-    ///   is `None`: the criterion requires an identity view to read the
-    ///   on-chain `home_domain`.  **Fail-closed.**
-    /// - [`PolicyError::CriterionEvaluationFailed`] when
-    ///   `ctx.counterparty_cache` is `None` AND the account has a
-    ///   `home_domain`: the operator configured this criterion so the cache
-    ///   must be wired.  **Fail-closed.**
+    /// Returns [`PolicyError::CriterionEvaluationFailed`] when
+    /// `ctx.identity_view` is `None`, or when the account has a domain and
+    /// `ctx.counterparty_cache` is `None`. A missing view is a fault of the
+    /// dispatch site and must not bypass the check.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
-        // Fail-closed: identity_view = None means the dispatch site has not
-        // injected an identity view.  Without it we cannot read home_domain.
         let identity = ctx
             .identity_view
             .ok_or_else(|| PolicyError::CriterionEvaluationFailed {
@@ -156,16 +67,10 @@ impl Criterion for HomeDomainResolvedCriterion {
                 ),
             })?;
 
-        // If no home_domain is set on-chain, the criterion passes; there is
-        // nothing to resolve.  Consistent with HOME_DOMAIN-absent semantics:
-        // an account without a home_domain cannot have a stellar.toml.
         let Some(home_domain) = identity.home_domain() else {
             return Ok(None);
         };
 
-        // Fail-closed: counterparty_cache = None when a home_domain is present
-        // means the operator configured this criterion but the dispatch site did
-        // not wire the cache snapshot.  Silently passing would bypass the guard.
         let cache =
             ctx.counterparty_cache
                 .ok_or_else(|| PolicyError::CriterionEvaluationFailed {
@@ -175,7 +80,7 @@ impl Criterion for HomeDomainResolvedCriterion {
                      populated by the dispatch site; \
                      EvalContext::with_counterparty_cache() required",
                         ctx.tool.name,
-                        // home_domain is public infrastructure metadata; safe to include.
+                        // The domain is public on-chain data.
                         home_domain
                     ),
                 })?;
@@ -187,10 +92,6 @@ impl Criterion for HomeDomainResolvedCriterion {
         Ok(Some(DenyReason::HomeDomainNotResolved { home_domain }))
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

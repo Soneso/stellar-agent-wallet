@@ -1,4 +1,10 @@
-//! Bounded retry metadata written with the approval payloads.
+//! Recovery bindings, which let a repeated payment preparation find its first
+//! approval instead of queuing a second one.
+//!
+//! A binding stores the profile, chain, operation, envelope digest and policy
+//! of the payment beside its pending entry. The file does not authenticate it:
+//! a binding can refuse an approval, never grant one. An older program without
+//! recovery support drops the bindings when it writes the file.
 
 use super::super::durable_write::refuse_unconfirmed;
 use super::{ApprovalError, ApprovalKind, PendingApproval, PendingApprovalStore, StoreImage};
@@ -7,22 +13,23 @@ use crate::profile::{ProtectionRequirements, ProtectionSetting};
 use crate::protected::verified_policy::VerifiedPolicy;
 use serde::{Deserialize, Serialize};
 
-/// Verified policy and retained operation facts for payment approval recovery.
+/// What identifies a payment preparation for recovery.
 ///
-/// Requirements come from the stored profile and must agree with `chain`.
-/// Protected profiles require an operation on either chain. These descriptive
-/// facts do not grant signing authority.
+/// It grants no signing authority. A context whose chain differs from its
+/// requirements, or a protected one without an operation, refuses as
+/// [`ApprovalError::InvalidEntry`].
 #[derive(Clone, Copy)]
 pub struct PaymentRecoveryContext<'a> {
-    /// Canonical profile name.
+    /// Profile name.
     pub profile: &'a str,
     /// The profile's chain.
     pub chain: Caip2,
-    /// Requirements derived from the stored profile, independently of operation presence.
+    /// Protection requirements of the stored profile.
     pub requirements: ProtectionRequirements,
     /// The policy verified for this preparation.
     pub policy: &'a VerifiedPolicy,
-    /// Winning operation ID and waiting end; required for protected profiles on either chain.
+    /// Operation id and end of its waiting time in Unix milliseconds. Required
+    /// for a protected profile.
     pub operation: Option<([u8; 16], u64)>,
 }
 
@@ -63,7 +70,8 @@ pub(super) struct Recovery {
     disposition: Disposition,
 }
 
-/// Schema version of a persisted payment-recovery key.
+/// Version a new binding stores. A binding from before the version field has
+/// neither a version nor protections.
 const RECOVERY_KEY_VERSION: u32 = 1;
 
 impl RecoveryKey {
@@ -146,13 +154,15 @@ fn malformed() -> ApprovalError {
 }
 
 impl Recovery {
-    /// Checks the binding's own fields; a failure refuses the whole file.
+    /// Checks the fields of the binding alone. A failure refuses the whole
+    /// file.
     fn check_shape(&self) -> Result<(), ApprovalError> {
         self.key
             .check_shape(self.created, self.expires, self.retain_until)
     }
 
-    /// Checks the binding against its stored payload; a failure refuses only this payment.
+    /// Checks the binding against its pending entry. A failure refuses only
+    /// this payment.
     fn check_link(&self, entries: &[PendingApproval]) -> Result<(), ApprovalError> {
         let inconsistent = || ApprovalError::RecoveryInconsistent;
         let mut linked = entries.iter().filter(|e| e.approval_nonce == self.nonce);
@@ -220,8 +230,12 @@ impl StoreImage {
         Ok(())
     }
 
-    /// Checks every binding and completes the version and the protections of
-    /// an unversioned one.
+    /// Checks every binding and completes the version and the protections of an
+    /// unversioned one.
+    ///
+    /// Only two unversioned shapes have one meaning: mainnet with an operation
+    /// is protected, and testnet without one is standard. Any other shape
+    /// refuses, because a guess could lower the protection.
     pub(super) fn normalize_recovery(&mut self) -> Result<(), ApprovalError> {
         self.validate_recovery()?;
         for binding in &mut self.payment_recovery {
@@ -261,7 +275,6 @@ impl StoreImage {
         changed || before != self.payment_recovery.len()
     }
 
-    /// Counts the distinct nonces of the payloads and the bindings.
     pub(super) fn retained_count(&self) -> usize {
         self.entries
             .iter()
@@ -287,10 +300,15 @@ impl StoreImage {
 }
 
 impl PendingApprovalStore {
-    /// Reads normalized recovery origin without recording expiry or granting reuse.
+    /// The protection requirements a payment was queued under, or `None` for an
+    /// entry without a binding.
+    ///
+    /// An expired binding still answers, and nothing is recorded.
     ///
     /// # Errors
-    /// Refuses malformed provenance or an inconsistent retained link.
+    /// Returns [`ApprovalError::InvalidEntry`] for a malformed binding and
+    /// [`ApprovalError::RecoveryInconsistent`] when it disagrees with its
+    /// entry.
     pub fn recovery_requirements(
         &self,
         nonce: &str,
@@ -307,15 +325,22 @@ impl PendingApprovalStore {
             .transpose()
     }
 
-    /// Selects the original payment payload for an exact, live recovery identity.
-    /// Returns absence only when no binding matches. The owned payload can be
-    /// used after releasing the inbox lock. This read never records expiry.
+    /// Finds the live approval of an earlier preparation of the same payment.
+    ///
+    /// Returns `None` when no binding matches; the caller may then queue a new
+    /// approval. The store is not changed, so an observed expiry is not
+    /// recorded. Selection still examines a binding past its retention, whereas
+    /// [`Self::recover_payment`] and [`Self::bind_payment`] ignore it.
     ///
     /// # Errors
-    /// Refuses invalid context, inconsistent links or conventions, terminal
-    /// bindings, and times outside the retained or caller interval.
-    /// Malformed recovery metadata, including duplicate bindings, returns
-    /// [`ApprovalError::InvalidEntry`] before lookup.
+    /// - [`ApprovalError::InvalidEntry`] for an invalid context, or any
+    ///   malformed or duplicate binding in the store.
+    /// - [`ApprovalError::RecoveryInconsistent`] when the binding, its entry,
+    ///   the requirements or `subject_kind` disagree.
+    /// - [`ApprovalError::Rejected`] or [`ApprovalError::Consumed`] for a
+    ///   decided approval.
+    /// - [`ApprovalError::Expired`] when `now` is outside the stored or the
+    ///   given interval, or the entry was collected.
     pub fn select_payment_recovery(
         &self,
         context: PaymentRecoveryContext<'_>,
@@ -379,13 +404,15 @@ impl PendingApprovalStore {
         Ok(entry)
     }
 
-    /// Validates the identity of a recovery binding for an already selected nonce.
-    /// An absent binding succeeds. A binding without an operation compares only
-    /// profile, chain and subject. This read selects no payload and changes no state.
-    /// Link and terminal-status checks remain the caller's separate obligations.
+    /// Checks that the binding of `nonce`, if any, belongs to this payment.
+    ///
+    /// A binding without an operation is compared by profile, chain and subject
+    /// only. The caller must also run [`Self::check_payment_recovery`], which
+    /// checks the entry and whether it was decided.
     ///
     /// # Errors
-    /// Returns [`ApprovalError::RecoveryInconsistent`] for a foreign retained identity.
+    /// Returns [`ApprovalError::RecoveryInconsistent`] when the binding names
+    /// another payment.
     pub fn check_payment_recovery_identity(
         &self,
         nonce: &str,
@@ -406,13 +433,17 @@ impl PendingApprovalStore {
         Ok(())
     }
 
-    /// Refuses a recorded terminal recovery binding; unindexed legacy entries stay unchanged.
+    /// Refuses an approval whose recovery binding is decided or disagrees with
+    /// its entry. An entry without a binding passes.
     ///
-    /// This read does not observe or persist clock expiry. Callers still check the stored interval.
+    /// The clock is not read, so the caller must check the interval of the
+    /// entry.
     ///
     /// # Errors
-    /// Returns the recorded expiry, rejection, or consumption, or
-    /// [`ApprovalError::RecoveryInconsistent`] when the binding does not match its payload.
+    /// Returns [`ApprovalError::Expired`], [`ApprovalError::Rejected`] or
+    /// [`ApprovalError::Consumed`] as recorded. Returns
+    /// [`ApprovalError::RecoveryInconsistent`] when the binding disagrees with
+    /// its entry.
     pub fn check_payment_recovery(&self, nonce: &str) -> Result<(), ApprovalError> {
         if let Some(binding) = self
             .image
@@ -426,13 +457,14 @@ impl PendingApprovalStore {
         Ok(())
     }
 
-    /// Checks a recovery binding at `now`, persisting its expiry when `now`
-    /// reaches the signed end; unindexed legacy entries stay unchanged.
+    /// [`Self::check_payment_recovery`] with the clock: an active binding at or
+    /// after its expiry is recorded as expired and refuses. An earlier decision
+    /// stands.
     ///
     /// # Errors
-    /// Returns [`ApprovalError::RecoveryInconsistent`] when the binding does
-    /// not match its payload, before any write. Otherwise returns the recorded
-    /// or newly observed expiry, rejection, consumption, or a persistence error.
+    /// The refusals of [`Self::check_payment_recovery`], or an error of the
+    /// write that records the expiry. An inconsistent binding refuses before any
+    /// write. [`ApprovalError::UnconfirmedWrite`] is as in [`Self::insert`].
     pub fn check_payment_recovery_at(
         &mut self,
         nonce: &str,
@@ -452,15 +484,15 @@ impl PendingApprovalStore {
         self.image.payment_recovery[index].status()
     }
 
-    /// Whether any recovery binding retains `nonce`, including terminal or
-    /// payload-inconsistent bindings. This read changes no expiry or disposition.
-    /// A bound payload is never an orphan; this query grants no reuse authority.
+    /// Whether a recovery binding names `nonce`, in any state. Cleanup must not
+    /// remove such an entry as unclaimed.
     #[must_use]
     pub fn has_recovery_binding(&self, nonce: &str) -> bool {
         self.image.has_recovery_binding(nonce)
     }
 
-    /// Records the expiry of the binding at `index` once `now` reaches its end.
+    /// Stores the expiry before the refusal, so a clock set back cannot revive
+    /// the approval.
     fn observe_recovery_expiry(&mut self, index: usize, now: u64) -> Result<(), ApprovalError> {
         let binding = &self.image.payment_recovery[index];
         if binding.disposition != Disposition::Active || now < binding.expires {
@@ -472,16 +504,22 @@ impl PendingApprovalStore {
         })
     }
 
-    /// Reuses the original payment consent or inserts its payload and recovery binding atomically.
-    /// The store lock covers lookup, nonce allocation, and persistence. A new
-    /// payload records `subject_kind`, the subject its consent binds; a
-    /// reused one must already record the same kind.
+    /// Returns the approval of an earlier preparation of the same payment, or
+    /// queues a new one with its binding in one write.
+    ///
+    /// A new entry records `subject_kind`, the subject its consent binds, and a
+    /// reused one must record the same. An entry without a binding is not
+    /// reused.
     ///
     /// # Errors
-    /// Returns a terminal binding's status, inconsistent facts, an elapsed interval,
-    /// capacity refusal, or a persistence error. No legacy entry is adopted.
-    /// Invalid context shape returns [`ApprovalError::InvalidEntry`] before lookup.
-    /// A retained identity under another setting returns [`ApprovalError::RecoveryInconsistent`].
+    /// - [`ApprovalError::InvalidEntry`] for an invalid context.
+    /// - [`ApprovalError::RecoveryInconsistent`] when the binding, its entry,
+    ///   the requirements or `subject_kind` disagree.
+    /// - [`ApprovalError::Rejected`], [`ApprovalError::Consumed`] or
+    ///   [`ApprovalError::Expired`] for a decided approval or an elapsed
+    ///   interval.
+    /// - The capacity, nonce and write errors of [`Self::insert`]. Unlike there,
+    ///   a full store refuses without any change.
     #[allow(
         clippy::too_many_arguments,
         reason = "captured interval and persistence time are distinct"
@@ -510,13 +548,14 @@ impl PendingApprovalStore {
         )
     }
 
-    /// Recovers contextual C consent using the same route-free key and interval.
-    /// The supplied context is verified even when an earlier write is recovered.
-    /// Passing no context preserves classic payment recovery.
+    /// [`Self::recover_payment`] for a payment that may be a contract payment.
+    ///
+    /// `sac_context` is checked against the envelope and the chain even when an
+    /// earlier entry is reused. That entry must hold the same context.
     ///
     /// # Errors
-    /// Returns the refusals of [`Self::recover_payment`], or inconsistent
-    /// facts when the SAC context does not match the envelope or recovery chain.
+    /// The refusals of [`Self::recover_payment`]. A context that does not match
+    /// returns [`ApprovalError::RecoveryInconsistent`].
     #[allow(clippy::too_many_arguments, reason = "captured recovery facts")]
     pub fn recover_payment_with_context(
         &mut self,
@@ -544,8 +583,8 @@ impl PendingApprovalStore {
         } else {
             None
         };
-        // A binding whose retention has ended is absent; the insertion below
-        // prunes it and its expired unconsumed payload.
+        // A binding past its retention counts as absent. The insertion below
+        // prunes it.
         if let Some(index) = self
             .image
             .payment_recovery
@@ -599,23 +638,24 @@ impl PendingApprovalStore {
         self.insert_bound(key, context, entry, (created, expires), now)
     }
 
-    /// Stores the payment `entry`, built for `context` and not yet stored,
-    /// with a new active recovery binding, atomically. A retained binding of
-    /// the same key refuses: its entry is recoverable work of an earlier
-    /// write, which this entry never replaces.
+    /// Stores the new payment `entry` with its recovery binding in one write.
     ///
-    /// Published MCP payments select retained work first and call this only
-    /// for a fresh entry after its durable record reserves consent evidence.
+    /// The caller must keep this order for a published payment:
+    ///
+    /// 1. Look for earlier work with [`Self::select_payment_recovery`].
+    /// 2. Reserve the consent evidence in the durable record of the payment.
+    /// 3. Store the fresh entry here.
+    ///
+    /// A retained binding of the same payment refuses, because this entry must
+    /// not replace a recoverable one.
     ///
     /// # Errors
-    /// [`ApprovalError::RecoveryInconsistent`] for a retained binding of the
-    /// key or an entry of another kind, [`ApprovalError::Expired`] when `now`
-    /// lies outside the entry's signed interval, then the capacity, nonce and
-    /// persistence refusals of [`Self::recover_payment`].
-    /// Invalid requirements or interval shape return [`ApprovalError::InvalidEntry`]
-    /// before retained-key lookup.
-    /// [`ApprovalError::UnconfirmedWrite`] as for [`PendingApprovalStore::insert`],
-    /// before every other check once an earlier write is unconfirmed.
+    /// - [`ApprovalError::InvalidEntry`] for an invalid context or interval.
+    /// - [`ApprovalError::RecoveryInconsistent`] for a retained binding of the
+    ///   same payment, or an entry of another kind.
+    /// - [`ApprovalError::Expired`] when `now` is outside the interval of the
+    ///   entry.
+    /// - The capacity, nonce and write errors of [`Self::recover_payment`].
     #[doc(hidden)]
     pub fn bind_payment(
         &mut self,
@@ -647,8 +687,6 @@ impl PendingApprovalStore {
         self.insert_bound(key, context, entry, interval, now)
     }
 
-    /// Stores `entry` with a new active binding of `key` over the signed
-    /// `(created, expires)` interval, under the capacity and nonce checks.
     fn insert_bound(
         &mut self,
         key: RecoveryKey,

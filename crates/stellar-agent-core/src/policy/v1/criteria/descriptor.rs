@@ -71,8 +71,11 @@ impl BucketDescriptor {
     }
 
     /// The key the criterion charges under `profile_name`, or `None` for a
-    /// per-call limit. A total's bucket names the signed asset; the window
-    /// store reads every spelling of one asset as one total bucket.
+    /// per-call limit.
+    ///
+    /// The bucket of a total and of an unlisted limit names the asset as
+    /// signed. The durable store counts every spelling of one asset in one such
+    /// bucket.
     #[must_use]
     pub fn state_key(&self, profile_name: &str) -> Option<StateKey> {
         self.accounting.as_ref().map(|(scope, bucket)| {

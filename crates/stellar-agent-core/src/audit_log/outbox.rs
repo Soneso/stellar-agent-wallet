@@ -1,295 +1,114 @@
 //! The audit outbox: operator rows queued beside the log while a draining
-//! writer in another process holds the log's sidecar lock.
+//! writer in another process, usually an MCP server, holds the log.
 //!
-//! The rows queued here are the consent rows of `stellar-agent approve`, the
-//! approval and rejection rows of the `approve serve` inbox, the revocation
-//! rows of `stellar-agent approve revoke` and of the inbox, and the halt and
-//! resume rows of `stellar-agent profile halt` and
-//! `stellar-agent profile resume`, each queued while a running MCP server
-//! holds the log.
+//! The CLI queues the consent row of `approve`, the approval and rejection
+//! rows of the `approve serve` inbox, the revocation rows of `approve revoke`
+//! and of the inbox, and the rows of `profile halt` and `profile resume`. The
+//! next drain appends them to the log.
 //!
 //! # Files
 //!
-//! Six files sit beside `<audit_log_path>` during normal operation:
-//!
-//! - `<audit_log_path>.outbox`: JSON lines, mode `0600` on Unix. Holds
-//!   generation lines (`{"k":"gen",...}`), all-zero-tag drain fence lines,
-//!   serialized [`AuditEntry`] rows, or tagged operator rows. Each entry keeps
-//!   its timestamp.
-//! - `<audit_log_path>.outbox.next`: temporary staging file written and synced
-//!   before replacing `<audit_log_path>.outbox` during compaction and drain.
-//! - `<audit_log_path>.outbox.evidence.0` and
-//!   `<audit_log_path>.outbox.evidence.1`: dual-slot tagged consent-evidence
-//!   image files maintained under owner state.
-//! - `<audit_log_path>.outbox.lock`: the lock every append and every drain
-//!   holds while it touches the outbox.
-//! - `<audit_log_path>.drain.lock`: held for its whole life by every writer
-//!   with an anchor store, recovery writers included, so another process can
-//!   tell a draining writer from one that does not drain.
+//! - `<audit_log_path>.outbox`: the queue, one JSON line per row, mode `0600`
+//!   on Unix.
+//! - `<audit_log_path>.outbox.next`: the replacement a publication stages. A
+//!   leftover one holds no queued row and blocks no writer open.
+//! - `<audit_log_path>.outbox.evidence.0` and `.1`: the consent evidence,
+//!   in the format of the `consent_evidence` module.
+//! - `<audit_log_path>.outbox.lock`: held by every append and every drain while
+//!   it touches the queue.
+//! - `<audit_log_path>.drain.lock`: held by every writer with an anchor store
+//!   for its whole life, so another process can tell it from a writer that does
+//!   not drain.
 //!
 //! # Locks
 //!
-//! An operator-row append whose caller holds the approval store or the
-//! policy-state guard acquires those locks before the outbox lock. Recovery
-//! holds all three audit carriers and uses nonblocking acquisition of the
-//! permission stores. The outbox lock waits for up to [`OUTBOX_LOCK_WAIT`] in
-//! 20 ms steps and then refuses with [`WriterError::OutboxBusy`], whose detail
-//! is `audit.outbox_busy`. Every writer open takes the writer's sidecar lock
-//! with one `try_lock`; only the acquisition for an operator row retries it,
-//! within the approval store's retry bound. A draining writer then takes the
-//! drain lock with a short bounded retry. Neither lock is waited on
-//! indefinitely, so no cycle of waiters can form.
+//! An append whose caller holds the approval-store lock or the policy-state guard
+//! takes the outbox lock after them. A writer takes its sidecar lock, then the
+//! drain lock, then the outbox lock. Recovery holds all three and tries the
+//! permission stores without waiting.
+//! Every wait has a limit, so no cycle of waiters can form.
 //!
-//! # Carriers and generations
+//! The three lock files are the carriers of the log. An ordinary acquisition
+//! compares the locked file with the carrier record of the log and refuses a
+//! replaced one. Without a record it refuses too, except for the writer open that
+//! creates the record. Recovery keeps the lock it took and reports the
+//! difference instead. The holder uses only the keyring entries of the
+//! carrier generation its lock was taken under. After it opens the queue it
+//! checks that generation again, since a binding could have moved the queue in
+//! between.
 //!
-//! The writer sidecar, the drain lock and the outbox lock are the carriers of
-//! the log. For a keyed log the protected audit state records the identity of
-//! each, and every acquisition here locks the file at the path and then
-//! compares the identity of the locked handle with that record, refusing a
-//! replaced file with `audit.carrier_replaced`. The record also names the
-//! outbox generation: each generation's commitment is a separate keyring
-//! entry, and a holder reads and writes only the commitment of the generation
-//! its lock was taken under. `audit bind-carriers` starts a new generation and
-//! watches the commitment of the one it retires, so a holder of the retired
-//! generation cannot change the new queue without the change refusing the
-//! next outbox acquisition with `audit.outbox_rows_missing`.
+//! # Queue states
 //!
-//! # Append
+//! A *legacy* queue has no owner state in the keyring. It starts with the lines
+//! that an [`OutboxState`] commits by count and chain head. Tagged rows of queue
+//! generation zero can follow, each at the position of its line number.
 //!
-//! An ordinary keyed append writes `{"k":"row","g":G,"s":S,"r":0,"body":B,"tag":"T"}`.
-//! Queued consent uses `r=1` and returns an [`OutboxRowRef`] after durability succeeds.
-//! The owner drain retains delivery evidence for reserved consent rows.
-//! The body is the entry's canonical JSON. The tag is lowercase hex HMAC-SHA256
-//! over `stellar-agent-outbox-row:v2`, big-endian u64 generation and sequence,
-//! one evidence byte, and the exact body bytes, without separators or newline.
-//! Without a generation line, G is zero and S is the one-based line number,
-//! untagged lines included. With one, G is its generation and S is the row's
-//! position after it. Both are assigned under the outbox lock.
+//! An *owned* queue has an [`OutboxOwnerState`]. It starts with a generation
+//! line, and only tagged rows of that generation follow.
 //!
-//! An unreserved keyed append writes no keyring commitment and neither reads nor
-//! writes owner state. Under the outbox lock it reads an existing file, checks the
-//! carrier generation, authenticates a first generation line and checks the quota.
-//! It reads the commitment in one case only: a queue without a generation line
-//! that ends without a newline. That tail can be a committed row of an untagged
-//! queue that lost its newline, so the append refuses, with the file unchanged,
-//! unless the complete lines hold the whole committed prefix.
-//! It then measures and encodes its row. A generation line that does not
-//! verify under the held key triggers one reload of the audit key; the
-//! reloaded key then also tags this row. It writes and syncs its row, syncs
-//! the directory, and checks the carrier generation again. The directory
-//! sync makes the file's name durable before the row is acknowledged, also
-//! after a publication whose own directory sync failed.
-//! A reservation-bearing append commits its exact Queued reference before
-//! the first queue write. A failed write retains that slot for retry.
-//! Appenders cannot mark evidence Delivered.
+//! The first drain that finds a tagged row turns a legacy queue into an owned
+//! one. An unkeyed append adds an untagged line and commits it. A keyed append
+//! adds a tagged row and stores no commitment to it. Only an attached evidence
+//! reservation is committed in the keyring, before the row is written.
 //!
-//! An unkeyed append writes the serialized entry. The v1 commitment covers every
-//! line's bytes in file order, and its stored representation stays v1.
-//! Under the outbox lock it first checks the keyring commitment against the
-//! complete lines as read. A committed line that lost its newline or its tail
-//! therefore refuses the append with the file unchanged. After its row is
-//! written and synced, it stores the new count and chain head.
+//! While the staged file of the recorded carrier generation exists, a binding
+//! has not finished, and every append refuses.
 //!
-//! While the staged file of the recorded generation exists, a binding has not
-//! finished. Both kinds of append then refuse with
-//! [`WriterError::CarrierBindingIncomplete`] before they read the queue, since
-//! the rerun of the binding replaces it.
+//! # Line formats
 //!
-//! Admission, the checks of the row, and encoding precede every write.
-//! Reserved appends then commit Queued evidence under the same carrier.
-//! The first queue write creates a missing file or drops a torn tail, a final segment
-//! with no terminating newline. Such a segment is an append that never
-//! returned `Ok`, so the file is truncated back to just after the last
-//! newline and synced. A failure after a write truncates the file back to its
-//! length before the row. A failed truncation is logged as such; a complete
-//! line can then remain, and it is never reported queued. Truncation is
-//! always in place.
+//! - `{"k":"gen","g":G,"tag":"T"}`: the generation line, only as the first one.
+//! - `{"k":"row","g":G,"s":S,"r":R,"body":B,"tag":"T"}`: a tagged row. `S` is
+//!   its one-based position in generation `G`, and `B` is the canonical JSON of
+//!   the entry. `R` is 1 for a consent row queued with a reference, and 0
+//!   otherwise.
+//! - A serialized [`AuditEntry`]: an untagged row.
 //!
-//! # Bounds
-//!
-//! An append admits at most [`MAX_OUTBOX_ROWS`] queued rows and refuses the
-//! next with [`WriterError::OutboxFull`]; it never evicts a queued row. It
-//! measures the row as a keyed writer appends it, entry tag included, and
-//! refuses a row over [`MAX_ROW_BYTES`] with
-//! [`WriterError::OutboxRowTooLarge`]. It then refuses a row that is no operator
-//! row with [`WriterError::OutboxRowKindRefused`], since such a row would block
-//! every later drain. No refusal appends the candidate row or stores its
-//! consent, and every admitted row fits the writer's byte cap. All three refuse
-//! before the first write, so the outbox stays as it was.
+//! `T` is a lowercase hex HMAC-SHA256 under the audit key. It binds the place
+//! of the row as well as its content, so a row cannot be forged, moved or
+//! replayed in another generation without the key.
 //!
 //! Every reader of the queue opens a regular file only, without following a
-//! link, and reads no more than a full queue can hold. Any other entry at the
-//! path, and a larger file, refuse with [`WriterError::OutboxUnusable`].
+//! link, and accepts no more bytes than a full queue can hold. Any other entry
+//! at the path, and a larger file, refuse with [`WriterError::OutboxUnusable`].
 //!
 //! # Drain
 //!
-//! The legacy state holds no owner state. Its queue is the v1-committed
-//! prefix, tagged or untagged, followed by tagged rows of generation zero at
-//! their physical line numbers. Tagged rows require exact layout,
-//! authentication, canonical body bytes, matching position, and an operator
-//! kind, in that order. A queue with only untagged lines drains as described
-//! below; recognition under a zero commitment decodes those lines before the
-//! commitment check to identify a delivered batch.
+//! A drain of an owned queue of generation G runs in this order:
 //!
-//! The first drain that finds a tagged line cuts over. It validates the
-//! committed prefix and every row, appends every row to the log, and
-//! requires the tip anchor to cover them. It then stores owner state of
-//! queue generation one, whose closed batch commits those rows. Last, it
-//! stores the zero commitment and publishes generation line one. Once owner
-//! state exists, a drain of live generation G validates the generation line
-//! and every row of G, appends them, and requires the anchor. It then stores
-//! owner state G+1 closing G and publishes generation line G+1. An empty
-//! live queue commits nothing. A drain that
-//! finds owner state G+1 beside queue generation G skips the rows the closed
-//! batch commits, delivers any later rows of G, and publishes G+1. Different
-//! content at the closed coordinates refuses with `audit.outbox_rows_missing`.
-//! A nonzero commitment other than the one the owner state recorded at
-//! cutover refuses with `audit.outbox_unusable` before any row is decoded.
+//! 1. Every row is validated before any is appended.
+//! 2. The rows are appended, and the tip anchor must cover them.
+//! 3. The owner state of generation G+1 is stored. It closes G over the digests
+//!    of the delivered rows.
+//! 4. The generation line G+1 replaces the queue.
 //!
-//! [`check_outbox_commitment`] applies the same owner rules under the stored
-//! key.
-//! It reads that key once when the store supports key reads.
-//! Without a stored key, it checks layout, canonical bodies, coordinates,
-//! and kind.
-//! Without owner state, a queue that starts with a generation line refuses,
-//! since a cutover stores owner state before it publishes.
-//! Recoverable publication passes with a warning, leaving every file and
-//! item unchanged. Binding selects fully validated bytes, including the
-//! header and delivered closed prefix.
-//! It copies every owner field into the successor carrier generation.
-//! Stages must equal those selected bytes exactly.
-//! The retired watch hashes the raw owner value and retains the selected
-//! row count.
+//! A crash after step 3 leaves owner state G+1 beside queue G. The next drain
+//! skips the rows that the closed batch commits, delivers any later row of G,
+//! and publishes G+1. Other content in place of the closed rows is refused.
 //!
-//! Owner loss acknowledgement validates before permission revocation and
-//! records the loss first. It appends the authenticated prefix, requires the
-//! anchor, resets nonzero v1 state, and stores the owner item.
-//! It then publishes the generation line and resets a changed retired watch
-//! last.
-//! A watch-only loss leaves the active queue and its items unchanged.
-//! A failed closed prefix preserves its stored commitment and selects nothing.
-//! An unidentified header selects nothing and advances the owner generation.
-//! A crash before the owner item is stored repeats the acknowledgement and
-//! selected rows with the same request IDs. The log exposes those duplicates.
+//! A legacy queue of untagged lines drains as
+//! [`AuditWriter::drain_outbox`](super::writer::AuditWriter::drain_outbox)
+//! describes.
 //!
-//! # Key change
-//!
-//! `profile rotate-audit-key` fences the drained queue before it persists the
-//! new key. The fence is a generation line whose tag is all zeros, which no
-//! key verifies. A queue without owner state first gets owner state of
-//! generation one, whose closed batch is the empty batch of generation zero.
-//! While the fence stands, every keyed append refuses under any key it holds
-//! or reloads. The rotation then publishes the line under the new key, and an
-//! appender holding the old key reloads the new one. A drain after a crash in
-//! between re-signs the lone fence line under its own key. Every keyed writer
-//! open first compares its key with the stored key under its carriers. A key
-//! that differs refuses with `audit.key_replaced` before any write. A writer
-//! opened with a key that a rotation replaced therefore signs no queue line.
-//! A row is acknowledged only when it verifies under the key of the next
+//! Delivery is at least once. A crash between the appends and the commitment of
+//! the delivery repeats those rows, with the same `request_id`, on the next
 //! drain.
 //!
-//! # Publication
+//! # Limits
 //!
-//! Under the outbox lock a drain removes a leftover `<log>.outbox.next`,
-//! writes the new generation line to it, and syncs it. It then checks the
-//! carrier generation, renames it over `<log>.outbox`, and syncs the
-//! directory. A
-//! leftover replacement never counts as queued rows and never blocks a writer
-//! open. The directory sync after replacement makes the rename durable on
-//! Unix. Other platforms provide atomic replacement without this
-//! directory-durability guarantee.
-//!
-//! The legacy drain of untagged lines:
-//!
-//! [`AuditWriter::drain_outbox`](super::writer::AuditWriter::drain_outbox)
-//! takes the outbox lock, reads the file, discards a torn final segment,
-//! checks that the complete lines are exactly the committed prefix, parses
-//! every complete line strictly, appends each entry to the log, stores the
-//! zero state, and truncates the outbox to zero. A complete line that does
-//! not parse, or that holds a row other than an operator row
-//! (`approval_attested`, `approval_attested_remote`, `approval_rejected`,
-//! `approval_rejected_remote`, `approval_revoked`, `profile_halted`,
-//! `profile_resumed`), refuses the drain with `audit.outbox_unusable` and
-//! leaves the file unchanged. A refused append also leaves the file unchanged,
-//! and the entries appended before it are appended again by the next drain.
-//!
-//! # Delivery and its limits
-//!
-//! Only committed operator rows and authenticated tagged rows at their
-//! positions drain. In a queue without owner state, any other complete line
-//! past the committed prefix refuses every drain and every unkeyed append
-//! with `audit.outbox_rows_missing` until `audit acknowledge-outbox-loss`
-//! discards it. An actor with the audit
-//! MAC key is inside the trust boundary. Without it, forgery, reordering and
-//! replay fail authentication, position or closed-batch checks. Loss of an
-//! unreferenced tail row is not detected before delivery.
-//!
-//! A file writer can also restore a generation line signed under a replaced
-//! key. A keyed append reloads the key only when the line fails to verify. An
-//! appender that still holds the replaced key therefore queues its row behind
-//! the restored line and is told so. `audit verify --profile` authenticates
-//! the queue under the stored key and refuses the restored line.
-//! A drain that uses the stored key also refuses the
-//! queue at line 1 with `tagged record whose tag does not verify`. It leaves
-//! the queue unchanged. Every writer open drains first, so a value-moving verb
-//! reports `audit.chain_key_unavailable` with the `audit.outbox_unusable`
-//! detail. `profile rotate-audit-key` reports `internal.unexpected_state`
-//! with the same detail. A writer open that holds the replaced key refuses
-//! with `audit.key_replaced` before it drains, so no drain delivers the row
-//! under that key. The loss acknowledgement records the refusal and discards
-//! every row behind that header. Discarded rows receive no recent evidence.
-//!
-//! An interrupted append can leave an uncommitted operator row. Approval
-//! consent and resuming a halted profile require the row to commit first, so
-//! such a row records an approval or a resume that never took effect. A halt
-//! marker and a revocation take effect before their audit row is queued, so an
-//! uncommitted `profile_halted` or `approval_revoked` row can record a halt or
-//! a revocation that is in effect.
-//!
-//! Delivery is at least once, for the legacy drain and the owner drain alike.
-//! A retried row repeats with the same `request_id` and, for a tagged row,
-//! the same queue coordinates. In an owner drain, a crash after the appends
-//! and before the owner state is stored repeats those rows on the next drain.
-//! In the legacy drain, a crash between the appends and the reset of the
-//! commitment repeats them. A crash between that reset and the truncation
-//! leaves a zero commitment and complete lines. Their canonical bodies equal,
-//! in order, those of the active file's last entries. The next drain
-//! recognizes that batch as delivered and truncates the outbox without
-//! appending. The keyring commitment detects missing, changed, reordered, or
-//! added queued rows before parsing or appending any of them. An absent
-//! commitment reads as zero. Raw deletion or restore of keyring entries
-//! outside the wallet rests on the platform keyring.
-//!
-//! The stored value is `{"v":1,"pending":N,"head":"sha256:<64 hex>"}`.
-//! The initial head is zero; each next head hashes `stellar-agent-outbox:v1`,
-//! the prior head, and the line bytes without the newline, in that order.
-
-//! # Owner and generation codecs
-//!
-//! Version 1 records a queue generation, a closed batch, a legacy-state
-//! digest, and at most 15 requested row digests, oldest first.
-//! These recent digests migrate to pins when evidence initializes.
-//! Version 2 commits the complete lifetime evidence image through its head.
-//! Only anchored delivery creates Delivered records in that image.
-//! Unreserved compatibility rows consume no evidence slot.
-//! Reservations and unresolved pins count toward the 4,096-slot admission cap.
-//! Explicit lifecycle notifications and the persistent floor govern reclamation.
-//! Every admitted approval retains evidence throughout its permitted uses.
-//! The legacy digest hashes the exact v1 commitment value at cutover.
-//! Batch commitments hash ordered binary row digests. A row digest hashes the
-//! row's bytes without its tag and newline. An untagged row of a cutover
-//! prefix hashes as a row of generation zero at its line with evidence zero.
-//! Owner accounts follow carrier generations, independently of the queue
-//! generation inside the value. Writers hold both writer and outbox carriers
-//! for delivery. Appenders hold the outbox carrier for reservation, Queued
-//! binding, and authenticated lifecycle changes. Locked verification reads owner state
-//! without the writer sidecar and writes nothing.
-//!
-//! A generation header is `{"k":"gen","g":G,"tag":"T"}` followed by a newline.
-//! No header means queue generation zero.
-//! Its HMAC-SHA256 tag binds `stellar-agent-outbox-gen:v2` and the big-endian u64 generation.
-//! A correctly laid-out first header contributes no pending row or sequence position.
-//! Inspection checks layout without a key and keeps physical warning line numbers.
+//! - A process that holds the audit key can forge rows.
+//! - The commitments are as safe as the platform keyring. A deleted
+//!   [`OutboxState`] reads as an empty queue.
+//! - Rows cut from the end of an owned queue are noticed only when a consumer
+//!   holds a reference to them. Rejection, revocation, halt and resume rows
+//!   have no reference, so their loss before delivery goes unnoticed.
+//! - A restored generation line that a replaced key signed still verifies for
+//!   an appender that holds that key. Its row is reported as queued, but every
+//!   drain under the current key refuses the queue.
+//!   `audit acknowledge-outbox-loss` clears it and discards those rows.
+//! - A failed append can leave its row in the queue. Consent and resume take
+//!   effect only after the append succeeds, so such a row can record one that
+//!   never took effect. A halt and a revocation take effect before their row
+//!   is queued.
 
 use super::tip_anchor::{TipAnchorStore, TipAnchorStoreError};
 use hmac::{Hmac, KeyInit, Mac};
@@ -316,17 +135,25 @@ use super::writer::{
 use crate::error::{ApprovalFailure, WalletError};
 use crate::regular_file::{self, FileAccess, FinalLink, RegularFileError};
 
-/// Commitment to the complete lines queued in one outbox.
+/// The keyring commitment to the untagged lines queued in one outbox.
+///
+/// It detects missing, changed and reordered lines before any of them is appended
+/// to the log. Of the lines after them only valid tagged rows are accepted. The
+/// default value is the state of an empty queue, and an absent keyring entry
+/// reads as that.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutboxState {
     /// Number of committed complete lines.
     pub pending: u64,
-    /// SHA-256 chain head over the committed lines, without newlines.
+    /// Chain head over the committed lines, zero for none.
+    ///
+    /// Each head is the SHA-256 of `stellar-agent-outbox:v1`, the head before
+    /// it, and the line without its newline.
     pub head: [u8; 32],
 }
 
 impl OutboxState {
-    /// Encodes the versioned keyring value.
+    /// Encodes the keyring value, `{"v":1,"pending":N,"head":"sha256:<hex>"}`.
     #[must_use]
     pub fn to_keyring_value(&self) -> String {
         format!(
@@ -336,10 +163,11 @@ impl OutboxState {
         )
     }
 
-    /// Parses a keyring value, refusing malformed or unsupported states.
+    /// Parses a keyring value.
     ///
     /// # Errors
-    /// Returns a store error when the value is unusable.
+    /// Returns a store error for a malformed value, another version, and a
+    /// nonzero head without pending lines.
     pub fn parse(raw: &str) -> Result<Self, TipAnchorStoreError> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -381,7 +209,16 @@ impl OutboxState {
     }
 }
 
-/// Owner evidence for one queue generation.
+/// The keyring state that owns a queue: the live queue generation, and what the
+/// last delivery closed.
+///
+/// `g` is the live queue generation. `legacy` is the digest of the
+/// [`OutboxState`] value the cutover found. `recent` holds the digests of the
+/// last delivered consent rows, oldest first, and exists only in version 1.
+/// Version 2 holds `e` instead, the commitment to the consent evidence.
+///
+/// The keyring entry follows the carrier generation, which counts apart from
+/// `g`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxOwnerState {
     g: u64,
@@ -391,13 +228,15 @@ pub struct OutboxOwnerState {
     e: Option<EvidenceCommitment>,
 }
 
-/// The evidence generation and head a v2 owner value commits.
+/// The evidence generation and slot head a version 2 owner commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EvidenceCommitment {
     g: u64,
     head: [u8; 32],
 }
 
+/// A delivered batch: its queue generation, its row count, and the SHA-256 over
+/// its row digests in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ClosedBatch {
     g: u64,
@@ -406,13 +245,11 @@ struct ClosedBatch {
 }
 
 impl OutboxOwnerState {
-    /// Parses the owner value with bounded evidence and required fields.
-    ///
-    /// Version 1 carries at most 15 recent digests. Version 2 carries the
-    /// evidence commitment `e` instead. Both admit only their canonical bytes.
+    /// Parses a keyring value of version 1 or 2.
     ///
     /// # Errors
-    /// Returns a store error when the owner value is unusable.
+    /// Returns a store error for any value that [`Self::to_keyring_value`] does
+    /// not produce byte for byte, and for more than 15 recent digests.
     pub fn parse(raw: &str) -> Result<Self, TipAnchorStoreError> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -482,7 +319,7 @@ impl OutboxOwnerState {
         Ok(owner)
     }
 
-    /// Encodes the owner fields in their persistence order.
+    /// Encodes the keyring value. The field order is part of the format.
     #[must_use]
     pub fn to_keyring_value(&self) -> String {
         let closed = self.closed.as_ref().map_or_else(
@@ -530,7 +367,7 @@ impl OutboxOwnerState {
         }
     }
 
-    /// One migration pin for each recent digest of a v1 owner.
+    /// One migration pin for each recent digest of a version 1 owner.
     fn migration_pins(&self) -> Vec<EvidenceRecord> {
         self.recent
             .iter()
@@ -538,8 +375,8 @@ impl OutboxOwnerState {
             .collect()
     }
 
-    /// The v2 owner that commits evidence generation `g` and `head`, keeping
-    /// the queue generation, the closed batch, and the legacy digest.
+    /// The version 2 form of this owner, committed to evidence generation `g`
+    /// and `head`.
     fn with_evidence(&self, g: u64, head: [u8; 32]) -> Self {
         Self {
             g: self.g,
@@ -554,9 +391,11 @@ impl OutboxOwnerState {
         self.close(g, rows, 0);
     }
 
-    /// Closes generation `g` over `rows`, of which the first `delivered`
-    /// already count in the recent evidence. A v2 owner keeps its evidence
-    /// commitment unchanged and records no recent digest.
+    /// Closes generation `g` over `rows`, whose first `delivered` ones an
+    /// earlier drain already counted.
+    ///
+    /// A version 1 owner keeps the last [`MAX_OWNER_V1_RECENT_DIGESTS`] consent
+    /// digests and drops older ones.
     fn close(&mut self, g: u64, rows: &[(u8, [u8; 32])], delivered: usize) {
         for (r, digest) in rows.get(delivered..).unwrap_or_default() {
             if *r == 1 && self.e.is_none() {
@@ -577,7 +416,6 @@ impl OutboxOwnerState {
     }
 }
 
-/// The batch commitment: SHA-256 over the ordered binary row digests.
 fn batch_digest(rows: &[(u8, [u8; 32])]) -> [u8; 32] {
     let mut batch = Sha256::new();
     for (_, digest) in rows {
@@ -586,18 +424,17 @@ fn batch_digest(rows: &[(u8, [u8; 32])]) -> [u8; 32] {
     batch.finalize().into()
 }
 
-/// Counts describing a missing or changed committed prefix.
+/// How many rows a queue should hold and how many were found or can be saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutboxLoss {
-    /// Legacy committed rows, or complete owner rows after the header.
+    /// Committed lines of a legacy queue, or rows of an owned queue.
     pub expected_rows: u64,
-    /// Complete legacy lines, or delivered and selected owner rows.
+    /// Complete lines of a legacy queue, or the valid rows of an owned queue.
     pub found_rows: u64,
 }
 
-/// The loss, when `lines` are not exactly the committed prefix: the first
-/// `state.pending` of them do not exist or do not chain to `state.head`, or
-/// there are more complete lines than `state.pending`.
+/// The loss when `lines` are not exactly the committed lines, more lines than
+/// committed included.
 fn committed_prefix_loss(lines: &[&[u8]], state: &OutboxState) -> Option<OutboxLoss> {
     if committed_prefix(lines, state).is_some() && lines.len() as u64 == state.pending {
         return None;
@@ -608,8 +445,7 @@ fn committed_prefix_loss(lines: &[&[u8]], state: &OutboxState) -> Option<OutboxL
     })
 }
 
-/// The first `state.pending` of `lines`, when they exist and chain to
-/// `state.head`.
+/// The committed lines of `lines`, or `None` when they are missing or changed.
 fn committed_prefix<'l, 'b>(lines: &'l [&'b [u8]], state: &OutboxState) -> Option<&'l [&'b [u8]]> {
     usize::try_from(state.pending)
         .ok()
@@ -617,12 +453,7 @@ fn committed_prefix<'l, 'b>(lines: &'l [&'b [u8]], state: &OutboxState) -> Optio
         .filter(|prefix| OutboxState::over(prefix).head == state.head)
 }
 
-/// [`committed_prefix`], or the refusal that names the committed and the found
-/// counts.
-///
-/// # Errors
-///
-/// [`WriterError::OutboxRowsMissing`] when the prefix is missing or changed.
+/// [`committed_prefix`], or the refusal with the committed and the found counts.
 fn require_committed_prefix<'l, 'b>(
     lines: &'l [&'b [u8]],
     state: &OutboxState,
@@ -633,31 +464,26 @@ fn require_committed_prefix<'l, 'b>(
     })
 }
 
-/// How the tagged rows past a legacy commitment are checked.
+/// How the tagged rows of a queue are checked.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum SuffixCheck<'k> {
-    /// Authenticate every tagged row under the key; without one, a tagged row
-    /// refuses.
+    /// Authenticate under the key. Without one, a tagged row is refused.
     Keyed(Option<&'k [u8; 32]>),
-    /// Check layout, canonical body, position and kind without a key.
+    /// Check everything but the tag. Only for an inspection, never for a drain.
     Keyless,
 }
 
-/// Validates a legacy queue: the v1 chain over the first `state.pending`
-/// lines first, then every following complete line as a tagged row of
-/// generation zero at its physical line number.
+/// Validates a legacy queue: the committed lines first, then every later line
+/// as a tagged row of generation zero at its line number.
 ///
-/// The prefix lines are not decoded here.
+/// The committed lines are not decoded here.
 ///
 /// # Errors
 ///
-/// - [`WriterError::OutboxRowsMissing`] with the committed and found counts
-///   when the prefix is missing or changed. It carries the expected position
-///   and zero for an untagged line past the prefix. It carries the expected
-///   and found positions for a tagged row out of place.
+/// - [`WriterError::OutboxRowsMissing`] when committed lines are missing or
+///   changed, when an untagged line follows them, or for a row out of place.
 /// - [`WriterError::OutboxUnusable`] and [`WriterError::OutboxRowKindRefused`]
-///   for a tagged row past the prefix that fails layout, authentication,
-///   canonical form or kind.
+///   as [`decode_tagged`] returns them.
 fn validate_legacy_queue(
     lines: &[&[u8]],
     state: &OutboxState,
@@ -681,19 +507,16 @@ fn validate_legacy_queue(
         .collect()
 }
 
-/// Validates a queue that no owner state holds.
+/// Validates a queue that has no owner state.
 ///
-/// Only a cutover publishes a generation line, and it stores the owner state
-/// first. A generation line without owner state therefore belongs to no
-/// queue of this log, and refuses.
+/// A drain stores the owner state before it publishes a generation line. A
+/// generation line without owner state therefore belongs to no queue of this
+/// log and is refused.
 ///
 /// # Errors
 ///
-/// - [`WriterError::OutboxRowsMissing`] for a queue that starts with a
-///   generation line, counting the rows after it as found.
-/// - [`WriterError::OutboxUnusable`] for a first line that is an unusable
-///   generation line.
-/// - The errors of [`validate_legacy_queue`] for any other queue.
+/// [`WriterError::OutboxRowsMissing`] for a queue with a generation line, and
+/// the errors of [`validate_legacy_queue`].
 fn validate_unowned_queue(
     lines: &[&[u8]],
     state: &OutboxState,
@@ -708,18 +531,18 @@ fn validate_unowned_queue(
     }
 }
 
-/// One decoded tagged row with its evidence flag and digest.
+/// A decoded row with its evidence flag `r`.
 struct DecodedRow {
     r: u8,
     digest: [u8; 32],
     entry: AuditEntry,
 }
 
-/// Decodes the tagged row at physical line `number`, expected at queue
-/// generation `g` and position `s`.
+/// Decodes the tagged row at line `number`, expected at generation `g` and
+/// position `s`.
 ///
-/// The checks run in this order: exact layout, authentication, canonical
-/// body, position, operator kind.
+/// Under [`SuffixCheck::Keyed`] the tag is checked before the body is decoded or
+/// its position compared, so no unauthenticated content is acted on.
 fn decode_tagged(
     line: &[u8],
     number: usize,
@@ -758,7 +581,6 @@ fn decode_tagged(
     })
 }
 
-/// Decodes an untagged line at physical line `number` as an operator row.
 fn decode_raw(line: &[u8], number: usize) -> Result<AuditEntry, WriterError> {
     let entry = serde_json::from_slice::<AuditEntry>(line).map_err(|error| {
         WriterError::OutboxUnusable {
@@ -773,12 +595,11 @@ fn decode_raw(line: &[u8], number: usize) -> Result<AuditEntry, WriterError> {
     Ok(entry)
 }
 
-/// Whether `entry` is an operator row, the only kinds the outbox carries.
+/// Whether the outbox may carry `entry`.
 ///
-/// The CLI queues exactly these when a draining writer in another process
-/// holds the log: the attested approval and the rejection, each local or
-/// remote, the revocation of an approval, and the halt and resume rows of
-/// `profile halt` and `profile resume`.
+/// A drain refuses any other kind, so a process that can write the queue file
+/// cannot use it to place, for example, a value-action row in the log. An append
+/// refuses it too, because such a row would block every later drain.
 fn is_operator_row(entry: &AuditEntry) -> bool {
     matches!(
         entry.event_kind,
@@ -792,13 +613,12 @@ fn is_operator_row(entry: &AuditEntry) -> bool {
     )
 }
 
-/// Parses `lines`, numbered from one, as operator rows.
+/// Decodes `lines` as rows of a legacy queue.
 ///
 /// # Errors
 ///
-/// [`WriterError::OutboxUnusable`] for a line that does not parse as an
-/// [`AuditEntry`], and [`WriterError::OutboxRowKindRefused`] for one that
-/// holds another kind of row.
+/// [`WriterError::OutboxUnusable`] and [`WriterError::OutboxRowKindRefused`]
+/// for the first line that is not a valid operator row.
 fn parse_operator_rows(
     lines: &[&[u8]],
     key: Option<&[u8; 32]>,
@@ -814,7 +634,8 @@ fn row_prefix(g: u64, s: u64, r: u8) -> Vec<u8> {
     format!(r#"{{"k":"row","g":{g},"s":{s},"r":{r},"body":"#).into_bytes()
 }
 
-/// The tag binds the exact coordinates, evidence flag, and body bytes.
+/// The tag binds the domain `stellar-agent-outbox-row:v2`, the generation and
+/// position as big-endian `u64`, the evidence flag as one byte, and the body.
 #[allow(
     clippy::expect_used,
     reason = "HMAC-SHA256 accepts a key of any length"
@@ -847,15 +668,15 @@ fn encode_tagged_row(
     Ok(line)
 }
 
-/// The digest of the row `entry` at `(g, s)` with evidence flag `r`: SHA-256
-/// over the row's bytes without its tag and newline.
+/// The digest of `entry` as the row at `(g, s)` with evidence flag `r`.
 fn row_digest(g: u64, s: u64, r: u8, entry: &AuditEntry) -> Result<[u8; 32], serde_json::Error> {
     Ok(layout_digest(g, s, r, &entry.canonical_json_body()?))
 }
 
-/// The coordinates and digest of a durably queued consent row.
+/// Where a queued consent row stands, and its digest.
 ///
-/// A reference identifies the row; delivery requires separate owner evidence.
+/// It says that the row was queued, not that it reached the log.
+/// [`require_consent_delivered`] answers that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutboxRowRef {
     generation: u64,
@@ -864,19 +685,19 @@ pub struct OutboxRowRef {
 }
 
 impl OutboxRowRef {
-    /// The queue generation that contains the row.
+    /// The queue generation of the row.
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// The row's one-based position within its generation.
+    /// The one-based position of the row in its generation.
     #[must_use]
     pub fn sequence(&self) -> u64 {
         self.sequence
     }
 
-    /// The SHA-256 digest of the row without its tag or newline.
+    /// The SHA-256 digest of the row without its tag and newline.
     #[must_use]
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
@@ -930,6 +751,7 @@ impl<'de> serde::Deserialize<'de> for OutboxRowRef {
     }
 }
 
+/// SHA-256 over the bytes of a row without its tag and newline.
 fn layout_digest(g: u64, s: u64, r: u8, body: &[u8]) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(row_prefix(g, s, r));
@@ -938,6 +760,7 @@ fn layout_digest(g: u64, s: u64, r: u8, body: &[u8]) -> [u8; 32] {
     digest.finalize().into()
 }
 
+/// Whether `line` claims to be a tagged record, valid or not.
 fn is_tagged(line: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(line)
         .ok()
@@ -956,6 +779,8 @@ struct TaggedRow<'a> {
     tag: [u8; 32],
 }
 
+/// Takes the number before the next comma. A leading zero is refused, so each
+/// number has one encoding.
 fn take_decimal(input: &mut &[u8]) -> Option<u64> {
     let end = input.iter().position(|byte| *byte == b',')?;
     let (digits, rest) = input.split_at(end);
@@ -981,6 +806,8 @@ fn generation_layout(line: &[u8]) -> Option<(u64, [u8; 32])> {
     Some((g, bare_hash(tag)?))
 }
 
+/// The generation and tag of `line` when it is a generation line, its tag not
+/// checked. One after line 1 is refused.
 fn generation_at(line: &[u8], number: usize) -> Result<Option<(u64, [u8; 32])>, WriterError> {
     let is_generation = line.starts_with(b"{\"k\":\"gen\"")
         || serde_json::from_slice::<serde_json::Value>(line)
@@ -997,6 +824,8 @@ fn generation_at(line: &[u8], number: usize) -> Result<Option<(u64, [u8; 32])>, 
         .ok_or_else(|| tagged_refusal(number, "tagged record that does not parse"))
 }
 
+/// The tag binds the domain `stellar-agent-outbox-gen:v2` and the generation as
+/// a big-endian `u64`.
 #[allow(
     clippy::expect_used,
     reason = "HMAC-SHA256 accepts a key of any length"
@@ -1015,9 +844,8 @@ fn generation_verifies(key: &[u8; 32], g: u64, tag: &[u8; 32]) -> bool {
 
 /// Reads the audit key the store holds now.
 ///
-/// A failed read carries a fixed detail, never the backend's text. A
-/// classified keyring refusal keeps its typed error, so callers report its
-/// `auth.*` code.
+/// An error carries a fixed detail and never the backend's text. A classified
+/// keyring refusal keeps its `auth.*` code.
 fn reload_stored_key(
     store: &dyn TipAnchorStore,
 ) -> Result<Option<Zeroizing<[u8; 32]>>, WriterError> {
@@ -1030,8 +858,8 @@ fn reload_stored_key(
     })
 }
 
-/// Whether `held` is the audit key the store holds now, compared in
-/// constant time. An absent stored key matches no held key.
+/// Whether `held` is the audit key the store holds now, compared in constant
+/// time. Without a stored key the answer is `false`.
 pub(super) fn is_stored_key(
     store: &dyn TipAnchorStore,
     held: &[u8; 32],
@@ -1041,7 +869,7 @@ pub(super) fn is_stored_key(
         .is_some_and(|stored| bool::from(stored.as_slice().ct_eq(held.as_slice()))))
 }
 
-/// The generation header of the first complete line, its layout checked.
+/// The generation line at the start of the queue, its tag not checked.
 fn first_generation(lines: &[&[u8]]) -> Result<Option<(u64, [u8; 32])>, WriterError> {
     lines
         .first()
@@ -1052,11 +880,11 @@ fn encode_generation_line(key: &[u8; 32], g: u64) -> Vec<u8> {
     generation_line_with_tag(g, &generation_mac(key, g).finalize().into_bytes())
 }
 
-/// The fence line of generation `g`: a generation line whose tag is all
-/// zeros, which no key verifies.
+/// The fence of generation `g`: a generation line with an all-zero tag, which no
+/// key verifies.
 ///
-/// An appender then refuses under any key it holds or reloads. A drain
-/// re-signs a lone fence line of the owned generation under its own key.
+/// It stands while the audit key changes, so no appender can queue a row under
+/// either key. A drain after an interrupted change signs it anew.
 fn encode_fence_line(g: u64) -> Vec<u8> {
     generation_line_with_tag(g, &[0; 32])
 }
@@ -1089,6 +917,7 @@ fn advance_generation(g: u64) -> Result<u64, WriterError> {
         .ok_or_else(|| tagged_refusal(1, "queue generation overflows"))
 }
 
+/// The parts of a tagged row in its one exact layout, its tag not checked.
 fn tagged_layout(line: &[u8]) -> Option<TaggedRow<'_>> {
     let mut rest = line.strip_prefix(b"{\"k\":\"row\",\"g\":")?;
     let g = take_decimal(&mut rest)?;
@@ -1117,6 +946,8 @@ fn tagged_refusal(number: usize, reason: &'static str) -> WriterError {
     }
 }
 
+/// Decodes a row body and refuses bytes other than the canonical ones, so a tag
+/// and a digest stand for one entry.
 fn canonical_entry(body: &[u8], number: usize) -> Result<AuditEntry, WriterError> {
     let refused = || tagged_refusal(number, "tagged record that is not canonical");
     let entry = serde_json::from_slice::<AuditEntry>(body).map_err(|_| refused())?;
@@ -1126,8 +957,7 @@ fn canonical_entry(body: &[u8], number: usize) -> Result<AuditEntry, WriterError
     Ok(entry)
 }
 
-/// Decodes a line of the legacy state: an untagged entry, or a tagged row of
-/// generation zero at its physical line number.
+/// Decodes a line of a legacy queue, untagged or tagged.
 fn decode_line(
     line: &[u8],
     number: usize,
@@ -1150,6 +980,7 @@ fn check_committed_prefix(lines: &[&[u8]], state: &OutboxState) -> Result<(), Wr
     }
 }
 
+/// The commitment of the carrier generation; an absent one is an empty queue.
 fn load_state(store: &dyn TipAnchorStore, generation: u64) -> Result<OutboxState, WriterError> {
     store
         .load_outbox_state(generation)
@@ -1157,46 +988,41 @@ fn load_state(store: &dyn TipAnchorStore, generation: u64) -> Result<OutboxState
         .map_err(WriterError::TipAnchorStore)
 }
 
-/// Checks the outbox's committed prefix and the evidence image its owner
-/// commits, under the outbox lock taken through the carrier record.
-/// Evidence selection authenticates both slots with the one stored key this
-/// check reads.
-/// Generation lines and rows authenticate under the stored key when the store
-/// reads one. Without that key, verification checks layout, canonical bodies,
-/// coordinates, and kind. A recoverable publication passes with a warning and
-/// leaves every file and item unchanged.
+/// Checks the outbox and its consent evidence under the outbox lock, and changes
+/// neither.
+///
+/// Without a stored audit key, tags are not checked. A publication that the next
+/// drain completes passes with a warning.
+///
+/// An untagged queue whose drain, by an older version, stopped between the reset
+/// of the commitment and the emptying is reported as a loss. The next audit row
+/// clears it once the writer finds the rows at the end of the log. This check
+/// does not empty the queue: it cannot tell a finished delivery from rows that
+/// never reached the log.
 ///
 /// # Errors
 ///
 /// - [`WriterError::PathContract`] when `log_path` has no UTF-8 file name.
 /// - [`WriterError::OutboxBusy`] when the outbox lock stays held.
-/// - The carrier refusals of the acquisition: [`WriterError::CarrierReplaced`],
-///   [`WriterError::CarrierGenerationChanged`], [`WriterError::CarriersUnbound`],
-///   [`WriterError::CarrierIdentityUnavailable`], and
-///   [`WriterError::RetiredOutboxChanged`] for changed retired watched state.
-/// - [`WriterError::TipAnchorStore`] when the commitment or the record cannot
-///   be read.
-/// - [`WriterError::Io`] when the outbox cannot be read, and
-///   [`WriterError::OutboxUnusable`] when it is not a regular file or is over
-///   the read limit.
-/// - [`WriterError::OutboxRowsMissing`] for a missing or changed committed
-///   prefix, an untagged line past it, or a tagged row past it out of place.
+/// - [`WriterError::CarrierReplaced`], [`WriterError::CarrierGenerationChanged`],
+///   [`WriterError::CarriersUnbound`] and
+///   [`WriterError::CarrierIdentityUnavailable`] when the lock file is not the
+///   recorded one.
+/// - [`WriterError::RetiredOutboxChanged`] when a retired generation changed.
+/// - [`WriterError::TipAnchorStore`] and [`WriterError::Io`] when the keyring or
+///   the outbox cannot be read.
+/// - [`WriterError::OutboxRowsMissing`] for missing, changed or misplaced rows.
+/// - [`WriterError::OutboxUnusable`] when the outbox is no regular file or is
+///   over the read limit.
 /// - [`WriterError::OutboxUnusable`] and [`WriterError::OutboxRowKindRefused`]
-///   for a tagged row past the prefix that fails layout, canonical form or
-///   kind, including authentication when a stored key exists.
-/// - Under owner state, every refusal of the owner drain:
-///   a changed commitment, and a queue generation or row
-///   position the owner state does not hold. Rows at the closed coordinates
-///   must reproduce the closed batch.
-/// - Without owner state, [`WriterError::OutboxRowsMissing`] for a queue
-///   that starts with a generation line.
-/// - The refusals of an evidence read: evidence files beside a missing owner
-///   or an owner that commits none,
-///   [`WriterError::KeyedLogNeedsKey`] for committed evidence without the
-///   stored key, [`WriterError::CarrierRecoveryRequired`] while a binding is
-///   incomplete, and [`WriterError::OutboxEvidenceUnusable`] with its
-///   selection reason, or `owner recommit required` for a newer image the
-///   owner does not commit yet. Verification never repairs the owner.
+///   for an invalid line, and for a changed commitment under owner state.
+/// - [`WriterError::KeyedLogNeedsKey`] when the owner state commits evidence
+///   and no key is stored.
+/// - [`WriterError::CarrierRecoveryRequired`] while a carrier binding is
+///   incomplete and the owner state commits evidence.
+/// - [`WriterError::OutboxEvidenceUnusable`] for unusable evidence. The reason
+///   `owner recommit required` names a newer image that the next evidence read
+///   commits.
 pub fn check_outbox_commitment(
     log_path: &Path,
     store: &dyn TipAnchorStore,
@@ -1237,8 +1063,7 @@ pub fn check_outbox_commitment(
     }
 }
 
-/// How long an append or a drain waits for the outbox lock before refusing
-/// with [`WriterError::OutboxBusy`].
+/// How long an append or a drain waits for the outbox lock.
 pub const OUTBOX_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// Environment variable that replaces [`OUTBOX_LOCK_WAIT`] with its value in
@@ -1250,9 +1075,7 @@ pub const OUTBOX_LOCK_WAIT: Duration = Duration::from_secs(2);
 #[cfg(any(test, feature = "test-helpers"))]
 pub const OUTBOX_LOCK_WAIT_ENV: &str = "STELLAR_AGENT_TEST_OUTBOX_LOCK_WAIT_MS";
 
-/// The wait [`lock_outbox`] applies: [`OUTBOX_LOCK_WAIT`], or with the
-/// `test-helpers` feature the value of `STELLAR_AGENT_TEST_OUTBOX_LOCK_WAIT_MS`
-/// when it parses as a whole number of milliseconds.
+/// The wait of [`lock_outbox`]. A release build ignores the environment.
 #[must_use]
 pub(super) fn outbox_lock_wait() -> Duration {
     #[cfg(any(test, feature = "test-helpers"))]
@@ -1265,55 +1088,45 @@ pub(super) fn outbox_lock_wait() -> Duration {
     OUTBOX_LOCK_WAIT
 }
 
-/// Delay between two attempts on the outbox lock.
 const OUTBOX_LOCK_STEP: Duration = Duration::from_millis(20);
 
-/// Number of `try_lock` attempts a draining writer's open makes on the drain
-/// lock before it refuses.
+/// Attempts of a draining writer on the drain lock.
 ///
-/// Every writer that holds the drain lock, a recovery writer included, takes
-/// it while it holds the sidecar lock, so a writer's open finds it held only
-/// by a one-shot probe, which releases it at once. A short bound suffices.
+/// A writer takes the drain lock while it holds the sidecar lock, so it can
+/// meet only the short probe of [`drain_lock_is_held`]. A few attempts suffice.
 const DRAIN_LOCK_ATTEMPTS: u32 = 5;
 
-/// Delay between two attempts on the drain lock.
 const DRAIN_LOCK_BACKOFF: Duration = Duration::from_millis(20);
 
-/// Returns `<log_path>.outbox`.
+/// The queue file of the log, `<log_path>.outbox`.
 #[must_use]
 pub fn outbox_path(log_path: &Path) -> PathBuf {
     sidecar_path(log_path, ".outbox")
 }
 
-/// Returns `<log_path>.outbox.lock`.
 #[must_use]
 pub(crate) fn outbox_lock_path(log_path: &Path) -> PathBuf {
     sidecar_path(log_path, ".outbox.lock")
 }
 
-/// Returns `<log_path>.drain.lock`.
 #[must_use]
 pub(super) fn drain_lock_path(log_path: &Path) -> PathBuf {
     sidecar_path(log_path, ".drain.lock")
 }
 
-/// Returns `true` when a draining writer holds the drain lock of the log at
-/// `log_path`.
+/// Whether a writer with an anchor store holds the log at `log_path`.
 ///
-/// One `try_lock` through the carrier record, released before this function
-/// returns. A lock that could be taken is not held by any draining writer. A
-/// free lock file that is not the recorded one fails the probe closed with
-/// [`WriterError::CarrierReplaced`] instead of reading as free.
+/// It tries the drain lock once and releases it. The answer can be stale when
+/// it returns.
 ///
 /// # Errors
 ///
 /// - [`WriterError::PathContract`] when `log_path` has no UTF-8 file name.
 /// - [`WriterError::CarrierReplaced`], [`WriterError::CarriersUnbound`] and
-///   [`WriterError::CarrierIdentityUnavailable`] when a free lock file does
-///   not match the record.
+///   [`WriterError::CarrierIdentityUnavailable`] when a free lock file is not
+///   the recorded one. It is never reported as free.
 /// - [`WriterError::TipAnchorStore`] when the record cannot be read.
-/// - [`WriterError::Io`] when the lock file cannot be opened or locked for a
-///   reason other than contention.
+/// - [`WriterError::Io`] when the lock file cannot be opened or locked.
 pub fn drain_lock_is_held(
     log_path: &Path,
     store: &dyn TipAnchorStore,
@@ -1331,18 +1144,12 @@ pub fn drain_lock_is_held(
     }
 }
 
-/// Takes the drain lock of the log at `log_path` for a draining writer,
-/// checked against the carrier record.
-///
-/// Bounded: [`DRAIN_LOCK_ATTEMPTS`] attempts, [`DRAIN_LOCK_BACKOFF`] apart.
+/// Takes the drain lock for a draining writer.
 ///
 /// # Errors
 ///
-/// - [`WriterError::FileLocked`] when every attempt finds the lock held.
-/// - The refusals of
-///   [`AuditWriterLock::acquire_bound`](super::lock::AuditWriterLock::acquire_bound)
-///   when the locked file does not match the record.
-/// - [`WriterError::Io`] for any other failure.
+/// [`WriterError::FileLocked`] when every attempt finds the lock held, and the
+/// errors of [`AuditWriterLock::acquire_bound`].
 pub(super) fn acquire_drain_lock(
     log_path: &Path,
     store: &dyn TipAnchorStore,
@@ -1360,21 +1167,16 @@ pub(super) fn acquire_drain_lock(
     }
 }
 
-/// Takes the outbox lock at `lock_path`, checked against the carrier record,
-/// waiting up to [`outbox_lock_wait`].
+/// Takes the outbox lock, waiting up to [`outbox_lock_wait`].
 ///
-/// The first attempt that finds the lock held emits one debug event, so an
-/// operator can tell a command that waits on another appender from one that
-/// stalls elsewhere. Only contention is retried; a refusal of the record
-/// returns at once.
+/// Only a held lock is waited for. A refusal of the carrier record returns at
+/// once.
 ///
 /// # Errors
 ///
-/// - [`WriterError::OutboxBusy`] when the lock stays held for the whole wait.
-/// - The refusals of
-///   [`AuditWriterLock::acquire_bound`](super::lock::AuditWriterLock::acquire_bound)
-///   for an outbox acquisition, the retired watch included.
-/// - [`WriterError::Io`] for any other failure.
+/// [`WriterError::OutboxBusy`] when the lock stays held for the whole wait, and
+/// the errors of [`AuditWriterLock::acquire_bound`], the watch on the retired
+/// generation included.
 pub(super) fn lock_outbox(
     lock_path: &Path,
     store: &dyn TipAnchorStore,
@@ -1384,8 +1186,8 @@ pub(super) fn lock_outbox(
     })
 }
 
-/// [`lock_outbox`] for a keyed queue append: the same wait and identity
-/// check, without the retired watch, which the drain runs.
+/// [`lock_outbox`] for a keyed append, without the watch on the retired
+/// generation. The drain that delivers the row checks that watch.
 ///
 /// # Errors
 ///
@@ -1414,6 +1216,8 @@ fn wait_for_outbox(
                 }
                 if !waiting {
                     waiting = true;
+                    // One event for each wait tells an operator that the command
+                    // waits for another holder and is not stalled elsewhere.
                     #[cfg(any(test, feature = "test-helpers"))]
                     test_seam::run_contended(lock_path);
                     tracing::debug!(
@@ -1429,10 +1233,7 @@ fn wait_for_outbox(
     }
 }
 
-/// The outbox of one audit log, to which an operator row is appended while a
-/// draining writer in another process holds the log.
-///
-/// Every append takes the outbox lock for its own duration.
+/// The appending side of one log's outbox.
 #[derive(Clone)]
 pub struct AuditOutbox {
     log_path: PathBuf,
@@ -1454,13 +1255,10 @@ impl std::fmt::Debug for AuditOutbox {
 }
 
 impl AuditOutbox {
-    /// The outbox of the audit log at `log_path`, committed in `state`.
+    /// Returns the outbox of the log at `log_path` without an audit key.
     ///
-    /// `state` must be the log's own commitment store: the tip-anchor store
-    /// the log's draining writers hold, at the same keyring coordinate. An
-    /// append commits to `state` and a drain checks the store of the writer
-    /// that drains, so an append committed to any other store reads as a
-    /// loss at the next drain.
+    /// `state` must be the anchor store of the log's draining writers. A row
+    /// committed in any other store reads as a loss at the next drain.
     #[must_use]
     pub fn for_log(log_path: &Path, state: Arc<dyn TipAnchorStore>) -> Self {
         Self {
@@ -1473,10 +1271,10 @@ impl AuditOutbox {
         }
     }
 
-    /// The outbox of `log_path`, with rows authenticated under the audit MAC key.
+    /// Returns the outbox of the log at `log_path` for a profile with an audit
+    /// key.
     ///
-    /// `state` is the log's own commitment store, as required by [`Self::for_log`].
-    /// The key stays in zeroizing storage and clones with the outbox.
+    /// `state` must be the log's own store, as for [`Self::for_log`].
     #[must_use]
     pub fn for_log_keyed(
         log_path: &Path,
@@ -1495,21 +1293,32 @@ impl AuditOutbox {
         &self.path
     }
 
-    /// Whether this outbox holds an audit key for authenticated rows.
+    /// Whether this outbox tags its rows under an audit key.
     #[must_use]
     pub fn is_keyed(&self) -> bool {
         self.key.is_some()
     }
 
-    /// Reserves capacity before ceremony, including consent with a direct sink.
-    /// Supply authenticated approval identity, immutable expiry, and verified time.
-    /// Use [`EvidenceReservation::deadline`] for the conservative retention deadline.
-    /// Finish the policy-window transaction before calling this method.
+    /// Reserves an evidence record for the approval `identity`, so its later
+    /// consent row finds space for its evidence.
+    ///
+    /// Call it before the ceremony, also when the consent row goes directly to
+    /// the log. The caller supplies an authenticated identity, the deadline of
+    /// [`EvidenceReservation::deadline`] and a verified time. It must not hold
+    /// the policy-window lock.
+    ///
+    /// The time floor advances to `now_ms`, which removes expired records, even
+    /// when the capacity is then refused. A repeated call with the same facts
+    /// returns the same reservation.
     ///
     /// # Errors
-    /// Refuses a log path with no UTF-8 file name, or unkeyed, uninitialized, expired,
-    /// conflicting, or unusable evidence.
-    /// Full capacity returns `approval.evidence_capacity`; storage errors retain their codes.
+    ///
+    /// - `approval.evidence_capacity` when [`MAX_EVIDENCE_ENTRIES`] records exist.
+    /// - The refusal of a log path without a UTF-8 file name, a missing key, and
+    ///   uninitialized or unusable evidence.
+    /// - The refusal of an expiry at or below the floor or `now_ms`, and of an
+    ///   identity recorded with other facts.
+    /// - Storage errors under their own codes.
     pub fn reserve_evidence(
         &self,
         identity: [u8; 32],
@@ -1567,23 +1376,26 @@ impl AuditOutbox {
         ))
     }
 
-    /// Adopts one migration pin as Delivered evidence of `identity`.
+    /// Turns the migration pin of `reference` into the Delivered record of
+    /// `identity`.
     ///
-    /// The caller authenticates the identity, the full reference, the scope
-    /// association, and the conservative deadline before calling. The pin
-    /// whose digest equals the reference's full digest becomes a Delivered
-    /// record of the reference's coordinates and `expires_at_ms`, so
-    /// occupancy stays the same. An exact retry returns the same reservation.
-    /// Adoption reads no approval storage, samples no clock, drains nothing,
-    /// and removes no expired record.
+    /// The outbox checks the expiry, that no other record has `identity`, and that
+    /// a pin with the digest of `reference` exists. The caller must have
+    /// authenticated the identity, the reference, the scope and the deadline
+    /// before.
+    ///
+    /// The number of records stays the same. A repeated call with the same facts
+    /// needs no pin and returns the same reservation.
     ///
     /// # Errors
-    /// Refuses a log path with no UTF-8 file name, unkeyed, uninitialized, fenced, or
-    /// unusable evidence, an expiry
-    /// at or below the floor, and an identity that holds other facts. Without
-    /// a pin of the digest it refuses with `missing migration pin`. At the
-    /// last evidence generation an exact retry refuses with
-    /// `evidence-generation overflow`. Storage errors retain their codes.
+    ///
+    /// - The refusal of a log path without a UTF-8 file name, a missing key, and
+    ///   uninitialized, fenced or unusable evidence.
+    /// - The refusal of an expiry at or below the floor, of an identity recorded
+    ///   with other facts, and of a digest without a pin.
+    /// - `evidence-generation overflow` at the last generation, also for a
+    ///   repeated call.
+    /// - Storage errors under their own codes.
     pub fn adopt_evidence_pin(
         &self,
         identity: [u8; 32],
@@ -1612,7 +1424,8 @@ impl AuditOutbox {
                     let pin = image.records.iter().position(|record| {
                         record.state == RecordState::LegacyPin && record.digest == reference.digest
                     });
-                    // The replaced pin's derived identity may equal `identity`.
+                    // The identity a pin carries may equal `identity`, so the
+                    // pin itself is no conflict.
                     if let Some(existing) =
                         image.records.iter().enumerate().find(|(index, record)| {
                             record.identity == identity && Some(*index) != pin
@@ -1639,25 +1452,32 @@ impl AuditOutbox {
         ))
     }
 
-    /// Maps an evidence refusal with the log's file name as its profile field.
     fn refusal(&self, error: &WriterError) -> WalletError {
         super::writer::audit_writer_refusal(&basename(&self.log_path), error)
     }
 
-    /// Carries this reservation into a reference-returning queued append.
+    /// Attaches `reservation`, whose record the next consent row fills.
+    ///
+    /// Without it, [`Self::append_queued`] still queues the row but binds it to
+    /// no evidence record.
     #[must_use]
     pub fn with_evidence_reservation(mut self, reservation: EvidenceReservation) -> Self {
         self.reservation = Some(reservation);
         self
     }
 
-    /// Releases evidence after authenticated revocation or final operation termination.
-    /// First consumption and a missing approval record do not authorize release.
-    /// Call outside the policy-window lock; retry an interrupted release safely.
+    /// Removes the evidence record of `identity`.
+    ///
+    /// Call it only after an authenticated revocation or the final end of the
+    /// operation. A first use or a missing approval record is no reason, since
+    /// the approval may still be used. It is safe to repeat. The caller must not
+    /// hold the policy-window lock.
     ///
     /// # Errors
-    /// Returns [`WriterError::PathContract`] when the log path has no UTF-8 file name,
-    /// and carrier, evidence, key, and storage refusals. Migration pins cannot be released.
+    ///
+    /// [`WriterError::PathContract`] when the log path has no UTF-8 file name,
+    /// [`WriterError::OutboxEvidenceUnusable`] for a migration pin, and the
+    /// carrier, key and storage refusals.
     pub fn release_evidence(&self, identity: [u8; 32]) -> Result<(), WriterError> {
         let (batch, key) = self.evidence_batch()?;
         batch.commit_evidence_change(
@@ -1678,12 +1498,16 @@ impl AuditOutbox {
         Ok(())
     }
 
-    /// Advances the persistent floor and removes expired records, retaining migration pins.
-    /// Approval mints and uses of an enforced kind decide at `max(wall_clock, evidence_floor)`.
+    /// Raises the time floor to `now_ms` and removes the records that expire at
+    /// or below it. Migration pins stay. Returns the floor.
+    ///
+    /// Approvals that need delivered consent are decided at the later of the wall
+    /// clock and this floor, so a clock set back revives none that expired.
     ///
     /// # Errors
-    /// Returns [`WriterError::PathContract`] when the log path has no UTF-8 file name,
-    /// and carrier, evidence, key, and storage refusals.
+    ///
+    /// [`WriterError::PathContract`] when the log path has no UTF-8 file name,
+    /// and the carrier, evidence, key and storage refusals.
     pub fn advance_evidence_floor(&self, now_ms: u64) -> Result<u64, WriterError> {
         let (batch, key) = self.evidence_batch()?;
         let loaded = batch.commit_evidence_change(
@@ -1699,29 +1523,33 @@ impl AuditOutbox {
         Ok(loaded.image.floor_ms)
     }
 
-    /// Reads the authenticated floor, recommitting a newer image before returning it.
-    /// Missing or version 1 ownership returns zero only when neither slot exists.
+    /// Returns the time floor, or zero when no evidence was initialized.
     ///
     /// # Errors
-    /// Returns [`WriterError::PathContract`] when the log path has no UTF-8 file name,
-    /// and carrier, evidence, key, and storage refusals, including a rotation fence.
+    ///
+    /// The errors of [`Self::evidence`].
     pub fn evidence_time_floor(&self) -> Result<u64, WriterError> {
         Ok(self
             .evidence()?
             .map_or(0, |evidence| evidence.time_floor_ms()))
     }
 
-    /// Reads authenticated evidence through the keyed carrier, recovering a
-    /// newer committed image. Absence never initializes an owner.
+    /// Reads the authenticated evidence, or `None` when none was initialized.
+    ///
+    /// A newer image that an interrupted change left is committed first.
     ///
     /// # Errors
-    /// Returns [`WriterError::PathContract`] when the log path has no UTF-8 file name,
-    /// and carrier, evidence, key, and storage refusals.
+    ///
+    /// [`WriterError::PathContract`] when the log path has no UTF-8 file name,
+    /// and the carrier, evidence, key and storage refusals. A queue that a key
+    /// rotation fenced is refused.
     pub fn evidence(&self) -> Result<Option<super::OutboxEvidence>, WriterError> {
         let (batch, key) = self.evidence_batch()?;
         read_owner_evidence(&self.log_path, self.state.as_ref(), &batch, Some(&key))
     }
 
+    /// Takes the outbox lock and returns the key that evidence is read under.
+    /// Without a key no evidence is read or changed.
     fn evidence_batch(&self) -> Result<(OutboxBatch, Zeroizing<[u8; 32]>), WriterError> {
         utf8_log_file_name(&self.log_path).map_err(|detail| WriterError::PathContract {
             detail: detail.to_owned(),
@@ -1735,13 +1563,16 @@ impl AuditOutbox {
         Ok((batch, key))
     }
 
-    /// Appends `entry` as one line and syncs it, under the outbox lock.
+    /// Queues `entry` under the outbox lock.
     ///
-    /// `Ok` means the line is durable, and for an unkeyed outbox committed.
-    /// For a keyed outbox the file's name is durable too. A refusal before the
-    /// first write leaves the outbox unchanged. A later error truncates it back
-    /// to its length before the row, unless that truncation fails as well. See
-    /// the module documentation.
+    /// `Ok` means that the row is durable and stands in the queue. A caller that
+    /// grants something, such as a consent or a resume, may let it take effect
+    /// only then. A halt or a revocation restricts and takes effect before its
+    /// row.
+    ///
+    /// A refusal before the first write leaves the outbox unchanged. A later
+    /// failure cuts the row off again. When that fails too, the row can stay
+    /// and be delivered although the caller got an error.
     ///
     /// # Errors
     ///
@@ -1750,43 +1581,43 @@ impl AuditOutbox {
     /// - [`WriterError::CarrierReplaced`], [`WriterError::CarriersUnbound`] or
     ///   [`WriterError::CarrierIdentityUnavailable`] when the outbox lock file
     ///   is not the recorded one.
-    /// - [`WriterError::CarrierGenerationChanged`] when a binding started a
-    ///   new generation while the append waited or before its row was synced.
-    ///   The row is then not queued.
-    /// - [`WriterError::RetiredOutboxChanged`], for an unkeyed outbox, when the
-    ///   retired generation's watched state changed after the binding.
-    /// - [`WriterError::CarrierBindingIncomplete`] when a binding stored its
-    ///   record and has not installed its staged file. The queue is not read.
-    /// - [`WriterError::OutboxRowsMissing`], for an unkeyed outbox, when
-    ///   committed rows are lost or changed, a missing file included, or when
-    ///   a complete line follows them. For a keyed outbox, when the queue has no
-    ///   generation line, ends without a newline, and its complete lines do not
-    ///   hold every committed row. The file is neither created nor changed.
-    /// - [`WriterError::OutboxUnusable`] when the outbox is not a regular file or
-    ///   is over the read limit, and, for a keyed outbox, when the first
-    ///   generation line does not parse, has no reloadable key, or does not
-    ///   verify under the held or the reloaded key.
-    /// - [`WriterError::OutboxFull`] when the outbox holds [`MAX_OUTBOX_ROWS`]
-    ///   rows, [`WriterError::OutboxRowTooLarge`] when the row exceeds the
-    ///   writer's row cap, and [`WriterError::OutboxRowKindRefused`] when it is
-    ///   no operator row. None appends the candidate row.
-    /// - [`WriterError::TipAnchorStore`] when the commitment cannot be read or
-    ///   stored, or the audit key cannot be reloaded.
+    /// - [`WriterError::CarrierGenerationChanged`] when a binding started a new
+    ///   generation meanwhile. The row is not queued.
+    /// - [`WriterError::RetiredOutboxChanged`], for an unkeyed outbox, when a
+    ///   retired generation changed.
+    /// - [`WriterError::CarrierBindingIncomplete`] while the staged file of the
+    ///   recorded generation exists.
+    /// - [`WriterError::OutboxRowsMissing`], for an unkeyed outbox, when the
+    ///   queue is not exactly its committed lines. For a keyed outbox, when a
+    ///   queue without a generation line ends without a newline and its complete
+    ///   lines do not hold every committed one.
+    /// - [`WriterError::OutboxUnusable`] when the outbox is no regular file or is
+    ///   over the read limit, and, for a keyed outbox, when the generation line
+    ///   does not parse or does not verify under the held or the stored key.
+    /// - [`WriterError::OutboxFull`] when [`MAX_OUTBOX_ROWS`] rows are queued.
+    /// - [`WriterError::OutboxRowTooLarge`] when the row, with an entry tag, would
+    ///   exceed the row limit of the log.
+    /// - [`WriterError::OutboxRowKindRefused`] when `entry` is no operator row.
+    /// - [`WriterError::TipAnchorStore`] when the keyring cannot be read or
+    ///   written.
     /// - [`WriterError::Serialise`] when the entry cannot be serialized.
-    /// - [`WriterError::Io`] on any read, write, flush, or sync failure.
+    /// - [`WriterError::Io`] on any read, write or sync failure.
     pub fn append(&self, entry: &AuditEntry) -> Result<(), WriterError> {
         self.prepare_append()?.append(entry)
     }
 
-    /// Queues an evidence-bearing consent row and returns its durable reference.
+    /// Queues a consent row and returns its reference.
     ///
-    /// After a failed rollback the caller gets the refusal while the row stays
-    /// and is delivered later, so a consumer keys on the reference.
+    /// The caller keeps the reference: [`require_consent_delivered`] later
+    /// proves with it that the row reached the log. That proof needs an evidence
+    /// record, so the caller must first attach the matching reservation with
+    /// [`Self::with_evidence_reservation`]. A reference alone creates none.
     ///
     /// # Errors
-    /// Returns [`WriterError::PathContract`] when the log path has no UTF-8 file name,
-    /// and [`WriterError::KeyedLogNeedsKey`] before locking an unkeyed outbox.
-    /// Other refusals follow [`Self::append`], and return no reference.
+    ///
+    /// [`WriterError::KeyedLogNeedsKey`] for an unkeyed outbox,
+    /// [`WriterError::OutboxEvidenceUnusable`] when the attached reservation no
+    /// longer matches its record, and the errors of [`Self::append`].
     pub fn append_queued(&self, entry: &AuditEntry) -> Result<OutboxRowRef, WriterError> {
         utf8_log_file_name(&self.log_path).map_err(|detail| WriterError::PathContract {
             detail: detail.to_owned(),
@@ -1797,7 +1628,10 @@ impl AuditOutbox {
         self.prepare_append()?.append_queued(entry)
     }
 
-    /// Acquires the outbox lock and loads the state needed for one append.
+    /// Takes the outbox lock and runs every check that needs no row.
+    ///
+    /// A caller prepares before it writes the approval storage, so a full or
+    /// damaged queue refuses while that storage is unchanged.
     pub(crate) fn prepare_append(&self) -> Result<PreparedOutboxAppend<'_>, WriterError> {
         utf8_log_file_name(&self.log_path).map_err(|detail| WriterError::PathContract {
             detail: detail.to_owned(),
@@ -1813,11 +1647,7 @@ impl AuditOutbox {
         self.prepare_append_locked(lock)
     }
 
-    /// Loads the state of one append under an outbox lock already held.
-    ///
-    /// An unkeyed append uses the commitment of the generation `lock` was
-    /// taken under. A keyed append reads that commitment only to decide whether
-    /// it may drop a torn tail; see [`Self::prepare_keyed`].
+    /// [`Self::prepare_append`] under an outbox lock the caller already took.
     pub(crate) fn prepare_append_locked(
         &self,
         lock: BoundCarrierLock,
@@ -1825,8 +1655,8 @@ impl AuditOutbox {
         utf8_log_file_name(&self.log_path).map_err(|detail| WriterError::PathContract {
             detail: detail.to_owned(),
         })?;
-        // The rerun of an unfinished binding installs its stage over the queue,
-        // so a row queued now would be lost.
+        // This append could create a queue beside the stage of an unfinished
+        // binding. The rerun that finishes the binding would then refuse.
         if carriers::entry_exists(&carriers::generation_path(
             &self.log_path,
             lock.generation(),
@@ -1844,18 +1674,14 @@ impl AuditOutbox {
                 found: 0,
             });
         }
-        // Recovery can replace a renamed carrier before this data handle opens.
-        // Once the handle is open, a matching generation fixes which file it holds.
+        // A binding can move the queue between the lock and the open. With the
+        // generation unchanged now, the handle holds the live queue.
         lock.check_generation(self.state.as_ref())?;
-        // The check reads the bytes as they are: the torn-tail repair would
-        // cut a committed line that lost its newline, turning a restorable
-        // file into a loss. A complete line past the commitment refuses too,
-        // so the commitment below covers exactly the committed lines and this
-        // append's own.
+        // The lines are checked before the torn tail is cut. A committed line
+        // that lost its newline would otherwise be cut off, and a queue that
+        // can still be restored would become a loss.
         let lines = parse_lines(&bytes).lines;
         check_committed_prefix(&lines, &state)?;
-        // Admission counts every queued row, delivered or not, and never
-        // evicts one: a full outbox refuses before the approval storage.
         if lines.len() >= MAX_OUTBOX_ROWS {
             return Err(WriterError::OutboxFull {
                 queued: lines.len() as u64,
@@ -1875,11 +1701,11 @@ impl AuditOutbox {
         })
     }
 
-    /// Prepares a keyed append under `lock`: reads an existing file, checks
-    /// the carrier generation, authenticates a first generation line, and
-    /// checks the quota. It writes nothing and reads no owner state. It reads
-    /// the commitment only for a queue without a generation line that ends
-    /// without a newline.
+    /// The keyed form of [`Self::prepare_append_locked`]. It writes nothing and
+    /// authenticates only the generation line; the drain authenticates the rows.
+    ///
+    /// Rows of a closed batch that still stand in the queue count toward
+    /// [`MAX_OUTBOX_ROWS`].
     fn prepare_keyed(
         &self,
         lock: BoundCarrierLock,
@@ -1889,9 +1715,9 @@ impl AuditOutbox {
         lock.check_generation(self.state.as_ref())?;
         let ParsedLines { lines, torn_bytes } = parse_lines(&bytes);
         let header = first_generation(&lines)?;
-        // An untagged queue of an older version can hold a committed last row
-        // that lost its newline. The torn-tail repair would cut that row,
-        // turning a restorable file into a loss.
+        // A committed untagged row that lost its newline looks like a torn tail.
+        // The repair would cut it, and a queue that can still be restored would
+        // become a loss.
         if header.is_none() && torn_bytes > 0 {
             require_committed_prefix(&lines, &load_state(self.state.as_ref(), lock.generation())?)?;
         }
@@ -1899,7 +1725,6 @@ impl AuditOutbox {
             Some((g, tag)) => (g, self.generation_key(key, g, &tag)?),
             None => (0, key.clone()),
         };
-        // The generation line takes neither a quota slot nor a position.
         let rows = lines.len() - usize::from(header.is_some());
         if rows >= MAX_OUTBOX_ROWS {
             return Err(WriterError::OutboxFull {
@@ -1924,8 +1749,8 @@ impl AuditOutbox {
         })
     }
 
-    /// The key that verifies the generation line of queue generation `g`:
-    /// the held key, or else the key one reload returns.
+    /// The key that verifies the generation line `g`: the held one or else the
+    /// stored one, so an appender follows a key rotation it did not see.
     fn generation_key(
         &self,
         held: &Zeroizing<[u8; 32]>,
@@ -1944,12 +1769,11 @@ impl AuditOutbox {
     }
 }
 
-/// What one prepared append writes and commits.
+/// Where a prepared append puts its row.
 enum Coordinates {
-    /// An unkeyed append: the commitment over the lines already queued, to
-    /// which the append adds its line.
+    /// Unkeyed: the commitment over the lines already queued.
     Committed(OutboxState),
-    /// A keyed append: the key that tags the row and the row's coordinates.
+    /// Keyed: the key that tags the row, its generation and its position.
     Keyed {
         key: Zeroizing<[u8; 32]>,
         g: u64,
@@ -1957,23 +1781,20 @@ enum Coordinates {
     },
 }
 
-/// One append with the outbox lock and its state already acquired.
+/// An append that passed admission and holds the outbox lock. The write can still
+/// refuse the row.
 pub(crate) struct PreparedOutboxAppend<'a> {
     outbox: &'a AuditOutbox,
-    /// The open outbox, or `None` when no file exists yet.
+    /// `None` when no file exists yet.
     file: Option<File>,
     extent: Extent,
     /// One-based physical line the row gets, a generation line included.
     line: usize,
     coordinates: Coordinates,
-    /// The outbox lock, held until the append returns; its generation selects
-    /// the commitment an unkeyed append stores and is checked again after a
-    /// keyed append's sync.
     lock: Arc<BoundCarrierLock>,
 }
 
-/// The length of the outbox as preparation read it, and the length up to
-/// and including its last newline.
+/// The length of the queue as read, and the length up to its last newline.
 #[derive(Clone, Copy)]
 struct Extent {
     len: u64,
@@ -1996,17 +1817,12 @@ impl PreparedOutboxAppend<'_> {
         matches!(self.coordinates, Coordinates::Keyed { .. })
     }
 
-    /// Writes one row while retaining the acquired lock, and commits it for
-    /// an unkeyed outbox.
-    ///
-    /// The checks and the encoding of the row run before the first write, so
-    /// their refusals leave the outbox as preparation found it. The first write
-    /// creates a missing file or drops a torn tail.
+    /// Queues one row. See [`AuditOutbox::append`].
     pub(crate) fn append(self, entry: &AuditEntry) -> Result<(), WriterError> {
         self.append_row(entry, 0, || Ok(((), None)))
     }
 
-    /// Writes an evidence-bearing row under the acquired lock.
+    /// Queues one consent row. See [`AuditOutbox::append_queued`].
     pub(crate) fn append_queued(self, entry: &AuditEntry) -> Result<OutboxRowRef, WriterError> {
         let Coordinates::Keyed { g, s, .. } = self.coordinates else {
             return Err(queued_key_required());
@@ -2021,6 +1837,14 @@ impl PreparedOutboxAppend<'_> {
         })
     }
 
+    /// Writes the row in the order that keeps a crash harmless.
+    ///
+    /// 1. Size, kind and encoding are settled, so their refusals change nothing.
+    /// 2. The reservation's record becomes Queued with this row's reference. A
+    ///    failure after this leaves the record for a retry.
+    /// 3. The row is written and synced, and its directory where needed.
+    /// 4. An unkeyed append stores the new commitment. A keyed one checks that
+    ///    the queue is still the live one.
     fn append_row<T>(
         mut self,
         entry: &AuditEntry,
@@ -2056,8 +1880,9 @@ impl PreparedOutboxAppend<'_> {
                 key,
                 false,
                 |image, _| {
-                    // A caller can hold a reservation past the expiry GC that
-                    // removed its record; the floor names that cause first.
+                    // The floor may have removed the record of a reservation the
+                    // caller still holds, so the expiry is named before a
+                    // missing record.
                     if scope != image.scope || expires_at_ms <= image.floor_ms {
                         return Err(evidence_unusable("reservation scope or expiry"));
                     }
@@ -2099,9 +1924,9 @@ impl PreparedOutboxAppend<'_> {
             Some(file) => (file, false),
             None => {
                 let created = create_new_0600(&outbox.path);
-                // A handle opened here is checked as preparation checks its own.
-                // The check runs first for a failed creation too: a binding that
-                // started a new generation explains a queue that appeared.
+                // The file is new, so the check of the preparation did not cover
+                // it. The check also comes before a failed creation is reported,
+                // because a binding explains a queue that appeared.
                 self.lock.check_generation(outbox.state.as_ref())?;
                 let file = created.map_err(|e| queue_creation_refusal(&outbox.path, e))?;
                 (file, true)
@@ -2114,10 +1939,9 @@ impl PreparedOutboxAppend<'_> {
         let appended = write_line(&mut file, &outbox.path, &line).and_then(|()| {
             #[cfg(test)]
             test_seam::run_append_step(&outbox.path, test_seam::AppendStep::FileSynced);
-            // The directory sync makes the file's name durable before the
-            // row is acknowledged. An append that created the file needs it,
-            // and so does a keyed append after a publication whose own
-            // directory sync failed.
+            // The directory sync makes the file's name durable. A keyed append
+            // needs it also for an existing file, because the publication that
+            // created the file may have failed at its own directory sync.
             if created || keyed {
                 sync_parent_dir(&outbox.path)?;
             }
@@ -2131,8 +1955,8 @@ impl PreparedOutboxAppend<'_> {
                         .store_outbox_state(self.lock.generation(), committed)
                         .map_err(WriterError::TipAnchorStore)
                 }
-                // A binding that started a new generation after the first
-                // check moved this file aside: the row is not in the queue.
+                // A binding meanwhile moved this file aside, so the row would
+                // never be drained.
                 Coordinates::Keyed { .. } => self.lock.check_generation(outbox.state.as_ref()),
             }
         });
@@ -2157,7 +1981,6 @@ fn queued_key_required() -> WriterError {
     }
 }
 
-/// Truncates a refused append's file back to `len`.
 fn roll_back(file: &File, path: &Path, len: u64) -> io::Result<()> {
     #[cfg(any(test, feature = "test-helpers"))]
     test_seam::check_sync(path, test_seam::SyncStep::Rollback)?;
@@ -2166,17 +1989,15 @@ fn roll_back(file: &File, path: &Path, len: u64) -> io::Result<()> {
     truncate_in_place(file, len)
 }
 
-/// The most rows one outbox holds.
-///
-/// A queued row counts until a drain clears it. An append to a full outbox
-/// refuses with [`WriterError::OutboxFull`] and never evicts a queued row.
+/// The most rows one outbox holds. A full outbox refuses an append and evicts
+/// no row, since each row records a decision of the operator.
 pub const MAX_OUTBOX_ROWS: usize = 64;
 
 /// Length of the longest generation line, newline included: the one of the
 /// generation [`u64::MAX`], with its 20 digits.
 const MAX_GENERATION_LINE_BYTES: u64 = 110;
 
-/// Most bytes read from the queue file.
+/// Most bytes accepted from the queue file.
 ///
 /// A full queue is one generation line and [`MAX_OUTBOX_ROWS`] rows, and
 /// [`refuse_undeliverable_row`] keeps every queued row within
@@ -2195,15 +2016,12 @@ const OUTBOX_TOO_LARGE_REASON: &str = "queue file over the read limit";
 // The v1 owner item must fit Windows Credential Manager's 2560-byte UTF-16 limit.
 const MAX_OWNER_V1_RECENT_DIGESTS: usize = 15;
 
-/// Refuses `entry` with [`WriterError::OutboxRowTooLarge`] when the row a
-/// draining writer appends for it would be longer than
-/// [`super::writer::MAX_ROW_BYTES`], and with
-/// [`WriterError::OutboxRowKindRefused`] when it is no operator row. `line` is
-/// the physical line that the row would get.
+/// Refuses an entry that would block every later drain: one whose row would
+/// exceed [`super::writer::MAX_ROW_BYTES`] in the log, or one that is no operator
+/// row. `line` is the physical line the row would get.
 ///
-/// The measure is the writer's own, with an entry tag counted, so every
-/// admitted row fits the byte cap of whichever draining writer delivers it.
-/// A queued row of another kind would refuse every later drain.
+/// The size counts an entry tag, so whichever writer drains the row can append
+/// it.
 fn refuse_undeliverable_row(entry: &AuditEntry, line: usize) -> Result<(), WriterError> {
     let mut measured = entry.clone();
     super::writer::refuse_oversized_row(&mut measured, true).map_err(|error| match error {
@@ -2216,16 +2034,10 @@ fn refuse_undeliverable_row(entry: &AuditEntry, line: usize) -> Result<(), Write
     Ok(())
 }
 
-/// Creates the file at `path` for reading and writing, with mode `0600` on Unix.
+/// Creates the file at `path`, mode `0600` on Unix.
 ///
-/// The creation is exclusive: it follows no link, waits on no FIFO, and leaves
-/// whatever stands at the path untouched. The file is not opened for append,
-/// so a caller seeks to the end itself.
-///
-/// # Errors
-///
-/// [`io::ErrorKind::AlreadyExists`] when an entry of any kind stands at the
-/// path, and the creation's own error otherwise.
+/// The creation is exclusive: it follows no link, waits on no FIFO, and fails
+/// with [`io::ErrorKind::AlreadyExists`] on an entry of any kind.
 fn create_new_0600(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
@@ -2237,13 +2049,8 @@ fn create_new_0600(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-/// Creates `dir` and its missing parents, with mode `0700` on Unix.
-///
-/// An existing directory keeps its mode.
-///
-/// # Errors
-///
-/// Returns the error of the directory creation.
+/// Creates `dir` and missing parents, mode `0700` on Unix. An existing directory
+/// keeps its mode.
 pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -2259,13 +2066,15 @@ pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Syncs the directory holding `path`, so the creation of `path` is durable.
+/// Syncs the directory of `path`, so that a created or renamed `path` survives a
+/// power failure.
 ///
-/// On non-Unix platforms, no directory sync is performed.
+/// Only Unix syncs a directory. Elsewhere, and for a path without a parent, it
+/// does nothing.
 ///
 /// # Errors
 ///
-/// Returns an error if opening or syncing the directory fails.
+/// Returns the error of opening or syncing the directory.
 pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
     #[cfg(any(test, feature = "test-helpers"))]
     test_seam::check_sync(path, test_seam::SyncStep::Directory)?;
@@ -2278,15 +2087,11 @@ pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Returns the directory to use for directory operations on `path`.
-///
-/// A bare filename (`default.jsonl`) has an empty parent. Directory
-/// operations on it resolve to the current directory (`.`). A nonempty
-/// parent is preserved unchanged.
+/// Returns the directory that holds `path`, `.` for a bare file name.
 ///
 /// # Errors
 ///
-/// Returns [`WriterError::PathContract`] for a root or empty path.
+/// [`WriterError::PathContract`] for a root or empty path.
 pub fn effective_parent(path: &Path) -> Result<&Path, WriterError> {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => Ok(parent),
@@ -2297,10 +2102,6 @@ pub fn effective_parent(path: &Path) -> Result<&Path, WriterError> {
     }
 }
 
-/// Syncs `dir`, the open directory that holds `path`.
-///
-/// The body is the system call and its test record, so a record of the
-/// step is also a record of the call.
 #[cfg(unix)]
 fn sync_directory(dir: &File, path: &Path) -> io::Result<()> {
     dir.sync_all()?;
@@ -2311,11 +2112,10 @@ fn sync_directory(dir: &File, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Truncates `file`, read as `extent`, back to just after its last newline
-/// when its final segment has none, and syncs it.
+/// Cuts a final segment without a newline off `file` and syncs it.
 ///
-/// Such a segment is an append that never returned `Ok`, so nothing relied on
-/// it; it is dropped with a `warn`.
+/// A committed row that lost its newline looks like an interrupted append, so
+/// the preparation of the append has checked the committed lines before.
 fn repair_torn_tail(file: &File, path: &Path, extent: Extent) -> Result<(), WriterError> {
     if extent.len == extent.complete {
         return Ok(());
@@ -2329,17 +2129,8 @@ fn repair_torn_tail(file: &File, path: &Path, extent: Extent) -> Result<(), Writ
     Ok(())
 }
 
-/// Opens the queue file at `path` with `access`, or returns `None` when no
-/// file is there.
-///
-/// The open follows no link and never waits; see
-/// [`regular_file::open_regular_file`].
-///
-/// # Errors
-///
-/// [`WriterError::OutboxUnusable`] with [`OUTBOX_NOT_REGULAR_REASON`] for a
-/// link, a directory, or any other entry that is not a regular file, and
-/// [`WriterError::Io`] when a regular file cannot be opened.
+/// Opens the queue file, or returns `None` when it is missing. An entry that is
+/// not a regular file refuses with [`WriterError::OutboxUnusable`].
 fn open_outbox(path: &Path, access: FileAccess) -> Result<Option<File>, WriterError> {
     match regular_file::open_regular_file(path, FinalLink::Refuse, access) {
         Ok(file) => Ok(Some(file)),
@@ -2351,9 +2142,8 @@ fn open_outbox(path: &Path, access: FileAccess) -> Result<Option<File>, WriterEr
 
 /// The refusal for a queue file whose creation failed with `error`.
 ///
-/// A creation fails on every entry at the path, so the entry's type decides: one
-/// that is no regular file refuses with [`WriterError::OutboxUnusable`], and
-/// otherwise the error stands.
+/// The creation fails in the same way on every entry at the path, so the type of
+/// the entry decides whether it is [`WriterError::OutboxUnusable`].
 fn queue_creation_refusal(path: &Path, error: io::Error) -> WriterError {
     if fs::symlink_metadata(path).map_or(true, |entry| entry.is_file()) {
         WriterError::Io(error)
@@ -2362,23 +2152,14 @@ fn queue_creation_refusal(path: &Path, error: io::Error) -> WriterError {
     }
 }
 
-/// Reads the queue file `file`, just opened, within [`OUTBOX_READ_CAP`].
-///
-/// # Errors
-///
-/// [`WriterError::OutboxUnusable`] with [`OUTBOX_TOO_LARGE_REASON`] for a
-/// larger file, and [`WriterError::Io`] when the read fails.
+/// Reads the queue file, just opened, and accepts at most [`OUTBOX_READ_CAP`]
+/// bytes.
 fn read_outbox(file: &File) -> Result<Vec<u8>, WriterError> {
     read_bounded(file, OUTBOX_READ_CAP)?.ok_or_else(|| tagged_refusal(1, OUTBOX_TOO_LARGE_REASON))
 }
 
-/// Opens an existing outbox with `access` and reads it.
-///
-/// A missing file reads as no bytes and stays missing.
-///
-/// # Errors
-///
-/// The errors of [`open_outbox`] and [`read_outbox`].
+/// Reads an existing queue file. A missing one reads as empty and is not
+/// created.
 fn open_existing_outbox(
     path: &Path,
     access: FileAccess,
@@ -2388,7 +2169,7 @@ fn open_existing_outbox(
     Ok((file, bytes.unwrap_or_default()))
 }
 
-/// Writes `line` at the end of the file, flushes, and syncs it.
+/// Appends `line` and syncs the file.
 fn write_line(file: &mut File, path: &Path, line: &[u8]) -> Result<(), WriterError> {
     file.seek(SeekFrom::End(0))?;
     #[cfg(any(test, feature = "test-helpers"))]
@@ -2408,12 +2189,9 @@ fn write_line(file: &mut File, path: &Path, line: &[u8]) -> Result<(), WriterErr
 
 /// Syncs the data of `file`, which is at `path` or is about to be renamed to it.
 ///
-/// After the fault seam, the body is the system call and its test record,
-/// so a record of the step is also a record of the call.
-///
 /// # Errors
 ///
-/// Returns an error if syncing the file fails.
+/// The error of the sync.
 pub fn sync_file(file: &File, path: &Path) -> io::Result<()> {
     #[cfg(any(test, feature = "test-helpers"))]
     test_seam::check_sync(path, test_seam::SyncStep::File)?;
@@ -2425,10 +2203,6 @@ pub fn sync_file(file: &File, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Renames the replacement at `replacement` over the outbox at `outbox`.
-///
-/// After the fault seam, the body is the rename and its test record, so a
-/// test reads the order of the file sync, the rename and the directory sync.
 fn rename_replacement(replacement: &Path, outbox: &Path) -> io::Result<()> {
     #[cfg(any(test, feature = "test-helpers"))]
     test_seam::check_sync(replacement, test_seam::SyncStep::Rename)?;
@@ -2438,64 +2212,55 @@ fn rename_replacement(replacement: &Path, outbox: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Truncates `file` to `len` in place and syncs it.
 fn truncate_in_place(file: &File, len: u64) -> io::Result<()> {
     file.set_len(len)?;
     file.sync_all()
 }
 
-/// The outbox lock an [`OutboxBatch`] holds for its whole life.
+/// The outbox lock that an [`OutboxBatch`] holds for its whole life.
 enum BatchGuard {
-    /// The lock the batch took itself, checked against the carrier record.
+    /// The batch took the lock itself, checked against the carrier record.
     Bound(BoundCarrierLock),
-    /// The bound lock a key-rotation writer retains for its whole life. The
-    /// batch shares it and checks its generation like a bound lock.
+    /// A lock that a key-rotation writer or an append already holds.
     Retained(Arc<BoundCarrierLock>),
-    /// The outbox carrier a recovery writer took at its path. The batch shares
-    /// ownership of it, so the carrier stays locked while the batch lives even
-    /// when the writer that took it drops first.
+    /// The carrier of a recovery writer, which took it without the record. The
+    /// share keeps it locked when that writer drops first.
     Recovery {
         /// Held only to keep the carrier locked; never read.
         _held: Arc<AuditWriterLock>,
     },
 }
 
-/// The raw bytes of an outbox and its commitment, read together under the
-/// outbox lock and held under it until the drain either clears the file or
-/// drops it unchanged.
+/// An outbox and its commitment, read together under the outbox lock. While the
+/// batch lives, no other holder of that lock changes either.
 pub(crate) struct OutboxBatch {
-    /// The outbox lock, held for the batch's whole life.
     _guard: BatchGuard,
-    /// The generation whose commitment the batch read.
+    /// The carrier generation whose keyring entries the batch uses.
     generation: u64,
     path: PathBuf,
     file: Option<File>,
     bytes: Vec<u8>,
     state: OutboxState,
-    /// The commitment as the store held it, in its keyring form, or the empty
-    /// string for an absent entry.
+    /// The commitment in its keyring form, empty for an absent entry. The owner
+    /// state records a digest of this text.
     stored_state: String,
 }
 
 impl OutboxBatch {
-    /// Takes the outbox lock of the log at `log_path` through the carrier
-    /// record, then reads the commitment of the lock's generation from
-    /// `store` and the outbox file as it is.
+    /// Takes the outbox lock and reads the commitment and the outbox.
     ///
-    /// A missing file reads as no bytes. Nothing is checked or parsed.
+    /// The queue lines are not decoded yet. A missing file reads as empty.
     ///
     /// # Errors
     ///
     /// - [`WriterError::PathContract`] when the log path has no UTF-8 file name.
-    /// - [`WriterError::OutboxBusy`] when the outbox lock stays held.
-    /// - The carrier refusals of [`lock_outbox`], and
-    ///   [`WriterError::CarrierGenerationChanged`] when a binding started a
-    ///   new generation before the file opened.
-    /// - [`WriterError::TipAnchorStore`] when the commitment cannot be read.
-    /// - [`WriterError::OutboxUnusable`] when the file is not a regular file or
-    ///   is over the read limit.
-    /// - [`WriterError::Io`] when the file cannot be opened or read for a
-    ///   reason other than its absence.
+    /// - The errors of [`lock_outbox`].
+    /// - [`WriterError::CarrierGenerationChanged`] when a binding started a new
+    ///   generation before the file opened.
+    /// - [`WriterError::OutboxUnusable`] when the file is no regular file or is
+    ///   over the read limit.
+    /// - [`WriterError::TipAnchorStore`] and [`WriterError::Io`] when the
+    ///   commitment or the file cannot be read.
     pub(crate) fn read_locked(
         log_path: &Path,
         store: &dyn TipAnchorStore,
@@ -2513,15 +2278,11 @@ impl OutboxBatch {
         )
     }
 
-    /// Reads the commitment and the outbox file under the bound outbox lock
-    /// `held` that a key-rotation writer retains, without acquiring it again.
+    /// [`Self::read_locked`] under the lock `held` that the caller already took.
     ///
     /// # Errors
     ///
-    /// [`WriterError::CarrierGenerationChanged`] and
-    /// [`WriterError::CarriersUnbound`] when the record does not name the
-    /// lock's generation, and the store and I/O errors of
-    /// [`Self::read_locked`].
+    /// The errors of [`Self::read_locked`] except those of the lock.
     pub(super) fn read_retained(
         log_path: &Path,
         store: &dyn TipAnchorStore,
@@ -2535,19 +2296,16 @@ impl OutboxBatch {
         )
     }
 
-    /// Reads the commitment of `generation` and the outbox file under the
-    /// outbox carrier a recovery writer holds at its path.
+    /// Reads the outbox of `generation` for a recovery writer.
     ///
-    /// A recovery writer took the carrier without the record, so the caller
-    /// names the generation. The batch keeps `held` locked for its whole life.
+    /// `held` was taken without the carrier record, so the caller names the
+    /// generation and nothing here checks it.
     ///
     /// # Errors
     ///
-    /// - [`WriterError::TipAnchorStore`] when the commitment cannot be read.
-    /// - [`WriterError::OutboxUnusable`] when the file is not a regular file or
-    ///   is over the read limit.
-    /// - [`WriterError::Io`] when the file cannot be opened or read for a
-    ///   reason other than its absence.
+    /// [`WriterError::OutboxUnusable`] when the file is no regular file or is over
+    /// the read limit. [`WriterError::TipAnchorStore`] and [`WriterError::Io`]
+    /// when the commitment or the file cannot be read.
     pub(super) fn read_for_recovery(
         log_path: &Path,
         store: &dyn TipAnchorStore,
@@ -2557,20 +2315,14 @@ impl OutboxBatch {
         Self::read_file_for_recovery(&outbox_path(log_path), store, generation, held)
     }
 
-    /// Reads the commitment of `generation` and the queue file at `file`
-    /// under the outbox carrier a recovery writer holds at its path.
+    /// [`Self::read_for_recovery`] from the queue file `file`.
     ///
-    /// A carrier binding reads the rows of the generation it retires from the
-    /// retired file once the outbox has been renamed to it, and from the
-    /// outbox before that. The batch keeps `held` locked for its whole life.
+    /// A binding reads the generation it retires from the retired file once the
+    /// outbox was renamed to it.
     ///
     /// # Errors
     ///
-    /// - [`WriterError::TipAnchorStore`] when the commitment cannot be read.
-    /// - [`WriterError::OutboxUnusable`] when the file is not a regular file or
-    ///   is over the read limit.
-    /// - [`WriterError::Io`] when the file cannot be opened or read for a
-    ///   reason other than its absence.
+    /// As [`Self::read_for_recovery`].
     pub(super) fn read_file_for_recovery(
         file: &Path,
         store: &dyn TipAnchorStore,
@@ -2600,9 +2352,8 @@ impl OutboxBatch {
             .unwrap_or_default();
         let state = stored.unwrap_or_default();
         let file = open_outbox(&path, FileAccess::ReadWrite)?;
-        // A binding can retire the generation between the lock and the open;
-        // a matching generation after the open fixes which file the handle
-        // holds.
+        // A binding can move the queue between the lock and the open. With the
+        // generation unchanged now, the handle holds the live queue.
         match &guard {
             BatchGuard::Bound(lock) => lock.check_generation(store)?,
             BatchGuard::Retained(lock) => lock.check_generation(store)?,
@@ -2624,22 +2375,15 @@ impl OutboxBatch {
         })
     }
 
-    /// The generation whose commitment the batch read.
     pub(super) fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// The selected lines of a valid legacy queue, each verbatim with its
-    /// newline, and their number.
-    ///
-    /// The lines are the committed prefix and the tagged rows after it, each
-    /// row authenticated under `key`.
+    /// The complete lines of a valid legacy queue and their number.
     ///
     /// # Errors
     ///
-    /// The errors of the legacy-queue validation: for example
-    /// [`WriterError::OutboxRowsMissing`] when the prefix is missing or an
-    /// untagged line follows it.
+    /// The errors of [`validate_legacy_queue`].
     fn committed_bytes(&self, key: Option<&[u8; 32]>) -> Result<(Vec<u8>, u64), WriterError> {
         let lines = parse_lines(&self.bytes).lines;
         validate_legacy_queue(&lines, &self.state, SuffixCheck::Keyed(key))?;
@@ -2651,7 +2395,10 @@ impl OutboxBatch {
         Ok((bytes, lines.len() as u64))
     }
 
-    /// Selects complete source bytes after validating their protected state.
+    /// The queue and its keyring state as a carrier binding copies them.
+    ///
+    /// The whole queue must be valid. Rows a crashed drain already delivered are
+    /// copied too, since the closed batch refers to them.
     pub(super) fn binding_selection(
         &self,
         store: &dyn TipAnchorStore,
@@ -2679,20 +2426,18 @@ impl OutboxBatch {
         })
     }
 
-    /// Authenticates the evidence image of a binding's source generation, the
-    /// generation this batch read, and returns whether it recommitted one.
+    /// Authenticates the evidence of the generation a binding retires.
     ///
-    /// A binding holds all three carriers, so the successor state it stages
-    /// does not refuse this read. Selection is the ordinary newest-image
-    /// selection under the stored key. With `recommit`, a newer image is
-    /// committed to the source owner while the record names the source, or
-    /// names a staged successor that retires it. Records, floor, and slots
-    /// stay unchanged.
+    /// With `recommit`, a newer image that an interrupted change left is
+    /// committed first, so that the successor starts from it. Returns whether
+    /// that happened. The binding holds all three carriers, so its own staged
+    /// successor does not refuse the read.
     ///
     /// # Errors
     ///
     /// The refusals of an evidence read, and
-    /// [`WriterError::CarrierGenerationChanged`] outside those phases.
+    /// [`WriterError::CarrierGenerationChanged`] when this generation is no
+    /// longer the source of the binding.
     pub(super) fn binding_evidence(
         &self,
         log_path: &Path,
@@ -2739,15 +2484,13 @@ impl OutboxBatch {
         Self::read_locked(log_path, store)?.checked()
     }
 
-    /// Checks that the complete lines are exactly the committed prefix, and
-    /// returns the batch unless there is no outbox file.
+    /// Returns the batch when the queue is exactly its committed lines, or
+    /// `None` when there is no file.
     ///
     /// # Errors
     ///
-    /// [`WriterError::OutboxRowsMissing`] when the committed prefix is
-    /// missing, changed, or reordered, a missing file under a nonzero
-    /// commitment included, or when complete lines follow it. The file is
-    /// left unchanged.
+    /// [`WriterError::OutboxRowsMissing`] for any other queue, a missing file
+    /// under a nonzero commitment included.
     pub(super) fn checked(self) -> Result<Option<Self>, WriterError> {
         let lines = parse_lines(&self.bytes).lines;
         check_committed_prefix(&lines, &self.state)?;
@@ -2757,13 +2500,11 @@ impl OutboxBatch {
         Ok(Some(self))
     }
 
-    /// The entries of a batch a drain may already have delivered: under a
-    /// zero commitment, every complete line, when there is at least one and
-    /// each parses as an [`AuditEntry`].
+    /// The rows of a legacy queue that an interrupted drain may have delivered:
+    /// the commitment is zero, and every line is a valid operator row.
     ///
-    /// A drain resets the commitment after its appends and truncates the
-    /// outbox after that, so a crash between the two leaves exactly this
-    /// shape. The caller decides whether the entries are the log's last rows.
+    /// The caller must find them as the last rows of the log before it clears the
+    /// queue.
     pub(super) fn uncommitted_entries(&self, key: Option<&[u8; 32]>) -> Option<Vec<AuditEntry>> {
         if self.state.pending != 0 {
             return None;
@@ -2775,12 +2516,11 @@ impl OutboxBatch {
         parse_operator_rows(&lines, key).ok()
     }
 
-    /// The committed prefix as operator rows, when it is intact, or `None`
-    /// when committed lines are missing, changed, or reordered.
+    /// The rows of the committed lines, or `None` when those are damaged.
     ///
     /// # Errors
     ///
-    /// Every error of the operator-row parse, for a line of the intact prefix.
+    /// The errors of [`parse_operator_rows`].
     pub(super) fn committed_entries(
         &self,
         key: Option<&[u8; 32]>,
@@ -2791,23 +2531,18 @@ impl OutboxBatch {
             .transpose()
     }
 
-    /// The number of complete lines.
     pub(super) fn complete_lines(&self) -> usize {
         parse_lines(&self.bytes).lines.len()
     }
 
-    /// Whether the checked file has neither complete lines nor a torn tail.
+    /// Whether the file holds no byte, a torn tail included.
     pub(super) fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
 
-    /// The loss of committed rows this batch shows, without changing either
-    /// the commitment or the file. The caller has checked that no owner
-    /// state holds the batch.
+    /// The loss a legacy queue shows, or `None` for a valid one.
     ///
-    /// A valid legacy queue shows no loss: its committed prefix followed by
-    /// tagged rows authenticated under `key` at their lines. Any other queue
-    /// shows the committed count against the complete lines found.
+    /// The caller must have found no owner state, which this does not check.
     pub(super) fn loss(&self, key: Option<&[u8; 32]>) -> Option<OutboxLoss> {
         let lines = parse_lines(&self.bytes).lines;
         validate_unowned_queue(&lines, &self.state, SuffixCheck::Keyed(key))
@@ -2818,15 +2553,12 @@ impl OutboxBatch {
             })
     }
 
-    /// Parses every complete line, in queue order, as an operator row before the
-    /// caller appends any of them. A torn final segment is discarded with a
-    /// `warn`.
+    /// Decodes every line as an operator row, so the caller appends none when
+    /// one is invalid.
     ///
     /// # Errors
     ///
-    /// [`WriterError::OutboxUnusable`] when a complete line does not parse as
-    /// an [`AuditEntry`], and [`WriterError::OutboxRowKindRefused`] when it
-    /// holds a row other than an operator row. The file is left unchanged.
+    /// The errors of [`parse_operator_rows`].
     pub(crate) fn parse_entries(
         &self,
         key: Option<&[u8; 32]>,
@@ -2843,7 +2575,8 @@ impl OutboxBatch {
         parse_operator_rows(&parsed.lines, key)
     }
 
-    /// Truncates the outbox to zero and syncs it, then releases the lock.
+    /// Empties the queue and drops the batch's share of the lock. The caller must
+    /// first have reset the commitment, or the next drain reports the rows as lost.
     ///
     /// # Errors
     ///
@@ -2855,28 +2588,20 @@ impl OutboxBatch {
         Ok(())
     }
 
-    /// Decides the owner delivery of this batch, or `None` for a legacy
-    /// queue of untagged lines only, which drains through
-    /// [`Self::checked`].
+    /// Decides what a drain delivers, or `None` for a legacy queue without a
+    /// tagged line, which the caller drains by its commitment.
     ///
-    /// Without owner state, a queue with any tagged line cuts over. With
-    /// owner state, the stored commitment must be absent, zero, or the one
-    /// the owner state recorded at cutover, before any row is decoded. Then
-    /// the queue generation selects a live drain or the recovery of the
-    /// closed generation. Every row to deliver is validated before the
-    /// caller appends any.
+    /// Every row of a plan is validated here, before the caller appends any. A
+    /// legacy queue without a tagged line gets no plan and is not validated.
     ///
     /// # Errors
     ///
-    /// - [`WriterError::TipAnchorStore`] when the owner state cannot be read
-    ///   or is unusable.
-    /// - [`WriterError::OutboxUnusable`] for a changed commitment, an unusable
-    ///   generation line or row, and generation overflow.
-    /// - [`WriterError::OutboxRowsMissing`] for a changed committed prefix,
-    ///   an untagged row where only tagged rows are valid, or a row out of
-    ///   place. It also refuses a generation line naming another generation,
-    ///   and content at the closed coordinates that the closed batch does
-    ///   not commit.
+    /// - [`WriterError::TipAnchorStore`] when the owner state is unreadable or
+    ///   unusable.
+    /// - [`WriterError::OutboxUnusable`] for an invalid line, for a commitment
+    ///   changed since the cutover, and for generation overflow.
+    /// - [`WriterError::OutboxRowsMissing`] for missing, changed or misplaced
+    ///   rows, and for a queue of another generation.
     /// - [`WriterError::OutboxRowKindRefused`] for a row of another kind.
     pub(super) fn owner_plan(
         &self,
@@ -2886,7 +2611,7 @@ impl OutboxBatch {
         self.owner_plan_loaded(self.owner(store)?, key)
     }
 
-    /// Plans under the carrier using the owner returned by fence recovery.
+    /// [`Self::owner_plan`] with the owner state the caller already read.
     pub(super) fn owner_plan_loaded(
         &self,
         owner: Option<OutboxOwnerState>,
@@ -2903,7 +2628,6 @@ impl OutboxBatch {
         }
     }
 
-    /// The owner state of this batch's generation, if any.
     fn owner(&self, store: &dyn TipAnchorStore) -> Result<Option<OutboxOwnerState>, WriterError> {
         Ok(store
             .load_outbox_owner_state(self.generation)?
@@ -2911,7 +2635,10 @@ impl OutboxBatch {
             .transpose()?)
     }
 
-    /// The cutover of a legacy queue that holds a tagged line.
+    /// Plans the drain that turns a legacy queue into an owned one.
+    ///
+    /// An untagged line past the commitment is refused, since nothing vouches
+    /// for it.
     fn cutover(
         &self,
         lines: &[&[u8]],
@@ -2955,9 +2682,17 @@ impl OutboxBatch {
         })
     }
 
-    /// Selects the authenticated prefix and the first refusal under owner
-    /// state.
-    /// Recovery counts its closed prefix as delivered and retains its evidence.
+    /// Selects the valid rows of an owned queue up to the first refusal.
+    ///
+    /// Rows of the closed batch count as delivered and are not appended again.
+    /// With `select_loss`, a commitment that changed after the cutover becomes a
+    /// loss to acknowledge instead of an error.
+    ///
+    /// Rows after a refused one are not selected, even valid ones: a closed batch
+    /// names the first rows of the queue, so a gap would keep a later drain from
+    /// recognizing them. When the rows of the closed batch themselves do not
+    /// match, none is selected, because nothing shows which ones the log already
+    /// holds.
     fn select_owner(
         &self,
         lines: &[&[u8]],
@@ -2995,7 +2730,8 @@ impl OutboxBatch {
         if let (Some((g, tag)), SuffixCheck::Keyed(Some(key))) = (header, check)
             && !generation_verifies(key, g, &tag)
         {
-            // A stopped rotation leaves a lone fence for the next drain.
+            // An interrupted key change leaves the fence alone in the queue.
+            // The drain signs it anew.
             if g == owner.g && self.bytes == encode_fence_line(owner.g) && clean {
                 return Ok(OwnerSelection {
                     plan: OwnerDelivery::publish_only(owner.g),
@@ -3086,7 +2822,8 @@ impl OutboxBatch {
         })
     }
 
-    /// Validates the closed commitment before selecting any later row.
+    /// Checks that the queue starts with exactly the rows `closed` commits, and
+    /// returns their digests.
     fn closed_prefix(
         rows: &[&[u8]],
         offset: usize,
@@ -3108,7 +2845,7 @@ impl OutboxBatch {
                 let row = decode_tagged(line, number, check, closed.g, s)?;
                 digests.push((row.r, row.digest));
             } else if closed.g == 0 {
-                // The closed generation-zero commitment admits raw rows.
+                // The cutover also closed untagged rows, as generation zero.
                 let entry = decode_raw(line, number)?;
                 digests.push((
                     0,
@@ -3127,7 +2864,8 @@ impl OutboxBatch {
         Ok(digests)
     }
 
-    /// Classifies the owner queue under the caller's held key or keyless check.
+    /// The selection of an acknowledgement: a damaged queue gives the rows that
+    /// can be saved and the loss. `None` without owner state.
     pub(super) fn owner_selection(
         &self,
         store: &dyn TipAnchorStore,
@@ -3138,8 +2876,9 @@ impl OutboxBatch {
             .transpose()
     }
 
-    /// Validates evidence for consent draining and loss classification.
-    /// Recommits newer evidence and checks that its generation can advance.
+    /// Authenticates the evidence before a drain appends consent rows, so that
+    /// no row is appended whose delivery cannot be recorded. Returns whether
+    /// evidence exists.
     pub(super) fn prepare_delivery_evidence(
         &self,
         log_path: &Path,
@@ -3151,7 +2890,10 @@ impl OutboxBatch {
             .is_some())
     }
 
-    /// Authenticates a loss plan before revocation or acknowledgement writes.
+    /// [`Self::owner_selection`] with its evidence authenticated.
+    ///
+    /// An acknowledgement calls it before it revokes a permission or writes, so
+    /// unusable evidence refuses while everything is unchanged.
     pub(super) fn evidence_owner_selection(
         &self,
         log_path: &Path,
@@ -3168,7 +2910,6 @@ impl OutboxBatch {
                         .as_ref()
                         .is_some_and(|owner| owner.e.is_some()))
         }) {
-            // A selected owner plan requires a key; owner_selection rejects Keyed(None).
             #[allow(clippy::expect_used, reason = "owner_selection already requires a key")]
             let key = key.expect("selected owner plan has an audit key");
             self.prepare_delivery_evidence(log_path, store, key)?;
@@ -3177,7 +2918,12 @@ impl OutboxBatch {
         Ok(selection)
     }
 
-    /// Commits matching queued records and the closed batch after anchoring.
+    /// Records the delivery: `owner` closes the batch, and the Queued records of
+    /// the consent rows in `plan` become Delivered, in one owner store. A consent
+    /// row without a record gets none.
+    ///
+    /// The caller must have appended the rows and have the tip anchor cover
+    /// them. Evidence stored earlier would claim a row the log does not hold.
     pub(super) fn commit_delivery(
         &self,
         log_path: &Path,
@@ -3213,22 +2959,20 @@ impl OutboxBatch {
         Ok(())
     }
 
-    /// The generation line a key change publishes in place of a queue that
-    /// holds no row.
+    /// What a key change publishes in place of this queue, or `None` when the
+    /// queue still holds a row or is damaged.
     ///
-    /// An owned queue qualifies when it holds only the generation line of
-    /// the owned generation. A queue without owner state qualifies when it
-    /// holds no line under an absent or zero commitment. The target then
-    /// carries new owner state of generation one, which the caller stores
-    /// before it publishes. Its closed batch is the empty batch of generation
-    /// zero, so a drain delivers a row queued before the line is published.
-    /// Any other queue has no target.
+    /// A queue without owner state gets one of generation one, which closes an
+    /// empty generation zero. The caller must store it before it publishes. A
+    /// row queued in between is then delivered by the next drain.
+    ///
+    /// The tag of the generation line is not checked here.
     ///
     /// # Errors
     ///
-    /// [`WriterError::TipAnchorStore`] when the owner state cannot be read or
-    /// is unusable, and [`WriterError::OutboxUnusable`] for a first line
-    /// that is an unusable generation line.
+    /// [`WriterError::TipAnchorStore`] when the owner state is unreadable or
+    /// unusable, and [`WriterError::OutboxUnusable`] for a malformed generation
+    /// line.
     pub(super) fn key_change_target(
         &self,
         store: &dyn TipAnchorStore,
@@ -3257,30 +3001,27 @@ impl OutboxBatch {
         }
     }
 
-    /// Publishes the fence line of generation `g` in place of the queue, as
-    /// [`Self::publish`] publishes a generation line.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Self::publish`].
     fn publish_fence(self, g: u64, store: &dyn TipAnchorStore) -> Result<(), WriterError> {
         self.publish_line(&encode_fence_line(g), store)
     }
 
-    /// Publishes generation line `g` under `key` in place of the queue.
+    /// Replaces the queue with the generation line `g`, signed under `key`.
     ///
-    /// Removes a leftover replacement, then writes and syncs a new one in the
-    /// audit directory. Checks that the carrier record still names the
-    /// batch's generation, renames the replacement over the outbox, and syncs
-    /// the directory. The rename never runs through a stale generation.
+    /// The caller must have committed every row of the queue as delivered, or have
+    /// the loss acknowledged, since the replacement drops them.
+    ///
+    /// The line is written to a second file, synced, and renamed over the queue,
+    /// so a crash leaves the old queue or the new one. Only Unix syncs the
+    /// directory. Elsewhere a power failure can bring the old queue back.
     ///
     /// # Errors
     ///
-    /// - [`WriterError::CarriersUnbound`] when the record is gone, and
-    ///   [`WriterError::CarrierGenerationChanged`] when it names another
-    ///   generation. The queue is unchanged.
+    /// - [`WriterError::CarriersUnbound`] and
+    ///   [`WriterError::CarrierGenerationChanged`] when the carrier record no
+    ///   longer names this generation. The queue is unchanged.
     /// - [`WriterError::TipAnchorStore`] when the record cannot be read.
-    /// - [`WriterError::Io`] when a file operation or sync fails.
+    /// - [`WriterError::Io`] when a file operation fails. Only a failure of the
+    ///   directory sync comes after the replacement.
     pub(super) fn publish(
         self,
         key: &[u8; 32],
@@ -3320,8 +3061,8 @@ impl OutboxBatch {
     }
 }
 
-/// Decodes a row of owned queue generation `g` at position `s`, physical
-/// line `number`: only a tagged row is valid there.
+/// Decodes a row of an owned queue. An untagged line is refused there, since no
+/// commitment covers it.
 fn owned_row(
     line: &[u8],
     number: usize,
@@ -3338,7 +3079,8 @@ fn owned_row(
     decode_tagged(line, number, check, g, s as u64)
 }
 
-/// The shared owner verdict and its acknowledgement plan.
+/// What an owned queue holds: the plan for its valid rows, and the refusal of
+/// the first invalid one.
 pub(super) struct OwnerSelection {
     pub(super) plan: OwnerDelivery,
     pub(super) loss: Option<OutboxLoss>,
@@ -3347,6 +3089,8 @@ pub(super) struct OwnerSelection {
 }
 
 impl OwnerSelection {
+    /// The selection of a queue from which no row can be saved. Only damage can
+    /// be acknowledged as a loss; any other error is returned.
     fn refused(
         owner: OutboxOwnerState,
         expected: usize,
@@ -3376,6 +3120,7 @@ impl OwnerSelection {
         })
     }
 
+    /// The plan of a queue without a refusal.
     fn accepted(self) -> Result<OwnerDelivery, WriterError> {
         match self.refusal {
             Some(error) => Err(error),
@@ -3384,13 +3129,13 @@ impl OwnerSelection {
     }
 }
 
-/// The protected state copied with a binding's selected bytes.
 enum StageState {
     V1(OutboxState),
     Owner(OutboxOwnerState),
 }
 
-/// Fully validated source bytes and the state that interprets them.
+/// The queue that a binding carries over. `watch` is the state of the retired
+/// generation that later acquisitions compare.
 pub(super) struct BindingSelection {
     pub(super) bytes: Vec<u8>,
     pub(super) rows: u64,
@@ -3399,7 +3144,7 @@ pub(super) struct BindingSelection {
 }
 
 impl BindingSelection {
-    /// The empty selection after a legacy batch's delivery is recognized.
+    /// The selection of a legacy queue whose rows are already in the log.
     pub(super) fn empty_legacy() -> Self {
         let state = OutboxState::default();
         Self {
@@ -3410,11 +3155,11 @@ impl BindingSelection {
         }
     }
 
-    /// Checks that the successor stores the selected descriptor.
+    /// Whether `generation` already holds this state in the keyring.
     ///
     /// # Errors
     ///
-    /// Returns a store error when the successor state cannot be read.
+    /// [`WriterError::TipAnchorStore`] when it cannot be read.
     pub(super) fn matches_stored(
         &self,
         store: &dyn TipAnchorStore,
@@ -3430,7 +3175,7 @@ impl BindingSelection {
         })
     }
 
-    /// Stores the selected state without converting its representation.
+    /// Stores the state for `generation`.
     pub(super) fn store(
         &self,
         store: &dyn TipAnchorStore,
@@ -3446,22 +3191,20 @@ impl BindingSelection {
     }
 }
 
-/// What one owner drain delivers and commits.
+/// What one drain of an owned queue delivers and commits.
 ///
-/// Entries are appended and anchored before owner storage. If the legacy
-/// commitment needs resetting, acknowledgement resets it before storing the
-/// owner; ordinary drains reset it afterward. Any publication of a generation
-/// line comes last.
+/// The caller appends `entries` and has the anchor cover them first, then stores
+/// `owner`, and publishes last. An ordinary drain resets the legacy commitment
+/// after the owner store, an acknowledgement before it.
 pub(super) struct OwnerDelivery {
-    /// The rows to append, in queue order.
     pub(super) entries: Vec<AuditEntry>,
-    /// The owner state to store, or `None` when it stays unchanged.
+    /// `None` when the owner state stays as it is.
     owner: Option<OutboxOwnerState>,
-    /// Whether the commitment the owner state recorded at cutover is zeroed.
+    /// Whether the legacy commitment must be reset to zero.
     pub(super) zero_legacy: bool,
     /// The generation line to publish, or `None` when the queue stays.
     pub(super) publish: Option<u64>,
-    /// Newly selected flags and full digests, excluding the closed prefix.
+    /// Evidence flag and digest of each row in `entries`.
     selected: Vec<(u8, [u8; 32])>,
 }
 
@@ -3476,55 +3219,50 @@ impl OwnerDelivery {
         }
     }
 
-    /// Whether newly selected rows require authenticated evidence selection.
+    /// Whether a row carries evidence, which must then be authenticated first.
     pub(super) fn has_consent(&self) -> bool {
         self.selected.iter().any(|(r, _)| *r == 1)
     }
 
-    /// The owner state to store.
     pub(super) fn owner_value(&self) -> Option<OutboxOwnerState> {
         self.owner.clone()
     }
 }
 
-/// What a key change publishes: the generation of its line, and the owner
-/// state to store first when the queue has none.
+/// The generation line that a key change publishes, and the owner state to store
+/// before it when the queue has none.
 pub(super) struct KeyChangeTarget {
     owner: Option<OutboxOwnerState>,
-    /// The generation of the line to publish.
     pub(super) generation: u64,
 }
 
 impl KeyChangeTarget {
-    /// The owner state to store before the publication, in its keyring form.
     pub(super) fn owner_value(&self) -> Option<String> {
         self.owner.as_ref().map(OutboxOwnerState::to_keyring_value)
     }
 }
 
-/// What an evidence initialization of one batch did.
+/// How far the initialization of evidence got.
 pub(super) enum EvidenceInit {
-    /// The owner commits evidence.
     Done,
-    /// A v1 owner was migrated; its queue still drains.
+    /// A version 1 owner was migrated. Its queue still has to drain.
     Migrated,
-    /// The queue holds rows and has no owner state; a drain runs first.
+    /// The queue holds rows without owner state. The caller drains and retries.
     NeedsDrain,
-    /// Both slots hold the initial image; the caller delivers the rows of
-    /// this batch, and the delivery stores the evidence owner.
+    /// Both slots are written, and the caller delivers this batch. That
+    /// delivery stores the owner that commits them.
     Deliver(Box<(OutboxBatch, OwnerDelivery)>),
 }
 
 impl OutboxBatch {
-    /// Initializes consent evidence under this batch's carrier.
+    /// Creates the consent evidence, or checks it when it exists.
     ///
-    /// A v2 owner runs the authenticated read. A v1 owner migrates its recent
-    /// digests into pins. An empty queue without owner state gets the owner
-    /// of generation one and its published generation line. Both slots hold
-    /// the initial image, written and synced, before the owner is stored.
+    /// Both slots hold the initial image and are synced before the owner state
+    /// commits them, so a crash leaves nothing that a second run cannot finish.
+    /// The recent digests of a version 1 owner become migration pins.
     ///
-    /// `retry` marks the attempt after a preliminary drain: a queue without
-    /// owner state then takes the validated cutover instead of another drain.
+    /// `retry` marks the call after a first drain. A queue that still has no
+    /// owner state is then cut over here instead of drained again.
     pub(super) fn initialize_evidence(
         self,
         log_path: &Path,
@@ -3540,9 +3278,8 @@ impl OutboxBatch {
             }
             Some(owner) => (owner, None),
             None => {
-                // Slots beside no owner are either the initial image an
-                // interrupted initialization left, or a refusal before any
-                // drain can write.
+                // Slots without an owner are either what an interrupted
+                // initialization left, or are refused before a drain writes.
                 let initial = EvidenceImage::initial(store.outbox_evidence_scope()?, Vec::new());
                 let slot = initial.seal(key);
                 let interrupted = consent_evidence::any_slot_exists(log_path)?;
@@ -3554,11 +3291,8 @@ impl OutboxBatch {
                         owner: Some(owner),
                         generation,
                     }) => (owner, Some(generation)),
-                    // Rows queued after an interrupted initialization, or
-                    // after the preliminary drain of a retry, take the
-                    // cutover: it validates the committed legacy prefix and
-                    // every tagged row, and the delivery appends them in
-                    // file order before it stores the evidence owner.
+                    // An appender can queue rows between two attempts. The
+                    // cutover delivers them and stores the owner in one step.
                     _ if interrupted || retry => {
                         let mut plan = self
                             .cutover(&parse_lines(&self.bytes).lines, Some(key))
@@ -3597,7 +3331,8 @@ impl OutboxBatch {
         }
     }
 
-    /// Checks that the carrier record still names this batch's generation.
+    /// Refuses when a binding moved this queue aside. It must run right before
+    /// each store and rename, or the change would hit a retired generation.
     pub(super) fn check_generation(&self, store: &dyn TipAnchorStore) -> Result<(), WriterError> {
         match &self._guard {
             BatchGuard::Bound(lock) => lock.check_generation(store),
@@ -3623,8 +3358,8 @@ fn evidence_unusable(reason: &'static str) -> WriterError {
     WriterError::OutboxEvidenceUnusable { reason }
 }
 
-/// Refuses while a binding is incomplete: a staged generation exists beside
-/// the log, or owner state waits at the next carrier generation.
+/// Refuses while a binding is incomplete, so no evidence changes after the
+/// binding copied it.
 fn check_no_incomplete_binding(
     log_path: &Path,
     store: &dyn TipAnchorStore,
@@ -3643,8 +3378,8 @@ fn check_no_incomplete_binding(
     Ok(())
 }
 
-/// Checks that `source` is still a binding's source: the record names it, or
-/// names a staged successor whose retired entry is `source`.
+/// Checks that the running binding still retires `source`: the record names it,
+/// or names a staged successor of it.
 fn check_binding_phase(
     log_path: &Path,
     store: &dyn TipAnchorStore,
@@ -3670,8 +3405,8 @@ fn check_binding_phase(
     })
 }
 
-/// Stores `value` as the owner state of `carrier_generation`. A failed store
-/// is resolved by a reread: the value read back decides the outcome.
+/// Stores an owner state. After a failed store the value is read back, since the
+/// keyring may have kept it although it reported an error.
 fn store_owner_confirmed(
     store: &dyn TipAnchorStore,
     carrier_generation: u64,
@@ -3686,11 +3421,10 @@ fn store_owner_confirmed(
     }
 }
 
-/// Writes and syncs absent, partial, and identical initial slots.
+/// Writes the initial image `slot` into both slots.
 ///
-/// Every slot is checked before any write. A missing slot is created new.
-/// A prefix or an identical image is rewritten in full. Each file and its
-/// directory are synced. Any other content refuses with nothing written.
+/// It completes slots that an interrupted run left partly written. Any other
+/// content is refused before anything is written.
 fn write_initial_slots(log_path: &Path, slot: &[u8]) -> Result<(), WriterError> {
     for (path, create) in initial_slots_pending(log_path, slot)? {
         let mut file = if create {
@@ -3705,13 +3439,12 @@ fn write_initial_slots(log_path: &Path, slot: &[u8]) -> Result<(), WriterError> 
     Ok(())
 }
 
-/// Classifies both slots against the initial image without writing: each
-/// missing slot, with `true`, and each prefix of the image, with `false`.
+/// The slots that still need the initial image `slot`, each with whether its
+/// file must be created.
 ///
 /// # Errors
 ///
-/// [`WriterError::OutboxEvidenceUnusable`] with `evidence image without
-/// owner` for any other content.
+/// [`WriterError::OutboxEvidenceUnusable`] for a slot with other content.
 fn initial_slots_pending(
     log_path: &Path,
     slot: &[u8],
@@ -3727,7 +3460,8 @@ fn initial_slots_pending(
     Ok(pending)
 }
 
-/// One selected image and its owner, loaded under the carrier.
+/// A selected image with its owner. `index` is its slot, and `recommit` says that
+/// the owner does not commit it yet.
 pub(super) struct LoadedEvidence {
     owner: OutboxOwnerState,
     image: EvidenceImage,
@@ -3736,8 +3470,8 @@ pub(super) struct LoadedEvidence {
     recommit: bool,
 }
 
-/// Loads the owner of `carrier_generation` and both slots, and selects,
-/// outside any binding.
+/// Reads the owner state and selects its evidence. An incomplete binding is
+/// refused.
 fn load_owner_evidence(
     log_path: &Path,
     store: &dyn TipAnchorStore,
@@ -3753,7 +3487,14 @@ fn load_owner_evidence(
     select_owner_evidence(log_path, store, owner, key, fenced)
 }
 
-/// Reads both slots and selects the evidence `owner` commits.
+/// Selects the evidence that `owner` commits.
+///
+/// `fenced` is set only while the fence of a key change stands. The committed
+/// image can then still carry the tag of the old key, so its head in the keyring
+/// is accepted as proof. A newer image must directly follow the committed one.
+///
+/// Slots without an owner that commits them are refused: a deleted keyring entry
+/// must not read as "no evidence".
 fn select_owner_evidence(
     log_path: &Path,
     store: &dyn TipAnchorStore,
@@ -3824,8 +3565,8 @@ fn select_owner_evidence(
     }))
 }
 
-/// Syncs a complete candidate before its owner store. Refuses a slot that is
-/// not a regular file.
+/// Syncs an existing slot before the owner commits it, since the run that wrote
+/// it may have stopped before its own sync.
 fn sync_evidence_slot(path: &Path) -> Result<(), WriterError> {
     let file = open_regular_file_io(path, FileAccess::ReadWrite)?;
     sync_file(&file, path)?;
@@ -3833,7 +3574,10 @@ fn sync_evidence_slot(path: &Path) -> Result<(), WriterError> {
     Ok(())
 }
 
-/// Writes only the inactive slot, including its file and directory syncs.
+/// Overwrites the slot at `path` and syncs it.
+///
+/// The slot must not be the only one that holds the committed image, because a
+/// crash leaves it partly written.
 fn write_evidence_slot(path: &Path, bytes: &[u8]) -> Result<(), WriterError> {
     #[cfg(any(test, feature = "test-helpers"))]
     test_seam::check_sync(path, test_seam::SyncStep::Create)?;
@@ -3851,7 +3595,6 @@ fn write_evidence_slot(path: &Path, bytes: &[u8]) -> Result<(), WriterError> {
     Ok(())
 }
 
-/// Checked before a successor write and before a mutation's recommit.
 fn next_evidence_generation(image: &EvidenceImage) -> Result<u64, WriterError> {
     image
         .generation
@@ -3859,7 +3602,10 @@ fn next_evidence_generation(image: &EvidenceImage) -> Result<u64, WriterError> {
         .ok_or_else(|| evidence_unusable("evidence-generation overflow"))
 }
 
-/// Recommits a synced image before returning facts or transforming records.
+/// Commits the owner to the loaded image when it does not commit it yet.
+///
+/// `check` runs before the store and again at the end. No fact may be returned
+/// from the image before this.
 fn commit_owner_evidence(
     loaded: &mut LoadedEvidence,
     log_path: &Path,
@@ -3884,7 +3630,7 @@ fn commit_owner_evidence(
 }
 
 impl OutboxBatch {
-    /// Loads and commits the selected image before a mutation.
+    /// Loads the evidence and commits a newer image, ready for a change.
     fn evidence_for_change(
         &self,
         log_path: &Path,
@@ -3907,7 +3653,14 @@ impl OutboxBatch {
         Ok(Some(loaded))
     }
 
-    /// The shared successor transaction for records, floor, and owner fields.
+    /// Applies `transform` to the evidence and the owner state, and commits both.
+    ///
+    /// The new image is synced to the other slot before the owner commits it. A
+    /// crash in between leaves the old image committed and the new one to be
+    /// recovered. When `transform` fails, none of its changes is committed. A newer
+    /// image that an interrupted change left can have been committed before it.
+    ///
+    /// `fenced` is for the re-signing of a key change alone.
     pub(super) fn commit_evidence_change(
         &self,
         log_path: &Path,
@@ -3955,7 +3708,12 @@ impl OutboxBatch {
         Ok(loaded)
     }
 
-    /// Publishes the fence, then preserves the selected image in both slots.
+    /// Fences an empty queue before the audit key changes.
+    ///
+    /// When evidence exists, both slots then hold the committed image, so either
+    /// survives a crash while the other is signed under the new key.
+    ///
+    /// The caller must not store the new key before this returned `Ok`.
     pub(super) fn fence_key_change(
         self,
         log_path: &Path,
@@ -3987,7 +3745,11 @@ impl OutboxBatch {
         Ok(())
     }
 
-    /// Repairs evidence only while the exact owned fence protects the queue.
+    /// Signs the evidence under `key` when the fence of a key change stands, and
+    /// returns the owner state.
+    ///
+    /// Without the fence nothing changes. With `required`, committed evidence is
+    /// then refused, because the caller is about to publish under the new key.
     pub(super) fn recover_evidence_fence(
         &self,
         log_path: &Path,
@@ -4021,7 +3783,7 @@ impl OutboxBatch {
         if consent_evidence::read_slot(&paths[other])?.as_deref() != Some(loaded.bytes.as_slice()) {
             write_evidence_slot(&paths[other], &loaded.bytes)?;
         } else {
-            // Equal bytes can follow an interrupted sync, so both files sync.
+            // The run that wrote equal bytes may have stopped before its sync.
             sync_evidence_slot(&paths[other])?;
         }
         sync_evidence_slot(&paths[loaded.index])?;
@@ -4040,19 +3802,17 @@ impl OutboxBatch {
     }
 }
 
-/// The consent evidence the owner of `batch.generation` commits, read
-/// under the active outbox carrier the caller holds.
+/// Reads the evidence of `batch`, or `None` when none was initialized.
 ///
-/// `Ok(None)` means no owner commits evidence and neither slot exists. A
-/// newer authenticated image is recommitted before it is returned.
+/// A newer image is committed before it is returned.
 ///
 /// # Errors
 ///
 /// - [`WriterError::CarrierRecoveryRequired`] while a binding is incomplete.
-/// - [`WriterError::OutboxEvidenceUnusable`] with its static reason.
-/// - [`WriterError::KeyedLogNeedsKey`] for a v2 owner without the key.
-/// - [`WriterError::TipAnchorStore`] and [`WriterError::Io`] for the store
-///   and the files.
+/// - [`WriterError::OutboxEvidenceUnusable`] for unusable evidence.
+/// - [`WriterError::KeyedLogNeedsKey`] for committed evidence without the key.
+/// - [`WriterError::TipAnchorStore`] and [`WriterError::Io`] for the store and
+///   the files.
 pub(super) fn read_owner_evidence(
     log_path: &Path,
     store: &dyn TipAnchorStore,
@@ -4069,8 +3829,7 @@ pub(super) fn read_owner_evidence(
     Ok(Some(loaded.image.into()))
 }
 
-/// [`read_owner_evidence`] under the outbox carrier this call acquires.
-/// Every load follows the acquisition.
+/// [`read_owner_evidence`] under an outbox lock taken here.
 ///
 /// # Errors
 ///
@@ -4091,13 +3850,23 @@ pub(super) fn locked_owner_evidence(
     Ok(Some(loaded.image.into()))
 }
 
-/// Drains consent rows, then requires exact Delivered membership in the committed image.
-/// Callers hold their writer mutex across this call. A missing reference requires
-/// authenticated direct or ended provenance and still requires an evidence owner.
+/// Requires that the consent row of an approval reached the log, and returns the
+/// time floor of the evidence.
+///
+/// It drains the outbox first and then looks for the Delivered record of
+/// `reference`. The caller must use the approval only after `Ok`, and must
+/// decide its expiry at the later of the wall clock and the returned floor.
+///
+/// The caller holds the mutex of `writer` across the call.
+///
+/// `None` for `reference` skips that lookup. The caller may pass it only when it
+/// has authenticated that the consent row was written directly to the log or
+/// that the approval ended.
 ///
 /// # Errors
-/// Returns the drain or evidence refusal unchanged through `audit_writer_refusal`.
-/// A membership miss returns `approval.consent_undelivered` with the supplied coordinates.
+///
+/// `approval.consent_undelivered` when no Delivered record matches, and the
+/// refusals of the drain and of the evidence, a missing owner included.
 pub fn require_consent_delivered(
     writer: &mut super::AuditWriter,
     identity: &[u8; 32],
@@ -4123,30 +3892,27 @@ pub fn require_consent_delivered(
     Ok(evidence.time_floor_ms())
 }
 
-/// Appends `suffix` to `path` losslessly on its underlying `OsString`.
+/// Appends `suffix` to `path`, also for a path that is not UTF-8.
 pub(super) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
 }
 
-/// Returns `<outbox>.next`, the replacement a publication writes.
 fn replacement_path(outbox: &Path) -> PathBuf {
     append_path_suffix(outbox, ".next")
 }
 
-/// Creates or opens `path` for writing, truncated, with mode `0600` on Unix.
+/// Opens `path` for writing, empty and with mode `0600` on Unix.
 ///
-/// An existing entry is opened without following a link or waiting on a FIFO,
-/// and is emptied only once the open handle proves to be a regular file. The
-/// creation mode does not apply to an existing file, so the mode is also set on
-/// the open file before the caller can write to it.
+/// An existing entry is opened without following a link or waiting, and is
+/// emptied only once it proves to be a regular file. The mode is set again on
+/// the open file, because an existing file keeps the mode it had.
 ///
 /// # Errors
 ///
-/// Returns an error if the entry at `path` is not a regular file, with nothing
-/// changed, or if the file cannot be opened or truncated, or its mode cannot be
-/// set.
+/// An entry that is not a regular file is refused unchanged. Otherwise the error
+/// of opening or emptying the file or of setting its mode.
 pub fn create_truncated_0600(path: &Path) -> io::Result<File> {
     let file = match create_new_0600(path) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -4165,11 +3931,8 @@ pub fn create_truncated_0600(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// The class of a parse failure, from a closed set that carries none of the
-/// parsed input.
-///
-/// The parser's own message can quote the line, for example an unknown
-/// variant's name or a whole string placed in a typed field.
+/// The class of a parse failure as fixed text. The parser's own message can quote
+/// the line, so it is never reported.
 fn parse_failure_class(e: &serde_json::Error) -> &'static str {
     match e.classify() {
         serde_json::error::Category::Data => "JSON that is not an audit entry",
@@ -4178,7 +3941,7 @@ fn parse_failure_class(e: &serde_json::Error) -> &'static str {
     }
 }
 
-/// Complete lines and the size of the torn final segment of an outbox.
+/// The complete lines of an outbox and the size of a final part without a newline.
 struct ParsedLines<'a> {
     lines: Vec<&'a [u8]>,
     torn_bytes: usize,
@@ -4204,38 +3967,30 @@ fn parse_lines(bytes: &[u8]) -> ParsedLines<'_> {
     }
 }
 
-/// Informational outbox counts and parse warnings, read separately from the
-/// locked commitment check.
+/// Counts of an outbox read without its lock, for information only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OutboxInspection {
-    /// Number of complete lines excluding a correctly laid-out first generation header.
+    /// Complete lines, without a well-formed generation line at the start.
     pub pending: usize,
-    /// Size of a final segment with no terminating newline, or zero.
+    /// Size of a final part without a newline.
     pub torn_bytes: usize,
-    /// One-based numbers of complete lines that fail entry deserialization
-    /// or tagged layout and canonical-body checks.
+    /// One-based numbers of the lines that do not parse.
     pub unparseable_lines: Vec<usize>,
 }
 
-/// Inspects the outbox of the log at `log_path` without taking its lock.
+/// Counts the rows of the outbox without taking its lock.
 ///
-/// Tagged rows receive layout and canonical-body checks only. Inspection never
-/// authenticates tags or checks coordinates, row kinds, or the commitment.
-/// Untagged rows receive only the entry deserialization check.
-/// A valid first generation header is excluded from pending rows without authentication.
-///
-/// A missing outbox reports nothing pending. The result describes the file
-/// as read and may already be stale when it returns: a drain or an append in
-/// another process can run concurrently.
+/// It authenticates nothing and does not compare the commitment, so no decision
+/// may rest on it: [`check_outbox_commitment`] does that. The counts can be stale
+/// when it returns. A missing outbox reports zero rows.
 ///
 /// # Errors
 ///
-/// [`io::Error`] of kind [`io::ErrorKind::InvalidInput`] when `log_path` has
-/// no UTF-8 file name, of kind [`io::ErrorKind::InvalidData`] around the
-/// [`WriterError::OutboxUnusable`] of an outbox that is not a regular file or
-/// is larger than any queue the wallet writes, or an I/O error when the outbox
-/// exists and cannot be read.
+/// An [`io::Error`] of kind [`io::ErrorKind::InvalidInput`] when `log_path` has
+/// no UTF-8 file name, or of kind [`io::ErrorKind::InvalidData`] when the file
+/// is no regular file or is over the read limit. Otherwise the error of reading
+/// the file.
 pub fn inspect_outbox(log_path: &Path) -> io::Result<OutboxInspection> {
     utf8_log_file_name(log_path)
         .map_err(|detail| io::Error::new(io::ErrorKind::InvalidInput, detail))?;

@@ -1,4 +1,8 @@
-//! Host-local ownership of profile keyring coordinates.
+//! Checks that no two profiles of this host share a keyring entry.
+//!
+//! A shared entry would let one profile sign with, replace or delete the key of
+//! another. The checks read profile files only, never the keyring or an
+//! endpoint.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -21,12 +25,13 @@ use super::schema::{
     signer_identity_entry_ref,
 };
 
-/// A bounded, path-redacted keyring coordinate carried by a finding.
+/// A keyring coordinate for a message, shortened and redacted under the conditions
+/// of [`redact_path_in_message`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Coordinate {
-    /// Rendered service part.
+    /// The service, for display.
     pub service: String,
-    /// Rendered account part.
+    /// The account, for display.
     pub account: String,
 }
 
@@ -45,81 +50,87 @@ impl fmt::Display for Coordinate {
     }
 }
 
-/// Recovery chosen by canonical ownership of the shared coordinate.
+/// Which profile file the operator must correct for a shared entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SharedRecovery {
-    /// The selected profile overrides into another profile's space.
+    /// The selected profile names an entry that is not its own default.
     GiveThisProfileItsOwnEntry,
-    /// The sibling claims the selected profile's own entry.
+    /// The entry is the default of the selected profile, so the sibling is wrong.
     CorrectTheSiblingFile,
 }
 
-/// One failure of profile keyring ownership.
+/// A way in which a profile breaks the ownership of keyring entries.
 ///
-/// A finding names the fields, the sibling profile and the derived default it
-/// compares against, and never a coordinate read from a profile file: the
-/// coordinate is the configuration the finding refuses.
+/// A finding never shows a coordinate read from a profile file, because that
+/// value is the refused input. It names fields, profiles and default entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyScopeKind {
-    /// An overlay derives a service outside the selected profile's scope.
+    /// An overlay, not the profile file, sets a reference to a service that is
+    /// not the default of the profile.
     OutOfScope {
-        /// Profile reference field.
+        /// The reference field.
         field: &'static str,
-        /// Rendered canonical service.
+        /// The default service.
         expected_service: String,
     },
-    /// The owner reader always uses the canonical account.
+    /// The owner reference names an account other than `default`. A reader of
+    /// the default owner entry would then see another key.
     OwnerAccountOverride,
-    /// The window-state key of a profile with mainnet protections is not the
-    /// profile's default entry. The policy pin and the enablement nonce derive
-    /// from this coordinate, so another entry selects another pin and nonce.
+    /// A profile with mainnet protections names another window-state key than
+    /// its default entry.
+    ///
+    /// The policy pin and the enablement nonce lie beside that key. Another entry
+    /// would replace both and so drop the pinned policy.
     WindowStateKeyOverride {
-        /// Rendered default entry for the profile name.
+        /// The default entry of the profile.
         expected: Coordinate,
     },
-    /// A profile role names an installation-wide entry: a coordinate under
-    /// the toolset pin key's service. A key operation on that role (a
-    /// `rotate-*-key`, a reset) would replace the installation's pin key.
+    /// A profile field names an entry under the service of the toolset pin key.
+    ///
+    /// A rotation or reset of that field would replace the pin key of the
+    /// installation.
     InstallationEntry {
-        /// Profile role.
+        /// The entry of the profile.
         field: &'static str,
     },
-    /// Two roles within the profile share an entry.
+    /// Two fields of the profile name one entry.
     SelfCollision {
-        /// First role in enumeration order.
+        /// The first field.
         field: &'static str,
-        /// Second role in enumeration order.
+        /// The second field.
         other_field: &'static str,
     },
-    /// A sibling names a coordinate the selected profile uses.
+    /// A sibling names an entry that the selected profile uses.
     SharedWithSibling {
-        /// Selected profile role.
+        /// The entry of the selected profile.
         field: &'static str,
-        /// Bounded sibling name.
+        /// The sibling, shortened for display.
         sibling: String,
-        /// Rendered sibling role.
+        /// The entry of the sibling.
         sibling_field: String,
-        /// Which file needs correction.
+        /// Which file the operator must correct.
         recovery: SharedRecovery,
     },
-    /// The signer is also enrolled in a sibling profile with mainnet protections.
+    /// A sibling on mainnet or with mainnet-equivalent protections names the same
+    /// signer address. Only the message-signing checks report it.
     MainnetSignerIdentity {
-        /// Bounded sibling name.
+        /// The sibling, shortened for display.
         sibling: String,
     },
-    /// A sibling cannot be compared.
+    /// A sibling file cannot be read, so it is not compared.
     SiblingUnreadable {
-        /// Bounded sibling name; absent when the name does not lead to a file.
+        /// The sibling, shortened for display. Absent when the name does not lead
+        /// to a file.
         sibling: Option<String>,
     },
-    /// The selected document exists but cannot be read again.
+    /// The file of the selected profile cannot be read, or its name is invalid.
     SelectedDocumentUnreadable,
     /// The profiles directory, or one of its entries, cannot be read.
     ProfilesDirUnreadable,
 }
 
 impl KeyScopeKind {
-    /// Stable snake-case diagnostic kind.
+    /// Returns the stable value for logs and for [`KeyScopeConflict::kind`].
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
         match self {
@@ -137,10 +148,10 @@ impl KeyScopeKind {
     }
 }
 
-/// One key-scope finding of the selected profile.
+/// A finding about the selected profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyScopeFinding {
-    /// Ownership failure, carrying the rendered parts its text names.
+    /// What is wrong, with the parts that [`Self::message`] shows.
     pub kind: KeyScopeKind,
     resolved_profile: bool,
 }
@@ -158,7 +169,10 @@ impl KeyScopeFinding {
         }
     }
 
-    /// Renders the finding with the selected profile's name.
+    /// Returns the text for the operator.
+    ///
+    /// It shows `name` only when a profile file has it. Otherwise the name is
+    /// unchecked input.
     #[must_use]
     pub fn message(&self, name: &str) -> String {
         let name = if self.resolved_profile {
@@ -234,7 +248,6 @@ impl KeyScopeFinding {
     }
 }
 
-// The wallet bounds each rendered diagnostic coordinate to 128 characters.
 const MAX_RENDERED_PART_CHARS: usize = 128;
 
 fn render_part(s: &str) -> String {
@@ -282,8 +295,8 @@ const ROLES: [ProviderRole; 3] = [
     ProviderRole::Oracle,
 ];
 
-// Positions in `WALLET_KEY_REFERENCE_FIELDS`, which orders the first eight
-// enumeration entries; a test pins each name.
+// Positions in `WALLET_KEY_REFERENCE_FIELDS`. `effective_coordinates` returns
+// these eight entries first and in the same order.
 pub(super) const SIGNER_FIELD: usize = 0;
 pub(super) const AUDIT_FIELD: usize = 2;
 pub(super) const OWNER_FIELD: usize = 3;
@@ -291,7 +304,6 @@ const ATTESTATION_FIELD: usize = 4;
 const POOL_FIELD: usize = 6;
 pub(super) const WINDOW_FIELD: usize = 7;
 
-// Labels of the entries the enumeration adds to the eight reference fields.
 const POOL_DEFAULT: &str = "pool_master_key_id (default)";
 const OWNER_CANONICAL: &str = "policy_owner_key_id (canonical)";
 const WINDOW_GENERATION: &str = "policy_window_state_key_id (generation)";
@@ -317,9 +329,9 @@ fn read_document(path: &Path) -> Result<Option<ExplicitFields>, ()> {
 }
 
 pub(super) fn parse_document(fields: &toml::Table) -> Result<ExplicitFields, ()> {
-    // An unparsed `chain_id` or invalid `protections` leaves coordinates
-    // comparable under ordinary scope; message signing treats invalid
-    // protections as unreadable.
+    // A wrong `chain_id` or `protections` does not refuse here, because the
+    // coordinates can still be compared. Message signing refuses such a
+    // `protections` value itself.
     let protections = match fields.get("protections") {
         None => ProtectionDeclaration::Absent,
         Some(value) => match value.clone().try_into::<ProtectionSetting>() {
@@ -443,13 +455,11 @@ pub(super) fn effective_coordinates(
     entries
 }
 
-/// Whether two coordinates name one keyring entry.
+/// Some stores join account and service with a dot and ignore case, so two
+/// different coordinates can name one entry.
 ///
-/// Besides equality and the joined, case-folded alias of the two coordinates,
-/// a generation commitment `<outbox account>-g<G>` belongs to its outbox
-/// entry: a candidate whose joined alias starts with the outbox account and
-/// `-g` and ends with the outbox service is the same entry, in either
-/// argument order and however the candidate splits account and service.
+/// An outbox account also owns each `<account>-g<G>` entry of its generations.
+/// The generation is not known here, so each such alias counts as the outbox.
 fn same_entry(a: &KeyringEntryRef, b: &KeyringEntryRef) -> bool {
     let generation_alias = |base: &KeyringEntryRef, candidate: &KeyringEntryRef| {
         let account = base.account.to_ascii_lowercase();
@@ -468,6 +478,8 @@ fn same_entry(a: &KeyringEntryRef, b: &KeyringEntryRef) -> bool {
         || generation_alias(b, a)
 }
 
+/// Two provider roles, also of different profiles, may share a credential. A
+/// provider role and a wallet key may not.
 fn provider(label: &str) -> bool {
     label.starts_with("providers.")
 }
@@ -492,8 +504,8 @@ fn owns_entry(profile: &Profile, name: &str, field: &str, entry: &KeyringEntryRe
         })
 }
 
-/// Whether two G-strkeys name one ed25519 key, ignoring surrounding whitespace
-/// and letter case; an account that does not parse names no key.
+/// Ignores case and outer whitespace, so that a changed spelling of the same
+/// address does not hide the shared key.
 fn same_ed25519_account(a: &str, b: &str) -> bool {
     let parse = |account: &str| {
         stellar_strkey::ed25519::PublicKey::from_string(&account.trim().to_ascii_uppercase())
@@ -508,7 +520,14 @@ fn finding(kind: KeyScopeKind) -> KeyScopeFinding {
     }
 }
 
-/// Computes key-scope findings without reading the keyring or contacting endpoints.
+/// Compares the entries of `profile` with each profile file in `dir`.
+///
+/// It also reports references that the profile must not have, shared or not. An
+/// unreadable file is a finding as well, because it could name any entry.
+///
+/// `profile` must be the one loaded under `name`, and its owner reference must
+/// hold `name`. The function reads the file of `name` itself and does not notice
+/// another profile.
 #[must_use]
 pub fn key_scope_findings_in_dir(
     profile: &Profile,
@@ -546,8 +565,8 @@ fn scope_findings_in_dir(
     if profile.policy_owner_key_id.account != "default" {
         findings.push(finding(KeyScopeKind::OwnerAccountOverride));
     }
-    // An explicit reference in the file does not exempt this field: the pin
-    // and the enablement nonce of a profile with mainnet protections stay at its default entry.
+    // A reference in the profile file does not permit the override here, unlike
+    // for the other fields below.
     let window_default = KeyringEntryRef::default_policy_window_state_key(name);
     if profile.protection_requirements().is_protected()
         && profile.policy_window_state_key_id != window_default
@@ -574,8 +593,8 @@ fn scope_findings_in_dir(
         }
     }
     let selected = effective_coordinates(name, document.as_ref(), Some(profile));
-    // Every keyring store compares services without regard to case, and the
-    // joined `account.service` alias of the pin key splits only one way.
+    // Keyring stores can ignore the case of a service, so an exact comparison
+    // would miss another spelling.
     for (field, entry) in &selected {
         if entry.service.eq_ignore_ascii_case(TOOLSET_PIN_KEY_SERVICE) {
             findings.push(finding(KeyScopeKind::InstallationEntry { field }));
@@ -628,8 +647,9 @@ fn scope_findings_in_dir(
             }));
         }
         let others = effective_coordinates(&sibling, Some(&sibling_doc), None);
-        // One finding per coordinate and sibling: an explicit owner reference
-        // equal to the canonical owner entry is one entry, listed twice.
+        // The default owner entry is listed beside the reference, because a
+        // loader that knows only the profile name reads the default one. Both
+        // are often one entry, which must give one finding.
         let mut reported: Vec<&KeyringEntryRef> = Vec::new();
         for (field, entry) in &selected {
             for (sibling_field, other) in &others {
@@ -668,7 +688,7 @@ fn scope_findings_in_dir(
     findings
 }
 
-/// Computes findings in the current data root's profiles directory.
+/// Runs [`key_scope_findings_in_dir`] on the default profile directory.
 #[must_use]
 pub fn key_scope_findings(profile: &Profile, name: &str) -> Vec<KeyScopeFinding> {
     match default_profile_dir() {
@@ -678,11 +698,11 @@ pub fn key_scope_findings(profile: &Profile, name: &str) -> Vec<KeyScopeFinding>
 }
 
 impl KeyScopeFinding {
-    /// Whether this finding leaves the owner scope of the selected profile's
-    /// consent evidence unproven: a sibling names one of its four audit scope
-    /// coordinates, or a profile file or the profiles directory cannot be read.
-    /// A sibling sharing only the audit key under another log path has its own
-    /// scope and does not count.
+    /// Returns `true` when consent evidence could belong to another profile.
+    ///
+    /// That holds when a sibling names one of the four audit companion entries,
+    /// or when a file or the directory cannot be read. A sibling that shares only
+    /// the audit key has another log path and so its own companions.
     #[must_use]
     pub fn blocks_evidence_scope(&self) -> bool {
         match &self.kind {
@@ -697,15 +717,15 @@ impl KeyScopeFinding {
     }
 }
 
-/// A refusal caused by conflicting or unverifiable host-local key scope.
+/// The finding that refuses a profile, ready for an error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{detail}")]
 pub struct KeyScopeConflict {
-    /// Resolved profile name, or empty when the requested name has no file.
+    /// The profile name, or empty when no profile file has it.
     pub profile: String,
-    /// Snake-case kind of the refusing finding.
+    /// The [`KeyScopeKind::as_str`] of the finding.
     pub kind: &'static str,
-    /// Bounded, path-redacted finding text.
+    /// The [`KeyScopeFinding::message`] of the finding.
     pub detail: String,
 }
 
@@ -719,18 +739,16 @@ impl From<KeyScopeConflict> for ValidationError {
     }
 }
 
-/// Refuses conflicts on profiles with mainnet protections and warns on standard testnet.
+/// Refuses a protected profile that breaks the ownership of keyring entries.
 ///
-/// Unreadable siblings warn and are skipped. On a profile with mainnet
-/// protections any other finding refuses: the first is returned, and each later
-/// one is logged at `warn` on target `profile.key_scope`, so one run shows
-/// every conflict.
+/// A standard testnet profile only gets a warning in the log. An unreadable
+/// sibling also only warns, so one damaged file does not stop every profile.
+/// Findings after the first are logged, so one run shows each conflict.
 ///
 /// # Errors
 ///
-/// Returns the first finding other than an unreadable sibling for a profile
-/// with mainnet protections; it converts into
-/// [`ValidationError::ProfileKeyScopeConflict`].
+/// Returns the first finding other than an unreadable sibling, for a profile
+/// with mainnet protections.
 pub fn enforce_key_scope(profile: &Profile, name: &str) -> Result<(), KeyScopeConflict> {
     let findings = key_scope_findings(profile, name);
     let mut refusal = None;
@@ -750,17 +768,20 @@ pub fn enforce_key_scope(profile: &Profile, name: &str) -> Result<(), KeyScopeCo
     refusal.map_or(Ok(()), Err)
 }
 
-/// Refuses unsafe message-signing identities on every chain before key access.
+/// Refuses message signing with a key that another profile owns.
 ///
-/// The comparison covers sibling documents in the selected data root. Key loading
-/// verifies that the derived public key equals `mcp_signer_default.account`, so
-/// comparing those accounts identifies the key that message signing uses.
+/// A message signature names no chain. A testnet profile could otherwise sign
+/// for the mainnet account that uses the same key. The check therefore holds
+/// for each profile, and an unreadable sibling refuses too.
+///
+/// Call it before the key is read. It compares the addresses in the profile
+/// files, so the signer load must check that the derived key equals
+/// `mcp_signer_default.account`.
 ///
 /// # Errors
 ///
-/// Returns [`KeyScopeConflict`] for a signer-scope conflict, a protected
-/// sibling identity, or an unreadable profile or directory; it converts into
-/// [`ValidationError::ProfileKeyScopeConflict`].
+/// Returns the first finding about the signer entry or its identity record, a
+/// protected sibling with the same signer, or an unreadable file or directory.
 pub fn enforce_message_signing_scope(
     profile: &Profile,
     name: &str,
@@ -773,13 +794,11 @@ pub fn enforce_message_signing_scope(
     enforce_message_signing_scope_in_dir(&dir, profile, name)
 }
 
-/// Checks message-signing scope against an explicit profiles directory.
-///
-/// See [`enforce_message_signing_scope`] for the key-loading identity guarantee.
+/// Runs [`enforce_message_signing_scope`] on an explicit profile directory.
 ///
 /// # Errors
 ///
-/// Returns a signer conflict or an unreadable profile or directory on every chain.
+/// As for [`enforce_message_signing_scope`].
 pub fn enforce_message_signing_scope_in_dir(
     profiles_dir: &Path,
     profile: &Profile,

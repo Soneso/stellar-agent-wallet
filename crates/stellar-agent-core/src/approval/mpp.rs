@@ -1,22 +1,24 @@
-//! Binding between the displayed terms of an MPP charge approval and the
+//! What binds the displayed terms of an MPP charge approval to the
 //! authorization it commits.
 //!
 //! The authorization fingerprint is the source of the MPP store's
-//! `authorization_id` and of the approval binding, so its bytes are fixed.
-//! Reuse and replay of a challenge key on its challenge identity, which the
-//! store derives separately. The fingerprint uses the tag
-//! `stellar-agent-mpp-authorization:v1\0`, then the profile, the SHA-256 of
-//! the network passphrase, the payer, the request-context digest, the
-//! challenge digest, the scheme constants `stellar`, `charge` and
-//! `sponsored_pull`, the amount, the currency, the recipient and the effective
-//! challenge expiry, each prefixed with its big-endian `u64` byte length.
+//! `authorization_id` and part of the approval subject, so its bytes are fixed.
+//! Challenge reuse is checked through a separate identity in the MPP store.
 //!
-//! A pending MPP entry stores its displayed terms beside the three digests, so
-//! [`verify_mpp_entry_terms`] can recompute the fingerprint from what a surface
-//! shows. The network is checked through the passphrase hash. Transport,
-//! authority and target enter the fingerprint only through the context
-//! digest, so the MPP commit compares them with the authenticated record's
-//! request context before it accepts the attestation.
+//! The fingerprint is SHA-256 of the tag `stellar-agent-mpp-authorization:v1\0`
+//! and these values, each prefixed with its big-endian `u64` byte length:
+//!
+//! - the profile, the SHA-256 of the network passphrase, and the payer
+//! - the request-context digest and the challenge digest
+//! - the constants `stellar`, `charge` and `sponsored_pull`
+//! - the amount, the currency and the recipient
+//! - the effective challenge expiry, a big-endian `i64` in Unix seconds
+//!
+//! A pending entry stores three of these digests beside its displayed terms, so
+//! [`verify_mpp_entry_terms`] can recompute the fingerprint. Transport,
+//! authority and target enter it only through the context digest. The simulated
+//! fee does not enter it. The MPP commit compares those four with the prepared
+//! charge before it accepts the attestation.
 
 use std::str::FromStr as _;
 
@@ -28,31 +30,29 @@ use super::store::ApprovalKind;
 use crate::error::WalletError;
 use crate::profile::caip2::Caip2;
 
-/// Domain tag of the authorization fingerprint.
 const FINGERPRINT_TAG: &[u8] = b"stellar-agent-mpp-authorization:v1\0";
 
-/// The digests a pending MPP entry stores so that its displayed terms can be
-/// checked against its authorization fingerprint.
-///
-/// The digests reveal no request parameters.
+/// The digests that let [`verify_mpp_entry_terms`] check the displayed terms of
+/// a pending charge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MppAuthorizationContext {
-    /// Digest of the normalized request context.
+    /// Digest of the normalized request context: transport, authority and
+    /// target.
     pub context_digest: [u8; 32],
     /// SHA-256 of the network passphrase.
     pub network_passphrase_hash: [u8; 32],
-    /// Digest of the exact selected challenge.
+    /// Digest of the selected challenge.
     pub challenge_digest: [u8; 32],
 }
 
-/// The charge terms the authorization fingerprint covers directly.
+/// The displayed charge terms that enter the fingerprint directly.
 #[derive(Debug, Clone, Copy)]
 pub struct MppChargeTerms<'a> {
     /// Wallet profile.
     pub profile: &'a str,
     /// Payer account.
     pub payer: &'a str,
-    /// Canonical decimal token amount.
+    /// Token amount as canonical decimal text.
     pub amount: &'a str,
     /// Token contract.
     pub currency: &'a str,
@@ -62,11 +62,8 @@ pub struct MppChargeTerms<'a> {
     pub effective_expires_at_unix: i64,
 }
 
-/// Computes the authorization fingerprint of `terms` under `context`.
-///
-/// The MPP store keys authorization records by this value, and pending
-/// approvals are checked against it; the byte layout is the one the module
-/// documentation states.
+/// Computes the fingerprint of `terms` under `context` in the layout of this
+/// module.
 #[must_use]
 pub fn authorization_fingerprint(
     terms: &MppChargeTerms<'_>,
@@ -94,20 +91,16 @@ pub fn authorization_fingerprint(
     hash.finalize().into()
 }
 
-/// Checks that the terms an MPP charge entry displays are the terms its
-/// authorization fingerprint covers.
+/// Checks that a charge entry displays the terms its fingerprint covers.
 ///
-/// The entry's chain id must name a known network whose passphrase hashes to
-/// the stored passphrase hash, and the fingerprint recomputed from the
-/// displayed profile, payer, amount, currency, recipient and expiry with the
-/// stored digests must equal the stored fingerprint. Entries of other kinds
-/// pass unchecked.
+/// An edited profile, network, payer, amount, currency, recipient or expiry
+/// refuses. Transport, authority, target and simulated fee are not checked: see
+/// the module documentation. Entries of other kinds pass.
 ///
 /// # Errors
 ///
-/// Returns `approval.entry_inconsistent` when the entry holds no binding
-/// digests, when its chain id and passphrase hash disagree, or when a
-/// displayed term differs from the fingerprinted one.
+/// Returns `approval.entry_inconsistent` when the entry holds no digests, names
+/// another network, or displays a term that differs from the fingerprinted one.
 pub fn verify_mpp_entry_terms(kind: &ApprovalKind) -> Result<(), WalletError> {
     let ApprovalKind::MppChargeSimulated {
         authorization_fingerprint: stored,
@@ -156,8 +149,8 @@ pub fn verify_mpp_entry_terms(kind: &ApprovalKind) -> Result<(), WalletError> {
     Ok(())
 }
 
-/// Binds operator consent to both the authorization fingerprint and the
-/// prepared transaction artifact.
+/// The approval subject of a charge. It binds the consent to the authorization
+/// and to the prepared charge.
 #[must_use]
 pub fn approval_subject(fingerprint: &[u8; 32], artifact: &[u8; 32]) -> [u8; 32] {
     let mut hash = Sha256::new();

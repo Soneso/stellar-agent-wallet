@@ -1,68 +1,26 @@
-//! Rotation constants and helpers for the audit log.
+//! Retention policy, prune marker and root re-signing of the audit log.
 //!
-//! Centralises the rotation policy constants used by [`super::writer::AuditWriter`]
-//! and re-exported for external consumers.
+//! [`AuditWriter`](super::writer::AuditWriter) alone decides when to rotate and
+//! what to prune.
 //!
-//! # Rotation policy
+//! # Cross-file bridge
 //!
-//! - **Threshold:** [`ROTATION_THRESHOLD_BYTES`], 10 MiB.  When the active
-//!   log file reaches or exceeds this size, [`super::writer::AuditWriter`]
-//!   writes an `AuditRotationHandoff` entry, renames the active file to an
-//!   archive with a compact timestamp suffix, and opens a fresh active file.
-//! - **Retention:** [`MAX_ROTATED_FILES`], 10 archived copies. Each excess
-//!   archive is deleted with its `.root_hmac` sidecar after a durable
-//!   `<log>.pruned` marker records the successor's chain seed. The marker
-//!   retains the outgoing file's seed so an interrupted deletion still verifies.
-//!   The prune runs after the new active file exists and never fails the
-//!   rotation. It deletes only archives of one fully validated chain that
-//!   ends at the archive just rotated: every archive is a regular file within
-//!   the read budget, every entry chains from the one before it, the oldest
-//!   archive chains from the seed the marker records for it or, with no
-//!   marker, from the zero seed, each later archive chains from its
-//!   predecessor's handoff, under a keyed writer every
-//!   archive's first entry carries a chain-root tag that verifies under its
-//!   key, and the just-rotated archive matches the boundaries the writer holds
-//!   in memory. A planted, edited, split, unreadable, or oversized file in
-//!   that range therefore stalls pruning until it is removed; a sibling that
-//!   sorts after the newest archive is outside the chain, never counted, and
-//!   never deleted. The prune trusts the proof it just made, and a concurrent
-//!   writer of the audit directory is outside its guarantee. The rotation
-//!   handoff is each archive's last entry: a retried rotation renames
-//!   under its pending handoff and appends no second one, and no rename
-//!   replaces an existing file. The prune also stops with a
-//!   warning and keeps the excess archives on a marker that does not parse,
-//!   does not authenticate, or names neither boundary, a failed marker write,
-//!   or a failed deletion. A sidecar that outlives its deleted archive is
-//!   logged, and the next keyed open removes it once the marker proves the
-//!   deletion.
-//!   Past `ROTATED_FILE_CHAIN_CAP` (21) rotated files, open and verify refuse
-//!   with `audit.too_many_rotated_files`.
-//!   A keyed writer authenticates the marker with HMAC-SHA256; an unkeyed
-//!   writer records a null tag. The marker counts pruned files.
-//!
-//! # Cross-file hash-chain bridge
-//!
-//! The last entry in the outgoing log is a
-//! `AuditRotationHandoff { next_file_name }` entry.  `next_file_name` holds
-//! the **archive filename** that the outgoing log was renamed to (e.g.
-//! `audit.jsonl.20260429T123456789`), NOT the name of the new active file.
-//! `audit verify` matches this field against the actual basename of the file
-//! it reads to detect substitution attacks.
-//!
-//! The new active file's first entry has `previous_entry_hash` = SHA-256 of
-//! that handoff entry's canonical body + its own `previous_entry_hash`.
+//! The last entry of an archive is an `AuditRotationHandoff`. Its
+//! `next_file_name` holds the name of the archive itself, not of the file that
+//! follows. `audit verify` compares it with the real name, so an archive put
+//! under another name is detected. The first entry of the next file names the
+//! chain hash of the handoff as its predecessor.
 
-/// Rotation threshold in bytes (10 MiB).
+/// The size in bytes at which the active file is due for rotation: 10 MiB.
 ///
-/// When the active audit log file reaches or exceeds this size, the writer
-/// rotates: writes a handoff entry, renames the file, and opens a new active
-/// log file.
+/// The writer compares the size before it appends a row, so a file can end past
+/// the threshold.
 pub const ROTATION_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
 
-/// Maximum number of rotated files to retain.
+/// The number of archives a rotation keeps.
 ///
-/// When the 11th rotation occurs, the oldest rotated file (and its
-/// `.root_hmac` sidecar) is deleted to keep the audit directory bounded.
+/// A prune that stops keeps the excess archives, so more can be present. Open
+/// and verify refuse with `audit.too_many_rotated_files` past 21 archives.
 pub const MAX_ROTATED_FILES: usize = 10;
 
 use std::fs::{self, OpenOptions};
@@ -84,17 +42,21 @@ use super::writer::{
 use crate::redact::describe_json_error;
 use crate::regular_file::FileAccess;
 
-/// Current schema version of the `<log>.pruned` retention marker.
+/// Schema version of the `<log>.pruned` marker. Readers refuse any other.
 pub(super) const PRUNE_MARKER_VERSION: u32 = 1;
 
-/// A retained boundary and the hash its first entry chains from.
+/// A file name and the hash that the first entry of that file chains from.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct PruneSeed {
     pub(super) file: String,
     pub(super) initial_prev_hash: String,
 }
 
-/// Fixed field order for the authenticated prune-marker payload.
+/// The signed part of the prune marker.
+///
+/// The field order is the signed byte layout: a reordered field invalidates
+/// every stored tag. `previous` names the archive whose removal the marker
+/// covers, so a crash before that removal leaves a history that still verifies.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct PruneMarkerData {
     pub(super) version: u32,
@@ -103,7 +65,9 @@ pub(super) struct PruneMarkerData {
     pub(super) pruned_files: u64,
 }
 
-/// The retention boundary, authenticated separately from each file's root.
+/// The `<log>.pruned` marker: where the retained history starts.
+///
+/// `tag` is null when an unkeyed writer wrote the marker.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct PruneMarker {
     #[serde(flatten)]
@@ -111,26 +75,22 @@ pub(super) struct PruneMarker {
     pub(super) tag: Option<String>,
 }
 
-/// A prune marker that names neither of its boundaries as the oldest retained
-/// file.
+/// The marker records no seed for the oldest retained file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MarkerNamesNoBoundary;
 
-/// The hash the oldest retained file `oldest`, a basename, chains from: the one
-/// rule the prune and `verify_log` both read the start of the retained history
-/// by, so the two never disagree on it.
+/// Returns the hash that the oldest retained file must chain from.
 ///
-/// Without a marker nothing was pruned, and the oldest file is the chain's
-/// root, which chains from the zero seed. With one, the oldest file is a
-/// boundary the marker records, and its recorded seed is the answer. A marker
-/// that records no seed for the oldest file describes boundaries other than
-/// the history present, so no start is chosen: the prune stops, verify fails,
-/// and the operator decides (docs/maintainers/audit-log-recovery.md section
-/// 11).
+/// The prune, `audit verify` and the reader all take the start of the history
+/// from here, so they agree on it. `oldest` is a file name without a directory.
+/// Without a marker the file must start from the zero seed, so a lost marker
+/// makes a pruned history refuse.
 ///
 /// # Errors
 ///
-/// [`MarkerNamesNoBoundary`] when `marker` names neither boundary as `oldest`.
+/// [`MarkerNamesNoBoundary`] when the marker names `oldest` as neither
+/// boundary. The marker then describes another history, so the caller must not
+/// choose a start: archives or the marker were changed outside the prune.
 pub(super) fn oldest_retained_seed<'marker>(
     marker: Option<&'marker PruneMarker>,
     oldest: &str,
@@ -142,8 +102,6 @@ pub(super) fn oldest_retained_seed<'marker>(
 }
 
 impl PruneMarker {
-    /// Returns the recorded seed of `file` when it is the marker's `oldest` or
-    /// `previous` boundary, and `None` for any other basename.
     fn seed_for(&self, file: &str) -> Option<&str> {
         std::iter::once(&self.data.oldest)
             .chain(self.data.previous.as_ref())
@@ -151,6 +109,10 @@ impl PruneMarker {
             .map(|seed| seed.initial_prev_hash.as_str())
     }
 
+    /// The bytes the tag covers.
+    ///
+    /// The audit key also signs chain roots. The label keeps the two apart,
+    /// because the canonical body of an entry starts with `{`.
     fn signing_bytes(&self) -> Vec<u8> {
         let mut bytes = b"stellar-agent-audit-prune:v1".to_vec();
         #[allow(
@@ -162,6 +124,10 @@ impl PruneMarker {
         bytes
     }
 
+    /// Whether the marker carries a tag that verifies under `key`.
+    ///
+    /// A null tag never does. A marker written by an unkeyed writer therefore
+    /// stops a keyed prune until `profile rotate-audit-key` signs it.
     pub(super) fn verify_tag(&self, key: &[u8; 32]) -> bool {
         let Some(tag) = &self.tag else {
             return false;
@@ -170,6 +136,11 @@ impl PruneMarker {
         verify_chain_root(key, &bytes, tag).is_ok()
     }
 
+    /// Signs the marker, or clears its tag without a key, and replaces the
+    /// file.
+    ///
+    /// The prune removes an archive only after this returned `Ok` for the marker
+    /// that covers the removal. See [`write_sidecar_atomic`] for the durability.
     pub(super) fn write(&mut self, log_path: &Path, key: Option<&[u8; 32]>) -> Result<(), String> {
         self.tag = key
             .map(|key| {
@@ -187,11 +158,16 @@ impl PruneMarker {
     }
 }
 
-/// Reads the optional marker; size, syntax, and version failures name the
-/// sidecar.
+/// Reads the `<log>.pruned` marker, or `None` when the file does not exist.
 ///
-/// The read stops past [`SIDECAR_READ_CAP`], and a longer file is refused as
-/// malformed before any of it is parsed.
+/// The tag is not checked here. A caller with the key must call
+/// [`PruneMarker::verify_tag`] before it trusts the recorded boundaries.
+///
+/// # Errors
+///
+/// [`VerifyError::ParseError`] naming the marker file when it is longer than
+/// [`SIDECAR_READ_CAP`], does not parse or has another version. Any other
+/// [`VerifyError`] when it cannot be read as a regular file.
 pub(super) fn read_prune_marker(log_path: &Path) -> Result<Option<PruneMarker>, VerifyError> {
     let path = prune_marker_path(log_path);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -217,21 +193,19 @@ pub(super) fn read_prune_marker(log_path: &Path) -> Result<Option<PruneMarker>, 
     Ok(Some(marker))
 }
 
-/// Error re-signing an audit-log chain-root sidecar during audit-key rotation.
+/// The error of [`resign_chain_root_sidecars`].
 ///
-/// The operation that produced this error is always safe to re-run: because the
-/// HMAC over a file's first entry is deterministic, a repeat run re-signs
-/// already-updated sidecars to the identical tag and completes the remainder.
+/// The files before the failed one already carry the new tag. Once the cause is
+/// fixed, a repeated call with the same key completes the rest.
 #[derive(Debug)]
 pub enum SidecarResignError {
-    /// The audit-log file chain could not be enumerated.
+    /// The log path has no UTF-8 file name, or its files cannot be listed.
     Discovery(String),
-    /// A specific file's chain-root sidecar could not be re-signed. `file`
-    /// names the file so a re-run can be reported against it.
+    /// One file could not be read, signed or written.
     File {
-        /// Basename of the file whose sidecar could not be re-signed.
+        /// Name of the log file or of the prune marker.
         file: String,
-        /// Underlying cause.
+        /// The cause.
         detail: String,
     },
 }
@@ -253,52 +227,39 @@ impl std::fmt::Display for SidecarResignError {
 
 impl std::error::Error for SidecarResignError {}
 
-/// Re-signs every chain-root HMAC sidecar in the audit-log file chain rooted at
-/// `log_path` with `new_key`.
+/// Signs the root of every log file and the prune marker again with `new_key`.
 ///
-/// Each file's `.root_hmac` sidecar is the HMAC over that file's FIRST entry's
-/// canonical body, the exact bytes [`sign_chain_root`] signs when the writer
-/// creates the file. Each sidecar is replaced atomically via a sibling temp
-/// file plus rename. The file chain is enumerated with the same
-/// `collect_file_chain` discovery `verify_log` uses; a referenced-but-missing
-/// rotated file is skipped (it is a chain gap `verify_log` reports separately).
+/// Returns the number of files signed, the marker included. Each `.root_hmac`
+/// sidecar and the marker are replaced atomically. No log file is changed, so
+/// entry tags under the old key stay.
 ///
-/// # Invariant (rotate-audit-key ordering)
+/// # Caller obligations
 ///
-/// The chain-root sidecar's security property is that an attacker who
-/// wholesale-replaces a file cannot forge the root tag without the CURRENT key.
-/// This primitive MUST run AFTER the new key is persisted to the keyring.
-/// Re-signing before the new key is persisted is forbidden: a crash between
-/// signing and persistence would leave sidecars signed by a key that exists
-/// nowhere, permanently unverifiable. Under the required order, a crash after
-/// persistence but before (or during) re-signing is recoverable: re-running
-/// rotate-audit-key re-signs with the already-persisted key and converges.
+/// `new_key` must already be stored in the keyring. A crash after signing with
+/// a key that was never stored would leave roots that no key verifies. In the
+/// required order, a crash can leave roots under two keys. Keyed acquisitions
+/// then refuse with `audit.history_unverified` until `profile rotate-audit-key`
+/// runs again. A temporary file that the crash left refuses every open until an
+/// operator removes it.
 ///
-/// `rotate-audit-key` runs in this order: it checks the log's entry tags
-/// under the old key, requires the anchor to cover the writer's last row,
-/// which carries a tag under that key, persists the new key, switches the
-/// held writer to it (which appends `audit_entry_tags_rekeyed { cause:
-/// rotation }` once tags are in force), appends the key-write row,
-/// reconciles the anchor, and runs this primitive LAST, so a row that
-/// happens to open a new file has that file's chain root brought onto the
-/// new key by the same pass. No log file is rewritten: entry tags written
-/// under the old key stay, and the rekey row's own tag, under the new key,
-/// starts the run the new key checks. A crash after persistence and before
-/// the rekey row leaves entries tagged under the old key past the newest
-/// keyed start, all of them inside the anchored prefix. The next keyed open
-/// appends `audit_entry_tags_rekeyed { cause: open_repair }` and refuses with
-/// `audit.history_unverified` until a rerun of `rotate-audit-key` re-signs every
-/// root.
+/// The caller must hold the writer, and that writer must already use `new_key`.
+/// A file that another writer starts meanwhile would otherwise get a root under
+/// the old key.
 ///
-/// The optional `<log>.pruned` marker is also re-signed under `new_key`.
-/// Returns the number of sidecars re-signed, including that marker.
+/// The caller must run this after the last append of the key change. One of
+/// those rows can start a new file, and this pass then signs its root too.
+///
+/// The function signs what it finds and does not verify it. When an old key
+/// exists, the caller must first check the chain and the entry tags under it. A
+/// changed first entry would otherwise get a valid tag. The anchor must also
+/// cover the last row before the key changes. No key authenticates an old row
+/// past the anchor afterward.
 ///
 /// # Errors
 ///
-/// [`SidecarResignError::Discovery`] when `log_path` has no UTF-8 file name or
-/// the file chain cannot be enumerated, and [`SidecarResignError::File`] naming
-/// the file whose sidecar could not be re-signed. The operation is safe to
-/// re-run.
+/// - [`SidecarResignError::Discovery`] when `log_path` has no UTF-8 file name
+///   or its files cannot be listed. Nothing is signed.
+/// - [`SidecarResignError::File`] at the first file that fails.
 pub fn resign_chain_root_sidecars(
     log_path: &Path,
     new_key: &[u8; 32],
@@ -365,12 +326,10 @@ pub fn resign_chain_root_sidecars(
     Ok(resigned)
 }
 
-/// Reads and parses the first entry of an audit-log file, past any blank lines
-/// before it, as verification reads it.
+/// Reads the first entry of a log file, after any blank lines.
 ///
-/// Only a regular file is opened. The blank lines and the entry together are
-/// read within [`MAX_ROW_BYTES`], the longest row the writer appends, so a
-/// planted file cannot make the re-sign read more than that.
+/// The blank lines and the entry together must fit in [`MAX_ROW_BYTES`], so a
+/// planted file cannot make the re-sign read without a limit.
 fn read_first_entry(file: &Path) -> Result<AuditEntry, String> {
     let mut reader = BufReader::new(
         open_regular_file(file, FileAccess::Read).map_err(|e| format!("open: {e}"))?,
@@ -396,13 +355,18 @@ fn read_first_entry(file: &Path) -> Result<AuditEntry, String> {
         .map_err(|detail| format!("parse first entry: the entry {detail}"))
 }
 
-/// Atomically writes `bytes` to the sidecar via a sibling temp file plus rename,
-/// mirroring the writer's `0o600` + `sync_data` durability discipline.
+/// Replaces a sidecar atomically and syncs it. On Unix the directory is synced
+/// too, which makes the rename durable.
 ///
-/// A stale entry at the temp path is unlinked, never followed, and the temp
-/// file is then created exclusively. A symlink planted there can therefore
-/// neither redirect the write nor survive to the rename; one recreated in
-/// between makes the exclusive create fail.
+/// No symlink redirects the write. A stale entry at the temp path is unlinked,
+/// and the temp file is then created exclusively. The rename replaces a symlink
+/// at the sidecar path. On Unix the file gets mode `0o600`.
+///
+/// # Errors
+///
+/// A description of the failed step. Until the rename the old sidecar is
+/// unchanged. A failed directory sync leaves the new one in place, but a crash
+/// can still lose it.
 pub(super) fn write_sidecar_atomic(sidecar: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut tmp = sidecar.to_path_buf();
     let name = tmp
@@ -441,9 +405,8 @@ pub(super) fn write_sidecar_atomic(sidecar: &Path, bytes: &[u8]) -> Result<(), S
             .map_err(|e| format!("sync temp sidecar: {e}"))?;
     }
     fs::rename(&tmp, sidecar).map_err(|e| format!("rename temp sidecar: {e}"))?;
-    // Sync the parent directory so the rename itself is durable; without it a
-    // crash can lose the replacement on some filesystems. A lost rename is
-    // recoverable (re-run converges); this narrows the window.
+    // Without this sync a crash can undo the rename. The prune removes an
+    // archive next, and only the new marker explains its absence.
     super::outbox::sync_parent_dir(sidecar).map_err(|e| format!("sync sidecar directory: {e}"))?;
     Ok(())
 }

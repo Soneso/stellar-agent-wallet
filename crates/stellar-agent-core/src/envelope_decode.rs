@@ -1,153 +1,91 @@
-//! Authoritative argument re-derivation from HMAC-bound `envelope_xdr`.
+//! Decodes the facts of a single-operation transaction envelope: the policy
+//! arguments of a commit and the summary an approver reads.
 //!
-//! At `_commit` time the policy engine MUST evaluate the fields that were
-//! actually encoded in the nonce-bound XDR envelope, not the caller-supplied
-//! args.  An attacker who mutates args between simulate and commit would
-//! otherwise be able to subvert the policy decision even though the HMAC and
-//! divergence checks ultimately catch the tampered envelope.
+//! A commit names its terms twice, in the caller's arguments and in the envelope
+//! to sign. The policy and the approver judge the terms of the envelope.
+//! Otherwise a caller could show harmless arguments beside a harmful envelope.
 //!
-//! This module provides [`decode_authoritative_args`], which decodes the XDR,
-//! extracts the single operation, and renders a `serde_json::Value` in the same
-//! shape that `WalletServer::dispatch_gate` forwards to the
-//! `PolicyEngine::evaluate` call.
+//! No error of this module holds envelope content beyond counts, positions and
+//! kind names.
 //!
-//! # Value-denominated fields are decimal strings
+//! # Number forms
 //!
-//! `amount_stroops`, `starting_balance_stroops`, and `limit_stroops` are
-//! encoded as decimal strings, not JSON numbers: a JSON number backed by
-//! `f64` cannot represent an `i64` stroop amount exactly once it exceeds
-//! `2^53`, so a caller re-deriving these fields from a raw
-//! `serde_json::Value` MUST tolerate both the string form and a legacy
-//! number (see [`crate::wire_stroops::value_as_stroops_i64`]
-//! for the tolerant reader). `total_fee_stroops` is the one exception: it is
-//! always a JSON number. That field never crosses the MCP wire on its own
-//! (it is an internal-only value consumed exclusively by the same-process
-//! commit handler that called this function), so it carries no `2^53`
-//! precision risk and stays numeric for readability.
-//!
-//! # XDR semantics: source account resolution
-//!
-//! In Stellar XDR a `TransactionV1Envelope` carries a transaction-level
-//! `source_account` (`MuxedAccount`) on the `Transaction` struct.  Each
-//! individual `Operation` MAY override that with its own optional
-//! `source_account` field.  This module follows the Stellar Protocol rule:
-//!
-//! > If an operation's `source_account` is present, use it; otherwise fall
-//! > back to the transaction-level `source_account`.
-//!
-//! Both `MuxedAccount::Ed25519` and `MuxedAccount::MuxedEd25519` are resolved
-//! to a G-strkey by extracting the underlying ed25519 public key bytes and
-//! encoding them via [`stellar_strkey::ed25519::PublicKey`].
-//!
-//! # Redaction discipline
-//!
-//! Decode failures MUST NOT echo raw XDR bytes or partial binary content.
-//! All error variants carry only a short typed description or a non-sensitive
-//! count / kind label, with no raw byte payloads.
+//! Amounts, balances and limits are decimal strings, because a JSON reader that
+//! parses numbers as `f64` rounds above `2^53`.
+//! [`crate::wire_stroops::value_as_stroops_i64`] reads them. `total_fee_stroops`
+//! and `sequence_number` are JSON numbers. A sequence number can exceed `2^53`,
+//! so it must not reach such a reader.
 
 use thiserror::Error;
 
 use crate::asset_id::{CLASSIC_ASSET_CODE_SHORT_MAX_LEN, MAX_CLASSIC_ASSET_CODE_LEN};
 
-/// The tool that commits a payment.
 const PAY_COMMIT_TOOL: &str = "stellar_pay_commit";
-/// The tool that commits an account creation.
 const CREATE_ACCOUNT_COMMIT_TOOL: &str = "stellar_create_account_commit";
-/// The tool that commits a trustline change.
 const TRUSTLINE_COMMIT_TOOL: &str = "stellar_trustline_commit";
-/// The tool that commits a claim of a claimable balance.
 const CLAIM_COMMIT_TOOL: &str = "stellar_claim_commit";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Error type
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Errors returned by [`decode_authoritative_args`] and [`classic_summary`].
-///
-/// Each variant carries the minimum description needed to diagnose the failure
-/// without leaking raw XDR byte content.
+/// Why an envelope yields no facts.
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum EnvelopeDecodeError {
-    /// Retained for public API compatibility; not currently constructed by this module.
-    ///
-    /// Invalid base64 input currently fails inside `stellar_xdr::ReadXdr` and
-    /// is returned as [`EnvelopeDecodeError::XdrDecode`].
+    /// Never constructed: invalid base64 gives [`Self::XdrDecode`]. It stays for
+    /// callers that match on it.
     #[error("envelope_xdr base64 decode failed: {detail}")]
     Base64Decode {
-        /// Short description of the failure; no raw byte content.
+        /// The failure class.
         detail: String,
     },
 
-    /// Input exceeds [`MAX_ENVELOPE_BASE64_LEN`], base64 or XDR decode fails,
-    /// or a text memo is not UTF-8.
-    ///
-    /// The detail string is a fixed failure class or an XDR library error kind
-    /// without any raw byte dump.
+    /// The text exceeds [`MAX_ENVELOPE_BASE64_LEN`] or is no base64 envelope XDR,
+    /// or its text memo is not UTF-8.
     #[error("envelope_xdr XDR decode failed: {detail}")]
     XdrDecode {
-        /// Short description of the decode failure; no raw byte content.
+        /// The failure class or a byte position.
         detail: String,
     },
 
-    /// The envelope is not a `TransactionV1` (`Tx`) variant.
-    ///
-    /// Classic operations always produce `TransactionV1`; fee-bump and legacy
-    /// envelopes are not supported at the policy-evaluation layer.
+    /// The envelope is a fee bump or a legacy v0 transaction.
     #[error("envelope is not a TransactionV1; unsupported envelope kind")]
     NotTransactionV1,
 
-    /// The transaction contains a number of operations other than exactly 1.
-    ///
-    /// The wallet always builds single-operation transactions. A count != 1
-    /// indicates a tampered or unexpected envelope.
+    /// The transaction does not hold exactly one operation. The facts describe
+    /// one operation, so a second one would go unseen.
     #[error("envelope contains {count} operations; exactly 1 required")]
     UnexpectedOperationCount {
-        /// The actual number of operations found.
+        /// The number of operations.
         count: usize,
     },
 
-    /// The single operation's `OperationBody` kind does not match the
-    /// expected kind for the given `tool` name.
-    ///
-    /// For example, `stellar_pay_commit` expects a `Payment`,
-    /// `PathPaymentStrictReceive`, or `PathPaymentStrictSend` body, but the
-    /// decoded op is a `CreateAccount`.
+    /// The operation is not one that the tool or the approval kind accepts.
     #[error("operation kind mismatch: tool {tool} expects {expected}, found {found}")]
     OperationKindMismatch {
-        /// The commit tool whose operation the decoder expects.
+        /// The commit tool that the message names. [`classic_summary`] names
+        /// `stellar_pay_commit` also where it accepts a `CreateAccount`, which
+        /// that tool refuses.
         tool: &'static str,
-        /// The expected operation kind(s) for the tool.
+        /// The accepted operation kinds.
         expected: &'static str,
-        /// The actual operation body kind found in the envelope.
+        /// The operation kind of the envelope.
         found: String,
     },
 
-    /// The `tool` argument is not a tool name supported by this decoder.
-    ///
-    /// Recognized tool names: `"stellar_pay_commit"`,
-    /// `"stellar_create_account_commit"`, `"stellar_trustline_commit"`, and
-    /// `"stellar_claim_commit"`.
+    /// The tool name is not one that [`decode_authoritative_args`] knows.
     #[error("unsupported tool name; expected a registered classic commit tool")]
     UnsupportedTool,
 
-    /// Retained for public API compatibility; not currently constructed by this module.
-    ///
-    /// XDR-decoded issuer keys carry an exact 32-byte payload and encode to a
-    /// G-strkey infallibly.
+    /// Never constructed: the key bytes of a decoded issuer always encode. It stays
+    /// for callers that match on it.
     #[error("asset issuer encode failed for code '{code}': {detail}")]
     IssuerEncodeFailed {
-        /// The asset code for which encoding failed.
+        /// The asset code.
         code: String,
-        /// Short description; no raw byte content.
+        /// The failure class.
         detail: String,
     },
 
-    /// An asset code is not ASCII letters and digits followed only by NUL
-    /// padding, or its length does not belong to its width: 1 to 4 characters
-    /// in the 4-byte form, 5 to 12 in the 12-byte form.
-    ///
-    /// The code bytes are not echoed.
+    /// An asset code that the network refuses; [`strict_asset_code`] holds the
+    /// rule.
     #[error(
         "asset code is not 1 to 4 ASCII letters and digits in the 4-byte form, \
          or 5 to 12 in the 12-byte form"
@@ -155,87 +93,45 @@ pub enum EnvelopeDecodeError {
     AssetCodeInvalid,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// stroop-to-human formatter
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Converts an `i64` stroop amount to a human-readable decimal string with
-/// exactly 7 decimal places (e.g. `10_000_000` → `"1.0000000"`).
-///
-/// Delegates to [`crate::amount::StellarAmount::as_xlm_decimal_string`]; kept
-/// as a free function in this module since callers reach for it alongside
-/// [`decode_authoritative_args`] without needing the full [`StellarAmount`](crate::amount::StellarAmount) type.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::envelope_decode::stroops_to_human;
-///
-/// assert_eq!(stroops_to_human(10_000_000), "1.0000000");
-/// assert_eq!(stroops_to_human(1_500_000), "0.1500000");
-/// assert_eq!(stroops_to_human(0), "0.0000000");
-/// assert_eq!(stroops_to_human(-10_000_000), "-1.0000000");
-/// ```
+/// [`StellarAmount::as_xlm_decimal_string`](crate::amount::StellarAmount::as_xlm_decimal_string)
+/// for an amount in stroops.
 #[must_use]
 pub fn stroops_to_human(stroops: i64) -> String {
     crate::amount::StellarAmount::from_stroops(stroops).as_xlm_decimal_string()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// MuxedAccount → G-strkey resolver
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Resolves a `stellar_xdr::MuxedAccount` to a canonical G-strkey.
+/// Resolves a source account to its G account, dropping a mux ID.
 ///
-/// Both `Ed25519` and `MuxedEd25519` variants contain an ed25519 public-key
-/// component; this function extracts that 32-byte array and encodes it as a
-/// G-strkey via [`stellar_strkey::ed25519::PublicKey`].
-///
-/// `MuxedEd25519` carries an additional `id`, which this function discards.
-/// It resolves source accounts: every M address of an account signs with
-/// the same key and spends from the same account entry. Payment destinations
-/// keep the complete M address through `muxed_account_to_display_strkey`.
-///
-/// This function is **infallible** for inputs from XDR decode: the XDR decoder
-/// enforces exact 32-byte layout for ed25519 keys, and `format!("{}", PublicKey(bytes))`
-/// never fails for a 32-byte array.
+/// Every M address of an account signs with its key and spends its balance. A
+/// destination keeps its ID through [`muxed_account_to_display_strkey`].
 fn muxed_account_to_strkey(muxed: &stellar_xdr::MuxedAccount) -> String {
     let key_bytes: [u8; 32] = match muxed {
         stellar_xdr::MuxedAccount::Ed25519(uint256) => uint256.0,
         stellar_xdr::MuxedAccount::MuxedEd25519(med) => med.ed25519.0,
     };
-    // `stellar_strkey::ed25519::PublicKey::to_string` returns `heapless::String`
-    // (not `std::string::String`); use the `Display` impl via `format!` to
-    // obtain an owned heap allocation.  Never fails for well-formed 32-byte keys.
     format!("{}", stellar_strkey::ed25519::PublicKey(key_bytes))
 }
 
-/// Resolves a `stellar_xdr::AccountId` (newtype over `PublicKey`) to a
-/// G-strkey.
-///
-/// This function is **infallible** for inputs from XDR decode; see
-/// [`muxed_account_to_strkey`] for the rationale.
 fn account_id_to_strkey(account_id: &stellar_xdr::AccountId) -> String {
     let stellar_xdr::AccountId(ref pk) = *account_id;
     match pk {
         stellar_xdr::PublicKey::PublicKeyTypeEd25519(uint256) => {
-            // Same `heapless::String` → `std::string::String` conversion as
-            // in `muxed_account_to_strkey`.
             format!("{}", stellar_strkey::ed25519::PublicKey(uint256.0))
         }
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public entry point
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns the effective G-strkey source of a single-operation v1 envelope.
+/// Returns the G account an envelope spends from: the operation source, else
+/// the transaction source.
 ///
-/// The operation source overrides the transaction source.
+/// Any operation kind passes, and so does a text memo that is not UTF-8.
 ///
 /// # Errors
-/// Returns an error for malformed XDR, other envelope kinds, or operation counts.
+///
+/// Returns [`EnvelopeDecodeError::XdrDecode`],
+/// [`EnvelopeDecodeError::NotTransactionV1`] or
+/// [`EnvelopeDecodeError::UnexpectedOperationCount`] for an envelope that does not
+/// hold one readable operation.
 pub fn envelope_source_account(envelope_xdr_b64: &str) -> Result<String, EnvelopeDecodeError> {
     decode_single_operation(envelope_xdr_b64).map(|(_, _, source)| source)
 }
@@ -244,20 +140,20 @@ pub fn envelope_source_account(envelope_xdr_b64: &str) -> Result<String, Envelop
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MemoKind {
-    /// `Memo::None`: the transaction carries no memo.
+    /// No memo.
     None,
-    /// `Memo::Text`.
+    /// A text memo.
     Text,
-    /// `Memo::Id`.
+    /// An ID memo.
     Id,
-    /// `Memo::Hash`.
+    /// A hash memo.
     Hash,
-    /// `Memo::Return`.
+    /// A return memo.
     Return,
 }
 
 impl MemoKind {
-    /// The kind's name, as the `memo_kind` policy fact carries it.
+    /// The value of the `memo_kind` policy fact.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -270,35 +166,29 @@ impl MemoKind {
     }
 }
 
-/// The keys of the memo policy facts.
 const MEMO_FACT_KEYS: [&str; 5] = ["memo_kind", "memo", "memo_id", "memo_hash", "memo_return"];
 
-/// The memo kind and destination form extracted from a single-operation
-/// payment envelope.
-///
-/// Provides a compact typed projection of the memo kind and whether the
-/// destination is an M address. Both this helper and
-/// [`decode_authoritative_args`] distinguish `Memo::None` from other memo
-/// kinds.
+/// What decides whether a payment needs its destination's memo requirement
+/// read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PaymentMemoShape {
-    /// The transaction's memo kind.
+    /// The memo kind.
     pub memo: MemoKind,
-    /// Whether the payment's destination is an M address, whose ID names a
-    /// recipient within its base G account.
+    /// Whether the destination is an M address, whose ID names the recipient as
+    /// a memo would.
     pub destination_muxed: bool,
 }
 
-/// Returns the memo kind and the destination form of a single-operation v1
-/// payment envelope: a plain payment or a strict-send or strict-receive path
-/// payment.
+/// Reads the [`PaymentMemoShape`] of a payment or path payment envelope.
 ///
-/// The decode is bounded like [`decode_authoritative_args`].
+/// A text memo that is not UTF-8 counts as [`MemoKind::Text`].
 ///
 /// # Errors
-/// Returns an error for malformed XDR, other envelope kinds, operation counts
-/// other than one, or an operation that is not a payment.
+///
+/// The errors of [`envelope_source_account`], and
+/// [`EnvelopeDecodeError::OperationKindMismatch`] naming `tool` for another
+/// operation.
 pub fn payment_memo_shape(
     envelope_xdr_b64: &str,
     tool: &'static str,
@@ -330,16 +220,12 @@ pub fn payment_memo_shape(
     })
 }
 
-/// The accepted form of a caller-supplied transaction envelope.
-///
-/// A decoder error quotes a byte of the input, so a refusal states this form
-/// in its place.
+/// States the accepted form of a transaction envelope. A refusal shows it in
+/// place of the decoder's error, which can quote a byte of the input.
 pub const TRANSACTION_ENVELOPE_XDR_FORM: &str = "must be base64-encoded TransactionEnvelope XDR";
 
-/// The longest base64 envelope text a decoder of untrusted input reads.
-///
-/// This local input budget includes base64 whitespace. The protocol's Soroban
-/// byte limit is configurable through `ConfigSettingContractBandwidthV0.tx_max_size_bytes`.
+/// The longest base64 envelope text that untrusted input may hold, whitespace
+/// included. A local bound: the network configures its own transaction size.
 pub const MAX_ENVELOPE_BASE64_LEN: usize = 2 * 1024 * 1024;
 pub(crate) const ENVELOPE_INPUT_TOO_LONG: &str = "the envelope exceeds the input length limit";
 
@@ -357,17 +243,16 @@ pub enum EnvelopeReadError {
     Xdr(stellar_xdr::Error),
 }
 
-/// Reads an envelope of any origin within fixed input and protocol collection
-/// bounds.
+/// Reads an envelope of any origin with bounded memory and recursion.
 ///
+/// The length bound runs before the decoder sees the text.
 /// [`untrusted_decode_limits`](stellar_agent_xdr_limits::untrusted_decode_limits)
-/// bounds the nesting and the declared lengths.
-/// `stellar-xdr` limits `Transaction.operations` to 100 and `CreateClaimableBalanceOp.claimants` to 10.
-/// Its `VecM::read_xdr` checks each bound before reading the collection's elements.
+/// bounds the nesting and the bytes read. The decoder checks the protocol's bound
+/// of a collection, such as 100 operations, before it reads the elements.
 ///
 /// # Errors
 ///
-/// [`EnvelopeReadError`] for a text that is too long or does not decode.
+/// Returns [`EnvelopeReadError`] for a text that is too long or does not decode.
 pub fn read_envelope(
     envelope_xdr_b64: &str,
 ) -> Result<stellar_xdr::TransactionEnvelope, EnvelopeReadError> {
@@ -383,16 +268,15 @@ pub fn read_envelope(
     .map_err(EnvelopeReadError::Xdr)
 }
 
-/// The accepted form of a caller-supplied `ScVal`, in the place of a decoder
-/// error that quotes a byte of the input.
+/// States the accepted form of an `ScVal`, for the reason of
+/// [`TRANSACTION_ENVELOPE_XDR_FORM`].
 pub const SCVAL_XDR_FORM: &str = "must be base64-encoded ScVal XDR";
 
-/// Describes a decode failure of a caller-supplied envelope by its class.
+/// Describes a decode failure without envelope content.
 ///
-/// `stellar_xdr` reads the base64 text through an I/O reader, and the base64
-/// decoder's error inside that I/O error quotes the offending symbol of the
-/// envelope, so every I/O failure maps to a fixed text. The other variants
-/// render a fixed text or a byte position, never envelope content.
+/// The base64 decoder reports through an I/O error that quotes the offending
+/// symbol, so each I/O failure maps to a fixed text. The other variants print a
+/// fixed text or a byte position.
 fn describe_xdr_decode_error(error: &stellar_xdr::Error) -> String {
     match error {
         stellar_xdr::Error::Io(io) if io.kind() == std::io::ErrorKind::InvalidData => {
@@ -406,6 +290,8 @@ fn describe_xdr_decode_error(error: &stellar_xdr::Error) -> String {
     }
 }
 
+/// Reads the transaction, its only operation and the G account that operation
+/// spends from. The operation source overrides the transaction source.
 fn decode_single_operation(
     envelope_xdr_b64: &str,
 ) -> Result<(stellar_xdr::Transaction, stellar_xdr::Operation, String), EnvelopeDecodeError> {
@@ -414,160 +300,75 @@ fn decode_single_operation(
         detail: e.to_string(),
     })?;
 
-    // Extract the TransactionV1 body.
     let tx = match envelope {
         TransactionEnvelope::Tx(v1) => v1.tx,
-        // FeeBump and legacy Tx envelopes are not produced by the wallet and
-        // are not handled by the policy layer.
         _ => return Err(EnvelopeDecodeError::NotTransactionV1),
     };
 
-    // Enforce exactly-1-operation invariant.
     if tx.operations.len() != 1 {
         return Err(EnvelopeDecodeError::UnexpectedOperationCount {
             count: tx.operations.len(),
         });
     }
-    // SAFETY: len == 1 asserted above; index 0 is valid.
     let op = tx.operations[0].clone();
 
-    // Resolve the effective source account (op-level overrides tx-level).
     let effective_source_muxed: &stellar_xdr::MuxedAccount = match &op.source_account {
         Some(op_src) => op_src,
         None => &tx.source_account,
     };
-    // muxed_account_to_strkey is infallible for XDR-decoded keys.
     let source_strkey = muxed_account_to_strkey(effective_source_muxed);
 
     Ok((tx, op, source_strkey))
 }
 
-/// Decodes a base64 XDR `TransactionEnvelope` and extracts authoritative
-/// operation fields for the named `tool`.
+/// Decodes the policy facts of the envelope that the commit tool `tool` signs.
 ///
-/// The returned `serde_json::Value` is shaped identically to the
-/// `args_value` object that the `*_commit` handlers currently build from
-/// caller-supplied args.  Passing this to `dispatch_gate` ensures the policy
-/// engine evaluates the fields that are **actually encoded in the
-/// HMAC-bound envelope** rather than the attacker-controllable commit args.
+/// The policy evaluates these facts in place of the caller's arguments. The
+/// envelope holds no network, so the caller supplies `chain_id` separately.
+/// Signatures are not checked.
 ///
-/// # Returned shape for `"stellar_pay_commit"`
+/// # Returned facts
 ///
-/// ```json
-/// {
-///   "source": "G...",
-///   "total_fee_stroops": <u32>,
-///   "sequence_number": <i64>,
-///   "destination": "G..." | "M...",
-///   "amount_stroops": "<decimal i64 stroops>",
-///   "asset": "XLM" | "CODE:Gissuer",
-///   "dest_amount_stroops": "<decimal i64 stroops, path payments only>",
-///   "dest_asset": "<'XLM' or 'CODE:Gissuer', path payments only>",
-///   "memo": "text" | null,
-///   "memo_kind": "none" | "text" | "id" | "hash" | "return",
-///   "memo_id": "<canonical u64 decimal, only for Memo::Id>",
-///   "memo_hash": "<64 lowercase hex chars, only for Memo::Hash>",
-///   "memo_return": "<64 lowercase hex chars, only for Memo::Return>"
-/// }
-/// ```
+/// Each object holds `source`, `total_fee_stroops`, `memo_kind` and `memo`, and
+/// the keys of its tool:
 ///
-/// `dest_amount_stroops` and `dest_asset` appear only for
-/// `PathPaymentStrictReceive` and `PathPaymentStrictSend` operations.
-/// Every supported tool also carries the memo facts shown above. A no-memo
-/// envelope has `memo_kind = "none"` and `memo = null`. Payload fields for
-/// other memo kinds are absent. Text memos must be valid UTF-8 and keep their
-/// exact bytes.
+/// | `tool` | Keys |
+/// |---|---|
+/// | `stellar_pay_commit` | `sequence_number`, `destination`, `asset`, `amount_stroops` |
+/// | the same, for a path payment | also `dest_asset`, `dest_amount_stroops` |
+/// | `stellar_create_account_commit` | `destination`, `starting_balance_stroops` |
+/// | `stellar_trustline_commit` | `asset_code`, `asset_issuer`, `limit_stroops` |
+/// | `stellar_claim_commit` | `balance_id_hex72`, `balance_id_strkey` |
 ///
-/// `chain_id` is not encoded in XDR and is not emitted by this function; the
-/// caller supplies it separately.
-///
-/// # Returned shape for `"stellar_create_account_commit"`
-///
-/// ```json
-/// {
-///   "source": "G...",
-///   "total_fee_stroops": <u32>,
-///   "destination": "G...",
-///   "starting_balance_stroops": "<decimal i64 stroops>"
-/// }
-/// ```
-///
-/// Plus the shared memo fields (`memo_kind`, `memo`, and any kind-specific
-/// payload field).
-///
-/// # Returned shape for `"stellar_trustline_commit"`
-///
-/// ```json
-/// {
-///   "source": "G...",
-///   "total_fee_stroops": <u32>,
-///   "asset_code": "USDC",
-///   "asset_issuer": "G...",
-///   "limit_stroops": "<decimal i64 stroops>"
-/// }
-/// ```
-///
-/// Plus the shared memo fields. `limit_stroops` is the decimal string
-/// `"9223372036854775807"` (`i64::MAX`) when the caller built the envelope
-/// with the Stellar unlimited trustline default. `asset_code` is trimmed of
-/// trailing NUL bytes with its original case preserved. `asset_issuer` is the
-/// canonical G-strkey of the issuer.
-///
-/// # Returned shape for `"stellar_claim_commit"`
-///
-/// ```json
-/// {
-///   "source": "G...",
-///   "total_fee_stroops": <u32>,
-///   "balance_id_hex72": "00000000<64-hex-hash>",
-///   "balance_id_strkey": "B..."
-/// }
-/// ```
-///
-/// Plus the shared memo fields.
-///
-/// # Source account resolution
-///
-/// If the operation carries its own `source_account`, that account is used.
-/// Otherwise the transaction-level `source_account` is used.  Both
-/// `MuxedAccount::Ed25519` and `MuxedAccount::MuxedEd25519` are resolved to
-/// their underlying G-strkey (mux-ID discarded; policy engine works at
-/// account granularity).
+/// - `source` is the G account of the operation source, else of the transaction
+///   source. A mux ID is dropped.
+/// - `destination` of a payment keeps an M address complete.
+/// - `asset` and `dest_asset` are `XLM` or `CODE:ISSUER`.
+/// - `asset` and `amount_stroops` of a path payment are the send side: the exact
+///   amount of a strict send, the maximum of a strict receive. The `dest_` facts
+///   are the exact amount of a strict receive, the minimum of a strict send. The
+///   assets between the two ends are not among the facts.
+/// - `balance_id_hex72` is the balance to claim. The commit tool fetches the
+///   balance by this fact, not by an argument, so the policy judges the balance
+///   that is claimed.
+/// - `limit_stroops` is `i64::MAX` for an unlimited trustline.
+/// - [`ClassicMemo::policy_fields`] defines the memo facts.
 ///
 /// # Errors
 ///
-/// - [`EnvelopeDecodeError::UnsupportedTool`]: `tool` not in the known set.
-/// - [`EnvelopeDecodeError::XdrDecode`]: `envelope_xdr_b64` exceeds
-///   [`MAX_ENVELOPE_BASE64_LEN`], is not valid base64 or XDR, or carries a
-///   non-UTF-8 text memo.
-/// - [`EnvelopeDecodeError::NotTransactionV1`]: envelope is not a `Tx` v1 envelope.
-/// - [`EnvelopeDecodeError::UnexpectedOperationCount`]: transaction has ≠ 1 operations.
-/// - [`EnvelopeDecodeError::OperationKindMismatch`]: op body does not match the
-///   tool, or a trustline is on XLM or on a pool share.
+/// - [`EnvelopeDecodeError::UnsupportedTool`]: `tool` is none of the four.
+/// - [`EnvelopeDecodeError::XdrDecode`]: the text is too long or no envelope
+///   XDR, or a text memo is not UTF-8.
+/// - [`EnvelopeDecodeError::NotTransactionV1`]: a fee bump or a v0 transaction.
+/// - [`EnvelopeDecodeError::UnexpectedOperationCount`]: not exactly one operation.
+/// - [`EnvelopeDecodeError::OperationKindMismatch`]: an operation of another
+///   tool, or a `ChangeTrust` on XLM or on a pool share.
 /// - [`EnvelopeDecodeError::AssetCodeInvalid`]: an asset code that the network
 ///   refuses.
-/// - Source, destination, and credit-asset issuer accounts encode infallibly
-///   from XDR-decoded 32-byte keys.
-/// - Note: `Memo::Hash` and `Memo::Return` keep `memo = null` and additionally
-///   surface `memo_hash` / `memo_return`; a tampered memo XDR is still caught by
-///   the caller's envelope-rebuild divergence check.
-///
-/// # Examples
-///
-/// ```rust,ignore
-/// use stellar_agent_core::envelope_decode::decode_authoritative_args;
-///
-/// // In a stellar_pay_commit handler:
-/// let auth_args = decode_authoritative_args(&args.envelope_xdr, "stellar_pay_commit")
-///     .map_err(|e| rmcp::ErrorData::internal_error(
-///         format!("simulation.divergence: {e}"), None))?;
-/// // Use auth_args instead of caller-supplied args for policy evaluation.
-/// ```
 pub fn decode_authoritative_args(
     envelope_xdr_b64: &str,
     tool: &'static str,
 ) -> Result<serde_json::Value, EnvelopeDecodeError> {
-    // Validate tool name before touching the XDR (fail fast on bad tool).
     match tool {
         PAY_COMMIT_TOOL
         | CREATE_ACCOUNT_COMMIT_TOOL
@@ -581,50 +382,47 @@ pub fn decode_authoritative_args(
     let (tx, op, source_strkey) = decode_single_operation(envelope_xdr_b64)?;
     let op = &op;
 
-    // Dispatch by tool.
     let mut args = match tool {
         PAY_COMMIT_TOOL => decode_pay_args(tx.fee, tx.seq_num.0, op, &source_strkey),
         CREATE_ACCOUNT_COMMIT_TOOL => decode_create_account_args(tx.fee, op, &source_strkey),
         TRUSTLINE_COMMIT_TOOL => decode_change_trust_args(tx.fee, op, &source_strkey),
         CLAIM_COMMIT_TOOL => decode_claim_args(tx.fee, op, &source_strkey),
-        // The validation above is exhaustive; this arm is unreachable.
         _ => unreachable!("tool name validated in step 1"),
     }?;
     ClassicMemo::try_from(&tx.memo)?.insert_policy_fields(&mut args);
     Ok(args)
 }
 
-/// Typed decoded fields of a classic or contract `stellar_pay_commit` envelope
-/// paired with its authoritative policy-evaluation JSON arguments.
+/// The facts of a payment envelope as typed fields beside its policy arguments.
 #[derive(Debug, Clone)]
 pub struct DecodedPayEnvelope {
-    /// Authoritative JSON arguments for policy evaluation.
+    /// The facts [`decode_authoritative_args`] defines for `stellar_pay_commit`.
     pub args: serde_json::Value,
-    /// Decoded transaction source G-strkey.
+    /// The G account that pays: the operation source, else the transaction
+    /// source.
     pub source: String,
-    /// Decoded destination display strkey (G, M or C address).
+    /// The complete G, M or C destination.
     pub destination: String,
-    /// Decoded send-side asset descriptor (`"XLM"` or `"CODE:ISSUER"`).
+    /// The asset the source pays, as `XLM` or `CODE:ISSUER`.
     pub asset: String,
-    /// Decoded send-side debit amount in stroops.
+    /// The most the source pays, in stroops. A strict receive can cost less.
     pub amount_stroops: i64,
-    /// Decoded transaction fee in stroops (`tx.fee`).
+    /// The whole transaction fee in stroops.
     pub total_fee_stroops: u32,
 }
 
-/// Decodes a `stellar_pay_commit` envelope into typed fields and authoritative
-/// policy arguments.
+/// Decodes a payment envelope, classic or contract.
 ///
-/// [`crate::sac_payment::verify_contract_call`] classifies the envelope for
-/// `context`. The facts of a contract transfer come from the payment it
-/// proves. Every other envelope decodes as [`decode_authoritative_args`]
-/// decodes it.
+/// [`crate::sac_payment::verify_contract_call`] sees the envelope first, so a
+/// contract call yields facts only as the verified transfer of `context`.
 ///
 /// # Errors
 ///
-/// The outer error is a refused contract call, which no caller may treat as an
-/// undecodable envelope. The inner error is one of
-/// [`decode_authoritative_args`] for any other envelope.
+/// The outer error is that of [`crate::sac_payment::verify_contract_call`]: a
+/// refused contract call, or a text above the input limit. The caller ends the
+/// operation with it and never treats it as an undecodable envelope, which some
+/// callers tolerate. The inner error is that of [`decode_authoritative_args`] for a
+/// classic payment.
 pub fn decode_pay_envelope(
     envelope_xdr_b64: &str,
     context: Option<&crate::sac_payment::SacPaymentContext>,
@@ -656,25 +454,25 @@ fn decode_classic_pay(envelope_xdr_b64: &str) -> Result<DecodedPayEnvelope, Enve
     Ok(decoded)
 }
 
-/// Typed decoded fields of a classic `stellar_claim_commit` envelope paired
-/// with its authoritative policy-evaluation JSON arguments.
+/// The facts of a claim envelope as typed fields beside its policy arguments.
 #[derive(Debug, Clone)]
 pub struct DecodedClaimEnvelope {
-    /// Authoritative JSON arguments for policy evaluation.
+    /// The facts [`decode_authoritative_args`] defines for
+    /// `stellar_claim_commit`, and `balance_id` with the value of
+    /// `balance_id_hex72`.
     pub args: serde_json::Value,
-    /// Decoded transaction source G-strkey.
+    /// The G account that claims: the operation source, else the transaction
+    /// source.
     pub source: String,
-    /// Decoded transaction fee in stroops (`tx.fee`).
+    /// The transaction fee in stroops.
     pub total_fee_stroops: u32,
 }
 
-/// Decodes a `stellar_claim_commit` envelope into typed fields and
-/// authoritative policy arguments.
+/// Decodes a claim envelope.
 ///
 /// # Errors
 ///
-/// Returns the same [`EnvelopeDecodeError`] variants as
-/// [`decode_authoritative_args`].
+/// The errors of [`decode_authoritative_args`] for `stellar_claim_commit`.
 pub fn decode_claim_envelope(
     envelope_xdr_b64: &str,
 ) -> Result<DecodedClaimEnvelope, EnvelopeDecodeError> {
@@ -689,12 +487,11 @@ pub fn decode_claim_envelope(
     })
 }
 
-/// Decodes the authoritative `stellar_pay_commit` policy facts of a classic or
-/// contract payment envelope, as [`decode_pay_envelope`] decodes them.
+/// Returns the policy arguments of [`decode_pay_envelope`].
 ///
 /// # Errors
 ///
-/// The two errors of [`decode_pay_envelope`].
+/// The two errors of [`decode_pay_envelope`], with the same obligation.
 pub fn decode_pay_args_with_context(
     envelope_xdr: &str,
     context: Option<&crate::sac_payment::SacPaymentContext>,
@@ -702,28 +499,6 @@ pub fn decode_pay_args_with_context(
     decode_pay_envelope(envelope_xdr, context).map(|decoded| decoded.map(|decoded| decoded.args))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool-specific decoders
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Extracts `stellar_pay` policy-engine args from a `Payment`,
-/// `PathPaymentStrictReceive`, or `PathPaymentStrictSend` operation.
-///
-/// # Debit sizing for path payments
-///
-/// The wallet's spendable-balance debit for a path payment is the SEND side,
-/// not the destination side: `PathPaymentStrictReceiveOp.send_max` is the
-/// maximum the signer authorizes to spend (the operation fails on-chain if
-/// the actual send amount would exceed it); `PathPaymentStrictSendOp.send_amount`
-/// is the exact amount the signer pays. `asset` / `amount_stroops` carry this
-/// send-side value for both path-payment kinds, matching the plain `Payment`
-/// case where `asset` / `amount_stroops` are already the debit.
-///
-/// The destination side is surfaced separately as `dest_asset` /
-/// `dest_amount_stroops` (informational only: what the recipient receives or
-/// receives at minimum), not sized by value caps. `destination` names the
-/// recipient account regardless of which asset is debited, so counterparty
-/// checks are unaffected by this distinction.
 fn decode_pay_args(
     total_fee_stroops: u32,
     sequence_number: i64,
@@ -739,6 +514,9 @@ fn decode_pay_args(
     .map(|decoded| decoded.args)
 }
 
+/// Sizes a path payment by its send side, which is what the source can lose.
+/// Value caps bound that amount; the destination side informs the policy and
+/// the approver.
 fn decode_pay_fields(
     total_fee_stroops: u32,
     sequence_number: i64,
@@ -772,11 +550,7 @@ fn decode_pay_fields(
         OperationBody::PathPaymentStrictReceive(pp) => PayShape::PathPayment {
             dest: &pp.destination,
             send_asset: &pp.send_asset,
-            // send_max is the maximum the signer authorizes to spend (the
-            // debit ceiling for a strict-receive path payment). A value cap
-            // or window-state record sized from this figure bounds the
-            // AUTHORIZED spend, not necessarily the exact settled amount
-            // (path payments on-chain may settle for less, never more).
+            // The operation fails on chain when it would cost more than this.
             send_debit_ceiling: pp.send_max,
             dest_asset: &pp.dest_asset,
             dest_amount: pp.dest_amount,
@@ -785,12 +559,9 @@ fn decode_pay_fields(
         OperationBody::PathPaymentStrictSend(pp) => PayShape::PathPayment {
             dest: &pp.destination,
             send_asset: &pp.send_asset,
-            // send_amount is the exact amount the signer pays.
             send_debit_ceiling: pp.send_amount,
             dest_asset: &pp.dest_asset,
-            // dest_min is the floor the recipient is guaranteed to receive;
-            // the actual receive amount depends on the path at execution
-            // time, so the floor is the best informational value available.
+            // The network delivers at least this; the path decides the rest.
             dest_amount: pp.dest_min,
         },
 
@@ -853,8 +624,6 @@ fn decode_pay_fields(
     })
 }
 
-/// Extracts `stellar_create_account` policy-engine args from a `CreateAccount`
-/// operation.
 fn decode_create_account_args(
     total_fee_stroops: u32,
     op: &stellar_xdr::Operation,
@@ -873,7 +642,6 @@ fn decode_create_account_args(
         }
     };
 
-    // account_id_to_strkey is infallible for XDR-decoded keys.
     let dest_strkey = account_id_to_strkey(&ca.destination);
 
     Ok(serde_json::json!({
@@ -884,32 +652,6 @@ fn decode_create_account_args(
     }))
 }
 
-/// Extracts `stellar_trustline` policy-engine args from a `ChangeTrust`
-/// operation.
-///
-/// # Returned JSON shape
-///
-/// ```json
-/// {
-///   "source": "G...",
-///   "total_fee_stroops": <u32>,
-///   "asset_code": "USDC",
-///   "asset_issuer": "G...",
-///   "limit_stroops": "<decimal i64 stroops>"
-/// }
-/// ```
-///
-/// `limit_stroops` mirrors `ChangeTrustOp.limit` exactly, as a decimal
-/// string.  An envelope built without an explicit limit carries `i64::MAX`, the
-/// unlimited trustline.
-///
-/// # Errors
-///
-/// Returns [`EnvelopeDecodeError::OperationKindMismatch`] when the single
-/// operation is not a `ChangeTrust` on a credit asset, and
-/// [`EnvelopeDecodeError::AssetCodeInvalid`] when [`strict_asset_code`] refuses
-/// its asset code. Issuer G-strkey encoding is infallible for XDR-decoded
-/// 32-byte keys.
 fn decode_change_trust_args(
     total_fee_stroops: u32,
     op: &stellar_xdr::Operation,
@@ -939,7 +681,8 @@ fn decode_change_trust_args(
     }))
 }
 
-/// Renders a claimable balance ID as `(hex72, B-strkey)`.
+/// Renders a claimable balance ID as 72 hex digits, the XDR type and the hash,
+/// and as its `B...` strkey.
 pub fn claimable_balance_ids(balance_id: &stellar_xdr::ClaimableBalanceId) -> (String, String) {
     let stellar_xdr::ClaimableBalanceId::ClaimableBalanceIdTypeV0(hash) = balance_id;
     let hex72 = format!("00000000{}", crate::hex::encode(&hash.0));
@@ -947,31 +690,6 @@ pub fn claimable_balance_ids(balance_id: &stellar_xdr::ClaimableBalanceId) -> (S
     (hex72, strkey)
 }
 
-/// Extracts `stellar_claim` policy-engine args from a `ClaimClaimableBalance`
-/// operation.
-///
-/// # Returned JSON shape
-///
-/// ```json
-/// {
-///   "source": "G...",
-///   "total_fee_stroops": <u32>,
-///   "balance_id_hex72": "00000000<64-hex-hash>",
-///   "balance_id_strkey": "B..."
-/// }
-/// ```
-///
-/// Both id renderings are re-derived from the HMAC-bound XDR (not taken from
-/// caller-supplied args), matching this module's authoritative-args
-/// discipline: policy evaluation and the balance-id used for the
-/// commit-phase entry re-fetch both come from the envelope, not from
-/// arguments an attacker could have tampered with between simulate and
-/// commit.
-///
-/// # Errors
-///
-/// Returns [`EnvelopeDecodeError::OperationKindMismatch`] when the single
-/// operation is not a `ClaimClaimableBalance`.
 fn decode_claim_args(
     total_fee_stroops: u32,
     op: &stellar_xdr::Operation,
@@ -1000,35 +718,29 @@ fn decode_claim_args(
     }))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Classic transaction summary for approval surfaces
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The classic transaction kind a pending approval holds.
-///
-/// Each kind groups the operations that an approval surface summarizes for one
-/// approval class; each variant names the operations it accepts.
+/// The approval class of a classic transaction, which decides the operations
+/// [`classic_summary`] accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ClassicTransactionKind {
-    /// A payment approval: a `Payment`, a path payment, or a `CreateAccount`.
+    /// A `Payment`, a path payment or a `CreateAccount`.
     Payment,
-    /// A `ChangeTrust` approval.
+    /// A `ChangeTrust` on a credit asset.
     Trustline,
-    /// A `ClaimClaimableBalance` approval.
+    /// A `ClaimClaimableBalance`.
     Claim,
 }
 
-/// The memo of a classic transaction.
+/// The memo of a transaction, with its signed type.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ClassicMemo {
-    /// The transaction carries no memo.
+    /// No memo.
     None,
-    /// A text memo, exactly as the envelope carries it.
+    /// A text memo, unescaped. A surface that prints it escapes it.
     Text(String),
-    /// An id memo.
+    /// An ID memo.
     Id(#[serde(with = "crate::wire_stroops::u64")] u64),
     /// A hash memo.
     Hash([u8; 32]),
@@ -1049,9 +761,12 @@ impl ClassicMemo {
         }
     }
 
-    /// The authoritative policy facts, retaining the legacy text-or-null
-    /// `memo` field. IDs are canonical decimal strings and hashes are lowercase
-    /// hex, so neither integer precision nor the memo kind is lost.
+    /// Returns the memo facts of the policy arguments.
+    ///
+    /// `memo_kind` holds [`MemoKind::as_str`]. `memo` holds the text of a text
+    /// memo and is `null` for every other kind. The value of another kind is in
+    /// `memo_id` as decimal digits, or in `memo_hash` or `memo_return` as
+    /// lowercase hex, so no kind passes for another.
     #[must_use]
     pub fn policy_fields(&self) -> serde_json::Map<String, serde_json::Value> {
         use serde_json::Value;
@@ -1075,8 +790,11 @@ impl ClassicMemo {
         fields
     }
 
-    /// Writes the policy facts into `args`, replacing every memo fact it
-    /// held, so no other source supplies one.
+    /// Replaces the memo facts in `args`, so that none of another source stays.
+    ///
+    /// # Panics
+    ///
+    /// When `args` is neither a JSON object nor `null`.
     pub fn insert_policy_fields(&self, args: &mut serde_json::Value) {
         if let Some(object) = args.as_object_mut() {
             for key in MEMO_FACT_KEYS {
@@ -1088,7 +806,10 @@ impl ClassicMemo {
         }
     }
 
-    /// Missing, malformed or contradictory facts carry no known memo.
+    /// Reads the memo back from policy arguments.
+    ///
+    /// Absent, malformed or contradictory facts give `None`, an unknown memo. The
+    /// caller must not treat it as [`Self::None`], a known absence.
     pub(crate) fn from_policy_args(args: &serde_json::Value) -> Option<Self> {
         let memo = match args.get("memo_kind")?.as_str()? {
             "none" => Self::None,
@@ -1113,8 +834,8 @@ impl ClassicMemo {
             .then_some(memo)
     }
 
-    /// Formats the memo with its signed type. The caller escapes this text
-    /// for its output surface.
+    /// Formats the memo with its type. A text memo is not escaped: the caller
+    /// escapes the result for its surface.
     #[must_use]
     pub fn display(&self) -> String {
         match self {
@@ -1130,7 +851,8 @@ impl ClassicMemo {
 impl TryFrom<&stellar_xdr::Memo> for ClassicMemo {
     type Error = EnvelopeDecodeError;
 
-    /// Preserves the signed kind and bytes, refusing text that is not UTF-8.
+    /// Keeps the kind and the exact value. Text that is not UTF-8 is refused,
+    /// because a lossy rendering would show another memo than the signed one.
     fn try_from(memo: &stellar_xdr::Memo) -> Result<Self, Self::Error> {
         use stellar_xdr::Memo;
         Ok(match memo {
@@ -1149,112 +871,108 @@ impl TryFrom<&stellar_xdr::Memo> for ClassicMemo {
     }
 }
 
-/// The operation facts of a classic transaction or verified contract payment.
+/// The operation an approval surface shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ClassicOperation {
     /// A `Payment`.
     Payment {
-        /// The destination as the envelope names it: a G-strkey, or an
-        /// M-strkey for a muxed destination.
+        /// The complete G or M destination.
         destination: String,
-        /// `"XLM"` or `"CODE:Gissuer"`.
+        /// `XLM` or `CODE:ISSUER`.
         asset: String,
         /// The amount in stroops.
         amount_stroops: i64,
     },
     /// A `PathPaymentStrictSend` or `PathPaymentStrictReceive`.
+    ///
+    /// The summary does not tell the two apart and omits the assets between the
+    /// ends. A caller that needs either inspects the operation.
     PathPayment {
-        /// The destination as the envelope names it.
+        /// The complete G or M destination.
         destination: String,
-        /// The asset the source pays.
+        /// The asset the source pays, as `XLM` or `CODE:ISSUER`.
         send_asset: String,
-        /// The most the source pays: `send_amount` for strict send,
-        /// `send_max` for strict receive.
+        /// The most the source pays, in stroops: `send_amount` of a strict send,
+        /// `send_max` of a strict receive.
         send_amount_stroops: i64,
-        /// The asset the destination receives.
+        /// The asset the destination receives, as `XLM` or `CODE:ISSUER`.
         dest_asset: String,
-        /// What the destination receives: `dest_amount` for strict receive,
-        /// the floor `dest_min` for strict send.
+        /// What the destination receives, in stroops: `dest_amount` of a strict
+        /// receive, the minimum `dest_min` of a strict send.
         dest_amount_stroops: i64,
     },
     /// A `CreateAccount`.
     CreateAccount {
-        /// The account created.
+        /// The G account to create.
         destination: String,
         /// The starting balance in stroops of XLM.
         starting_balance_stroops: i64,
     },
     /// A `ChangeTrust` on a credit asset.
     ChangeTrust {
-        /// The asset code.
+        /// The asset code, in its signed letter case.
         asset_code: String,
         /// The issuer G-strkey.
         asset_issuer: String,
-        /// The limit in stroops; `None` is the unlimited limit `i64::MAX`.
+        /// The limit in stroops; `None` is the unlimited `i64::MAX`.
         limit_stroops: Option<i64>,
     },
     /// A `ClaimClaimableBalance`.
     ClaimClaimableBalance {
-        /// The canonical 72-hex balance id.
+        /// The balance ID as 72 hex digits.
         balance_id_hex72: String,
-        /// The `B...` strkey of the balance id.
+        /// The balance ID as a `B...` strkey.
         balance_id_strkey: String,
     },
-    /// A classic-asset transfer to a C contract through the asset's contract,
-    /// verified by [`crate::sac_payment::verify_sac_payment`].
+    /// A transfer of a classic asset to a contract through the asset's contract,
+    /// taken from a [`crate::sac_payment::VerifiedSacPayment`].
     SacTransfer {
-        /// The full C recipient.
+        /// The complete C destination.
         destination: String,
-        /// `"XLM"` or `"CODE:Gissuer"`.
+        /// `XLM` or `CODE:ISSUER`.
         asset: String,
         /// The amount in stroops.
         amount_stroops: i64,
-        /// The transaction fee minus the resource fee.
+        /// The transaction fee less the resource fee; `None` when the two do not
+        /// fit together.
         inclusion_fee_stroops: Option<u32>,
-        /// The Soroban resource fee, including any restoration charge.
+        /// The Soroban resource fee, any restoration charge included; `None`
+        /// together with the inclusion fee.
         resource_fee_stroops: Option<u32>,
     },
 }
 
-/// The details of a single-operation transaction an approval surface shows,
-/// decoded from a classic envelope or a verified contract payment.
+/// The transaction details an approval surface shows, from a classic envelope or
+/// a verified contract payment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ClassicSummary {
-    /// The effective source G-strkey: the operation source, else the
-    /// transaction source.
+    /// The G account that pays: the operation source, else the transaction
+    /// source.
     pub source: String,
-    /// The transaction fee in stroops.
+    /// The whole transaction fee in stroops.
     pub fee_stroops: u32,
-    /// The transaction sequence number.
+    /// The sequence number the transaction consumes.
     pub seq_num: i64,
-    /// The transaction memo.
+    /// The memo.
     pub memo: ClassicMemo,
-    /// The single operation.
+    /// The operation.
     pub operation: ClassicOperation,
 }
 
-/// Decodes the details an approval surface shows for a classic pending
-/// approval from its envelope.
+/// Decodes the details an approver reads before consenting to a classic
+/// envelope.
 ///
-/// The decode shares [`decode_authoritative_args`]'s bounded XDR read,
-/// single-operation rule, and operation-source override. Operation dispatch
-/// follows [`ClassicTransactionKind`]: `ClassicTransactionKind::Payment`
-/// accepts `CreateAccount` alongside payment and path-payment operations,
-/// whereas [`decode_authoritative_args`] splits `stellar_pay_commit` from
-/// `stellar_create_account_commit`. It refuses what an approval surface cannot
-/// show faithfully: a text memo that is not UTF-8, an asset code that
-/// [`strict_asset_code`] refuses, and a trustline on a pool share or on XLM.
+/// It refuses what an approver could misread. A failed summary must end the
+/// approval.
 ///
 /// # Errors
 ///
-/// Returns the [`EnvelopeDecodeError`] of a malformed envelope, a fee-bump
-/// or legacy envelope, an operation count other than one, an operation the
-/// kind does not accept, or one of the refusals above
-/// ([`EnvelopeDecodeError::XdrDecode`] for the memo,
-/// [`EnvelopeDecodeError::AssetCodeInvalid`] for an asset code,
-/// [`EnvelopeDecodeError::OperationKindMismatch`] for the trustline asset).
+/// - The envelope refusals of [`decode_authoritative_args`].
+/// - [`EnvelopeDecodeError::OperationKindMismatch`]: an operation that `kind`
+///   does not accept, or a trustline on XLM or on a pool share.
+/// - [`EnvelopeDecodeError::AssetCodeInvalid`]: an invalid asset code.
 pub fn classic_summary(
     envelope_xdr_b64: &str,
     kind: ClassicTransactionKind,
@@ -1340,8 +1058,6 @@ pub fn classic_summary(
     })
 }
 
-/// Renders a `MuxedAccount` as the strkey it is: a G-strkey for a plain
-/// account, an M-strkey (account and mux id) for a muxed one.
 fn muxed_account_to_display_strkey(muxed: &stellar_xdr::MuxedAccount) -> String {
     match muxed {
         stellar_xdr::MuxedAccount::Ed25519(_) => muxed_account_to_strkey(muxed),
@@ -1355,11 +1071,11 @@ fn muxed_account_to_display_strkey(muxed: &stellar_xdr::MuxedAccount) -> String 
     }
 }
 
-/// Renders an asset as `"XLM"` or `"CODE:Gissuer"`.
+/// Renders an asset as `XLM` or `CODE:ISSUER`.
 ///
 /// # Errors
 ///
-/// Returns [`EnvelopeDecodeError::AssetCodeInvalid`] for every asset code that
+/// Returns [`EnvelopeDecodeError::AssetCodeInvalid`] for a code that
 /// [`strict_asset_code`] refuses.
 pub fn strict_asset_string(asset: &stellar_xdr::Asset) -> Result<String, EnvelopeDecodeError> {
     match asset {
@@ -1377,9 +1093,8 @@ pub fn strict_asset_string(asset: &stellar_xdr::Asset) -> Result<String, Envelop
     }
 }
 
-/// Returns the asset code and the issuer G-strkey of a trustline on a credit
-/// asset, refusing one on XLM or on a pool share and every asset code that
-/// [`strict_asset_code`] refuses.
+/// Refuses a trustline on XLM, which the network refuses too, and one on a pool
+/// share, which has no code and issuer to judge.
 fn trustline_credit_asset(
     line: &stellar_xdr::ChangeTrustAsset,
 ) -> Result<(String, String), EnvelopeDecodeError> {
@@ -1398,10 +1113,11 @@ fn trustline_credit_asset(
     Ok((strict_asset_code(code)?, account_id_to_strkey(issuer)))
 }
 
-/// Returns the asset code of a 4-byte or 12-byte XDR code field as the network
-/// reads it: ASCII letters and digits, followed only by NUL padding. A code of
-/// 1 to 4 characters belongs in the 4-byte form, a longer one in the 12-byte
-/// form.
+/// Reads the 4-byte or 12-byte XDR code field of an asset by the network's rule:
+/// ASCII letters and digits, then only NUL padding.
+///
+/// A code of 1 to 4 characters belongs in the 4-byte form, a longer one in the
+/// 12-byte form, so no two encodings read as the same code.
 ///
 /// # Errors
 ///
@@ -1433,14 +1149,7 @@ pub fn strict_asset_code(bytes: &[u8]) -> Result<String, EnvelopeDecodeError> {
     Ok(code.iter().map(|b| char::from(*b)).collect())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helper: OperationBody name without echoing field values
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns a short, non-sensitive name for an `OperationBody` variant.
-///
-/// Used in [`EnvelopeDecodeError::OperationKindMismatch`] to describe the
-/// found variant without echoing any field values.
+/// Names the operation without its values, for an error text.
 fn op_body_kind_name(body: &stellar_xdr::OperationBody) -> &'static str {
     use stellar_xdr::OperationBody;
     match body {
@@ -1473,10 +1182,6 @@ fn op_body_kind_name(body: &stellar_xdr::OperationBody) -> &'static str {
         OperationBody::RestoreFootprint(_) => "RestoreFootprint",
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Unit tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -1,55 +1,17 @@
 //! Minimum-reserve guard criterion.
 //!
-//! [`MinimumReserveCriterion`] refuses to allow a transaction that would leave
-//! the source account below its Stellar minimum reserve plus a configured safety
-//! margin.
-//!
-//! # TOML shape
-//!
 //! ```toml
 //! { kind = "minimum_reserve", margin_stroops = 5_0000000 }
 //! ```
-//!
-//! # Logic
-//!
-//! `amount_stroops` is the sum of the call's native-XLM debit (outflow) legs,
-//! read from the typed value descriptor ([`EvalContext::value`]); a token-only
-//! move is not a native debit and does not reduce the native reserve.
 //!
 //! ```text
 //! reserve_required = account.unspendable_native_stroops(BASE_RESERVE_STROOPS)
 //!                  + opened_subentries * BASE_RESERVE_STROOPS
 //!                  + margin_stroops
-//! post_balance     = pre_balance - (amount_stroops + total_fee_stroops) [checked]
+//! post_balance     = pre_balance - (native_debit + total_fee)
 //!
 //! if post_balance < reserve_required → DenyReason::MinimumReserveBreached
 //! ```
-//!
-//! `unspendable_native_stroops` is the account's reserve, sponsorship
-//! included, plus its selling liabilities: the network lets neither be spent.
-//!
-//! `opened_subentries` counts the trustline legs whose asset the account
-//! view does not show a trustline for, including a view that cannot tell.
-//! A trustline that already exists adds no reserve.
-//!
-//! # Missing account view (fail-closed)
-//!
-//! When `ctx.provisional` is `true`, evaluation returns `Ok(None)` before
-//! value classification or account reads. In strict evaluation
-//! (`ctx.provisional == false`), an unsizable call is denied with
-//! `DenyReason::UnsizableValueEffect` before reading the account view.
-//! Otherwise, a missing `ctx.account_view` returns
-//! `Err(PolicyError::CriterionEvaluationFailed)` rather than passing.
-//!
-//! Strict dispatch sites must supply `ctx.account_view` (such as via
-//! `AccountViewAdapter`) for policies with `kind = "minimum_reserve"` to
-//! succeed.
-//!
-//! # CAP-0073 note
-//!
-//! If CAP-0073 is accepted by the Stellar protocol, the reserve formula
-//! `(2 + subentries + net_sponsoring) * base_reserve` may change.  Update
-//! `AccountReservesView::unspendable_native_stroops` at protocol release.
 
 use crate::policy::v1::criteria::Criterion;
 use crate::policy::v1::value::{ActionKind, ValueEffects, ValueGate, classify_value};
@@ -57,44 +19,15 @@ use crate::policy::v1::{AccountReserveLookupError, AccountReservesView, EvalCont
 use crate::policy::{DenyReason, PolicyError};
 use crate::protocol_consts::BASE_RESERVE_STROOPS;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// MinimumReserveCriterion
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Minimum-reserve guard criterion.
+/// Refuses a call that would leave the source account below its Stellar minimum
+/// reserve plus a margin.
 ///
-/// Checks that the account balance after the transaction will be at least
-/// `unspendable_native_stroops(BASE_RESERVE_STROOPS) + margin_stroops`, plus
-/// one `BASE_RESERVE_STROOPS` for each trustline the call opens.
+/// The reserve term includes sponsored entries and selling liabilities, which
+/// the network does not let the account spend
+/// ([`AccountReservesView::unspendable_native_stroops`]).
 ///
-/// # Missing account view (fail-closed)
-///
-/// Provisional evaluation (`ctx.provisional == true`) returns `Ok(None)`
-/// before value classification or account access. In strict evaluation, an
-/// unsizable call denies with `DenyReason::UnsizableValueEffect` before
-/// reading the account view, and a missing `ctx.account_view` returns
-/// `Err(PolicyError::CriterionEvaluationFailed)`.
-///
-/// Strict dispatch sites must supply `ctx.account_view` (such as via
-/// `AccountViewAdapter`) for policies with `kind = "minimum_reserve"` to
-/// succeed.
-///
-/// # CAP-0073 note
-///
-/// If CAP-0073 is accepted by the Stellar protocol, the reserve formula
-/// `(2 + subentries + net_sponsoring) * base_reserve` may change.  Update
-/// `AccountReservesView::unspendable_native_stroops` at protocol release.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::minimum_reserve::MinimumReserveCriterion;
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-///
-/// let criterion = MinimumReserveCriterion::new(5_0000000);
-/// assert_eq!(criterion.kind(), "minimum_reserve");
-/// assert_eq!(criterion.margin_stroops(), 5_0000000);
-/// ```
+/// A contract has no classic account entry and so no reserve. The strict
+/// evaluation therefore refuses the calls of a smart account.
 #[derive(Debug, Clone)]
 pub struct MinimumReserveCriterion {
     /// Safety margin in stroops added to the protocol minimum reserve.
@@ -102,20 +35,9 @@ pub struct MinimumReserveCriterion {
 }
 
 impl MinimumReserveCriterion {
-    /// Constructs a new [`MinimumReserveCriterion`].
-    ///
-    /// `margin_stroops` is added to the reserve and selling liabilities of the
-    /// account and to one `BASE_RESERVE_STROOPS` for each trustline the call
-    /// opens.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::minimum_reserve::MinimumReserveCriterion;
-    ///
-    /// let criterion = MinimumReserveCriterion::new(1_0000000); // 1 XLM margin
-    /// assert_eq!(criterion.margin_stroops(), 1_0000000);
-    /// ```
+    /// Constructs a guard that adds `margin_stroops` to the protocol reserve.
+    /// This function does not check that the margin is nonnegative; the policy
+    /// loader does.
     #[must_use]
     pub fn new(margin_stroops: i64) -> Self {
         Self { margin_stroops }
@@ -133,39 +55,25 @@ impl Criterion for MinimumReserveCriterion {
         "minimum_reserve"
     }
 
-    /// Evaluates the minimum-reserve guard.
+    /// Compares the balance after the native debit and the fee with the
+    /// required reserve. Equality passes.
     ///
-    /// Returns `Ok(None)` when the post-transaction balance is at or above the
-    /// required reserve (`unspendable_native_stroops + opened_subentries *
-    /// BASE_RESERVE_STROOPS + margin_stroops`), where `opened_subentries`
-    /// counts the trustlines the call opens.
-    ///
-    /// Returns `Ok(Some(DenyReason::MinimumReserveBreached))` when the
-    /// post-transaction balance would fall below the required reserve.
-    ///
-    /// Returns `Ok(Some(DenyReason::UnsizableValueEffect))` first when the
-    /// call's value cannot be sized.
-    ///
-    /// Returns `Ok(None)` without reading the account when the evaluation is
-    /// provisional.
+    /// A provisional evaluation passes without reading the account; the strict
+    /// evaluation before signing applies this check. A strict evaluation denies
+    /// a call whose value cannot be sized before it reads the account.
     ///
     /// # Errors
     ///
-    /// - [`PolicyError::CriterionEvaluationFailed`] when `ctx.account_view`
-    ///   is `None` for a call whose value is sized or read only.
-    /// - [`PolicyError::CriterionEvaluationFailed`] when
-    ///   `account_view.balance_stroops()` or
-    ///   `account_view.unspendable_native_stroops()` returns an error
-    ///   (amount unreadable or parse failure, or no valid reserve).
-    /// - [`PolicyError::CriterionEvaluationFailed`] when a native-XLM debit leg
-    ///   of the value descriptor carries no resolvable amount; an unresolvable
-    ///   native debit refuses rather than passing as a zero debit.
-    /// - [`PolicyError::AccountingInvalid`] for negative debit or fee facts,
-    ///   or a malformed or missing classic fee.
-    /// - [`PolicyError::AccountingOverflow`] when native arithmetic overflows.
+    /// - [`PolicyError::CriterionEvaluationFailed`] when `ctx.account_view` is
+    ///   `None`, its balance or reserve is unreadable, or a native debit leg
+    ///   has no resolvable amount. A missing view is a fault of the dispatch
+    ///   site and must not bypass the check.
+    /// - [`PolicyError::AccountingInvalid`] for a negative native debit, and
+    ///   for a fee that is negative, malformed, or missing. A call without
+    ///   value effects and an x402 authorization may omit the fee.
+    /// - [`PolicyError::AccountingOverflow`] when the debit, the balance after
+    ///   it, or the required reserve does not fit.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
-        // A provisional evaluation reads no account; the strict evaluation
-        // before signing applies this check.
         if ctx.provisional {
             return Ok(None);
         }
@@ -174,9 +82,6 @@ impl Criterion for MinimumReserveCriterion {
             ValueGate::NotApplicable => None,
             ValueGate::Effects(effects) => Some(effects),
         };
-        // Fail-closed: account_view = None means the dispatch site has not
-        // wired up the account state.  Silently passing would allow every
-        // call to bypass the reserve guard when the wiring is absent.
         let account_view =
             ctx.account_view
                 .ok_or_else(|| PolicyError::CriterionEvaluationFailed {
@@ -205,10 +110,6 @@ impl Criterion for MinimumReserveCriterion {
         let amount_stroops = extract_amount_stroops(ctx, effects)?;
         let total_fee_stroops = extract_total_fee_stroops(ctx)?;
 
-        // The reserve compare and the `DenyReason` payload are i128 end to end.
-        // `amount_stroops` may carry an i128 token quantity. The balance, the
-        // fee, the opened reserve, and the margin are i64 at their sources and
-        // are promoted here, so no term is narrowed or clamped.
         let pre_balance = i128::from(pre_balance);
         let debit = amount_stroops
             .checked_add(i128::from(total_fee_stroops))
@@ -240,27 +141,18 @@ impl Criterion for MinimumReserveCriterion {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Extracts the transaction's native-XLM debit in stroops from the classified
-/// value effects.
+/// Sums the native debit legs of a call in stroops.
 ///
-/// - `None` (no value effect) returns `0`; the reserve check still runs on the
-///   decoded envelope fee via [`extract_total_fee_stroops`].
-/// - `Some(effects)` sums the debit legs whose asset is native, including
-///   aliases and the current network's native asset contract. A non-native leg
-///   (a token-only move) contributes 0 to the reserve debit because it does
-///   not reduce the native reserve. A native debit leg with an unresolvable
-///   (`None`) amount is refused fail-closed so an unresolvable server-derived
-///   amount is never sized as a zero debit.
+/// The native asset contract of the network counts as native. A leg in another
+/// asset does not reduce the native balance and adds nothing. Without value
+/// effects the debit is `0`, and the caller still compares the fee.
 ///
 /// # Errors
 ///
 /// Returns [`PolicyError::CriterionEvaluationFailed`] when a native debit leg
-/// carries no resolvable amount, [`PolicyError::AccountingInvalid`] for a
-/// negative native debit, and [`PolicyError::AccountingOverflow`] on overflow.
+/// has no resolvable amount, so an unknown debit is never counted as zero.
+/// Returns [`PolicyError::AccountingInvalid`] for a negative debit and
+/// [`PolicyError::AccountingOverflow`] when the sum does not fit.
 pub(super) fn extract_amount_stroops(
     ctx: &EvalContext<'_>,
     effects: Option<&ValueEffects>,
@@ -272,8 +164,6 @@ pub(super) fn extract_amount_stroops(
     let mut sum: i128 = 0;
     for leg in effects.legs() {
         if !leg.is_native_debit(ctx.profile.chain_id.network_passphrase()) {
-            // A non-native debit (or a non-debit leg such as Claim/Trustline)
-            // does not reduce the native reserve.
             continue;
         }
         let amount = leg
@@ -290,12 +180,15 @@ pub(super) fn extract_amount_stroops(
     Ok(sum)
 }
 
-/// Counts the subentries the legs of `effects` open on the account of
-/// `account_view`, with assets compared under `network_passphrase`.
+/// Counts the trustlines that the legs of `effects` open on the account of
+/// `account_view`.
 ///
-/// A trustline leg opens one unless the account view shows a trustline for
-/// its asset. A view that cannot tell, or a leg without an asset, counts as
-/// opening one. Every other leg kind opens no subentry on the source.
+/// A trustline leg counts unless the view shows a trustline for its asset. A
+/// view that cannot tell counts as opening one.
+///
+/// A pool share trustline has no asset and counts once, although it takes two
+/// subentries (CAP-38). The account view must add the second one, as the view
+/// of the SEP-43 effects gate does.
 #[must_use]
 pub fn opened_subentries(
     effects: &ValueEffects,
@@ -316,11 +209,15 @@ pub fn opened_subentries(
     i64::try_from(opened).unwrap_or(i64::MAX)
 }
 
-/// Extracts the decoded envelope's total transaction fee in stroops.
+/// Reads the total transaction fee in stroops from the arguments.
 ///
-/// `decode_authoritative_args` and the CLI full-mode argument maps write this
-/// value as a JSON number. A missing fee is allowed only for a value-less
-/// action or x402 authorization, whose payer pays no envelope fee here.
+/// A missing fee counts as zero only for a call without value effects and for
+/// an x402 authorization, whose payer pays no envelope fee.
+///
+/// # Errors
+///
+/// Returns [`PolicyError::AccountingInvalid`] when the fee is missing for any
+/// other call, is not a JSON integer in the `i64` range, or is negative.
 pub(super) fn extract_total_fee_stroops(ctx: &EvalContext<'_>) -> Result<i64, PolicyError> {
     let fee = match ctx.args.get("total_fee_stroops") {
         Some(value) => value.as_i64().ok_or(PolicyError::AccountingInvalid)?,
@@ -342,10 +239,6 @@ pub(super) fn extract_total_fee_stroops(ctx: &EvalContext<'_>) -> Result<i64, Po
     }
     Ok(fee)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

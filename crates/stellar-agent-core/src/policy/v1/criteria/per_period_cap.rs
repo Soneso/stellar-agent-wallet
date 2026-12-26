@@ -1,51 +1,8 @@
 //! Per-period aggregate amount cap criterion.
 //!
-//! `PerPeriodCapCriterion` enforces that the aggregate amount transferred
-//! within a rolling time window does not exceed a configured maximum in stroops
-//! for a given asset.  It reads accumulated state from `PolicyStateStore`;
-//! recording a new entry after a successful commit is the dispatch site's
-//! responsibility.
-//!
-//! # Sliding-window design
-//!
-//! Entries accumulate in the state store and are evicted lazily on each query.
-//! There is no background sweeper.
-//!
-//! # TOML shape
-//!
 //! ```toml
 //! { kind = "per_period_cap", asset = "native", window = "1d", max_stroops = 5_000_000_000 }
 //! ```
-//!
-//! Supported `window` values: `"1m"`, `"5m"`, `"1h"`, `"1d"`, `"1w"`.
-//! Any other value is rejected at construction time with
-//! [`PolicyError::PolicyFileParseFailed`].
-//!
-//! # Clock-skew tolerance
-//!
-//! `now_ms` is the evaluation instant [`EvalContext::now_ms`]. Host-dated pending
-//! entries up to 30 seconds in the future are tolerated; beyond that,
-//! [`PolicyError::CriterionEvaluationFailed`] is returned.
-//!
-//! # Read-only evaluation
-//!
-//! This criterion only reads accumulated state.  After a successful commit the
-//! dispatch site must append a new entry to the state store via
-//! `PolicyStateStore::append`.  This decoupling keeps the evaluator
-//! side-effect-free and avoids double-counting on re-evaluation.
-//!
-//! # Value sizing
-//!
-//! Evaluation is driven by the typed value descriptor in `ctx.value` via
-//! [`crate::policy::v1::value::classify_value`]. It sums every debit leg whose
-//! asset matches this criterion under
-//! [`crate::policy::v1::asset_equivalence::assets_equivalent`].
-//!
-//! Read-only calls are not applicable unless a single-call `MovesValue` tool
-//! lacks populated value effects, which fails closed with
-//! [`DenyReason::UnsizableValueEffect`]. Opaque calls also fail closed with
-//! [`DenyReason::UnsizableValueEffect`].
-//!
 
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::bundle::{BundleStateOverlay, InnerOpDescriptor};
@@ -56,26 +13,10 @@ use crate::policy::v1::criteria::state_store::{StateKey, WindowEntry, WindowLimi
 use crate::policy::v1::value::asset_normalise;
 use crate::policy::{DenyReason, PolicyError};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Window
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Parsed rolling-window duration for the per-period cap.
+/// The length of a rolling accounting window.
 ///
-/// Constructed from the TOML `window` string field via [`Window::parse`].
-/// Stores the window duration in seconds (`secs`) and its canonical string
-/// label (`label`); [`Self::as_secs`] returns the seconds value used for
-/// key derivation and eviction.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::per_period_cap::Window;
-///
-/// let w = Window::parse("1d").unwrap();
-/// assert_eq!(w.as_secs(), 86_400);
-/// assert_eq!(w.label(), "1d");
-/// ```
+/// Only the lengths that [`Window::parse`] accepts exist, so no window exceeds
+/// [`MAX_SUPPORTED_WINDOW_SECS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Window {
     secs: u64,
@@ -98,18 +39,9 @@ impl Window {
     ///
     /// ```
     /// use stellar_agent_core::policy::v1::criteria::per_period_cap::Window;
-    /// use stellar_agent_core::policy::PolicyError;
     ///
-    /// assert_eq!(Window::parse("1m").unwrap().as_secs(), 60);
-    /// assert_eq!(Window::parse("5m").unwrap().as_secs(), 300);
-    /// assert_eq!(Window::parse("1h").unwrap().as_secs(), 3_600);
     /// assert_eq!(Window::parse("1d").unwrap().as_secs(), 86_400);
-    /// assert_eq!(Window::parse("1w").unwrap().as_secs(), 604_800);
-    ///
-    /// assert!(matches!(
-    ///     Window::parse("2d"),
-    ///     Err(PolicyError::PolicyFileParseFailed { .. }),
-    /// ));
+    /// assert!(Window::parse("2d").is_err());
     /// ```
     pub fn parse(s: &str) -> Result<Self, PolicyError> {
         match s {
@@ -145,62 +77,35 @@ impl Window {
         self.secs
     }
 
-    /// Returns the human-readable label (e.g. `"1d"`).
+    /// Returns the policy file spelling, for example `"1d"`.
     #[must_use]
     pub fn label(self) -> &'static str {
         self.label
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// PerPeriodCapCriterion
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Per-period aggregate amount cap criterion.
+/// Caps the amount of one asset that calls debit within a rolling window.
 ///
-/// Checks that `period_used_stroops + attempted_stroops ≤ max_stroops` for the
-/// configured asset within a rolling window.  If the cap would be exceeded,
-/// returns [`DenyReason::PerPeriodCapExceeded`].
+/// An evaluation only reads the recorded usage, so evaluating a call twice does
+/// not count it twice. [`Criterion::record_confirmed`] adds a call to the
+/// usage.
 ///
-/// The criterion only reads accumulated state from [`crate::policy::v1::criteria::PolicyStateStore`].
-/// Recording a new entry after a successful commit is the dispatch site's
-/// responsibility.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::per_period_cap::{PerPeriodCapCriterion, Window};
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-///
-/// let w = Window::parse("1d").unwrap();
-/// let criterion = PerPeriodCapCriterion::new("native".into(), w, 5_000_000_000);
-/// assert_eq!(criterion.kind(), "per_period_cap");
-/// ```
+/// In a bundle, earlier inners count toward the cap, but this criterion does
+/// not record a confirmed bundle. A rule for bundles also needs
+/// [`super::BundlePerPeriodCapCriterion`], or later calls do not see the
+/// bundle's debits.
 #[derive(Debug, Clone)]
 pub struct PerPeriodCapCriterion {
-    /// Asset identifier: `"native"` or `"CODE:G…ISSUER"`.
+    /// A native alias, `"CODE:GISSUER"`, or a contract address.
     asset: String,
     /// Rolling window duration.
     window: Window,
-    /// Maximum aggregate stroops within the window.
-    ///
-    /// `i128` because a token quantity aggregated over many legs (e.g.
-    /// Soroban SAC transfers) can exceed `i64::MAX`.
+    /// Maximum of the recorded usage plus the call, in stroops.
     max_stroops: i128,
 }
 
 impl PerPeriodCapCriterion {
-    /// Constructs a new [`PerPeriodCapCriterion`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::policy::v1::criteria::per_period_cap::{PerPeriodCapCriterion, Window};
-    ///
-    /// let w = Window::parse("1h").unwrap();
-    /// let cap = PerPeriodCapCriterion::new("native".into(), w, 1_000_000_000);
-    /// assert_eq!(cap.max_stroops(), 1_000_000_000);
-    /// ```
+    /// Constructs a cap of `max_stroops` for `asset` within `window`.
     #[must_use]
     pub fn new(asset: String, window: Window, max_stroops: i128) -> Self {
         Self {
@@ -247,23 +152,23 @@ impl Criterion for PerPeriodCapCriterion {
         "per_period_cap"
     }
 
-    /// Evaluates the per-period cap.
+    /// Compares the recorded usage plus the matching debits with the cap.
+    /// Equality passes.
     ///
-    /// Returns `Ok(None)` when the call is not applicable or has no debit leg
-    /// matching the configured asset. Denies with
-    /// [`DenyReason::UnsizableValueEffect`] for opaque or unpopulated
-    /// `MovesValue` calls, [`DenyReason::PerPeriodCapOverflow`] when a sum
-    /// overflows before the attempt is added to the recorded usage, and
-    /// [`DenyReason::PerPeriodCapExceeded`] when the total exceeds
-    /// `max_stroops` or adding the attempt to the recorded usage overflows.
+    /// A call without a debit in the asset passes. A call whose value cannot be
+    /// sized returns [`DenyReason::UnsizableValueEffect`], whatever its asset.
+    /// [`DenyReason::PerPeriodCapOverflow`] reports usage or debits that do not
+    /// fit `i128` on their own; if only their sum does not fit, the denial is
+    /// [`DenyReason::PerPeriodCapExceeded`].
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::CriterionEvaluationFailed`] when a debit leg
-    /// lacks `asset` or a matching debit leg lacks `amount`, or when the state
-    /// store returns an error other than `SumOverflow` (such as lock poisoning,
-    /// clock skew, or horizon overflow). Returns
-    /// [`PolicyError::AccountingInvalid`] when a matching amount is negative.
+    /// Returns [`PolicyError::CriterionEvaluationFailed`] when a debit leg has
+    /// no asset or a matching debit leg has no amount. A state-store failure
+    /// other than [`super::state_store::StateStoreError::SumOverflow`], such as
+    /// clock skew or an overflowing count, returns it too.
+    /// Returns [`PolicyError::AccountingInvalid`] for a negative matching
+    /// debit.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let sum =
             match checked_asset_debit_sum(ctx, &self.asset, self.kind(), &self.overflow_refusal())?
@@ -276,22 +181,7 @@ impl Criterion for PerPeriodCapCriterion {
         self.check_window(ctx, sum)
     }
 
-    /// Accumulates this inner's amount into the overlay using the SAME
-    /// `StateKey` as `evaluate`.
-    ///
-    /// Derives `StateKey::new(ctx.profile_name, 1, criterion_asset, window_secs)`
-    /// (matching the key constructed in `evaluate`), so that the overlay write
-    /// is guaranteed to be read back correctly on the next inner's `evaluate`
-    /// call.
-    ///
-    /// Only accumulates for `InnerOpDescriptor::TokenTransfer` inners whose
-    /// asset is equivalent to `self.asset` under the profile's network
-    /// passphrase: a native alias, the same pinned identity, or the Stellar
-    /// Asset Contract of either.  `Generic` inners and inners of another
-    /// asset contribute 0.
-    ///
-    /// The amount is accumulated as `i128` (no clamp): both the overlay and
-    /// the on-chain token quantity it accounts for are `i128`.
+    /// Adds the amount of a transfer in the capped asset to the running total.
     fn accumulate_overlay(
         &self,
         ctx: &EvalContext<'_>,
@@ -303,11 +193,10 @@ impl Criterion for PerPeriodCapCriterion {
         }
     }
 
-    /// Appends the confirmed debit total for this window into `ctx.state_store`,
-    /// using the SAME `StateKey` derivation `evaluate` uses. No-op when the
-    /// call does not resolve `ValueClass::Value` effects matching this
-    /// criterion's asset (e.g. the single-tx path of a multicall bundle, whose
-    /// per-inner debits are recorded by `BundlePerPeriodCapCriterion` instead).
+    /// Records the matching debits of a single call.
+    ///
+    /// A bundle has no value effects of its own, so nothing is recorded for it
+    /// here.
     fn record_confirmed(&self, ctx: &EvalContext<'_>) -> Result<Vec<WindowEntry>, PolicyError> {
         let entry = self.size(ctx, ctx.now_ms)?;
         super::append_window_entry(ctx, entry, self.kind())
@@ -327,8 +216,10 @@ impl Criterion for PerPeriodCapCriterion {
 }
 
 impl PerPeriodCapCriterion {
-    /// The bucket each recorded entry charges: scope specificity 1, the
-    /// normalized asset, and the window.
+    /// The bucket each recorded entry charges: scope specificity 1, the asset
+    /// as spelled, and the window. Only the native aliases share a spelling, so
+    /// usage does not move with a policy that respells an asset as its contract
+    /// address.
     fn state_key(&self, profile_name: &str) -> StateKey {
         StateKey::new(
             profile_name,
@@ -338,11 +229,8 @@ impl PerPeriodCapCriterion {
         )
     }
 
-    /// The limit every entry this criterion records carries, so the durable
-    /// reservation write re-applies the comparison `check_window` makes.
-    ///
-    /// The denial names the configured asset string, the window label and the
-    /// cap, the same three fields `check_window` puts in its own denial.
+    /// The limit that every recorded entry carries, so the durable reservation
+    /// write repeats the comparison of `check_window`.
     fn window_limit(&self) -> WindowLimit {
         WindowLimit::Amount {
             asset: self.asset.clone(),
@@ -351,24 +239,13 @@ impl PerPeriodCapCriterion {
         }
     }
 
-    /// Checks `attempted_stroops` against the rolling window for
-    /// `criterion_asset`, combining the state-store-recorded total with any
-    /// bundle overlay contribution.
-    ///
-    /// Called by the descriptor-driven path in `evaluate` after it resolves
-    /// an `(asset, attempted_stroops)` pair.
-    ///
-    /// The decision arithmetic is `i128` end-to-end (no clamp): the
-    /// state-store-recorded total (itself `i128`; see
-    /// [`crate::policy::v1::criteria::state_store::PolicyStateStore`]) and the
-    /// bundle overlay contribution are combined with `attempted_stroops` and
-    /// compared against `self.max_stroops`, exact across the full `i128`
-    /// range.
+    /// Compares the recorded usage, the earlier inners of the bundle, and
+    /// `attempted_stroops` with the cap.
     ///
     /// # Errors
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] when the state store
-    /// detects clock skew exceeding 30 seconds against `ctx.now_ms`.
+    /// fails for another reason than an overflowing sum.
     fn check_window(
         &self,
         ctx: &EvalContext<'_>,
@@ -389,9 +266,6 @@ impl PerPeriodCapCriterion {
             }
         };
 
-        // Add any overlay amount accumulated from earlier inners in the same
-        // multicall bundle.  On the single-tx path (bundle = None) the overlay
-        // contributes 0.
         let Some(bundle_accumulated_stroops) = ctx
             .bundle
             .map(|view| view.overlay.checked_get(&state_key))
@@ -406,7 +280,6 @@ impl PerPeriodCapCriterion {
             return Ok(Some(self.overflow_refusal()));
         };
 
-        // Would-exceed check: period_used + attempted > max?
         if period_used_stroops
             .checked_add(attempted_stroops)
             .is_none_or(|sum| sum > self.max_stroops)
@@ -431,10 +304,6 @@ impl PerPeriodCapCriterion {
         }
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

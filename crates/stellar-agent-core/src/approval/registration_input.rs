@@ -1,173 +1,70 @@
-//! [`RegistrationInput`]: the byte bundle produced by a WebAuthn registration ceremony.
-//!
-//! Sibling of [`super::assertion_input::AssertionInput`] (which carries signing
-//! ceremony output).  `RegistrationInput` carries the credential data produced
-//! when a new passkey is registered: the credential identifier, the public key,
-//! an optional attestation blob, and the authenticator transport hints.
-//!
-//! # Security
-//!
-//! The `Debug` impl redacts every byte field to its length.  A stray
-//! `tracing::debug!(?registration_input)` therefore emits only integer lengths
-//! and counts, not raw credential or public-key bytes.
+//! The WebAuthn registration that a pending approval stores.
 
 use serde::{Deserialize, Serialize};
 
 use super::error::ApprovalError;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Minimum credential-ID length in bytes that this wallet accepts: the minimum
-/// WebAuthn Level 2 sets for a random credential ID.
+/// The shortest credential ID that the wallet accepts, in bytes.
 pub const CREDENTIAL_ID_MIN_BYTES: usize = 16;
 
-/// Maximum credential-ID length in bytes that this wallet accepts.
+/// The longest credential ID that the wallet accepts, in bytes.
 ///
-/// A limit of the wallet, which bounds each stored credential record. WebAuthn
-/// Level 2 permits up to 1,023 bytes.
+/// It is a limit of the wallet, which bounds each stored record. An authenticator
+/// may create longer IDs, and the wallet refuses those.
 pub const CREDENTIAL_ID_MAX_BYTES: usize = 64;
 
-/// Expected length of an uncompressed SEC1 P-256 public key in bytes.
-///
-/// Encoding: `0x04 || X (32 bytes) || Y (32 bytes)` per ANSI X9.62 / SEC1
-/// §2.3.3. The OZ `__check_auth` webauthn-verifier accepts exactly this form.
-/// Declared `pub` as the single byte-length source for this encoding.
-///
-/// Serde's built-in array support only covers `[T; 0..=32]`, so the field is
-/// stored as `Vec<u8>` and validated by [`RegistrationInput::new`] and
-/// `PendingApproval` reload, not by standalone derived `Deserialize`.
+/// The length of an uncompressed SEC1 P-256 public key: `0x04 || X || Y`.
 pub const PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN: usize = 65;
 
-/// Maximum number of CTAP transport strings per credential record.
 const TRANSPORTS_MAX_COUNT: usize = 4;
 
-/// Valid CTAP2 transport strings per W3C WebAuthn Level 2 §5.4.4.
+/// The WebAuthn transport hints that the wallet stores.
 const VALID_TRANSPORTS: &[&str] = &["usb", "internal", "ble", "nfc", "hybrid"];
 
-// ─────────────────────────────────────────────────────────────────────────────
-// RegistrationInput
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Bytes produced by a successful WebAuthn registration ceremony, consumed by
-/// the passkey-registration flow wired at `ApprovalKind::RegisterPasskey`.
+/// The passkey that a verified registration created.
 ///
-/// The bridge crate populates this from a browser-driven ceremony and writes
-/// it into the approval store as part of `ApprovalKind::RegisterPasskey`.
-/// The registration manager reads it back and stores the public key on-chain
-/// in the Stellar smart account.
+/// The WebAuthn bridge stores one in `ApprovalKind::RegisterPasskey` after
+/// [`super::webauthn_registration::verify_registration_response`]. The person at the
+/// terminal must still confirm it before it is used.
 ///
-/// # Fields
+/// The derived `Deserialize` checks no field. The reload of a
+/// [`PendingApproval`](super::PendingApproval) runs the checks of [`Self::new`].
 ///
-/// - `credential_id`: the credential identifier returned by the platform
-///   authenticator, confirming which stored credential was created.
-///   Must be [`CREDENTIAL_ID_MIN_BYTES`] to [`CREDENTIAL_ID_MAX_BYTES`] bytes.
-/// - `public_key_uncompressed_sec1`: uncompressed SEC1 P-256 public key,
-///   stored as `Vec<u8>` (serde arrays only support up to `[T; 32]`).
-///   Must be exactly 65 bytes with `[0] == 0x04`.
-/// - `attestation_blob_b64`: optional base64-encoded CBOR attestation object.
-///   When `Some`, must contain only valid base64 characters.
-/// - `transports`: list of authenticator transport hints per W3C WebAuthn
-///   Level 2 §5.4.4.  At most 4 entries; each must be one of
-///   `"usb" | "internal" | "ble" | "nfc" | "hybrid"`.
-///
-/// # Security
-///
-/// `public_key_uncompressed_sec1` and `credential_id` MUST NOT be interpolated
-/// into any `tracing::*!` macro.  The `Debug` impl below redacts to
-/// length-only.  Any caller that logs a `RegistrationInput` value will see
-/// only field-length integers and counts in the output.
-///
-/// # Serialization
-///
-/// `Serialize` / `Deserialize` are derived so the approval store can persist a
-/// `RegisterPasskey` entry with `registration_input: Some(RegistrationInput)` to
-/// TOML.  Byte fields use serde's default `Vec<u8>` TOML representation
-/// (array of integers).
-///
-/// # Future fields
-///
-/// `#[non_exhaustive]` blocks struct-literal construction outside this crate.
-/// External callers construct values through [`RegistrationInput::new`], so
-/// future fields can be added without breaking those call sites.
-///
+/// The ID and the key may not be written to a log. `Debug` shows only lengths and
+/// counts.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RegistrationInput {
-    /// The credential identifier returned by the authenticator,
-    /// [`CREDENTIAL_ID_MIN_BYTES`] to [`CREDENTIAL_ID_MAX_BYTES`] bytes.
-    ///
-    /// Security: MUST NOT be interpolated into tracing events.
+    /// The raw credential ID.
     pub credential_id: Vec<u8>,
 
-    /// Uncompressed SEC1 P-256 public key: `0x04 || X (32 bytes) || Y (32 bytes)`.
+    /// The uncompressed SEC1 public key, 65 bytes.
     ///
-    /// Stored as `Vec<u8>` (exactly 65 bytes) because serde's built-in const-
-    /// array support only covers `[T; 0..=32]`. Validated by
-    /// [`RegistrationInput::new`] and `PendingApproval` reload (must be 65 bytes
-    /// with `[0] == 0x04`); standalone derived `Deserialize` and direct field
-    /// mutation do not run this check.
-    ///
-    /// The on-chain OZ webauthn-verifier expects the uncompressed form.
-    ///
-    /// Security: MUST NOT be interpolated into tracing events.
+    /// It is a `Vec` because serde supports arrays only up to 32 elements.
     pub public_key_uncompressed_sec1: Vec<u8>,
 
-    /// Optional CBOR attestation object, base64-encoded.
-    ///
-    /// `None` when attestation is not requested or not supported by the
-    /// authenticator.  When `Some`, must contain only valid base64 characters.
+    /// The CBOR attestation object in standard base64, if the caller kept it.
     pub attestation_blob_b64: Option<String>,
 
-    /// CTAP2 transport hints per W3C WebAuthn Level 2 §5.4.4.
-    ///
-    /// At most 4 entries; each must be one of
-    /// `"usb" | "internal" | "ble" | "nfc" | "hybrid"`.
-    /// May be empty (`[]`) when the authenticator does not report transports.
+    /// The transport hints of the authenticator, possibly none.
     pub transports: Vec<String>,
 }
 
 impl RegistrationInput {
-    /// Constructs a `RegistrationInput` from the four fields produced by the
-    /// browser-handoff bridge after a successful WebAuthn registration ceremony.
+    /// Creates the value from the fields of one registration.
     ///
-    /// # Validation
-    ///
-    /// - `credential_id.len()` must be [`CREDENTIAL_ID_MIN_BYTES`] to
-    ///   [`CREDENTIAL_ID_MAX_BYTES`].
-    /// - `public_key_uncompressed_sec1.len()` must be exactly 65 bytes and
-    ///   `public_key_uncompressed_sec1[0]` must be `0x04` (uncompressed SEC1 marker).
-    /// - `transports.len()` must be `≤ 4`.
-    /// - Each transport string must be one of `"usb" | "internal" | "ble" | "nfc" | "hybrid"`.
-    /// - `attestation_blob_b64`: when `Some`, must contain only characters
-    ///   from the standard base64 alphabet `[A-Za-z0-9+/=]` per RFC 4648 §4.
-    ///   This check inspects only the character alphabet; ceremony-time CBOR
-    ///   parsing and verification run in
-    ///   [`super::webauthn_registration::verify_registration_response`].
+    /// The key is checked for its length and marker, not as a curve point. The
+    /// attestation object is checked for its alphabet, not decoded.
     ///
     /// # Errors
     ///
-    /// Returns [`ApprovalError::Invalid`] if any validation check fails.
+    /// [`ApprovalError::Invalid`] for:
     ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::approval::RegistrationInput;
-    ///
-    /// # fn example() -> Result<(), stellar_agent_core::approval::ApprovalError> {
-    /// let mut pubkey = vec![0u8; 65];
-    /// pubkey[0] = 0x04;
-    /// let input = RegistrationInput::new(
-    ///     vec![0u8; 32],
-    ///     pubkey,
-    ///     None,
-    ///     vec!["internal".to_owned()],
-    /// )?;
-    /// assert_eq!(input.credential_id().len(), 32);
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// - a credential ID outside 16 to 64 bytes
+    /// - a key that is not 65 bytes with the marker `0x04`
+    /// - more than four transports, or one other than `usb`, `internal`, `ble`, `nfc`
+    ///   or `hybrid`
+    /// - an attestation object with a character outside `[A-Za-z0-9+/=]`
     pub fn new(
         credential_id: Vec<u8>,
         public_key_uncompressed_sec1: Vec<u8>,
@@ -190,53 +87,25 @@ impl RegistrationInput {
         })
     }
 
-    /// Returns the credential identifier.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::approval::RegistrationInput;
-    ///
-    /// # fn example() -> Result<(), stellar_agent_core::approval::ApprovalError> {
-    /// let mut pubkey = vec![0u8; 65];
-    /// pubkey[0] = 0x04;
-    /// let input = RegistrationInput::new(vec![0u8; 32], pubkey, None, vec![])?;
-    /// assert_eq!(input.credential_id().len(), 32);
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// Returns the raw credential ID.
     #[must_use]
     pub fn credential_id(&self) -> &[u8] {
         &self.credential_id
     }
 
-    /// Returns the uncompressed SEC1 P-256 public key (exactly 65 bytes).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::approval::RegistrationInput;
-    ///
-    /// # fn example() -> Result<(), stellar_agent_core::approval::ApprovalError> {
-    /// let mut pubkey = vec![0u8; 65];
-    /// pubkey[0] = 0x04;
-    /// let input = RegistrationInput::new(vec![0u8; 32], pubkey, None, vec![])?;
-    /// assert_eq!(input.public_key_uncompressed_sec1()[0], 0x04);
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// Returns the uncompressed SEC1 public key.
     #[must_use]
     pub fn public_key_uncompressed_sec1(&self) -> &[u8] {
         &self.public_key_uncompressed_sec1
     }
 
-    /// Returns the optional base64-encoded CBOR attestation object.
+    /// Returns the attestation object in standard base64.
     #[must_use]
     pub fn attestation_blob_b64(&self) -> Option<&str> {
         self.attestation_blob_b64.as_deref()
     }
 
-    /// Returns the list of CTAP2 transport hints.
+    /// Returns the transport hints.
     #[must_use]
     pub fn transports(&self) -> &[String] {
         &self.transports
@@ -244,11 +113,6 @@ impl RegistrationInput {
 }
 
 impl std::fmt::Debug for RegistrationInput {
-    /// Redacted `Debug` impl: shows byte-length fields and counts only.
-    ///
-    /// A stray `tracing::debug!(?registration_input)` would otherwise emit the
-    /// full byte arrays (no credential / public-key bytes in tracing events).
-    /// Field lengths are sufficient for operator diagnostics.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RegistrationInput")
             .field("credential_id_len", &self.credential_id.len())
@@ -265,13 +129,7 @@ impl std::fmt::Debug for RegistrationInput {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Invariant validator (shared by ctor + Deserialize path in store.rs)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Checks the credential-ID length this wallet accepts,
-/// [`CREDENTIAL_ID_MIN_BYTES`] to [`CREDENTIAL_ID_MAX_BYTES`], and returns the
-/// text of a refusal.
+/// Checks that a credential ID has a length that the wallet accepts.
 pub(super) fn check_credential_id_len(credential_id: &[u8]) -> Result<(), String> {
     if (CREDENTIAL_ID_MIN_BYTES..=CREDENTIAL_ID_MAX_BYTES).contains(&credential_id.len()) {
         return Ok(());
@@ -283,14 +141,11 @@ pub(super) fn check_credential_id_len(credential_id: &[u8]) -> Result<(), String
     ))
 }
 
-/// Framing failure for an uncompressed SEC1 P-256 public key.
 pub(super) enum Sec1FramingError {
     Length,
     Marker,
 }
 
-/// Validates uncompressed SEC1 P-256 framing (`PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN`
-/// bytes starting with `0x04`).
 pub(super) fn check_uncompressed_sec1_framing(public_key: &[u8]) -> Result<(), Sec1FramingError> {
     if public_key.len() != PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN {
         return Err(Sec1FramingError::Length);
@@ -301,12 +156,6 @@ pub(super) fn check_uncompressed_sec1_framing(public_key: &[u8]) -> Result<(), S
     Ok(())
 }
 
-/// Runs all `RegistrationInput` field invariants and returns the first failing
-/// reason.
-///
-/// Invoked from both `RegistrationInput::new` and the custom
-/// `Deserialize<PendingApproval>` impl for `RegisterPasskey` entries, so
-/// construction-time defenses also apply to on-disk reload.
 pub(super) fn validate_registration_input_invariants(
     credential_id: &[u8],
     public_key_uncompressed_sec1: &[u8],
@@ -345,10 +194,6 @@ pub(super) fn validate_registration_input_invariants(
         }
     }
 
-    // attestation_blob_b64: when present, must contain only characters from
-    // the standard base64 alphabet (RFC 4648 §4). This check inspects only the
-    // character alphabet; ceremony-time CBOR parsing and verification run in
-    // `webauthn_registration::verify_registration_response`.
     if let Some(blob) = attestation_blob_b64
         && !blob
             .chars()

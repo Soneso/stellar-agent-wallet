@@ -1,4 +1,10 @@
-//! Minimum restrictions for version 2 policies of protected profiles.
+//! The restrictions a version 2 policy with a protections table must meet.
+//!
+//! The owner's signature proves who wrote a policy, not that it restricts
+//! anything. On a protected profile, signing and loading therefore refuse such
+//! a body when it leaves out one of these limits. A body without the table is
+//! not checked here and authorizes no protected write, because write admission
+//! needs the table.
 
 use super::asset_equivalence::{assets_equivalent, pinned_asset};
 use crate::{
@@ -8,7 +14,11 @@ use crate::{
 };
 use toml_edit::{DocumentMut, Item, TableLike, Value};
 
-/// Registry tools whose value behavior is read-only, plus local reconciliation.
+/// Tools a protected policy may match without value limits.
+///
+/// Allow `stellar_balances` and `stellar_transaction_status`, so that the MCP
+/// server can settle a submission that timed out. The tools that sign a message
+/// are not listed, although they move no value.
 pub const PROTECTED_READ_ONLY_TOOLS: &[&str] = &[
     "stellar_balances",
     "stellar_fee_stats",
@@ -29,8 +39,7 @@ pub const PROTECTED_READ_ONLY_TOOLS: &[&str] = &[
     "stellar_signed_intents_list",
     "stellar_approval_status",
 ];
-/// Registry tools that move value out of the account: payments, native
-/// account funding, and x402 payments.
+/// Tools that move value out of the account and need every value limit.
 pub const PROTECTED_VALUE_OUT_TOOLS: &[&str] = &[
     "stellar_pay",
     "stellar_pay_commit",
@@ -40,20 +49,26 @@ pub const PROTECTED_VALUE_OUT_TOOLS: &[&str] = &[
     "stellar_x402_authenticated_payment",
 ];
 
-/// Outer toolset rules must meet payment minimums. Recipient-editing presets
-/// keep their explicit tool targets because an outer rule also names an action.
+/// Whether a rule for `tool` that does not deny needs every value limit.
+///
+/// `stellar_toolset_invoke` does, because it can route to a payment. It is not
+/// in [`PROTECTED_VALUE_OUT_TOOLS`]: the presets edit recipients on the rules of
+/// that list only, because an outer toolset rule also names an action.
 fn requires_value_out_minimums(tool: &str) -> bool {
     tool == "stellar_toolset_invoke" || PROTECTED_VALUE_OUT_TOOLS.contains(&tool)
 }
-/// Registry tools that change a trust line.
+/// Tools that change a trustline. A rule for them that does not deny needs one
+/// asset allowlist and a rate limit.
 pub const PROTECTED_TRUSTLINE_TOOLS: &[&str] = &["stellar_trustline", "stellar_trustline_commit"];
-/// Registry tools that claim a claimable balance.
+/// Tools that claim a claimable balance. A rule for them that does not deny
+/// needs a rate limit.
 pub const PROTECTED_CLAIM_TOOLS: &[&str] = &["stellar_claim", "stellar_claim_commit"];
 
-/// Maximum authorization lifetime in seconds for protected profiles (2 minutes).
+/// Longest signed authorization lifetime, in seconds.
 const MAX_AUTHORIZATION_TTL_SECONDS: i64 = 120;
 
-/// Maximum `require_approval` rule TTL in seconds for protected profiles (24 hours).
+/// Longest lifetime of an approval rule under a protected policy, in seconds
+/// (24 hours). It is shorter than the general limit of the loader.
 pub const MAX_PROTECTED_RULE_TTL_SECONDS: i64 = 86_400;
 
 /// Declares the requirement enum and the public name list from one table, so
@@ -65,8 +80,8 @@ macro_rules! requirements {
             $($variant),*
         }
 
-        /// The minimum requirements, in report order: the body requirements,
-        /// then the per-rule requirements, then the `[mainnet]` table's.
+        /// The names of the requirements, in report order: the body, then each rule,
+        /// then the protections table.
         pub const REQUIREMENTS: &[&str] = &[$($name),*];
     };
 }
@@ -94,7 +109,6 @@ requirements! {
     OriginWithoutCertPin => "approval.origin_without_cert_pin",
 }
 
-/// The detail of every requirement on the protections table when the table is absent.
 const MISSING_TABLE: &str = "the [protections] or [mainnet] table is missing";
 
 /// How a policy body fares against one requirement.
@@ -104,8 +118,8 @@ pub enum RequirementStatus {
     Passed,
     /// The body fails the requirement.
     Failed {
-        /// Zero-based indexes of the failing rules, in order; empty for a
-        /// requirement of the body or of the `[mainnet]` table.
+        /// Zero-based indexes of the failing rules, in order; empty for a requirement
+        /// of the body or of the protections table.
         rules: Vec<usize>,
         /// What the body lacks.
         detail: String,
@@ -127,14 +141,11 @@ pub struct RequirementOutcome {
     pub status: RequirementStatus,
 }
 
-/// What the evaluation found for one requirement.
 #[derive(Default)]
 struct Finding {
     /// Whether the body held a subject the requirement applies to.
     examined: bool,
-    /// Failing rule indexes.
     rules: Vec<usize>,
-    /// The failure of a body or table requirement.
     detail: Option<String>,
 }
 
@@ -150,14 +161,12 @@ impl Findings {
         &mut self.0[requirement as usize]
     }
 
-    /// Records a body or table requirement, failing with `failure` when set.
     fn body(&mut self, requirement: Requirement, failure: Option<String>) {
         let finding = self.finding(requirement);
         finding.examined = true;
         finding.detail = failure;
     }
 
-    /// Records the requirement for the rule at `index`.
     fn rule(&mut self, requirement: Requirement, index: usize, ok: bool) {
         let finding = self.finding(requirement);
         finding.examined = true;
@@ -212,8 +221,11 @@ impl Findings {
     }
 }
 
-/// Whether loading and signing enforce protected-policy minimums.
-/// Both builds require a protected profile, version 2, and either table name.
+/// Whether signing and loading must check these restrictions for `doc`.
+///
+/// This holds for a protected profile and a version 2 body with a protections
+/// table, in every build. A mainnet policy without the table loads unchecked;
+/// it authorizes no protected write, because write admission needs the table.
 #[must_use]
 pub fn required(doc: &DocumentMut, profile: &Profile) -> bool {
     profile.protection_requirements().is_protected()
@@ -221,14 +233,14 @@ pub fn required(doc: &DocumentMut, profile: &Profile) -> bool {
         && super::schema::has_protections_table(doc)
 }
 
-/// Evaluates every requirement, returning one outcome per entry of
+/// Evaluates every requirement and returns one outcome per entry of
 /// [`REQUIREMENTS`], in that order.
 ///
-/// The evaluation runs independently of the build feature, so an inspection
-/// reports every requirement. Without a `[protections]` or `[mainnet]` table
-/// each table requirement fails with a detail naming the missing table; when
-/// both tables appear together each table requirement fails with the
-/// duplicate-table detail.
+/// The evaluation does not check [`required`] first, so an inspection can
+/// report on any body. When the protections table is missing or present under
+/// both names, every requirement of the table fails. A body that meets every
+/// requirement can still be one the loader refuses, so the caller validates the
+/// schema separately.
 #[must_use]
 pub fn evaluate(
     doc: &DocumentMut,
@@ -461,6 +473,9 @@ pub fn assets_without_threshold(
 }
 
 /// Records the per-rule requirements of the rule at `index`.
+///
+/// A `deny` rule authorizes nothing and needs no limits. It still names one
+/// chain and one known tool, so a protected policy holds no wildcard rule.
 fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, profile: &Profile) {
     let view = RuleView::new(rule);
     let RuleView {
@@ -501,6 +516,8 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
                 .is_some_and(|ttl| (1..=MAX_PROTECTED_RULE_TTL_SECONDS).contains(&ttl)),
     );
     findings.rule(
+        // A home domain is self-asserted, and its binding depends on a cached web
+        // document. A protected policy names its recipients by address.
         Requirement::HomeDomain,
         index,
         !criteria.iter().any(|c| {
@@ -514,6 +531,8 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
         }),
     );
     if PROTECTED_CLAIM_TOOLS.contains(&tool) {
+        // Claim legs carry no asset, so an asset allowlist on a claim rule would
+        // limit nothing while the policy seems to restrict the asset.
         findings.rule(Requirement::AssetAllowlist, index, allowlists.is_empty());
     }
     if decision == Some("deny") {
@@ -583,9 +602,11 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
     }
 }
 
-/// Returns every unmet requirement as a `policy.protected_minimum_unmet` error,
-/// in [`REQUIREMENTS`] order with rule indexes ascending: one error per
-/// failing rule, and one without a rule index for a body or table requirement.
+/// Returns every unmet requirement as [`PolicyError::ProtectedMinimumUnmet`],
+/// in [`REQUIREMENTS`] order with rule indexes ascending.
+///
+/// Each failing rule gives its own error. A body or table requirement gives one
+/// error without a rule index.
 #[must_use]
 pub fn failures(doc: &DocumentMut, profile: &Profile, profile_name: &str) -> Vec<PolicyError> {
     evaluate(doc, profile, profile_name)
@@ -609,10 +630,13 @@ pub fn failures(doc: &DocumentMut, profile: &Profile, profile_name: &str) -> Vec
         .collect()
 }
 
-/// Refuses the first unmet minimum requirement in the order of [`failures`].
+/// Refuses a body that does not meet every requirement.
+///
+/// Call it where [`required`] holds, before signing and before use.
 ///
 /// # Errors
-/// Returns `policy.protected_minimum_unmet` with a requirement and optional rule index.
+///
+/// Returns the first [`PolicyError::ProtectedMinimumUnmet`] of [`failures`].
 pub fn validate(
     doc: &DocumentMut,
     profile: &Profile,

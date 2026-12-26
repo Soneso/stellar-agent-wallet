@@ -1,22 +1,16 @@
-//! `serde(with = ...)` boundary encoders for stroop-denominated struct
-//! fields.
+//! `serde` adapters that write integer amounts as decimal strings.
 //!
-//! IEEE-754 binary64 JSON parsers (such as JavaScript and TypeScript)
-//! cannot represent every integer above `2^53` exactly, so these adapters
-//! encode the stroop fields they annotate as decimal strings, including
-//! fields whose Rust type is `u32`. The modules here let a struct keep its
-//! internal numeric field type (so arithmetic call sites are unaffected)
-//! while its `Serialize` impl emits a decimal string. `Deserialize`
-//! accepts either a decimal string or a legacy JSON number, so a value
-//! produced by an older build of the same struct still parses.
+//! A JSON reader that parses numbers as `f64`, as JavaScript does, rounds above
+//! `2^53`. A field annotated with `#[serde(with =
+//! "stellar_agent_core::wire_stroops::i64")]` keeps its Rust type and crosses the
+//! wire as a string. Reading also accepts a JSON number, for values that were
+//! stored in that form.
 //!
-//! Apply via `#[serde(with = "stellar_agent_core::wire_stroops::i64")]` (or
-//! the sibling modules below) on the field itself.
+//! `serde(with)` makes an absent field an error even for an `Option`. A field
+//! that can be absent also needs `#[serde(default)]`.
 
 use serde::{Deserialize, Deserializer, Serializer};
 
-/// Either form a stroop field may arrive in when deserializing: the current
-/// decimal-string encoding, or a legacy JSON number.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum StrOrNum<N> {
@@ -49,16 +43,15 @@ where
     }
 }
 
-/// Boundary encoder for an `i64` stroop field.
+/// Adapter for an `i64` field.
 pub mod i64 {
     use super::{Deserializer, Serializer};
 
-    /// Serializes `value` as a decimal string.
+    /// Writes a decimal string.
     ///
     /// # Errors
     ///
-    /// The conversion cannot fail; any error returned by the supplied
-    /// serializer is returned.
+    /// Only an error of `serializer`.
     pub fn serialize<S>(value: &i64, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -66,12 +59,11 @@ pub mod i64 {
         serializer.collect_str(value)
     }
 
-    /// Deserializes an `i64` from either a decimal string or a JSON number.
+    /// Reads a decimal string or a JSON number.
     ///
     /// # Errors
     ///
-    /// Returns a deserialization error when the value is neither a
-    /// well-formed decimal `i64` string nor an in-range JSON number.
+    /// Refuses any other form and a value outside `i64`.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<i64, D::Error>
     where
         D: Deserializer<'de>,
@@ -80,16 +72,15 @@ pub mod i64 {
     }
 }
 
-/// Boundary encoder for an `Option<i64>` stroop field.
+/// Adapter for an `Option<i64>` field.
 pub mod i64_opt {
     use super::{Deserializer, Serializer};
 
-    /// Serializes `value` as `null` or a decimal string.
+    /// Writes a decimal string, or `null` for `None`.
     ///
     /// # Errors
     ///
-    /// The conversion cannot fail; any error returned by the supplied
-    /// serializer is returned.
+    /// Only an error of `serializer`.
     pub fn serialize<S>(value: &Option<i64>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -100,13 +91,11 @@ pub mod i64_opt {
         }
     }
 
-    /// Deserializes an `Option<i64>` from `null`, a decimal string, or a
-    /// JSON number.
+    /// Reads a decimal string, a JSON number, or `null` as `None`.
     ///
     /// # Errors
     ///
-    /// Returns a deserialization error when a present value is neither a
-    /// well-formed decimal `i64` string nor an in-range JSON number.
+    /// Refuses any other form and a value outside `i64`.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
     where
         D: Deserializer<'de>,
@@ -115,22 +104,16 @@ pub mod i64_opt {
     }
 }
 
-/// Boundary encoder for an `i128` stroop field.
-///
-/// Used for fields that must represent a token quantity or an aggregated
-/// stroop total that can exceed `i64::MAX` (e.g. an i128 on-chain token
-/// amount, or a per-period sum across many legs).  A JSON number cannot carry
-/// this precision losslessly (see the module-level note); the decimal-string
-/// convention applies identically to the `i64` encoder above.
+/// Adapter for an `i128` field: a contract token amount or a sum of amounts,
+/// which can exceed `i64::MAX`.
 pub mod i128 {
     use super::{Deserialize, Deserializer, Serializer, StrOrNum};
 
-    /// Serializes `value` as a decimal string.
+    /// Writes a decimal string.
     ///
     /// # Errors
     ///
-    /// The conversion cannot fail; any error returned by the supplied
-    /// serializer is returned.
+    /// Only an error of `serializer`.
     pub fn serialize<S>(value: &i128, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -138,24 +121,19 @@ pub mod i128 {
         serializer.collect_str(value)
     }
 
-    /// Deserializes an `i128` from a decimal string spanning `i128` or a
-    /// legacy JSON number within `i64` range.
+    /// Reads a decimal string, or a JSON number within `i64`.
     ///
     /// # Errors
     ///
-    /// Returns a deserialization error when the value is neither a
-    /// well-formed decimal `i128` string nor a JSON number representable as
+    /// Refuses any other form, a string outside `i128` and a number outside
     /// `i64`.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<i128, D::Error>
     where
         D: Deserializer<'de>,
     {
-        // A legacy JSON number always originated from the pre-widening `i64`
-        // field, so it is representable as `i64` and widened here. New `i128`
-        // values only ever cross the wire as decimal strings (the serializer
-        // emits `collect_str`). Deserializing the numeric branch as `i128`
-        // directly is not possible: serde's untagged `Content` buffer does not
-        // forward `i128`, so a JSON number fails to match `StrOrNum::<i128>`.
+        // The buffer behind serde's untagged enums does not carry `i128`, so a
+        // JSON number would never match `StrOrNum::<i128>`. `i64` is enough: a
+        // stored JSON number was written from an `i64` field.
         match StrOrNum::<i64>::deserialize(deserializer)? {
             StrOrNum::Str(s) => s.parse::<i128>().map_err(serde::de::Error::custom),
             StrOrNum::Num(n) => Ok(i128::from(n)),
@@ -163,17 +141,15 @@ pub mod i128 {
     }
 }
 
-/// Boundary encoder for a `u32` stroop field (e.g. classic per-operation
-/// fees).
+/// Adapter for a `u32` field, such as a transaction fee.
 pub mod u32 {
     use super::{Deserializer, Serializer};
 
-    /// Serializes `value` as a decimal string.
+    /// Writes a decimal string.
     ///
     /// # Errors
     ///
-    /// The conversion cannot fail; any error returned by the supplied
-    /// serializer is returned.
+    /// Only an error of `serializer`.
     pub fn serialize<S>(value: &u32, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -181,13 +157,11 @@ pub mod u32 {
         serializer.collect_str(value)
     }
 
-    /// Deserializes a `u32` from either a decimal string or a JSON number.
+    /// Reads a decimal string or a JSON number.
     ///
     /// # Errors
     ///
-    /// Returns a deserialization error when the value is neither a
-    /// well-formed non-negative decimal `u32` string nor an in-range JSON
-    /// number.
+    /// Refuses any other form and a value outside `u32`.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<u32, D::Error>
     where
         D: Deserializer<'de>,
@@ -196,16 +170,15 @@ pub mod u32 {
     }
 }
 
-/// Boundary encoder for an `Option<u32>` stroop field.
+/// Adapter for an `Option<u32>` field.
 pub mod u32_opt {
     use super::{Deserializer, Serializer};
 
-    /// Serializes `value` as `null` or a decimal string.
+    /// Writes a decimal string, or `null` for `None`.
     ///
     /// # Errors
     ///
-    /// The conversion cannot fail; any error returned by the supplied
-    /// serializer is returned.
+    /// Only an error of `serializer`.
     pub fn serialize<S>(value: &Option<u32>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -216,14 +189,11 @@ pub mod u32_opt {
         }
     }
 
-    /// Deserializes an `Option<u32>` from `null`, a decimal string, or a
-    /// JSON number.
+    /// Reads a decimal string, a JSON number, or `null` as `None`.
     ///
     /// # Errors
     ///
-    /// Returns a deserialization error when a present value is neither a
-    /// well-formed non-negative decimal `u32` string nor an in-range JSON
-    /// number.
+    /// Refuses any other form and a value outside `u32`.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
     where
         D: Deserializer<'de>,
@@ -232,16 +202,15 @@ pub mod u32_opt {
     }
 }
 
-/// Boundary encoder for a `u64` stroop field.
+/// Adapter for a `u64` field.
 pub mod u64 {
     use super::{Deserializer, Serializer};
 
-    /// Serializes `value` as a decimal string.
+    /// Writes a decimal string.
     ///
     /// # Errors
     ///
-    /// The conversion cannot fail; any error returned by the supplied
-    /// serializer is returned.
+    /// Only an error of `serializer`.
     pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -249,13 +218,11 @@ pub mod u64 {
         serializer.collect_str(value)
     }
 
-    /// Deserializes a `u64` from either a decimal string or a JSON number.
+    /// Reads a decimal string or a JSON number.
     ///
     /// # Errors
     ///
-    /// Returns a deserialization error when the value is neither a
-    /// well-formed non-negative decimal `u64` string nor an in-range JSON
-    /// number.
+    /// Refuses any other form and a value outside `u64`.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<u64, D::Error>
     where
         D: Deserializer<'de>,
@@ -264,20 +231,11 @@ pub mod u64 {
     }
 }
 
-/// Reads a stroop amount out of a decoded `serde_json::Value`, tolerating
-/// both the current decimal-string wire encoding and a legacy JSON number.
+/// Reads an amount out of untyped JSON, as a decimal string or a JSON integer.
 ///
-/// Used by readers that pull a stroop-denominated field back out of a
-/// `serde_json::Value` obtained some other way than through a typed
-/// `Deserialize` derive (e.g. a policy-criterion `args: &serde_json::Value`,
-/// or an MCP commit handler re-deriving a field from
-/// [`crate::envelope_decode::decode_authoritative_args`]'s output).
-///
-/// Every legitimate stroop field read via this function is a non-negative
-/// amount or a `0..=i64::MAX` limit; a negative value is therefore always a
-/// forged or corrupted payload rather than a valid domain value, so it is
-/// treated the same as "absent"; this returns `None`, and the caller's own
-/// "field missing or malformed" error path applies.
+/// Returns `None` for another form, a value outside `i64` and a negative value.
+/// No amount or limit read this way is negative, so a negative one is forged or
+/// corrupt. A caller refuses `None` before it grants or pays anything.
 #[must_use]
 pub fn value_as_stroops_i64(value: &serde_json::Value) -> Option<i64> {
     let parsed = match value {

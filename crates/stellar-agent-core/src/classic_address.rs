@@ -1,27 +1,20 @@
-//! Plain `AccountId` fields of classic operations.
+//! Operation fields that take a plain account.
 //!
-//! Operation fields that the protocol types as `MuxedAccount` take a G account
-//! or an M address through [`crate::payment_accounts::PaymentAccount`]. Fields
-//! that the protocol types as `AccountId` go through
-//! [`crate::classic_address::require_account_id`], which refuses a muxed input
-//! by name, because an `AccountId` cannot encode a mux ID.
-//!
-//! The parsed form, never a prefix, a length or the ID value, decides whether
-//! an address is muxed. A refusal names the field and never echoes the
-//! rejected input.
+//! The protocol types some fields as `AccountId`, which has no room for a mux
+//! ID. An M address there is refused, because dropping its ID would silently name
+//! another recipient. Fields typed as `MuxedAccount` use
+//! [`crate::payment_accounts::PaymentAccount`].
 
 use stellar_xdr::AccountId;
 
 use crate::error::ValidationError;
 use crate::payment_accounts::PaymentAccount;
 
-/// The reason an asset issuer refuses a muxed `M...` address. An issuer is an
-/// `AccountId`, the base account, so a mux ID has no place in it.
+/// The reason that a refusal of an M address as asset issuer states.
 pub const MUXED_ISSUER_REASON: &str =
     "issuer requires AccountId; a muxed ID cannot be encoded; an issuer is a base account";
 
-/// The refusal for a muxed address in a field that the protocol types as
-/// `AccountId`.
+/// Builds the refusal of an M address in the plain account field `field`.
 #[must_use]
 pub fn plain_account_refusal(field: &str) -> ValidationError {
     ValidationError::address_check(format!(
@@ -29,13 +22,16 @@ pub fn plain_account_refusal(field: &str) -> ValidationError {
     ))
 }
 
-/// Parses a plain `G...` account for a field that the protocol types as
-/// `AccountId`.
+/// Parses the G account of a plain account field.
+///
+/// The parsed address decides whether it is muxed, never its prefix, its length or
+/// the value of its ID: an M address with ID zero is refused too.
 ///
 /// # Errors
 ///
-/// Returns [`plain_account_refusal`] for a valid `M...` input and
-/// [`ValidationError::AddressInvalid`] naming `field` for every other input.
+/// Returns [`plain_account_refusal`] for a valid M address, and
+/// [`ValidationError::AddressInvalid`] naming `field` for any other text. Neither
+/// repeats the text.
 pub fn require_account_id(input: &str, field: &'static str) -> Result<AccountId, ValidationError> {
     let address =
         PaymentAccount::parse(input).map_err(|_| ValidationError::address_argument(field))?;

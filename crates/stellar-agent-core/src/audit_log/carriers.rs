@@ -1,17 +1,14 @@
 //! Outbox generation files of a carrier binding.
 //!
-//! `audit bind-carriers` copies the rows of the current outbox generation G
-//! byte for byte into the staged file `<log>.outbox.g<G+1>`. Those rows are
-//! the committed prefix and any valid tagged suffix. It then records the
-//! carriers and renames the current outbox to a retired file and the staged
-//! file into its place. A holder of generation G keeps its open handle on the
-//! retired file. A staged file that still exists marks a binding that has not
-//! finished, and every ordinary writer open refuses while one does. An append to
-//! the queue refuses while the stage of the recorded generation exists. A rerun
-//! that restages rewrites the stage in place, so the mark stays until the
-//! stage is installed. A stage put back beside a finished binding looks the
-//! same, so the rerun refuses a stage beside a queue when no queue is left to
-//! retire.
+//! `audit bind-carriers` checks the current outbox of generation G and copies
+//! its complete lines byte for byte into the staged file `<log>.outbox.g<G+1>`.
+//! It then records the carriers, renames the outbox to a retired file, and
+//! renames the staged file into its place. A process that still holds the old
+//! outbox open writes to the retired file, never to the new queue.
+//!
+//! A staged file marks a binding that has not finished. Every writer open
+//! except the binding's own refuses while one exists. An append to the queue
+//! refuses while the staged file of the recorded generation exists.
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -22,10 +19,10 @@ use super::writer::{WriterError, basename_lossy_path, sidecar_path};
 /// Result of a carrier binding.
 #[derive(Debug, serde::Serialize)]
 pub struct CarrierBindingReport {
-    /// Outbox generation the binding recorded.
+    /// The outbox generation the binding recorded.
     pub generation: u64,
-    /// Operator rows carried into this generation: the committed prefix and
-    /// the tagged rows after it.
+    /// Operator rows carried into this generation. Delivered rows still in the
+    /// queue count, and the generation line does not.
     pub carried_rows: u64,
     /// File name the previous generation's outbox was retired to, `None` when
     /// the log had no outbox file to retire.
@@ -47,15 +44,12 @@ fn retired_path(log: &Path, generation: u64, collision: u64) -> PathBuf {
     }
 }
 
-/// The name the outbox of `generation` is retired to. It is `None` when no
-/// outbox file exists. Otherwise it is the first free name across the whole
-/// `u64` collision suffix range. An exhaustion error follows when every name
-/// is taken. A directory entry of any kind takes its name, a dangling link
-/// included.
+/// The first free name the outbox of `generation` can be retired to, or `None`
+/// when no outbox file exists.
 ///
-/// A retired name of a generation repeats when a binding restarts at a
-/// generation an earlier binding already retired, as after a lost carrier
-/// record. The earlier file stays, and the collision suffix keeps both.
+/// A binding that restarts at a generation an earlier one already retired, as
+/// after a lost carrier record, finds that name taken. The collision suffix
+/// keeps both files.
 ///
 /// # Errors
 ///
@@ -74,16 +68,16 @@ pub(super) fn retired_name(log: &Path, generation: u64) -> Result<Option<String>
     Err(retired_names_exhausted(generation))
 }
 
-/// Moves the outbox to the retired file `name` the carrier record already
-/// names. The result is `true` when the outbox now sits there or no outbox
-/// file exists, and `false` when another entry holds `name`.
+/// Moves the outbox to the retired file `name` and never replaces an entry.
 ///
-/// The move never replaces an entry, and the file never has two names.
+/// The stored carrier record must already hold `name`, so a rerun after a crash
+/// finds the file. `false` means another entry holds the name: the caller
+/// records the next free name before it tries again. `true` means the outbox
+/// moved or no outbox file exists.
 ///
 /// # Errors
 ///
-/// [`WriterError::Io`] when the move fails for a reason other than an
-/// existing destination.
+/// [`WriterError::Io`] when the move fails for any other reason.
 pub(super) fn retire_to(log: &Path, name: &str) -> Result<bool, WriterError> {
     let outbox = outbox_path(log);
     if !entry_exists(&outbox)? {
@@ -96,12 +90,12 @@ pub(super) fn retire_to(log: &Path, name: &str) -> Result<bool, WriterError> {
     }
 }
 
-/// Renames `from` to `to`, refusing with `AlreadyExists` when an entry of
-/// any kind holds `to`. The file is never linked or copied.
+/// Renames `from` to `to`, refusing with `AlreadyExists` when an entry of any
+/// kind holds `to`.
 ///
-/// On Linux and Apple platforms the exclusive rename does the move:
-/// `renameat2` with `RENAME_NOREPLACE`, or `renameatx_np` with `RENAME_EXCL`.
-/// A system that reports it unsupported gets [`checked_rename`].
+/// The file is never linked or copied, because a stale holder must keep writing
+/// to the retired file itself. The exclusive rename checks and moves in one step.
+/// A system that reports it unsupported gets [`checked_rename`], which does not.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -125,7 +119,6 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Renames `from` to `to` on a Unix system without an exclusive rename.
 #[cfg(all(
     unix,
     not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))
@@ -136,8 +129,8 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Renames `from` to `to` through `MoveFileExW` without the replace flag.
 ///
-/// The path guard's cleanup is disabled before the move is attempted, so no
-/// outcome removes `from`.
+/// The path guard's cleanup is disabled before the move is attempted, so a
+/// failed move does not delete `from`.
 #[cfg(windows)]
 fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     let mut source = tempfile::TempPath::try_from_path(from)?;
@@ -147,7 +140,6 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
         .map_err(|refused| refused.error)
 }
 
-/// Renames `from` to `to` on a platform without another no-replace rename.
 #[cfg(not(any(unix, windows)))]
 fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     checked_rename(from, to)
@@ -156,8 +148,9 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 /// Refuses with `AlreadyExists` when an entry of any kind holds `to`, and
 /// otherwise renames `from` there.
 ///
-/// The binding holds every carrier, the outbox lock included, so no wallet
-/// process creates the name between the check and the rename.
+/// The check and the rename are two steps. The binding holds every carrier, so
+/// no wallet process creates the name between them. Another process can, and
+/// the rename then replaces its file.
 #[cfg(not(windows))]
 fn checked_rename(from: &Path, to: &Path) -> io::Result<()> {
     if entry_exists(to)? {
@@ -169,7 +162,6 @@ fn checked_rename(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)
 }
 
-/// The error for a generation whose every retired name is taken.
 fn retired_names_exhausted(generation: u64) -> WriterError {
     WriterError::Io(io::Error::new(
         io::ErrorKind::AlreadyExists,
@@ -180,13 +172,12 @@ fn retired_names_exhausted(generation: u64) -> WriterError {
     ))
 }
 
-/// Refuses a rerun of the binding that `record` names when its staged file and
-/// a queue file both exist, and its retired file exists or there was no queue
-/// to retire.
+/// Refuses to finish the binding of `record` when its staged file and a queue
+/// both exist and no queue is left to retire.
 ///
-/// A finished binding whose stage was put back leaves these files, and so does
-/// an unfinished one beside which another process created a queue. Installing
-/// the stage would then replace the rows queued since.
+/// A finished binding whose stage was put back leaves these files. So does an
+/// unfinished one beside which another process created a queue. Installing the
+/// stage would replace the rows queued since.
 ///
 /// # Errors
 ///
@@ -217,15 +208,8 @@ pub(super) fn refuse_stage_beside_installed_queue(
     Ok(())
 }
 
-/// Whether a directory entry of any kind exists at `path`.
-///
-/// Symbolic links are not followed, so a link whose target is missing still
-/// occupies its name.
-///
-/// # Errors
-///
-/// [`io::Error`] when the entry cannot be inspected for a reason other than
-/// its absence.
+/// Whether an entry of any kind exists at `path`. A dangling link counts,
+/// because it still occupies its name.
 pub(super) fn entry_exists(path: &Path) -> io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -235,15 +219,10 @@ pub(super) fn entry_exists(path: &Path) -> io::Result<bool> {
 }
 
 /// The staged generation files beside `log`: exactly the names
-/// `<log>.outbox.g<N>` whose number `N` is written canonically. Any other
-/// name, such as an operator's `<log>.outbox.gz` or `<log>.outbox.g1.saved`,
-/// is not a stage and is never removed.
+/// `<log>.outbox.g<N>` whose number is written canonically.
 ///
-/// # Errors
-///
-/// [`WriterError::PathContract`] for a root or empty path. [`WriterError::Io`]
-/// if the directory cannot be read, or with kind `InvalidInput` if the stage
-/// prefix has no file name.
+/// The binding deletes stages, so an operator's `<log>.outbox.gz` or
+/// `<log>.outbox.g1.saved` must never match.
 pub(super) fn staged_files(log: &Path) -> Result<Vec<PathBuf>, WriterError> {
     let prefix_path = sidecar_path(log, ".outbox.g");
     let prefix = prefix_path
@@ -274,17 +253,11 @@ pub(super) fn staged_files(log: &Path) -> Result<Vec<PathBuf>, WriterError> {
     Ok(files)
 }
 
-/// Writes `bytes` as the staged file of `generation` and removes every other
-/// stage.
+/// Writes and syncs `bytes` as the staged file of `generation`, then removes
+/// every other stage and syncs the directory.
 ///
-/// An existing stage of `generation` is truncated and rewritten in place, so
-/// the stage that marks an incomplete binding exists at every point of the
-/// rewrite. The file and its directory are synced before this returns.
-///
-/// # Errors
-///
-/// [`WriterError::Io`] when the stage cannot be written or synced, or another
-/// stage cannot be removed.
+/// An existing stage of `generation` is rewritten in place, so the mark of an
+/// incomplete binding never disappears during the rewrite.
 pub(super) fn write_stage(log: &Path, generation: u64, bytes: &[u8]) -> Result<(), WriterError> {
     let staged = generation_path(log, generation);
     let mut file = create_truncated_0600(&staged)?;
@@ -299,21 +272,19 @@ pub(super) fn write_stage(log: &Path, generation: u64, bytes: &[u8]) -> Result<(
     Ok(())
 }
 
-/// Installs the staged file of `generation` as the outbox.
+/// Installs the staged file of `generation` as the outbox and syncs the
+/// directory.
 ///
-/// When `retired` is `Some`, renames the current outbox to `retired` if the
-/// outbox exists and no directory entry holds `retired`, including a dangling
-/// link. That rename never replaces an existing entry and fails with
-/// `AlreadyExists` if one appears concurrently. The staged file must exist:
-/// this function then unconditionally renames the staged generation file onto
-/// the outbox path and syncs the parent directory. Callers resuming a binding
-/// detect the staged file before calling `finish`, so a completed install is
-/// not re-entered without a stage.
+/// The current outbox first moves to `retired`, unless an entry already holds
+/// that name because an interrupted run moved it. When the retired file already
+/// exists, the caller reads the carried rows from it. The installation replaces
+/// a live outbox unchecked, so a rerun first calls
+/// [`refuse_stage_beside_installed_queue`].
 ///
 /// # Errors
 ///
-/// [`WriterError::Io`] when a rename or the directory sync fails, including
-/// `NotFound` if the staged file is absent.
+/// [`WriterError::Io`] when a rename or the sync fails, and with `NotFound`
+/// when the staged file is absent. The caller checks for the stage first.
 pub(super) fn finish(
     log: &Path,
     generation: u64,

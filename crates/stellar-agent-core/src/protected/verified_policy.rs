@@ -1,22 +1,17 @@
-//! The verified signed policy and loader-checked scope of a profile.
+//! The signed policy of a profile after the loader accepted it.
 //!
-//! In normal builds (without `cfg(test)` or `feature = "test-helpers"`), a
-//! [`VerifiedPolicy`](crate::protected::verified_policy::VerifiedPolicy) is
-//! produced only by the policy loader after verifying the owner's signature
-//! over the canonical policy bytes: its constructor is crate-private and its
-//! fields are private, so holding one means the loader accepted the document.
-//! When `cfg(test)` or `feature = "test-helpers"` is enabled,
-//! `VerifiedPolicy::for_test` constructs a fixture policy with a caller-supplied
-//! digest and engine, and `VerifiedPolicy::with_engine_for_test` replaces the
-//! engine on an existing instance.
+//! In a build without `cfg(test)` and `feature = "test-helpers"`, only the
+//! policy loader creates a [`VerifiedPolicy`]. Holding one then means that the
+//! owner's signature covers the document. The snippets below are tests that
+//! code outside this crate cannot make one:
 //!
 //! ```compile_fail,E0451
 //! use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 //! fn forge(p: VerifiedPolicy) -> VerifiedPolicy { VerifiedPolicy { ..p } }
 //! ```
 //!
-//! The import alone resolves, so the snippet above fails on the field
-//! privacy and not on the path:
+//! The import alone resolves, so the snippet above fails on field privacy and
+//! not on the path:
 //!
 //! ```
 //! use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
@@ -24,7 +19,7 @@
 //! need(None);
 //! ```
 //!
-//! The proof implements none of `Serialize`, `Deserialize`, or `Default`:
+//! It implements none of `Serialize`, `Deserialize`, or `Default`:
 //!
 //! ```compile_fail,E0277
 //! use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
@@ -52,32 +47,33 @@ use crate::approval::presence::PresenceApprovalCredential;
 use crate::policy::v1::PolicyEngineV1;
 use crate::policy::v1::approval_origin::ApprovalOrigin;
 
-/// The mainnet section of a signed policy document.
+/// The protections section of a signed policy, which a protected profile needs.
 ///
-/// Parsed by the policy loader from the owner-signed document; it reaches a
-/// caller only through [`VerifiedPolicy::protections`].
+/// The values are the signed ones only in the body that
+/// [`VerifiedPolicy::protections`] lends. A clone has public fields that its
+/// holder can change, so it proves nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ProtectionsBody {
-    /// The protected profile name bound by the document's installation checks.
+    /// The name of the one profile the policy enables.
     pub profile: String,
-    /// The RPC endpoint host the document allows.
+    /// The primary endpoint host the owner signed. It must equal the result of
+    /// [`normalize_endpoint_host`](crate::protected::enablement::normalize_endpoint_host)
+    /// for the profile's URL.
     pub endpoint_host: String,
-    /// The oracle endpoint host the document allows, the only host whose
-    /// cross-check witness a mainnet signature accepts.
+    /// The oracle host the owner signed, compared in the same way. A witness
+    /// from another host is refused.
     pub oracle_host: String,
-    /// SHA-256 of the installation's mainnet enablement nonce.
+    /// SHA-256 of the enablement nonce in the installation's keyring.
     pub installation_nonce_sha256: [u8; 32],
-    /// The classic per-operation fee cap, in stroops.
+    /// The highest fee per classic operation, in stroops.
     pub classic_max_fee_per_op_stroops: u32,
-    /// The lifetime of a mainnet authorization, in seconds, when the document
-    /// sets one.
+    /// The lifetime of an authorization in seconds, when the document sets one.
     pub authorization_ttl_seconds: Option<u32>,
-    /// Per-asset cross-check thresholds, in base units, when the document
-    /// sets them.
+    /// Cross-check thresholds in base units, when the document sets them.
     pub cross_check_thresholds: Option<BTreeMap<String, i128>>,
-    /// The approval credentials the owner admits for protected consent, 1 to
-    /// 16 entries with unique IDs, in ascending order of their raw IDs.
+    /// The credentials that can approve a protected write: 1 to 16, with unique
+    /// IDs, in ascending order of their raw IDs.
     pub approval_credentials: Vec<PresenceApprovalCredential>,
     /// The canonical HTTPS approval origin, when the document sets one.
     pub approval_origin: Option<ApprovalOrigin>,
@@ -86,44 +82,34 @@ pub struct ProtectionsBody {
     pub approval_cert_spki_sha256: Option<[u8; 32]>,
 }
 
-/// A signed policy the loader verified, with its engine.
+/// A signed policy that the loader accepted, with its engine.
 ///
-/// See the module documentation for why holding one proves the verification.
-/// The `sequence` field cannot be projected outside this crate.
+/// No field is accessible outside this crate, so a caller cannot change one:
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 /// fn inspect(p: &VerifiedPolicy) { let _ = &p.sequence; }
 /// ```
 ///
-/// The `digest` field cannot be projected outside this crate.
-///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 /// fn inspect(p: &VerifiedPolicy) { let _ = &p.digest; }
 /// ```
-///
-/// The `owner` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 /// fn inspect(p: &VerifiedPolicy) { let _ = &p.owner; }
 /// ```
 ///
-/// The `engine` field cannot be projected outside this crate.
-///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 /// fn inspect(p: &VerifiedPolicy) { let _ = &p.engine; }
 /// ```
 ///
-/// The `protections` field cannot be projected outside this crate.
-///
 /// ```compile_fail,E0616
 /// use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 /// fn inspect(p: &VerifiedPolicy) { let _ = &p.protections; }
 /// ```
-///
 #[derive(Clone)]
 pub struct VerifiedPolicy {
     sequence: i64,
@@ -148,20 +134,17 @@ impl std::fmt::Debug for VerifiedPolicy {
     }
 }
 
-/// Returns the BLAKE3 digest of a signed policy's canonical bytes.
+/// The BLAKE3 digest that identifies a signed policy.
 ///
-/// The digest identifies the signed policy: the owner signature covers it,
-/// the pin stores it, and it is the epoch of every `total_budget` allocation,
-/// so each of these reads one function.
+/// The pin stores it and each `total_budget` allocation uses it as its epoch.
+/// All of them call this function, so they cannot disagree.
 pub(crate) fn policy_digest(canonical_bytes: &[u8]) -> [u8; 32] {
     crate::policy::v1::signature::digest(canonical_bytes)
 }
 
 impl VerifiedPolicy {
-    /// Records the policy the loader verified, together with the protection
-    /// scope the loader checked.
-    ///
-    /// The digest is [`policy_digest`] of `canonical_bytes`.
+    /// Creates the proof. Only the policy loader calls it, after every check of
+    /// the document has passed.
     pub(crate) fn from_verified(
         sequence: i64,
         canonical_bytes: &[u8],
@@ -227,7 +210,7 @@ impl VerifiedPolicy {
         }
     }
 
-    /// The signed policy sequence; `0` for a version 1 document.
+    /// The signed sequence, or `0` for a version 1 document, which has none.
     #[must_use]
     pub fn sequence(&self) -> i64 {
         self.sequence
@@ -239,26 +222,28 @@ impl VerifiedPolicy {
         self.digest
     }
 
-    /// The owner public key whose signature the loader verified.
+    /// The public key that signed the policy.
     #[must_use]
     pub fn owner(&self) -> [u8; 32] {
         self.owner
     }
 
-    /// The engine built from the verified document.
+    /// The engine that evaluates the document.
     #[must_use]
     pub fn engine(&self) -> Arc<PolicyEngineV1> {
         Arc::clone(&self.engine)
     }
 
-    /// The document's mainnet section, when it has one.
+    /// The document's protections section, when it has one.
     #[must_use]
     pub fn protections(&self) -> Option<&ProtectionsBody> {
         self.protections.as_ref()
     }
 
-    /// The actual chain and requirements checked by the signed-policy loader.
-    /// Unbound test fixtures carry no checked scope.
+    /// The chain and the protections of the profile the policy was loaded for.
+    ///
+    /// A consumer compares them with its own profile. `None` occurs only in test
+    /// fixtures and matches no profile.
     #[must_use]
     pub fn checked_requirements(
         &self,
@@ -266,7 +251,8 @@ impl VerifiedPolicy {
         self.checked_requirements
     }
 
-    /// The optional full transaction fee bound verified with the owner signature.
+    /// The highest total fee of a contract transfer in stroops, when the
+    /// document sets one.
     #[must_use]
     pub fn contract_transfer_max_fee_stroops(&self) -> Option<u32> {
         self.contract_transfer_max_fee_stroops
@@ -275,19 +261,16 @@ impl VerifiedPolicy {
     /// The fact digest under `stellar-agent-authz-fact:policy:v1`.
     ///
     /// Fields, in order: `i64be(sequence)`, the 32-byte digest, the 32-byte
-    /// owner key, then the optional mainnet section: `lp(profile)`,
-    /// `lp(endpoint_host)`, the 32-byte installation nonce digest,
+    /// owner key, then the optional protections section: `lp(profile)`,
+    /// `lp(endpoint_host)`, the 32-byte nonce digest,
     /// `u32be(classic_max_fee_per_op_stroops)`, the optional
     /// `u32be(authorization_ttl_seconds)`, the optional threshold table, and
     /// the approval credentials: `u32be(count)`, then per credential in
-    /// ascending ID order `lp(raw_id)` and the 65-byte SEC1 key. The policy
-    /// parser bounds the list to 16 entries of at most 64-byte IDs, so every
-    /// length fits its `u32` prefix. The oracle host, the approval origin, and
-    /// the certificate pin enter through the document digest, which covers
-    /// their canonical bytes.
-    /// The optional contract total fee bound enters through that digest too.
-    /// The engine is not a fact: the digest already names the document it
-    /// was built from.
+    /// ascending ID order `lp(raw_id)` and the 65-byte SEC1 key.
+    ///
+    /// The oracle host, the approval origin, the certificate pin, and the
+    /// contract transfer fee are no fields here. The document digest covers
+    /// them. It also names the document the engine was built from.
     #[must_use]
     pub fn fact_digest(&self) -> [u8; 32] {
         let mut digest = FactDigest::new(FACT_LABEL_POLICY);

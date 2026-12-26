@@ -1,22 +1,14 @@
-//! The provenance-bearing mainnet policy decision.
+//! The policy decision behind a protected authorization, with its provenance.
 //!
-//! [`evaluate_protected`] and [`evaluate_protected_in_snapshot`] evaluate one call
-//! against a [`VerifiedPolicy`] at one instant and return a
-//! [`ProtectedDecision`]: the engine's decision together with the provenance
-//! facts of that evaluation. A denial, an engine failure, and a clock failure
-//! return a [`ProtectedRefusal`] instead.
-//!
-//! A [`ProtectedDecision`] has private fields and no public constructor unless
-//! `cfg(test)` or `feature = "test-helpers"` is enabled (which exposes
-//! `ProtectedDecision::for_test`). In normal builds, holding one means
-//! [`evaluate_protected`] or [`evaluate_protected_in_snapshot`] produced it from
-//! a verified policy.
+//! In a build without `cfg(test)` and `feature = "test-helpers"`, only
+//! [`evaluate_protected`] and [`evaluate_protected_in_snapshot`] create a
+//! [`ProtectedDecision`]. Holding one then means that the engine of a
+//! [`VerifiedPolicy`] permitted the call or asked for approval.
 //!
 //! [`evaluate_protected`]: crate::protected::decision::evaluate_protected
 //! [`evaluate_protected_in_snapshot`]: crate::protected::decision::evaluate_protected_in_snapshot
 //! [`VerifiedPolicy`]: crate::protected::verified_policy::VerifiedPolicy
 //! [`ProtectedDecision`]: crate::protected::decision::ProtectedDecision
-//! [`ProtectedRefusal`]: crate::protected::decision::ProtectedRefusal
 
 use crate::approval::governing_ttl_ms;
 use crate::policy::v1::{
@@ -32,32 +24,30 @@ use crate::protected::verified_policy::VerifiedPolicy;
 use crate::wallet::WalletLifecycleError;
 
 /// The scope an evaluation is made for.
-///
-/// `Classic` covers every write whose authority binds to its own transaction.
-/// `X402Authenticated` covers the authenticated x402 flow, whose challenge
-/// message is signed for one home domain by one tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvaluationScope {
     /// A write whose authority binds to its own transaction.
     Classic,
-    /// An authenticated x402 payment for `home_domain`, made by `tool`.
+    /// An authenticated x402 payment, which signs a challenge message for one
+    /// home domain besides its transaction.
     X402Authenticated {
-        /// The validated home domain of the paywalled resource.
+        /// The validated home domain the payment authenticates to.
         home_domain: String,
         /// The tool that makes the payment.
         tool: String,
     },
 }
 
-/// The scope a [`ProtectedDecision`] grants authority for; the scope of the
-/// evaluation that produced it.
+/// The scope a [`ProtectedDecision`] grants authority for, taken from its
+/// evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthorityScope {
     /// A write whose authority binds to its own transaction.
     Classic,
-    /// An authenticated x402 payment for `home_domain`, made by `tool`.
+    /// An authenticated x402 payment, as in
+    /// [`EvaluationScope::X402Authenticated`].
     X402Authenticated {
-        /// The validated home domain of the paywalled resource.
+        /// The validated home domain the payment authenticates to.
         home_domain: String,
         /// The tool that makes the payment.
         tool: String,
@@ -75,30 +65,30 @@ impl From<EvaluationScope> for AuthorityScope {
     }
 }
 
-/// Why a mainnet evaluation produced no decision.
+/// Why an evaluation gave no permitting decision.
 #[derive(Debug)]
 pub enum ProtectedRefusal {
-    /// The policy denied the call. `rule_index` is the document position of
-    /// the deciding rule, and `None` for the default-deny when no rule
-    /// matches.
+    /// The policy denied the call.
     Denied {
-        /// The document position of the denying rule.
+        /// The document position of the denying rule, or `None` when no rule
+        /// matched and the default applied.
         rule_index: Option<u32>,
         /// The typed denial.
         reason: DenyReason,
     },
-    /// The engine failed to evaluate.
+    /// The engine failed.
     Engine(PolicyError),
-    /// The evaluation instant could not be sampled.
+    /// The caller could not read the clock for the evaluation instant. The
+    /// functions of this module take the instant and never return this.
     Clock(WalletLifecycleError),
 }
 
-/// The provenance a mainnet audit row records for a decision.
+/// What an audit row records about the origin of a decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProtectedProvenance {
     /// The BLAKE3 digest of the policy's canonical bytes.
     pub policy_digest: [u8; 32],
-    /// The signed policy sequence.
+    /// The signed policy sequence, or `0` for a version 1 document.
     pub policy_sequence: i64,
     /// The document position of the deciding rule.
     pub rule_index: u32,
@@ -106,12 +96,10 @@ pub struct ProtectedProvenance {
     pub evaluated_at_ms: u64,
 }
 
-/// A mainnet policy decision with its provenance.
+/// A permitting decision of a verified policy, with its provenance.
 ///
-/// The decision is `Allow` or `RequireApproval`; [`evaluate_protected`] reports
-/// a denial as [`ProtectedRefusal::Denied`]. An engine that grows a decision
-/// variant this build does not know passes it through unchanged, and the
-/// consumer refuses it.
+/// The decision is `Allow` or `RequireApproval`, never `Deny`. The consumer
+/// refuses a variant it does not know, because `Decision` can grow.
 #[derive(Debug, Clone)]
 pub struct ProtectedDecision {
     decision: Decision,
@@ -133,13 +121,13 @@ impl ProtectedDecision {
         &self.decision
     }
 
-    /// The value effects the engine sized, when the call moves value.
+    /// The value the engine evaluated, when the call moves value.
     #[must_use]
     pub fn value_effects(&self) -> Option<&ValueEffects> {
         self.value_effects.as_ref()
     }
 
-    /// Takes the sized value effects out of the decision.
+    /// Moves the evaluated value out; later reads give `None`.
     #[must_use]
     pub fn take_value_effects(&mut self) -> Option<ValueEffects> {
         self.value_effects.take()
@@ -151,25 +139,25 @@ impl ProtectedDecision {
         self.policy_digest
     }
 
-    /// The verified policy's signed sequence.
+    /// The verified policy's sequence, or `0` for a version 1 document.
     #[must_use]
     pub fn policy_sequence(&self) -> i64 {
         self.policy_sequence
     }
 
-    /// The zero-based document position of the deciding rule.
+    /// The document position of the deciding rule, counted from 0.
     #[must_use]
     pub fn rule_index(&self) -> u32 {
         self.rule_index
     }
 
-    /// The profile the engine evaluates for.
+    /// The profile the policy was verified for.
     #[must_use]
     pub fn profile(&self) -> &str {
         &self.profile
     }
 
-    /// The CAIP-2 chain the caller evaluated for.
+    /// The CAIP-2 chain of the request, recorded without a check.
     #[must_use]
     pub fn chain_id(&self) -> &str {
         &self.chain_id
@@ -181,10 +169,14 @@ impl ProtectedDecision {
         self.evaluated_at_ms
     }
 
-    /// The lifetime of the authority this decision grants, in milliseconds:
-    /// [`crate::approval::PROTECTED_POLICY_AUTHORITY_TTL_SECONDS`] for `Allow`
-    /// and the rule's approval TTL for `RequireApproval`, lowered by every
-    /// [`Self::bound_governing_ttl`].
+    /// How long the decision grants authority, in milliseconds from
+    /// [`Self::evaluated_at_ms`].
+    ///
+    /// It starts as [`crate::approval::PROTECTED_POLICY_AUTHORITY_TTL_SECONDS`]
+    /// for `Allow` and as the TTL of the approval request for `RequireApproval`.
+    /// The rule sets that TTL, or the criterion that turned an allowing rule into
+    /// a request for approval.
+    /// [`Self::bound_governing_ttl`] lowers it.
     #[must_use]
     pub fn governing_ttl_ms(&self) -> u64 {
         self.governing_ttl_ms
@@ -196,14 +188,13 @@ impl ProtectedDecision {
         &self.scope
     }
 
-    /// Lowers the governing lifetime to `ttl_ms` when that is shorter. The
-    /// lifetime never rises, so a paired evaluation can only narrow the
-    /// authority an earlier one granted.
+    /// Lowers the authority's lifetime to `ttl_ms` when that is shorter. It
+    /// never rises, so a second evaluation can only narrow the first.
     pub fn bound_governing_ttl(&mut self, ttl_ms: u64) {
         self.governing_ttl_ms = self.governing_ttl_ms.min(ttl_ms);
     }
 
-    /// The provenance an audit row records for this decision.
+    /// The facts an audit row records for this decision.
     #[must_use]
     pub fn provenance(&self) -> ProtectedProvenance {
         ProtectedProvenance {
@@ -246,14 +237,13 @@ impl ProtectedDecision {
     }
 }
 
-/// The inputs of one mainnet evaluation besides the policy, scope and
-/// instant.
+/// The inputs of one evaluation besides the policy, the scope, and the instant.
 ///
-/// `value` is `Some` for a call whose value the caller resolved from the same
-/// decoded operation it signs, and `None` for a call the engine sizes from
-/// `args`.
+/// The caller takes the profile, the chain, the scope, and the tool from the one
+/// operation that it checks and signs. The evaluation does not check that they
+/// belong together.
 pub struct ProtectedEvaluationRequest<'a> {
-    /// The CAIP-2 chain the call targets.
+    /// The CAIP-2 chain the call targets, recorded in the decision.
     pub chain_id: &'a str,
     /// The descriptor of the tool being called.
     pub tool: &'a ToolDescriptor,
@@ -261,35 +251,32 @@ pub struct ProtectedEvaluationRequest<'a> {
     pub args: &'a serde_json::Value,
     /// The active profile.
     pub profile: &'a Profile,
-    /// The resolved value of the call, when the caller resolved it.
+    /// The value of the call, when the caller resolved it from the operation it
+    /// signs. With `None` the engine derives the value from `args`.
     pub value: Option<ValueClass>,
     /// The account reserve view for the minimum-reserve criterion.
     pub account_view: Option<&'a dyn AccountReservesView>,
     /// The account identity view for the home-domain counterparty criterion.
     pub identity_view: Option<&'a dyn AccountIdentityView>,
-    /// The resolved counterparty cache for the `home_domain_resolved`
-    /// criterion.
+    /// The counterparty cache for the `home_domain_resolved` criterion.
     pub counterparty_cache: Option<&'a dyn CounterpartyCacheView>,
-    /// The SEP-10 session view.
+    /// The SEP-10 sessions, for criteria that read them.
     pub sep10_sessions: Option<&'a dyn Sep10SessionView>,
-    /// The SEP-45 session view.
+    /// The SEP-45 sessions, for criteria that read them.
     pub sep45_sessions: Option<&'a dyn Sep45SessionView>,
 }
 
-/// Evaluates a mainnet call against `policy` at `now_ms`.
+/// Evaluates a call against `policy` at the instant `now_ms`.
 ///
-/// The digest, sequence and engine come from the verified policy and the
-/// profile from its engine; the caller supplies the chain, the scope and the
-/// remaining inputs. `now_ms` is the one instant every criterion reads, and
-/// the decision records it as [`ProtectedDecision::evaluated_at_ms`].
+/// Each criterion that is evaluated gets that same instant. Policy facts and the
+/// profile name in the decision come from `policy`, never from the request.
 ///
 /// # Errors
 ///
-/// - [`ProtectedRefusal::Denied`] when the policy denies the call, with the
-///   typed reason and the denying rule's position.
-/// - [`ProtectedRefusal::Engine`] when the engine fails, when the deciding
-///   rule's position does not fit a `u32`, or when a permitting decision
-///   names no rule ([`PolicyError::Internal`] for both).
+/// - [`ProtectedRefusal::Denied`] when the policy denies the call.
+/// - [`ProtectedRefusal::Engine`] when the engine fails, and when a permitting
+///   decision names no rule or a rule position above `u32::MAX`, because the
+///   audit row could not name the rule.
 pub fn evaluate_protected(
     policy: &VerifiedPolicy,
     scope: EvaluationScope,
@@ -327,13 +314,15 @@ pub fn evaluate_protected(
     evaluated_decision(policy, scope, now_ms, request.chain_id, evaluation)
 }
 
-/// Evaluates the original verified engine against a private window image.
+/// Evaluates a call against `policy` and a hydrated window image, at the
+/// image's instant.
 ///
-/// Provenance and the deciding ordinal come from that engine; the image fixes
-/// the policy instant without changing the document, scope, digest or sequence.
+/// The image reserves no headroom. The admission of the write checks the window
+/// again.
 ///
 /// # Errors
-/// The same denial and engine errors as [`evaluate_protected`].
+///
+/// The errors of [`evaluate_protected`].
 pub fn evaluate_protected_in_snapshot(
     policy: &VerifiedPolicy,
     scope: EvaluationScope,

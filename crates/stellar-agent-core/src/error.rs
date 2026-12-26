@@ -1,80 +1,31 @@
-//! Unified [`WalletError`] taxonomy for the Stellar agent wallet.
+//! The error type of the wallet and its stable codes.
 //!
-//! Every CLI command, MCP tool, and library API surfaces errors through this
-//! module, including smart-account failures ([`WalletError::SmartAccount`])
-//! and policy denials ([`WalletError::PolicyDenied`]). The policy engine
-//! defines its own internal [`crate::policy::PolicyError`] type, while
-//! wire-level policy denials enter this taxonomy as
-//! [`WalletError::PolicyDenied`].
-//!
-//! # Taxonomy overview
-//!
-//! [`WalletError`] defines the top-level error variants and maps each one to
-//! an [`ErrorCategory`] slug via [`WalletError::category`]. See
-//! [`WalletError`] and [`ErrorCategory`] for the full set of variants and
-//! category slugs.
-//!
-//! [`crate::error::DefiAdapterError`] is a separate type, outside this taxonomy.
-//! The DeFi adapters return it, and the CLI and the MCP server map it to a wire
+//! The library crates, the CLI and the MCP server report failures as a
+//! [`WalletError`]. The errors of a store, a policy or a smart account map to
+//! it. [`DefiAdapterError`] is separate: the CLI and the MCP server give it a
 //! code.
 //!
-//! # Wire format
+//! # Codes
 //!
-//! Machine-readable output uses [`WalletError::code`] to emit a stable
-//! `<category>.<subcode>` string (e.g. `"validation.memo_required"`,
-//! `"network.rpc_timeout"`).  The human-readable counterpart is
-//! [`WalletError::message`], which delegates to [`std::fmt::Display`].
+//! Branch on [`WalletError::code`]. The message is for a person and can change.
 //!
-//! # Classification guide
+//! A code is public API. Renaming or removing one needs an entry in
+//! `CHANGELOG.md` with a migration note; a new code does not break a caller.
+//! Deprecating one needs an entry that names the code, its replacement and the
+//! version that removes it. The code then stays for at least one minor version.
 //!
-//! Use [`WalletError::code`] for wire-format routing and remediation,
-//! [`WalletError::category`] for coarse programmatic grouping, and
-//! [`WalletError::message`] only for operator-facing text.  Callers should
-//! make one classification decision per error value and carry that decision
-//! through the response or log record instead of reparsing the rendered
-//! message.
+//! # What an error may show
 //!
-//! # Wire-format stability policy
+//! An error never carries a key, a seed, a mnemonic or signature bytes. It
+//! names a rejected argument, field, position or check, not the rejected value,
+//! because the value can be a secret in the wrong place. The rule covers
+//! `Display`, `Debug` and each source in the chain. A variant that shows part of
+//! an input says so.
 //!
-//! Every `<category>.<subcode>` code string is part of the stable public API.
-//! Agents and human operators parse these strings to route, display, and
-//! remediate errors.
-//!
-//! - **Adding a new code** is always non-breaking.  Every outer and inner
-//!   enum carries `#[non_exhaustive]`, so downstream match arms include a
-//!   wildcard fallback.
-//! - **Deprecating a code** requires a CHANGELOG entry under
-//!   `### Deprecated` naming the code, the replacement (if any), and the
-//!   target removal version.  Grace window: at least one minor version.
-//! - **Renaming or removing a code silently is a breaking change** and is
-//!   forbidden pre-1.0 without a `Changed` or `Removed` CHANGELOG entry
-//!   carrying a migration note.
-//!
-//! # Account-ID redaction policy
-//!
-//! When an error variant carries a public account ID (`G…`/`C…`), the
-//! rendered `Display` message shows the **full** account ID.  Account IDs are
-//! not secret material; they are user-visible identifiers that a human
-//! operator needs to audit an error.  The first-5-last-5 redaction rule
-//! applies at the **tracing / logging** boundary, not at the user-error-message
-//! boundary.  Callers that log a [`WalletError`] must apply the redaction
-//! before emitting the structured log event; they must not rely on the error's
-//! `Display` being pre-redacted.
-//!
-//! [`crate::error::DefiAdapterError`] differs: its messages show account and
-//! contract addresses shortened to first-5-last-5, because the code that builds
-//! the error shortens them.
-//!
-//! # Secret-material discipline
-//!
-//! Errors name the rejected argument, field, position or check, never its value.
-//! The rule covers Display, Debug, every source in the error chain, guidance,
-//! logs, MCP stderr and CLI output, including usage diagnostics.
-//! No error variant carries raw secret material. Fields named `account_id`,
-//! `destination`, etc. hold public identifiers only.  No variant accepts or
-//! stores private key bytes, mnemonic words, raw signature bytes, or any
-//! other material classified as secret.  Each field-carrying variant documents
-//! the exact class of data its fields hold.
+//! A message shows an account ID in full, because an operator needs it to
+//! check the failure. A caller that logs the error must first shorten the ID to
+//! its first five and last five characters.
+//! The messages of `DefiAdapterError` already hold shortened addresses.
 
 use std::borrow::Cow;
 
@@ -86,25 +37,20 @@ use crate::profile::name::{
     shell_word,
 };
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Top-level error enum
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// Closed-set discriminator for [`WalletError::Io`] sources.
+/// The file operation behind a [`WalletError::Io`].
 ///
-/// Adding a new I/O source means extending this enum. The compiler then
-/// requires updating [`IoSource::wire_code`] and [`IoSource::label`], which
-/// prevents a call-site typo from silently degrading to a generic wire code.
+/// A closed set, so that a caller cannot pass a mistyped code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IoSource {
-    /// Multicall registry load from the per-profile networks TOML.
+    /// Reading the multicall registry in the networks file.
     MulticallRegistryLoad,
-    /// Multicall registry save to the per-profile networks TOML.
+    /// Writing the multicall registry in the networks file.
     MulticallRegistrySave,
-    /// Audit-writer file setup.
+    /// Opening the audit log of a profile, or a profile load whose code the caller
+    /// does not preserve.
     AuditWriterSetup,
-    /// Halt marker write or removal by `profile halt` and `profile resume`.
+    /// Writing or removing the halt marker.
     HaltMarker,
     /// Save of a profile file, by every command that reports it with
     /// [`ProfileSaveError::to_wallet_error`](crate::profile::loader::ProfileSaveError::to_wallet_error).
@@ -112,10 +58,7 @@ pub enum IoSource {
 }
 
 impl IoSource {
-    /// Stable, operator-facing wire code.
-    ///
-    /// Never change a row in this map without recording the wire-code schema
-    /// change in `CHANGELOG.md`.
+    /// Returns the stable wire code.
     #[must_use]
     pub const fn wire_code(self) -> &'static str {
         match self {
@@ -127,7 +70,7 @@ impl IoSource {
         }
     }
 
-    /// Operator-facing human label embedded in [`WalletError::Io`] display.
+    /// Returns the name that the message shows.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -140,20 +83,7 @@ impl IoSource {
     }
 }
 
-/// The unified error type for every public API in this crate.
-///
-/// `WalletError` groups errors by domain: a variant either wraps a
-/// category-specific sub-enum or, as a struct variant, carries its fields
-/// directly.
-///
-/// Use [`WalletError::code`] to obtain the stable wire-format code string
-/// (e.g. `"validation.memo_required"`), [`WalletError::category`] for
-/// programmatic category filtering, and [`WalletError::message`] for the
-/// human-readable text.
-///
-/// The enum is `#[non_exhaustive]`, so match expressions outside this crate
-/// must include a wildcard arm. This allows new top-level variants without
-/// breaking external matches.
+/// An error that the CLI and the MCP server can report.
 ///
 /// # Examples
 ///
@@ -169,183 +99,125 @@ impl IoSource {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum WalletError {
-    /// A signed object left the wallet before this failure.
+    /// A failure after a signed object left the wallet, or may have left it.
+    ///
+    /// The object can still take effect, so the caller must not repeat the
+    /// operation at once. Code, category and text come from the inner error.
     #[error("{}. {}", .0.signed_request_message(), signed_retry(.1.ledger))]
     AfterSignedRequest(Box<Self>, SignedRequest),
 
-    /// User-supplied input failed a validation check.
+    /// An input or the state of the wallet does not permit the operation.
     #[error(transparent)]
     Validation(#[from] ValidationError),
 
-    /// A network operation (RPC, Horizon) failed.
+    /// A request to an endpoint failed, or its answer cannot be trusted.
     #[error(transparent)]
     Network(#[from] NetworkError),
 
-    /// An operator approval or attestation operation failed.
+    /// An operator approval cannot be given, stored or used.
     #[error(transparent)]
     Approval(#[from] ApprovalFailure),
 
-    /// An authentication or keyring operation failed.
+    /// A signer or a keyring entry cannot be used.
     #[error(transparent)]
     Auth(#[from] AuthError),
 
-    /// The hardware wallet or keyring is in an unexpected state.
+    /// A hardware wallet or a stored wallet value is in an unusable state.
     #[error(transparent)]
     WalletState(#[from] WalletStateError),
 
-    /// An XDR or protocol-level error occurred.
+    /// XDR or an answer of the network does not have the expected form.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
 
-    /// A ledger-state pre-condition was not met (e.g. insufficient balance).
+    /// The ledger refuses the operation, for example for a low balance.
     #[error(transparent)]
     Ledger(#[from] LedgerError),
 
-    /// Transaction submission was rejected or timed out.
+    /// A transaction was refused, not confirmed or not recorded.
     #[error(transparent)]
     Submission(#[from] SubmissionError),
 
-    /// An internal invariant was violated.  If you see this, it is a bug.
+    /// A state that no other variant describes.
     #[error(transparent)]
     Internal(#[from] InternalError),
 
-    /// A filesystem I/O operation failed.
-    ///
-    /// `source_kind` is a closed-set, non-secret operator-facing discriminator for
-    /// the failing I/O site. `message` is the sanitized I/O diagnostic.
-    ///
-    /// # Wire-code table
-    ///
-    /// | `source_kind` | `WalletError::code()` |
-    /// |---|---|
-    /// | [`IoSource::MulticallRegistryLoad`] | `io.multicall_registry_load` |
-    /// | [`IoSource::MulticallRegistrySave`] | `io.multicall_registry_save` |
-    /// | [`IoSource::AuditWriterSetup`] | `io.audit_writer_setup` |
-    /// | [`IoSource::HaltMarker`] | `io.halt_marker` |
-    /// | [`IoSource::ProfileSave`] | `io.profile_save` |
+    /// A file operation failed.
     #[error("io ({}): {message}", source_kind.label())]
     Io {
-        /// Closed-set source for the failing I/O site.
+        /// The operation, which decides the code.
         source_kind: IoSource,
-        /// Sanitized human-readable I/O diagnostic.
+        /// A diagnostic without a home path or a secret.
         message: Cow<'static, str>,
     },
 
-    /// A smart-account orchestration operation failed.
+    /// An operation on a smart account failed.
     ///
-    /// Wraps `SaError` wire-code + display text so that the CLI and MCP
-    /// layers can route the typed `sa.*` wire code through the shared
-    /// `WalletError` envelope without introducing a circular crate dependency
-    /// (`stellar-agent-core` does not depend on `stellar-agent-smart-account`).
-    ///
-    /// Callers construct this variant from `SaError` via:
-    ///
-    /// ```text
-    /// WalletError::SmartAccount {
-    ///     wire_code: sa_err.wire_code(),
-    ///     message: sa_err.to_string(),
-    /// }
-    /// ```
-    ///
-    /// # Wire code
-    ///
-    /// `WalletError::code()` delegates to the `wire_code` field directly, so
-    /// the CLI/MCP envelope emits `"sa.deployment_failed"` (or any other
-    /// `sa.*` code) in the `"error.code"` field.
+    /// It holds a code and a text instead of the original error, because this crate
+    /// cannot depend on `stellar-agent-smart-account`.
     #[error("smart-account operation failed ({wire_code}): {message}")]
     SmartAccount {
-        /// Stable `SaError::wire_code()` value (e.g. `"sa.deployment_failed"`).
-        ///
-        /// Always `'static` because `SaError::wire_code()` is `&'static str`.
+        /// The stable code, such as `sa.deployment_failed`.
         wire_code: &'static str,
-        /// Human-readable failure message from `SaError::to_string()`.
-        ///
-        /// Pre-redacted at the call site (no secret material).
+        /// The text of the failure. Redact it before display.
         message: String,
     },
 
-    /// Operator policy refused the operation.
+    /// The policy of the operator refuses the operation.
     ///
-    /// Carried by the spending-window reservation write, which re-applies the
-    /// governing criterion's comparison under its own lock against the state
-    /// on disk at that moment, and refuses a submission the window can no
-    /// longer admit.
+    /// The write of a spending reservation returns it. That write repeats the
+    /// comparison of the policy gate under its own lock, because another process
+    /// can have used the window since. The code is the one the gate gives for the
+    /// same reason.
     ///
-    /// # Wire code
-    ///
-    /// [`WalletError::code`] returns [`crate::policy::DenyReason::wire_code`],
-    /// so the refusal names the same `policy.deny.*` code the gate names for
-    /// the same reason.
-    ///
-    /// # Display
-    ///
-    /// The `Display` text carries the wire code and
-    /// [`crate::policy::DenyReason::retry_hint`], and nothing else. The
-    /// structured reason is rendered by each surface, which applies its own
-    /// redaction before the payload crosses that surface's boundary: a
-    /// `DenyReason` may carry account identifiers, and a `Display` that
-    /// serialised them would place them in every log line and every generic
-    /// error renderer unredacted. A surface that knows which verb it is
-    /// reporting for names it, the way the policy gate's own refusal does.
+    /// `Display` leaves out the structured reason, which can hold account
+    /// identifiers. A surface that shows the reason must redact it first.
     #[error(
         "this operation was denied by operator policy ({}){}",
         reason.wire_code(),
         reason.retry_hint()
     )]
     PolicyDenied {
-        /// The typed denial, as the governing criterion produced it.
+        /// The refusal of the criterion.
         reason: Box<crate::policy::DenyReason>,
     },
 }
 
-/// The top-level category of a [`WalletError`].
-///
-/// Returned by [`WalletError::category`] for programmatic filtering without
-/// needing to match on error variants or parse the wire code string.
+/// The group of a [`WalletError`], for a caller that does not need the code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ErrorCategory {
-    /// User-supplied input validation failure.
+    /// See [`WalletError::Validation`].
     Validation,
-    /// Network connectivity or RPC failure.
+    /// See [`WalletError::Network`].
     Network,
-    /// Operator approval or attestation failure.
+    /// See [`WalletError::Approval`].
     Approval,
-    /// Keyring or signing authentication failure.
+    /// See [`WalletError::Auth`].
     Auth,
-    /// Hardware wallet or keyring state error.
+    /// See [`WalletError::WalletState`].
     WalletState,
-    /// XDR / Soroban protocol error.
+    /// See [`WalletError::Protocol`].
     Protocol,
-    /// On-chain ledger-state pre-condition failure.
+    /// See [`WalletError::Ledger`].
     Ledger,
-    /// Transaction submission failure.
+    /// See [`WalletError::Submission`].
     Submission,
-    /// Internal invariant violation.
+    /// See [`WalletError::Internal`].
     Internal,
-    /// Filesystem I/O failure.
+    /// See [`WalletError::Io`].
     Io,
-    /// Smart-account orchestration failure (`sa.*` wire code).
+    /// See [`WalletError::SmartAccount`].
     SmartAccount,
-    /// Operator policy refusal (`policy.deny.*` wire code).
+    /// See [`WalletError::PolicyDenied`].
     Policy,
 }
 
 impl WalletError {
-    /// Returns the stable wire-format error code for this error.
+    /// Returns the stable code, such as `network.rpc_timeout`.
     ///
-    /// The code is a `<category>.<subcode>` string in lowercase snake_case,
-    /// for example `"validation.memo_required"` or `"network.rpc_timeout"`.
-    /// The string is `'static`; no allocation occurs.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::error::{WalletError, NetworkError};
-    ///
-    /// let err = WalletError::Network(NetworkError::FriendbotMainnetForbidden);
-    /// assert_eq!(err.code(), "network.friendbot_mainnet_forbidden");
-    /// ```
+    /// The part before the first dot is a namespace. It can differ from
+    /// [`Self::category`], for example `audit.*` codes of a validation error.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -360,28 +232,12 @@ impl WalletError {
             Self::Submission(e) => e.code(),
             Self::Internal(e) => e.code(),
             Self::Io { source_kind, .. } => source_kind.wire_code(),
-            // Delegates to the SaError wire code stored at construction time.
-            // The wire code is &'static str from SaError::wire_code(); the
-            // WalletError::SmartAccount variant stores a copy so that no
-            // circular crate dependency is required.
             Self::SmartAccount { wire_code, .. } => wire_code,
             Self::PolicyDenied { reason } => reason.wire_code(),
         }
     }
 
-    /// Returns the [`ErrorCategory`] for this error.
-    ///
-    /// Useful for downstream filtering by broad domain without matching on
-    /// inner variants.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::error::{WalletError, ValidationError, ErrorCategory};
-    ///
-    /// let err = WalletError::Validation(ValidationError::AmountUnitsRequired);
-    /// assert_eq!(err.category(), ErrorCategory::Validation);
-    /// ```
+    /// Returns the group of this error.
     #[must_use]
     pub fn category(&self) -> ErrorCategory {
         match self {
@@ -401,7 +257,9 @@ impl WalletError {
         }
     }
 
-    /// The error to classify, without retry guidance.
+    /// Returns the failure itself, without the signed-request wrapper.
+    ///
+    /// Match on this value. A match on `self` misses a wrapped failure.
     #[must_use]
     pub fn inner(&self) -> &Self {
         match self {
@@ -410,7 +268,8 @@ impl WalletError {
         }
     }
 
-    /// The signed request whose identifiers and retry guidance belong to this error.
+    /// Returns what identifies a signed object that may have left the wallet
+    /// before the failure. It does not prove that an endpoint received the object.
     #[must_use]
     pub fn signed_request(&self) -> Option<&SignedRequest> {
         match self {
@@ -419,7 +278,11 @@ impl WalletError {
         }
     }
 
-    /// Preserves the first signed request across later failures.
+    /// Marks this failure as one after a signed request.
+    ///
+    /// `ledger` is the last ledger at which the object can take effect, when it
+    /// is known. An error that is already marked stays as it is, so the first
+    /// signed request keeps its retry advice.
     #[must_use]
     pub fn after_signed_request(self, ledger: Option<u32>) -> Self {
         match self {
@@ -434,7 +297,10 @@ impl WalletError {
         }
     }
 
-    /// The diagnostic before the shared advice, including across error mappings.
+    /// Returns the failure text without the retry advice of its own variant.
+    ///
+    /// The wrapper adds the advice for a signed object, which would contradict
+    /// the advice of a failure before the send.
     #[must_use]
     pub fn signed_request_message(&self) -> String {
         match self.inner() {
@@ -463,507 +329,312 @@ impl WalletError {
         }
     }
 
-    /// Returns the human-readable error message.
-    ///
-    /// This is a thin wrapper over [`std::string::ToString::to_string`]
-    /// (which delegates to [`std::fmt::Display`]) provided for API symmetry
-    /// with [`WalletError::code`] and [`WalletError::category`].
-    /// Capture it once per emitted error response if the same message is
-    /// needed in multiple output fields.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::error::{WalletError, LedgerError};
-    ///
-    /// let err = WalletError::Ledger(LedgerError::InsufficientBalance {
-    ///     asset: "XLM".to_owned(),
-    ///     have: "1.0".to_owned(),
-    ///     need: "5.0".to_owned(),
-    /// });
-    /// assert!(err.message().contains("XLM"));
-    /// ```
+    /// Returns the text for a person, the same as `Display`.
     #[must_use]
     pub fn message(&self) -> String {
         self.to_string()
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Approval errors
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// A failure to validate, authorize, or persist an operator approval.
+/// Why an operator approval cannot be given, stored or used.
 ///
-/// Each variant carries a non-secret operator diagnostic as plain text.
-/// Store errors receive contextual mappings at each call site.
+/// A `detail` is a diagnostic without secrets, written by the caller. One
+/// variant can therefore have different texts.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ApprovalFailure {
-    /// No retained approval has the requested public nonce.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.unknown"`.
+    /// The store retains no approval with the requested ID.
     #[error("No retained approval has this approval ID.")]
     Unknown,
     /// The pending approval does not exist.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.not_found"`.
     #[error("{detail}")]
     NotFound {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The durable approval has been revoked.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.revoked"`.
     #[error("{detail}")]
     Revoked {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The pending approval has expired.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.expired"`.
     #[error("{detail}")]
     Expired {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The pending approval already carries an attestation.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.already_attested"`.
     #[error("{detail}")]
     AlreadyAttested {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
-    /// The caller cannot authorize this pending approval.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.user_mismatch"`.
+    /// The approver is another local user, or a passkey that this approval does
+    /// not permit.
     #[error("{detail}")]
     UserMismatch {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The system clock cannot supply an approval timestamp.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.clock_error"`.
     #[error("{detail}")]
     ClockError {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
-    /// The approval digest is not valid SHA-256 hexadecimal text.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.sha256_hex_error"`.
+    /// A stored approval digest is not lowercase SHA-256 hex.
     #[error("{detail}")]
     Sha256HexError {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The attestation key is not valid base64.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.key_decode_failed"`.
     #[error("{detail}")]
     KeyDecodeFailed {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The attestation key has an invalid length.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.key_length_error"`.
     #[error("{detail}")]
     KeyLengthError {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
-    /// The approval belongs to another profile or network.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.binding_mismatch"`.
+    /// The approval, or a proof for it, does not fit the profile, network or
+    /// operation at hand.
     #[error("{detail}")]
     BindingMismatch {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The approval grant cannot be persisted.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.grant_persist"`.
     #[error("{detail}")]
     GrantPersist {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The pending approval kind cannot be attested on this path.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.wrong_kind"`.
     #[error("{detail}")]
     WrongKind {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The operator has rejected this approval.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.rejected"`.
     #[error("{detail}")]
     Rejected {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The approval has already been consumed.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.consumed"`.
     #[error("{detail}")]
     Consumed {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The attestation cannot be recorded.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.record_failed"`.
     #[error("{detail}")]
     RecordFailed {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
-    /// The process identity cannot be derived.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.uid_unavailable"`.
+    /// The operating system did not give the identity of the current user.
     #[error("{detail}")]
     UidUnavailable {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
-    /// The operator declines the pending approval.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.denied"`.
+    /// The operator declined at the prompt.
     #[error("{detail}")]
     Denied {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The approval store directory cannot be resolved.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.store_dir_error"`.
     #[error("{detail}")]
     StoreDirError {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The approval store permissions are invalid.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.permission_denied"`.
     #[error("{detail}")]
     PermissionDenied {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The approval nonce has an invalid length.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.invalid_nonce_length"`.
     #[error("{detail}")]
     InvalidNonceLength {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// Another writer holds the approval store lock.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.writer_locked"`.
     #[error("{detail}")]
     WriterLocked {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The approval store cannot be opened.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.store_open_failed"`.
     #[error("{detail}")]
     StoreOpenFailed {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
-    /// Expired approvals cannot be collected.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.gc_failed"`.
+    /// The removal of expired approvals failed.
     #[error("{detail}")]
     GcFailed {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
     /// The presented attestation does not prove the approval record: it does
     /// not verify, it covers a different subject, or its version does not
     /// cover the approval's kind and lifetime.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.attestation_invalid"`.
     #[error("{detail}")]
     AttestationInvalid {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
-    /// The pending approval's envelope does not decode, or the stored digest
-    /// is not the digest of the stored envelope, so no surface can show what
-    /// an attestation would approve.
+    /// The stored approval contradicts itself, so no surface can show what an
+    /// attestation would approve.
     ///
-    /// # Wire code
-    ///
-    /// `"approval.entry_inconsistent"`.
+    /// Its digest, summary, destination or recovery binding does not match the
+    /// stored payload.
     #[error("{detail}")]
     EntryInconsistent {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
-    /// The protected record of spent rule approvals cannot be used.
+    /// The keyring record of spent rule approvals cannot be used.
+    ///
+    /// Without it a rule approval could be used twice, so no rule is installed.
     #[error(
         "the record of spent rule approvals is unavailable ({reason}); the rule was not installed"
     )]
     SpentRecordUnavailable {
-        /// A fixed description of the failed operation, without the stored value.
+        /// The failed step, without the stored value.
         reason: &'static str,
     },
-    /// The operator credential behind a remote approval or a remote-approval
-    /// request is not authorized at this check: its ID is absent from the
-    /// profile's current `[remote_approval] allowed_credentials` list, or the
-    /// operator-credential store holds no record for it.
+    /// The operator credential is no longer authorized for remote approval.
     ///
-    /// # Wire code
-    ///
-    /// `"approval.operator_credential_revoked"`.
+    /// It is absent from the profile's `[remote_approval] allowed_credentials`, or
+    /// the credential store holds no record of it. The check reads the current
+    /// state, so a removal takes effect in a running listener.
     #[error("{detail}")]
     OperatorCredentialRevoked {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
-    /// The current remote-approval authorization cannot be established: the
-    /// profile or the operator-credential store cannot be read, remote
-    /// approval is disabled or absent, or the profile's chain or relying
-    /// party ID differs from the one the caller serves. A remote approval or
-    /// request refuses rather than relying on an earlier copy.
+    /// The authorization for remote approval cannot be read or no longer fits.
     ///
-    /// # Wire code
-    ///
-    /// `"approval.remote_authorization_unavailable"`.
+    /// The profile or the credential store is unreadable, remote approval is off,
+    /// or the chain or relying party ID changed. The request refuses instead of
+    /// using an earlier copy.
     #[error("{detail}")]
     RemoteAuthorizationUnavailable {
-        /// Non-secret operator-facing diagnostic.
+        /// The diagnostic.
         detail: String,
     },
-    /// A protected consent lacks a verified WebAuthn assertion from an approval
-    /// credential in the owner-signed policy: a terminal, local-HMAC or
-    /// remote approval reached a protected profile.
+    /// A surface without a passkey assertion tried to approve for a protected
+    /// profile.
     ///
-    /// # Wire code
-    ///
-    /// `"approval.presence_required"`.
+    /// Such a consent needs an assertion from an approval credential in the
+    /// owner-signed policy. A terminal or an HMAC alone does not prove the person.
     #[error("{}", Self::PRESENCE_REQUIRED)]
     PresenceRequired,
-    /// A presence assertion is malformed, names a credential the
-    /// signed policy does not list, or fails a signature, challenge, origin
-    /// or flag check.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.presence_invalid"`.
+    /// The assertion is malformed, comes from a credential that the signed policy
+    /// does not list, or fails verification.
     #[error("{}", Self::PRESENCE_INVALID)]
     PresenceInvalid,
-    /// The consent details a page renders differ from the current entry or
-    /// policy: when a protected challenge is requested or its assertion
-    /// returns, and when an approval on standard testnet arrives from the
-    /// local or remote inbox with a view digest that is absent or is not the
-    /// digest of the current entry. Nothing is attested.
+    /// What the operator saw is no longer what the approval would cover.
     ///
-    /// # Wire code
-    ///
-    /// `"approval.presence_changed"`.
+    /// The entry or the policy changed between the display and the record, or the
+    /// request names no digest of what was shown. Nothing is attested.
     #[error("{}", Self::PRESENCE_CHANGED)]
     PresenceChanged,
-    /// The presence challenge's deadline has passed on either clock, or the
-    /// wall clock moved before its issue time.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.presence_expired"`.
+    /// The deadline of the challenge passed on the wall clock or the monotonic
+    /// clock, or the wall clock moved before the issue time.
     #[error("{}", Self::PRESENCE_EXPIRED)]
     PresenceExpired,
-    /// No outstanding presence challenge matches the request.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.presence_consumed"`.
+    /// No open challenge matches the request, or the entry is already attested.
     #[error("{}", Self::PRESENCE_CONSUMED)]
     PresenceConsumed,
-    /// The current owner-signed protected policy cannot be loaded and
-    /// verified, lists no approval credential, or differs from the policy the
-    /// ceremony bound.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.presence_policy_unavailable"`.
+    /// The owner-signed policy cannot be verified, lists no approval credential,
+    /// or is not the one the ceremony started under.
     #[error("{}", Self::PRESENCE_POLICY_UNAVAILABLE)]
     PresencePolicyUnavailable,
-    /// Another request holds a lock this one needs, through the final retry.
+    /// Another request holds a lock that this one needs.
     ///
-    /// The lock is the policy-state lock, before the pin freshness check of
-    /// the current owner-signed protected policy, the write lock of the
-    /// credential store, before the counter of a verified passkey is
-    /// recorded, or the lock of the pending-approval store. The request
-    /// approves nothing. A completion that meets the lock leaves the recorded
-    /// approval, and the next request completes it.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.presence_policy_busy"`.
+    /// The lock is that of the policy state, taken before the pin freshness check,
+    /// that of the credential store, taken before the passkey counter is recorded,
+    /// or that of the pending-approval store. A recorded approval stays, and a retry
+    /// can complete it.
     #[error("{}", Self::PRESENCE_POLICY_BUSY)]
     PresencePolicyBusy,
-    /// A signed-origin listener's identity names a policy digest or
-    /// certificate pin other than the current owner-signed policy's.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.listener_policy_stale"`.
+    /// A listener for a signed origin runs under an earlier owner-signed policy.
     #[error("{}", Self::LISTENER_POLICY_STALE)]
     ListenerPolicyStale,
-    /// The leaf certificate a signed-origin listener would serve does not
-    /// match the certificate pin of the owner-signed policy.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.cert_pin_mismatch"`.
+    /// The certificate that a listener would serve is not the one that the
+    /// owner-signed policy pins.
     #[error(
         "The served certificate does not match the owner-signed pin; install the pinned certificate or sign a new pin."
     )]
     CertPinMismatch,
-    /// The profile's remote approval `rp_id` is not the host of the
-    /// owner-signed approval origin.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.origin_profile_mismatch"`.
+    /// The `rp_id` of remote approval is not the host of the origin that the
+    /// owner signed.
     #[error(
         "The profile's remote approval rp_id is not the host of the owner-signed approval origin."
     )]
     OriginProfileMismatch,
-    /// A local consent page or command ceremony reached a protected consent
-    /// whose owner-signed policy names an approval origin, where only the
-    /// signed origin serves consent.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.origin_signed_remote"`.
+    /// The owner-signed policy names an approval origin, and another surface
+    /// tried to approve. Only that origin serves the consent.
     #[error("{}", Self::ORIGIN_SIGNED_REMOTE)]
     OriginSignedRemote,
-    /// Another approval listener holds the remote approval socket.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.listener_busy"`.
+    /// The address of a one-time remote approval listener is already in use.
     #[error(
         "Another approval listener holds the remote approval socket; approve in the running inbox."
     )]
     ListenerBusy,
-    /// A configured TLS field is absent or unusable.
+    /// A TLS setting for remote approval is missing or unusable.
     #[error("Remote approval TLS configuration is unavailable: {detail}")]
     RemoteTlsUnavailable {
-        /// The affected configuration field and its non-secret problem.
+        /// The setting and its problem, without secrets.
         detail: String,
     },
-    /// No local browser with WebAuthn user verification can run the
-    /// ceremony.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.presence_browser_required"`.
+    /// No local browser with WebAuthn user verification is available.
     #[error("{}", Self::PRESENCE_BROWSER_REQUIRED)]
     PresenceBrowserRequired,
-    /// The presence ceremony cannot start or complete.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.presence_unavailable"`.
+    /// The passkey ceremony cannot start or complete.
     #[error("{}", Self::PRESENCE_UNAVAILABLE)]
     PresenceUnavailable,
-    /// The operator canceled the presence ceremony.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.presence_canceled"`.
+    /// The operator canceled the passkey ceremony.
     #[error("{}", Self::PRESENCE_CANCELED)]
     PresenceCanceled,
-    /// A remote approval surface without a signed approval origin reached a
-    /// protected consent.
-    ///
-    /// # Wire code
-    ///
-    /// `"approval.presence_remote_unsupported"`.
+    /// A remote approval without an owner-signed origin reached a protected
+    /// consent.
     #[error("{}", Self::PRESENCE_REMOTE_UNSUPPORTED)]
     PresenceRemoteUnsupported,
-    /// Delivery evidence is unavailable; storage recovery retains the approval.
+    /// The audit row of a given consent is queued, but its delivery cannot be
+    /// proved.
     ///
-    /// The approval ends by expiry or revocation. Another ceremony refuses `approval.already_attested`.
+    /// The approval stays until it expires or is revoked. Another ceremony for it
+    /// refuses with `approval.already_attested`.
     #[error(
         "delivery of this approval's consent row (generation {generation}, row {sequence}) cannot be confirmed"
     )]
     ConsentUndelivered {
-        /// The queue generation of the consent row.
+        /// The queue generation of the row.
         generation: u64,
-        /// The row's position in that generation.
+        /// The position of the row in that generation.
         sequence: u64,
     },
-    /// Every retained consent evidence slot is occupied.
+    /// Every slot for consent evidence is in use, so no further consent is
+    /// accepted until one ends.
     #[error("Consent evidence capacity is full; retry after an existing approval ends.")]
     EvidenceCapacity,
 }
 
 impl ApprovalFailure {
-    /// Returns the stable approval wire code.
+    /// Returns the stable code of this failure.
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
@@ -1041,8 +712,10 @@ impl ApprovalFailure {
         "Protected consent is canceled; no approval is recorded.";
     const PRESENCE_REMOTE_UNSUPPORTED: &'static str = "Protected consent uses the local passkey page; remote approval requires a signed approval origin.";
 
-    /// The fixed message of a presence refusal, the text its `Display`
-    /// renders; `None` for every other failure.
+    /// Returns the fixed text of a refusal that an approval page may show.
+    ///
+    /// `None` means that the text is written for a terminal, so a page must not
+    /// show it.
     #[must_use]
     pub const fn presence_refusal_message(&self) -> Option<&'static str> {
         Some(match self {
@@ -1064,41 +737,24 @@ impl ApprovalFailure {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Validation errors: support types
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// The kind of entity (signer or policy) that exceeded the per-rule cap.
+/// The limit of a context rule that [`ValidationError::ContextRuleCapsExceeded`]
+/// names.
 ///
-/// Carried by [`ValidationError::ContextRuleCapsExceeded`]. Both variants emit
-/// the shared wire code `"validation.context_rule_caps_exceeded"`, while
-/// `kind` enters the `Display` message to identify which cap failed.
-///
-/// Distinguishes the two OZ per-rule hard limits: `MAX_SIGNERS = 15` and
-/// `MAX_POLICIES = 5` (OpenZeppelin Stellar contracts v0.7.2,
-/// `smart_account/mod.rs`).
+/// The smart-account contract sets both limits (OpenZeppelin Stellar contracts
+/// v0.7.2, `smart_account/mod.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum CapKind {
-    /// The per-rule signer cap was exceeded (`MAX_SIGNERS = 15`).
+    /// The signers of a rule, at most 15.
     Signer,
-    /// The per-rule policy cap was exceeded (`MAX_POLICIES = 5`).
+    /// The policies of a rule, at most 5.
     Policy,
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Validation errors
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// What a [`ValidationError::AddressInvalid`] refusal names: an argument or
-/// field that must hold a Stellar account address, or a fixed sentence that
-/// describes a failed check and the form it expects.
+/// The part of the input that [`ValidationError::AddressInvalid`] names.
 ///
-/// It never holds the rejected value. [`Self::argument`] renders the name
-/// with the expected account-address form; [`Self::check`] renders its
-/// sentence as written, because a check on a hex id, a symbol, a rule id, or
-/// a contract address expects a form other than a `G...` or `M...` strkey.
+/// It must never hold the rejected value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddressField {
     text: Cow<'static, str>,
@@ -1112,8 +768,8 @@ enum AddressFieldForm {
 }
 
 impl AddressField {
-    /// An argument or field that must hold a `G...` or `M...` account
-    /// address, such as `--destination` or `op_source`.
+    /// Names an argument that must hold a `G...` or `M...` address. The message
+    /// adds the expected form.
     #[must_use]
     pub fn argument(name: impl Into<Cow<'static, str>>) -> Self {
         Self {
@@ -1122,8 +778,7 @@ impl AddressField {
         }
     }
 
-    /// A fixed sentence that names the argument or the check and states the
-    /// expected form, such as `--salt must be a 64-char lowercase hex string`.
+    /// Holds a complete sentence, for a check that expects another form.
     #[must_use]
     pub fn check(sentence: impl Into<Cow<'static, str>>) -> Self {
         Self {
@@ -1132,7 +787,7 @@ impl AddressField {
         }
     }
 
-    /// The stored argument name or complete check sentence.
+    /// Returns the argument name or the sentence.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.text
@@ -1152,448 +807,272 @@ impl std::fmt::Display for AddressField {
     }
 }
 
-/// Errors arising from user-supplied input validation.
+/// Why an input, a profile or the state of the wallet does not permit an
+/// operation.
 ///
-/// These are returned before any network call or signing operation when the
-/// inputs provided by the user or calling code do not satisfy the requirements
-/// of the requested operation.
-///
-/// # Secret-material policy
-///
-/// No field in any variant carries secret material or a value the wallet
-/// rejected. A refusal of caller input names the argument, the field, or the
-/// check; the `String` fields that remain hold public data the wallet
-/// accepted (destination account IDs, asset codes, rule identifiers).
+/// A refusal names the argument, field or check. A variant that shows part of
+/// the input says so. The other `String` fields hold public or checked data.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ValidationError {
-    /// An input field is empty after trimming whitespace.
+    /// An input is empty or holds only whitespace.
     #[error("`{field}` must not be empty")]
     EmptyInput {
-        /// The field name, never its rejected value.
+        /// The name of the input.
         field: &'static str,
     },
-    /// A closed refusal of a contract payment.
+    /// A contract payment breaks a rule of the wallet.
     #[error(transparent)]
     SacPayment(#[from] crate::sac_payment::SacPaymentError),
 
-    /// The verified policy's installation bindings do not match the selected profile.
+    /// The protections of the profile do not match what the owner signed, or the
+    /// session is older than the protections of its profile file.
     #[error("profile.protections_enablement_invalid: {binding}")]
     ProtectionsEnablementInvalid {
-        /// The mismatched binding, without secret material.
+        /// What does not match, as fixed text.
         binding: &'static str,
     },
 
-    /// A protected profile names no usable oracle endpoint.
+    /// A protected profile has no usable oracle endpoint.
     ///
-    /// Protected-profile enablement and protected writes (on mainnet and on
-    /// protected testnet profiles) require `oracle_provider_url` with a
-    /// matching `providers.oracle` record, so an endpoint of another operator
-    /// can confirm what the primary endpoint reports. The profile loader checks
-    /// the record itself: its host, its operator, and its independence
-    /// assertion.
-    ///
-    /// # Wire code
-    ///
-    /// `"profile.protected_oracle_required"`.
+    /// A second operator must confirm what the primary endpoint reports. Otherwise
+    /// one endpoint alone could mislead the wallet about the ledger.
     #[error("{}", gap.text())]
     ProtectedOracleRequired {
         /// What the profile lacks.
         gap: ProtectedOracleGap,
     },
-    /// The amount has no asset code (e.g. `"100"` instead of `"100 XLM"`).
+    /// The amount names no asset, as in `100` instead of `100 XLM`.
     #[error("amount must be a decimal number, a space and the asset code (e.g. '100 XLM')")]
     AmountUnitsRequired,
 
-    /// The amount string exceeds the seven-decimal-place precision allowed by
-    /// the Stellar protocol.
-    ///
-    /// `field` names the amount argument or field, never the rejected value.
+    /// The amount has more than the seven decimal places of a Stellar amount.
     #[error("{field} exceeds the maximum precision of 7 decimal places")]
     AmountPrecisionExceeded {
-        /// The amount argument or field. Values never appear.
+        /// The amount argument or field.
         field: Cow<'static, str>,
     },
 
-    /// A destination account requires a memo but none was provided.
+    /// The destination requires a memo (SEP-29), and the payment has none.
     ///
-    /// `destination` holds the public account ID (`G…`) of the destination
-    /// account that requires the memo.
+    /// An exchange cannot credit such a payment. An empty text memo counts as
+    /// none.
     #[error("destination '{destination}' requires a memo but none was provided")]
     MemoRequired {
-        /// The public account ID (`G…`) of the destination that requires a memo.
+        /// The account ID of the destination.
         destination: String,
     },
 
-    /// The supplied memo is not valid for its memo type.
-    ///
-    /// `memo_type` is fixed text naming the memo type and the check it failed
-    /// (e.g. `"HASH (must be exactly 64 hex characters)"`); the memo itself
-    /// never appears.
+    /// The memo is not valid for its type.
     #[error("memo type '{memo_type}' is not valid for this operation")]
     MemoInvalidType {
-        /// The memo type and the failed check, as fixed text.
+        /// The memo type and the rule it breaks, never the memo.
         memo_type: Cow<'static, str>,
     },
 
-    /// More than one memo variant was supplied simultaneously.
-    ///
-    /// Stellar transactions carry at most one memo.  The four memo variants
-    /// (`text`, `id`, `hash`, `return`) are mutually exclusive; providing two
-    /// or more at once is a validation error.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.memo_mutually_exclusive"`.
+    /// More than one memo was given. A Stellar transaction carries at most one.
     #[error("at most one memo variant may be provided; multiple memo fields were set")]
     MemoMutuallyExclusive,
 
-    /// A text memo holds a control character (C0, DEL or C1) or a
-    /// bidirectional override or isolate (U+202A to U+202E, U+2066 to U+2069).
+    /// A text memo holds a control character or a bidirectional override or
+    /// isolate.
     ///
-    /// `code_point` names the first such character as `U+XXXX`; the memo
-    /// itself is not echoed.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.memo_control_character"`.
+    /// Such a character could make an approval prompt show another text than the
+    /// one that is signed.
     #[error(
         "memo text holds the control character {code_point}; control and \
          bidirectional-override characters are refused"
     )]
     MemoControlCharacter {
-        /// The first refused character, as `U+XXXX`.
+        /// The first refused character as `U+XXXX`, without the rest of the memo.
         code_point: String,
     },
 
-    /// A Stellar address or an address-shaped argument cannot be parsed.
-    ///
-    /// `field` names the argument or describes the check, never the rejected
-    /// value. An argument renders with the expected `G...` or `M...` form; a
-    /// check renders its own sentence, which states the form it expects.
+    /// An address, or an argument checked like one, cannot be parsed.
     #[error("{field}")]
     AddressInvalid {
-        /// The argument or the fixed check sentence. Values never appear.
+        /// The argument with the expected form, or the sentence of the check.
         field: AddressField,
     },
 
-    /// An asset descriptor cannot be parsed.
-    ///
-    /// `field` names the argument or check, never the rejected value.
+    /// An asset cannot be parsed.
     #[error("{field} is not a valid asset descriptor")]
     AssetInvalid {
-        /// The argument, field, or fixed check description. Values never appear.
+        /// The argument, field or check.
         field: Cow<'static, str>,
     },
 
-    /// The requested profile is absent from the wallet configuration.
+    /// No profile has the requested name.
+    ///
+    /// The name is not shown, because it can be a value passed in the wrong place.
     #[error(
         "the requested profile was not found in the wallet configuration; `stellar-agent profile list` shows the profiles"
     )]
     ProfileNotFound,
 
-    /// An amount string failed numeric parsing.
-    ///
-    /// `field` names the amount argument or field (e.g. `"--amount"`), never
-    /// the rejected value.
-    ///
-    /// This variant covers syntactic invalidity.  For semantic invalidity
-    /// (precision exceeded, out of range) see [`ValidationError::AmountPrecisionExceeded`]
-    /// and [`ValidationError::AmountOutOfRange`].
+    /// The amount is not written as a number in the accepted form.
     #[error("{field} could not be parsed as a valid amount")]
     AmountMalformed {
-        /// The amount argument or field. Values never appear.
+        /// The amount argument or field.
         field: Cow<'static, str>,
     },
 
-    /// An amount label differs from the unit required by its asset.
-    ///
-    /// The supplied unit is not shown; `expected` is the code of the asset
-    /// the wallet accepted.
+    /// The amount names another unit than its asset.
     #[error("{field} has the wrong unit; expected unit '{expected}'")]
     AmountUnitMismatch {
-        /// The amount argument or field. Values never appear.
+        /// The amount argument or field.
         field: Cow<'static, str>,
-        /// The unit required by the parsed asset.
+        /// The unit of the asset that the wallet accepted.
         expected: String,
     },
 
-    /// An amount or a fee is below the least value a ledger accepts.
+    /// An amount or a fee is below the least value the ledger accepts.
     #[error("{field} is below the minimum of {minimum_stroops} stroops")]
     AmountBelowMinimum {
-        /// The amount or fee argument or field. Values never appear.
+        /// The amount or fee argument.
         field: Cow<'static, str>,
-        /// The least accepted value.
+        /// The least accepted value, in stroops.
         minimum_stroops: u32,
     },
 
-    /// An amount is outside the representable `i64` stroop range.
+    /// The amount does not fit in the `i64` stroop field of a transaction.
     ///
-    /// Reserved for **parse-level overflow** only: the numeric value
-    /// cannot fit in the on-wire `i64` stroop type.  Semantic-domain
-    /// rejections (e.g. a payment operation that requires a positive
-    /// amount, or a fee that exceeds a policy cap) must use a distinct
-    /// variant, not this one; do not recycle `AmountOutOfRange` for domain
-    /// checks or the stable wire code `validation.amount_out_of_range`
-    /// loses its parse-level semantics.
-    ///
-    /// `field` names the amount argument or field, never the rejected value.
+    /// Use it only for that overflow. A caller relies on the code to tell it from
+    /// an amount that a rule refuses.
     #[error("{field} is outside the representable i64 stroop range")]
     AmountOutOfRange {
-        /// The amount argument or field. Values never appear.
+        /// The amount argument or field.
         field: Cow<'static, str>,
     },
 
-    /// The `--output` flag value is not a recognised output format.
-    ///
-    /// Accepted values are `"json"` and `"table"` (case-insensitive); the
-    /// rejected value is not shown.
-    ///
-    /// This variant is produced by [`crate::envelope::OutputFormat::parse`]
-    /// when the supplied string does not match a known format.  It is also
-    /// the code emitted in an error envelope when a CLI flag value is
-    /// rejected before the command runs.
+    /// The output format is neither `json` nor `table`, in any case.
     #[error("the output format is not recognised; accepted values are 'json' and 'table'")]
     OutputFormatInvalid,
 
-    /// A plugin name failed audit-log construction validation.
+    /// A plugin name is not 1 to 64 characters of `[a-z0-9_-]`.
     ///
-    /// `reason` is a stable, non-secret diagnostic selected by the validator.
-    /// Plugin names are limited to 1-64 characters from `[a-z0-9_-]` so they
-    /// cannot inject JSON, line breaks, or additional audit-log tool segments.
+    /// Another character could inject a line break, JSON or a further tool segment
+    /// into the audit log.
     #[error("plugin name is invalid: {reason}")]
     InvalidPluginName {
-        /// Stable validation reason.
+        /// The rule that the name breaks.
         reason: String,
     },
 
-    /// An external-only context rule was rejected because it lacks a
-    /// delegated (ed25519) fallback signer.
+    /// A context rule has external signers and no account as a delegated signer.
     ///
-    /// A rule whose signers are exclusively external (WebAuthn passkey
-    /// and/or raw Ed25519) with no delegated ed25519 fallback is permanently
-    /// inaccessible if the authenticator device or external signing key is
-    /// lost (a WebAuthn credential's RP-ID binding is irrecoverable; a raw
-    /// Ed25519 external signer has no keyring-backed recovery path either).
-    ///
-    /// The operator must either add a `--signer-delegated` entry or pass
-    /// `--accept-no-delegated-fallback` to explicitly acknowledge the risk.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.passkey_only_rule_no_delegated_fallback"`.
+    /// An external signer is a passkey or a raw ed25519 key. The wallet cannot
+    /// recover either, so their loss could lock the rule for good. A contract as a
+    /// delegated signer does not count as a fallback.
     #[error(
         "external-only rule refused: {credential_count} WebAuthn passkey and/or raw Ed25519 \
          signer(s), no delegated fallback signer; pass --accept-no-delegated-fallback to \
          acknowledge the risk"
     )]
     PasskeyOnlyRuleNoDelegatedFallback {
-        /// Number of external (WebAuthn passkey and/or raw Ed25519) signers
-        /// that would be the sole signers.
+        /// The number of external signers.
         credential_count: usize,
     },
 
-    /// A per-rule cap was exceeded: adding the requested signer or policy
-    /// would push the rule over the OZ on-chain hard limit.
+    /// A context rule would hold more signers or policies than the contract allows.
     ///
-    /// The CLI orchestration layer refuses cap-exceeding operations
-    /// fail-closed, before the simulate/submit cycle reaches the contract.
-    /// The on-chain panic discriminants `TooManySigners = 3010` and
-    /// `TooManyPolicies = 3011` (OpenZeppelin Stellar contracts v0.7.2,
-    /// `smart_account/mod.rs`)
-    /// remain the authoritative last-line defence if the CLI check is
-    /// bypassed (e.g. concurrent on-chain mutation between fetch and submit).
-    ///
-    /// `kind` identifies which cap was exceeded. `attempted` is the total
-    /// count the operation would produce (one past the current count).
-    /// `max` is the OZ canonical cap value.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.context_rule_caps_exceeded"`.
+    /// The check spares a request that the contract would refuse. The contract
+    /// still decides, because the rule can change before the submission.
     #[error(
         "context rule cap exceeded: cannot add {kind:?} #{attempted} (current cap: {max}); \
          alternative: create a new rule with the additional {kind:?}, then delete the old \
          rule, or use the rule-rotation pattern"
     )]
     ContextRuleCapsExceeded {
-        /// Which cap was exceeded: signer (`MAX_SIGNERS = 15`) or policy
-        /// (`MAX_POLICIES = 5`). OpenZeppelin Stellar contracts v0.7.2,
-        /// `smart_account/mod.rs`.
+        /// The limit that is exceeded.
         kind: CapKind,
-        /// The count the operation would produce (current count + 1).
+        /// The number that the rule would hold.
         attempted: u32,
-        /// The OZ canonical per-rule hard cap.
+        /// The most that a rule can hold.
         max: u32,
     },
 
-    /// An XDR argument supplied by the operator failed base64 decode or XDR
-    /// parse.
-    ///
-    /// `arg` is the CLI flag name (e.g. `"install-param"`).  `reason` is a
-    /// non-secret diagnostic from the XDR library.
-    ///
-    /// Covers base64-encoded binary XDR arguments under its own fixed wire
-    /// code.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.xdr_argument_malformed"`.
+    /// An XDR argument is not valid base64 or not the expected XDR value.
     #[error("XDR argument '--{arg}' malformed: {reason}")]
     XdrArgumentMalformed {
-        /// The CLI flag name that carried the malformed XDR value
-        /// (e.g. `"install-param"`).  Never contains secret material.
+        /// The argument, such as `install-param` or `arg[0]`.
         arg: String,
-        /// Non-secret diagnostic from the XDR library (e.g.
-        /// `"base64 decode failed"`, `"unexpected end of input"`).
+        /// The expected form, as fixed text of the wallet.
         reason: String,
     },
 
-    /// The session-rule `valid_until - current_ledger` horizon exceeds the
-    /// per-profile maximum.
+    /// A session rule would stay valid for more ledgers than the profile permits.
     ///
-    /// `rule_id_or_pending = None` on the `install_rule` path (the rule has
-    /// not been created yet); `Some(id)` on the `update_valid_until` path
-    /// (post-install update).
-    ///
-    /// The default maximum horizon is
-    /// `stellar_agent_smart_account::managers::rules::DEFAULT_SESSION_RULE_HORIZON_LEDGERS`
-    /// (1000 ledgers ≈ 80 minutes at 5 s ledger times).
-    /// Operators may raise it via `session_rule_max_horizon_ledgers` in their
-    /// profile TOML, up to the safety cap
-    /// `stellar_agent_smart_account::managers::rules::UPPER_BOUND_HORIZON_LEDGERS`
-    /// (10,000 ledgers; about 13.9 hours at 5 seconds per ledger).
-    ///
-    /// The OZ on-chain contract (`smart_account/storage.rs`) only
-    /// rejects `valid_until < current_ledger` (`PastValidUntil = 3005`).
-    /// There is **no on-chain max-horizon cap**; this is a wallet-side
-    /// orchestration discipline to bound the in-flight envelope race window.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.session_rule_horizon_exceeded"`.
+    /// The contract refuses only a ledger in the past (OpenZeppelin Stellar
+    /// contracts v0.7.2, `smart_account/storage.rs`). The wallet therefore sets the
+    /// upper limit itself.
     #[error(
         "session-rule horizon exceeded: requested {requested_horizon} ledgers \
          exceeds max {max_horizon} (per-profile `session_rule_max_horizon_ledgers`); \
          lower the --valid-until value or override the profile cap"
     )]
     SessionRuleHorizonExceeded {
-        /// `None` when the rule has not yet been installed (install path);
-        /// `Some(id)` when the rule already exists (update path).
+        /// The rule, or `None` when it is not installed yet.
         rule_id_or_pending: Option<u32>,
-        /// The computed `valid_until - current_ledger` horizon in ledgers.
+        /// The number of ledgers from the current one to `valid_until`.
         requested_horizon: u32,
-        /// The effective maximum horizon in ledgers (profile override if set,
-        /// otherwise `DEFAULT_SESSION_RULE_HORIZON_LEDGERS = 1000`).
+        /// The limit in ledgers, from the profile or the built-in default.
         max_horizon: u32,
     },
 
-    /// A multicall bundle was empty.
+    /// A multicall bundle holds no invocation.
     #[error("multicall bundle must contain at least one invocation")]
     BundleEmpty,
 
-    /// A multicall bundle exceeds the supported wallet maximum.
+    /// A multicall bundle holds more invocations than the wallet supports.
     #[error("bundle too large: got {got}, max {max} (configured MULTICALL_BUNDLE_CAP)")]
     BundleTooLarge {
-        /// Number of invocations supplied.
+        /// The number of invocations in the bundle.
         got: usize,
-        /// Maximum supported invocation count.
+        /// The largest supported number.
         max: u32,
     },
 
-    /// A fee mode was parsed but is not supported by the current command.
+    /// The command does not support the fee mode.
     #[error("unsupported fee mode '{mode}': {reason}")]
     UnsupportedFeeMode {
-        /// Parsed or user-supplied fee mode.
+        /// The fee mode as it was given.
         mode: String,
-        /// Non-secret remediation text.
+        /// What to use instead.
         reason: String,
     },
 
-    /// The `--use-oz-relayer` opt-in was set but relayer submission is not
-    /// implemented in this build.
-    ///
-    /// The wallet emits an AGPL-3.0 disclosure banner to stderr at opt-in
-    /// time and then returns this error to decline the operation.  The default
-    /// in-process submission path requires no external relayer dependency; the
-    /// operator should re-run without `--use-oz-relayer`.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.relayer_not_implemented"`.
+    /// `--use-oz-relayer` was given, and this build has no relayer submission.
     #[error(
         "relayer submission is not implemented in this build; \
          re-run without --use-oz-relayer to use the default in-process path"
     )]
     RelayerNotImplemented,
 
-    /// The `--valid-until` argument could not be parsed as `none` or a `u32`
-    /// ledger sequence. The rejected value is not shown.
-    ///
-    /// Distinct from [`ValidationError::AddressInvalid`]: `--valid-until`
-    /// accepts a ledger sequence or the literal `"none"`; it is not an
-    /// address; routing parse failures through `AddressInvalid` produces a
-    /// misleading wire code.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.valid_until_invalid"`.
+    /// `--valid-until` is neither `none` nor a `u32` ledger sequence.
     #[error("--valid-until is not 'none' or a valid u32 ledger sequence")]
     ValidUntilInvalid,
 
-    /// A component configuration value could not be parsed or resolved.
-    ///
-    /// `component` names the subsystem or flag whose configuration failed
-    /// (e.g. `"ContextRuleManager"`, `"rpc_url"`).  `reason` is a non-secret
-    /// diagnostic string.
-    ///
-    /// Distinct from [`ValidationError::AddressInvalid`]: this covers
-    /// construction-time configuration errors (manager init, URL parse, profile
-    /// resolution) that are not address-parsing failures.
-    /// It also covers a caller-supplied limit, such as a submit timeout, that cannot be represented.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.config_invalid"`.
+    /// A setting, or a limit passed by a caller, cannot be used.
     #[error("configuration invalid for '{component}': {reason}")]
     ConfigInvalid {
-        /// The subsystem or flag whose configuration is invalid.
+        /// The setting, flag or part of the wallet.
         component: &'static str,
-        /// Non-secret diagnostic string.
+        /// What is wrong, without secrets.
         reason: String,
     },
 
-    /// The rule name exceeds the OZ on-chain maximum length.
-    ///
-    /// `name_len` is the byte length of the supplied name. `max` is the
-    /// OZ canonical cap (`MAX_NAME_SIZE = 20` bytes, OpenZeppelin Stellar
-    /// contracts v0.7.2, `smart_account/mod.rs`).
-    ///
-    /// The on-chain enforcement (`SmartAccountError::NameTooLong = 3015`,
-    /// `smart_account/mod.rs`) is the authoritative last-line defence.
-    /// This pre-flight check gives the operator an actionable error before
-    /// the simulate/submit cycle.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.rule_name_too_long"`.
+    /// The name of a context rule is longer than the contract allows.
     #[error("rule name is {name_len} bytes, exceeding the OZ maximum of {max} bytes")]
     RuleNameTooLong {
-        /// Byte length of the supplied name.
+        /// The length of the name in bytes.
         name_len: usize,
-        /// OZ canonical maximum byte length (`MAX_NAME_SIZE = 20`).
+        /// The limit in bytes, `MAX_NAME_SIZE` of OpenZeppelin Stellar contracts
+        /// v0.7.2, `smart_account/mod.rs`.
         max: usize,
     },
 
-    /// The audit log file to verify does not exist at the supplied path.
-    ///
-    /// Nothing has been written to the audit log yet, or the log path is incorrect.
-    /// `audit verify` produces this validation-class error for its positional
-    /// `LOG_PATH`, with the `audit.log_not_found` wire code.
-    ///
-    /// # Wire code
-    ///
-    /// `"audit.log_not_found"`.
+    /// `audit verify` finds no log at its path argument.
     #[error(
         "log_path must name an existing audit log file; choose an existing file and retry audit verify."
     )]
@@ -1601,56 +1080,34 @@ pub enum ValidationError {
 
     /// A mainnet profile names no RPC endpoint.
     ///
-    /// Mainnet has no default endpoint, because no provider is implied. The
-    /// profile loader, `profile migrate`, and `profile init` raise this
-    /// refusal: the first two for a mainnet profile file without `rpc_url`,
-    /// and `init` for `--network mainnet` without `--rpc-url`.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.mainnet_rpc_url_required"`.
+    /// The wallet chooses no provider for real funds, so there is no default.
     #[error(
         "the mainnet profile requires an explicit RPC endpoint; set rpc_url in the profile file, or pass --rpc-url to profile init"
     )]
     MainnetRpcUrlRequired,
 
-    /// A provider attestation requires correction in the profile file.
+    /// A provider record in the profile file breaks a rule.
     #[error("profile '{name}': {source}")]
     ProviderAttestationInvalid {
-        /// Profile name supplied by the caller.
+        /// The name of the profile.
         name: String,
-        /// Static field name and repair text, with no rejected values.
+        /// The field and the correction, without the rejected value.
         #[source]
         source: crate::profile::schema::ProviderAttestationError,
     },
 
-    /// A profile-creation command refuses a destination that is occupied or
-    /// cannot be inspected.
+    /// `profile init` finds a file at its destination that it must not replace.
     ///
-    /// `stellar-agent profile init` never replaces an existing `<name>.toml`.
-    /// It keeps a file whose bytes equal the one it would write, so the same
-    /// command can finish an interrupted setup, and refuses any other content.
-    /// A file or place that cannot be read counts as different, so this error
-    /// proves neither that a file exists nor that its content differs. The
-    /// comparison runs before any write, and again when the no-clobber write of
-    /// `stellar_agent_core::profile::loader::save_new_or_equal_to_dir` finds a
-    /// file. An enrollment that stopped after it pinned the signer's
-    /// address leaves such content: `stellar-agent profile enroll-signer`
-    /// finishes it. Otherwise the operator chooses a different `--profile` name,
-    /// or checks the file before removing it.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.profile_already_exists"`.
+    /// A file with the content that `init` would write passes, so that a repeated
+    /// command can finish an interrupted setup. A place that cannot be read counts
+    /// as different, so this error does not prove that a file exists.
     #[error(
         "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `stellar-agent profile enroll-signer --profile NAME --secret-env SIGNER_SEED`, otherwise choose a different --profile name, or check the file before you remove it"
     )]
     ProfileAlreadyExists,
 
-    /// The audit log and policy window of the new profile name belong to
+    /// The audit log and the policy window of the new profile name belong to
     /// another profile, because both names reduce to one file stem.
-    ///
-    /// Wire code: `validation.profile_state_name_taken`.
     #[error(
         "profile `{other}` already uses the state files this name would use; choose another --profile name"
     )]
@@ -1661,64 +1118,54 @@ pub enum ValidationError {
 
     /// Another command holds the lock of the profile file, so this write did not
     /// happen. Earlier writes of the same command stay.
-    ///
-    /// Wire code: `profile.busy`.
     #[error("{PROFILE_BUSY_REASON}; run the command again")]
     ProfileBusy,
 
     /// A pin found another signer address in the profile file and kept it.
-    ///
-    /// Wire code: `profile.signer_already_pinned`.
     #[error(
         "the profile already names another signer; see its address with `stellar-agent profile show NAME`"
     )]
     ProfileSignerAlreadyPinned,
 
-    /// The network flag must assert the loaded profile's chain.
+    /// `--network` names another chain than the profile. The flag only confirms the
+    /// chain and cannot change it.
     #[error(
         "`--network {flag}` does not match profile `{profile}` on `{chain}`. Remove the flag, or select a profile on that chain with `--profile NAME`."
     )]
     NetworkFlagMismatch {
-        /// The supplied network flag.
+        /// The network of the flag, `testnet` or `mainnet`.
         flag: String,
-        /// The selected profile name.
+        /// The selected profile.
         profile: String,
-        /// The loaded profile's chain.
+        /// The chain of the profile.
         chain: String,
     },
 
-    /// An overlay names a field whose value belongs to the profile file.
+    /// An overlay sets a field that only the profile file may set.
     #[error(
         "profile field `{field}` is read from the profile file only; remove it from the environment, the overlay, or the command line"
     )]
     ProfileNonOverlayableField {
-        /// The non-overlayable field named by the overlay.
+        /// The field.
         field: &'static str,
     },
 
-    /// An overlay sets a tighten-only field to a value other than `true`.
+    /// An overlay sets a field to a value other than `true`, although it may only
+    /// tighten that field.
     ///
-    /// # Wire code
-    ///
-    /// `"profile.non_overlayable_field"`, shared with
-    /// [`ValidationError::ProfileNonOverlayableField`].
+    /// It has the code of [`Self::ProfileNonOverlayableField`].
     #[error(
         "profile field `{field}` may only be set to `true` outside the profile file; set it in the profile file, or remove it from the environment and the overlay"
     )]
     ProfileOverlayMayOnlyTighten {
-        /// The tighten-only field named by the overlay.
+        /// The field.
         field: &'static str,
     },
 
-    /// The profile is halted: its halt marker exists and is valid.
+    /// The operator halted the profile. `profile resume` records its run and lifts
+    /// the halt.
     ///
-    /// Every action that signs or submits, on the CLI and on the MCP server,
-    /// and every MCP tool that is not read-only, refuses with this error until
-    /// `stellar-agent profile resume` removes the marker.
-    ///
-    /// # Wire code
-    ///
-    /// `"profile.halted"`.
+    /// The module [`halt`](crate::profile::halt) says which actions refuse.
     #[error(
         "profile \"{profile}\" is halted since {halted_at}{}; run \"stellar-agent profile resume --profile {word}\" to lift it",
         reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default(),
@@ -1727,21 +1174,17 @@ pub enum ValidationError {
     ProfileHalted {
         /// The halted profile.
         profile: String,
-        /// When the halt was set, RFC 3339 UTC.
+        /// When the halt was set, as RFC 3339 UTC.
         halted_at: String,
-        /// The operator's reason, when one was given.
+        /// The reason of the operator, if there is one.
         reason: Option<String>,
     },
 
-    /// The profile's halt marker exists and cannot be read as a valid marker.
+    /// The halt marker cannot be read, which refuses like a halt.
     ///
-    /// Refuses every action a halt refuses: a marker that cannot be read
-    /// fails closed. `profile resume` refuses it too: a resume reads the
-    /// marker before it records the row and removes the marker.
-    ///
-    /// # Wire code
-    ///
-    /// `"profile.halt_unreadable"`.
+    /// `profile resume` refuses too, because it must read the marker before it
+    /// records the resume. The operator repairs or removes the file by hand, or
+    /// replaces a link or a special file with `profile halt`.
     #[error(
         "the halt marker of profile \"{profile}\" cannot be read ({detail}); agent actions and \"stellar-agent profile resume --profile {word}\" stay refused until the marker file is repaired or removed",
         word = shell_word(profile)
@@ -1753,267 +1196,204 @@ pub enum ValidationError {
         detail: String,
     },
 
-    /// A protected profile was selected without an explicit `--profile` flag.
+    /// A protected profile was selected without `--profile`.
     #[error(
         "profile `{name}` carries mainnet protections and loads only with `--profile {word}`; {}",
         named_by.selection_description(),
         word = shell_word(name)
     )]
     ProtectedRequiresExplicitProfile {
-        /// The selected profile name.
+        /// The selected profile.
         name: String,
-        /// The input that supplied the profile name.
+        /// Where the name came from.
         named_by: crate::profile::ProfileNameSource,
     },
 
-    /// The action does not support protected testnet.
-    ///
-    /// # Wire code
-    ///
-    /// `"profile.protected_writes_unavailable"`.
+    /// The action does not support a testnet profile with mainnet-equivalent
+    /// protections.
     #[error(
         "profile `{profile}` selects mainnet-equivalent protections on testnet; this action requires standard testnet"
     )]
     ProtectedWritesUnavailable {
-        /// The protected testnet profile.
+        /// The profile.
         profile: String,
     },
 
-    /// The selected profile's `policy_owner_key_id.service` names a different
-    /// profile than the one that was requested.
+    /// The profile file belongs to another profile than the selected one.
     ///
-    /// Both binaries derive per-profile state paths (the signed policy file,
-    /// the owner-key keyring entry, and on the MCP surface the approval store
-    /// and window state) from the loaded profile's own contents. A file
-    /// copied or renamed from another profile therefore governs that other
-    /// profile's state while every message names the requested one. The
-    /// refusal is produced by
-    /// [`profile_name_mismatch_refusal`](crate::profile::name::profile_name_mismatch_refusal);
-    /// `detail` carries its rendered message, which names the offending
-    /// field and states the recovery without repeating either profile name or
-    /// the field's stored value.
-    ///
-    /// # Wire code
-    ///
-    /// `"profile.name_mismatch"`: a `profile.*` taxonomy code on a
-    /// validation-class variant, matching `AuditLogNotFound`'s precedent. It
-    /// is deliberately NOT `validation.config_invalid`: that code already
-    /// carries "the profile NAME is not a usable path component", and an agent
-    /// must be able to tell that apart from "the profile FILE belongs to
-    /// another profile". The two have unrelated recovery.
+    /// [`profile_name_mismatch_refusal`](crate::profile::name::profile_name_mismatch_refusal)
+    /// finds this. The code differs from the one of an invalid name, because the
+    /// operator must correct the file and not the name.
     #[error("{detail}")]
     ProfileNameMismatch {
-        /// The rendered refusal: the offending field and the recovery path,
-        /// without either profile name or the stored field value.
+        /// The field to correct and the recovery, without a name or the stored value.
         detail: String,
     },
 
-    /// A deletion record blocks profile use and recreation until deletion finishes.
-    /// The record basename contains a validated profile name, never document text.
-    /// Resume with `profile delete <NAME>`; this keeps `profile.deletion_pending`.
+    /// An unfinished deletion blocks the profile and its name.
+    ///
+    /// Without the block, a new profile could lose files and keys when the
+    /// deletion resumes. `profile delete <NAME>` finishes it.
     #[error("deletion record {record} blocks this profile; resume with profile delete")]
     ProfileDeletionPending {
-        /// Basename of the deletion record.
+        /// The file name of the deletion record.
         record: String,
     },
 
-    /// Repair ownership metadata before retrying.
-    /// Wire code: `profile.ownership_undetermined`.
+    /// The owner of a file or a keyring entry cannot be determined, so the deletion
+    /// stops. What it removed before that stays removed.
     #[error("profile ownership is undetermined: {detail}")]
     ProfileOwnershipUndetermined {
-        /// Fixed diagnostic text without document contents or secret values.
+        /// The problem, without content of the profile file.
         detail: String,
     },
 
-    /// A protected deletion requires explicit acknowledgment.
-    /// Wire code: `profile.delete_requires_protected`.
+    /// The deletion of a protected profile needs `--protected`.
     #[error("this profile carries mainnet protections; pass --protected to delete it")]
     ProfileDeleteRequiresProtected,
 
-    /// Remove the unused flag for standard testnet.
-    /// Wire code: `profile.delete_unused_protected`.
+    /// `--protected` was given for a profile without mainnet protections.
     #[error("--protected is unused for this standard profile")]
     ProfileDeleteUnusedProtected,
 
-    /// Use terminals for typed-name confirmation.
-    /// Wire code: `profile.delete_interactive_required`.
+    /// The confirmation of a deletion needs a terminal, so that no script gives it.
     #[error("profile delete requires a terminal on stdin and stderr")]
     ProfileDeleteInteractiveRequired,
 
-    /// Confirmation was declined, interrupted, or unreadable.
-    /// Wire code: `profile.delete_canceled`.
+    /// The operator did not confirm the deletion. Nothing changed.
     #[error("profile deletion was not confirmed; nothing changed")]
     ProfileDeleteCanceled,
 
-    /// Inspect the changed document before retrying.
-    /// Wire code: `profile.delete_changed`.
+    /// The profile file changed after the operator saw what a deletion removes.
     #[error("the profile document changed; deletion refuses without removing it")]
     ProfileDeleteChanged,
 
-    /// Recover the record before resuming deletion.
-    /// Wire code: `profile.delete_record_invalid`.
+    /// The deletion record cannot be read or names what a deletion must not touch.
     #[error("deletion record is invalid: {detail}")]
     ProfileDeleteRecordInvalid {
-        /// Fixed diagnostic text without document contents or secret values.
+        /// The problem, without content of the record.
         detail: String,
     },
 
-    /// Restore the recorded backend and scope.
-    /// Wire code: `profile.delete_backend_mismatch`.
+    /// A resumed deletion runs with another keyring backend or store than the first
+    /// run. It would leave the recorded entries behind.
     #[error("resume requires the recorded keyring backend and storage scope")]
     ProfileDeleteBackendMismatch,
 
-    /// Stop the process using the profile before retrying.
-    /// Wire code: `profile.delete_locked`.
+    /// Another process uses the profile, so the deletion cannot take its locks.
     #[error("a profile lock is held; stop its user before deleting")]
     ProfileDeleteLocked,
 
-    /// An access failure before recording deletion leaves no resume record.
-    /// Wire code: `profile.delete_io`.
+    /// A file cannot be accessed before this run wrote its deletion record.
+    ///
+    /// A record of an earlier run stays.
     #[error("profile deletion could not access a file; correct access and retry profile delete")]
     ProfileDeleteIo,
 
-    /// An access failure after recording deletion keeps the resume record.
-    /// Wire code: `profile.delete_io`.
+    /// A file cannot be accessed after this run wrote its deletion record. The
+    /// record stays, and the next `profile delete` resumes.
     #[error(
         "profile deletion could not access a recorded file; correct access and resume with profile delete"
     )]
     ProfileDeleteRecordedIo,
 
-    /// A resource survived verification; retain the deletion record.
-    /// Wire code: `profile.delete_incomplete`.
+    /// A recorded resource exists again after its removal. The record stays.
     #[error(
         "recorded resources remain; stop writers and review shared references before resuming with profile delete"
     )]
     ProfileDeleteIncomplete,
 
-    /// The profile's keyring references conflict with its host-local scope.
+    /// The profile shares a keyring entry or names one that it must not use, or a
+    /// file for the comparison cannot be read.
     #[error("{detail}")]
     ProfileKeyScopeConflict {
-        /// Resolved profile name, or empty when the requested name has no file.
+        /// The profile name, or empty when no profile file has it.
         profile: String,
-        /// Snake-case finding kind.
+        /// The [`KeyScopeKind::as_str`](crate::profile::key_scope::KeyScopeKind::as_str)
+        /// of the finding.
         kind: &'static str,
-        /// Bounded, path-redacted finding text.
+        /// The text of the finding.
         detail: String,
     },
 
-    /// Committed queued operator rows are missing, changed, or reordered.
+    /// Queued audit rows that were committed are missing, changed or reordered.
     #[error("{detail}")]
     AuditOutboxRowsMissing {
-        /// Diagnostic led by the outbox-loss code and its recovery command.
+        /// The audit code and the recovery command.
         detail: String,
     },
 
-    /// The audit outbox holds its cap of queued rows. Nothing is queued.
+    /// The audit outbox is full. The row is not queued.
     #[error("{detail}")]
     AuditOutboxFull {
-        /// Diagnostic led by the outbox-capacity code.
+        /// The audit code and the problem.
         detail: String,
     },
 
-    /// A queued row would exceed the audit log's row cap. Nothing is queued.
+    /// A row is too large for the audit log. It is not queued.
     #[error("{detail}")]
     AuditOutboxRowTooLarge {
-        /// Diagnostic led by the row-size code.
+        /// The audit code and the problem.
         detail: String,
     },
 
-    /// The consent evidence files do not match the trusted owner state.
+    /// The files with consent evidence do not match the state in the keyring.
     #[error("{detail}")]
     AuditOutboxEvidenceUnusable {
-        /// Diagnostic led by the evidence code; it names only a static reason.
+        /// The audit code and a fixed reason.
         detail: String,
     },
 
-    /// An outbox-loss acknowledgement finds no committed loss.
+    /// The operator acknowledged an outbox loss that does not exist.
     #[error("{detail}")]
     AuditOutboxLossNotFound {
-        /// Diagnostic describing the refused acknowledgement.
+        /// The problem.
         detail: String,
     },
 
-    /// A held audit carrier lock file is not the recorded file, or the outbox
-    /// moved to a new generation while a holder waited.
+    /// A lock file of the audit log was replaced, or the outbox moved to a new
+    /// generation during the wait for it.
     ///
-    /// # Wire code
-    ///
-    /// `"audit.carrier_replaced"`.
+    /// Two processes could otherwise each hold a lock on another file.
     #[error("{detail}")]
     AuditCarrierReplaced {
-        /// Diagnostic led by `audit.carrier_replaced`.
+        /// The audit code and the problem.
         detail: String,
     },
 
-    /// A keyed audit log has no recorded carrier identities.
-    ///
-    /// # Wire code
-    ///
-    /// `"audit.carriers_unbound"`.
+    /// The keyring records no lock files for a keyed audit log.
     #[error("{detail}")]
     AuditCarriersUnbound {
-        /// Diagnostic led by `audit.carriers_unbound`.
+        /// The audit code and the problem.
         detail: String,
     },
 
-    /// The platform cannot identify a held audit carrier lock file.
-    ///
-    /// # Wire code
-    ///
-    /// `"audit.carrier_identity_unavailable"`.
+    /// The platform cannot tell whether a held lock file is the recorded one.
     #[error("{detail}")]
     AuditCarrierIdentityUnavailable {
-        /// Diagnostic led by `audit.carrier_identity_unavailable`.
+        /// The audit code and the problem.
         detail: String,
     },
 
-    /// Another process holds an audit carrier lock file required for recovery.
-    ///
-    /// # Wire code
-    ///
-    /// `"audit.carriers_busy"`.
+    /// Another process holds a lock file that the recovery needs.
     #[error("{detail}")]
     AuditCarriersBusy {
-        /// Diagnostic led by `audit.carriers_busy`.
+        /// The audit code and the problem.
         detail: String,
     },
 
-    /// A staged outbox generation remains from an unfinished carrier binding.
-    ///
-    /// # Wire code
-    ///
-    /// `"audit.carrier_binding_incomplete"`.
+    /// An interrupted change of the audit lock files left a staged generation.
     #[error("{detail}")]
     AuditCarrierBindingIncomplete {
-        /// Diagnostic led by `audit.carrier_binding_incomplete`.
+        /// The audit code and the problem.
         detail: String,
     },
 
-    /// A verb that writes audit rows refused because the profile's audit
-    /// chain-root HMAC key could not be loaded from the platform keyring.
+    /// The key of the audit log cannot be loaded, so the action refuses.
     ///
-    /// `stellar-agent profile init` creates this key. It is missing when that
-    /// step failed, when the entry was removed, or when the profile file was
-    /// written by other means; `stellar-agent profile rotate-audit-key` then
-    /// mints one. That mint applies only to a log without entry tags: a log
-    /// under entry tags takes rows only under its own key, so the message sends
-    /// a missing key on such a log to restoring it. A stored key that cannot be
-    /// read or decoded is refused by `rotate-audit-key` too. This is the
-    /// fail-closed pre-flight: the verb proves the audit writer is acquirable BEFORE any
-    /// signing key is touched or transaction submitted, refusing here instead
-    /// of proceeding unaudited.
-    ///
-    /// Distinct from [`ValidationError::AuditLogNotFound`]: that variant is
-    /// `stellar-agent audit verify` finding no log file to verify (a read-path
-    /// concern); this variant is an audited verb finding the audit chain-root
-    /// key itself unavailable (a write-path pre-flight). Distinct from
-    /// [`ValidationError::AuditWriterOpenFailed`]: that variant covers a key
-    /// that loaded successfully but whose writer could not be opened (e.g. a
-    /// registry path/key mismatch); a different remedy applies.
-    ///
-    /// # Wire code
-    ///
-    /// `"audit.chain_key_unavailable"`.
+    /// The check runs before a signing key is used, so no value moves without an
+    /// audit row. A new key helps only a log without entry tags: a tagged log takes
+    /// rows only under its own key.
     #[error(
         "profile '{profile}' has no usable audit chain-root key; the command refuses to proceed \
          unaudited. A profile whose audit log carries no entry tags mints one with \
@@ -2024,32 +1404,18 @@ pub enum ValidationError {
         word = shell_word(profile)
     )]
     AuditChainKeyUnavailable {
-        /// The profile name whose audit chain-root key is unavailable.
+        /// The profile.
         profile: String,
     },
 
-    /// A verb that writes audit rows refused because the profile's audit writer
-    /// could not be opened, even though its audit chain-root HMAC key loaded
-    /// successfully.
+    /// The audit writer cannot be opened although its key loaded.
     ///
-    /// `AuditWriterRegistry` is a process-lifetime cache keyed by profile
-    /// name: the first successful open for a given profile name pins its
-    /// `(log_path, hmac_key)` pair for the remainder of the process, so a
-    /// later open presenting a different path or key for the SAME profile
-    /// name fails here. Unlike [`ValidationError::AuditChainKeyUnavailable`],
-    /// running `stellar-agent profile rotate-audit-key` does not fix this; a
-    /// path or key mismatch requires resolving the conflicting registration
-    /// (or restarting the process), not minting a new key. Shares the same
-    /// fail-closed pre-flight discipline: the verb refuses here instead of
-    /// proceeding unaudited.
+    /// One process keeps one log path and one key for each profile name. Another
+    /// path or key for that name, a writer without an anchor store and a writer
+    /// that failed in this process give this error. A new key does not help.
     ///
-    /// # Wire code
-    ///
-    /// `"audit.chain_key_unavailable"` (same wire code as
-    /// [`ValidationError::AuditChainKeyUnavailable`]; the two variants carry
-    /// distinct operator-facing remedies via their `Display` text; the wire
-    /// code intentionally stays unified since both signal "the action is
-    /// unauditable, refusing").
+    /// It has the code of [`Self::AuditChainKeyUnavailable`]: for a caller both mean
+    /// that the action cannot be audited.
     #[error(
         "profile '{profile}' has an audit chain-root key but its audit writer could not be \
          opened; the command refuses to proceed unaudited. Rotating the audit key does not \
@@ -2057,35 +1423,20 @@ pub enum ValidationError {
          profile name"
     )]
     AuditWriterOpenFailed {
-        /// The profile name whose audit writer could not be opened.
+        /// The profile.
         profile: String,
     },
 
-    /// A verb that writes audit rows refused because the profile's audit log no
-    /// longer contains the chain tip its keyring-held anchor names.
+    /// The audit log does not match its anchor in the keyring, or a running writer
+    /// finds the log changed since its last row.
     ///
-    /// The hash chain links each entry to its predecessor and the per-file
-    /// chain-root signature covers each file's first entry. Both verify a
-    /// PREFIX, so restoring an older copy of the active log, or truncating it,
-    /// leaves a log that still verifies. The anchor keeps the tip's entry count,
-    /// hash, and byte offset in the keyring, outside the log file, and this
-    /// refusal is what a rolled-back, truncated, or substituted log produces.
-    /// Anyone who can restore the keyring's own storage together with the log
-    /// can restore an older state. With a headless keyring backend the anchor
-    /// is kept in a file on the same host, and anyone who can write that file
-    /// can restore an older anchor or delete one.
+    /// An older copy of a log, or a truncated one, still has a valid chain. The
+    /// anchor reveals it. Someone who can restore the keyring store too can still
+    /// restore an older state; with a headless backend that store is a file on the
+    /// same host.
     ///
-    /// A log that moved FORWARD past the anchor is not this: unkeyed writers
-    /// append without moving the anchor, and the next keyed acquisition absorbs
-    /// the gap and re-anchors.
-    ///
-    /// Recovery requires establishing why the file changed, then
-    /// `stellar-agent audit reanchor --profile <name> --acknowledge-rollback`.
-    /// Rotating the audit key does not fix it.
-    ///
-    /// # Wire code
-    ///
-    /// `"audit.tip_anchor_mismatch"`.
+    /// Once entry tags are in force, a row after the anchor without a valid tag is a
+    /// mismatch too.
     #[error(
         "profile '{profile}' has an audit log whose chain tip is not the one its anchor \
          names ({reason}); the command refuses to proceed against a log that may have been \
@@ -2095,32 +1446,18 @@ pub enum ValidationError {
         word = shell_word(profile)
     )]
     AuditTipAnchorMismatch {
-        /// The profile name whose audit log failed the tip-anchor check.
+        /// The profile.
         profile: String,
-        /// Which half of the check the log failed, in the writer's own words.
-        ///
-        /// A log that was overwritten in place and a log that was replaced by a
-        /// rename need different things looked at, and the operator only ever
-        /// sees the envelope. The wire code stays the same for both.
+        /// What does not match. A log that was replaced needs other checks by the
+        /// operator than one that was changed in place.
         reason: String,
     },
 
-    /// A verb that writes audit rows refused because no tip anchor is stored
-    /// for the profile's audit log while the log shows one was.
+    /// The anchor of the audit log is gone, although the log had one.
     ///
-    /// The evidence is a fact that outlives the anchor: an audit binding
-    /// recorded before this use, a chain-root sidecar on the active log file,
-    /// or an `audit_tip_anchored` row in it. Deleting the anchor and truncating
-    /// the log would otherwise be adopted as a fresh log, and the removed rows
-    /// would leave no trace. A log written only by unkeyed writers carries none
-    /// of these facts and is adopted on its first keyed use.
-    ///
-    /// Recovery requires establishing why the anchor is gone, then
-    /// `stellar-agent audit reanchor --profile <name> --acknowledge-rollback`.
-    ///
-    /// # Wire code
-    ///
-    /// `"audit.tip_anchor_missing"`.
+    /// Without this check a deleted anchor and a truncated log would pass as a new
+    /// log. A log without any trace of an anchor is accepted on its first use with
+    /// a key.
     #[error(
         "profile '{profile}' has an audit log with no tip anchor stored for it, although \
          {evidence}; the command refuses to proceed against a log whose anchor was removed. \
@@ -2130,593 +1467,412 @@ pub enum ValidationError {
         word = shell_word(profile)
     )]
     AuditTipAnchorMissing {
-        /// The profile name whose audit log has no anchor.
+        /// The profile.
         profile: String,
-        /// What shows the log was anchored before, in the writer's own words.
+        /// What shows that the log had an anchor.
         evidence: String,
     },
 
-    /// A verb that writes audit rows refused because the profile's audit log
-    /// could not be used, for a reason that is about the LOG rather than about
-    /// the chain-root key or its registration.
+    /// The audit log itself cannot be used, for example because another process
+    /// writes it or its chain is broken.
     ///
-    /// A held writer lock, an archive that cannot supply the cross-file chain
-    /// seed, a log whose own linkage is broken, an unreadable tip anchor. None
-    /// of these is fixed by minting or rotating a key, and none of them is a
-    /// path or key registration conflict, so neither
-    /// [`ValidationError::AuditChainKeyUnavailable`]'s remedy nor
-    /// [`ValidationError::AuditWriterOpenFailed`]'s applies.
-    ///
-    /// `detail` leads with the `audit.*` sub-code for the specific condition.
-    /// The sub-code identifies the troubleshooting row and recovery runbook section.
-    ///
-    /// # Wire code
-    ///
-    /// `"audit.chain_key_unavailable"`, shared with the two variants above
-    /// because all three mean the same thing to a caller deciding whether to
-    /// proceed: the action is unauditable, so it is refused. The remedy is what
-    /// differs, and that is in the message.
+    /// It has the code of [`Self::AuditChainKeyUnavailable`]. A caller reads the
+    /// condition from `detail`; neither a new key nor a restart is the general
+    /// remedy.
     #[error(
         "profile '{profile}' cannot be audited: {detail}; the command refuses to proceed \
          unaudited. See docs/maintainers/audit-log-recovery.md"
     )]
     AuditLogUnusable {
-        /// The profile whose audit log could not be used.
+        /// The profile.
         profile: String,
-        /// The condition, leading with its `audit.*` sub-code.
+        /// The condition, which starts with its own `audit.*` code.
         detail: String,
     },
 
-    /// `audit reanchor` was run without `--acknowledge-rollback`.
+    /// `audit reanchor` needs `--acknowledge-rollback`.
     ///
-    /// Moving the anchor forgives whatever made the log disagree with it, which
-    /// may have been a restore from backup or may have been tampering. The verb
-    /// therefore reports what it would do and refuses until the operator says
-    /// explicitly that the current tip is the one to trust.
+    /// A new anchor accepts whatever changed the log, also tampering. The operator
+    /// must say that the current log is the one to trust.
     ///
-    /// Both anchors are reported as `<entry count>:<end offset>` coordinates;
-    /// `current` is `none` when the log has never been anchored. When the log
-    /// ends in an unfinished row, the acknowledged run refuses it, so the
-    /// message names that row and how to remove it instead of the flag.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.acknowledgement_required"`.
+    /// If the log ends in an unfinished row, the acknowledged run refuses too. The
+    /// message then explains how to check the row again and remove it if it is still
+    /// unfinished.
     #[error(
         "profile '{profile}' audit log would be re-anchored from {current} to {proposed} \
          (entries:bytes); {next_step}",
         next_step = reanchor_next_step(profile, *unfinished_row)
     )]
     AuditReanchorNotAcknowledged {
-        /// The profile whose audit log would be re-anchored.
+        /// The profile.
         profile: String,
-        /// Coordinates of the anchor in force, or `none`.
+        /// The anchor in force as `<rows>:<bytes>`, or `none`.
         current: String,
-        /// Coordinates the anchor would move to.
+        /// The new anchor as `<rows>:<bytes>`.
         proposed: String,
         /// Byte offset at which an unfinished last row of the log starts, or
         /// `None` when the log ends on a complete line.
         unfinished_row: Option<u64>,
     },
 
-    /// `audit reanchor` found entries past the last entry with a valid entry
-    /// tag and was run without `--acknowledge-unauthenticated-tail`.
+    /// `audit reanchor` needs `--acknowledge-unauthenticated-tail`.
     ///
-    /// Once a log's entry tags are in force, an entry without a valid tag was
-    /// not written by a writer holding the profile's audit key. The repair
-    /// keeps such entries and covers them with an `audit_entries_quarantined`
-    /// row only when the operator says so; nothing is written otherwise.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.acknowledgement_required"`.
+    /// The last rows have no valid tag, so nothing proves who wrote them. The flag
+    /// keeps them and marks them as quarantined. A tail that ends on a rotation
+    /// handoff refuses even with the flag.
     #[error(
         "profile '{profile}' audit log ends in {count} entries without a valid entry tag; nothing was written. Re-run `stellar-agent audit reanchor --profile {word}` with --acknowledge-unauthenticated-tail to keep them as quarantined entries once you have established where they came from",
         word = shell_word(profile)
     )]
     AuditUnauthenticatedTailNotAcknowledged {
-        /// The profile whose audit log ends in unauthenticated entries.
+        /// The profile.
         profile: String,
-        /// The number of entries past the last authenticated entry.
+        /// The number of rows after the last one with a valid tag.
         count: u64,
     },
 
-    /// A keyed audit writer refused because the profile's audit binding in the
-    /// keyring names another log path or audit key, or cannot be parsed.
+    /// The profile names another audit log or audit key than the keyring records, or
+    /// that record cannot be parsed.
     ///
-    /// The binding records the log path digest and the audit-key coordinate a
-    /// persisted profile last wrote under. A profile file edited to name
-    /// another log or key has an anchor coordinate with nothing stored at it,
-    /// so the writer refuses until the operator acknowledges the change with
-    /// `stellar-agent audit reanchor --acknowledge-binding-change`. The message
-    /// names the profile and the remedy, never a path, a coordinate, or the
-    /// stored record.
-    ///
-    /// # Wire code
-    ///
-    /// `"audit.log_binding_changed"`.
+    /// An edited profile file could otherwise point at a new log, where no anchor
+    /// reveals the missing rows.
     #[error(
         "profile '{profile}' names an audit log or audit key other than the one recorded for it in the keyring; audit writes refuse until the change is acknowledged. Confirm the change, then run `stellar-agent audit reanchor --profile {word} --acknowledge-binding-change`",
         word = shell_word(profile)
     )]
     AuditLogBindingChanged {
-        /// The profile whose audit binding changed.
+        /// The profile.
         profile: String,
     },
 
-    /// `audit reanchor` found a changed audit binding and an acknowledgement
-    /// flag the change requires is missing.
-    ///
-    /// Nothing is written. `missing` names the flag or flags to add.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.acknowledgement_required"`.
+    /// `audit reanchor` found a changed binding and lacks a flag that accepts it.
+    /// Nothing is written.
     #[error(
         "profile '{profile}' has a changed audit binding and the repair requires {missing}; nothing was written. Re-run `stellar-agent audit reanchor --profile {word}` with {missing} once you have confirmed the change",
         word = shell_word(profile)
     )]
     AuditBindingChangeNotAcknowledged {
-        /// The profile whose audit binding changed.
+        /// The profile.
         profile: String,
-        /// The missing acknowledgement flag or flags.
+        /// The flag or flags to add.
         missing: &'static str,
     },
 
-    /// A key that is not an owner key is, or would sit at the place of, an owner
-    /// public key.
+    /// A key that is not an owner key is an owner public key, or would sit at the
+    /// place of one.
     ///
-    /// The refusal covers every such key of the wallet: the symmetric keys, the
-    /// signer, the pool master key and the provider credentials. A coordinate in
-    /// the owner key namespace refuses before any keyring access. A loaded
-    /// symmetric key also refuses when it equals the profile's own owner public
-    /// key. The message names the field of the key, never key material.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.key_matches_owner_public_key"`.
+    /// The place is checked for every such key of the wallet, the key itself only
+    /// for symmetric keys. The module [`owner_key`](crate::profile::owner_key)
+    /// gives the reason.
     #[error(
         "the key for `{field}` is an owner public key or sits in the owner key namespace. Point `{field}` at its own keyring entry"
     )]
     KeyMatchesOwnerPublicKey {
-        /// The profile field whose key was refused.
+        /// The profile field.
         field: &'static str,
     },
 
-    /// A keyring reference of the wallet names the reserved installation service.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.installation_key_coordinate"`.
+    /// A keyring reference names the reserved service of the installation's toolset
+    /// pin key.
     #[error(
         "`{field}` names the reserved service `stellar-agent-toolsets`. Point `{field}` at its own profile keyring coordinate"
     )]
     InstallationKeyCoordinate {
-        /// The profile field whose coordinate is refused.
+        /// The profile field.
         field: &'static str,
     },
 
-    /// A keyring reference of the wallet names a policy pin.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.policy_pin_coordinate"`.
+    /// A keyring reference names the entry of a policy pin, which only a verified
+    /// policy load may write.
     #[error(
         "`{field}` names a policy pin; a policy pin changes only through a verified policy load"
     )]
     PolicyPinCoordinate {
-        /// The field whose coordinate is refused.
+        /// The field.
         field: &'static str,
     },
 
-    /// The secret environment variable named by the argument is not set.
+    /// The environment variable for the seed is not set.
     ///
-    /// Wire code: `validation.secret_env_not_set`.
+    /// The name is not shown, because an operator can pass the seed itself there.
     #[error("the secret environment variable named by the argument is not set")]
     SecretEnvNotSet,
 
-    /// The secret environment variable holds a value that is not an S-strkey.
-    ///
-    /// Wire code: `validation.secret_env_invalid`.
+    /// The environment variable for the seed holds no S-strkey.
     #[error("the secret environment variable named by the argument must contain a valid S-strkey")]
     SecretEnvInvalid,
 
-    /// A value-moving signing verb was invoked without any signer-source flag.
-    ///
-    /// These verbs require the operator to name where the signing key comes
-    /// from (an environment variable holding an `S...` strkey, or a connected
-    /// Ledger device). When no such flag is supplied the verb refuses before
-    /// any key access or network call.
-    ///
-    /// `detail` carries the verb's own actionable flag guidance naming the
-    /// flags it accepts. It is operator-facing text with no secret material.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.signer_source_required"`.
+    /// The command signs and names no source for the signing key.
     #[error("{detail}")]
     SignerSourceRequired {
-        /// Operator-facing guidance naming the signer-source flags this verb
-        /// accepts. Non-secret text.
+        /// The flags that the command accepts.
         detail: String,
     },
 
-    /// A runtime signing verb for a protected profile was given an
-    /// environment-variable seed source without a hardware override.
+    /// Signing for a protected profile does not read a seed from the environment.
     ///
-    /// Runtime signing on a profile with mainnet protections never reads a seed
-    /// from the process environment: an exported seed stays readable in the
-    /// environment of the process and of every child process for its whole life.
-    /// The verb refuses before identity preflight, the write context, any keyring
-    /// read, or any request. The message names no variable or verb-specific flag.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.protected_secret_env_refused"`.
+    /// Each child process and any process that can read this environment would see
+    /// the seed. The refusal comes before a keyring read or a request.
     #[error(
         "runtime signing for a profile with mainnet protections does not read a seed from the environment"
     )]
     ProtectedSecretEnvRefused,
 
-    /// A protected profile lacks the required per-operation classic fee cap.
+    /// A protected profile lacks a classic fee cap.
     ///
-    /// Protected classic preparation checks `classic_max_fee_per_op_stroops`,
-    /// and signed protected classic writes require a signed policy fee cap.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.classic_fee_cap_required"`.
+    /// The cap is missing in the profile file or in the signed policy. A fee that
+    /// no cap bounds and that the caller did not name also refuses.
     #[error(
         "the protected profile lacks a required classic per-operation fee cap; set \
          classic_max_fee_per_op_stroops in the profile file and in the signed policy"
     )]
     ClassicFeeCapRequired,
 
-    /// A classic per-operation fee exceeds the cap that applies to it.
+    /// A classic fee per operation is above the lowest cap in force.
     ///
-    /// The text names where the fee came from and which cap decided, because
-    /// the remedy depends on both: a lower fee from that source, or a higher
-    /// cap at the place that sets it.
-    ///
-    /// # Wire code
-    ///
-    /// `"fees.percentile_exceeds_cap"`.
+    /// The text names the source of the fee and of the cap, because the remedy
+    /// depends on both.
     #[error("{}", fee_above_cap_text(*per_op, *cap, *bound, fee_source))]
     FeeAboveCap {
-        /// Per-operation fee in stroops that the stage refuses to sign or
-        /// send, when the wallet derived it.
+        /// The fee per operation in stroops, when the wallet derived it.
         per_op: DerivedFee,
-        /// The per-operation cap that decided, in stroops.
+        /// The cap in force, in stroops.
         cap: u32,
         /// Where that cap comes from.
         bound: FeeBound,
-        /// Where the per-operation fee came from.
+        /// Where the fee came from.
         fee_source: FeeSource,
     },
 
-    /// A per-operation fee multiplied by the operation count does not fit
-    /// the transaction's `u32` fee field.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.fee_total_overflow"`.
+    /// The fee for all operations does not fit in the `u32` fee field.
     #[error(
         "classic_fee_per_op_stroops multiplied by the operation count must fit in u32; \
          lower classic_fee_per_op_stroops."
     )]
     FeeTotalOverflow {
-        /// Operations in the transaction.
+        /// The number of operations in the transaction.
         op_count: u32,
     },
 
     /// A classic transaction holds more operations than the protocol allows.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.operation_count_exceeded"`.
     #[error(
         "a transaction holds at most {max_ops} operations and this one has {op_count}; \
          split it into several transactions."
     )]
     OperationCountExceeded {
-        /// Operations in the transaction.
+        /// The number of operations in the transaction.
         op_count: usize,
-        /// The most operations a transaction can hold.
+        /// The most operations of a transaction.
         max_ops: u32,
     },
 
-    /// The persisted policy window-state of a protected profile cannot be
-    /// verified, so neither its spend history nor its authorizations are
-    /// known.
+    /// The stored spending window of a protected profile cannot be verified.
     ///
-    /// No verb recovers such state; create a profile under a new name.
-    ///
-    /// # Wire code
-    ///
-    /// `"policy.window_state_unverifiable"`.
+    /// What the profile has spent is then unknown, so no command replaces the state.
+    /// The operator creates a profile under a new name.
     #[error(
         "policy.window_state_unverifiable: the policy window-state of protected profile \
          '{profile}' cannot be verified ({defect}). No verb recovers such state; create a profile under a new name."
     )]
     WindowStateUnverifiable {
-        /// Selected profile name.
+        /// The profile.
         profile: String,
-        /// Stable label of the defect found.
+        /// A stable label of the defect.
         defect: &'static str,
     },
 
-    /// The selected network disagrees with authenticated spending state.
+    /// The stored spending window belongs to another network than the profile.
     #[error(
         "the profile network disagrees with authenticated spending state. Restore the profile's network, or create a profile under a new name."
     )]
     WindowChainMismatch,
 
-    /// Retained spending state lacks authenticated network provenance.
+    /// The stored spending window does not say which network it belongs to.
     #[error(
         "spending state has no complete authenticated network provenance. No verb recovers such state; create a profile under a new name."
     )]
     WindowChainUnverifiable,
 
-    /// The window reset requires the policy owner's signature.
+    /// The reset of the spending window needs the signature of the policy owner.
     #[error(
         "profile '{profile}' reset-window-state requires the policy owner's signature through --owner-secret-env; the reset changes no window state"
     )]
     ResetWindowStateOwnerRequired {
-        /// Selected profile name.
+        /// The profile.
         profile: String,
     },
 
-    /// The supplied seed does not derive to the pinned policy owner.
+    /// The owner seed for a reset belongs to another key than the pinned owner.
     #[error(
         "profile '{profile}' reset-window-state owner {derived} does not match pinned owner {pinned}; the reset changes no window state"
     )]
     ResetWindowStateOwnerMismatch {
-        /// Selected profile name.
+        /// The profile.
         profile: String,
-        /// The public key derived from the supplied seed.
+        /// The public key of the given seed.
         derived: String,
-        /// The public key named by the verified policy pin.
+        /// The public key in the policy pin.
         pinned: String,
     },
 
-    /// The owner's signature does not verify over the reset statement.
+    /// The signature of the owner does not cover this reset.
     #[error(
         "profile '{profile}' reset-window-state owner signature does not verify over this reset; the reset changes no window state"
     )]
     ResetWindowStateSignatureInvalid {
-        /// Selected profile name.
+        /// The profile.
         profile: String,
     },
 
-    /// The window-state reset refused because an authorization is still open.
-    ///
-    /// # Wire code
-    ///
-    /// `"profile.reset_window_state_open_authorizations"`.
+    /// An open authorization blocks the reset, because it could still be spent
+    /// without a record afterward.
     #[error(
         "profile '{profile}' holds {open} open authorization(s); reset-window-state \
          refuses until each is used or expires"
     )]
     ResetWindowStateOpenAuthorizations {
-        /// Selected profile name.
+        /// The profile.
         profile: String,
-        /// Number of effective open authorizations.
+        /// The number of open authorizations.
         open: usize,
     },
 
-    /// The window-state reset refused because the store's authenticated
-    /// format version is newer than any this build reads.
-    ///
-    /// A newer build wrote the file, and its contents cannot be judged here,
-    /// so the reset changes nothing; the build that wrote it reads the file.
-    ///
-    /// # Wire code
-    ///
-    /// `"profile.reset_window_state_newer_version"`.
+    /// A newer build wrote the spending window, so this build cannot judge what a
+    /// reset would remove. Nothing changes.
     #[error(
         "the policy window-state of profile '{profile}' cannot be reset: policy window-state \
          version must be supported by this build; use the build that wrote the file"
     )]
     ResetWindowStateNewerVersion {
-        /// Selected profile name.
+        /// The profile.
         profile: String,
     },
 
-    /// The starting balance of a new account is below two base reserves, the
-    /// least an account holds without a reserve sponsor.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.starting_balance_below_reserve"`.
+    /// A new account would start with less than two base reserves, which the ledger
+    /// refuses without a sponsor.
     #[error("the starting balance of a new account must be at least {minimum}, two base reserves")]
     StartingBalanceBelowReserve {
         /// Two base reserves.
         minimum: crate::StellarAmount,
     },
 
-    /// A protected value call names no business id.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.business_id_required"`.
+    /// A payment of a protected profile names no business ID.
     #[error(
         "business_id is required: name the operation with 1 to 64 printable ASCII bytes, \
          without spaces"
     )]
     BusinessIdRequired,
 
-    /// The business id is longer than 64 bytes or holds a byte outside
-    /// printable ASCII without the space.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.business_id_invalid"`.
+    /// The business ID is not 1 to 64 printable ASCII bytes without spaces.
     #[error(
         "business_id must hold 1 to 64 printable ASCII bytes, without spaces; choose another id"
     )]
     BusinessIdInvalid,
 
-    /// The business id names a retained operation with another intent, or the
-    /// operation's envelope differs from the one it recorded.
-    ///
-    /// # Wire code
-    ///
-    /// `"operation.business_id_conflict"`.
+    /// The business ID already names an operation with another content.
     #[error(
         "business_id names a retained operation with another intent; choose another business_id"
     )]
     OperationBusinessIdConflict,
 
-    /// A closed operation whose retained digest cannot establish a match.
-    /// MCP gives payment status guidance. Other surfaces keep the
-    /// existing conflict rendering.
+    /// The business ID names a closed operation that keeps too little to compare.
+    ///
+    /// The text is the one of [`Self::OperationBusinessIdConflict`]. A separate
+    /// variant lets a surface point to the status of the earlier payment.
     #[error("{}", ValidationError::OperationBusinessIdConflict)]
     CompactedOperationConflict,
 
-    /// A commit repeats a business id other than the one its preparation
-    /// opened.
-    ///
-    /// # Wire code
-    ///
-    /// `"operation.business_id_mismatch"`.
+    /// A commit names another business ID than its preparation.
     #[error(
         "business_id differs from the one the preparation returned; repeat the prepared business_id"
     )]
     OperationBusinessIdMismatch,
 
-    /// A status call names neither a transaction hash nor a business id, or
-    /// names two that identify different operations.
-    ///
-    /// # Wire code
-    ///
-    /// `"validation.usage_error"`.
+    /// A status call names no operation, or two different ones.
     #[error("{detail}")]
     StatusSelectors {
-        /// Which selector rule the call broke.
+        /// The rule that the call breaks.
         detail: &'static str,
     },
 
-    /// A status call names a business id that no retained operation
-    /// or tombstone carries.
-    ///
-    /// # Wire code
-    ///
-    /// `"operation.unknown"`.
+    /// No stored operation has the business ID.
     #[error("no retained operation has this business_id")]
     OperationUnknown,
 
-    /// The window-state reset refused because an operation has not reached a
-    /// terminal state.
-    ///
-    /// # Wire code
-    ///
-    /// `"reset.operations_open"`.
+    /// An open operation blocks the reset of the spending window.
     #[error(
         "the spending window holds {open} open operation(s); the reset refuses until each ends"
     )]
     ResetOperationsOpen {
-        /// Number of operations outside a terminal state.
+        /// The number of operations that have not ended.
         open: usize,
     },
 
-    /// Total-budget accounting cannot read the policy pin. The window may be
-    /// empty.
+    /// The policy pin cannot be read, so no total budget can be accounted.
     ///
-    /// # Wire code
-    ///
-    /// `"policy.total_epoch_unavailable"`.
+    /// This also happens before any spending, when the window is still empty.
     #[error("total-budget accounting requires a readable policy pin ({detail})")]
     TotalEpochUnavailable {
         /// Why the pin cannot be read.
         detail: String,
     },
 
-    /// A total-budget debit names a policy other than the pinned one.
-    ///
-    /// # Wire code
-    ///
-    /// `"policy.total_epoch_stale"`.
+    /// A debit was sized under another policy than the pinned one.
     #[error("the total-budget debit was sized under a policy other than the pinned one")]
     TotalEpochStale,
 
-    /// The policy pinned when an earlier build's spending window was loaded
-    /// admits no further total-budget debit.
-    ///
-    /// # Wire code
-    ///
-    /// `"policy.total_epoch_retired"`.
+    /// The pinned policy already has total-budget debits of an earlier build, which
+    /// this build cannot count.
     #[error(
         "the spending window cannot account for total-budget debits recorded by an earlier \
          build; sign and install a new policy"
     )]
     TotalEpochRetired,
 
-    /// The unlisted-recipient allowance is spent, and the authorization runs
-    /// under policy authority. A per-payment approval covers the payment.
-    ///
-    /// # Wire code
-    ///
-    /// `"policy.approval_required"`.
+    /// The allowance for unlisted recipients is spent, and only a policy authorizes
+    /// the payment. An approval for this payment lets it pass.
     #[error("the unlisted-recipient allowance is spent; this payment needs a per-payment approval")]
     UnlistedApprovalRequired,
 
-    /// A spending sum exceeds its representation, so nothing was recorded.
-    ///
-    /// # Wire code
-    ///
-    /// `"policy.accounting_overflow"`.
+    /// A spending sum does not fit in its integer type. Nothing is recorded.
     #[error("the spending sum overflows; nothing was recorded")]
     AccountingOverflow,
 
-    /// An accounting contributor or native fee is invalid.
-    ///
-    /// # Wire code
-    ///
-    /// `"policy.accounting_invalid"`.
+    /// An amount or a native fee for the accounting is negative.
     #[error("a policy accounting amount or fee is invalid")]
     AccountingInvalid,
 
-    /// The reset refuses while approvals remain inside their waiting windows.
-    ///
-    /// # Wire code
-    ///
-    /// `"reset.approvals_pending"`.
+    /// An approval that can still be answered blocks the reset of the spending
+    /// window.
     #[error("the spending window holds {pending} pending approval(s)")]
     ResetApprovalsPending {
-        /// Number of pending approvals inside their waiting windows.
+        /// The number of such approvals.
         pending: usize,
     },
 
-    /// The audit row of an operation step could not be appended, so the step
-    /// was not committed.
-    ///
-    /// # Wire code
-    ///
-    /// `"audit.append_failed"`.
+    /// The audit row of an operation step cannot be written, so the step is not
+    /// recorded.
     #[error(
         "the audit row of the operation step could not be appended ({detail}); nothing was recorded"
     )]
     AuditAppendFailed {
-        /// Non-secret writer failure detail.
+        /// The failure of the writer, without secrets.
         detail: String,
     },
 }
 
-/// What keeps a protected profile's oracle from being usable.
-///
-/// Carried by [`ValidationError::ProtectedOracleRequired`].
+/// What a protected profile lacks for its oracle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProtectedOracleGap {
     /// The profile sets no `oracle_provider_url`.
     UrlMissing,
-    /// The profile sets `oracle_provider_url` but holds no
-    /// `providers.oracle` record.
+    /// The profile has the URL and no `providers.oracle` record.
     RecordMissing,
 }
 
 impl ProtectedOracleGap {
-    /// The refusal text: what is missing and how to supply it.
+    /// What is missing and how to supply it.
     #[must_use]
     pub const fn text(self) -> &'static str {
         match self {
@@ -2735,38 +1891,32 @@ impl ProtectedOracleGap {
     }
 }
 
-/// Where a classic per-operation fee came from.
-///
-/// Carried by [`ValidationError::FeeAboveCap`] so its text names the remedy
-/// that fits the source.
+/// Where a classic fee per operation came from, which decides the remedy that
+/// [`ValidationError::FeeAboveCap`] names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FeeSource {
-    /// Selected from the fee statistics at a percentile.
+    /// The wallet took it from the fee statistics.
     Selected {
-        /// Percentile label, such as `p95`.
+        /// The percentile, such as `p95`.
         percentile: String,
     },
-    /// Given explicitly by the caller through the CLI `--fee` flag.
+    /// The caller gave it with `--fee`.
     Explicit,
-    /// Given explicitly by the caller through a named surface argument
-    /// (for example `fee` over MCP).
+    /// The caller gave it in a named argument, such as `fee` over MCP.
     ExplicitArgument {
-        /// Surface argument name (for example `"fee"`).
+        /// The name of the argument.
         argument: &'static str,
     },
-    /// The profile's `classic_fee_per_op_stroops`.
+    /// The profile sets it in `classic_fee_per_op_stroops`.
     ProfileDefault,
-    /// The built-in default when no profile fee applies.
+    /// The built-in default, when neither caller nor profile sets a fee.
     CommandDefault,
-    /// Decoded from a presented or staged envelope.
+    /// The wallet decoded it from an envelope.
     Envelope,
 }
 
-/// Where the per-operation cap that a fee exceeds comes from.
-///
-/// Carried by [`ValidationError::FeeAboveCap`] so its text names the cap that
-/// decided and the way to raise it.
+/// The source of the cap in a [`ValidationError::FeeAboveCap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FeeBound {
@@ -2781,7 +1931,6 @@ pub enum FeeBound {
 }
 
 impl FeeBound {
-    /// Names the cap with its amount.
     fn cap_name(self, cap: u32) -> String {
         match self {
             Self::Profile => format!("the profile cap of {cap} stroops"),
@@ -2793,8 +1942,6 @@ impl FeeBound {
         }
     }
 
-    /// Names the cap beside a fee that the caller or the profile chose. The
-    /// profile cap appears as its field.
     fn cap_name_beside_chosen_fee(self, cap: u32) -> String {
         match self {
             Self::Profile => "classic_max_fee_per_op_stroops".to_owned(),
@@ -2802,7 +1949,6 @@ impl FeeBound {
         }
     }
 
-    /// How to raise the cap.
     const fn remedy(self) -> &'static str {
         match self {
             Self::Profile => "raise classic_max_fee_per_op_stroops",
@@ -2818,18 +1964,17 @@ impl FeeBound {
     }
 }
 
-/// The per-operation fee a cap refusal reports.
+/// The fee per operation in a cap refusal, if the wallet derived it.
 ///
-/// A fee the caller or the profile chose is the refused value, so the wallet
-/// keeps no copy of it; a fee the wallet derived stays for the diagnostic.
-/// It is a `u64` because the fee of a presented envelope can exceed a `u32`.
-/// [`DerivedFee::new`] is the only constructor.
+/// A fee that the caller or the profile chose is a rejected value, and an error
+/// must not repeat one. The private field makes [`DerivedFee::new`] decide.
+///
+/// It is a `u64`, because the fee of a presented envelope can exceed a `u32`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DerivedFee(Option<u64>);
 
 impl DerivedFee {
-    /// Keeps `per_op` unless `fee_source` names a fee the caller or the
-    /// profile chose.
+    /// Keeps `per_op` unless the caller or the profile chose it.
     #[must_use]
     pub fn new(per_op: u64, fee_source: &FeeSource) -> Self {
         match fee_source {
@@ -2842,7 +1987,7 @@ impl DerivedFee {
         }
     }
 
-    /// The derived fee in stroops, or `None` for a chosen fee.
+    /// The fee in stroops, or `None` if it was chosen.
     #[must_use]
     pub fn stroops(self) -> Option<u64> {
         self.0
@@ -2925,7 +2070,8 @@ fn fee_above_cap_text(
     }
 }
 
-/// The report code for a queued consent row, not an error.
+/// The code in a successful report whose consent row waits in the audit outbox.
+/// It is not an error.
 pub const AUDIT_OUTBOX_QUEUED: &str = "audit.outbox_queued";
 
 /// The reason [`ValidationError::ProfileBusy`] gives before it names the command
@@ -2936,8 +2082,8 @@ pub const PROFILE_BUSY_REASON: &str = "another command is changing this profile"
 pub const PROFILE_SIGNER_ALREADY_PINNED: &str = "profile.signer_already_pinned";
 
 impl ValidationError {
-    /// An [`Self::AddressInvalid`] that names an argument or field which must
-    /// hold a `G...` or `M...` account address. See [`AddressField::argument`].
+    /// An [`Self::AddressInvalid`] for the argument or field `name`. See
+    /// [`AddressField::argument`].
     #[must_use]
     pub fn address_argument(name: impl Into<Cow<'static, str>>) -> Self {
         Self::AddressInvalid {
@@ -2945,8 +2091,8 @@ impl ValidationError {
         }
     }
 
-    /// An [`Self::AddressInvalid`] whose fixed sentence names the argument or
-    /// the check and the form it expects. See [`AddressField::check`].
+    /// An [`Self::AddressInvalid`] with the fixed sentence of a check. See
+    /// [`AddressField::check`].
     #[must_use]
     pub fn address_check(sentence: impl Into<Cow<'static, str>>) -> Self {
         Self::AddressInvalid {
@@ -2954,11 +2100,11 @@ impl ValidationError {
         }
     }
 
-    /// Returns the stable `<namespace>.<subcode>` wire code for this
-    /// validation error.
+    /// The stable wire code.
     ///
-    /// The wire code uses the namespace of the refusing subsystem, and
-    /// [`WalletError::category`] stays [`ErrorCategory::Validation`].
+    /// Its namespace names the part of the wallet that refuses, such as `audit.` or
+    /// `profile.`. The [`WalletError::category`] is still
+    /// [`ErrorCategory::Validation`].
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -2992,8 +2138,6 @@ impl ValidationError {
             Self::ValidUntilInvalid => "validation.valid_until_invalid",
             Self::ConfigInvalid { .. } => "validation.config_invalid",
             Self::RuleNameTooLong { .. } => "validation.rule_name_too_long",
-            // Audit taxonomy code on a validation-class variant: the code names
-            // the subsystem (audit.*) while the category stays Validation.
             Self::AuditLogNotFound { .. } => "audit.log_not_found",
             Self::MainnetRpcUrlRequired { .. } => "validation.mainnet_rpc_url_required",
             Self::ProviderAttestationInvalid { .. } => "validation.provider_attestation_invalid",
@@ -3001,9 +2145,6 @@ impl ValidationError {
             Self::ProfileStateNameTaken { .. } => "validation.profile_state_name_taken",
             Self::ProfileBusy => "profile.busy",
             Self::ProfileSignerAlreadyPinned => PROFILE_SIGNER_ALREADY_PINNED,
-            // Profile taxonomy code on a validation-class variant: the code
-            // names the subsystem (profile.*) while the category stays
-            // Validation, as `AuditLogNotFound` does for audit.*.
             Self::ProfileNameMismatch { .. } => "profile.name_mismatch",
             Self::ProfileDeletionPending { .. } => "profile.deletion_pending",
             Self::ProfileOwnershipUndetermined { .. } => "profile.ownership_undetermined",
@@ -3032,18 +2173,9 @@ impl ValidationError {
             }
             Self::ProfileHalted { .. } => crate::profile::halt::HALTED_CODE,
             Self::ProfileHaltUnreadable { .. } => crate::profile::halt::HALT_UNREADABLE_CODE,
-            // Audit taxonomy code on a validation-class variant: see
-            // `AuditLogNotFound` above for the same rationale.
             Self::AuditChainKeyUnavailable { .. } => "audit.chain_key_unavailable",
-            // Same wire code as `AuditChainKeyUnavailable` by design; see
-            // that variant's doc comment for why the `Display` text differs
-            // while the code stays unified.
             Self::AuditWriterOpenFailed { .. } => "audit.chain_key_unavailable",
-            // Audit taxonomy code on a validation-class variant: see
-            // `AuditLogNotFound` above for the same rationale.
             Self::AuditTipAnchorMismatch { .. } => "audit.tip_anchor_mismatch",
-            // Audit taxonomy code on a validation-class variant: see
-            // `AuditLogNotFound` above for the same rationale.
             Self::AuditTipAnchorMissing { .. } => "audit.tip_anchor_missing",
             Self::AuditOutboxRowsMissing { .. } => "audit.outbox_rows_missing",
             Self::AuditOutboxFull { .. } => "audit.outbox_full",
@@ -3055,18 +2187,12 @@ impl ValidationError {
             Self::AuditCarrierIdentityUnavailable { .. } => "audit.carrier_identity_unavailable",
             Self::AuditCarriersBusy { .. } => "audit.carriers_busy",
             Self::AuditCarrierBindingIncomplete { .. } => "audit.carrier_binding_incomplete",
-            // Same wire code as `AuditChainKeyUnavailable` and
-            // `AuditWriterOpenFailed` by design; see this variant's doc comment
-            // for why the code stays unified while the remedy in the message
-            // differs.
             Self::AuditLogUnusable { .. } => "audit.chain_key_unavailable",
             Self::AuditReanchorNotAcknowledged { .. }
             | Self::AuditUnauthenticatedTailNotAcknowledged { .. }
             | Self::AuditBindingChangeNotAcknowledged { .. } => {
                 "validation.acknowledgement_required"
             }
-            // Audit taxonomy code on a validation-class variant: see
-            // `AuditLogNotFound` above for the same rationale.
             Self::AuditLogBindingChanged { .. } => "audit.log_binding_changed",
             Self::InstallationKeyCoordinate { .. } => "validation.installation_key_coordinate",
             Self::PolicyPinCoordinate { .. } => "validation.policy_pin_coordinate",
@@ -3076,12 +2202,8 @@ impl ValidationError {
             Self::SignerSourceRequired { .. } => "validation.signer_source_required",
             Self::ProtectedSecretEnvRefused => "validation.protected_secret_env_refused",
             Self::ProtectionsEnablementInvalid { .. } => "profile.protections_enablement_invalid",
-            // Profile taxonomy code on a validation-class variant: see
-            // `ProfileNameMismatch` above for the same rationale.
             Self::ProtectedOracleRequired { .. } => "profile.protected_oracle_required",
             Self::ClassicFeeCapRequired => "validation.classic_fee_cap_required",
-            // Fee taxonomy code on a validation-class variant: the code names
-            // the subsystem (fees.*) while the category stays Validation.
             Self::FeeAboveCap { .. } => "fees.percentile_exceeds_cap",
             Self::FeeTotalOverflow { .. } => "validation.fee_total_overflow",
             Self::OperationCountExceeded { .. } => "validation.operation_count_exceeded",
@@ -3104,8 +2226,6 @@ impl ValidationError {
             Self::StartingBalanceBelowReserve { .. } => "validation.starting_balance_below_reserve",
             Self::BusinessIdRequired => "validation.business_id_required",
             Self::BusinessIdInvalid => "validation.business_id_invalid",
-            // Operation and reset taxonomy codes on validation-class variants:
-            // each names the store section that refuses the caller's request.
             Self::OperationBusinessIdConflict | Self::CompactedOperationConflict => {
                 "operation.business_id_conflict"
             }
@@ -3125,21 +2245,17 @@ impl ValidationError {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Network errors
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// Public identifiers known at the first signed request or a subsequent send.
+/// What identifies a signed request that may have left the wallet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SignedRequest {
-    /// Last ledger at which the authorization can be used.
+    /// The last ledger at which its authorization is valid.
     pub ledger: Option<u32>,
-    /// Local hash of the signed transaction envelope, when available.
+    /// The hash of the signed envelope, computed by the wallet.
     pub envelope_hash: Option<String>,
 }
 
 impl SignedRequest {
-    /// Adds the known identifiers without replacing recovery details.
+    /// Adds the known values to `details` and keeps its other keys.
     pub fn add_details(&self, details: &mut Option<serde_json::Value>) {
         if let Some(ledger) = self.ledger {
             insert_detail(details, "signature_expiration_ledger", ledger.into());
@@ -3178,7 +2294,7 @@ pub fn insert_detail(
     *details = Some(serde_json::Value::Object(fields));
 }
 
-/// Retry guidance common to every signed request.
+/// The advice for a retry after a signed request may have left the wallet.
 #[must_use]
 pub fn signed_retry(ledger: Option<u32>) -> String {
     let bound = ledger.map_or_else(String::new, |n| format!(" {n}"));
@@ -3187,8 +2303,8 @@ pub fn signed_retry(ledger: Option<u32>) -> String {
     )
 }
 
-/// The text of a refused RPC credential where an error names no endpoint. The
-/// `Display` of [`NetworkError::RpcCredentialRejected`] names the endpoint.
+/// The text of [`NetworkError::RpcCredentialRejected`] for an error that names no
+/// endpoint.
 pub const RPC_CREDENTIAL_REFUSED: &str = "the RPC endpoint refused the credential; check the \
      credential the profile configures for this endpoint";
 
@@ -3216,353 +2332,266 @@ pub enum MissingSignatures {
     FeeBumpAndInner,
 }
 
-/// Errors arising from network connectivity failures or protocol-level
-/// rejection from Stellar RPC or Horizon endpoints.
+/// A failure of an endpoint, or a refusal that protects a write to the network.
 ///
-/// # Secret-material policy
-///
-/// No field in any variant carries secret material.  `url` fields hold
-/// endpoint URLs (not credentials).  `account_id` fields hold public `G…`
-/// account identifiers.
+/// A URL in a field has no path, query or user information, because these can
+/// hold a credential.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum NetworkError {
-    /// A required independent witness could not be obtained.
+    /// The oracle cannot confirm what the primary endpoint reports.
     #[error("{reason}")]
     WitnessUnavailable {
-        /// Safe reason, containing only validated identities or endpoint authorities.
+        /// The reason, without text from the endpoint.
         reason: WitnessUnavailableReason,
     },
-    /// The oracle disagrees with a ledger observation or with the primary
-    /// simulation the action used.
+    /// The oracle and the primary endpoint report different values.
     #[error(
         "{diagnostic}; the wallet did not sign or send. Retry the action; \
          if the disagreement persists, investigate both endpoints",
         diagnostic = witness_disagreement(*entry, *field, *sequence_delta)
     )]
     WitnessDivergence {
-        /// Kind of ledger entry or simulation that disagrees.
+        /// The ledger entry or simulation that differs.
         entry: crate::cross_check::WitnessEntry,
-        /// Field that disagrees.
+        /// The field that differs.
         field: crate::cross_check::WitnessField,
-        /// Absolute sequence difference when comparing account sequences.
+        /// The distance between two account sequence numbers, when these differ.
         sequence_delta: Option<u64>,
     },
 
-    /// A field of the transaction, the ledger state the resolver rereads for
-    /// it, or the intent digest it matches differs from the canonical intent
-    /// its operation record stores. The reread state is the claimable balance
-    /// of a claim: its asset or amount differs, or the entry is gone.
+    /// The transaction or the ledger state differs from the intent that the
+    /// operation stored.
+    ///
+    /// A claimable balance also gives this error when it is gone.
     #[error(
         "{INTENT_DIVERGENCE}; the wallet did not sign or send. Prepare the action again under its business id"
     )]
     IntentDivergence,
 
-    /// The RPC endpoint did not respond within the configured timeout.
-    ///
-    /// `url` holds the RPC endpoint URL.  `timeout_secs` holds the timeout
-    /// in seconds as configured or defaulted.
+    /// The endpoint did not answer in time, or the time for the send passed before
+    /// the first send.
     #[error("RPC endpoint '{url}' timed out after {timeout_secs}s")]
     RpcTimeout {
-        /// The RPC endpoint URL that timed out.
+        /// The endpoint without path and query.
         url: String,
-        /// The timeout duration in seconds.
+        /// The time limit in seconds.
         timeout_secs: u64,
     },
 
-    /// The RPC endpoint was not reachable (connection refused, DNS failure,
-    /// TLS error, etc.).
+    /// A request to an endpoint failed, or the outcome of a submission is unknown.
     ///
-    /// `url` holds the RPC endpoint URL.  `reason` holds a non-secret
-    /// description of the underlying network error (e.g. `"connection
-    /// refused"`, `"DNS resolution failed"`).
+    /// Besides a failed connection this covers an error answer, an answer that the
+    /// client cannot parse and a refused Friendbot URL. A submission with a receipt
+    /// also gives it without a request, when the receipt settles no outcome.
     #[error("RPC endpoint '{url}' is unreachable: {reason}")]
     RpcUnreachable {
-        /// The RPC endpoint URL that was not reachable.
+        /// The endpoint without path and query, or a fixed label when there is none.
         url: String,
-        /// A non-secret description of the underlying network error.
-        ///
-        /// Named `reason` rather than `source` because the field is a
-        /// free-form diagnostic string, not a typed error-source chain.
-        /// Variants that preserve an error source chain do so via a
-        /// dedicated `#[from] source: T` typed field (see
-        /// [`InternalError::SerialisationFailed`]).
+        /// The cause, without secrets.
         reason: String,
     },
 
-    /// Friendbot is not available on mainnet.
-    ///
-    /// This error is returned when a caller attempts to fund an account via
-    /// Friendbot against a mainnet RPC endpoint.
+    /// Friendbot funds no accounts on mainnet.
     #[error(
         "friendbot is not available on mainnet; switch to testnet or fund the account manually"
     )]
     FriendbotMainnetForbidden,
 
-    /// The specified account was not found on the network.
-    ///
-    /// `account_id` holds the public account ID (`G…` or `C…`) that was
-    /// queried.  The full ID is shown for operator auditability; apply log-layer
-    /// redaction before emitting to structured logs.
+    /// The network has no such account.
     #[error("account '{account_id}' was not found on the network")]
     AccountNotFound {
-        /// The public account ID (`G…` or `C…`) that was not found.
+        /// The account ID in full. Redact it before logging.
         account_id: String,
     },
 
-    /// A mainnet write reached a path that cannot carry a mainnet
-    /// authorization: a build without the `mainnet-write` feature, an
-    /// operation outside the mainnet scope, a staged mode, or an ordinary
-    /// signing or submission entry. The configured policy engine and enrolled
-    /// keys do not change this refusal.
+    /// This path must not write to mainnet.
+    ///
+    /// The build lacks the feature `mainnet-write`, or the operation or entry point
+    /// has no mainnet authorization. An endpoint that looks like mainnet or reports
+    /// mainnet also refuses here. No policy and no key lifts the refusal.
     #[error("this mainnet write is structurally refused")]
     MainnetWriteForbidden,
 
-    /// A write on a protected profile lacks its V1 policy engine, verified
-    /// policy, enablement or profile context, or one of them changed since
-    /// the wallet verified it.
+    /// The session has no verified evidence for a protected write.
+    ///
+    /// The engine, the policy, the enablement or the profile context is missing or
+    /// changed after the wallet verified it.
     #[error("this protected write lacks its engine, policy, enablement or profile context")]
     ProtectedWriteRefused,
 
-    /// An authorization on a protected profile did not match the action it was
-    /// presented for, or a fact it binds does not hold at the moment of use.
+    /// An authorization does not fit the action, or a fact that it binds no longer
+    /// holds.
     ///
-    /// The text names no precondition, proof fact, or endpoint detail: the
-    /// refusing check is logged for the operator, and the agent learns only
-    /// that the authorization was refused. Distinct from
-    /// [`NetworkError::MainnetWriteForbidden`], which a build without mainnet
-    /// writes reports before any authorization exists.
+    /// The text names no check, so that an agent cannot probe for it. The log has
+    /// the check for the operator.
     #[error("the protected write was refused before submission; nothing was sent")]
     ProtectedAuthorizationRefused,
 
-    /// The process uses a headless keyring backend, and a profile with mainnet
-    /// protections needs a platform keyring.
+    /// A profile with mainnet protections refuses a headless keyring backend.
     ///
-    /// A headless backend keeps every keyring entry, the audit tip anchor
-    /// among them, in one file on the same host with no generation or
-    /// freshness witness. Restoring an older copy of that file together with a
-    /// truncated audit log makes the two agree again, so the anchor cannot
-    /// prove the log was not rolled back. Audit readiness for a profile with
-    /// mainnet protections and `profile enable-mainnet` refuse such a process.
+    /// Such a backend is one file on the same host. Someone who restores an older
+    /// copy of it together with a truncated audit log makes both agree again, so the
+    /// anchor could not reveal the rollback.
     #[error(
         "a profile with mainnet protections needs a platform keyring; this process uses the \
          {backend} keyring backend (STELLAR_AGENT_KEYRING_BACKEND). Unset \
          STELLAR_AGENT_KEYRING_BACKEND and run with the platform keyring"
     )]
     ProtectedKeyringBackendUnsupported {
-        /// The selected backend: `headless-env`, `headless-dpapi`, or
-        /// `unrecognized` for a value that names neither.
+        /// `headless-env`, `headless-dpapi`, or `unrecognized` for another value.
         backend: &'static str,
     },
 
-    /// The Horizon API returned an unexpected HTTP status code.
-    ///
-    /// `status` holds the HTTP status code returned by Horizon.
+    /// Horizon answered with an unexpected HTTP status.
     #[error("Horizon API is unavailable (HTTP {status})")]
     HorizonUnavailable {
-        /// The HTTP status code returned by Horizon.
+        /// The HTTP status.
         status: u16,
     },
 
-    /// The RPC backend returned a response that could not be decoded or mapped.
+    /// An answer of the endpoint cannot be decoded.
     #[error("RPC method '{method}' returned a malformed response: {detail}")]
     RpcResponseMalformed {
-        /// JSON-RPC method name.
+        /// The JSON-RPC method.
         method: String,
-        /// Non-secret parse or mapping detail.
+        /// The problem, without secrets.
         detail: String,
     },
 
-    /// The primary and secondary RPCs disagree on an on-chain data value.
+    /// Two endpoints report different values, so the caller must not go on.
     ///
-    /// Emitted by cross-RPC consistency checks (e.g. SEP-29 `config.memo_required`
-    /// cross-check when `secondary_rpc` is configured).
-    /// The caller MUST NOT proceed with the operation when this error is returned;
-    /// the disagreement indicates either an active manipulation or a transient
-    /// ledger-propagation race.  The recovery action is always to re-simulate after
-    /// the disagreement clears.
-    ///
-    /// `context` holds a non-secret description of what diverged
-    /// (e.g. `"SEP-29 config.memo_required"`).  The description MUST NOT
-    /// include key material, account balances, or other sensitive data.
+    /// One endpoint may lie or may be behind. A new simulation shows whether the
+    /// difference lasts.
     #[error("{context} differs between primary and secondary RPC; re-simulate")]
     RpcDivergence {
-        /// Non-secret description of the diverging value.
+        /// What differs, as fixed text without the values.
         context: String,
     },
 
-    /// A Friendbot HTTP response was successful but the funded account never
-    /// became visible on the queried RPC endpoint within the verification
-    /// window.
-    ///
-    /// `account_id` holds the public account ID (`G…`) that was funded. The
-    /// full ID is shown for operator auditability, matching
-    /// [`NetworkError::AccountNotFound`]. `waited_secs` holds the elapsed
-    /// verification time so the operator can tell a slow-but-progressing
-    /// network from Friendbot silently failing.
+    /// Friendbot reported success, and the endpoint did not show the account in
+    /// time.
     #[error(
         "Friendbot funded account '{account_id}' but it did not become visible on RPC \
          within {waited_secs}s"
     )]
     FriendbotFundingNotConfirmed {
-        /// The public account ID (`G…`) that was funded but not yet visible.
+        /// The account ID in full. Redact it before logging.
         account_id: String,
-        /// Seconds spent polling before giving up.
+        /// How long the wallet waited, in seconds.
         waited_secs: u64,
     },
 
-    /// Friendbot reports that the account is already funded or already exists.
+    /// Friendbot answered that the account already exists or has its funds.
     ///
-    /// HTTP 400 carries `already funded` for an account at or above the
-    /// starting balance, or `createAccountAlreadyExist` for an account created
-    /// by an earlier attempt. Both tokens match without regard to ASCII case.
-    /// The account is usable; check its balance before continuing.
-    ///
-    /// `account_id` holds the public account ID (`G…`), shown in full for
-    /// operator auditability, matching [`NetworkError::AccountNotFound`].
+    /// The wallet knows this only from the text of the answer, so check the balance
+    /// first. An earlier attempt may have created the account.
     #[error(
         "account '{account_id}' is already funded or was created by an earlier Friendbot attempt; check its balance before continuing"
     )]
     FriendbotAccountAlreadyFunded {
-        /// The public account ID (`G…`) Friendbot refused to fund.
+        /// The account ID in full. Redact it before logging.
         account_id: String,
     },
 
-    /// The RPC endpoint reports a network passphrase that differs from the one
-    /// the caller declared, and is not mainnet.
+    /// The endpoint serves another network than the caller declared.
     ///
-    /// The submit layer derives the target network from the endpoint, so a
-    /// disagreement means the transaction would land on a network other than
-    /// the one the caller reasoned about.
-    ///
-    /// Both passphrases are redacted on the way to `Display`: only the two
-    /// canonical public constants are shown verbatim; any other value renders
-    /// as `<other network>`, so a private or custom-network passphrase never
-    /// reaches an error surface. `server` holds only that class of the
-    /// endpoint's passphrase, so `Debug` never renders the endpoint's value
-    /// either.
+    /// The transaction would land on a network that nobody checked. The text shows
+    /// only the public passphrases of testnet and mainnet. The name of a private
+    /// network must not reach a log or an agent.
     #[error(
         "the RPC endpoint serves network '{}' but '{}' was declared; refusing to submit",
         .server,
         render_network_passphrase(.expected)
     )]
     EndpointNetworkMismatch {
-        /// The network passphrase the caller declared.
+        /// The declared passphrase in full, which `Debug` also shows.
         expected: String,
-        /// The class of the network passphrase the endpoint reported.
+        /// The class of the reported passphrase.
         server: ReportedPassphrase,
     },
 
-    /// The RPC endpoint's network identity could not be determined within the
-    /// submission deadline.
+    /// The endpoint did not report a usable network.
     ///
-    /// The endpoint identity probe is fail-closed: without a confirmed network
-    /// passphrase the submit layer cannot establish which network the envelope
-    /// would land on, so the submission is refused rather than sent blind.
-    ///
-    /// `url` is authority-only (scheme://host\[:port\]).
+    /// The wallet then cannot know where a transaction would land, so it does not
+    /// send.
     #[error("the network identity of RPC endpoint '{url}' could not be determined; not submitting")]
     EndpointIdentityUnavailable {
-        /// The RPC endpoint URL, redacted to authority-only form.
+        /// The endpoint without path and query.
         url: String,
     },
 
-    /// A read before the send did not answer within the pre-send budget.
+    /// A read before the send used up the time budget. Nothing was sent.
     ///
-    /// The reads that precede a send, the endpoint identity probe and the
-    /// signer-set read among them, share one fixed budget that starts with
-    /// the first of them. The submission's own timeout bounds only the send
-    /// and the confirmation poll. A read the budget cuts, or one that fails
-    /// at or after the budget's end prevents this transaction submission.
-    ///
-    /// `read` is the wallet's fixed name for the read and never carries
-    /// endpoint text.
+    /// All reads before a send share one budget. The timeout of the submission
+    /// covers only the send and the wait for the result.
     #[error(
         "the {read} did not answer within the pre-send budget of {budget_secs} s; nothing was sent"
     )]
     PreSendTimeout {
-        /// The wallet's fixed name for the read.
+        /// The fixed name of the read.
         read: String,
-        /// The pre-send budget in seconds.
+        /// The budget in seconds.
         budget_secs: u64,
     },
 
-    /// The RPC endpoint is not ready for a transaction: it reports a status
-    /// other than healthy, it does not supply a valid close time for its
-    /// latest ledger, or that close time lies too far from the host clock.
+    /// The endpoint is unhealthy, or its latest ledger is not current by the host
+    /// clock.
     ///
-    /// A value ceremony reads the account it signs against only after the
-    /// endpoint passes this check, so a stalled or lagging endpoint never
-    /// supplies the sequence, the fee, or the policy views of an envelope.
-    ///
-    /// The reason names the failed check and never carries the endpoint URL
-    /// or a credential; text the endpoint supplies enters it scrubbed.
+    /// The check comes before the account read of a payment. A stalled endpoint
+    /// could otherwise supply an old sequence number or fee.
     #[error("the endpoint is not ready for a transaction: {reason}")]
     EndpointNotReady {
-        /// Which check failed and what it observed.
+        /// The failed check. Text of the endpoint in it is scrubbed of the URL and the
+        /// credential.
         reason: String,
     },
 
-    /// A protected profile probe reports a protocol version outside the range
-    /// this release supports.
+    /// The endpoint runs a protocol version that this release is not tested with.
     ///
-    /// A release adds a protocol version to its supported range only after
-    /// its testnet acceptance tests ran against that version. Standard testnet
-    /// and matching custom-passphrase probes log a warning outside the range.
-    /// Ordinary submission refuses an endpoint reporting
-    /// mainnet with [`NetworkError::MainnetWriteForbidden`] before this check
-    /// runs; authorized mainnet submission refuses a version outside the
-    /// range.
+    /// Protected and mainnet submissions refuse. Others only log a warning.
     #[error(
         "the RPC endpoint runs protocol version {protocol_version}, outside the supported \
          range {supported_min} to {supported_max}; not submitting"
     )]
     UnsupportedProtocolVersion {
-        /// The protocol version the endpoint reported.
+        /// The reported version.
         protocol_version: u32,
-        /// The lowest supported protocol version.
+        /// The lowest supported version.
         supported_min: u32,
-        /// The highest supported protocol version.
+        /// The highest supported version.
         supported_max: u32,
     },
 
-    /// A signature on the envelope verifies under the mainnet network id
-    /// while the endpoint serves another network.
+    /// The envelope is signed for mainnet, and the endpoint serves another network.
     ///
-    /// An envelope signed for mainnet is a mainnet authorization wherever it
-    /// is relayed.
+    /// Anyone who sees such an envelope can send it to mainnet.
     #[error(
         "the envelope carries a signature produced for mainnet and the endpoint \
          serves another network; not submitting"
     )]
     EnvelopeSignedForMainnet,
 
-    /// A signature on the envelope verifies under neither the endpoint's
-    /// network id nor mainnet's, for any ed25519 signer of the transaction's
-    /// source accounts.
+    /// A signature fits no ed25519 signer of the source accounts, neither for the
+    /// network of the endpoint nor for mainnet.
     #[error(
         "transaction_xdr must contain signatures that verify against a source-account \
          signer on the selected network; rebuild and sign the envelope for that network."
     )]
     EnvelopeSignatureUnverifiable,
 
-    /// A transaction of the envelope carries no signatures.
+    /// A transaction of the envelope has no signature.
     ///
-    /// Signature-network binding has nothing to verify there, and the network
-    /// would reject the transaction after the round trip; the submit layer
-    /// refuses before sending.
+    /// Each layer of a fee bump needs its own. The signature of the outer one gives
+    /// no authority for the inner operations.
     #[error("{missing}; sign it before submitting")]
     EnvelopeUnsigned {
-        /// Which transaction lacks its signatures.
+        /// The transaction without a signature.
         missing: MissingSignatures,
     },
 
-    /// The RPC credential read from or written to the keyring breaks the
-    /// value rules: empty, longer than 1024 bytes, holding a control
-    /// character, or only dots for a path placement.
-    ///
-    /// `entry` names the keyring entry as `service/account`, public
-    /// metadata. No field holds any part of the value.
+    /// The RPC credential in the keyring, or the one to store, breaks a rule for
+    /// such values.
     #[error(
         "the RPC credential in keyring entry '{entry}' {reason}; store the provider's key, \
          at most 1024 bytes, without control characters and not `.` or `..` in a path, with \
@@ -3572,73 +2601,66 @@ pub enum NetworkError {
     RpcCredentialInvalid {
         /// The keyring entry as `service/account`.
         entry: String,
-        /// The rule the value breaks.
+        /// The broken rule, without the value.
         reason: crate::profile::schema::RpcCredentialDefect,
     },
 
-    /// An RPC client cannot carry the credential: the value breaks the value
-    /// rules, the placement breaks the name rules, or the endpoint URL
-    /// carries a username or password.
-    ///
-    /// No field holds any part of the value or the URL.
+    /// A client cannot send the RPC credential: the value, its placement or the
+    /// endpoint URL breaks a rule.
     #[error(
         "the RPC credential {reason}, so it cannot be sent; correct the stored value with \
          `{command}`, or the placement or the endpoint URL in the profile file",
         command = ENROLL_RPC_CREDENTIAL_COMMAND
     )]
     RpcCredentialUnusable {
-        /// The defect that prevents sending the credential.
+        /// The broken rule, without the value or the URL.
         reason: crate::profile::schema::RpcCredentialDefect,
     },
 
-    /// The RPC endpoint answered a request with HTTP 401
-    /// or 403, which no retry changes.
-    ///
-    /// `url` is authority-only (scheme://host\[:port\]).
+    /// The endpoint refused the credential. A retry does not help.
     #[error(
         "RPC endpoint '{url}' answered a request with HTTP {status}; \
          check the credential the profile configures for this endpoint"
     )]
     RpcCredentialRejected {
-        /// The RPC endpoint URL, redacted to authority-only form.
+        /// The endpoint without path and query.
         url: String,
-        /// The HTTP status of the answer, 401 or 403.
+        /// The HTTP status, 401 or 403.
         status: u16,
     },
 
-    /// An account read answers from a ledger below the readiness ledger of
-    /// the same endpoint, so the answer cannot describe the observed state.
+    /// The endpoint read the account at an older ledger than it reported before.
     ///
-    /// # Wire code
-    ///
-    /// `"account.ledger_regressed"`.
+    /// The answer could hold a sequence number or balance that no longer applies.
     #[error(
         "the account read answers from ledger {latest_ledger}, below the endpoint's readiness \
          ledger {readiness_ledger}"
     )]
     AccountLedgerRegressed {
-        /// The latest ledger of the account answer.
+        /// The ledger of the account answer.
         latest_ledger: u32,
-        /// The latest ledger of the readiness report.
+        /// The ledger that the endpoint reported when it was checked.
         readiness_ledger: u32,
     },
 }
 
-/// Safe classifications of an unavailable cross-check witness.
+/// Why the oracle could not confirm a value.
+///
+/// An `authority` is the host and port of the oracle without path and query.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum WitnessUnavailableReason {
-    /// The profile has no oracle.
+    /// The profile names no oracle.
     #[error(
         "cross-check unavailable: this action requires the oracle endpoint and the profile \
          sets no oracle_provider_url; set oracle_provider_url and [providers.oracle] in the \
          profile file"
     )]
     OracleNotConfigured,
-    /// The asset has no threshold.
+    /// No threshold says how much of the asset needs the oracle.
     ///
-    /// Protected profiles require a signed token threshold; standard profiles
-    /// may use the profile threshold table.
+    /// A protected profile takes the threshold only from its signed policy. Another
+    /// profile may take it from its file.
     #[error(
         "cross-check unavailable: no cross-check threshold applies to asset '{asset}'; for \
          a protected profile add \"{asset}\" = \"{}\" under cross_check_thresholds in the \
@@ -3647,87 +2669,85 @@ pub enum WitnessUnavailableReason {
         crate::cross_check::SMALLEST_TOKEN_THRESHOLD
     )]
     NoThresholdForAsset {
-        /// Canonical asset without a threshold.
+        /// The asset.
         asset: crate::asset_id::CanonicalAsset,
     },
-    /// The oracle client could not be built from `oracle_provider_url`.
+    /// The client cannot be built from `oracle_provider_url`.
     #[error(
         "cross-check unavailable: the client for oracle '{authority}' could not be built; \
          correct oracle_provider_url in the profile file"
     )]
     ClientConstruction {
-        /// Redacted oracle authority.
+        /// The oracle.
         authority: String,
     },
-    /// The oracle serves a network other than the profile's.
+    /// The oracle serves another network than the profile.
     #[error(
         "cross-check unavailable: oracle '{authority}' serves a network other than the \
          profile's; correct oracle_provider_url in the profile file"
     )]
     IdentityNetworkMismatch {
-        /// Redacted oracle authority.
+        /// The oracle.
         authority: String,
     },
-    /// The oracle did not establish its network identity.
+    /// The oracle did not report its network.
     #[error(
         "cross-check unavailable: oracle '{authority}' did not establish its network \
          identity; check that the endpoint is reachable, then retry"
     )]
     IdentityUnavailable {
-        /// Redacted oracle authority.
+        /// The oracle.
         authority: String,
     },
-    /// The oracle advertises a protocol version outside the supported range.
+    /// The oracle runs a protocol version that this release does not support.
     #[error(
         "cross-check unavailable: oracle '{authority}' runs an unsupported protocol \
          version; choose another oracle endpoint"
     )]
     IdentityProtocolUnsupported {
-        /// Redacted oracle authority.
+        /// The oracle.
         authority: String,
     },
-    /// An oracle request did not complete within the attempt budget.
+    /// The oracle did not answer in time.
     #[error(
         "cross-check unavailable: oracle '{authority}' did not answer within {seconds}s; \
          retry, or check the endpoint"
     )]
     DeadlineExhausted {
-        /// Redacted oracle authority.
+        /// The oracle.
         authority: String,
-        /// Attempt budget in seconds.
+        /// The time limit in seconds.
         seconds: u64,
     },
-    /// Every read attempt ended in a transport fault.
+    /// All read attempts failed in the connection.
     #[error(
         "cross-check unavailable: oracle '{authority}' could not be read after {attempts} \
          attempts; retry, or check the endpoint"
     )]
     Transport {
-        /// Redacted oracle authority.
+        /// The oracle.
         authority: String,
-        /// Completed read attempts.
+        /// The number of attempts.
         attempts: u32,
     },
-    /// The oracle answered with a body, an error object, or entries the wallet cannot use.
+    /// The wallet cannot use the answer.
     #[error(
         "cross-check unavailable: oracle '{authority}' returned an answer the wallet could \
          not use; choose another oracle endpoint"
     )]
     InvalidAnswer {
-        /// Redacted oracle authority.
+        /// The oracle.
         authority: String,
     },
-    /// The transaction the witness is bound to does not match the
-    /// observations it compares: its source, its sequence, its operation, its
-    /// memo, or a Soroban payment's authorization differs from what the action
-    /// read, or its economic value differs from the value the requirement rule
-    /// decides on.
+    /// The transaction differs from the values that the oracle confirmed.
+    ///
+    /// Without this check a confirmed value would say nothing about what is signed.
     #[error(
         "{diagnostic}; the wallet did not sign or send. Build the action again",
         diagnostic = envelope_mismatch(part)
     )]
     EnvelopeMismatch {
-        /// `source`, `sequence`, `operation`, `memo`, `value`, `envelope`, or
+        /// `source`, `sequence`, `operation`, `memo`, `value`, `envelope` or
         /// `authorization`.
         part: &'static str,
     },
@@ -3763,24 +2783,21 @@ fn witness_disagreement(
     )
 }
 
-/// The class of a network passphrase an endpoint reported: the testnet
-/// passphrase, the mainnet passphrase, or `<other network>`.
+/// The network that an endpoint reported, without a private passphrase.
 ///
-/// It keeps no other part of the reported value, so neither `Display` nor the
-/// derived `Debug` can render a private or server-chosen passphrase.
+/// The type cannot hold another text, so `Debug` cannot show one either.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ReportedPassphrase(&'static str);
 
 impl ReportedPassphrase {
-    /// The class of `passphrase`: the canonical testnet or mainnet constant,
-    /// or `<other network>` for any other value.
+    /// Reduces `passphrase` to the testnet or mainnet constant, or to
+    /// `<other network>`.
     #[must_use]
     pub fn from_reported(passphrase: &str) -> Self {
         Self(render_network_passphrase(passphrase))
     }
 
-    /// The class as text: one of the two canonical passphrases, or
-    /// `<other network>`.
+    /// The passphrase of testnet or mainnet, or `<other network>`.
     #[must_use]
     pub fn as_str(&self) -> &'static str {
         self.0
@@ -3793,14 +2810,8 @@ impl std::fmt::Display for ReportedPassphrase {
     }
 }
 
-/// Renders a network passphrase for inclusion in an error message.
-///
-/// The two canonical Stellar passphrases are public protocol constants and
-/// render verbatim, so an operator can read a mismatch directly. Any other
-/// value (a private network, a staging chain, an operator's own passphrase)
-/// renders as `<other network>`: the identity of a non-public network is not
-/// this crate's to disclose through an error surface that may be logged or
-/// forwarded to an agent.
+/// Shows a public passphrase and hides any other, whose network may be private.
+/// An error text can reach a log or an agent.
 fn render_network_passphrase(passphrase: &str) -> &'static str {
     if passphrase == crate::profile::caip2::TESTNET_PASSPHRASE {
         crate::profile::caip2::TESTNET_PASSPHRASE
@@ -3812,7 +2823,7 @@ fn render_network_passphrase(passphrase: &str) -> &'static str {
 }
 
 impl NetworkError {
-    /// Returns the stable wire-format subcode for this network error.
+    /// The stable wire code.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -3851,36 +2862,22 @@ impl NetworkError {
     }
 }
 
-/// The refusal detail every sign-only mainnet refusal carries.
+/// The detail of a refusal to sign for mainnet without a submission.
 ///
-/// The text embeds the code of [`NetworkError::MainnetWriteForbidden`], so a
-/// signing refusal correlates with the write refusals of the CLI, the MCP
-/// server, and the submit layer. The x402 payment refusal and the SEP-43 and
-/// SEP-53 tool refusals use this one constant.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::error::{MAINNET_SIGNING_REFUSAL_DETAIL, NetworkError};
-///
-/// assert!(MAINNET_SIGNING_REFUSAL_DETAIL.contains(NetworkError::MainnetWriteForbidden.code()));
-/// ```
+/// It contains the code of [`NetworkError::MainnetWriteForbidden`], so that a
+/// caller recognizes the same rule behind both refusals.
 pub const MAINNET_SIGNING_REFUSAL_DETAIL: &str =
     "signing is structurally refused on mainnet (network.mainnet_write_forbidden)";
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Auth errors
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// Why a keyring read found no usable entry.
+/// Why a keyring read gives no usable key. The text has the remedy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeyringMissingCause {
-    /// The store holds no entry at the configured coordinate.
+    /// The store has no such entry.
     MissingEntry,
-    /// The session has no platform credential store.
+    /// The session has no credential store of the platform.
     NoDefaultStore,
-    /// The entry exists and its value is not an S-strkey.
+    /// The entry holds no S-strkey.
     InvalidSecret,
 }
 
@@ -3902,49 +2899,28 @@ impl std::fmt::Display for KeyringMissingCause {
     }
 }
 
-/// Errors arising from keyring access or signing authentication.
+/// A keyring that cannot be used, or a signer that is not the expected one.
 ///
-/// # Secret-material policy
-///
-/// No field in any variant carries secret material or a keyring coordinate.
+/// No variant holds a seed. Public keys and profile names appear in the text.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum AuthError {
-    /// The keyring is locked and must be unlocked before use.
+    /// The unlock window of a wallet has ended, so it no longer signs.
     #[error("the keyring is locked; unlock it before proceeding")]
     KeyringLocked,
 
-    /// A credential store operation failed.
-    ///
-    /// The detail contains only fixed diagnostic labels and extracted numeric
-    /// codes. It must never contain credentials or upstream error formatting.
+    /// The credential store failed.
     #[error("keyring operation failed: {detail}")]
     KeyringPlatformError {
-        /// Safe operation, store, and cause diagnostic.
+        /// Fixed labels and numeric codes only. The error text of the store must not
+        /// enter, because it can hold a credential.
         detail: String,
     },
 
-    /// Windows Credential Manager refused access because the current process
-    /// has no interactive logon session.
+    /// The Windows Credential Manager refuses a session without interactive logon.
     ///
-    /// Maps from `keyring_core::Error::NoStorageAccess(_)` specifically when
-    /// the underlying `windows-native-keyring-store` backend reports Win32
-    /// `ERROR_NO_SUCH_LOGON_SESSION` (1312); the platform crate's `Display`
-    /// text for that case is `"Windows ERROR_NO_SUCH_LOGON_SESSION"`, the only
-    /// signal available across the crate boundary (the inner platform-error
-    /// type is not public). Other `NoStorageAccess` causes keep mapping to
-    /// [`AuthError::KeyringPlatformError`].
-    ///
-    /// Windows Credential Manager requires an interactive logon session:
-    /// non-interactive contexts (a Windows service, an SSH session, a
-    /// scheduled task) cannot access it, and the same operator credentials
-    /// unlock fine from an interactive desktop session. The condition affects
-    /// reads and writes alike, so keyring writes (`profile enroll-signer`,
-    /// `profile rotate-*`) classify through the same mapping as reads. The
-    /// message names the `STELLAR_AGENT_KEYRING_BACKEND=headless-dpapi`
-    /// escape hatch for deployments that cannot obtain an interactive
-    /// session. Carries no fields; no secret material crosses the variant
-    /// boundary.
+    /// A service, an SSH session and a scheduled task are such sessions. The
+    /// variant exists because the remedy differs from any other store failure.
     #[error(
         "Windows Credential Manager requires an interactive logon session; \
          this process is running in a non-interactive session (service, SSH, \
@@ -3955,138 +2931,89 @@ pub enum AuthError {
     )]
     KeyringInteractiveSessionRequired,
 
-    /// A keyring read found no usable entry.
-    ///
-    /// `cause` tells the conditions apart; the error holds no keyring
-    /// coordinate.
+    /// The keyring gives no usable key.
     #[error("{cause}")]
     KeyringNotFound {
-        /// Why the read found no usable entry.
+        /// The reason.
         cause: KeyringMissingCause,
     },
 
-    /// The headless keyring backend the environment selects cannot be set up
-    /// from its configuration.
-    ///
-    /// Covers an unrecognized `STELLAR_AGENT_KEYRING_BACKEND` value, a
-    /// missing or malformed `STELLAR_AGENT_HEADLESS_KEYRING_KEY`, a backend
-    /// the platform does not support, and an undeterminable state directory.
-    /// The operator fixes the environment; no keyring entry is involved.
-    ///
-    /// `detail` names the variable or condition at fault and never carries
-    /// the key value.
+    /// The environment selects a headless keyring that cannot be set up.
     #[error("headless keyring configuration is invalid: {detail}")]
     KeyringConfigInvalid {
-        /// The configuration fault, without secret material.
+        /// The variable or condition at fault, never the key.
         detail: String,
     },
 
-    /// The user refused the signing request on the hardware device.
+    /// The user refused to sign on the hardware device.
     #[error("the user refused the signing request on the hardware device")]
     HardwareUserRefused,
 
-    /// The protected profile has no valid enrolled signer pin.
+    /// The protected profile names no valid signer key.
     #[error("{}", if *reason == "malformed" {
         format!("profile `{profile}` has a malformed `mcp_signer_default.account`; correct the profile file, then run `{}`", enroll_signer_command(profile, ENROLL_SIGNER_OPTIONS))
     } else {
         format!("profile `{profile}` has no enrolled signer identity; run `{}` first", enroll_signer_command(profile, ENROLL_SIGNER_OPTIONS))
     })]
     EnrolledSignerUnpinned {
-        /// The selected profile name.
+        /// The profile.
         profile: String,
-        /// The invalid pin class: placeholder or malformed.
+        /// `placeholder` or `malformed`.
         reason: &'static str,
     },
 
-    /// The enrolled signer identity cannot serve as a protected signer: the
-    /// stored profile disagrees with the loaded one, or the identity record
-    /// is absent, unreadable, or names another key, role, profile, chain or owner.
+    /// The enrolled signer cannot sign for this protected profile.
     ///
-    /// `reason` is one of `disk_disagreement`, `missing`, `malformed`,
-    /// `unsupported_version`, `malformed_key`, `unsupported_role`,
-    /// `pin_mismatch`, `public_key_mismatch`, `fee_source_mismatch`,
-    /// `bound_elsewhere`, `unbound`, `owner_required`, `owner_mismatch`, or
-    /// `binding_signature_invalid`.
-    ///
-    /// For `public_key_mismatch` and `fee_source_mismatch`, `enrolled` carries
-    /// the profile's enrolled signer G-strkey so the refusal tells the operator
-    /// which address to pass as the source, and `source_flag`, when set, names
-    /// the flag that takes it. `--repair-identity` appears only
-    /// for missing or malformed record reasons, and `bind-signer` only for
-    /// unbound signer or rotated-owner reasons.
-    ///
-    /// # Wire code
-    ///
-    /// `"auth.enrolled_identity_unusable"`.
+    /// The profile changed on disk, or the identity record is missing, unreadable or
+    /// bound to something else. The text names a repair only where it can help.
     #[error(
         "{}",
         format_enrolled_identity_unusable(profile, reason, enrolled.as_deref(), *source_flag)
     )]
     EnrolledIdentityUnusable {
-        /// The selected profile name.
+        /// The profile.
         profile: String,
-        /// Which rule the identity breaks.
+        /// The broken rule as a stable label, such as `owner_mismatch`.
         reason: &'static str,
-        /// The enrolled signer G-strkey for source-mismatch reasons.
+        /// The G-strkey to pass as the source, when the source is wrong.
         enrolled: Option<String>,
-        /// The verb's source flag a source-mismatch refusal names, such as
-        /// `--source` or `--from`. `None` names no flag.
+        /// The flag that takes the source, if there is one.
         source_flag: Option<&'static str>,
     },
 
-    /// The resolved signer differs from the protected profile's enrolled key.
+    /// The key that would sign is not the enrolled key of the protected profile.
     #[error("signer `{derived}` is not the enrolled signer `{enrolled}` of profile `{profile}`")]
     EnrolledSignerMismatch {
-        /// The selected profile name.
+        /// The profile.
         profile: String,
         /// The enrolled public key.
         enrolled: String,
-        /// The resolved public key.
+        /// The public key of the resolved signer.
         derived: String,
     },
 
-    /// The signing key's derived public key does not match the identity the
-    /// command expects.
+    /// The signing key does not belong to the expected account.
     ///
-    /// `what` names that identity: a flag such as `--source`, `--sponsor`, or
-    /// `--expect-rule-signer`, or a description such as `the expected signing
-    /// account`, `the cached signing public key`, or `the keyring entry's
-    /// account`. `expected` holds a G-strkey, the caller's original hex public
-    /// key, or an expected input kind. `got` holds the public key derived from
-    /// the signing key (software) or fetched from the device (hardware).
-    /// When the lazy keyring construction rejects an invalid G-strkey,
-    /// `expected` holds `a G-strkey` and `got` holds `invalid public account`.
-    /// None carries secret material.
+    /// The check stops a signature by a key that the caller did not mean.
     #[error("signing key public key '{got}' does not match {what} '{expected}'")]
     SignerKeyMismatch {
-        /// The identity `expected` stands for, rendered in the message.
+        /// What names the expected key, such as `--source`.
         what: &'static str,
-        /// The caller-supplied, profile, or cached public identity, or expected kind.
+        /// The expected public key as it was given, or the expected form.
         expected: String,
-        /// The public key derived from or fetched via the signing key, or the
-        /// invalid public account sentinel.
+        /// The public key of the signer, or a fixed text for an invalid one.
         got: String,
     },
 
-    /// The signing key's kind cannot fulfil the requested signing primitive.
+    /// This kind of signer cannot make the requested signature.
     ///
-    /// Each signer primitive is bound to a specific signer kind:
-    /// `sign_tx_payload` and `sign_auth_digest` are ed25519-signer primitives;
-    /// `sign_webauthn_assertion` is a passkey-signer primitive. Asking a
-    /// software ed25519 signer to produce a WebAuthn assertion (or vice-versa)
-    /// is a category error caught at the trait-impl boundary.
-    ///
-    /// `signer_kind` is a `&'static str` operator-safe taxonomy label
-    /// (`"software"`, `"hardware"`, `"keyring"`, `"passkey"`); no secret material.
-    /// `requested_primitive` names the trait method the signer was asked to fulfil.
-    ///
-    /// Distinct from [`AuthError::SignerKeyMismatch`] (pubkey-derivation
-    /// mismatch: same kind, different pubkey).
+    /// An ed25519 signer makes no WebAuthn assertion, and a passkey signs no
+    /// transaction.
     #[error("signer kind '{signer_kind}' cannot fulfil '{requested_primitive}'")]
     SignerKindMismatch {
-        /// Operator-safe taxonomy label for the signer's kind.
+        /// The kind of the signer, such as `software`.
         signer_kind: &'static str,
-        /// The trait method the signer was asked to fulfil.
+        /// The signing method that was called.
         requested_primitive: &'static str,
     },
 }
@@ -4130,7 +3057,7 @@ fn format_enrolled_identity_unusable(
 }
 
 impl AuthError {
-    /// Returns the stable wire-format subcode for this auth error.
+    /// The stable wire code.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -4149,201 +3076,83 @@ impl AuthError {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// WalletState errors
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// Errors representing unexpected or invalid hardware-wallet or keyring state.
-///
-/// These differ from [`AuthError`] in that they describe a physical or
-/// environmental condition (device not found, device timeout, wrong app) rather
-/// than an authentication rejection.
-///
-/// # Secret-material policy
-///
-/// No field in any variant carries secret material.  `expected`/`got` fields
-/// in `HardwareWrongApp` hold application-name strings.  `detail` in
-/// `KeyringCorrupted` holds a non-secret diagnostic string.
+/// A hardware device, keyring value, unlock or clock in a state that stops the
+/// wallet.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum WalletStateError {
-    /// No hardware wallet device was found.
+    /// No hardware wallet is connected.
     #[error("no hardware wallet device was found; connect the device and try again")]
     HardwareNotFound,
 
-    /// The hardware wallet device timed out.
+    /// The hardware wallet did not answer in time.
     #[error("the hardware wallet device timed out; confirm the device is responsive")]
     HardwareTimeout,
 
-    /// The hardware wallet device has the wrong application open.
-    ///
-    /// `expected` holds the name of the application that should be open.
-    /// `got` holds the name (or identifier) of the application currently open.
+    /// Another application is open on the hardware wallet.
     #[error("hardware wallet has wrong app open (expected '{expected}', got '{got}')")]
     HardwareWrongApp {
-        /// The name of the application that should be open on the device.
+        /// The application to open.
         expected: String,
-        /// The name or identifier of the application currently open.
+        /// The application that is open.
         got: String,
     },
 
-    /// The hardware wallet has blind signing disabled in the Stellar app
-    /// settings.
+    /// The Stellar application on the Ledger does not permit blind signing.
     ///
-    /// Blind signing must be enabled in the Stellar Ledger app before signing
-    /// a transaction hash (hash-signing mode). The user must open the Stellar
-    /// app settings on the device, enable "Allow blind signing", and retry.
-    ///
-    /// Maps `stellar_ledger::Error::BlindSigningModeNotEnabled` to a distinct,
-    /// actionable taxonomy entry rather than collapsing it into `HardwareWrongApp`.
-    /// The user-facing message differs: wrong-app tells the user to switch apps;
-    /// blind-signing-disabled tells them to change a setting within the correct app.
-    ///
-    /// # Wire code
-    ///
-    /// `"wallet_state.hardware_blind_signing_disabled"`
+    /// A signature over a transaction hash needs it. The user must change a setting,
+    /// not the application.
     #[error(
         "blind signing is disabled on the Ledger Stellar app; \
         enable it in the app settings and retry"
     )]
     HardwareBlindSigningDisabled,
 
-    /// The keyring store is corrupted and cannot be read.
-    ///
-    /// `detail` holds a non-secret diagnostic string describing the nature of
-    /// the corruption (e.g. `"invalid CBOR encoding"`, `"checksum mismatch"`).
+    /// A value in the keyring cannot be decoded.
     #[error("keyring store is corrupted and cannot be read: {detail}")]
     KeyringCorrupted {
-        /// A non-secret diagnostic string describing the nature of the corruption.
+        /// Which value, without its content.
         detail: String,
     },
 
-    /// The browser-handoff WebAuthn bridge is unavailable.
-    ///
-    /// Returned when the wallet cannot dispatch a WebAuthn ceremony to the
-    /// operator's browser via the approval spine. Typical causes:
-    /// - The local approval HTTP listener is not running.
-    /// - The configured browser command failed to launch.
-    ///
-    /// # Wire code
-    ///
-    /// `"wallet_state.platform_authenticator_unavailable"`
-    ///
-    /// # Stability
-    ///
-    /// The variant name is retained for semver stability. The "platform
-    /// authenticator" wording in the wire code refers to the WebAuthn ceremony
-    /// as a whole, regardless of which surface (in-process FFI vs. browser
-    /// handoff) drives it.
+    /// The browser cannot be used for a WebAuthn request.
     #[error("WebAuthn browser-handoff bridge is not available on this system")]
     PlatformAuthenticatorUnavailable,
 
-    /// An unexpected internal error occurred in the WebAuthn browser-handoff
-    /// bridge.
-    ///
-    /// `reason` is an operator-safe diagnostic string (no credential bytes,
-    /// no signature bytes, no secret material).
-    ///
-    /// # Wire code
-    ///
-    /// `"wallet_state.platform_authenticator_error"`
-    ///
-    /// # Stability
-    ///
-    /// Variant name retained for semver stability. The "platform authenticator"
-    /// wording refers to the WebAuthn ceremony as a whole, regardless of the
-    /// underlying transport.
+    /// The browser handoff of a WebAuthn request failed.
     #[error("WebAuthn browser-handoff bridge error: {reason}")]
     PlatformAuthenticatorError {
-        /// Operator-safe diagnostic string. Must not contain raw cryptographic
-        /// material.
+        /// The cause, without credential or signature bytes.
         reason: String,
     },
 
-    /// The requested passkey credential was not found in the authenticator's
-    /// secure storage.
-    ///
-    /// Returned when the platform authenticator cannot locate a credential
-    /// matching any entry in the `allow_credentials` list. The wallet's
-    /// `PasskeyCredentialRecord` store may be out of sync with the platform
-    /// authenticator (e.g. the credential was deleted from the Secure Enclave
-    /// after the wallet record was written).
-    ///
-    /// # Wire code
-    ///
-    /// `"wallet_state.passkey_credential_not_found"`
+    /// The authenticator does not have the requested passkey.
     #[error(
         "passkey credential not found on the platform authenticator; re-register the credential"
     )]
     PasskeyCredentialNotFound,
 
-    /// The wallet unlock ceremony failed before a signing window could be
-    /// opened.
+    /// A wallet cannot be unlocked for signing.
     ///
-    /// Raised when [`crate::wallet::Wallet::unlock`] rejects the request, for
-    /// example a profile `unlock_ttl_seconds` outside the permitted
-    /// `(0, MAX_TTL_SECONDS]` range (refused, never clamped), or an mlock
-    /// refusal under `MlockRequired::True`. This is wallet-lifecycle state,
-    /// distinct from an authentication rejection ([`AuthError`]) and from a
-    /// missing keyring coordinate ([`AuthError::KeyringNotFound`]).
-    ///
-    /// `detail` carries the [`crate::wallet::WalletLifecycleError`] `Display`
-    /// text. The `Display`-text-in-`detail` shape is chosen over a `#[source]`
-    /// field for wire-envelope uniformity with the sibling
-    /// [`WalletStateError::KeyringCorrupted`] and
-    /// [`WalletStateError::PlatformAuthenticatorError`] variants, all of which
-    /// carry an operator-safe diagnostic string. `WalletLifecycleError`
-    /// guarantees that no variant surfaces secret material (see its module
-    /// documentation), so forwarding its `Display` text carries no seed bytes.
-    ///
-    /// # Wire code
-    ///
-    /// `"wallet_state.unlock_failed"`.
+    /// The time limit of the profile is out of range, or the memory for the seed
+    /// cannot be locked although that is required.
     #[error("wallet unlock failed: {detail}")]
     UnlockFailed {
-        /// Operator-safe diagnostic string from `WalletLifecycleError`. Carries
-        /// no secret material.
+        /// The text of the [`WalletLifecycleError`](crate::wallet::WalletLifecycleError),
+        /// which holds no seed.
         detail: String,
     },
 
-    /// The system clock cannot supply a Unix timestamp in milliseconds.
-    ///
-    /// Raised by the clock the protected authorization store, the signing
-    /// points, and the submit gate share. The wire code is the one every
-    /// command reports for a clock it cannot read.
-    ///
-    /// # Wire code
-    ///
-    /// `"wallet.clock_error"`.
+    /// The system clock gives no usable time.
     #[error("system clock error: {detail}")]
     ClockError {
-        /// Operator-safe diagnostic string. Carries no secret material.
+        /// The cause.
         detail: String,
     },
 }
 
 impl WalletStateError {
-    /// The `wallet.clock_error` refusal for a clock read that failed with a
-    /// [`crate::wallet::WalletLifecycleError`], carrying the lifecycle error's
-    /// text. The lifecycle error carries no secret material.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::error::WalletStateError;
-    /// use stellar_agent_core::wallet::WalletLifecycleError;
-    ///
-    /// let lifecycle = WalletLifecycleError::ClockError {
-    ///     detail: "system clock is before UNIX_EPOCH".to_owned(),
-    ///     source: None,
-    /// };
-    /// let error = WalletStateError::clock_error(&lifecycle);
-    /// assert_eq!(error.code(), "wallet.clock_error");
-    /// assert_eq!(
-    ///     error.to_string(),
-    ///     "system clock error: wallet clock error: system clock is before UNIX_EPOCH"
-    /// );
-    /// ```
+    /// The error for a clock read that failed in the wallet module.
     #[must_use]
     pub fn clock_error(error: &crate::wallet::WalletLifecycleError) -> Self {
         Self::ClockError {
@@ -4351,7 +3160,7 @@ impl WalletStateError {
         }
     }
 
-    /// Returns the stable wire-format subcode for this wallet-state error.
+    /// The stable wire code.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -4371,34 +3180,20 @@ impl WalletStateError {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Protocol errors
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// Errors arising from XDR encoding/decoding or Soroban protocol violations.
-///
-/// # Secret-material policy
-///
-/// No field in any variant carries secret material.  `detail` fields hold
-/// non-secret diagnostic strings (XDR error descriptions, field names).
+/// Data that breaks the format of the protocol.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ProtocolError {
-    /// XDR codec operation (encode or decode) failed, constructed directly
-    /// with a free-form diagnostic string.
-    ///
-    /// `detail` holds a non-secret diagnostic string describing which XDR
-    /// type or field failed to encode / decode (e.g. `"TransactionEnvelope:
-    /// unexpected discriminant 42"`).
+    /// An XDR value cannot be encoded or decoded.
     #[error("XDR codec operation failed: {detail}")]
     XdrCodecFailed {
-        /// A non-secret diagnostic string describing the XDR codec failure.
+        /// Which value failed and why, without secrets.
         detail: String,
     },
 }
 
 impl ProtocolError {
-    /// Returns the stable wire-format subcode for this protocol error.
+    /// The stable wire code.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -4407,98 +3202,71 @@ impl ProtocolError {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Ledger errors
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// Errors representing on-chain ledger-state pre-condition failures.
+/// The ledger refused an operation.
 ///
-/// These are typically surfaced after a preflight or simulation step confirms
-/// that the ledger state does not allow the requested operation.
-///
-/// # Secret-material policy
-///
-/// No field carries secret material.  `asset` fields hold asset codes or
-/// descriptors.  `account`/`destination` fields hold public account IDs
-/// (`G…`/`C…`).  `have`/`need` fields hold amount strings.  `op` and
-/// `result_code` fields hold operation names and ledger result-code strings.
-/// Full account IDs are included in `Display` output for operator
-/// auditability; apply log-layer redaction before emitting to structured logs.
+/// The result of the ledger does not name all values. A field then holds a
+/// placeholder such as `unknown`. Redact account IDs before logging.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum LedgerError {
-    /// The source account does not have sufficient balance to cover the
-    /// operation plus the base reserve.
+    /// The source account has too little of the asset.
     ///
-    /// `asset` holds the asset code (e.g. `"XLM"`, `"USDC:GA…"`).
-    /// `have` holds the available and `need` the required balance, each as a
-    /// decimal amount in the unit of the asset. A ledger result names no
-    /// amount and uses [`Self::PaymentUnderfunded`].
+    /// A result of the network names no amount and gives
+    /// [`Self::PaymentUnderfunded`].
     #[error("insufficient balance: have {have} {asset}, need {need} {asset}")]
     InsufficientBalance {
-        /// The asset code or descriptor for the asset with insufficient balance.
+        /// The asset.
         asset: String,
-        /// The available balance as a string.
+        /// The available amount.
         have: String,
-        /// The required balance as a string.
+        /// The needed amount.
         need: String,
     },
 
-    /// The network refused a sent payment because the source account does not
-    /// hold enough of the asset. The result names neither the amounts nor the
-    /// asset.
+    /// The network refused a sent payment, because the source account holds too
+    /// little of the asset.
     ///
-    /// Shares the code of [`Self::InsufficientBalance`].
+    /// The result of the network names neither the amounts nor the asset. The code
+    /// is that of [`Self::InsufficientBalance`].
     #[error(
         "insufficient balance of {}",
         asset.as_deref().unwrap_or("the payment's asset")
     )]
     PaymentUnderfunded {
-        /// The asset of the wallet's own payment, `"XLM"` or `"CODE:Gissuer"`;
-        /// `None` when the failed operation is not known.
+        /// The asset of the wallet's own payment, `XLM` or `CODE:Gissuer`. `None`
+        /// when the asset cannot be identified.
         asset: Option<String>,
     },
 
-    /// The destination account address is invalid for the requested operation
-    /// (e.g. does not exist on-chain when required).
-    ///
-    /// `destination` holds the public account ID (`G…`/`C…`) that was
-    /// invalid.  Full ID shown for operator auditability; apply log-layer
-    /// redaction before emitting to structured logs.
+    /// The destination cannot take part in the operation, for example because the
+    /// account does not exist.
     #[error("destination '{destination}' is not a valid destination for this operation")]
     DestinationInvalid {
-        /// The public account ID (`G…`/`C…`) that was invalid as a destination.
+        /// The destination.
         destination: String,
     },
 
-    /// A required trustline is missing on an account.
-    ///
-    /// `asset` holds the asset code or descriptor.  `account` holds the
-    /// public account ID (`G…`/`C…`) that is missing the trustline.
+    /// An account has no trustline for the asset.
     #[error("account '{account}' is missing a trustline for asset '{asset}'")]
     TrustlineMissing {
-        /// The asset code or descriptor for which the trustline is missing.
+        /// The asset.
         asset: String,
-        /// The public account ID (`G…`/`C…`) that is missing the trustline.
+        /// The account.
         account: String,
     },
 
-    /// A Stellar operation failed with a ledger-level result code.
-    ///
-    /// `op` holds the operation type name (e.g. `"Payment"`,
-    /// `"ChangeTrust"`).  `result_code` holds the ledger result-code string
-    /// (e.g. `"op_no_trust"`, `"op_underfunded"`).
+    /// An operation failed with a result that has no variant of its own.
     #[error("operation '{op}' failed with result code '{result_code}'")]
     OpFailed {
-        /// The operation type name.
+        /// The type of the operation.
         op: String,
-        /// The ledger result-code string.
+        /// The name of the result, such as `NoTrust` or `op_bad_auth`.
         result_code: String,
     },
 }
 
 impl LedgerError {
-    /// Returns the stable wire-format subcode for this ledger error.
+    /// The stable wire code.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -4512,15 +3280,7 @@ impl LedgerError {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Submission-error helpers
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// Redacts a transaction hash to first-8-last-8 for use in `Display` impls
-/// and error messages.
-///
-/// Returns the full hash unchanged when it is 16 characters or shorter (only
-/// for very short test values; real hashes are 64 hex characters).
+/// Shortens a transaction hash to its first and last eight characters.
 fn redact_tx_hash_display(hash: &str) -> String {
     if hash.len() > 16 {
         crate::hex::redact_hex_first8_last8(hash)
@@ -4529,57 +3289,22 @@ fn redact_tx_hash_display(hash: &str) -> String {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Submission errors
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// The reason a Soroban auth-entry fingerprint check failed.
+/// How the authorization entries of an envelope differ from the signed ones.
 ///
-/// Closed-set enum: the type is structurally incapable of carrying auth-entry
-/// bytes, signature bytes, or account strkeys.  Every label is a public
-/// diagnostic string with no secret content; the no-secret guarantee is
-/// structural, not reviewer-trust.
-///
-/// Used by [`SubmissionError::AuthMismatch`] (network-crate / external-submit
-/// paths) and `SaError::AuthMismatch` (smart-account submit path).
+/// The type holds no data, so an error cannot leak an entry or a signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AuthMismatchReason {
-    /// The envelope carries a `OperationBody::InvokeHostFunction` with a
-    /// different number of auth entries than the expected fingerprint.
-    ///
-    /// Produced when `actual_count != expected_count` in
-    /// `verify_auth_entries_unchanged`; covers both "entry was added" and
-    /// "entry was removed" cases (the ordered-compare model collapses both
-    /// to this single count-mismatch discriminant rather than requiring a
-    /// diff algorithm).
+    /// An entry was added or removed.
     EntryCountMismatch,
-    /// The entry count matches but at least one entry's XDR digest differs
-    /// from the expected fingerprint (covers: nonce change, invocation swap,
-    /// signature substitution, credential-address swap, reorder).
+    /// The number of entries is equal, and an entry changed or moved.
     EntryMutated,
-    /// The envelope is not a single-operation `InvokeHostFunction` transaction.
-    ///
-    /// Auth-entry verification requires a single-op [`InvokeHostFunction`] (CAP-46 already restricts
-    /// Soroban transactions to at most one `InvokeHostFunction`; this variant
-    /// fires for multi-op envelopes, `TxFeeBump` envelopes, or envelopes whose
-    /// sole operation is not `InvokeHostFunction`).
-    ///
-    /// [`InvokeHostFunction`]: stellar_xdr::OperationBody::InvokeHostFunction
+    /// The envelope is not a transaction with exactly one `InvokeHostFunction`
+    /// operation. A fee bump also counts as another shape.
     NotSingleInvokeHostFunction,
 }
 
 impl AuthMismatchReason {
-    /// Returns the stable public label for this reason.
-    ///
-    /// The label is a fixed, secret-free string suitable for use in wire codes,
-    /// audit-log fields, and operator-facing diagnostics.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_core::error::AuthMismatchReason;
-    /// assert_eq!(AuthMismatchReason::EntryMutated.label(), "entry_mutated");
-    /// ```
+    /// The stable label for codes, audit rows and messages.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -4596,259 +3321,126 @@ impl std::fmt::Display for AuthMismatchReason {
     }
 }
 
-/// Errors arising from transaction submission to the Stellar network.
+/// A submission that the wallet refused, that failed, or whose outcome is
+/// unknown.
 ///
-/// # Secret-material policy
-///
-/// No field carries secret material.  `hash` fields hold transaction hash
-/// strings (public identifiers).  `detail` fields hold non-secret diagnostic
-/// strings.
+/// A hash field holds the full hash, and the text shows a shortened one. Redact
+/// the field before logging.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SubmissionError {
-    /// The transaction's sequence number is no longer current; the account's
-    /// ledger sequence has advanced since the transaction was built.
+    /// The sequence number of the transaction does not fit the account.
     #[error(
         "the transaction sequence number is stale; rebuild the transaction with the current sequence"
     )]
     SequenceNumberStale,
 
-    /// The transaction envelope is malformed and was rejected by the network.
-    ///
-    /// `detail` holds a non-secret diagnostic string (e.g. `"invalid
-    /// source account"`, `"fee exceeds u32::MAX"`).
+    /// The endpoint refused the transaction at the send.
     #[error("the transaction is malformed: {detail}")]
     TxMalformed {
-        /// A non-secret diagnostic string describing why the transaction is malformed.
+        /// The text of the endpoint, scrubbed of its URL and credential.
         detail: String,
     },
 
-    /// The transaction was already submitted (duplicate hash).
+    /// The wallet already recorded this transaction, or another one that uses the
+    /// same sequence number or approval.
     ///
-    /// `hash` holds the transaction hash as a hex string. Display output
-    /// redacts to first-8-last-8; the field itself stores the full hash for
-    /// callers that need it.
+    /// A second send could pay twice.
     #[error(
         "transaction '{redacted}' was already submitted",
         redacted = redact_tx_hash_display(hash)
     )]
     TxAlreadySubmitted {
-        /// The hex-encoded transaction hash (public identifier). The variant's Display
-        /// impl redacts this to first-8-last-8 automatically; callers reading the field
-        /// directly must apply redaction before logging.
+        /// The hash of the recorded transaction.
         hash: String,
     },
 
-    /// The submission ended without a confirmed outcome.
+    /// The outcome of the submission is unknown.
     ///
-    /// The submit path returns it when the confirmation deadline passes, when
-    /// the endpoint reports an unexpected transaction status, when a
-    /// confirmation poll fails after the send, and when the send itself fails
-    /// without a definitive refusal, an HTTP 401 or 403 answer included. A
-    /// protected submission also returns it for a refusal or a failure that no
-    /// independent endpoint confirms.
-    ///
-    /// In every case the signed bytes may have reached the network and the
-    /// transaction may still apply. The message therefore names the recovery:
-    /// settle the transaction by its hash, and never resubmit.
-    ///
-    /// `tx_hash` holds the hex-encoded transaction hash (public identifier).
-    /// Display output redacts to first-8-last-8.
-    /// `seconds` holds the submission timeout in seconds.
+    /// The signed transaction may have reached the network and may still apply.
+    /// Settle it by its hash. A new submission could pay twice.
     #[error(
         "transaction '{redacted}' was not confirmed within {seconds}s; its outcome is unknown: \
          settle it by its transaction hash and do not resubmit",
         redacted = redact_tx_hash_display(tx_hash)
     )]
     TxTimeout {
-        /// The hex-encoded transaction hash (public identifier). The variant's Display
-        /// impl redacts this to first-8-last-8 automatically; callers reading the field
-        /// directly must apply redaction before logging.
+        /// The hash of the transaction.
         tx_hash: String,
-        /// The submission timeout in seconds.
+        /// The time limit of the submission in seconds.
         seconds: u64,
     },
 
-    /// The fee-bump transaction was accepted by the network, but the inner
-    /// transaction was rejected.
-    ///
-    /// Returned when `TransactionResultResult::TxFeeBumpInnerFailed` is
-    /// observed in the on-chain result.  The fee-payer's fee was consumed;
-    /// the inner transaction did not apply.
-    ///
-    /// # Field semantics
-    ///
-    /// - `inner_result_code`: the public enum NAME of the
-    ///   `InnerTransactionResultResult` variant (e.g. `"TxBadSeq"`,
-    ///   `"TxBadAuth"`).  This is the variant discriminant label only; no
-    ///   secret operation-result fields are included.
-    /// - `inner_tx_hash_redacted`: the inner transaction hash rendered
-    ///   first-8-last-8 for operator diagnostics.
-    ///
-    /// # Wire code
-    ///
-    /// `submission.feebump_inner_rejected`
-    ///
-    /// # Secret-material policy
-    ///
-    /// Neither field carries secret material.  `inner_result_code` is a
-    /// public enum name.  `inner_tx_hash_redacted` is a pre-redacted
-    /// public transaction identifier (first-8-last-8).
-    ///
-    /// Fail-closed typed error surface for fee-bump result checking.
+    /// The inner transaction of a fee bump failed. The fee is spent.
     #[error(
         "fee-bump inner transaction rejected (code={inner_result_code}, inner_hash={inner_tx_hash_redacted})"
     )]
     FeeBumpInnerRejected {
-        /// The `InnerTransactionResultResult` variant name (e.g. `"TxBadSeq"`).
-        ///
-        /// This is a public enum discriminant label only; no secret operation
-        /// results or account data are included.
+        /// The name of the inner result, such as `TxBadSeq`.
         inner_result_code: String,
-        /// The inner transaction hash redacted to first-8-last-8.
-        ///
-        /// The pre-redacted form is suitable for direct operator-facing output
-        /// without additional redaction at the caller.
+        /// The hash of the inner transaction, already shortened.
         inner_tx_hash_redacted: String,
     },
 
-    /// A Soroban auth-entry fingerprint check failed before submission.
+    /// The authorization entries changed between signing and submission.
     ///
-    /// Produced by `stellar_agent_network::simulation_audit::verify_auth_entries_unchanged`
-    /// when the set of `SorobanAuthorizationEntry` items in the about-to-be-submitted
-    /// envelope differs from the set captured at sign time.
-    ///
-    /// # Field semantics
-    ///
-    /// `reason` is an [`AuthMismatchReason`] closed-set enum, structurally
-    /// incapable of carrying auth-entry bytes or signatures.  The only
-    /// information surfaced is the diagnostic class of the mismatch.
-    ///
-    /// # Wire code
-    ///
-    /// `submission.auth_mismatch`
-    ///
-    /// # Secret-material policy
-    ///
-    /// This variant carries NO secret material.  `reason` is a public enum
-    /// discriminant with a fixed label string (see [`AuthMismatchReason::label`]).
-    /// No entry bytes, no signature bytes, no strkeys are included.
-    ///
+    /// The transaction would then carry an authorization that nobody checked.
     #[error("auth-entry fingerprint mismatch before submission: reason={reason}")]
     AuthMismatch {
-        /// The closed-set reason for the mismatch.
-        ///
-        /// Carries no secret material; see [`AuthMismatchReason`] type docs.
+        /// How the entries differ.
         reason: AuthMismatchReason,
     },
 
-    /// A durable submission receipt for the same envelope records the
-    /// attempt as `Failed`, and the idempotent submit helper returns that
-    /// recorded outcome without sending.
+    /// An earlier attempt with the same envelope is recorded as failed. Nothing was
+    /// sent now.
     ///
-    /// The receipt status alone does not establish that the envelope was
-    /// transmitted: a `Failed` receipt records a `FAILED` answer of
-    /// `getTransaction`, a checked recovery decision, or an attempt that was
-    /// never sent. The outcome is non-retryable and is categorized under
-    /// [`ErrorCategory::Submission`] (never [`ErrorCategory::Network`]), so a
-    /// cached replay is not mistaken for a transient connectivity failure.
-    ///
-    /// # Field semantics
-    ///
-    /// `code` carries the wire code the receipt recorded (for example
-    /// `ledger.insufficient_balance` or `submission.not_transmitted`),
-    /// preserved for diagnostics. It is a non-secret stable error code.
+    /// The record does not prove that the envelope reached the network: an attempt
+    /// that was never sent is recorded as failed too. A retry gives the same answer.
     #[error("transaction recorded as failed (code={code})")]
     OnChainFailed {
-        /// The wire error code the `Failed` receipt recorded.
+        /// The code that the record holds.
         code: String,
     },
 
-    /// The durable record of the submission could not be written, so the
-    /// transaction was not sent.
+    /// The record of a submission cannot be written or read, so this call sends
+    /// nothing.
     ///
-    /// The submission layer records every signed transaction as "submitted,
-    /// outcome unknown" before `sendTransaction` is called. When that record
-    /// cannot be written the send is refused: an unrecorded submission is one
-    /// the wallet cannot reconcile, cap, or audit afterwards.
-    ///
-    /// # Field semantics
-    ///
-    /// `detail` is a non-secret diagnostic naming which record failed (for
-    /// example `"receipt store"` or `"window reservation"`) and why.
-    ///
-    /// # Wire code
-    ///
-    /// `submission.record_unavailable`
+    /// The record comes before the send. Without it the wallet could not settle the
+    /// transaction, count it against a limit or audit it.
     #[error("the submission could not be durably recorded, so nothing was sent: {detail}")]
     RecordUnavailable {
-        /// A non-secret diagnostic naming the record that could not be written.
+        /// Which record failed and why, without secrets.
         detail: String,
     },
 
-    /// The submission receipt store could not be read, so the wallet cannot
-    /// show that an approval nonce is unspent and sends nothing.
-    ///
-    /// This check writes no record; it refuses before any signing.
-    ///
-    /// # Field semantics
-    ///
-    /// `detail` is a non-secret diagnostic of the read failure.
-    ///
-    /// # Wire code
-    ///
-    /// `submission.record_unavailable`
+    /// The receipts cannot be read, so the wallet cannot tell whether an approval
+    /// was already used. Nothing is signed or sent.
     #[error("the submission receipt store could not be read, so nothing was sent: {detail}")]
     ReceiptStoreUnreadable {
-        /// A non-secret diagnostic of the read failure.
+        /// The failure, without secrets.
         detail: String,
     },
 
-    /// A settlement audit delivery named a decision identifier that the
-    /// verified spending-window state does not hold.
+    /// The spending window does not hold the decision that a settlement names.
     ///
-    /// Only an authenticated accounting decision authorizes a settlement
-    /// audit event. Receipt contents and copied identifiers establish none, so
-    /// delivery refuses before any audit append. The message carries no
-    /// rejected value.
-    ///
-    /// # Wire code
-    ///
-    /// `submission.settlement_unverifiable`
+    /// Only that decision permits the audit row of a settlement. A receipt or a
+    /// copied identifier does not prove one.
     #[error("Authenticated settlement evidence is unavailable.")]
     SettlementUnverifiable,
 
-    /// The hash the endpoint returned for the accepted transaction differs
-    /// from the hash computed locally from the envelope.
+    /// The endpoint reported another hash than the wallet computed.
     ///
-    /// The wallet computes `SHA-256(network_id ‖ tagged transaction)` from the
-    /// decoded envelope before the send and uses it for polling, recording and
-    /// reconciliation. A different hash from the endpoint means the endpoint
-    /// is not describing the transaction that was sent; the receipt stays
-    /// keyed on the local hash and stays pending.
-    ///
-    /// # Field semantics
-    ///
-    /// Both fields hold hex transaction hashes (public identifiers). Display
-    /// output redacts both to first-8-last-8; the fields hold the full values
-    /// for callers that surface them as structured data.
-    ///
-    /// # Wire code
-    ///
-    /// `submission.hash_mismatch`
+    /// The endpoint then describes another transaction. The record keeps the hash
+    /// of the wallet and stays open.
     #[error(
         "the endpoint reported transaction hash '{server_redacted}' for a transaction whose local hash is '{local_redacted}'",
         local_redacted = redact_tx_hash_display(local),
         server_redacted = redact_tx_hash_display(server)
     )]
     HashMismatch {
-        /// The hex-encoded transaction hash computed locally from the envelope.
-        /// The variant's Display impl redacts this to first-8-last-8; callers
-        /// reading the field directly must apply redaction before logging.
+        /// The hash that the wallet computed from the envelope.
         local: String,
-        /// The hex-encoded transaction hash the endpoint returned. The
-        /// variant's Display impl redacts this to first-8-last-8; callers
-        /// reading the field directly must apply redaction before logging.
+        /// The hash that the endpoint reported.
         server: String,
     },
 
@@ -4870,71 +3462,42 @@ pub enum SubmissionError {
         field: &'static str,
     },
 
-    /// The spending window cannot hold another operation record, or an
-    /// attempt's envelope exceeds its allowance.
-    ///
-    /// `detail` names the exceeded limit: `envelope_size`, `file_size`,
-    /// `intent_size`, `record_size` or `waiting_operations`.
-    ///
-    /// # Wire code
-    ///
-    /// `"operation.capacity"`.
+    /// The spending window has no room for the operation. Nothing is recorded.
     #[error(
         "the operation exceeds the spending window's capacity ({detail}); nothing was recorded"
     )]
     OperationCapacity {
-        /// The fixed name of the exceeded limit.
+        /// The limit: `envelope_size`, `file_size`, `intent_size`, `record_size` or
+        /// `waiting_operations`.
         detail: &'static str,
     },
 
-    /// The operation already has an attempt in progress.
-    ///
-    /// # Wire code
-    ///
-    /// `"operation.attempt_open"`.
+    /// An attempt of the operation has no outcome yet.
     #[error("the operation already has an attempt in progress; wait for its outcome")]
     OperationAttemptOpen,
 
-    /// The operation has used every attempt it may make.
-    ///
-    /// # Wire code
-    ///
-    /// `"operation.attempt_limit"`.
+    /// The operation has used all its attempts.
     #[error("the operation has used all of its attempts; start a new operation")]
     OperationAttemptLimit,
 
-    /// The recovery evidence of an unknown outcome does not decide it yet.
-    ///
-    /// `detail` is the fixed diagnostic class, such as `missing_field`.
-    ///
-    /// # Wire code
-    ///
-    /// `"recovery.evidence_pending"`.
+    /// The evidence does not yet decide an unknown outcome.
     #[error("the outcome stays unknown: the recovery evidence is pending ({detail})")]
     RecoveryEvidencePending {
-        /// The fixed diagnostic class.
+        /// What is missing, as a stable label.
         detail: &'static str,
     },
 
-    /// The two recovery endpoints give differing or invalid deciding answers.
-    ///
-    /// `detail` is the fixed diagnostic class, such as `status_result_mismatch`.
-    ///
-    /// # Wire code
-    ///
-    /// `"recovery.endpoint_disagreement"`.
+    /// The two recovery endpoints contradict each other, so the outcome stays
+    /// unknown.
     #[error("the outcome stays unknown: the recovery endpoints disagree ({detail})")]
     RecoveryEndpointDisagreement {
-        /// The fixed diagnostic class.
+        /// How they differ, as a stable label.
         detail: &'static str,
     },
 
-    /// A successor attempt lacks the committed non-inclusion proof or the
-    /// projection of its predecessor's decision.
+    /// The last attempt is not proven to be absent from the ledger.
     ///
-    /// # Wire code
-    ///
-    /// `"recovery.retry_refused"`.
+    /// Until the proof is recorded, a second attempt could pay twice.
     #[error(
         "the operation may not retry: its last attempt has no committed and projected \
          non-inclusion proof"
@@ -4943,7 +3506,7 @@ pub enum SubmissionError {
 }
 
 impl SubmissionError {
-    /// Returns the stable wire-format subcode for this submission error.
+    /// The stable wire code.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -4961,12 +3524,9 @@ impl SubmissionError {
             Self::HashMismatch { .. } => "submission.hash_mismatch",
             Self::IntentRecordUnavailable { .. } => "submission.intent_record_unavailable",
             Self::IntentBindingMismatch { .. } => "submission.intent_binding_mismatch",
-            // Operation taxonomy codes on submission-class variants: the code
-            // names the operation store that refuses the attempt.
             Self::OperationCapacity { .. } => "operation.capacity",
             Self::OperationAttemptOpen => "operation.attempt_open",
             Self::OperationAttemptLimit => "operation.attempt_limit",
-            // Recovery taxonomy codes name the two-endpoint outcome recovery.
             Self::RecoveryEvidencePending { .. } => "recovery.evidence_pending",
             Self::RecoveryEndpointDisagreement { .. } => "recovery.endpoint_disagreement",
             Self::RecoveryRetryRefused => "recovery.retry_refused",
@@ -4974,60 +3534,38 @@ impl SubmissionError {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Internal errors
-// ──────────────────────────────────────────────────────────────────────────────
-
-/// Errors representing internal invariant violations.
+/// A state that the code does not expect.
 ///
-/// If a caller encounters one of these, it indicates a bug in this library.
-/// Please file an issue with the full error message.
-///
-/// # Secret-material policy
-///
-/// `detail` fields hold non-secret diagnostic strings.  Callers must not
-/// construct these variants with secret material in the detail string.
+/// It is often a bug. Some producers also use it for a condition that the
+/// operator can correct, so read `detail`. Never put a secret there.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum InternalError {
-    /// An internal invariant was violated.
-    ///
-    /// `detail` holds a non-secret description of the violated invariant.
-    /// If you see this, it is a bug.
+    /// A rule of the code itself is broken.
     #[error("internal invariant violated: {detail}")]
     InvariantViolated {
-        /// A non-secret description of the violated invariant.
+        /// The broken rule.
         detail: String,
     },
 
-    /// The system reached a state that should be unreachable by design.
-    ///
-    /// `detail` holds a non-secret description of the unexpected state.
+    /// The wallet met a state that has no variant of its own.
     #[error("unexpected internal state: {detail}")]
     UnexpectedState {
-        /// A non-secret description of the unexpected state.
+        /// The state.
         detail: String,
     },
 
-    /// Serialisation of an envelope or other typed output via `serde_json`
-    /// failed.
-    ///
-    /// Preserves the underlying [`serde_json::Error`] via the error source
-    /// chain so callers walking [`std::error::Error::source`] can recover the
-    /// typed cause.
-    ///
-    /// Wire code: `internal.serialisation_failed`.
+    /// A value cannot be written as JSON.
     #[error("JSON serialisation failed")]
     SerialisationFailed {
-        /// The underlying JSON serialisation error. Accessible via
-        /// [`std::error::Error::source`].
+        /// The error of `serde_json`.
         #[from]
         source: serde_json::Error,
     },
 }
 
 impl InternalError {
-    /// Returns the stable wire-format subcode for this internal error.
+    /// The stable wire code.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -5038,108 +3576,82 @@ impl InternalError {
     }
 }
 
-/// Error returned by the `DefiAdapter` methods of `stellar-agent-defi`.
+/// A failure of an adapter, which connects the wallet to one DeFi protocol.
 ///
 /// The type is in this crate so that `stellar-agent-smart-account` can convert
-/// a failed submission into it without a dependency on the DeFi crates.
+/// a failed submission without a dependency on the DeFi crates.
 ///
-/// An adapter is the code that connects the wallet to one DeFi protocol, such as
-/// a vault or a swap router. Its preview describes the operation for approval and
-/// signs nothing. Its submit checks the operation again, signs it for the smart
-/// account, and sends it.
-///
-/// All variants carry non-sensitive strings; secret material (keys, hashes,
-/// addresses) must be redacted by the caller before constructing this error
-/// per the redaction rules (strkeys to first-5-last-5, WASM hashes to
-/// first-8 hex).
+/// The code that builds an error must redact it: strkeys to the first and last
+/// five characters, WASM hashes to eight hex digits, URLs to host and port.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum DefiAdapterError {
-    /// The adapter retains the smart account's signed request across protocol mappings.
+    /// The error followed a signed request, whose identifiers a retry needs.
     #[error("{}. {}", .0, signed_retry(.1.ledger))]
     AfterSignedRequest(Box<Self>, SignedRequest),
-    /// The supplied arguments are invalid or malformed.
+    /// The arguments are not valid.
     #[error("invalid adapter arguments: {reason}")]
     InvalidArguments {
-        /// Non-sensitive reason string.
+        /// What is wrong.
         reason: String,
     },
-    /// A network or RPC error occurred during preview or submit.
+    /// A request to an endpoint failed.
     #[error("adapter network error: {reason}")]
     Network {
-        /// Non-sensitive reason string; URLs must be redacted to authority-only.
+        /// The cause.
         reason: String,
     },
-    /// The contract-pin verification failed, and nothing was signed.
-    ///
-    /// This verification compares the WASM hash of the deployed contract with the
-    /// hash that the wallet expects.
+    /// The deployed contract is not the one that the wallet expects. Nothing was
+    /// signed.
     #[error("adapter pin verification failed: {reason}")]
     PinFailed {
-        /// Non-sensitive reason string; hashes and addresses must be redacted
-        /// (first-8 hex and first-5-last-5 respectively).
+        /// The difference.
         reason: String,
     },
-    /// The submission was sent and its outcome is not known, or it was refused
-    /// before the send because the wallet could not record it.
+    /// The outcome of the submission is unknown, or the wallet could not record it
+    /// and did not send.
     ///
-    /// The caller reconciles `tx_hash` against the
-    /// chain and reports `wire_code` unchanged, so an agent reads the same
-    /// `submission.*` vocabulary a classic verb would give it. A classic verb is a
-    /// wallet command that sends a classic Stellar operation, such as a payment.
+    /// A caller reports `wire_code` unchanged and settles the transaction by its
+    /// hash.
     #[error("{message}")]
     SubmissionUnresolved {
-        /// The stable `submission.*` wire code for this condition.
+        /// The `submission.*` code.
         wire_code: &'static str,
-        /// Redacted operator-facing message from the submission layer.
+        /// The text of the submission layer.
         message: String,
-        /// Full transaction hash to reconcile against, when one exists.
+        /// The full transaction hash, if there is one.
         tx_hash: Option<String>,
-        /// Full envelope hash naming the submission record, when one exists.
+        /// The full envelope hash, which names the submission record.
         envelope_hash: Option<String>,
-        /// The submission timeout in seconds, on the one condition that has
-        /// one: a confirmation that did not arrive in time.
+        /// The time limit in seconds, when the confirmation did not come in time.
         timeout_seconds: Option<u64>,
     },
-    /// Operator policy refused the operation.
+    /// The policy of the operator refuses the operation.
     ///
-    /// Distinct from [`Self::Network`] and [`Self::SubmissionUnresolved`]: the
-    /// refusal is a policy decision. The surface
-    /// reports the criterion's own `policy.deny.*` code so an agent reads a
-    /// refused cap as a refused cap.
+    /// A caller reports the `policy.deny.*` code of the reason, so that an agent
+    /// does not take a limit for a network failure.
     #[error("this operation was denied by operator policy ({})", reason.wire_code())]
     PolicyDenied {
-        /// The typed denial, as the governing criterion produced it.
+        /// The rule that refused.
         reason: Box<crate::policy::DenyReason>,
     },
-    /// The signing or binding path refuses without sending a transaction.
+    /// A check before or during signing refused. No transaction was sent.
     ///
-    /// The surface preserves its stable `wire_code`. An authorization signature
-    /// can already exist, so an exposed intent keeps its charge. An exposed intent
-    /// is an admitted signing request whose signatures may already be usable
-    /// outside the wallet, so its amount still counts against the policy limits.
+    /// A signature may already exist and be usable outside the wallet. Its amount
+    /// then still counts against the limits.
     #[error("{message}")]
     SigningRefusal {
-        /// The stable wire code of the refusal.
+        /// The stable code of the refusal.
         wire_code: &'static str,
-        /// Operator-facing message; it carries no endpoint input.
+        /// The text for the operator, without text from the endpoint.
         message: String,
     },
-    /// A write declared for mainnet, aimed at a mainnet-pattern endpoint, or
-    /// sent to an endpoint that reports the mainnet passphrase was refused. No
-    /// transaction was sent. The adapters refuse the first two cases before they
-    /// send a request or call the signer.
+    /// The write is meant for mainnet or would reach it. No transaction was sent.
     ///
-    /// Distinct from [`Self::Network`]: the refusal is structural, not a
-    /// failure. The surface reports `network.mainnet_write_forbidden`, the one
-    /// code every mainnet refusal carries.
+    /// It has the code of [`NetworkError::MainnetWriteForbidden`].
     #[error("this mainnet write is structurally refused")]
     MainnetWriteForbidden,
 }
-
-// ──────────────────────────────────────────────────────────────────────────────
-// Tests
-// ──────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

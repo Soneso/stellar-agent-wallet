@@ -1,49 +1,21 @@
-//! Inner invocation count cap criterion (multicall amplification defence).
-//!
-//! [`InnerInvocationCountCapCriterion`] limits the number of inner operations
-//! within a multicall bundle.  It is a bundle-level criterion: it inspects
-//! `ctx.bundle` rather than `ctx.args`.  When `ctx.bundle` is `None` (single-tx
-//! path) the criterion passes unconditionally.
-//!
-//! # TOML shape
+//! Cap on the number of inner operations of a bundle.
 //!
 //! ```toml
 //! { kind = "inner_invocation_count_cap", max_count = 50 }
 //! ```
-//!
-//! # Default cap
-//!
-//! [`DEFAULT_INNER_INVOCATION_COUNT_CAP`] is 50.  Policy authors SHOULD
-//! configure this criterion to a value appropriate for their use case; the
-//! default is a safeguard against unbounded amplification.
 
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::criteria::Criterion;
 use crate::policy::{DenyReason, PolicyError};
 
-/// Default maximum number of inner invocations in a multicall bundle.
+/// The most inner operations any bundle may hold.
 ///
-/// Guards against call-count amplification where a single multicall submits an
-/// unbounded number of sub-invocations.
+/// [`crate::policy::v1::PolicyEngineV1::evaluate_bundle`] refuses a larger
+/// bundle before it selects a rule, so a higher `max_count` has no effect.
 pub const DEFAULT_INNER_INVOCATION_COUNT_CAP: u32 = 50;
 
-/// Inner invocation count cap criterion.
-///
-/// Denies any multicall bundle whose number of inner operations exceeds
-/// `max_count`.  The single-tx path (`ctx.bundle == None`) always passes.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::criteria::inner_invocation_count_cap::{
-///     InnerInvocationCountCapCriterion, DEFAULT_INNER_INVOCATION_COUNT_CAP,
-/// };
-/// use stellar_agent_core::policy::v1::criteria::Criterion;
-///
-/// let c = InnerInvocationCountCapCriterion { max_count: DEFAULT_INNER_INVOCATION_COUNT_CAP };
-/// assert_eq!(c.kind(), "inner_invocation_count_cap");
-/// assert_eq!(c.max_count, 50);
-/// ```
+/// Denies a bundle with more than `max_count` inner operations. A single call
+/// has no bundle and passes.
 #[derive(Debug)]
 pub struct InnerInvocationCountCapCriterion {
     /// Maximum number of inner operations permitted per bundle.
@@ -55,30 +27,19 @@ impl Criterion for InnerInvocationCountCapCriterion {
         "inner_invocation_count_cap"
     }
 
-    /// Returns `true`: this criterion inspects the full bundle (all inners)
-    /// and runs once at bundle-level.  It is skipped at per-inner evaluation;
-    /// its `evaluate` already short-circuits with `Ok(None)` when `ctx.bundle`
-    /// is `None`.
+    /// `true`: the cap applies to the number of inners.
     fn is_bundle_level(&self) -> bool {
         true
     }
 
-    /// Evaluates the inner invocation count cap.
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(None)`: `ctx.bundle` is `None` (single-tx path) or the bundle
-    ///   contains at most `max_count` inners.
-    /// - `Ok(Some(DenyReason::InnerInvocationCountCapExceeded { .. }))`: the
-    ///   bundle contains more than `max_count` inners.
+    /// Returns [`DenyReason::InnerInvocationCountCapExceeded`] for a larger
+    /// bundle.
     ///
     /// # Errors
     ///
-    /// This criterion never returns `Err`; the return type is `Result` to
-    /// satisfy the [`Criterion`] trait.
+    /// Never returns an error.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let Some(view) = ctx.bundle else {
-            // Single-tx path: no bundle to evaluate.
             return Ok(None);
         };
 
@@ -93,10 +54,6 @@ impl Criterion for InnerInvocationCountCapCriterion {
         Ok(None)
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

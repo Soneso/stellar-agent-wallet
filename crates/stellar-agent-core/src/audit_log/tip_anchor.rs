@@ -1,115 +1,104 @@
 //! Keyring-held high-water mark of one audit-log file.
 //!
-//! The hash chain in [`super::writer`] links every entry to its predecessor,
-//! and the per-file `.root_hmac` sidecar signs each file's FIRST entry. Neither
-//! pins the chain's TIP: restoring an older copy of the active file, or
-//! truncating it, leaves a prefix whose linkage and root signature both still
-//! verify. The tip anchor closes that gap by keeping the tip's coordinates
-//! outside the file, in the keyring.
+//! The hash chain links every entry to its predecessor, and the `.root_hmac`
+//! sidecar signs each file's first entry. An older copy of the active file, or
+//! a truncated one, still satisfies both. The tip anchor closes that gap: it
+//! keeps the position of the last entry in the keyring, outside the file.
 //!
-//! The anchor, the re-anchor counter, and the audit binding live in the
-//! keyring, outside the log file. Anyone who can restore the keyring's own
-//! storage together with the log can restore an older state. With a headless
-//! keyring backend these entries are kept in a file on the same host. Anyone
-//! who can write that file can restore older entries or delete one, which
-//! needs no key material. A deleted binding is recorded again from the
-//! profile file at the next keyed use.
-//!
-//! The same store holds the outbox commitment: its pending count and chain
-//! head are read and written under the outbox lock from any process.
-//! An absent outbox state reads as zero; an unparseable value refuses.
+//! The same store holds the log's re-anchor counter, its [`CarrierRecord`], and
+//! the commitment and owner state of its [`outbox`](super::outbox).
 //!
 //! # What the anchor is
 //!
-//! [`TipAnchor`] records three numbers about ONE log file:
+//! [`TipAnchor`] records three facts about one log file:
 //!
-//! - `entry_count`: entries in that file.
+//! - `entry_count`: the number of entries in that file.
 //! - `tip_hash`: the SHA-256 entry hash of its last entry.
-//! - `end_offset`: the byte offset just past that entry's trailing newline,
-//!   which equals the file length when the file ends on an entry boundary.
+//! - `end_offset`: the byte offset just past that entry's trailing newline.
 //!
-//! The writer advances all three under its sidecar lock on every append, so the
-//! anchor is always either exactly current or behind by the appends that
-//! happened after the last successful anchor write.
+//! The writer syncs an entry first and stores the anchor second, so a blocked
+//! keyring never costs a row. The anchor then names the last entry, or lags
+//! behind it after a failed write. Two cases differ:
+//!
+//! - When an append finds that the log moved under the writer, the writer
+//!   anchors the row it owed, one entry ahead of the file. Every file at the
+//!   path then refuses until an operator repairs the anchor, so the refusal
+//!   outlives the process. A failed anchor write loses that protection.
+//! - After a rotation, the anchor names the archive's handoff entry until an
+//!   append to the new file stores its own. When the keyring refuses both
+//!   writes, the previously stored anchor stays. After a restart, an intact log
+//!   can then need `audit reanchor`.
 //!
 //! # Check semantics
 //!
-//! Given an anchor and the file it names:
+//! An anchored writer applies these rules when it opens and at every keyed
+//! acquisition, in this order. Only the repair open skips them. For the log that
+//! the profile itself names, `audit verify --profile` judges the anchored entries
+//! by the same rules; see
+//! [`check_anchor_against_walk`](super::verify::check_anchor_against_walk).
 //!
-//! - File length equals `end_offset` and the entry ending there hashes to
-//!   `tip_hash`: current, accept.
-//! - File length exceeds `end_offset` and the anchored entry is intact: the
-//!   file moved forward (a crash landed between the entry fsync and the anchor
-//!   write, or, before entry tags are in force, an unkeyed writer appended).
-//!   Replay from `end_offset`. Once entry tags are in force, a keyed writer
-//!   accepts the tail only when every entry in it carries a valid entry tag,
-//!   and otherwise refuses with reason `unauthenticated_tail`. Before that,
-//!   the tail is absorbed once and counted in the `audit_entry_tags_started`
-//!   row. An accepted tail re-anchors to the new tip.
-//! - File length is below `end_offset`, or the entry ending at `end_offset` does
-//!   not hash to `tip_hash`: the file was rolled back, truncated, or replaced.
-//!   Refuse.
+//! - The file ends at `end_offset`, the entry that ends exactly there hashes to
+//!   `tip_hash`, and `entry_count` entries lead to it: accept.
+//! - The anchor names the handoff of the newest archive: accept the file that
+//!   the rotation created, which must chain from that handoff. This rule comes
+//!   before any length comparison, because the count and offset of such an
+//!   anchor describe the archive. A handoff added to a copy of the log has
+//!   another hash, so file access alone cannot produce the match.
+//! - The file is shorter than `end_offset`, or the entry there or the count up to
+//!   it differs: refuse with `audit.tip_anchor_mismatch`. The file was rolled
+//!   back, truncated, or replaced.
+//! - The file is longer and its anchored part is intact: replay the tail. Once
+//!   entry tags are in force, a keyed writer accepts the tail only when every
+//!   entry in it carries a valid tag, and otherwise refuses with the reason
+//!   `unauthenticated_tail`. Before that, the tail is accepted, and the writer
+//!   tries to record its length in an `audit_entry_tags_started` row. An accepted
+//!   tail moves the anchor.
 //!
-//! An absent anchor is adopted when nothing shows the log was anchored before:
-//! the chain is verified and the current tip is written as the anchor. A file
-//! with entries also gets an `audit_tip_anchored` row recording the adoption;
-//! an empty file gets neither an anchor nor a row, and its first append writes
-//! the first anchor. This is what an audit log written only by unkeyed writers
-//! does on its first keyed use, with no operator action.
+//! An absent anchor is adopted when nothing shows that the log was anchored
+//! before: the chain is verified and the current tip becomes the anchor. For a
+//! file with entries the writer then appends an `audit_tip_anchored` row. A
+//! failure of that append is only logged, since the anchor already holds. This is
+//! how a log written only by unkeyed writers starts its first keyed use.
 //!
-//! An absent anchor is refused with `audit.tip_anchor_missing` when
-//! [`PriorAnchoring`] finds evidence that the log was anchored before; its
-//! variants define that evidence. Deleting the anchor and truncating the log
-//! would otherwise remove rows without a trace. An empty active file that
-//! carries a chain-root sidecar is refused the same way, because the sidecar
-//! signs a first entry the file no longer holds. The way out is
+//! When [`PriorAnchoring`] finds evidence of an earlier anchor, an absent one
+//! refuses with `audit.tip_anchor_missing`. Deleting the anchor and truncating
+//! the log would otherwise remove rows without a trace. The way out is
 //! `audit reanchor --acknowledge-rollback`, which records the repair in a
 //! permanent row.
 //!
 //! # Only a file with entries is ever anchored
 //!
 //! There is no anchor value meaning "this file is empty". Offset 0 is a prefix
-//! of every file, so such an anchor would classify every file at the path as
-//! ahead of it, and a rollback would be absorbed instead of refused (the exact
-//! outcome the anchor exists to prevent). An absent anchor means no anchor is
-//! currently stored for this path; the adoption rule checks [`PriorAnchoring`]
-//! before adopting the log.
+//! of every file, so such an anchor would accept every file at the path as
+//! ahead of it, and a rollback would be absorbed instead of refused.
 //!
-//! A file a rotation created therefore keeps the anchor its outgoing generation
-//! ended on (the handoff entry) until its own first append advances it. The
-//! writer recognises that state by hash and treats it as a completed rotation
-//! rather than a rollback.
+//! # Limits
 //!
-//! # What the anchor is not
-//!
-//! The anchor detects rollback and truncation. It does not detect forgery: the
-//! chain hash is unkeyed, so an attacker who can write the file can append
-//! well-formed entries that chain from the tip. The keyed entry tag is what
-//! detects that: once a log holds its `audit_entry_tags_started` row, every
-//! later entry carries a tag under a key derived from the audit key, and keyed
-//! writers and `audit verify --profile` refuse untagged or invalid entries
-//! unless an `audit_entries_quarantined` row or open-repair
-//! `audit_entry_tags_rekeyed` row covers them with warnings.
-//! Entries before that row, logs no keyed writer has reached, and code that
-//! can read the audit key are outside that check. See
-//! `docs/maintainers/security-internals.md`.
+//! - Anyone who can restore the keyring's own storage together with the log can
+//!   restore an older state. A headless keyring backend keeps these entries in a
+//!   file on the same host. Anyone who can write that file can restore or delete
+//!   an entry, which needs no key material.
+//! - Rows past a lagging anchor can be removed unnoticed once the process that
+//!   wrote them has ended, until a later anchor write succeeds.
+//! - A log that was never anchored has no earlier state to compare with, and
+//!   neither has a file that a rotation created before its first anchor write.
+//!   Any content that passes the checks of the chain, the retained files and the
+//!   entry tags is accepted there.
+//! - The chain hash is unkeyed, so the anchor does not expose entries that
+//!   another program appended. Entry tags do; see [`super::verify`]. They cover
+//!   no entry before the `audit_entry_tags_started` row, and code that can read
+//!   the audit key can compute them.
 //!
 //! # Scope: one path inside one profile's keyring namespace
 //!
-//! The anchor's keyring SERVICE is the profile's own audit-key service and its
-//! ACCOUNT is derived from the lexically normalized log path, so a different
-//! `audit_log_path` or audit key has an anchor coordinate of its own. The
-//! audit binding of [`super::binding`] records the path digest and audit-key
-//! coordinate a persisted profile writes under. A keyed writer refuses a
-//! profile whose pair differs from the record with `audit.log_binding_changed`,
-//! until the operator runs `audit reanchor --acknowledge-binding-change`.
-//! Normalization is lexical rather than [`std::fs::canonicalize`] because the
-//! log file may not exist yet at the moment the coordinate is derived.
+//! The keyring service is that of the profile's audit key, and the account
+//! derives from the lexically normalized log path. A profile that changes either
+//! one therefore points at another anchor. The [`binding`](super::binding)
+//! refuses that change until an operator acknowledges it.
 //!
-//! Two profiles pointed at ONE log path therefore hold TWO anchors rather than
-//! sharing one, each advancing only on its own appends, and a rollback to the
-//! lagging one is absorbed there while the other refuses it. That configuration
-//! is unsupported; see `docs/maintainers/audit-log-recovery.md`.
+//! Two profiles with different audit keys on one log path hold two anchors. Each
+//! advances only with its own appends, so neither guards the other's rows. That
+//! configuration is unsupported; see `docs/maintainers/audit-log-recovery.md`.
 
 use super::outbox::OutboxState;
 use std::path::{Component, Path, PathBuf};
@@ -121,28 +110,20 @@ use zeroize::Zeroizing;
 use super::binding::BindingHistory;
 use crate::profile::schema::KeyringEntryRef;
 
-/// Number of hex characters of the path digest carried in the anchor's keyring
-/// account name.
+/// Number of hex characters of the path digest in the anchor's keyring account.
 ///
-/// 16 hex characters are 64 bits of the SHA-256 of the normalized path. The
-/// account name is a cache coordinate, not a security boundary; a collision
-/// would make two log paths share an anchor, which the tip check then reports as
-/// a mismatch rather than silently accepting. 64 bits keeps accidental
-/// collisions out of reach while leaving the account name short enough for every
-/// platform keyring backend.
+/// 64 bits keep accidental collisions out of reach and the account name short
+/// enough for every platform keyring. A collision would make two logs share one
+/// anchor, which refuses as a mismatch. The name only locates the entry and is no
+/// security boundary.
 const PATH_DIGEST_HEX_LEN: usize = 16;
 
-/// Schema version tag serialized in the `"v"` field of [`CarrierRecord`].
 const CARRIER_RECORD_VERSION: u64 = 1;
-
-// ── TipAnchor ────────────────────────────────────────────────────────────────
 
 /// The anchored tip of one audit-log file.
 ///
-/// Serialised for the keyring as `<entry count>:<tip hash hex>:<end offset>`,
-/// where the tip hash is the bare 64-character lowercase hex digest without the
-/// `sha256:` prefix the log itself carries (the prefix contains the field
-/// separator).
+/// The keyring value is `<entry count>:<tip hash hex>:<end offset>`. The hash
+/// is stored without its `sha256:` prefix, which contains the field separator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TipAnchor {
     /// Number of entries in the anchored file.
@@ -155,13 +136,12 @@ pub struct TipAnchor {
 }
 
 impl TipAnchor {
-    /// Constructs an anchor from a replay result.
+    /// Builds an anchor from a replay result.
     ///
     /// # Panics
     ///
-    /// Debug builds assert `entry_count >= 1`. An anchor for a file with no
-    /// entries is not a representable value (see the module docs), and every
-    /// construction site guards on the count before calling this.
+    /// Debug builds assert `entry_count >= 1`: a file without entries has no
+    /// anchor value, so the caller checks the count first.
     #[must_use]
     pub fn new(entry_count: u64, tip_hash: impl Into<String>, end_offset: u64) -> Self {
         debug_assert!(
@@ -175,17 +155,15 @@ impl TipAnchor {
         }
     }
 
-    /// Parses the keyring representation `<count>:<tip hash hex>:<offset>`.
+    /// Parses the keyring value.
     ///
-    /// Strict: exactly three colon-separated fields, both counters decimal
-    /// digits only (no sign, no whitespace, no radix prefix), and the digest
-    /// exactly 64 lowercase hex characters. A value that does not parse is an
-    /// unusable anchor, never a silently-ignored one; the caller refuses.
+    /// Strict: exactly three fields, both counters bare decimal digits, and the
+    /// digest 64 lowercase hex characters. The caller must refuse a value that
+    /// does not parse. Reading it as "no anchor" would disarm the guard.
     ///
     /// # Errors
     ///
-    /// [`TipAnchorParseError`] describing which field is malformed. The error
-    /// never echoes the value.
+    /// [`TipAnchorParseError`] naming the malformed field, never the value.
     pub fn parse(value: &str) -> Result<Self, TipAnchorParseError> {
         let mut fields = value.split(':');
         let (Some(count), Some(hash), Some(offset), None) =
@@ -210,9 +188,7 @@ impl TipAnchor {
         })
     }
 
-    /// Renders the keyring representation.
-    ///
-    /// Inverse of [`TipAnchor::parse`].
+    /// Renders the keyring value that [`TipAnchor::parse`] reads.
     #[must_use]
     pub fn to_keyring_value(&self) -> String {
         let hex = self
@@ -222,8 +198,7 @@ impl TipAnchor {
         format!("{}:{hex}:{}", self.entry_count, self.end_offset)
     }
 
-    /// Returns `true` when this anchor describes exactly the supplied replay
-    /// result.
+    /// Whether this anchor names exactly the given tip.
     #[must_use]
     pub fn matches_tip(&self, entry_count: u64, tip_hash: &str, end_offset: u64) -> bool {
         self.entry_count == entry_count
@@ -231,18 +206,15 @@ impl TipAnchor {
             && self.tip_hash == tip_hash
     }
 
-    /// Renders `<count>:<offset>`, the anchor coordinates without the digest.
-    ///
-    /// Used for the `previous_anchor` field of the `audit_tip_anchored` row and
-    /// for operator-visible refusals, neither of which may carry a full hash.
+    /// Renders `<count>:<offset>`, the form for audit rows and operator
+    /// messages, which carry no full hash.
     #[must_use]
     pub fn coordinates(&self) -> String {
         format!("{}:{}", self.entry_count, self.end_offset)
     }
 }
 
-/// Parses a decimal `u64` with no sign, whitespace, radix prefix, or leading
-/// zero padding beyond a bare `0`.
+/// Parses a decimal `u64` of digits only, without leading zeros.
 fn parse_decimal_u64(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -255,8 +227,7 @@ fn parse_decimal_u64(s: &str) -> Option<u64> {
 
 /// The field of a keyring anchor value that failed to parse.
 ///
-/// Carries no part of the value: an unparseable anchor is reported by field
-/// name only, so a corrupted or attacker-planted value never reaches an
+/// Carries no part of the value, so a corrupted or planted one never reaches an
 /// operator-visible message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -273,25 +244,20 @@ pub enum TipAnchorParseError {
     /// The end-offset field was not a bare decimal integer.
     #[error("audit tip anchor: end offset is not a decimal integer")]
     EndOffset,
-    /// The value claimed an entry count of zero.
+    /// The value claimed an entry count of zero, which no writer stores.
     ///
-    /// An anchor names an entry; a file with none is left unanchored. A stored
-    /// zero is a corrupted or foreign value, and reading it as "nothing is
-    /// anchored" would turn a corrupted anchor into a silently disarmed guard.
+    /// Reading it as "nothing is anchored" would disarm the guard.
     #[error("audit tip anchor: entry count is zero; a file with no entries is not anchored")]
     EmptyAnchor,
 }
 
-// ── Store ────────────────────────────────────────────────────────────────────
-
-/// Failure reading or writing the anchor's backing store.
+/// Failure reading or writing the keyring state of a log.
 ///
-/// The concrete backend lives outside this crate (the platform keyring), so the
-/// error carries a human-readable detail alongside an optional typed
-/// [`AuthError`](crate::error::AuthError) when the failure came from a
-/// classified keyring operation. The detail names the operation and the
-/// backend's own message; it never carries key material, since the anchor is
-/// not secret.
+/// The keyring backend lives outside this crate, so the error carries its
+/// message as text. It also carries the typed
+/// [`AuthError`](crate::error::AuthError) of a classified keyring failure. An
+/// implementation keeps key material out of the text, because
+/// [`TipAnchorStore::reload_audit_key`] reports through this type as well.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("audit tip anchor store: {detail}")]
 pub struct TipAnchorStoreError {
@@ -301,7 +267,7 @@ pub struct TipAnchorStoreError {
 }
 
 impl TipAnchorStoreError {
-    /// Constructs a store error from an operation label and a cause.
+    /// Builds a store error without a classified keyring failure.
     #[must_use]
     pub fn new(detail: impl Into<String>) -> Self {
         Self {
@@ -310,8 +276,7 @@ impl TipAnchorStoreError {
         }
     }
 
-    /// Constructs a store error that carries a classified keyring
-    /// [`AuthError`](crate::error::AuthError).
+    /// Builds a store error that carries a classified keyring failure.
     #[must_use]
     pub fn from_auth(detail: impl Into<String>, auth: crate::error::AuthError) -> Self {
         Self {
@@ -320,21 +285,18 @@ impl TipAnchorStoreError {
         }
     }
 
-    /// Returns the classified keyring error when the failure came from a
-    /// keyring operation.
+    /// The classified keyring failure, when there is one.
     #[must_use]
     pub fn auth_error(&self) -> Option<&crate::error::AuthError> {
         self.auth.as_ref()
     }
 }
 
-/// The carrier identities and the outbox generation of a log, kept in the
-/// protected audit state.
+/// The carrier identities and the outbox generation of a log.
 ///
-/// Ordinary keyed acquisitions compare the locked handle's identity with the
-/// record. Enrollment and binding store carrier identities while holding all
-/// three carriers. Acknowledgement holds all three while updating only the
-/// retired watch.
+/// The keyring holds the record, outside the audit directory. An acquisition
+/// compares the identity of the file it locked with the record, so a replaced
+/// lock file admits no second holder of the same role.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CarrierRecord {
@@ -347,20 +309,22 @@ pub struct CarrierRecord {
     /// Identity of the outbox lock `<log>.outbox.lock`.
     pub outbox_lock: crate::file_lock::FileIdentity,
     /// The generation the last binding retired, watched for writes from its
-    /// holders. `None` for a record from an initial enrollment.
+    /// holders. `None` until the first `audit bind-carriers`.
     pub retired: Option<RetiredOutbox>,
 }
 
-/// A retired generation, its commitment at retirement, and the file its outbox
-/// was retired to.
+/// A retired outbox generation and what a late write to it would change.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetiredOutbox {
     /// Retired outbox generation.
     pub generation: u64,
-    /// Canonical v1 value, or the empty string for an absent v1 entry.
-    /// Owner watches use `owner:sha256:<hash>:<rows>` over the raw owner value.
-    /// The row count records the binding's selected rows.
+    /// The generation's keyring state at retirement, or as last acknowledged. A
+    /// later difference shows a write by a stale holder.
+    ///
+    /// The value is the canonical commitment, or the empty string when none was
+    /// stored. Under owner state it is `owner:sha256:<hash>:<rows>`, with the
+    /// hash over the stored owner value and the row count of the binding.
     pub state: String,
     /// File name beside the log the retired outbox is renamed to, `None` when
     /// the log had no outbox file. A plain file name, never a path.
@@ -368,10 +332,11 @@ pub struct RetiredOutbox {
 }
 
 impl CarrierRecord {
-    /// Serializes the versioned protected record.
+    /// Renders the versioned keyring value.
     ///
     /// # Errors
-    /// Returns an error if serialization fails.
+    ///
+    /// [`TipAnchorStoreError`] when serialization fails.
     pub fn to_keyring_value(&self) -> Result<String, TipAnchorStoreError> {
         let mut value = serde_json::to_value(self)
             .map_err(|_| TipAnchorStoreError::new("carrier record serialization failed"))?;
@@ -380,10 +345,13 @@ impl CarrierRecord {
             .map_err(|_| TipAnchorStoreError::new("carrier record serialization failed"))
     }
 
-    /// Parses the versioned record, refusing unknown fields.
+    /// Parses the versioned keyring value.
     ///
     /// # Errors
-    /// Returns an error for invalid records or unsupported versions.
+    ///
+    /// [`TipAnchorStoreError`] for another version, an unknown field, generation
+    /// zero, a retired generation that is not older than the current one, or a
+    /// retired file name that is not a plain name.
     pub fn parse(raw: &str) -> Result<Self, TipAnchorStoreError> {
         let invalid = || TipAnchorStoreError::new("invalid carrier record");
         let mut value: serde_json::Value = serde_json::from_str(raw).map_err(|_| invalid())?;
@@ -406,8 +374,8 @@ impl CarrierRecord {
     }
 }
 
-/// Whether `name` names a file in the directory it is joined to: one normal
-/// path component, no separator, no `.` or `..`.
+/// Whether `name` is one normal path component, so joining it to the audit
+/// directory cannot leave that directory.
 fn is_plain_file_name(name: &str) -> bool {
     let mut components = Path::new(name).components();
     matches!(
@@ -416,62 +384,69 @@ fn is_plain_file_name(name: &str) -> bool {
     )
 }
 
-/// Read/write access to a log's anchor, re-anchor counter, and outbox commitment.
+/// Access to the keyring state of one log.
 ///
-/// Implemented over the platform keyring in `stellar-agent-network`; this crate
-/// owns the writer and check semantics. Anchor and counter methods run under the
-/// writer's sidecar lock. Outbox methods run under the outbox lock from any
-/// process, independently of the writer's sidecar lock.
+/// The keyring implementation lives in `stellar-agent-network`. The store takes
+/// no lock itself:
 ///
-/// `Any` is a supertrait so a holder of the trait object can establish which
-/// concrete store it is: the mainnet audit readiness accepts only the
-/// keyring-backed store at the profile's own coordinate, and an injected store
-/// of any other type never passes that check.
+/// - The caller of [`Self::store_anchor`] and [`Self::bump_reanchor_count`]
+///   holds the writer's sidecar lock. `audit verify` reads the anchor without
+///   it.
+/// - The caller that stores an outbox commitment or owner state holds the outbox
+///   lock, in any process, with or without the sidecar lock.
+/// - The caller of [`Self::store_carrier_record`] holds all three carriers.
+///
+/// `Any` is a supertrait so that the mainnet audit readiness can establish the
+/// concrete type. It accepts only the keyring store at the profile's own
+/// coordinate, so an injected store never passes.
 pub trait TipAnchorStore: std::any::Any + std::fmt::Debug + Send + Sync {
-    /// Loads the carrier record. `Ok(None)` means the log has no carriers
-    /// recorded.
+    /// Loads the carrier record. `Ok(None)` means that no carriers are recorded.
     ///
     /// # Errors
-    /// Returns an error for an unavailable backend or invalid record.
+    ///
+    /// [`TipAnchorStoreError`] for an unavailable backend or an invalid record.
     fn load_carrier_record(&self) -> Result<Option<CarrierRecord>, TipAnchorStoreError>;
 
-    /// Stores the carrier record. The caller holds all three carriers.
+    /// Stores the carrier record.
     ///
     /// # Errors
-    /// Returns an error when the backend rejects the record.
+    ///
+    /// [`TipAnchorStoreError`] when the backend rejects the write.
     fn store_carrier_record(&self, record: &CarrierRecord) -> Result<(), TipAnchorStoreError>;
 
-    /// Reads the outbox commitment of `generation` under the outbox lock from
-    /// any process. An absent value means zero queued rows.
+    /// Reads the outbox commitment of `generation`. An absent value means zero
+    /// committed untagged rows. Tagged rows can still be queued.
     ///
-    /// Each generation's commitment is a separate entry: generation 0 is the
-    /// outbox state account itself, and generation G is that account with
-    /// `-g<G>` appended.
+    /// Each generation has its own entry: generation 0 is the outbox state
+    /// account itself, and generation G is that account with `-g<G>` appended.
     ///
     /// # Errors
-    /// Returns an error for an unavailable backend or an unparseable value.
+    ///
+    /// [`TipAnchorStoreError`] for an unavailable backend or a value that does
+    /// not parse. The latter never reads as zero.
     fn load_outbox_state(
         &self,
         generation: u64,
     ) -> Result<Option<OutboxState>, TipAnchorStoreError>;
 
-    /// Stores the outbox commitment of `generation` under the outbox lock from
-    /// any process. The writer's sidecar lock need not be held.
+    /// Stores the outbox commitment of `generation`.
     ///
     /// # Errors
-    /// Returns an error when the backend rejects the write.
+    ///
+    /// [`TipAnchorStoreError`] when the backend rejects the write.
     fn store_outbox_state(
         &self,
         generation: u64,
         state: &OutboxState,
     ) -> Result<(), TipAnchorStoreError>;
 
-    /// Loads the owner state of one carrier generation.
+    /// Loads the raw owner state of one outbox generation.
     ///
-    /// The default reports no owner state.
+    /// The default reports none.
     ///
     /// # Errors
-    /// Returns an error when the backend cannot read the value.
+    ///
+    /// [`TipAnchorStoreError`] when the backend cannot read the value.
     fn load_outbox_owner_state(
         &self,
         carrier_generation: u64,
@@ -480,10 +455,12 @@ pub trait TipAnchorStore: std::any::Any + std::fmt::Debug + Send + Sync {
         Ok(None)
     }
 
-    /// Stores the owner state of one carrier generation.
+    /// Stores the owner state of one outbox generation.
     ///
     /// # Errors
-    /// Returns an error when owner state is unsupported or the backend rejects the write.
+    ///
+    /// [`TipAnchorStoreError`] when the backend rejects the write. The default
+    /// always refuses.
     fn store_outbox_owner_state(
         &self,
         carrier_generation: u64,
@@ -495,58 +472,56 @@ pub trait TipAnchorStore: std::any::Any + std::fmt::Debug + Send + Sync {
         ))
     }
 
-    /// The scope that binds consent evidence images to this store's owner
-    /// coordinate. It never depends on the audit key or a carrier generation.
+    /// The scope that binds consent evidence images to this log's outbox.
+    ///
+    /// It must not depend on the audit key or on an outbox generation, because
+    /// the evidence outlives a change of either.
     ///
     /// # Errors
-    /// The default refuses: such a store never commits evidence.
+    ///
+    /// The default always refuses, so such a store never commits evidence.
     fn outbox_evidence_scope(&self) -> Result<[u8; 32], TipAnchorStoreError> {
         Err(TipAnchorStoreError::new("outbox evidence is unsupported"))
     }
 
-    /// Reads the audit MAC key again from the coordinate the store was built
-    /// for, without writing anything.
+    /// Reads the profile's stored audit key again, without writing anything.
     ///
-    /// A keyed queue append calls this once when the queue's generation line
-    /// does not verify under the key it holds, because a key rotation re-signs
-    /// that line. Every keyed writer open calls it once to compare its key
-    /// with the stored key. The default reports no key.
+    /// A writer or an outbox handle loads its key once, and a rotation can
+    /// replace the stored one meanwhile. This read lets them notice that. The
+    /// default reports no key.
     ///
     /// # Errors
-    /// Returns an error when the backend cannot read the key.
+    ///
+    /// [`TipAnchorStoreError`] when the backend cannot read the key.
     fn reload_audit_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, TipAnchorStoreError> {
         Ok(None)
     }
 
-    /// Whether [`Self::reload_audit_key`] reads the profile's stored audit
-    /// key.
+    /// Whether [`Self::reload_audit_key`] reads the profile's stored audit key.
     ///
-    /// Every keyed writer open on such a store compares its key with that
-    /// read before its first write, and refuses a key that differs or a key
-    /// that is absent. The default is `true`, so a store that keeps the
-    /// default reload refuses every keyed open. Only a store without a key
-    /// coordinate, such as a test store, returns `false`.
+    /// With `true`, every keyed writer open compares its key with that read
+    /// before its first write, and refuses a different or absent one. The
+    /// default is `true`, so a store that forgets the reload refuses every keyed
+    /// open. Only a store without a key coordinate, such as a test store,
+    /// returns `false`.
     fn reads_audit_key(&self) -> bool {
         true
     }
 
-    /// Reads the anchor. `Ok(None)` means no anchor is currently stored for
-    /// this path; callers check [`PriorAnchoring`] before adopting the log.
+    /// Reads the anchor.
+    ///
+    /// `Ok(None)` means that none is stored now, not that there never was one.
+    /// The caller checks [`PriorAnchoring`] before it adopts the log.
     ///
     /// # Errors
     ///
     /// [`TipAnchorStoreError`] when the backend is unavailable or the stored
-    /// value does not parse. A value that does not parse is an error rather than
-    /// `Ok(None)`: adopting over an unreadable anchor would let a corrupted
-    /// value erase the rollback guard.
+    /// value does not parse. The latter never reads as `Ok(None)`, because
+    /// adoption would then erase the rollback guard.
     fn load_anchor(&self) -> Result<Option<TipAnchor>, TipAnchorStoreError>;
 
-    /// Reads the stored value without parsing it.
-    ///
-    /// [`TipAnchorStore::load_anchor`] refuses an unparseable value, which is
-    /// what keeps a corrupted anchor from reading as "nothing anchored" and
-    /// silently disarming the guard. The repair verb needs to see such a value
-    /// to report and replace it, and this is the only way to reach it.
+    /// Reads the stored anchor value without parsing it, so that the repair can
+    /// report and replace a value that [`Self::load_anchor`] refuses.
     ///
     /// # Errors
     ///
@@ -562,8 +537,8 @@ pub trait TipAnchorStore: std::any::Any + std::fmt::Debug + Send + Sync {
 
     /// Increments the re-anchor counter and returns the new value.
     ///
-    /// The counter is monotonic per path and never reset; an absent counter
-    /// reads as zero, so the first increment returns 1.
+    /// The counter is monotonic per path and never reset. An absent one reads
+    /// as zero.
     ///
     /// # Errors
     ///
@@ -571,8 +546,8 @@ pub trait TipAnchorStore: std::any::Any + std::fmt::Debug + Send + Sync {
     /// counter does not parse.
     fn bump_reanchor_count(&self) -> Result<u64, TipAnchorStoreError>;
 
-    /// Reads the re-anchor counter. `Ok(None)` means no acknowledged rollback
-    /// has ever been recorded for this path.
+    /// Reads the re-anchor counter. `Ok(None)` means that no re-anchor is
+    /// recorded for this path.
     ///
     /// # Errors
     ///
@@ -581,26 +556,18 @@ pub trait TipAnchorStore: std::any::Any + std::fmt::Debug + Send + Sync {
     fn reanchor_count(&self) -> Result<Option<u64>, TipAnchorStoreError>;
 }
 
-// ── Prior anchoring ──────────────────────────────────────────────────────────
-
-/// Evidence that a log path was taken under anchor protection before, found
-/// while no anchor is stored for it.
+/// Evidence that a log was anchored before, found while no anchor is stored.
 ///
-/// The writer refuses to adopt such a log with `audit.tip_anchor_missing`, and
-/// `audit verify` fails on it with the same code. Each variant is a fact that
-/// outlives the deletion of the anchor itself: deleting the anchor and
-/// truncating the log leaves at least one of them in place unless the binding,
-/// the sidecar, and the rows are removed as well.
+/// Each variant is a fact that outlives the deletion of the anchor. The writer
+/// refuses to adopt such a log, and `audit verify --profile` fails on it, both
+/// with `audit.tip_anchor_missing`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PriorAnchoring {
     /// The profile's audit binding was recorded before the current keyed use.
     BindingRecorded,
-    /// The active file carries a chain-root sidecar. Only a keyed writer writes
-    /// one, after the file's first entry. A regular file at the sidecar path
-    /// counts, and so does a path whose metadata cannot be read, since the
-    /// check cannot then rule a sidecar out; a directory or other non-file
-    /// there was not written by a writer and does not count.
+    /// A chain-root sidecar lies beside the active file. Only keyed operation
+    /// writes one: a writer after the file's first entry, or a re-signing.
     ChainRootSidecar,
     /// The active file holds an anchoring row or carries entry tags: an
     /// `audit_tip_anchored` row (an adoption, an acknowledged rollback, or an
@@ -612,15 +579,14 @@ pub enum PriorAnchoring {
 impl PriorAnchoring {
     /// Finds the evidence that the log at `log_path` was anchored before.
     ///
-    /// `entry_count` and `holds_anchoring_row` describe the active file as a
-    /// full replay found it; `holds_anchoring_row` covers every anchoring row
-    /// and every sign of entry tags. A file with entries is checked for all three
-    /// facts, in the order of the variants. A file with no entries is checked
-    /// for the sidecar alone: a binding recorded before a keyed use that found
-    /// an empty log is the ordinary state, and an empty file holds no row.
+    /// `entry_count` and `holds_anchoring_row` come from a full replay of the
+    /// active file. A file with entries is checked for all three facts, in the
+    /// order of the variants.
     ///
-    /// `None` means nothing shows the log was ever anchored, which is the state
-    /// a log written only by unkeyed writers is in before its first keyed use.
+    /// For an empty file only the sidecar counts. A recorded binding beside an
+    /// empty log is ordinary, because a keyed use can end before its first row.
+    /// A rotation renames the sidecar with its archive, so an empty file that
+    /// has one was truncated.
     #[must_use]
     pub fn find(
         binding: BindingHistory,
@@ -643,8 +609,8 @@ impl PriorAnchoring {
         }
     }
 
-    /// The evidence in words, for operator-facing refusals. Names no path, no
-    /// coordinate, and no digest.
+    /// The evidence in words for operator messages, without a path, coordinate,
+    /// or digest.
     #[must_use]
     pub fn describe(self) -> &'static str {
         match self {
@@ -663,8 +629,10 @@ impl std::fmt::Display for PriorAnchoring {
     }
 }
 
-/// Whether a chain-root sidecar is present at `path`: a regular file, or a
-/// path whose metadata cannot be read for a reason other than its absence.
+/// Whether a chain-root sidecar is present at `path`.
+///
+/// A path whose metadata cannot be read counts, because a sidecar cannot be
+/// ruled out. A directory or other non-file does not count: no writer made it.
 fn sidecar_present(path: &Path) -> bool {
     match std::fs::metadata(path) {
         Ok(metadata) => metadata.is_file(),
@@ -672,19 +640,14 @@ fn sidecar_present(path: &Path) -> bool {
     }
 }
 
-// ── Keyed access ─────────────────────────────────────────────────────────────
-
-/// The pair a KEYED audit-writer open needs: the chain-root HMAC key and the
-/// anchor store for the log path.
+/// The audit key together with the anchor store of the log it writes.
 ///
-/// Exists so the two cannot be separated. A keyed writer's rows are the ones
-/// `audit verify` covers and the ones an attacker most wants to remove, so every
-/// keyed open advances the anchor. Both registry and direct keyed opens take
-/// this type, which can only be built with both halves present.
+/// A keyed writer's rows are the ones worth removing, so its anchor must follow
+/// them. No production constructor of a writer therefore accepts a key without a
+/// store: it takes this type, or the store as its own argument.
 ///
-/// Constructed by the surface that loads the key; the key and the anchor
-/// coordinate are both derived from the profile's audit keyring entry, so one
-/// helper produces both.
+/// `keyed_audit_access` in `stellar-agent-network` builds it from the profile's
+/// audit-key coordinate.
 pub struct KeyedAuditAccess {
     hmac_key: Zeroizing<[u8; 32]>,
     tip_anchor: Arc<dyn TipAnchorStore>,
@@ -702,11 +665,12 @@ impl std::fmt::Debug for KeyedAuditAccess {
 }
 
 impl KeyedAuditAccess {
-    /// Pairs a chain-root key with the anchor store for the log it will write.
+    /// Pairs an audit key with the anchor store of the log it will write.
     ///
-    /// The binding history starts as [`BindingHistory::NotRecorded`]; the
-    /// surface that checked the profile's audit binding sets it with
-    /// [`KeyedAuditAccess::with_binding_history`].
+    /// The binding history starts as [`BindingHistory::NotRecorded`]. A caller
+    /// that found a recorded binding must set it with
+    /// [`KeyedAuditAccess::with_binding_history`], or a deleted anchor loses one
+    /// piece of evidence.
     #[must_use]
     pub fn new(hmac_key: Zeroizing<[u8; 32]>, tip_anchor: Arc<dyn TipAnchorStore>) -> Self {
         Self {
@@ -716,47 +680,39 @@ impl KeyedAuditAccess {
         }
     }
 
-    /// Records whether the profile's audit binding was already recorded when
-    /// this access was built.
-    ///
-    /// A writer opened with [`BindingHistory::Recorded`] refuses to adopt a log
-    /// with entries whose anchor is absent; see [`PriorAnchoring`].
+    /// Sets whether the profile's audit binding was already recorded when this
+    /// access was built.
     #[must_use]
     pub fn with_binding_history(mut self, binding: BindingHistory) -> Self {
         self.binding = binding;
         self
     }
 
-    /// Whether the profile's audit binding was recorded before this access was
-    /// built.
+    /// Whether the profile's audit binding was already recorded.
     #[must_use]
     pub fn binding_history(&self) -> BindingHistory {
         self.binding
     }
 
-    /// Borrows the anchor store, for callers that attach it to a writer they
-    /// already hold.
+    /// The anchor store.
     #[must_use]
     pub fn tip_anchor(&self) -> &Arc<dyn TipAnchorStore> {
         &self.tip_anchor
     }
 
     /// Splits the pair for the writer constructors.
+    ///
+    /// The binding history is dropped. A caller that builds the access again
+    /// reads [`Self::binding_history`] first and sets it on the new one.
     #[must_use]
     pub fn into_parts(self) -> (Zeroizing<[u8; 32]>, Arc<dyn TipAnchorStore>) {
         (self.hmac_key, self.tip_anchor)
     }
 
-    /// SHA-256 of the chain-root key.
+    /// SHA-256 of the audit key.
     ///
-    /// The writer registry pins one key per profile name for the process
-    /// lifetime and refuses a later acquisition presenting a different one. The
-    /// registry stores this fingerprint as its comparison metadata, and the
-    /// writer constructors receive the key through
-    /// [`KeyedAuditAccess::into_parts`].
-    ///
-    /// Module-visible (`pub(super)`): the registry is its only caller, and the
-    /// audit log's published API commits to nothing here.
+    /// The writer registry keeps it per cached writer, so it can refuse another
+    /// key for the same profile without holding the key itself.
     #[must_use]
     pub(super) fn key_fingerprint(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
@@ -765,17 +721,11 @@ impl KeyedAuditAccess {
     }
 }
 
-// ── Path-scoped coordinate derivation ────────────────────────────────────────
-
-/// Normalizes `path` lexically: resolves `.` and `..` textually without
-/// touching the filesystem.
+/// Resolves `.` and `..` in `path` textually, without the filesystem.
 ///
-/// [`std::fs::canonicalize`] cannot be used here because the coordinate must be
-/// derivable before the log file exists, and canonicalize fails on a
-/// not-yet-created path. Lexical normalization makes `audit/./default.jsonl`
-/// and `audit/x/../default.jsonl` share an anchor with `audit/default.jsonl`;
-/// it deliberately does not resolve symlinks, so two paths that differ only
-/// through a link get separate anchors and separate audit-binding digests.
+/// The keyring coordinate must exist before the log file does, so
+/// [`std::fs::canonicalize`] cannot be used. Links are not resolved: two paths
+/// that differ only through a link get separate anchors and binding digests.
 #[must_use]
 pub fn normalize_path_lexically(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -801,9 +751,8 @@ pub fn normalize_path_lexically(path: &Path) -> PathBuf {
 
 /// SHA-256 of the lexically normalized `log_path`.
 ///
-/// The one digest of a log path: the anchor's keyring account and the audit
-/// binding both derive from it, so the two cannot disagree about which file a
-/// profile names.
+/// The keyring accounts and the audit binding all derive from this digest, so
+/// they cannot disagree about which file a profile names.
 #[must_use]
 pub fn log_path_sha256(log_path: &Path) -> [u8; 32] {
     let normalized = normalize_path_lexically(log_path);
@@ -812,14 +761,8 @@ pub fn log_path_sha256(log_path: &Path) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// Derives the keyring account name that holds the anchor for `log_path`,
-/// given the profile's audit-key account as the base.
-///
-/// The suffix is the first `PATH_DIGEST_HEX_LEN` hex characters of
-/// [`log_path_sha256`], so the anchor follows the FILE the profile points at.
-/// A repointed `audit_log_path` therefore has an anchor coordinate of its own,
-/// and the audit binding refuses the repointed path until the operator
-/// acknowledges it.
+/// The keyring account that holds the anchor of `log_path`, derived from the
+/// account of the profile's audit key.
 #[must_use]
 pub fn tip_anchor_account(base_account: &str, log_path: &Path) -> String {
     tip_anchor_account_for_digest(base_account, &log_path_sha256(log_path))
@@ -827,8 +770,8 @@ pub fn tip_anchor_account(base_account: &str, log_path: &Path) -> String {
 
 /// [`tip_anchor_account`] for a path known only by its [`log_path_sha256`].
 ///
-/// The repair verb reads the anchor of a path a profile no longer names, and
-/// the audit binding records that path only as its digest.
+/// The audit binding records a path only as this digest. The repair needs the
+/// anchor of a path that the profile no longer names.
 #[must_use]
 pub fn tip_anchor_account_for_digest(base_account: &str, path_sha256: &[u8; 32]) -> String {
     let digest = crate::hex::encode(path_sha256);
@@ -836,15 +779,13 @@ pub fn tip_anchor_account_for_digest(base_account: &str, path_sha256: &[u8; 32])
     format!("{base_account}-tip-{suffix}")
 }
 
-/// Derives the keyring account name holding the re-anchor counter that sits
-/// beside the anchor for `log_path`.
+/// The keyring account that holds the re-anchor counter of `log_path`.
 #[must_use]
 pub fn reanchor_count_account(base_account: &str, log_path: &Path) -> String {
     reanchor_count_account_for_digest(base_account, &log_path_sha256(log_path))
 }
 
-/// [`reanchor_count_account`] for a path known only by its
-/// [`log_path_sha256`].
+/// [`reanchor_count_account`] for a path known only by its digest.
 #[must_use]
 pub fn reanchor_count_account_for_digest(base_account: &str, path_sha256: &[u8; 32]) -> String {
     format!(
@@ -853,13 +794,14 @@ pub fn reanchor_count_account_for_digest(base_account: &str, path_sha256: &[u8; 
     )
 }
 
-/// Derives the account holding the outbox commitment for `log_path`.
+/// The keyring account that holds the outbox state of `log_path` for
+/// generation 0. Later generations and owner states derive from it.
 #[must_use]
 pub fn outbox_state_account(base_account: &str, log_path: &Path) -> String {
     outbox_state_account_for_digest(base_account, &log_path_sha256(log_path))
 }
 
-/// Derives the outbox account from the log path's digest.
+/// [`outbox_state_account`] for a path known only by its digest.
 #[must_use]
 pub fn outbox_state_account_for_digest(base_account: &str, path_sha256: &[u8; 32]) -> String {
     format!(
@@ -873,22 +815,23 @@ pub(crate) const REANCHOR_COUNTER: &str = "audit_log_hash_chain_key_id (reanchor
 pub(crate) const OUTBOX_STATE: &str = "audit_log_hash_chain_key_id (outbox state)";
 pub(crate) const CARRIER_RECORD: &str = "audit_log_hash_chain_key_id (carrier record)";
 
-/// The path-scoped keyring entries derived beside an audit chain key.
+/// The keyring entries of one log that derive directly from its audit key.
 ///
-/// The writer's keyring store and profile scope checks share these coordinates.
+/// The per-generation commitments and owner states are not listed. They derive
+/// from `outbox_state`.
 pub struct AuditKeyringEntries {
-    /// The authenticated log tip.
+    /// The anchored tip.
     pub tip_anchor: KeyringEntryRef,
-    /// The monotonic count of acknowledged reanchors.
+    /// The monotonic count of re-anchors.
     pub reanchor_counter: KeyringEntryRef,
-    /// The pending outbox commitment.
+    /// The outbox commitment of generation 0.
     pub outbox_state: KeyringEntryRef,
-    /// The protected carrier identities.
+    /// The carrier record.
     pub carrier_record: KeyringEntryRef,
 }
 
 impl AuditKeyringEntries {
-    /// Derives every companion entry from the audit key and log path digest.
+    /// Derives the entries from the audit key and the log path digest.
     #[must_use]
     pub fn for_path_digest(audit_key: &KeyringEntryRef, path_sha256: &[u8; 32]) -> Self {
         Self {
@@ -914,7 +857,7 @@ impl AuditKeyringEntries {
         }
     }
 
-    /// Enumerates every companion entry in profile scope order.
+    /// The entries with their labels, in the order of the profile scope checks.
     pub(crate) fn into_scope_entries(self) -> [(&'static str, KeyringEntryRef); 4] {
         // Exhaustive destructuring requires each added coordinate to enter scope checks.
         let Self {
@@ -931,8 +874,6 @@ impl AuditKeyringEntries {
         ]
     }
 }
-
-// ── In-memory store for tests ────────────────────────────────────────────────
 
 /// An in-process [`TipAnchorStore`] for tests that exercise the writer's anchor
 /// semantics without a platform keyring.
@@ -1377,8 +1318,6 @@ impl TipAnchorStore for InMemoryTipAnchorStore {
         Ok((state.reanchors > 0).then_some(state.reanchors))
     }
 }
-
-// ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

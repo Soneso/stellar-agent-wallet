@@ -1,95 +1,79 @@
-//! Canonical Stellar protocol constants shared across workspace crates.
-//!
-//! Centralizes the shared protocol constants in one place so every tool
-//! handler, pre-flight check, and test imports from a single authoritative
-//! location.
+//! Protocol values, and the local bounds the wallet sets on network fees.
 
-/// The number of stroops in one XLM (10,000,000).
-///
-/// Physically defined in [`crate::amount`] alongside the compile-time
-/// assertion that ties it to `STELLAR_DECIMALS`; re-exported here so callers
-/// can import the shared Stellar protocol constants from one location without
-/// depending on the `amount` module path.
 pub use crate::amount::STROOPS_PER_XLM;
 
-/// The Stellar protocol base reserve in stroops (0.5 XLM per reserve unit).
+/// The base reserve in stroops, 0.5 XLM.
 ///
-/// Per [CAP-0033](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0033.md)
-/// the minimum XLM of an account grows by this amount for each signer, credit
-/// trustline, offer and data entry whose reserve it pays, its own or one it
-/// sponsors. The constants below give the entries that take more. The
-/// validators can change the value with a ledger upgrade. No ledger read
-/// confirms this constant, so after such an upgrade the wallet counts with the
-/// value of its build.
+/// An account's required reserve is `(ACCOUNT_BASE_RESERVE_ENTRIES + subentries +
+/// sponsoring - sponsored) * BASE_RESERVE_STROOPS`
+/// ([CAP-0033](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0033.md)).
+/// Selling liabilities reduce the spendable XLM further.
 ///
-/// The minimum reserve is
-/// `(ACCOUNT_BASE_RESERVE_ENTRIES + subentry_count + num_sponsoring - num_sponsored) * BASE_RESERVE_STROOPS`.
-/// Spendable XLM excludes this reserve and selling liabilities.
+/// Validators can change the value by a ledger upgrade. The wallet does not read
+/// it from the network, so it then counts with the value of its build.
 pub const BASE_RESERVE_STROOPS: i64 = 5_000_000;
 
-/// The entries an account counts toward its own reserve before any subentry.
-///
-/// The protocol charges the account entry itself two base reserves, so an
-/// account without subentries or sponsorship holds at least 1 XLM.
+/// The base reserves of an account without subentries or sponsorship.
 pub const ACCOUNT_BASE_RESERVE_ENTRIES: i64 = 2;
 
-/// The subentries a liquidity pool share trustline counts toward its
-/// account's reserve under
-/// [CAP-0038](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0038.md).
+/// The subentries that one pool share trustline adds to its account's reserve
+/// ([CAP-0038](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0038.md)).
 pub const POOL_SHARE_TRUSTLINE_SUBENTRIES: i64 = 2;
 
-/// Maximum claimants of a claimable balance, from Stellar-transaction.x `CreateClaimableBalanceOp.claimants<10>`.
+/// The most claimants of a claimable balance, from Stellar-transaction.x
+/// `CreateClaimableBalanceOp.claimants<10>`.
 ///
-/// The payer of a claimable balance holds one base reserve for each claimant,
-/// so this is also the most base reserves one claimable balance takes.
+/// Its payer holds one base reserve for each claimant, so this also bounds the
+/// base reserves of one claimable balance.
 pub const MAX_CLAIMABLE_BALANCE_CLAIMANTS: i64 = 10;
 
-/// Default classic-operation fee in stroops (100 stroops = 0.00001 XLM).
+/// The classic fee per operation in stroops when neither the caller nor the
+/// profile sets one.
 ///
-/// The Stellar protocol minimum base fee per operation is 100 stroops per
-/// [CAP-0005](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0005.md).
-/// Classic operations use this fallback when no explicit or profile fee applies.
-///
-/// The type is `u32` because the XDR `Transaction::fee` field is `Uint32`;
-/// sub-stroop precision is not representable in the Stellar protocol.
-///
+/// It is the network's minimum base fee. `require_minimum_fee` in
+/// `stellar-agent-network` refuses a lower explicit or profile fee; the fee of an
+/// existing envelope is not compared with it. Validators can change the minimum
+/// by a ledger upgrade.
 pub const DEFAULT_CLASSIC_FEE_STROOPS: u32 = 100;
 
-/// Maximum operations in a classic transaction, from Stellar-transaction.x `Transaction.operations<100>`.
+/// The most operations one transaction holds, from Stellar-transaction.x
+/// `Transaction.operations<100>`.
 pub const MAX_TRANSACTION_OPERATIONS: u32 = 100;
 
-/// Maximum signatures on a transaction or fee-bump envelope, from Stellar-transaction.x `DecoratedSignature signatures<20>`.
+/// The most signatures on a transaction or fee-bump envelope, from
+/// Stellar-transaction.x `DecoratedSignature signatures<20>`.
 pub const MAX_TRANSACTION_SIGNATURES: u32 = 20;
 
-/// Ceiling, in stroops, on the Soroban resource fee a simulation answer may
-/// report for a contract call (1 XLM = 10,000,000 stroops).
+/// The highest resource fee in stroops that a simulation may report for a
+/// contract call, 1 XLM.
 ///
-/// Applies to x402 and MPP sponsored payments, smart-account calls, and
-/// timelock calls as a local bound on the simulated resource fee.
+/// The endpoint supplies that fee and the wallet signs it. This local bound
+/// limits what a dishonest endpoint can make an x402, MPP, smart-account or
+/// timelock transaction cost. `simulated_resources` in `stellar-agent-network`
+/// enforces it. A classic-asset payment to a contract has its own total cap,
+/// [`ContractTransferFeeCap`](crate::sac_payment::ContractTransferFeeCap).
 pub const MAX_RESOURCE_FEE_STROOPS: u32 = 10_000_000;
 
-/// Ceiling, in stroops, on the Soroban resource fee a simulation answer may
-/// report for one deployment step (10 XLM = 100,000,000 stroops).
+/// The highest resource fee in stroops that a simulation may report for one
+/// deployment step, 10 XLM: the upload of code or the creation of a contract.
 ///
-/// Covers the upload of a contract's code and the creation of a contract from
-/// it. The first upload of the largest vendored contract, 46,253 bytes, costs
-/// 27,069,490 stroops in a testnet simulation of 2026-12-23. Mainnet charges
-/// more for the same code, so the value holds for testnet deployments only.
+/// A testnet simulation of the first upload of the largest vendored contract,
+/// 46,253 bytes, reported 27,069,490 stroops. The deployment functions refuse
+/// mainnet, so no mainnet fee sets this bound.
 pub const MAX_DEPLOY_RESOURCE_FEE_STROOPS: u32 = 100_000_000;
 
-/// Estimated Stellar ledger close interval in seconds (5 seconds).
+/// The assumed time between two ledgers in seconds.
 ///
-/// The @x402/stellar reference implementation falls back to 5 seconds when
-/// deriving Soroban authorization entry expiration ledgers.
+/// Real intervals differ, so a ledger bound derived from it is an estimate.
+/// Each caller picks the rounding: x402 rounds a signature window up, MPP down.
 pub const ESTIMATED_LEDGER_CLOSE_SECONDS: u32 = 5;
 
-/// All-zero placeholder G-strkey used as the outer transaction source account
-/// when building and simulating sponsored Soroban payments.
+/// The all-zero account, as transaction source while a sponsored payment is
+/// built and simulated.
 ///
-/// Using a source distinct from the payer forces the payer's transfer
-/// authorization to surface as a signable `Address` entry rather than a
-/// `SourceAccount` credential; the settling facilitator or server rebuilds the
-/// outer transaction with its own source account before submission.
+/// A source other than the payer makes the simulation return the payer's
+/// authorization as an `Address` entry, which the wallet signs on its own. The
+/// facilitator or server replaces the source before it submits.
 pub const SPONSORED_PLACEHOLDER_SOURCE: &str =
     "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 

@@ -1,13 +1,4 @@
-//! The oracle a protected profile needs before enablement and protected writes.
-//!
-//! An oracle is usable when the profile sets `oracle_provider_url` and holds
-//! the matching `providers.oracle` record. The profile loader checks that
-//! record when it reads the file: an HTTPS endpoint, a host other than the
-//! primary's, an operator other than the primary's, and the independence
-//! assertion.
-//! [`require_protected_oracle`](crate::protected::oracle::require_protected_oracle)
-//! decides presence on a supplied profile, so `profile enable-protections`, the CLI
-//! write path, and the MCP write admission refuse with the same code.
+//! The oracle a protected profile needs before enablement and before a write.
 
 use crate::error::{ProtectedOracleGap, ValidationError};
 use crate::profile::schema::Profile;
@@ -28,29 +19,40 @@ fn present_protected_oracle_url(profile: &Profile) -> Result<&url::Url, Validati
     Ok(url)
 }
 
-/// Checks oracle URL and record presence without selecting scope or reading disk.
+/// Refuses a profile that names no oracle.
 ///
-/// The check reads presence only; whether the endpoint answers is the
-/// action's own concern when it reads the oracle.
+/// The check reads two fields and nothing else. The profile loader has already
+/// checked the record of a stored profile: its host, its operator, and its
+/// independence of the primary. Whether the oracle answers shows only when a
+/// write reads it.
 ///
 /// # Errors
 ///
 /// [`ValidationError::ProtectedOracleRequired`] with
 /// [`ProtectedOracleGap::UrlMissing`] when `oracle_provider_url` is unset, and
-/// with [`ProtectedOracleGap::RecordMissing`] when the URL is set and the
-/// profile holds no `providers.oracle` record.
+/// with [`ProtectedOracleGap::RecordMissing`] when only the `providers.oracle`
+/// record is missing.
 pub fn require_protected_oracle(profile: &Profile) -> Result<(), ValidationError> {
     present_protected_oracle_url(profile).map(|_| ())
 }
 
-/// Checks the consumed oracle and primary records against the stored profile.
+/// Checks the oracle of `profile` and compares it with the stored profile.
 ///
-/// This local check performs no network or keyring access.
+/// The oracle URL and the primary and oracle provider records must equal the
+/// stored ones, so the check rejects a `profile` that disagrees with the stored
+/// profile. The primary URL is not compared;
+/// [`verify_enablement`](crate::protected::enablement::verify_enablement)
+/// compares the primary host. The check uses neither the network nor the
+/// keyring.
 ///
 /// # Errors
-/// Returns the oracle presence refusal, or `ProtectionsEnablementInvalid` naming
-/// `on_disk` for an invalid stored profile and `oracle_provider` for invalid
-/// supplied provider configuration or record drift.
+///
+/// - [`ValidationError::ProtectedOracleRequired`] when `profile` or the stored
+///   profile names no oracle.
+/// - [`ValidationError::ProtectionsEnablementInvalid`] with the binding
+///   `on_disk` when the stored profile does not load. The binding is
+///   `oracle_provider` when an endpoint URL or a provider record of `profile` is
+///   invalid, or when the oracle URL or a record differs from the stored one.
 pub fn verify_enablement_oracle(
     name: &str,
     profile: &Profile,

@@ -1,54 +1,21 @@
-//! Verification of a WebAuthn registration response against the challenge,
-//! origin and relying party its caller issued, and the confirmation code
-//! that binds a verified credential to the person at the terminal.
+//! Verification of a WebAuthn registration, and the code that ties the new passkey
+//! to the person at the terminal.
 //!
-//! A registration page runs `navigator.credentials.create()` over a 32-byte
-//! challenge its server issued and posts the credential ID, the uncompressed
-//! SEC1 public key, and the authenticator's `clientDataJSON` and
-//! `attestationObject`. [`verify_registration_response`] accepts the response
-//! only when:
+//! # What a verified response does not prove
 //!
-//! - the credential ID is [`CREDENTIAL_ID_MIN_BYTES`] to
-//!   [`CREDENTIAL_ID_MAX_BYTES`] bytes and the key is a 65-byte uncompressed
-//!   SEC1 point on P-256;
-//! - `clientDataJSON` is at most [`MAX_CLIENT_DATA_JSON_BYTES`] bytes, a
-//!   JSON object whose `type` is `webauthn.create`, whose `challenge` is the
-//!   caller's challenge (compared in constant time), whose `origin` is
-//!   exactly the caller's origin, which carries no `topOrigin` member at all,
-//!   and whose `crossOrigin` member is absent or `false`;
-//! - `attestationObject` is at most [`MAX_ATTESTATION_OBJECT_BYTES`] bytes,
-//!   a CBOR map of exactly `fmt`, `attStmt` and `authData`, with
-//!   `fmt = "none"` and an empty `attStmt`;
-//! - `authData` names the SHA-256 of the caller's relying-party ID as its RP
-//!   ID hash, sets the user-present, user-verified and
-//!   attested-credential-data flags, never sets backup state without backup
-//!   eligibility, carries the posted credential ID, and a COSE EC2 key on
-//!   P-256 for ES256 whose point is on the curve and equals the posted SEC1
-//!   key; an extension map is accepted only when its flag is set, and nothing
-//!   may follow it.
+//! The accepted attestation format `none` carries no statement about the
+//! authenticator. So a verified response is no evidence of certified hardware, and
+//! it does not prove possession of the private key. Whoever ran the ceremony wrote
+//! the response.
 //!
-//! # What the verification establishes
+//! It proves that the response answers the caller's challenge, at the caller's
+//! origin and for the caller's relying party. The posted ID and key are those that
+//! the authenticator data names.
 //!
-//! The `none` attestation format carries no statement about the
-//! authenticator, so a verified response is not evidence of certified
-//! hardware, and it does not prove possession of the private key: the
-//! response is self-asserted by whoever ran the ceremony. It establishes that
-//! the response was produced for the caller's challenge, at the caller's
-//! origin, for the caller's relying party, with user verification, and that
-//! the posted credential ID and key are the ones the authenticator data
-//! names. The caller's [`ConfirmationCode`] is what binds the credential to
-//! the person at the terminal: the page computes the code from the
-//! credential its own ceremony created, and the terminal accepts the
-//! credential only when the code typed there is the code of the credential
-//! the server holds.
-//!
-//! # Bounded decoding
-//!
-//! Both encoded fields are capped before base64 decoding and again after.
-//! The CBOR decoder accepts only definite-length items with minimal-length
-//! arguments, no tags, no floating-point or undefined values, no duplicate
-//! map keys, a bounded nesting depth and item count, and no trailing bytes.
-//! It imposes no order on map keys.
+//! The [`ConfirmationCode`] closes the gap. The page computes it from the passkey
+//! that its own ceremony created. The caller must accept the passkey only when the
+//! person types that code at the terminal. A substituted passkey is
+//! detected unless the confirmation codes collide.
 
 mod cbor;
 
@@ -63,12 +30,10 @@ pub use super::registration_input::{
     CREDENTIAL_ID_MAX_BYTES, CREDENTIAL_ID_MIN_BYTES, PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN,
 };
 
-/// The COSE algorithm a registration ceremony requests and the verifier
-/// accepts: ES256 (RFC 9053 section 2.1).
+/// The COSE algorithm that a registration requests and the verifier accepts: ES256.
 pub const COSE_ALG_ES256: i64 = -7;
 
-// COSE_Key common and EC2 key-type labels and values (RFC 9052 section 7,
-// RFC 9053 section 7.1.1) and P-256 coordinate length in bytes.
+// Labels and values of a COSE_Key with key type EC2 (RFC 9052 and RFC 9053).
 const COSE_KEY_LABEL_KTY: i64 = 1;
 const COSE_KEY_LABEL_ALG: i64 = 3;
 const COSE_KEY_LABEL_CRV: i64 = -1;
@@ -78,62 +43,38 @@ const COSE_KTY_EC2: i64 = 2;
 const COSE_CRV_P256: i64 = 1;
 const P256_COORD_BYTES: usize = 32;
 
-/// Maximum decoded `clientDataJSON` size in bytes.
+/// The longest decoded `clientDataJSON` that the verifier accepts, in bytes.
 pub const MAX_CLIENT_DATA_JSON_BYTES: usize = 1024;
 
-/// Maximum decoded `attestationObject` size in bytes.
+/// The longest decoded `attestationObject` that the verifier accepts, in bytes.
 pub const MAX_ATTESTATION_OBJECT_BYTES: usize = 2048;
 
-/// Domain separator of the confirmation code a passkey registration page
-/// shows. It differs from every enrollment domain, so a code of one ceremony
-/// never confirms another.
+/// The domain of the [`ConfirmationCode`] of a smart-account passkey registration.
+///
+/// Each kind of enrollment has its own domain, so a code of one never confirms
+/// another.
 pub const PASSKEY_REGISTRATION_CODE_DOMAIN: &[u8] =
     b"stellar-agent-passkey-registration-confirmation:v1";
 
-/// Fixed-length prefix of `authenticatorData` before the credential ID:
-/// RP ID hash (32), flags (1), counter (4), AAGUID (16), ID length (2).
+/// RP-ID hash (32), flags (1), counter (4), AAGUID (16) and credential-ID length (2).
 const AUTH_DATA_FIXED_LEN: usize = 32 + 1 + 4 + 16 + 2;
 
-/// Number of hexadecimal characters in a confirmation code.
 const CONFIRMATION_CODE_HEX_LEN: usize = 16;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Encodings
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Decodes canonical unpadded base64url of 1 to `max` bytes.
-///
-/// An encoding longer than `max` bytes can need is refused before it is
-/// decoded, the empty string is refused, and the decoded bytes must encode
-/// back to exactly `text`, so one byte string has one accepted text form.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::approval::webauthn_registration::decode_b64url_capped;
-///
-/// assert_eq!(decode_b64url_capped("AQI", 2), Some(vec![1, 2]));
-/// assert_eq!(decode_b64url_capped("AQI", 1), None);
-/// assert_eq!(decode_b64url_capped("AQI=", 2), None);
-/// assert_eq!(decode_b64url_capped("", 2), None);
-/// ```
+/// Decodes canonical unpadded base64url of 1 to `max` bytes, or returns `None`.
 #[must_use]
 pub fn decode_b64url_capped(text: &str, max: usize) -> Option<Vec<u8>> {
     super::presence::decode_canonical_b64url(text, 1, max)
 }
 
-/// `bytes` as an uncompressed SEC1 point on P-256, or `None` when it is not
-/// 65 bytes, does not start with `0x04`, or is not on the curve.
+/// Returns `bytes` as an uncompressed SEC1 point, or `None` when it is no point on
+/// P-256.
 pub(super) fn uncompressed_p256_point(
     bytes: &[u8],
 ) -> Option<[u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN]> {
     let key: [u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN] = bytes.try_into().ok()?;
     (key[0] == 0x04 && p256::PublicKey::from_sec1_bytes(&key).is_ok()).then_some(key)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Response, expectation and verified registration
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// The decoded fields of a registration response, as the page posted them.
 ///
@@ -161,17 +102,14 @@ impl std::fmt::Debug for RegistrationResponse<'_> {
     }
 }
 
-/// What the caller issued the registration ceremony for.
-///
-/// `Debug` omits the challenge.
+/// What the caller issued the registration for. `Debug` omits the challenge.
 #[derive(Clone, Copy)]
 pub struct RegistrationExpectation<'a> {
-    /// The 32-byte challenge the page passed to `navigator.credentials.create()`.
+    /// The challenge that the page passed to `navigator.credentials.create()`.
     pub challenge: &'a [u8; 32],
-    /// The exact origin the page was served from, such as
-    /// `http://localhost:8080`.
+    /// The exact origin that served the page, for example `http://localhost:8080`.
     pub origin: &'a str,
-    /// The relying-party ID the credential is bound to, such as `localhost`.
+    /// The relying-party ID that the page requested, for example `localhost`.
     pub rp_id: &'a str,
 }
 
@@ -186,7 +124,7 @@ impl std::fmt::Debug for RegistrationExpectation<'_> {
 
 /// A registration response that passed [`verify_registration_response`].
 ///
-/// Only the verifier constructs one; `Debug` shows nothing of it.
+/// Only the verifier constructs one. `Debug` shows no field.
 pub struct VerifiedRegistration {
     credential_id: Vec<u8>,
     public_key_sec1: [u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN],
@@ -194,19 +132,19 @@ pub struct VerifiedRegistration {
 }
 
 impl VerifiedRegistration {
-    /// The raw credential ID the authenticator data names.
+    /// Returns the raw credential ID.
     #[must_use]
     pub fn credential_id(&self) -> &[u8] {
         &self.credential_id
     }
 
-    /// The uncompressed SEC1 public key the authenticator data names.
+    /// Returns the uncompressed SEC1 public key.
     #[must_use]
     pub fn public_key_sec1(&self) -> &[u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN] {
         &self.public_key_sec1
     }
 
-    /// The signature counter the authenticator data carried.
+    /// Returns the signature counter of the registration. No signature covers it.
     #[must_use]
     pub fn sign_count(&self) -> u32 {
         self.sign_count
@@ -220,14 +158,14 @@ impl std::fmt::Debug for VerifiedRegistration {
     }
 }
 
-/// Why a registration response was not accepted.
+/// The refusal of a registration response.
 ///
-/// One value for every rule, so a caller cannot tell an attacker which rule
-/// the response broke.
+/// It is one value for each rule, so an attacker does not learn which rule the
+/// response broke.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationVerifyError {
-    /// The response does not satisfy the verification rules.
+    /// The response breaks a rule of [`verify_registration_response`].
     Invalid,
 }
 
@@ -239,17 +177,28 @@ impl std::fmt::Display for RegistrationVerifyError {
 
 impl std::error::Error for RegistrationVerifyError {}
 
-/// Verifies `response` as the answer to the ceremony `expected` describes.
+/// Verifies `response` as the answer to the ceremony that `expected` describes.
 ///
-/// Applies every rule of the module documentation, in this order: the
-/// credential ID bounds and the posted key, the sizes of the client data and
-/// the attestation object, the client data, the attestation object and its
-/// authenticator data under `expected.rp_id`, and the equality of the
-/// attested credential ID and key with the posted ones.
+/// The rules are:
+///
+/// - The credential ID has 16 to 64 bytes, and the key is an uncompressed point on
+///   P-256.
+/// - The client data has at most [`MAX_CLIENT_DATA_JSON_BYTES`] and the type
+///   `webauthn.create`. It names the expected challenge and origin, and
+///   [`ClientDataOrigin::matches`](super::webauthn::ClientDataOrigin::matches)
+///   holds.
+/// - The attestation object has at most [`MAX_ATTESTATION_OBJECT_BYTES`]. It holds
+///   exactly `fmt`, `attStmt` and `authData`, with the format `none` and an empty
+///   statement.
+/// - The authenticator data names the expected relying party. Its flags report that
+///   the user was present and verified. No signature proves those flags. No backup
+///   state is set without backup eligibility.
+/// - The authenticator data holds the posted credential ID and, as an ES256 key, the
+///   posted public key. Only an announced extension map may follow.
 ///
 /// # Errors
 ///
-/// [`RegistrationVerifyError::Invalid`] for any rule the response breaks.
+/// [`RegistrationVerifyError::Invalid`] for any broken rule.
 pub fn verify_registration_response(
     response: &RegistrationResponse<'_>,
     expected: &RegistrationExpectation<'_>,
@@ -288,16 +237,8 @@ pub fn verify_registration_response(
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// clientDataJSON
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The `CollectedClientData` members the verifier reads. Other members are
-/// ignored, as WebAuthn requires; a member that appears twice refuses.
-///
-/// `crossOrigin` and `topOrigin` are `None` only when the member is absent:
-/// an explicit JSON `null` is a present member, so `crossOrigin: null`
-/// refuses as a non-boolean and `topOrigin: null` refuses as present.
+/// The members of the client data that decide. A duplicate of one is refused, and
+/// other members are ignored, as WebAuthn requires.
 #[derive(Deserialize)]
 struct CollectedClientData {
     #[serde(rename = "type")]
@@ -329,11 +270,6 @@ fn verify_client_data(
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// attestationObject and authenticatorData
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// What the attestation object's authenticator data attests.
 struct AttestedCredential<'a> {
     credential_id: &'a [u8],
     public_key_sec1: [u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN],
@@ -423,9 +359,8 @@ fn parse_auth_data<'a>(
     })
 }
 
-/// Reads a COSE_Key of exactly the five labels an ES256 EC2 key on P-256
-/// has, and returns its point in uncompressed SEC1 form once it is on the
-/// curve.
+/// Reads a COSE_Key with exactly the five labels of an ES256 key on P-256, and
+/// refuses a point off the curve.
 fn parse_cose_es256(
     key: &Cbor<'_>,
 ) -> Result<[u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN], RegistrationVerifyError> {
@@ -462,30 +397,21 @@ fn parse_cose_es256(
     uncompressed_p256_point(&sec1).ok_or(Invalid)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Confirmation code
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The confirmation code a registration page shows for the credential its
-/// own ceremony created.
+/// The code that a registration page shows for the passkey it created.
 ///
-/// The code is the first 16 lowercase hexadecimal characters of SHA-256 over
-/// the domain, the 32-byte challenge, the credential ID's length as a
-/// big-endian `u32` followed by the ID, and the 65-byte SEC1 public key. The
-/// page shows it as four groups of four separated by `-`. A server holding a
-/// verified credential computes the same code from that credential; the code
-/// the person types at the terminal matches only when the server's
-/// credential is the one the page created.
+/// It is the first 16 lowercase hex characters of
+/// `SHA-256(domain || challenge32 || u32be(len(id)) || id || public_key_sec1)`. The
+/// page shows them in four groups of four with `-` between them.
 ///
-/// `Debug` shows nothing of the digits; there is no `Display` and no serde,
-/// so the expected code never reaches a log or a file.
+/// The server compares the typed code with the code of the passkey that it holds.
+/// They match only when the page created that passkey. The type has no `Display` and
+/// no serde, so the expected code reaches neither a log nor a file.
 pub struct ConfirmationCode {
     digits: [u8; CONFIRMATION_CODE_HEX_LEN],
 }
 
 impl ConfirmationCode {
-    /// The code of `credential_id` and `public_key_sec1`, registered over
-    /// `challenge`, under `domain`.
+    /// Computes the code of a passkey that was registered over `challenge`.
     #[must_use]
     pub fn compute(
         domain: &[u8],
@@ -508,12 +434,9 @@ impl ConfirmationCode {
         Self { digits }
     }
 
-    /// Whether `typed` is this code.
+    /// Returns whether `typed` is this code, compared in constant time.
     ///
-    /// Surrounding whitespace is dropped, `-` and space separators are
-    /// removed, and ASCII letters are lowercased; anything that is not then
-    /// exactly 16 hexadecimal digits does not match. The comparison of the
-    /// digits runs in constant time.
+    /// Outer whitespace, `-`, spaces and the letter case do not count.
     #[must_use]
     pub fn matches(&self, typed: &str) -> bool {
         normalize_submitted_code(typed)
@@ -543,9 +466,6 @@ impl std::fmt::Debug for ConfirmationCode {
     }
 }
 
-/// Normalizes a typed code: surrounding whitespace is dropped, `-` and space
-/// separators are removed, and ASCII letters are lowercased. Anything that
-/// is not then exactly 16 hexadecimal digits is malformed.
 fn normalize_submitted_code(typed: &str) -> Option<[u8; CONFIRMATION_CODE_HEX_LEN]> {
     let mut digits = [0u8; CONFIRMATION_CODE_HEX_LEN];
     let mut count = 0;

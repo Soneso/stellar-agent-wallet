@@ -1,51 +1,9 @@
-//! `process_uid_for_attestation()`: platform-stable user identity for attestation binding.
+//! Who approves: the operating-system user, or an operator with a passkey.
 //!
-//! Provides a platform-stable string representing the calling process's
-//! user identity, used as an input to the attestation HMAC to defend against
-//! cross-account-on-host replay.
-//!
-//! # Platform behavior
-//!
-//! - **Linux:** stats `/proc/self`, whose owner UID is the calling process's
-//!   effective UID, and falls back to an ephemeral `tempfile::tempfile()`
-//!   stat if `/proc/self` fails. Rendered as decimal ASCII (e.g. `"1000"`).
-//! - **Other Unix (macOS, BSD, etc.):** creates an ephemeral file via
-//!   `tempfile::tempfile()` and stats its owner UID. A freshly created file
-//!   is owned by the creating process's effective UID, matching `getuid(2)`
-//!   for non-setuid invocations.
-//! - **Windows:** returns the current process token user's SID string
-//!   (for example, `"S-1-5-21-..."`) via the `stellar-agent-windows-identity`
-//!   safe wrapper around Win32 token APIs.
-//! - **Other non-Unix:** returns the stable stub `"non-unix-stub"`.
-//!
-//! # Why not `libc::getuid()` directly?
-//!
-//! `stellar-agent-core` uses `#![deny(unsafe_code)]`, with an exception only
-//! for the seed-page allocation module. Reading `/proc/self` (Linux, with a
-//! `tempfile::tempfile()` fallback) or `tempfile::tempfile()` (other Unix)
-//! avoids FFI and returns the same UID value `getuid(2)` would for
-//! non-setuid invocations.
-//!
-//! # Why not `current_exe()` UID?
-//!
-//! `std::env::current_exe()` returns the **binary file's** owner UID, which
-//! on Linux package-managed installs is `root` (0) rather than the running
-//! user.  The attestation binding requires the **process's** UID, so this
-//! module derives that explicitly.
-//!
-//! # Security posture
-//!
-//! The value is NOT a secrecy-sensitive value; it is a cross-account
-//! non-replay binding.  Its purpose is to prevent a different local user
-//! from replaying an attestation blob minted by another user on the same
-//! host.  The HMAC key is the actual secret; the user ID is the binding
-//! discriminant.
+//! The user ID is no secret. It is bound into the approval attestation, so that a
+//! blob of one user does not verify for another user of the same host.
 
 use super::error::ApprovalError;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Unix implementation
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(unix)]
 mod platform {
@@ -53,70 +11,37 @@ mod platform {
 
     use super::ApprovalError;
 
-    /// Returns the calling process's effective UID as a decimal ASCII string.
+    /// Reads the user ID without FFI, because this crate forbids unsafe code outside
+    /// its seed-page allocator.
     ///
-    /// Strategy:
-    ///
-    /// 1. **Linux:** stat `/proc/self` for the process's effective UID; if that
-    ///    fails, fall back to creating an ephemeral file via
-    ///    `tempfile::tempfile()` and reading its owner UID.
-    /// 2. **Other Unix (macOS, BSD, etc.):** create an ephemeral file via
-    ///    `tempfile::tempfile()` and read its owner UID.
-    /// 3. If the platform strategy fails, returns
-    ///    [`ApprovalError::ProcessUidUnavailable`]. `"0"` is not used as a
-    ///    fallback because it collides with root's UID and would allow
-    ///    cross-root-replay.
-    ///
-    /// Uses only safe Rust (no FFI), as required outside the seed-page allocation module.
-    /// Both mechanisms match `getuid(2)` semantics for non-setuid invocations,
-    /// which is the wallet's invariant invocation profile.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ApprovalError::ProcessUidUnavailable`] when both `/proc/self`
-    /// and `tempfile::tempfile()` fail on Linux, or when `tempfile::tempfile()`
-    /// fails on other Unix targets.
+    /// A new temporary file belongs to the effective user of the process. The owner of
+    /// the executable would be wrong: an installed package belongs to root.
     pub(super) fn process_uid_for_attestation() -> Result<String, ApprovalError> {
-        // Linux: /proc/self is the canonical zero-I/O path.
+        // `/proc/self` needs no file to be created.
         #[cfg(target_os = "linux")]
         if let Ok(meta) = std::fs::metadata("/proc/self") {
             return Ok(meta.uid().to_string());
         }
 
-        // macOS / BSD / other Unix: ephemeral file owned by the calling
-        // process's effective UID.  The temp file is unlinked on Drop.
         if let Ok(f) = tempfile::tempfile()
             && let Ok(meta) = f.metadata()
         {
             return Ok(meta.uid().to_string());
         }
 
-        // Both strategies failed.  "0" is not used as a fallback because it
-        // collides with root's UID and would allow cross-root-replay.
+        // No fallback to "0": that is root's user ID, so root could replay the blob.
         Err(ApprovalError::ProcessUidUnavailable {
             detail: "both /proc/self stat and tempfile UID derivation failed".to_owned(),
         })
     }
 }
 
-// -----------------------------------------------------------------------------
-// Windows implementation
-// -----------------------------------------------------------------------------
-
 #[cfg(target_os = "windows")]
 mod platform {
     use super::ApprovalError;
 
-    /// Returns the current process token user's SID string.
-    ///
-    /// The Win32 calls live in `stellar-agent-windows-identity`, a tiny safe
-    /// wrapper crate. Keeping that FFI outside core preserves its unsafe-code
-    /// restriction: only the seed-page allocation module has an exception.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ApprovalError::ProcessUidUnavailable`] if the Windows token
-    /// query or SID conversion fails.
+    // The Win32 calls live in their own crate, because this one forbids unsafe code
+    // outside its seed-page allocator.
     pub(super) fn process_uid_for_attestation() -> Result<String, ApprovalError> {
         stellar_agent_windows_identity::current_user_sid_string().map_err(|e| {
             ApprovalError::ProcessUidUnavailable {
@@ -126,128 +51,62 @@ mod platform {
     }
 }
 
-// -----------------------------------------------------------------------------
-// Other non-Unix stub
-// -----------------------------------------------------------------------------
-
 #[cfg(not(any(unix, target_os = "windows")))]
 mod platform {
     use super::ApprovalError;
 
-    /// Returns a stable non-Unix stub for platforms without a wallet-owned
-    /// approval identity implementation.
-    ///
-    /// # Errors
-    ///
-    /// Never returns `Err` on the current stub path; declared fallible for
-    /// API symmetry with the Unix implementation.
+    // Each user gets the same value, so the attestation does not separate the users of
+    // a host on such a platform.
     pub(super) fn process_uid_for_attestation() -> Result<String, ApprovalError> {
         Ok("non-unix-stub".to_owned())
     }
 }
 
-/// Returns the platform-stable user identity string for attestation binding.
+/// Returns the identity of the current user for the approval attestation.
 ///
-/// - **Unix:** numeric effective UID of the calling process, rendered as
-///   decimal ASCII. Derived from `/proc/self` with a `tempfile` fallback on
-///   Linux, or from an ephemeral `tempfile` on other Unix targets; both
-///   match `getuid(2)` semantics for non-setuid invocations.
-/// - **Windows:** current process token user's SID string.
-/// - **Other non-Unix:** stable stub `"non-unix-stub"`.
-///
-/// The returned string is bound by the versioned approval HMAC, alongside
-/// the profile name, chain id, nonce, and digest. An attestation blob
-/// produced under one UID cannot be replayed by a different local user.
+/// - Unix: the effective user ID in decimal.
+/// - Windows: the SID string of the process token's user.
+/// - Other platforms: the constant `non-unix-stub`. It does not separate the users of a
+///   host.
 ///
 /// # Errors
 ///
-/// Returns [`ApprovalError::ProcessUidUnavailable`] when the platform's UID
-/// derivation strategies fail, or when the Windows token SID lookup fails.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::approval::user_id::process_uid_for_attestation;
-///
-/// let uid = process_uid_for_attestation().expect("uid available on test host");
-/// assert!(!uid.is_empty(), "user ID must not be empty");
-/// ```
+/// [`ApprovalError::ProcessUidUnavailable`] when the platform does not answer. The
+/// caller must not continue with another value.
 pub fn process_uid_for_attestation() -> Result<String, ApprovalError> {
     platform::process_uid_for_attestation()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ApproverIdentity
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The caller identity checked when loading and validating a pending approval.
+/// The identity that decides a pending approval.
 ///
-/// [`Self::OsUid`] carries an OS user identity; [`Self::PasskeyCredential`]
-/// carries a passkey credential ID and its verification witness. Callers pass
-/// the identity to [`super::attest::load_and_validate_entry`]. Comparison
-/// semantics live in [`Self::matches_entry_process_uid`] and
-/// [`Self::is_authorized_for_entry`].
-///
-/// `#[non_exhaustive]` requires downstream `match` expressions to include a
-/// wildcard arm so future variants can be added without breaking them.
+/// The approving surface verifies it. It never comes from request input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApproverIdentity {
-    /// The platform-stable OS-level user identity produced by
-    /// [`process_uid_for_attestation`].
+    /// The user of the approving process, from [`process_uid_for_attestation`].
     ///
-    /// Carries the exact `String` that function returns: a decimal ASCII
-    /// UID on Unix, a Windows SID string (`"S-1-5-21-..."`), or the fixed
-    /// stub `"non-unix-stub"` on other non-Unix targets. Deliberately not
-    /// narrowed to `u32`: the Windows and non-Unix-stub forms are not
-    /// numeric, and narrowing would silently break attestation binding on
-    /// those platforms. Preserving the exact string keeps the HMAC preimage
-    /// consistent across platforms.
+    /// It is a string because a Windows SID is not a number.
     OsUid(String),
 
-    /// An operator identity authenticated by a WebAuthn passkey assertion,
-    /// for consenting to a pending approval from a device other than the
-    /// wallet host.
+    /// An operator whose passkey signed a fresh assertion for this request.
     ///
-    /// Unlike [`Self::OsUid`], this identity is not bound by the OS process
-    /// boundary: the entry's stored `process_uid` is always the agent
-    /// process's UID (stamped at simulate/park time), never the approving
-    /// operator's. Authorization instead rests on two independent checks
-    /// that must both hold: cryptographic possession of the passkey,
-    /// established by verifying a fresh WebAuthn assertion before this
-    /// identity is constructed (see [`VerifiedPasskeyAssertion`]), and
-    /// allowlist membership, checked against the profile's configured
-    /// operator credentials by [`Self::is_authorized_for_entry`].
+    /// The process user ID says nothing here, because an entry records the user of the
+    /// agent process. The identity rests on two checks instead: the assertion, which
+    /// the caller verified, and the allowlist in [`Self::is_authorized_for_entry`].
     PasskeyCredential {
-        /// Base64url WebAuthn credential ID that the assertion verifier
-        /// accepted for `verification_witness`.
-        ///
-        /// MUST be the credential ID the verifier itself matched the
-        /// assertion's public key to, never a value taken from request
-        /// input independent of verification. See
-        /// [`Self::from_verified_passkey_assertion`].
+        /// The ID of the credential whose key verified the assertion, in base64url.
         credential_id_b64url: String,
 
-        /// Witness recording that the caller verified a WebAuthn assertion for
-        /// `credential_id_b64url` before constructing this identity.
-        ///
-        /// Callers mint this witness through [`VerifiedPasskeyAssertion::new_verified`]
-        /// only after assertion verification succeeds; see
-        /// [`VerifiedPasskeyAssertion`] for the caller contract.
+        /// The record that the assertion was verified, and for which request.
         verification_witness: VerifiedPasskeyAssertion,
     },
 }
 
 impl ApproverIdentity {
-    /// Constructs a [`Self::PasskeyCredential`] identity from a verified
-    /// WebAuthn assertion.
+    /// Creates a [`Self::PasskeyCredential`] identity.
     ///
-    /// Every `PasskeyCredential` value carries a witness;
-    /// [`Self::from_verified_passkey_assertion`] builds one from a witness and
-    /// a credential ID. Callers must verify the WebAuthn assertion before
-    /// minting that witness. `credential_id_b64url` MUST be the credential ID
-    /// the verifier itself matched, never a value read from request input
-    /// independent of the verification that produced `verification_witness`.
+    /// `credential_id_b64url` must be the credential whose key verified the assertion.
+    /// An ID from the request alone would let one operator act as another.
     #[must_use]
     pub fn from_verified_passkey_assertion(
         credential_id_b64url: impl Into<String>,
@@ -259,19 +118,10 @@ impl ApproverIdentity {
         }
     }
 
-    /// Returns `true` if this identity matches the identity recorded on a
-    /// pending entry at simulate time (`PendingApproval::process_uid`).
+    /// Returns whether this is the user that the entry records.
     ///
-    /// For [`Self::OsUid`] this compares the carried UID string directly
-    /// against `entry_process_uid`.
-    ///
-    /// For [`Self::PasskeyCredential`] this method always returns `false`:
-    /// a passkey-authenticated identity is never authorized by a bare
-    /// process-UID comparison (the entry's `process_uid` is the agent
-    /// process's UID, not the approving operator's), and this method takes
-    /// no allowlist to check membership against. Callers that need to gate
-    /// a `PasskeyCredential` identity MUST use
-    /// [`Self::is_authorized_for_entry`] instead.
+    /// A passkey identity is never that user. A caller that accepts passkeys uses
+    /// [`Self::is_authorized_for_entry`].
     #[must_use]
     pub fn matches_entry_process_uid(&self, entry_process_uid: &str) -> bool {
         match self {
@@ -280,21 +130,12 @@ impl ApproverIdentity {
         }
     }
 
-    /// Returns `true` if this identity is authorized to attest or reject a
-    /// pending entry, given the entry's stored `process_uid`, the entry's own
-    /// approval nonce, and the profile's operator-approval credential
-    /// allowlist.
+    /// Returns whether this identity may approve or reject an entry.
     ///
-    /// - [`Self::OsUid`]: identical to [`Self::matches_entry_process_uid`];
-    ///   `allowed_credentials` and `entry_nonce` are not consulted for
-    ///   loopback approval behavior.
-    /// - [`Self::PasskeyCredential`]: `entry_process_uid` is not consulted.
-    ///   Authorization instead requires ALL of: `credential_id_b64url` is
-    ///   non-empty and present in `allowed_credentials`, AND the witness's
-    ///   bound nonce equals `entry_nonce`. The nonce-binding check prevents a
-    ///   witness verified for one pending entry's per-action challenge from
-    ///   authorizing a different entry (see [`VerifiedPasskeyAssertion`]'s
-    ///   entry-binding invariant). Every condition is checked on every call.
+    /// An [`Self::OsUid`] must be the user that the entry records. A
+    /// [`Self::PasskeyCredential`] must be in `allowed_credentials`, the profile's
+    /// allowlist. Its assertion must also have been verified for `entry_nonce`, so an
+    /// assertion for one request cannot decide another.
     #[must_use]
     pub fn is_authorized_for_entry(
         &self,
@@ -318,49 +159,13 @@ impl ApproverIdentity {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// VerifiedPasskeyAssertion
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Witness recording that a caller verified a WebAuthn assertion for a
-/// passkey credential, bound to one pending approval's nonce.
+/// The caller's record that it verified an assertion for one pending approval.
 ///
-/// # Construction discipline
-///
-/// The field of this type is private to this module, so construction uses
-/// an associated function of this type. Outside `cfg(test)` and
-/// `feature = "test-helpers"`, construction goes through
-/// [`Self::new_verified`], which is `pub` and accepts any `Ok(())` its
-/// caller passes. The type therefore records the caller's claim that
-/// verification ran; the documented caller duty carries the verification
-/// guarantee.
-///
-/// Every `PasskeyCredential` value carries a witness;
-/// [`ApproverIdentity::from_verified_passkey_assertion`] builds one from a
-/// witness and a credential ID.
-///
-/// # Entry-binding invariant
-///
-/// A witness is scoped to exactly the pending-approval nonce passed to
-/// [`Self::new_verified`] at construction. The caller MUST have verified the
-/// assertion over a challenge that is itself cryptographically bound to that
-/// nonce (the remote-approval per-action challenge is
-/// `SHA-256(rand32 || view_digest || approval_nonce)`, where the view digest
-/// names the request the page rendered and the listener checks it against the
-/// current entry before it mints), never a caller-chosen or request-supplied
-/// nonce independent of what was actually verified.
-///
-/// [`ApproverIdentity::is_authorized_for_entry`] enforces this invariant
-/// structurally: it compares the witness's bound nonce against the nonce of
-/// the entry actually being decided and refuses on any mismatch. A witness
-/// obtained from verifying entry A's challenge can therefore never authorize
-/// a decision on entry B, even if an HTTP-layer bug routed it there; the
-/// core gate refuses independently of the HTTP layer's own bookkeeping.
+/// The type does not verify anything itself. It holds the nonce of the request, which
+/// [`ApproverIdentity::is_authorized_for_entry`] compares with the entry. So a routing
+/// mistake in a listener cannot use the assertion for another request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedPasskeyAssertion {
-    /// The full approval nonce the verified assertion's challenge was bound
-    /// to. Compared against the entry's own nonce by
-    /// [`ApproverIdentity::is_authorized_for_entry`].
     bound_nonce: String,
 }
 
@@ -379,20 +184,15 @@ impl VerifiedPasskeyAssertion {
         }
     }
 
-    /// Mints a witness bound to `approval_nonce` when `verification_result` is
-    /// `Ok(())`, returning `None` for `Err`.
+    /// Records a verified assertion for `approval_nonce`, or returns `None` for `Err`.
     ///
-    /// This `pub` constructor is generic over `E` and accepts any `Ok(())` its
-    /// caller passes without checking that a verifier produced it. The witness
-    /// records the caller's claim that WebAuthn assertion verification ran, and
-    /// the caller duty below carries that guarantee.
+    /// Any `Ok(())` is accepted, so the caller carries the guarantee. It must pass the
+    /// result of an assertion check over a challenge that cryptographically binds this
+    /// nonce, never a nonce that only the request named.
     ///
-    /// Callers must pass only the result of verifying an assertion over a
-    /// challenge derived from the parked pending-approval entry identified by
-    /// `approval_nonce`, never from a request-supplied value taken
-    /// independently. See the entry-binding invariant on the type docs:
-    /// `approval_nonce` is what [`ApproverIdentity::is_authorized_for_entry`]
-    /// compares against the entry being decided.
+    /// For an approval, the challenge must also bind the
+    /// [`approval_view_digest`](super::presence::approval_view_digest) of the terms
+    /// that the operator saw. A rejection needs no such digest.
     #[must_use]
     pub fn new_verified<E>(
         approval_nonce: impl Into<String>,

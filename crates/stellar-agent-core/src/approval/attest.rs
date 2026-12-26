@@ -1,54 +1,36 @@
-//! Shared attest path for a pending approval.
+//! The shared path that turns an operator's decision into a recorded approval.
 //!
-//! The `stellar-agent approve --id <nonce> --profile <name>` CLI command and
-//! server-driven approval surfaces share this canonical path.
-//! [`load_and_validate_entry`] checks the nonce, expiry, attestation state, and
-//! process UID. [`attest_and_persist`] sends validated HMAC subjects through
-//! one row acceptance and persistence transaction. The CLI crate owns the tty prompt, exit-code mapping,
-//! and JSON rendering.
+//! The CLI and the approval inbox call [`load_and_validate_entry`] and then an
+//! attester of this module. The caller owns the prompt, the rendering and the
+//! exit code.
 //!
-//! # Layering note: the `ToolsetFirstInvokeGate` grant step
+//! # Row before approval
 //!
-//! `stellar-agent-toolsets-runtime` (which owns `record_first_invoke_grant`,
-//! the durable-grant persistence path) depends on `stellar-agent-core`, not
-//! the reverse: core calling into it directly would be an illegal dependency
-//! cycle. [`attest_and_persist`] therefore takes the grant-persistence step as
-//! an injected closure (`persist_toolset_grant`). Core owns the validation,
-//! the per-kind dispatch, the sequencing (write the consent row, persist the
-//! grant, then consume the pending entry), and the audit emission. Only the
-//! literal `record_first_invoke_grant` call is supplied by the caller, which
-//! already depends on `stellar-agent-toolsets-runtime`.
+//! An attester writes the consent row through [`ConsentAudit`] before it
+//! persists anything. A refused row refuses the approval, so no approval takes
+//! effect without its row.
 //!
-//! # Consent row before the approval
+//! After the row the attester can still wait on the keyring. A consumer of
+//! protected consent therefore checks the lifetime and the current policy again
+//! when it uses the approval, see [`super::witness`].
 //!
-//! [`attest_and_persist`] writes the consent row through a required
-//! [`ConsentAudit`] sink before it persists anything. A sink that refuses
-//! refuses the approval with nothing persisted.
+//! # Protected profiles
 //!
-//! # Protected consent
-//!
-//! A protected profile admits only an authorization that carries a
-//! [`VerifiedPresence`] and the current owner-signed policy. A
-//! [`ConsentAuthorization::Standard`] approver needs a binding of
+//! A protected profile needs a [`VerifiedPresence`]. The attester refuses
+//! [`ConsentAuthorization::Standard`] unless the binding comes from
 //! [`AttestationBinding::for_requirements`](super::AttestationBinding::for_requirements)
-//! with standard protections. Every other binding, on either chain, refuses it with
-//! `approval.presence_required` before the key is read, a row is written or
-//! anything is persisted, in every build. The protected path rechecks the
-//! locked entry against the challenged snapshot and reloads the current policy.
-//! The caller and presence must agree on kind, subject convention, UID and
-//! signed lifetime before audit acquisition. A changed snapshot refuses with
-//! `approval.presence_changed`; profile, chain and nonce binding failures retain
-//! `approval.binding_mismatch`.
-//! It refuses a receipt whose signed-origin listener serves another policy.
-//! It verifies the receipt again and checks both challenge deadlines immediately
-//! before the row. It records a version 5 attestation on an envelope-text
-//! record and a version 6 attestation on an intent-digest record, each with
-//! its receipt. The
-//! remote surface records protected consent only from the signed-origin
-//! listener.
-//! After the row is durable, the keyring anchor advance and store record can
-//! wait on the keyring. Every consumer rechecks the entry's expiry and
-//! the current policy at consumption.
+//! with standard protections. It refuses before it reads the key or writes a row.
+//!
+//! That check covers the profile as the caller loaded it. The caller of standard
+//! consent must also refuse an entry that still carries protected consent, or that
+//! a protected profile created. `check_consent_origin` in
+//! `stellar-agent-approval-ui` does this.
+//!
+//! # Toolset grants
+//!
+//! `stellar-agent-toolsets-runtime` stores the grants and depends on this
+//! crate, so a direct call would be a dependency cycle. [`attest_and_persist`]
+//! takes that step as a closure and keeps the validation and the order here.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -83,36 +65,28 @@ use super::subject::{SubjectKind, approval_subject_classic};
 use super::user_id::ApproverIdentity;
 use crate::protected::verified_policy::VerifiedPolicy;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Surface
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Which UI surface drove an attest or reject action.
-///
-/// Carried into the `ApprovalAttested` / `ApprovalRejected` audit events so
-/// the forensic record distinguishes the interactive CLI path from a
-/// server-driven approve surface.
+/// The surface that drove an attest or reject action, as the audit row names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Surface {
-    /// Interactive typed-profile protected confirmation.
+    /// The passkey confirmation that a CLI value command runs itself.
+    ///
+    /// Protected testnet uses it too, although the name says mainnet.
     CliMainnetConfirm,
     /// The `stellar-agent approve --id <nonce> --profile <name>` CLI command.
     Cli,
     /// A resident, server-driven approve surface bound to loopback.
     Serve,
-    /// A resident, server-driven approve surface reachable from beyond
-    /// loopback, authenticated by a passkey-authenticated
-    /// [`super::user_id::ApproverIdentity::PasskeyCredential`] identity
-    /// rather than the OS process boundary. On mainnet it is the listener of
-    /// the owner-signed approval origin, and a consent from it carries a
-    /// receipt that names that listener's identity.
+    /// An approve surface reachable from beyond loopback.
+    ///
+    /// An operator passkey authenticates the approver instead of the OS user.
+    /// On a protected profile it is the listener of the owner-signed approval
+    /// origin, and each consent carries a receipt that names that listener.
     ServeRemote,
 }
 
 impl Surface {
-    /// Returns the wire string for this surface: `"cli"`,
-    /// `"cli-mainnet-confirm"`, `"serve"`, or `"serve-remote"`.
+    /// Returns the wire string that audit rows carry.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -124,23 +98,18 @@ impl Surface {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ToolsetGrantRequest: injected-closure parameters for the grant step
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Parameters for the caller-supplied `persist_toolset_grant` closure passed
-/// to [`attest_and_persist`].
+/// The grant that the closure of [`attest_and_persist`] must store.
 ///
-/// The caller forwards all fields, including `grant_id`, `binding`, `process_uid`,
-/// `now_unix_ms`, and the attestation key into
+/// These are the terms the operator approved. The closure passes all of them,
+/// with the attestation key, to
 /// `stellar_agent_toolsets_runtime::record_first_invoke_grant`.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct ToolsetGrantRequest<'a> {
-    /// ID the grant takes: the nonce of the approved request. A second approval
-    /// of the same request replaces the grant of the first.
+    /// ID of the grant: the nonce of the approved entry. A second approval of the
+    /// same entry replaces the grant of the first.
     pub grant_id: &'a str,
-    /// Profile and chain binding forwarded to the grant attester.
+    /// Profile and chain that the grant's attestation binds.
     pub binding: &'a super::AttestationBinding<'a>,
     /// Name of the toolset requesting signing-adjacent capability access.
     pub toolset_name: &'a str,
@@ -162,32 +131,24 @@ pub struct ToolsetGrantRequest<'a> {
     pub amount_min_stroops: i64,
     /// Maximum amount bound in stroops for this grant bucket.
     pub amount_max_stroops: i64,
-    /// Platform-stable user identity bound into the grant.
+    /// User ID of the pending entry, bound into the grant.
     pub process_uid: &'a str,
-    /// Current time, read once by [`attest_and_persist`] so the grant and any
-    /// subsequent store mutation share a single clock read.
+    /// The clock read, in Unix milliseconds, at which the entry was checked as
+    /// still pending.
     pub now_unix_ms: u64,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// load_and_validate_entry
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Loads the pending approval entry for `nonce`, validating expiry,
-/// already-attested state, and the caller's identity binding.
+/// Returns the pending entry for `nonce` if it is live, unattested and open to
+/// `identity`.
 ///
-/// `identity` is an [`ApproverIdentity`] so local and remote surfaces share
-/// this entry point. For [`ApproverIdentity::OsUid`],
-/// [`ApproverIdentity::is_authorized_for_entry`] compares against the stored
-/// entry's `process_uid`, and `allowed_credentials` is not consulted. For
-/// [`ApproverIdentity::PasskeyCredential`], the check requires the identity's
-/// credential ID to be non-empty and present in `allowed_credentials` (the
-/// profile's operator-approval allowlist), and requires the identity's
-/// verified-assertion witness to be bound to this exact entry's nonce,
-/// regardless of the entry's stored `process_uid`. The nonce-binding check
-/// prevents a witness verified for one pending entry's per-action challenge
-/// from authorizing a different entry. Surfaces that only construct `OsUid`
-/// identities pass an empty `allowed_credentials` slice.
+/// `allowed_credentials` is the profile's operator-approval allowlist. A surface
+/// that builds only [`ApproverIdentity::OsUid`] passes an empty slice.
+/// [`ApproverIdentity::is_authorized_for_entry`] owns the identity check.
+///
+/// A live, unattested tombstone of a rejected or consumed entry is returned when
+/// it has no linked payment recovery binding. The attesters refuse it. They also
+/// compare the returned copy with the stored entry again, because a caller can
+/// reopen the store in between.
 ///
 /// # Errors
 ///
@@ -213,9 +174,8 @@ pub fn load_and_validate_entry(
         .check_payment_recovery(nonce)
         .map_err(|e| record_error(&e))?;
     let entry = store.get(nonce).cloned().ok_or_else(|| {
-        // This operator-run path names a missing entry.
-        // The MCP commit path reports missing and expired approvals as
-        // `policy.approval_required`.
+        // This path tells the operator that the entry is missing. The MCP commit
+        // path answers `policy.approval_required` for missing and expired alike.
         WalletError::Approval(ApprovalFailure::NotFound {
             detail: "no pending approval with that nonce".to_owned(),
         })
@@ -290,8 +250,8 @@ pub fn reload_shown_entry(
     binding: &super::AttestationBinding<'_>,
     shown: Option<[u8; 32]>,
 ) -> Result<PendingApproval, WalletError> {
-    // A tombstone keeps the attestation of the entry it replaced, which the
-    // validation below would report as an approval.
+    // Without a recovery binding, the validation below can accept a rejection or
+    // report a consumption as already approved.
     match store.get(nonce).map(|entry| &entry.kind) {
         Some(ApprovalKind::Rejected { .. }) => return Err(rejected_error()),
         Some(ApprovalKind::Consumed { .. }) => return Err(consumed_error()),
@@ -308,12 +268,7 @@ pub(super) fn map_clock_error(err: &crate::wallet::WalletLifecycleError) -> Wall
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// decode_sha256_hex
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Decodes a hexadecimal SHA-256 digest through [`crate::hex::decode_hex32`],
-/// which accepts exactly 64 hex digits of either letter case.
+/// Decodes a SHA-256 digest from 64 hexadecimal characters of either letter case.
 ///
 /// # Errors
 ///
@@ -327,12 +282,6 @@ pub fn decode_sha256_hex(hex: &str) -> Result<[u8; 32], WalletError> {
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// classic_entry_summary
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Borrowed classic or contextual contract-payment inputs for
-/// [`classic_summary_for_entry`].
 #[derive(Clone, Copy)]
 pub(super) enum ClassicEntry<'a> {
     SacPayment(&'a ApprovalKind),
@@ -396,7 +345,6 @@ fn verify_classic_envelope_digest(
     Ok(())
 }
 
-/// Decodes and verifies a classic or contextual contract-payment entry.
 pub(super) fn classic_summary_for_entry(
     entry: ClassicEntry<'_>,
 ) -> Result<ClassicSummary, WalletError> {
@@ -415,33 +363,27 @@ pub(super) fn classic_summary_for_entry(
     }
 }
 
-/// Decodes the transaction a classic pending approval holds, after checking
-/// that its stored digest is the SHA-256 of its stored envelope.
+/// Returns the transaction that a payment, trustline or claim approval holds.
 ///
-/// Returns `None` for a kind that holds no classic envelope. For a
-/// `PaymentSimulated`, `TrustlineSimulated` or `ClaimSimulated` entry the
-/// attestation binds only the stored digest, so the envelope that digest
-/// names is the one transaction an approval surface may show and the
-/// attestation may approve. Every approval surface renders the returned
-/// [`ClassicSummary`] rather than the entry's stored `summary_*` fields, and
-/// [`attest_and_persist`] refuses an entry for which this returns an error.
+/// Returns `None` for a kind that holds no classic envelope.
 ///
-/// A payment with a contract payment context is the verified transfer of
-/// [`crate::sac_payment::verify_sac_payment`], and its stored summary fields
-/// must equal the verified facts.
+/// The approval covers the envelope or the intent, never the entry's stored
+/// `summary_*` fields. An approval surface must show this summary instead of those
+/// fields, so that the operator sees the transaction that the envelope holds.
+///
+/// For a contract payment, the stored summary fields must equal the facts of
+/// [`crate::sac_payment::verify_sac_payment`].
 ///
 /// # Errors
 ///
 /// `approval.entry_inconsistent` when the stored digest is not the digest of
-/// the stored envelope, the envelope does not decode as the entry's kind
-/// (see [`classic_summary`]), or a contract payment's envelope or stored
-/// summary does not verify.
+/// the stored envelope, when the envelope does not decode as the entry's kind,
+/// or when a contract payment or its stored summary does not verify.
 #[must_use]
 pub fn classic_entry_summary(kind: &ApprovalKind) -> Option<Result<ClassicSummary, WalletError>> {
     ClassicEntry::from_kind(kind).map(classic_summary_for_entry)
 }
 
-/// Verifies the contextual envelope, its stored digest, and its display facts.
 pub(super) fn sac_entry_payment(
     kind: &ApprovalKind,
 ) -> Result<crate::sac_payment::VerifiedSacPayment, WalletError> {
@@ -482,11 +424,6 @@ pub(super) fn sac_entry_payment(
     Ok(payment)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// load_attestation_key
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Byte length of the HMAC-SHA256 attestation key.
 const ATTESTATION_KEY_BYTES: usize = 32;
 
 fn validate_attestation_key(key_bytes: &[u8]) -> Result<&[u8; ATTESTATION_KEY_BYTES], WalletError> {
@@ -500,7 +437,6 @@ fn validate_attestation_key(key_bytes: &[u8]) -> Result<&[u8; ATTESTATION_KEY_BY
     })
 }
 
-/// Loads the validated 32-byte attestation HMAC key from the platform keyring.
 pub(super) fn load_attestation_key_bytes(
     entry_ref: &KeyringEntryRef,
     owner: &crate::profile::owner_key::OwnerKeyContext,
@@ -541,23 +477,22 @@ pub(super) fn load_attestation_key_bytes(
 
 /// Loads the attestation HMAC key from the platform keyring.
 ///
-/// The platform keyring store must already be initialised (via
-/// `stellar_agent_network::keyring::init_platform_keyring_store` or
-/// equivalent) before calling this function; that bootstrap step stays with
-/// the caller, since it is a process-wide, one-time registration rather than
-/// part of the per-approval attest path.
+/// The caller registers the keyring store first, once per process, for example
+/// with `stellar_agent_network::keyring::init_platform_keyring_store`.
 ///
-/// A reserved coordinate is refused before any keyring read
-/// ([`crate::profile::owner_key::refuse_reserved_key_coordinate`]), and a
-/// loaded key equal to the owner public key at a coordinate of `owner` after
-/// decoding ([`crate::profile::owner_key::refuse_owner_public_key`]). Both name
-/// `attestation_key_id`.
+/// The key must not be the owner public key. That key is no secret, and anyone
+/// who knows the HMAC key can forge an attestation.
 ///
 /// # Errors
 ///
-/// Returns a [`WalletError`] when the keyring entry is missing or contains
-/// invalid base64/wrong-length data, when the coordinate is reserved, when the
-/// key is the owner public key, or when an owner entry cannot be read.
+/// - A [`crate::error::ValidationError`] for a coordinate that
+///   [`crate::profile::owner_key::refuse_reserved_key_coordinate`] reserves for
+///   another key or a policy pin, before any keyring read.
+/// - [`crate::error::ValidationError::KeyMatchesOwnerPublicKey`] for a loaded key
+///   equal to the owner public key at a coordinate of `owner`.
+/// - `approval.key_decode_failed` or `approval.key_length_error` when the entry
+///   does not hold 32 bytes in unpadded URL-safe base64.
+/// - The classified keyring error when the key or an owner entry cannot be read.
 pub fn load_attestation_key(
     entry_ref: &KeyringEntryRef,
     owner: &crate::profile::owner_key::OwnerKeyContext,
@@ -565,31 +500,26 @@ pub fn load_attestation_key(
     load_attestation_key_bytes(entry_ref, owner).map(|key| Zeroizing::new(key.to_vec()))
 }
 
-/// The profile field an attestation-key refusal names.
+/// The profile field that a refused attestation key names in its error.
 pub const ATTESTATION_KEY_FIELD: &str = "attestation_key_id";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ConsentAudit
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Where [`attest_and_persist`] writes the consent row.
+/// Where an attester writes the consent row.
 ///
-/// The row is durable in the log or in the log's outbox before the approval
-/// takes effect, and a sink that refuses refuses the approval.
-/// Reference-returning protected attesters require a current direct anchor.
-/// Compatibility wrappers use the writer's best-effort anchor.
-/// Durable producers retain queued references so consumers can refuse consent without delivery evidence.
-/// Only reference-returning attesters request queued delivery evidence.
+/// The row is durable in the log or in its outbox before the approval takes
+/// effect. A queued row is not yet delivered: a consumer that needs it in the
+/// log calls [`crate::audit_log::require_consent_delivered`].
+///
+/// The attesters that return a row reference ask for more on protected consent. A
+/// direct row needs a current tip anchor, and a queued row needs a keyed outbox.
+/// For any other consent row the anchor is best effort.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ConsentAudit<'a> {
     /// Append the row through the audit writer this process holds. A
     /// draining writer drains the outbox before the row.
     Writer(&'a mut AuditWriter),
-    /// Queue the row in the audit outbox, for the draining writer in another
-    /// process that holds the log. That writer appends it before any process
-    /// loads a signing key for the approved action, unless its drain defers
-    /// the batch; a protected consumer then refuses.
+    /// Queue the row for the draining writer of another process, which holds
+    /// the log.
     Outbox(&'a AuditOutbox),
     /// Write the row through a sink whose waits are complete, for a caller
     /// that checks its authorization between those waits and the row. The row
@@ -598,13 +528,17 @@ pub enum ConsentAudit<'a> {
 }
 
 impl<'a> ConsentAudit<'a> {
-    /// Completes every wait of one row before the caller checks its
-    /// authorization and deadlines: the writer's drain and rotation, or the
+    /// Completes the waits of one row: the writer's drain and rotation, or the
     /// outbox lock and its admission. A prepared sink is returned as it is.
     ///
+    /// The caller checks its authorization and deadlines after this call,
+    /// because these waits can outlast them.
+    ///
     /// # Errors
-    /// The refusals of [`AuditWriter::prepare_entry`], and for the outbox
-    /// those of [`AuditOutbox::append`] that precede its first write.
+    ///
+    /// The refusals of [`AuditWriter::prepare_entry`], and for the outbox those of
+    /// [`AuditOutbox::append`] that concern its lock and its queue. The row itself
+    /// is checked when it is written.
     pub fn prepare(self) -> Result<PreparedConsentAudit<'a>, WriterError> {
         match self {
             Self::Writer(writer) => writer.prepare_entry().map(PreparedSink::Writer),
@@ -656,16 +590,19 @@ enum PreparedSink<'a> {
 }
 
 impl PreparedConsentAudit<'_> {
-    /// Writes `entry` as an ordinary row, durable in the log or in its outbox.
+    /// Writes `entry`, durable in the log or in its outbox.
+    ///
+    /// The tip anchor of a direct row is best effort, and a queued row returns
+    /// no reference.
     ///
     /// # Errors
+    ///
     /// The refusals of [`PreparedAuditEntry::write`], and for the outbox those
     /// of [`AuditOutbox::append`].
     pub fn write(self, entry: AuditEntry) -> Result<(), WriterError> {
         self.write_row(entry, false).map(drop)
     }
 
-    /// Writes `entry` and names the sink arm that accepted it.
     fn write_row(self, entry: AuditEntry, strict: bool) -> Result<WrittenConsentRow, WriterError> {
         match self.0 {
             PreparedSink::Writer(writer) if strict => writer
@@ -684,10 +621,10 @@ impl PreparedConsentAudit<'_> {
     }
 }
 
-/// The sink an operator row is written through: the consent row of
-/// `approve --id` and of the protected confirmation, the decision rows of the
-/// approval inbox, the revocation row of `approve revoke` and of the inbox,
-/// and the halt and resume rows of `profile halt` and `profile resume`.
+/// The sink that an operator row is written through.
+///
+/// Operator rows are the consent rows, the decision rows of the approval inbox, the
+/// revocation rows, and the rows of `profile halt` and `profile resume`.
 #[cfg_attr(
     windows,
     allow(
@@ -702,13 +639,13 @@ pub enum OperatorRowSink {
     Outbox(AuditOutbox),
 }
 
-/// Acquires the [`OperatorRowSink`] of one decision.
+/// Acquires the [`OperatorRowSink`] of one operator row.
 pub type OperatorRowSinkSource =
     Arc<dyn Fn() -> Result<OperatorRowSink, WalletError> + Send + Sync>;
 
 impl OperatorRowSink {
-    /// Attaches `reservation` to a queued consent row, whose delivery it
-    /// proves. A direct row is its own evidence and needs none.
+    /// Attaches `reservation` to an outbox sink, so that the drain keeps the
+    /// delivery evidence of the queued consent row. A direct row needs none.
     #[must_use]
     pub fn with_evidence_reservation(self, reservation: Option<EvidenceReservation>) -> Self {
         match (self, reservation) {
@@ -719,8 +656,11 @@ impl OperatorRowSink {
         }
     }
 
-    /// The sink as a [`ConsentAudit`], with a writer's mutex held in `guard`.
-    /// `None` for a poisoned mutex, which may guard a writer left mid-append.
+    /// Returns the sink as a [`ConsentAudit`], with a writer's mutex held in
+    /// `guard`.
+    ///
+    /// Returns `None` for a poisoned mutex, because its writer may have stopped
+    /// in the middle of an append. The caller must then refuse the action.
     pub fn audit<'g, 's: 'g>(
         &'s self,
         guard: &'g mut Option<MutexGuard<'s, AuditWriter>>,
@@ -732,17 +672,15 @@ impl OperatorRowSink {
     }
 }
 
-/// The sink arm that accepted a consent row.
 enum WrittenConsentRow {
-    /// The strict direct writer anchored the row.
+    /// The row is in the log and its tip anchor is current.
     Anchored,
-    /// The strict keyed outbox queued the row under this reference.
+    /// The row waits in the outbox under this reference.
     Queued(OutboxRowRef),
-    /// An ordinary or compatibility sink wrote the row; no handoff is sealed.
+    /// The sink returned no delivery evidence, so no handoff is sealed.
     Unsealed,
 }
 
-/// The existing atomic replacement selected by a validated approval kind.
 #[derive(Clone, Copy)]
 enum AttestationPersistence<'a> {
     Entry,
@@ -751,8 +689,9 @@ enum AttestationPersistence<'a> {
     Protected(&'a super::presence::PresenceReceipt),
 }
 
-/// Computes the signed blob, accepts its row, and replaces the pending image.
-/// The acceptance step preserves each mode's sink and clock contract.
+/// `accept` writes the consent row and returns the clock read the store checks
+/// expiry against. It runs after the attestation and the receipt digest are
+/// computed, so a malformed receipt is refused without a row.
 #[allow(
     clippy::too_many_arguments,
     reason = "validated attestation facts and acceptance are explicit"
@@ -884,7 +823,6 @@ fn persist_consent<const STRICT: bool>(
     Ok((attestation, outbox_row))
 }
 
-/// Supplies a validated standard subject and its ordinary consent row.
 #[allow(
     clippy::too_many_arguments,
     reason = "the standard sink retains its captured clock"
@@ -931,14 +869,9 @@ fn persist_standard_consent<const STRICT: bool>(
     )
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ConsentAuthorization
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// What authorizes a consent.
 ///
-/// Not `Clone`: a protected authorization carries a verified presence that
-/// one attestation consumes.
+/// It is not `Clone`, because one attestation consumes a verified presence.
 #[derive(Debug)]
 #[non_exhaustive]
 #[allow(
@@ -946,119 +879,110 @@ fn persist_standard_consent<const STRICT: bool>(
     reason = "one value is built per consent and moved straight into the attester"
 )]
 pub enum ConsentAuthorization<'a> {
-    /// The approver the approving surface verified, for a profile with standard
-    /// protections. A binding of a protected profile, or one without
-    /// requirements, refuses it with `approval.presence_required`.
+    /// The approver that the surface verified, for a standard profile.
+    ///
+    /// The binding must carry standard protections, see
+    /// [`AttestationBinding::for_requirements`](super::AttestationBinding::for_requirements).
     Standard(&'a AttestedApprover),
-    /// A verified WebAuthn presence and the current owner-signed policy the
-    /// caller loaded after its waits, for the policy's actual protected chain.
+    /// A verified presence, for a protected profile on either network.
     Presence {
         /// The verified ceremony, consumed by the attestation.
         presence: VerifiedPresence,
-        /// The current verified policy.
+        /// The owner-signed policy that the caller loaded after its waits.
         policy: &'a VerifiedPolicy,
     },
-    /// [`Self::Presence`] for a request that holds `admission`: the attester
-    /// reads the current policy through its guard and takes no lock.
+    /// [`Self::Presence`] for a caller that already holds the policy-state
+    /// lock. The attester reads the policy under `admission` and takes no second
+    /// policy-state lock.
     PresenceAdmitted {
         /// The verified ceremony, consumed by the attestation.
         presence: VerifiedPresence,
-        /// The current verified policy.
+        /// The owner-signed policy that the caller loaded under `admission`.
         policy: &'a VerifiedPolicy,
-        /// The policy-state guard the request holds.
+        /// The guard that the caller holds.
         admission: &'a super::presence_policy::PolicyAdmission,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// attest_and_persist
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Computes and persists the operator's attestation (or recorded consent) for
-/// a pending approval, dispatching on [`ApprovalKind`].
+/// Records the operator's consent to `entry` and returns its attestation.
 ///
-/// Returns the base64url attestation of a `RuleProposalSimulated` entry, which
-/// [`PendingApproval::attestation_for_agent`] gives, and `None` for every other
-/// kind: their gates read the recorded consent from the wallet's own store.
+/// Returns the base64url attestation of a rule proposal, which the agent presents
+/// to the commit tool. Returns `None` for every other kind: the wallet reads the
+/// recorded consent from its own store.
 ///
-/// Stored destination validation through [`super::verify_stored_destination`]
-/// runs before authorization dispatch. After that check, each authorization
-/// path runs in this order:
+/// `authorization` is what the approving surface verified, never a value read
+/// from request input. The module header names the check that the caller owes
+/// before standard consent.
 ///
-/// 1. Re-read the entry from the locked `store` and refuse unless it is the
-///    same pending entry the caller validated. For
-///    [`ConsentAuthorization::Standard`], one captured clock read serves this
-///    check and the store's own expiry check. For protected consent, a
-///    post-wait clock read serves the pending and receipt checks, and a second
-///    pre-row clock read serves the challenge deadline check and store
-///    persistence.
-/// 2. Write the consent row through `audit`: `ApprovalAttested` for a
-///    [`AttestedApprover::Local`] approver, `ApprovalAttestedRemote` with the
-///    operator's redacted credential pseudonym for a
-///    [`AttestedApprover::Remote`] one, or the protected presence row. The row
-///    is fatal: when the sink refuses, nothing is persisted and the sink's
-///    error is returned.
-/// 3. Persist the attestation, the grant, or the consent. A pending-record
-///    attestation uses version 4 for Standard and version 5 or 6 for protected
-///    consent, stored with its approver and any receipt and handoff in one
-///    replacement. A persist failure returns no success. Recovery reopens
-///    the durable image because an unconfirmed write has reached the file.
+/// # Order
 ///
-/// `authorization` is what the approving surface verified, never a value
-/// read from request input. For [`ConsentAuthorization::Standard`],
-/// [`Surface::ServeRemote`] requires a [`AttestedApprover::Remote`] approver
-/// and every other surface requires [`AttestedApprover::Local`]; any other
-/// pairing refuses with `approval.user_mismatch` before anything is written.
-/// After stored destination validation, a binding of a protected profile and
-/// one without requirements refuse `Standard` with
-/// `approval.presence_required` before key reads, rows, or store writes.
-/// Every variant of [`ConsentAuthorization`] other than `Standard` is admitted
-/// on a matching protected chain, for a payment, claim, trustline, x402 payment,
-/// or trustline clawback opt-in; the module documentation describes its checks.
-/// From [`Surface::ServeRemote`] it is admitted only for a receipt that names
-/// a signed-origin listener's identity. Every receipt that names one must
-/// name the current policy's digest and certificate pin.
+/// 1. The stored destination and the authorization are checked.
+/// 2. The entry in the locked `store` must be the pending entry that the caller
+///    validated, and its terms must agree with the digest the attestation binds.
+/// 3. The consent row is written through `audit`.
+/// 4. The attestation, the grant or the opt-in is persisted.
+///
+/// A refusal before step 4 persists nothing in `store`. A failure in step 4
+/// leaves a durable row. The approval is then normally absent. If this write
+/// replaced the file before the sync failed, the approval may already be usable.
+/// After an unconfirmed write, this one or an earlier one, the open store refuses
+/// each later write. The caller must then open the store again.
+///
+/// A granted toolset entry is removed from the store. If the removal fails, the
+/// call still succeeds. An entry that stays in the file can be approved again until
+/// it expires, and that approval replaces the grant.
+///
+/// # Protected consent
+///
+/// [`ConsentAuthorization::Presence`] and
+/// [`ConsentAuthorization::PresenceAdmitted`] serve a payment, claim, trustline,
+/// x402 payment or trustline clawback opt-in. From [`Surface::ServeRemote`] the
+/// receipt must name the signed-origin listener that obtained it.
 ///
 /// # Errors
 ///
-/// Returns a [`WalletError`] in each of these cases:
+/// Before the row:
 ///
-/// - Approval: a key-length mismatch (`approval.key_length_error`), a hash-decode
-///   failure (`approval.sha256_hex_error`), a binding mismatch
-///   (`approval.binding_mismatch`), including a binding whose chain differs
-///   from that of its requirements, or an unattestable `entry.kind`
-///   (`approval.wrong_kind`).
-/// - A classic entry whose stored digest disagrees with its envelope or whose
-///   envelope does not decode, an x402 payment whose invocation is not a token
-///   transfer, or a rule proposal whose terms disagree with its digest
-///   (`approval.entry_inconsistent`). `ApprovalKind::Rejected` and
-///   `ApprovalKind::Consumed` are tombstones and can never be attested.
-/// - A stored destination refused by [`super::verify_stored_destination`]
-///   (`approval.entry_inconsistent`), before authorization dispatch or any row
-///   or store change.
-/// - A surface and approver that do not belong together, or a remote
-///   approver whose credential ID is malformed (`approval.user_mismatch`).
-/// - An entry that changed since validation: `approval.not_found`,
-///   `approval.expired`, `approval.already_attested`, `approval.rejected`,
-///   `approval.consumed`, or `approval.wrong_kind`.
-/// - A refused consent row, with the `audit.*` code of the refusal.
-/// - A store or `persist_toolset_grant` failure after the row.
-/// - A standard approver on an entry with an intent-digest subject, which no
-///   version 4 attestation covers: `approval.presence_policy_unavailable`,
-///   before the row.
-/// - A binding of a protected profile, or one without requirements, with a
-///   standard approver: `approval.presence_required`.
-///   Protected consent on either chain: `approval.presence_remote_unsupported`
-///   from the remote surface with a receipt of a loopback ceremony.
-///   `approval.listener_policy_stale` applies to a
-///   receipt whose listener identity names a policy digest or certificate
-///   pin other than the current policy's.
-///   `approval.presence_policy_unavailable` applies when the current policy cannot be
-///   loaded or differs from the challenged one. `approval.presence_expired`
-///   applies past a challenge deadline, and `approval.presence_invalid` for a receipt
-///   that does not verify again. A captured authorization of another profile or
-///   chain refuses with `approval.binding_mismatch`; a policy whose checked scope
-///   differs from the binding refuses with `approval.presence_policy_unavailable`.
+/// - `approval.entry_inconsistent`: [`super::verify_stored_destination`] refuses
+///   the destination, or the stored terms disagree with their digest.
+/// - `approval.presence_required`: [`ConsentAuthorization::Standard`] with a
+///   binding of a protected profile, or with one without requirements.
+/// - `approval.user_mismatch`: the surface and the approver do not belong
+///   together, or a remote approver's credential ID is malformed.
+/// - `approval.binding_mismatch`: the entry or the presence belongs to another
+///   profile, chain or nonce, or the binding's chain is not that of its
+///   requirements.
+/// - `approval.key_length_error`, `approval.sha256_hex_error` or
+///   `approval.clock_error`: the key, the stored digest or the system clock is
+///   unusable.
+/// - `approval.wrong_kind`: the kind takes no attestation, or no protected
+///   consent.
+/// - `approval.presence_changed`: the pending entry differs from the validated
+///   one. An entry that ended since then refuses with `approval.not_found`,
+///   `approval.expired`, `approval.already_attested`, `approval.rejected` or
+///   `approval.consumed`.
+/// - `approval.attestation_invalid`: a stored x402 invocation does not match its
+///   digest. `protocol.xdr_codec_failed`: it cannot be encoded.
+/// - `approval.presence_policy_unavailable`: standard consent to an entry whose
+///   subject is an intent digest, which only protected consent can attest.
+///
+/// Before the row, for protected consent only:
+///
+/// - `approval.presence_remote_unsupported`: the remote surface presents a
+///   receipt that names no listener.
+/// - `approval.listener_policy_stale`: the listener in the receipt serves
+///   another policy digest or certificate pin than the current policy.
+/// - `approval.presence_policy_unavailable`: the current policy cannot be
+///   loaded, has another scope, or is not the challenged one.
+/// - `approval.presence_policy_busy`: a policy-state lock stays held.
+/// - `approval.presence_invalid`: the receipt does not verify again.
+/// - `approval.presence_expired`: a challenge deadline has passed.
+///
+/// From the row on:
+///
+/// - The `audit.*` refusal of the row.
+/// - `approval.grant_persist` when `persist_toolset_grant` fails.
+/// - The store failure, as [`record_error`] maps it.
 #[allow(
     clippy::too_many_arguments,
     reason = "every attester passes the store, the entry, the key, the binding and the surface explicitly"
@@ -1086,15 +1010,18 @@ pub fn attest_and_persist(
     .map(|(attestation, _)| attestation)
 }
 
-/// Attests consent and returns the attestation of a rule proposal and the
-/// optional queued row reference.
+/// [`attest_and_persist`] with evidence for the delivery of the consent row.
 ///
-/// Durable producers retain the reference for delivery enforcement by consumers.
-/// Direct rows return no reference. The compatibility wrapper uses ordinary append.
+/// The second value is the reference of a row queued in a keyed outbox. It is
+/// `None` for a direct row, and for standard consent in an unkeyed outbox. A
+/// caller that spends the approval keeps the reference, so that the consumer can
+/// require delivery through [`crate::audit_log::require_consent_delivered`].
 ///
 /// # Errors
-/// Returns the refusals of [`attest_and_persist`].
-/// Protected direct rows also refuse if their tip anchor cannot be made current.
+///
+/// The refusals of [`attest_and_persist`]. Protected consent also refuses when
+/// the tip anchor of a direct row cannot be made current, or when the outbox
+/// holds no key. A refused anchor can leave a durable row, but no approval.
 #[allow(
     clippy::too_many_arguments,
     reason = "every attester passes the store, entry, key, binding and surface explicitly"
@@ -1164,8 +1091,6 @@ fn attest_and_persist_impl<const STRICT: bool>(
     let (key_arr, now_ms) = prepare_attestation(store, entry, key_bytes, binding)?;
     let profile = binding.profile_name;
 
-    // Every arm writes the consent row before it persists anything, so an
-    // approval never takes effect without its row.
     let attested = match &entry.kind {
         ApprovalKind::X402Payment {
             intent_digest,
@@ -1262,18 +1187,9 @@ fn attest_and_persist_impl<const STRICT: bool>(
             amount_max_stroops,
         } => {
             super::toolset_grant::verify_toolset_gate_entry_terms(&entry.kind)?;
-            // A `ToolsetFirstInvokeGate` entry MUST NOT use `store.record_attestation_at`
-            // (which returns `WrongKind` for this variant) and MUST NOT set
-            // `attestation_blob_b64` on the entry (the ToolsetFirstInvokeGate
-            // deserialiser rejects it as cross-kind contamination on the next
-            // store reload).
-            //
-            // Correct flow for ToolsetFirstInvokeGate approval:
-            //   1. Write the consent row.
-            //   2. Build and persist the ToolsetGrant via the caller-injected
-            //      `persist_toolset_grant` closure (see module docs for why this
-            //      step cannot be a direct core-internal call).
-            //   3. CONSUME (remove) the pending entry so it cannot be re-used.
+            // The store refuses an attestation on this kind, both when it is
+            // recorded and when the file is loaded. The grant is the consent, so
+            // the entry is removed once the grant is stored.
             let request = ToolsetGrantRequest {
                 grant_id: &entry.approval_nonce,
                 binding,
@@ -1302,10 +1218,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
             persist_toolset_grant(&request, key_arr)
                 .map_err(|e| WalletError::Approval(ApprovalFailure::GrantPersist { detail: e }))?;
 
-            // Step 3: CONSUME the pending entry so it cannot be replayed.
-            // A failed removal does not undo the approval, because the grant is
-            // stored. The entry then stays approvable until it expires, and a
-            // second approval replaces the grant under the same ID.
+            // The grant is already durable, so a failed removal is no error.
             if let Err(e) = store.remove(&entry.approval_nonce) {
                 tracing::warn!(
                     nonce = %entry.approval_nonce,
@@ -1321,8 +1234,6 @@ fn attest_and_persist_impl<const STRICT: bool>(
                 "ToolsetFirstInvokeGate: grant persisted"
             );
 
-            // The first-invoke gate reads the persisted grant from the grant
-            // store at re-invoke time.
             (None, outbox_row)
         }
         ApprovalKind::TrustlineClawbackOptIn {
@@ -1426,13 +1337,12 @@ pub(super) fn consumed_error() -> WalletError {
     })
 }
 
-/// Checks that `approver` is the approver `surface` verifies and returns the
-/// credential ID the consent row attributes the approval to.
+/// Returns the credential ID whose pseudonym the consent row carries, or `None` for
+/// a local approver.
 ///
-/// The remote listener is the only surface that authenticates an operator
-/// credential, so [`Surface::ServeRemote`] requires a well-formed
-/// [`AttestedApprover::Remote`] and every other surface requires
-/// [`AttestedApprover::Local`].
+/// The remote listener is the only surface that verifies an operator credential
+/// for standard consent. No other surface may attest for one, and the listener
+/// may not attest as the local operator.
 fn approver_matches_surface(
     surface: Surface,
     approver: &AttestedApprover,
@@ -1459,13 +1369,11 @@ fn approver_matches_surface(
     }
 }
 
-/// Runs the checks every attestation runs before it matches the entry's kind.
+/// Runs the checks that standard consent of every kind needs.
 ///
-/// In order: the entry's own profile and chain, for the kinds that record
-/// them, equal the binding's; the key is 32 bytes, borrowed from `key_bytes`
-/// so that no copy of the secret outlives the caller's zeroizing buffer; one
-/// clock read; and [`refuse_unless_still_pending`] at that time. The clock
-/// read is returned so the store's own expiry check uses the same instant.
+/// The key is borrowed, so no copy outlives the caller's zeroizing buffer. The
+/// returned clock read also serves the store's expiry check, so both judge the
+/// same instant.
 fn prepare_attestation<'k>(
     store: &PendingApprovalStore,
     entry: &PendingApproval,
@@ -1502,8 +1410,26 @@ fn same_pending_snapshot(a: &PendingApproval, b: &PendingApproval) -> bool {
         && a.expires_at_unix_ms == b.expires_at_unix_ms
 }
 
-/// Checks that `store` still holds the live, unattested `validated` entry and
-/// returns the current stored entry.
+/// Returns the stored entry if it still matches the `validated` snapshot, is live
+/// and has no attestation.
+///
+/// Another process may have attested, rejected, consumed or replaced the entry
+/// since the caller validated it, possibly through another store handle. The
+/// comparison covers the kind with all its terms, the subject kind, the user ID
+/// and both lifetime fields.
+///
+/// An otherwise eligible rejected or consumed entry that matches the snapshot is
+/// returned. The caller must refuse its kind.
+///
+/// # Errors
+///
+/// The refusals of [`PendingApprovalStore::check_payment_recovery`] come first,
+/// then `approval.not_found`. After those, in this order:
+///
+/// - An entry that does not match the snapshot: `approval.rejected` or
+///   `approval.consumed` for a tombstone, else `approval.presence_changed`.
+/// - `approval.expired`, also for an entry created after `now_ms`.
+/// - `approval.already_attested`.
 pub(super) fn checked_pending_entry<'a>(
     store: &'a PendingApprovalStore,
     validated: &PendingApproval,
@@ -1536,15 +1462,6 @@ pub(super) fn checked_pending_entry<'a>(
     Ok(current)
 }
 
-/// Refuses unless the locked `store` still holds the pending entry the caller
-/// validated.
-///
-/// The caller validated `validated` earlier, possibly through another store
-/// handle, and another process may have attested, rejected, consumed, or
-/// replaced it since. The same pending entry means the whole `kind` value,
-/// the subject kind, the `process_uid`, and both lifetime fields are equal.
-/// A changed pending entry refuses with `approval.presence_changed`.
-/// Rejected and consumed entries keep their codes. No refused entry writes a row.
 pub(super) fn refuse_unless_still_pending(
     store: &PendingApprovalStore,
     validated: &PendingApproval,
@@ -1553,20 +1470,15 @@ pub(super) fn refuse_unless_still_pending(
     checked_pending_entry(store, validated, now_ms).map(|_| ())
 }
 
-/// Attests a direct protected confirmation of a classic transaction with its
-/// verified presence, after rechecking the pending record.
+/// Records the passkey confirmation that a CLI value command runs itself.
 ///
-/// The consent is the attestation [`attest_and_persist`] records for
-/// [`ConsentAuthorization::Presence`], under [`Surface::CliMainnetConfirm`]
-/// and `gated_tool`. It is version 5 on an envelope-text record and version
-/// 6 on an intent-digest record. The row is durable before the attestation
-/// is persisted.
+/// It is the protected consent of [`attest_and_persist`] under
+/// [`Surface::CliMainnetConfirm`], and the row names `gated_tool`.
 ///
 /// # Errors
-/// `approval.wrong_kind` for a kind other than a payment, claim or trustline;
-/// `approval.entry_inconsistent`, before the audit sink or any row, when
-/// [`super::verify_stored_destination`] refuses the stored payment destination;
-/// otherwise the errors of the protected path of [`attest_and_persist`].
+///
+/// `approval.wrong_kind` for a kind other than a payment, claim or trustline.
+/// Otherwise the errors of protected consent in [`attest_and_persist`].
 #[allow(
     clippy::too_many_arguments,
     reason = "the store, entry, key, binding, sink, tool, policy and proof are each explicit"
@@ -1614,12 +1526,18 @@ pub(crate) fn attest_protected_confirmation_with_row(
     )
 }
 
-/// Strict protected confirmation under an already held policy admission.
-/// The caller acquires admission before opening the pending store.
+/// [`attest_protected_confirmation`] under a policy-state lock that the caller
+/// holds, with evidence for the delivery of the row.
+///
+/// The caller takes `admission` before it opens the pending store.
+///
+/// The returned reference is the one of [`attest_and_persist_with_row`].
 ///
 /// # Errors
-/// Returns the refusals of [`attest_protected_confirmation`]. Direct rows also
-/// refuse if their tip anchor cannot be made current.
+///
+/// The refusals of [`attest_protected_confirmation`]. It also refuses when the
+/// tip anchor of a direct row cannot be made current, or when the outbox holds
+/// no key.
 #[allow(
     clippy::too_many_arguments,
     reason = "the attester inputs and held admission are explicit"
@@ -1689,7 +1607,6 @@ fn attest_protected_confirmation_impl<const STRICT: bool>(
     .map(|(_, outbox_row)| outbox_row)
 }
 
-/// The commit tool a protected consent to `kind` gates.
 fn protected_gated_tool(kind: &ApprovalKind) -> Result<&'static str, WalletError> {
     match kind {
         ApprovalKind::PaymentSimulated { .. } => Ok("stellar_pay_commit"),
@@ -1706,32 +1623,20 @@ fn protected_gated_tool(kind: &ApprovalKind) -> Result<&'static str, WalletError
     }
 }
 
-/// The protected consent path of [`attest_and_persist`].
+/// The order matters:
 ///
-/// In order, all before the row:
-///
-/// 1. The surface is local or [`Surface::ServeRemote`] with a signed-origin receipt.
-///    The binding matches the challenged profile and actual protected chain.
-///    The entry matches the challenged entry.
-/// 2. The key is 32 bytes, and the audit sink completes its acquisition,
-///    drain and state waits. The locked store still holds the challenged
-///    snapshot: same nonce, kind, process UID and both lifetime fields,
-///    unattested and live.
-/// 3. The current owner-signed policy is loaded again without advancing the
-///    pin. A receipt that names a listener identity must name that policy's
-///    digest and certificate pin, else the listener serves an earlier
-///    policy. The loaded policy is `policy` and is the policy the challenge
-///    bound.
-/// 4. The receipt verifies again over the locked entry: the recomputed
-///    subject and challenge, the raw assertion under the signed key. The
-///    locked entry's subject kind selects the consent. The envelope text
-///    signs under version 5 with no intent. The canonical intent digest
-///    signs under version 6 and needs a classic kind and the bound intent.
-/// 5. Both challenge deadlines are still live, checked immediately before
-///    the row because the keyring, policy and audit waits can cross them.
-///
-/// Then the row, then one store replacement with the blob, the protected
-/// passkey approver and the receipt.
+/// 1. The surface, the binding, the policy scope and the snapshot are compared
+///    before the audit sink is touched, so a mismatch costs no wait.
+/// 2. The audit sink completes its waits. Only then are the clock, the stored
+///    entry and the current policy read, because each can change during a wait.
+/// 3. The policy is loaded without advancing the pin. A receipt of a listener
+///    that serves an earlier policy is refused before the policies are compared,
+///    so that the operator learns to restart the listener.
+/// 4. The receipt verifies again over the locked entry. The entry's stored
+///    subject kind selects the attestation version, so an intent proof never
+///    signs an envelope record, and the reverse.
+/// 5. Both challenge deadlines are checked immediately before the row, because
+///    the keyring, policy and audit waits can cross them.
 #[allow(
     clippy::too_many_arguments,
     reason = "the store, entry, key, binding, surface, sink, proof, policy, tool and admission are each explicit"
@@ -1749,8 +1654,7 @@ fn attest_presence<const STRICT: bool>(
     admission: Option<&super::presence_policy::PolicyAdmission>,
 ) -> Result<(Option<String>, Option<OutboxRowRef>), WalletError> {
     let parts = presence.into_parts();
-    // A remote surface records protected consent only from the listener of the
-    // signed origin, whose receipts carry its identity.
+    // The receipt of a localhost ceremony cannot count as remote consent.
     let listener = parts.receipt.identity();
     if surface == Surface::ServeRemote && listener.is_none() {
         return Err(WalletError::Approval(
@@ -1887,12 +1791,11 @@ fn attest_presence<const STRICT: bool>(
     )
 }
 
-/// Maps a locked approval or passkey store to `approval.presence_policy_busy`,
-/// which the approval pages answer as their retriable 503 `store_busy`, and
-/// every other store failure with `other`.
+/// Maps a locked store to `approval.presence_policy_busy`, and every other store
+/// failure with `other`.
 ///
-/// A lock that another request holds only delays, so it is never reported as
-/// an unusable store.
+/// A lock that another request holds only delays the caller. So it must not be
+/// reported as an unusable store.
 pub fn store_busy_or(
     error: &ApprovalError,
     other: impl FnOnce(&ApprovalError) -> WalletError,
@@ -1903,12 +1806,10 @@ pub fn store_busy_or(
     }
 }
 
-/// Maps a pending-store failure to its `approval.*` refusal.
+/// Maps a pending-store failure to the `approval.*` refusal that callers return.
 ///
-/// `NotFound`, `Expired`, `Rejected`, `Consumed`, `AlreadyAttested`, and `WrongKind` keep
-/// their own codes. A refused stored destination and an inconsistent payment
-/// recovery binding are `approval.entry_inconsistent`. Every other store
-/// failure, such as an unconfirmed write, is `approval.record_failed` with the
+/// A failure without a code of its own, such as an unconfirmed write, becomes
+/// `approval.record_failed` with the
 /// store's message.
 #[must_use]
 pub fn record_error(e: &ApprovalError) -> WalletError {
@@ -1938,13 +1839,10 @@ pub fn record_error(e: &ApprovalError) -> WalletError {
     }
 }
 
-/// Attests an envelope digest, writes its consent row, and persists the blob.
+/// Standard consent to a classic transaction.
 ///
-/// A classic entry is refused with `approval.entry_inconsistent`, before the
-/// row, unless its stored digest is the digest of its stored envelope and
-/// that envelope decodes (see [`classic_entry_summary`]); the digest an
-/// attestation binds is then always the digest of the transaction the
-/// approval surfaces showed.
+/// [`classic_entry_summary`] runs before the row. So the attested digest is the
+/// digest of the transaction that the approval surfaces show.
 #[allow(
     clippy::too_many_arguments,
     reason = "shared envelope attestation uses the caller's binding and consent context"
@@ -1983,12 +1881,11 @@ fn attest_envelope_and_persist<const STRICT: bool>(
     )
 }
 
-/// Writes the consent row through `audit`, fatally.
+/// Writes the row of a standard consent. The caller persists nothing after a
+/// refusal.
 ///
-/// A refusal is returned as the [`WalletError`] that names the condition. It
-/// uses the variants and wire codes of the value verbs' audit pre-flight: a
-/// tip-anchor mismatch, a condition about the log led by its `audit.*`
-/// sub-code, or an open failure. The caller then persists nothing.
+/// The row of a remote approver holds a pseudonym of the credential ID, not the ID,
+/// see [`AuditEntry::new_approval_attested_remote`].
 #[allow(
     clippy::too_many_arguments,
     reason = "flat row fields mirror the ApprovalAttested event schema"
@@ -2030,10 +1927,6 @@ fn emit_attested_audit<const STRICT: bool>(
         audit_writer_refusal(profile, &e)
     })
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// The consent boundary between the written consent row and the persisted
 /// attestation, which a test arms to stop a ceremony there.

@@ -1,24 +1,11 @@
-//! Shared constants used across wallet crates.
-//!
-//! Constants in this module are public, non-secret values whose duplication
-//! across production and test code would make audit trails harder to maintain.
+//! Values that several wallet crates share.
 
-/// All-zeros G-strkey used as a simulate-only fee-payer sentinel.
-///
-/// Used when no real fee-paying account is available before user approval.
-/// The value is public: it is a Stellar account address whose Ed25519 public
-/// key bytes are all zero. Soroban RPC `simulateTransaction` accepts it with a
-/// synthetic sequence number for read-only simulations.
+/// The all-zero account, as source of a read-only simulation when the caller
+/// names no account. It needs no account lookup, and nothing is signed for it.
 pub const SIMULATE_SENTINEL_G: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 
-/// Unix mode for wallet-private directories (`rwx------`).
-///
-/// Matches the wallet filesystem permission rule for private state directories,
-/// such as approval store parents.
+/// Unix mode of a directory that only the wallet's user may enter.
 pub const PRIVATE_DIR_MODE: u32 = 0o700;
 
-/// Unix mode for wallet-private files (`rw-------`).
-///
-/// Matches the wallet filesystem permission rule for persisted approval stores,
-/// lock files, and private TLS material.
+/// Unix mode of a file that only the wallet's user may read or write.
 pub const PRIVATE_FILE_MODE: u32 = 0o600;
