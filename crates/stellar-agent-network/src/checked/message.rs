@@ -11,8 +11,8 @@
 //! The SEP-10 signing point delegates receipt validation to
 //! [`check_challenge_against_receipt`] before signing the prepared challenge.
 //!
-//! [`check_client_account`] also runs before the mint, so a challenge issued
-//! for another account never spends an approval.
+//! The SEP-10 client refuses a challenge for another account while it fetches
+//! it, before the mint, so such a challenge never spends an approval.
 //!
 //! `MessageUseReceipt<Testnet>` can be produced and checked in both builds.
 //! Mainnet receipt construction requires `mainnet-write` through the checked

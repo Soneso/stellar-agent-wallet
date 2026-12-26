@@ -22,6 +22,7 @@
 ///   `UnexpectedOperationSource`).
 /// - **Signatures** (`MissingServerSignature`, `InvalidServerSignature`).
 /// - **Decode** (`XdrDecodeError`).
+/// - **Request match** (`ChallengeRequestMismatch`, `NetworkPassphraseMismatch`).
 /// - **HTTP and JWT** (`HttpError`, `JwtParseError`, `JwtExpired`).
 /// - **Session integrity** (`SessionAccountMismatch`).
 /// - **Configuration** (`InvalidWebAuthEndpoint`).
@@ -199,6 +200,25 @@ pub enum Sep10Error {
         detail: String,
     },
 
+    // ── Request match ────────────────────────────────────────────────────────
+    /// The server answered for another account or memo than requested.
+    ///
+    /// Signing such a challenge would log in an identity the caller did not
+    /// ask for, so it is refused before any signature.
+    #[error("the challenge does not answer the request: {detail}")]
+    ChallengeRequestMismatch {
+        /// Whether the account or the memo differs, without its value.
+        detail: String,
+    },
+
+    /// The server names another Stellar network than the client's.
+    #[error("network passphrase mismatch: {detail}")]
+    NetworkPassphraseMismatch {
+        /// Both networks. A passphrase that is neither the testnet nor the
+        /// mainnet one appears as `<other network>`.
+        detail: String,
+    },
+
     // ── HTTP and JWT ─────────────────────────────────────────────────────────
     /// HTTP transport failure when fetching or submitting the challenge.
     #[error("HTTP error: {detail}")]
@@ -224,11 +244,11 @@ pub enum Sep10Error {
     },
 
     // ── Session integrity ────────────────────────────────────────────────────
-    /// The `sub` claim in the returned JWT does not match the account that
+    /// The `sub` claim in the returned JWT is not exactly the account that
     /// signed the challenge.
     ///
     /// This indicates a server-side misbehaviour: the session was issued for a
-    /// different account than the one that authenticated.
+    /// different account, or for a memo that was not requested.
     #[error("session account mismatch: {detail}")]
     SessionAccountMismatch {
         /// Redacted account hint (does not echo full key bytes).
@@ -236,15 +256,13 @@ pub enum Sep10Error {
     },
 
     // ── Configuration ────────────────────────────────────────────────────────
-    /// The `web_auth_endpoint` URL could not be parsed or has no host
-    /// component.
+    /// The `web_auth_endpoint` is not an HTTPS URL on a public domain, or it
+    /// contains a user name or password.
     ///
-    /// Required when `web_auth_domain` is `None`: the expected `web_auth_domain`
-    /// for challenge validation is derived from the endpoint host, so an
-    /// unparseable or host-less URL is rejected fail-closed.
+    /// The client refuses it before any request.
     #[error("invalid web_auth_endpoint: {detail}")]
     InvalidWebAuthEndpoint {
-        /// Non-secret description of why the endpoint is invalid.
+        /// The reason, without the endpoint, which can hold a password.
         detail: String,
     },
 
@@ -329,6 +347,8 @@ impl Sep10Error {
             Self::MissingServerSignature => "sep10.missing_server_signature",
             Self::InvalidServerSignature { .. } => "sep10.invalid_server_signature",
             Self::XdrDecodeError { .. } => "sep10.xdr_decode_error",
+            Self::ChallengeRequestMismatch { .. } => "sep10.challenge_request_mismatch",
+            Self::NetworkPassphraseMismatch { .. } => "sep10.network_passphrase_mismatch",
             Self::HttpError { .. } => "sep10.http_error",
             Self::JwtParseError { .. } => "sep10.jwt_parse_error",
             Self::JwtExpired { .. } => "sep10.jwt_expired",
@@ -491,6 +511,20 @@ mod tests {
                     now_unix: 200,
                 },
                 "sep10.jwt_expired",
+            ),
+            (
+                "challenge_request_mismatch",
+                Sep10Error::ChallengeRequestMismatch {
+                    detail: "another account".to_owned(),
+                },
+                "sep10.challenge_request_mismatch",
+            ),
+            (
+                "network_passphrase_mismatch",
+                Sep10Error::NetworkPassphraseMismatch {
+                    detail: "another network".to_owned(),
+                },
+                "sep10.network_passphrase_mismatch",
             ),
             (
                 "session_account_mismatch",

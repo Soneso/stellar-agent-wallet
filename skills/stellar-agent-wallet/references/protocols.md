@@ -52,7 +52,9 @@ Tool `stellar_sep7_parse_uri`:
 | `uri` | string | yes | the `web+stellar:` URI |
 | `verify_origin` | bool | no (default `true`) | when `true`, fresh `stellar.toml` fetch + ed25519 verify if `origin_domain`+`signature` present; `false` = structural parse, no network I/O |
 
-Preview fields: `operation` (`"tx"` or `"pay"`), parsed operation fields, `callback`, `origin_domain`, `origin_verified`, `signature_status`, `will_auto_submit` (always `false`), and `will_auto_post_callback` (always `false`). `callback` is `null` or `{ authority, is_https, is_private_or_loopback, is_dangerous_scheme, will_auto_post }`. `signature_status` is `verified`, `failed`, `missing_required`, `absent`, or `not_checked`. `not_checked` means `verify_origin` was `false` while `origin_domain` and `signature` were both present.
+Preview fields: `operation` (`"tx"` or `"pay"`), parsed operation fields, `callback`, `origin_domain`, `origin_verified`, `signature_status`, `will_auto_submit` (always `false`), and `will_auto_post_callback` (always `false`). `callback` is `null` or `{ authority, is_https, is_private_or_loopback, is_dangerous_scheme, will_auto_post }`. `signature_status` is `verified`, `failed`, `missing_required`, `absent`, or `not_checked`. `not_checked` means `verify_origin` was `false` while `origin_domain` and `signature` were both present. `origin_domain` holds the domain only when `signature_status` is `verified`; otherwise it is `null`, because anyone can write a domain into a link. `is_private_or_loopback` covers private, reserved, and loopback addresses, `localhost`, every name below it, and `localhost.localdomain`.
+
+A `pay` destination is a G or M account, or a federation address `name*domain` with a public domain. The name holds no white space, control character, `,`, `<`, or `>`. An `asset_issuer` without an `asset_code`, or with the code `XLM`, refuses. These refusals use `sep7.invalid_param_value`.
 
 A URI with any parameter after `signature`, a trailing `&` included, or with a percent-encoded `signature` name, refuses with `sep7.invalid_param_value`; the verified payload therefore covers every parameter the preview shows.
 
@@ -63,7 +65,9 @@ Does NOT: sign a URI; auto-POST to a `callback`; auto-submit. Origin-domain veri
 Client-side Web Auth: fetch the challenge transaction, run the 13-point challenge validation, submit the signed challenge to obtain a JWT session. A per-request ephemeral ed25519 key flow is provided. There is no standalone SEP-10 MCP tool; it is consumed internally by the x402 identity gate. The anchor tools take a caller-supplied JWT.
 
 Does NOT: verify the server-issued JWT signature (the JWT is trusted via TLS). Challenge validation is fail-closed on every check. Ephemeral keys are generated fresh per call from the OS RNG and zeroized on drop.
-A mismatched SEP-10 challenge passphrase is reported as the public testnet or mainnet passphrase, or `<other network>`, including for multibyte input.
+A challenge answer for another network refuses with `sep10.network_passphrase_mismatch`. The text names each side as the public testnet or mainnet passphrase, or `<other network>`, including for multibyte input. An answer without `network_passphrase` is accepted; the server signature binds the network.
+
+The web-auth endpoint must be an HTTPS URL on a public domain without a user name or password; otherwise the login refuses with `sep10.invalid_web_auth_endpoint`. A host name that resolves to a private or reserved address refuses with `sep10.http_error`.
 
 Ordinary ephemeral authentication refuses a mainnet passphrase before key generation. Mainnet challenge signing requires the authorized completion used by bound x402 identity authentication.
 
@@ -71,7 +75,8 @@ Ordinary ephemeral authentication refuses a mainnet passphrase before key genera
 - `sep10.protected_authorization_refused` reports that the authorized completion refused before submitting a signed challenge.
 - The ordinary identity gate refuses mainnet with `identity.mainnet_signing_forbidden` before it fetches `stellar.toml`.
 - `identity.protected_authorization_refused` reports that the bound identity authentication refused before submitting a signed challenge.
-- In the authorized flow, the challenge must name the ephemeral account before message authorization and again before signing.
+- The challenge must name the requested account and memo, and no memo when none is requested. Otherwise the login refuses with `sep10.challenge_request_mismatch` before any signature or message authorization. The authorized flow checks the account again before signing.
+- The session must name exactly the ephemeral account. A token for `ACCOUNT:MEMO` refuses with `sep10.session_account_mismatch`.
 - The SEP-10 library accepts a testnet receipt in both builds. The x402 identity library can issue that receipt using a checked testnet context. A mainnet context requires `mainnet-write`.
 
 ## SEP-6 and SEP-24: anchor deposit/withdraw
@@ -87,6 +92,8 @@ Tool `stellar_sep6_deposit_info` (read-only):
 | `transfer_server` | string | one of these two | direct URL; HTTPS + public FQDN required |
 | `asset_code` | string | no | passed as `?asset_code=` |
 | `lang` | string | no | RFC 4646; sent only when given |
+
+When the anchor leaves out a feature, `features` holds the default of the standard: `account_creation` is `true` and `claimable_balances` is `false`.
 
 Tool `stellar_sep24_interactive_url`:
 
@@ -104,9 +111,9 @@ Tool `stellar_sep24_interactive_url`:
 | `claimable_balances_ok` | bool | no | deposit only; sent as `claimable_balance_supported` with the string `"true"` or `"false"` |
 | `jwt` | string | yes | SEP-10 or SEP-45 Bearer JWT from web-auth; never logged |
 
-Returns: `interactive_url`, `transaction_id`, `handoff_note`, `will_auto_open` (always `false`), `operation`, and `asset_code`. The wallet returns `interactive_url` as the anchor sent it and checks neither its scheme nor its host.
+Returns: `interactive_url`, `transaction_id`, `handoff_note`, `will_auto_open` (always `false`), `operation`, and `asset_code`. `interactive_url` is HTTPS and has no user name or password; any other address refuses with `anchor.sep24_invalid_interactive_url`. An anchor can host the page with a provider, so another host is no refusal. When the host is neither the anchor domain nor below it, `handoff_note` names the host. Show `handoff_note` to the person, and let them confirm the host with the anchor before they enter data.
 
-Both tools do NOT transmit any SEP-9 KYC field. The arg structs have none by design. SEP-6 is structurally incapable of calling `/deposit`, `/withdraw`, `/deposit-exchange`, `/withdraw-exchange`, `/customer` (SEP-12), `/fee`, or `/transaction(s)`. The wallet does not perform SEP-10/45 itself (the caller supplies the opaque JWT) and never opens, scrapes, or follows the interactive URL. Same-domain SSRF bind: the resolved transfer-server host must equal the operator-typed anchor domain or be a subdomain of it; the anchor domain is validated as a public FQDN first.
+Both tools do NOT transmit any SEP-9 KYC field. The arg structs have none by design. SEP-6 is structurally incapable of calling `/deposit`, `/withdraw`, `/deposit-exchange`, `/withdraw-exchange`, `/customer` (SEP-12), `/fee`, or `/transaction(s)`. The wallet does not perform SEP-10/45 itself (the caller supplies the opaque JWT) and never opens, scrapes, or follows the interactive URL. Same-domain SSRF bind: the resolved transfer-server host must equal the operator-typed anchor domain or be a subdomain of it; the anchor domain is validated as a public FQDN first. A host name that resolves to a private or reserved address refuses with `anchor.fetch_failed`.
 
 ## SEP-29: memo-required accounts
 

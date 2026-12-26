@@ -28,6 +28,8 @@ use base64::{
     engine::{GeneralPurpose, general_purpose::NO_PAD},
 };
 use serde::Deserialize;
+use stellar_agent_core::redact::describe_json_error;
+use stellar_agent_network::redact::quote_server_text;
 
 use crate::error::Sep10Error;
 
@@ -232,7 +234,7 @@ impl Sep10Session {
         // Parse the JSON payload into JwtClaims.
         let claims: JwtClaims =
             serde_json::from_slice(&payload_bytes).map_err(|e| Sep10Error::JwtParseError {
-                detail: format!("JWT payload JSON parse failed: {e}"),
+                detail: format!("JWT payload {}", describe_json_error(&e)),
             })?;
 
         // Validate the `sub` claim format.
@@ -244,7 +246,10 @@ impl Sep10Session {
             memo_str
                 .parse::<u64>()
                 .map_err(|_| Sep10Error::JwtParseError {
-                    detail: format!("malformed memo in sub claim: {memo_str:?} is not a valid u64"),
+                    detail: format!(
+                        "malformed memo in sub claim: {} is not a valid u64",
+                        quote_server_text(memo_str)
+                    ),
                 })?;
         }
 
@@ -568,6 +573,24 @@ mod tests {
         );
     }
 
+    /// The error for a claim of the wrong type names the failure and its
+    /// position, and never the claim.
+    #[test]
+    fn a_claim_of_the_wrong_type_is_not_quoted() {
+        let payload = r#"{"sub":"GABC","iss":"https://example.com","iat":"claim-text","exp":2000}"#;
+        let jwt = format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(payload));
+        let err = Sep10Session::parse(&jwt).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Sep10Error::JwtParseError { detail }
+                    if detail == "JWT payload has a missing field or a field of the wrong type \
+                                  or value (line 1, column 60)"
+            ),
+            "{err:?}"
+        );
+    }
+
     // ── jwt stored verbatim ───────────────────────────────────────────────────
 
     #[test]
@@ -612,12 +635,13 @@ mod tests {
     }
 
     /// Regression lock: a `sub` claim containing `:` but a non-integer memo
-    /// must be rejected at parse time, not silently treated as `None`.
+    /// must be rejected at parse time, not silently treated as `None`. The error
+    /// shows the memo escaped.
     #[test]
     fn reject_malformed_memo_in_sub() {
         let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
         let payload = serde_json::json!({
-            "sub": "GABCDEFGHIJKLMNOP:not-a-number",
+            "sub": "GABCDEFGHIJKLMNOP:not-a-number\u{1b}[2J",
             "iss": "https://testanchor.stellar.org",
             "iat": 1_700_000_000u64,
             "exp": 9_999_999_999u64,
@@ -627,7 +651,11 @@ mod tests {
         let jwt = format!("{header}.{payload_b64}.fakesignature");
         let err = Sep10Session::parse(&jwt).unwrap_err();
         assert!(
-            matches!(err, Sep10Error::JwtParseError { ref detail } if detail.contains("malformed memo")),
+            matches!(
+                err,
+                Sep10Error::JwtParseError { ref detail }
+                    if detail == r#"malformed memo in sub claim: "not-a-number\u{001b}[2J" is not a valid u64"#
+            ),
             "expected JwtParseError with 'malformed memo' detail, got {err:?}"
         );
         assert_eq!(err.wire_code(), "sep10.jwt_parse_error");

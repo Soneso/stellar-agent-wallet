@@ -274,7 +274,8 @@ The x402 payment tools report these mainnet refusals:
   (`wallet.clock_error`), and witness errors keep their codes. Other genuine
   payment-build failures use `x402.payment_build_failed`. Other identity
   failures keep their `identity.*` codes, such as `identity.sep10_auth_failed`
-  after a failed challenge submission.
+  after a failed challenge submission, or for a challenge that names another
+  account than the wallet requested.
 - `the mainnet authorization for this SEP-10 authentication was refused; no signed challenge was submitted`
   means the authenticated tool withheld the SEP-10 challenge.
 - `the mainnet authorization for this payment was refused; the payment payload was withheld`
@@ -398,6 +399,8 @@ Setup and policy cannot admit excluded signing surfaces.
 | `validation.protected_secret_env_refused` | A protected profile (mainnet or protected testnet) was given a runtime environment-seed flag (`--secret-env`, `--deployer-secret-env`, `--signer-secret-env`, or `--rule-signer-ed25519-secret-env`). Protected runtime signing reads no seed from the environment; on `pay`, `claim`, and `accounts create`, omit the flag to sign with the enrolled seed in the keyring, or pass `--sign-with-ledger`. The refusal occurs before identity preflight, the write context, any keyring or environment read, or any request. The startup advisory can still read and append to the local audit log. |
 | `wallet.process_hardening_failed` | On Linux the CLI could not mark its process non-dumpable; the command did not run. The message names the `errno`. |
 | `wallet.runtime_unavailable` | The CLI could not start its async runtime; the command did not run. |
+| `sep10.challenge_request_mismatch` | The server's challenge names another account or memo than the wallet requested. Nothing is signed. The identity gate reports it as `identity.sep10_auth_failed`. Report it to the operator of the server. |
+| `sep10.network_passphrase_mismatch` | The server answers for another Stellar network. The identity gate reports it as `identity.sep10_auth_failed`. Check the profile's network and the `home_domain`. |
 | `sep10.protected_authorization_refused` | The authorized SEP-10 completion refuses before it submits a signed challenge. Report the refusal to the operator. |
 | `identity.protected_authorization_refused` | The identity gate reports `sep10.protected_authorization_refused` under this code. Report the refusal to the operator. |
 | `sep43.mainnet_signing_forbidden` | An ordinary SEP-43 library signing path refuses mainnet. |
@@ -1181,6 +1184,12 @@ hand-off by `POST .../transactions/{op}/interactive` with a caller-supplied
 SEP-10/45 JWT, and returns the interactive URL, transaction id, and a hand-off
 note. The wallet never opens, scrapes, or follows the URL and transmits no KYC
 field.
+
+`anchor.sep24_invalid_interactive_url` means that the anchor returned an address
+that is not HTTPS or carries a user name or password. Do not open an address
+from another source instead; report the refusal to the anchor. When
+`handoff_note` names a host outside the anchor domain, the person confirms that
+host with the anchor before they enter data.
 
 Wire-contract note for anyone building the request the wallet relays: the
 interactive POST body must be sent as `application/json` (form-urlencoded is

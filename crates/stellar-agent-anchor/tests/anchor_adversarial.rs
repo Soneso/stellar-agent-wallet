@@ -117,7 +117,8 @@ fn sep24_offline_interactive_response_fixture_decodes() {
         "id": "82fhs729f63dh0v4"
     }"#;
 
-    let result = parse_interactive_response(fixture).expect("fixture must decode without error");
+    let result = parse_interactive_response(fixture, "example.com")
+        .expect("fixture must decode without error");
     assert!(result.interactive_url.starts_with("https://"));
     assert_eq!(result.transaction_id, "82fhs729f63dh0v4");
     assert!(!result.handoff_note.is_empty());
@@ -131,13 +132,13 @@ fn sep24_unexpected_type_returns_error() {
 
     let bad =
         r#"{"type": "non_interactive_customer_info_needed", "url": "https://x.com", "id": "abc"}"#;
-    let result = parse_interactive_response(bad);
+    let result = parse_interactive_response(bad, "example.com");
     assert!(
         matches!(
             result,
             Err(AnchorError::Sep24UnexpectedResponseType {
                 ref response_type
-            }) if response_type == "non_interactive_customer_info_needed"
+            }) if response_type == "\"non_interactive_customer_info_needed\""
         ),
         "unexpected type must return Sep24UnexpectedResponseType; got: {result:?}"
     );
@@ -160,7 +161,7 @@ fn sep24_malformed_response_returns_error_not_panic() {
 
     for input in bad_inputs {
         // Must not panic — errors are expected.
-        let result = parse_interactive_response(input);
+        let result = parse_interactive_response(input, "example.com");
         assert!(
             result.is_err(),
             "malformed input must return Err; input len={}",

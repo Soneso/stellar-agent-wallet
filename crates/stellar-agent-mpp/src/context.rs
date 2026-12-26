@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use stellar_agent_core::hex::{SHA256_HEX_LEN, is_lower_hex};
+use stellar_agent_network::counterparty::validation::parse_https_url;
 use url::Url;
 
 use crate::{
@@ -48,14 +49,15 @@ impl HttpRequestContext {
         content_digest: Option<&str>,
         idempotency_key_hash: Option<&str>,
     ) -> Result<Self, MppError> {
-        let origin_url = parse_https_url(origin)?;
+        let invalid_url = |_reason| context_error("invalid HTTPS URL");
+        let origin_url = parse_https_url(origin).map_err(invalid_url)?;
         if origin_url.path() != "/"
             || origin_url.query().is_some()
             || origin_url.fragment().is_some()
         {
             return Err(context_error("origin must not contain a resource path"));
         }
-        let resource_url = parse_https_url(resource)?;
+        let resource_url = parse_https_url(resource).map_err(invalid_url)?;
         if origin_url.origin() != resource_url.origin() || resource_url.fragment().is_some() {
             return Err(context_error("resource must match the HTTPS origin"));
         }
@@ -255,18 +257,6 @@ impl RequestContext {
             Self::Mcp(context) => context.validate(),
         }
     }
-}
-
-fn parse_https_url(value: &str) -> Result<Url, MppError> {
-    let url = Url::parse(value).map_err(|_error| context_error("invalid HTTPS URL"))?;
-    if url.scheme() != "https"
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err(context_error("invalid HTTPS URL"));
-    }
-    Ok(url)
 }
 
 fn normalize_http_method(value: &str) -> Result<String, MppError> {

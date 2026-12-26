@@ -78,7 +78,7 @@ mod tests {
     }
 
     fn make_client() -> Sep10Client {
-        Sep10Client::new(TESTNET_PASSPHRASE).expect("Sep10Client::new must succeed")
+        Sep10Client::new(TESTNET_PASSPHRASE)
     }
 
     /// Happy path: full round-trip via `auth_with_ephemeral_key`.

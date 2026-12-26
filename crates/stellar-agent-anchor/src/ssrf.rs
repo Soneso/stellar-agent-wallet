@@ -34,7 +34,7 @@
 //! against the operator-typed value.
 
 use stellar_agent_network::counterparty::validation::{
-    is_public_fqdn, is_same_domain_or_subdomain, strip_trailing_dot,
+    is_public_fqdn, is_same_domain_or_subdomain, parse_https_url, strip_trailing_dot,
 };
 
 use crate::error::AnchorError;
@@ -73,23 +73,9 @@ pub fn assert_same_domain_or_https_fqdn(
     anchor_domain: Option<&str>,
 ) -> Result<(), AnchorError> {
     let parsed =
-        url::Url::parse(transfer_server_url).map_err(|_| AnchorError::InvalidDirectUrl {
-            detail: "transfer server URL is not a valid URL".to_owned(),
+        parse_https_url(transfer_server_url).map_err(|reason| AnchorError::InvalidDirectUrl {
+            detail: format!("transfer server URL {reason}"),
         })?;
-
-    // Must be HTTPS in all cases.
-    if parsed.scheme() != "https" {
-        return Err(AnchorError::InvalidDirectUrl {
-            detail: "transfer server URL must use https://".to_owned(),
-        });
-    }
-
-    // reqwest sends a username or password as an `Authorization: Basic` header.
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(AnchorError::InvalidDirectUrl {
-            detail: "transfer server URL must not contain a username or password".to_owned(),
-        });
-    }
 
     let host = parsed
         .host_str()

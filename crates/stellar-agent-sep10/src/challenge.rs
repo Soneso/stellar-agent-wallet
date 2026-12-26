@@ -121,6 +121,9 @@ pub struct Challenge {
     ///
     /// May be a plain G-key or muxed M-key stored as the raw strkey string.
     pub(super) client_account: String,
+
+    /// The memo of the challenge transaction, as the server set it.
+    pub(super) memo: stellar_xdr::Memo,
 }
 
 impl Challenge {
@@ -351,6 +354,7 @@ impl Challenge {
             server_account: server_pk,
             web_auth_domain,
             client_account: client_account_strkey,
+            memo: tx.memo.clone(),
         })
     }
 }

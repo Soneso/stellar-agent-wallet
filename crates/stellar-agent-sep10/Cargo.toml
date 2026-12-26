@@ -31,7 +31,8 @@ stellar-agent-network = { workspace = true }
 stellar-agent-core = { workspace = true }
 
 [dev-dependencies]
-stellar-agent-network = { path = "../stellar-agent-network", features = ["test-helpers", "test-hooks"] }
+stellar-agent-network = { path = "../stellar-agent-network", features = ["test-helpers", "test-hooks", "test-loopback"] }
+stellar-agent-test-support = { path = "../stellar-agent-test-support", features = ["test-helpers"] }
 tokio = { workspace = true }
 serial_test = { workspace = true }
 wiremock = { workspace = true }
@@ -44,7 +45,9 @@ mainnet-write = ["stellar-agent-core/mainnet-write", "stellar-agent-network/main
 testnet-integration = ["test-helpers"]
 # Exposes ephemeral key-generation helpers to integration-test binaries, which
 # do not receive cfg(test) and so cannot reach test-only inherent functions.
-test-helpers = []
+# The plain-HTTP client among them reaches a mock server on loopback, which
+# test-loopback permits.
+test-helpers = ["stellar-agent-network/test-loopback"]
 
 [lints]
 workspace = true

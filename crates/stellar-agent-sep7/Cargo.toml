@@ -31,6 +31,8 @@ serde_json = { workspace = true }
 # SEP-1 stellar.toml fetch for fresh URI_REQUEST_SIGNING_KEY resolution
 # (anti-phishing freshness requirement); reuses the counterparty fetch primitive.
 stellar-agent-network = { workspace = true }
+# The control and format characters a federation name must not hold.
+stellar-agent-core = { workspace = true }
 # Ed25519 signature verification for origin_domain signature checks.
 ed25519-dalek = { workspace = true }
 # URL validation for the callback SSRF surface.

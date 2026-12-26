@@ -26,6 +26,9 @@ The scope table defines mainnet admission for each build configuration. Public S
   - A URI with any parameter after `signature`, a trailing `&` included, or with a percent-encoded `signature` name, refuses with `sep7.invalid_param_value`; the verified payload therefore covers every parameter the preview shows.
   - A `tx` or `pay` URI whose decoded `msg` exceeds 300 Unicode scalar values refuses with `sep7.msg_too_long`. The limit counts scalar values.
   - A `tx` URI with more than seven levels of nested `chain` refuses with `sep7.too_many_chain_levels`. The first nested URI is level one.
+  - The preview shows `origin_domain` only when `signature_status` is `verified`. In every other state it is `null`, because anyone can write a domain into a link.
+  - A `pay` destination is a G or M account, or a federation address `name*domain` with a public domain. The name holds no white space, control character, `,`, `<`, or `>`. Any other destination refuses with `sep7.invalid_param_value`.
+  - An `asset_issuer` without an `asset_code`, or with the code `XLM`, refuses with `sep7.invalid_param_value`.
   - Stateless with no replay protection: SEP-7 signatures carry no nonce or timestamp, so idempotency is the operator/host's responsibility.
 
 ### SEP-10: Stellar Web Authentication
@@ -43,7 +46,10 @@ The scope table defines mainnet admission for each build configuration. Public S
   - `sign_challenge_for_test` exists only with the `test-helpers` feature and signs with a caller-supplied key. It refuses mainnet before signing.
   - `prepare_ephemeral_auth` generates the ephemeral key, fetches and validates the challenge, and seals its digest and validated network before authorization. It does not sign the challenge.
   - `web_auth_domain_for_endpoint` derives the web-auth domain from the endpoint's host.
-  - In the authorized flow, the challenge must name the ephemeral account before message authorization and again before signing.
+  - `Sep10Client::new` accepts only an HTTPS endpoint on a public domain without a user name or password; any other endpoint refuses with `sep10.invalid_web_auth_endpoint`. A host name that resolves to a private or reserved address refuses with `sep10.http_error`.
+  - The challenge must name the requested account and memo, and no memo when none is requested. Otherwise `fetch_challenge` refuses with `sep10.challenge_request_mismatch`. The authorized completion checks the account again before signing.
+  - The session must name exactly the ephemeral account. A token for `ACCOUNT:MEMO` refuses with `sep10.session_account_mismatch`.
+  - A challenge answer for another network refuses with `sep10.network_passphrase_mismatch`. An answer without `network_passphrase` is accepted; the server signature binds the network.
   - `complete_ephemeral_auth_authorized` consumes the prepared challenge and checks it against the message-use receipt before signing and submitting it. It accepts a Testnet receipt in both builds. A Mainnet receipt requires `mainnet-write`.
   - `sep10.protected_authorization_refused` reports that the authorized SEP-10 completion refused before submitting a signed challenge.
 
@@ -58,8 +64,11 @@ The scope table defines mainnet admission for each build configuration. Public S
   - Structurally incapable of calling `/deposit`, `/withdraw`, `/deposit-exchange`, `/withdraw-exchange`, `/customer` (SEP-12), `/fee`, or `/transaction(s)`.
   - Transmits no SEP-9 KYC field.
   - Does not auto-open, scrape, or follow the SEP-24 interactive URL.
+  - Refuses an interactive URL that is not HTTPS or carries a user name or password, with `anchor.sep24_invalid_interactive_url`.
+  - Returns an interactive URL on a host outside the anchor domain with a hand-off note that names the host. SEP-24 sets no rule for the host.
   - Does not perform the SEP-10/SEP-45 authentication itself; the caller supplies an opaque JWT string.
   - Same-domain SSRF bind: the resolved `TRANSFER_SERVER*` host must equal the operator-typed anchor domain or be a subdomain of it. The anchor domain is validated as a public FQDN first.
+  - A host name that resolves to a private or reserved address refuses with `anchor.fetch_failed`.
 
 ### SEP-29: memo-required accounts
 

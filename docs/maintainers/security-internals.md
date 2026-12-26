@@ -3899,7 +3899,7 @@ logs one warn-level `x402_authenticated_payment: mainnet identity gate aborted b
 entry with `error_code`. On protected testnet, the text omits `mainnet`. A failed SEP-10 exchange also logs
 `x402-identity: SEP-10 auth failed` with the web-auth authority and home domain.
 Message authorization refusals log the `path` `resolve_message_sign`,
-`consume_message_sign`, `prepare_ephemeral_auth`, or
+`consume_message_sign`, or
 `complete_ephemeral_auth_authorized`. Their message-specific preconditions are
 `message_use_mismatch` and `message_client_account`. Message consumption also
 refuses an unequal claim-store path with `store_mismatch`. Profile, chain and
