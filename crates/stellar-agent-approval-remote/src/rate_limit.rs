@@ -1,31 +1,16 @@
-//! A minimal in-process token bucket bounding the request rate of
-//! unauthenticated `POST /login/challenge`, `POST /login/assertion` and
-//! `GET /enroll` requests.
+//! The token bucket of `POST /login/challenge`, `POST /login/assertion` and `GET /enroll`, which need no session.
 //!
-//! These endpoints are reachable by anyone who can route to the bound
-//! address, before any WebAuthn assertion is checked, and they share one
-//! bucket. A login takes two tokens, one for each of its requests. This bucket
-//! is a cheap, dependency-free backstop against a naive flood of requests; it
-//! is not a substitute for per-IP connection limiting or a firewall, which stay
-//! an operator responsibility (documented in the remote-approval onboarding
-//! guide).
+//! A login takes two tokens, one for each of its requests.
+//! One bucket covers these routes and every client address of a listener, so one
+//! flooding client can also delay the operator's login. Limits per address stay
+//! the operator's task, for example in a firewall.
 
 use std::time::Instant;
 
-/// Maximum tokens the bucket holds (burst size).
 const BUCKET_CAPACITY: f64 = 20.0;
 
-/// Tokens replenished per second.
 const REFILL_PER_SECOND: f64 = 2.0;
 
-/// A single-bucket, non-keyed token-bucket limiter.
-///
-/// Not keyed per source IP: this is process-wide, cheap, dependency-free
-/// hardening against a single flooding client, not a fairness mechanism
-/// across many distinct legitimate operators (remote approval targets a
-/// single-operator deployment; see the profile's `RemoteApprovalConfig`
-/// design). Operators expecting multiple distinct source IPs should also
-/// apply firewall-level per-IP limiting.
 pub(super) struct TokenBucket {
     tokens: f64,
     last_refill: Instant,
@@ -57,12 +42,7 @@ impl TokenBucket {
         }
     }
 
-    /// Attempts to consume one token.
-    ///
-    /// Returns `true` (and consumes a token) if at least one was available
-    /// after refilling for elapsed time; `false` if the bucket is empty, and
-    /// the caller then rejects the request (for example with `429 Too Many
-    /// Requests`).
+    /// Takes one token, or returns `false` when none is left and the caller must refuse the request.
     pub(super) fn try_acquire(&mut self) -> bool {
         self.try_acquire_at(Instant::now())
     }

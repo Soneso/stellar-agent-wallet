@@ -3,13 +3,13 @@
 // Same-origin, no build step. Served ungated at GET /static/enroll.js: like
 // the login ceremony, enrollment must run before any session exists. Runs
 // navigator.credentials.create() against THIS origin's rp_id (read from the
-// #enroll-data island; a WebAuthn credential is bound to its rp.id at
-// creation, so this page must be served from https://<rp_id> for the result
-// to be usable against this listener) and displays the resulting credential
+// #enroll-data island; a browser accepts the page host or a registrable suffix
+// of it as rp_id, but this listener answers only at its configured host and
+// port, and that host is the rp_id) and displays the resulting credential
 // id, SEC1-uncompressed public key, and a best-effort seeded sign count for
 // manual entry into the loopback-only `approve operator enroll` CLI command.
-// This page persists nothing: there is no write endpoint on the
-// remote-approval surface.
+// This page persists nothing: no route of the remote-approval server accepts
+// a new credential.
 
 (function () {
   "use strict";

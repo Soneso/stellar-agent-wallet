@@ -1,47 +1,17 @@
-//! Server-rendered HTML for the remote-approval pages.
+//! HTML of the remote-approval pages.
 //!
-//! Six pages are rendered server-side: the login page (`GET /`), the
-//! enrollment helper page (`GET /enroll`), the pre-authentication message
-//! page, the inbox shell (`GET /inbox`), the not-found page, and the
-//! per-approval detail page (`GET /approval/{nonce}`). The inbox, not-found
-//! and detail pages are `stellar-agent-approval-ui`'s, rendered for this
-//! surface. Dynamic values are embedded only through a
-//! `<script type="application/json">` data island, never inline JS: the
-//! browser does not execute `application/json` content, so the embedded
-//! values cannot escalate to script execution. All executable logic lives in
-//! the same-origin `/static/login.js`, `/static/signed-login.js`,
-//! `/static/enroll.js`, `/static/app-shared.js` and `/static/app.js`, keeping
-//! the CSP at `script-src 'self'` with no `'unsafe-inline'`.
+//! No page has inline JavaScript, so the content security policy stays at `script-src 'self'`.
+//! A script gets its values from an `application/json` data island, which browsers do not execute.
+//! Each variable value passes [`json_data_island`] in an island and an HTML escape in the page body.
 //!
-//! Summary rows render challenge-bound entry data from `PendingApprovalView`.
-//! Header rows come from the serving profile. The profile and network rows
-//! are inputs of the view digest the challenge covers; the endpoint authority
-//! and enrolled signer rows are display context.
-//!
-//! Every summary value that reaches the HTML body (asset codes, memos,
-//! addresses) passes through `stellar_agent_approval_ui::escape_value`:
-//! control and direction-override characters become visible escapes, then the
-//! text is HTML-escaped. The data-island JSON is escaped via
-//! [`json_data_island`].
-//!
-//! # Presentation
-//!
-//! The shared identity from [`stellar_agent_loopback_http::brand`] (inline
-//! stylesheet, inline mark, no fetched asset), so this surface looks like the
-//! loopback one rather than like a third-party site. The trust line differs:
-//! this listener is reachable over a private network, so it states
-//! self-hosting rather than loopback.
+//! The trust line claims self-hosting, because a page served over a network cannot
+//! claim to stay on this machine.
 
 use stellar_agent_approval_ui::html_escape;
 use stellar_agent_core::approval::PendingApprovalView;
 use stellar_agent_loopback_http::brand::{BRAND_STYLE, PageIdentity, TRUST_LINE_SELF_HOSTED};
 use stellar_agent_loopback_http::escape::json_data_island;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Page-local styling and shared fragments
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Card-only rules: the pre-authentication pages' single wide action button.
 const CARD_STYLE: &str = r"
 .card-btn {
   width: 100%;
@@ -61,14 +31,13 @@ const CARD_STYLE: &str = r"
 .outputs textarea { width: 100%; }
 ";
 
-/// Selects the login script and its validated continuation.
+/// The login script. `destination`, where it continues, is a path on this listener that the caller validated.
 #[derive(Clone, Copy)]
 pub(crate) enum LoginMode<'a> {
     Testnet,
     Signed { destination: &'a str },
 }
 
-/// Renders the public login page with the script for its listener mode.
 #[must_use]
 pub(crate) fn render_login_page(
     rp_id: &str,
@@ -125,23 +94,10 @@ pub(crate) fn render_login_page(
     )
 }
 
-/// Renders the passkey-enrollment helper page (`GET /enroll`). No session
-/// required: enrollment must happen BEFORE any session exists, so this is
-/// pre-authentication by necessity, like the login page.
-///
-/// A WebAuthn credential is bound to its `rp.id` at creation time: the
-/// caller origin's effective domain must be a registrable-suffix match for
-/// `rp.id` (WebAuthn Level 2 §5.1.3), and a `file://` page has no effective
-/// domain at all. Only a page served from `https://<rp_id>` can create a
-/// credential later usable against this listener, the reason this page has
-/// to be served here rather than run from a local file.
-///
-/// The rendered page never persists anything: `/static/enroll.js` runs
-/// `navigator.credentials.create()` client-side and displays the resulting
-/// credential id and public key for the operator to copy into the
-/// loopback-only `approve operator enroll` CLI command (see the crate-level
-/// note that standard-testnet enrollment writes remain local). There is no
-/// corresponding write endpoint on this surface.
+/// A browser binds a credential to its `rp.id` at creation. It accepts only the page host or
+/// a registrable suffix of it (WebAuthn Level 2 §5.1.3).
+/// This listener is stricter: it answers only at its configured host and port, and that host is `rp_id`.
+/// A page at `127.0.0.1` cannot create this credential.
 #[must_use]
 pub(crate) fn render_enroll_page(rp_id: &str, identity: &PageIdentity) -> String {
     let rp_id_escaped = html_escape(rp_id);
@@ -182,11 +138,6 @@ pub(crate) fn render_enroll_page(rp_id: &str, identity: &PageIdentity) -> String
     )
 }
 
-/// Renders a minimal, uniform message page for a pre-auth refusal (e.g. the
-/// enrollment page's rate limiter), with the same styling and
-/// no-inline-script discipline as every other server-rendered page in this
-/// crate, so a refusal never looks different from a normal page to the
-/// operator.
 #[must_use]
 pub(crate) fn render_message_page(title: &str, message: &str, identity: &PageIdentity) -> String {
     let title_escaped = html_escape(title);
@@ -216,8 +167,6 @@ pub(crate) fn render_message_page(title: &str, message: &str, identity: &PageIde
     )
 }
 
-/// Renders the inbox shell page (`GET /inbox`, session-gated) of the shared
-/// approval rendering, with the current snapshot in `#pending-data`.
 #[must_use]
 pub(crate) fn render_inbox_page(
     pending: &[PendingApprovalView],
@@ -228,35 +177,19 @@ pub(crate) fn render_inbox_page(
     stellar_agent_approval_ui::render_inbox_shell(&data, pending.is_empty(), identity)
 }
 
-/// Renders the shared "not found in queue" page with this surface's trust line.
 #[must_use]
 pub(crate) fn render_not_found_page(identity: &PageIdentity) -> String {
     stellar_agent_approval_ui::render_not_found_page(identity, TRUST_LINE_SELF_HOSTED)
 }
 
-/// Renders the per-approval detail page (`GET /approval/{{nonce}}`,
-/// session-gated).
+/// `view_digest_hex` must be the [`approval_view_digest`] of the entry that `view` was made from.
+/// An approve sends it back, so its assertion commits to the terms this page showed.
+/// The page carries it only when it offers Approve.
 ///
-/// Every field of the entry's redacted view is rendered server-side. The
-/// CSRF value and the nonce ride in the `#approval-data` island so
-/// `/static/app.js` can drive the full ceremony (mint the action challenge,
-/// run `navigator.credentials.get`, POST the decision); the response JSON
-/// (including any surfaced attestation blob) is rendered into the result
-/// container by the JS.
-///
-/// `view_digest_hex` is the hex [`approval_view_digest`] of the entry `view`
-/// was rendered from, read from the same store handle. The island carries it
-/// as `view_digest` when the page offers Approve and `null` otherwise. An
-/// approve sends it to the challenge route, which mints a challenge only for
-/// the digest of the current entry and binds the challenge to it, so the
-/// passkey assertion commits to the terms this page rendered.
+/// The digest covers the profile and network rows of the page header.
+/// The endpoint and signer rows are display only.
 ///
 /// [`approval_view_digest`]: stellar_agent_core::approval::approval_view_digest
-///
-/// The two absolute unix-millisecond timestamps are rendered as text AND as
-/// `data-created-ms` / `data-expires-ms` attributes. With `data-expiry-form`,
-/// `/static/app-shared.js` reads them to format timestamps and the remaining
-/// approval duration. The raw values survive if the script does not run.
 #[must_use]
 pub(crate) fn render_detail_page(
     view: &PendingApprovalView,

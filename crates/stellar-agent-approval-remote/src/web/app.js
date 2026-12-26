@@ -102,12 +102,9 @@
   }
 
   // Mints a challenge bound to THIS approval, signs it with the operator's
-  // passkey, then posts the decision. Both POSTs are status-checked: a refused
-  // mint (the request changed since this page rendered it) or a refused
-  // decision (rejected assertion, stale CSRF value, entry already resolved)
-  // means nothing was signed, and renders in the refusal treatment rather than
-  // as a status line the operator could read as success. A refused mint asks
-  // for no passkey.
+  // passkey, then posts the decision. A failed challenge request skips the
+  // passkey prompt. A failed decision request follows signing. Both HTTP errors
+  // render as refusals, so the operator cannot read them as success.
   function decide(nonce, csrf, decision, viewDigest, result) {
     result.className = "result";
     result.textContent = "Requesting challenge…";

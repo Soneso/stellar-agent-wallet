@@ -1,32 +1,4 @@
-//! Wire-to-verified-assertion glue: decodes an [`AssertionWire`], normalises
-//! its signature, and runs it through
-//! [`stellar_agent_core::approval::webauthn::pre_verify_assertion`].
-//!
-//! # Origin binding
-//!
-//! `pre_verify_assertion` does not check `clientDataJSON.origin`: it mirrors
-//! the on-chain OZ verifier, which binds only `type`, `challenge`, and
-//! `rp_id_hash` (see its module docs). That is correct on-chain: a signed
-//! authorization entry never leaves the transaction it is embedded in, so
-//! there is no separate "origin" to confuse. A remote-approval assertion is a
-//! network-facing authentication proof, submitted from a browser to an HTTP
-//! endpoint, and the origin binds it to the listener's page. This module
-//! therefore checks `clientDataJSON.origin` itself, against the exact expected
-//! origin string the caller supplies (constructed once at server startup by
-//! `crate::expected_https_origin` or from the signed policy, never derived from
-//! a request header). A cross-origin ceremony and any top origin are refused.
-//!
-//! # Error indistinguishability
-//!
-//! Every failure mode here (malformed base64, wrong-length fields, wrong
-//! origin, and every `pre_verify_assertion` sub-code) collapses to the
-//! single [`VerifyAssertionError`] type, which carries no discriminating
-//! variant or field. Mirrors the `stellar-agent-webauthn-bridge` convention
-//! documented at `handlers/approve.rs`: branching the wire response on WHY an
-//! assertion failed (malformed vs. wrong challenge vs. signature-invalid)
-//! would let a network-exposed caller distinguish states that must not be
-//! distinguishable (e.g. probing whether a credential id is enrolled at
-//! all).
+//! Verification of a posted WebAuthn assertion, with the origin check that the shared primitive leaves to its caller.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -37,32 +9,33 @@ use stellar_agent_core::approval::webauthn::{
 
 use crate::wire::AssertionWire;
 
-/// A verified WebAuthn assertion's decoded, caller-relevant fields.
 #[derive(Debug, Clone)]
 pub(super) struct VerifiedAssertion {
-    /// The 4-byte big-endian sign counter from `authenticator_data[33..37]`.
-    /// `0` means the authenticator does not report counters (WebAuthn L2).
+    /// The authenticator's signature counter; `0` when it keeps none.
     pub(super) sign_count: u32,
 }
 
-/// Every failure mode collapses to this single, non-discriminating variant
-/// (see the module docs on error indistinguishability).
+/// The one error of every failed step.
+///
+/// It names no cause, so no caller can answer a prober whether the credential,
+/// the challenge or the signature was wrong.
 #[derive(Debug, thiserror::Error)]
 #[error("webauthn assertion invalid")]
 pub(super) struct VerifyAssertionError;
 
-/// Decodes, normalises, and verifies `wire` against `challenge`, `rp_id`,
-/// `pubkey_uncompressed`, and `expected_origin`.
+/// Verifies `wire` over `challenge` for the relying party `rp_id` and returns its counter.
 ///
-/// `expected_origin` must be the exact `https://<rp_id>[:<port>]` string
-/// constructed once at server startup (see
-/// `crate::RemoteServeState::expected_origin`), never recomputed
-/// per-request from a request header, which an attacker controls.
+/// `expected_origin` must be the origin the listener fixed at start, never a value from the request.
+/// Another origin, a cross-origin ceremony or any top origin refuses, so an assertion
+/// collected at another origin is useless here.
+/// [`pre_verify_assertion`] documents the remaining checks, user verification among them.
+///
+/// The caller consumes `challenge` before the call and checks the returned counter after it;
+/// this function does neither.
 ///
 /// # Errors
 ///
-/// Returns [`VerifyAssertionError`] on any decode or verification failure
-/// (see the module-level error-indistinguishability note).
+/// Returns [`VerifyAssertionError`] when any step fails.
 pub(super) fn verify_wire_assertion(
     wire: &AssertionWire,
     challenge: &[u8; 32],

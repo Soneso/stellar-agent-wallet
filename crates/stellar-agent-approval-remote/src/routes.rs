@@ -1,65 +1,40 @@
-//! HTTP router and handlers for the remote-approval server.
+//! Routes and handlers of the remote-approval server.
 //!
-//! The table describes standard-testnet routes. Signed mode mounts the shared consent router.
-//! Signed login uses current verified policy credentials and the signed RP and origin.
-//! The store supplies counters only, checked once per verified login or decision.
-//! Signed consent uses the page CSRF header; standard testnet retains its remote header.
-//! One-shot links preserve the selected nonce through login and restrict every listing.
+//! [`build_router`] serves a standard-testnet listener and [`signed_router`] a signed origin.
+//! The consent routes of a signed origin are those of [`stellar_agent_approval_ui::presence`],
+//! which check each request through the [`RemoteServeState`] gate below.
 //!
-//! | Method | Path | Handler | Auth |
-//! |--------|------|---------|------|
-//! | `GET`  | `/` | [`login_page_get`] | none (pre-auth) |
-//! | `GET`  | `/static/login.js` | [`login_js_get`] | none (pre-auth) |
-//! | `POST` | `/login/challenge` | [`login_challenge_post`] | rate-limited, no session |
-//! | `POST` | `/login/assertion` | [`login_assertion_post`] | rate-limited (establishes session) |
-//! | `GET`  | `/enroll` | [`enroll_page_get`] | rate-limited, no session |
-//! | `GET`  | `/static/enroll.js` | [`enroll_js_get`] | none (pre-auth) |
-//! | `GET`  | `/inbox` | [`inbox_get`] | session cookie |
-//! | `GET`  | `/pending.json` | [`pending_json`] | session cookie |
-//! | `GET`  | `/approval/{nonce}` | [`approval_detail_get`] | session cookie |
-//! | `POST` | `/approval/{nonce}/challenge` | [`action_challenge_post`] | session + CSRF |
-//! | `POST` | `/approval/{nonce}/decision` | [`action_decision_post`] | session + CSRF |
-//! | `GET`  | `/static/app-shared.js` | [`app_shared_js_get`] | session cookie |
-//! | `GET`  | `/static/app.js` | [`app_js_get`] | session cookie |
+//! | Route | Listener | Needs |
+//! |-------|----------|-------|
+//! | `GET /` | both | nothing |
+//! | `GET /static/login.js` | testnet | nothing |
+//! | `GET /static/signed-login.js` | signed | nothing |
+//! | `POST /login/challenge` | both | rate limit |
+//! | `POST /login/assertion` | both | rate limit and an outstanding login challenge |
+//! | `GET /enroll` | testnet | rate limit |
+//! | `GET /static/enroll.js` | testnet | nothing |
+//! | `GET /approvals/{nonce}` | signed | nothing; without a session it shows the login page |
+//! | `GET /inbox`, `GET /pending.json` | both | session |
+//! | `GET /static/app-shared.js`, `GET /static/app.js` | both | session |
+//! | `GET /approval/{nonce}` | testnet | session |
+//! | `POST /approval/{nonce}/challenge` | testnet | session and CSRF value |
+//! | `POST /approval/{nonce}/decision` | testnet | session, CSRF value and fresh assertion |
 //!
-//! Session and CSRF checks happen at the top of each handler, mirroring the
-//! loopback approval-inbox server's auth-boundary discipline: absent /
-//! malformed / mismatched session collapses to a bare `404`.
+//! # What a refusal reveals
 //!
-//! # Authorization is read again at every check
+//! - On routes that require a session, a missing, invalid or expired one answers a bare `404` at the first check.
+//!   A failed credential authorization does too. `approval_link_get` shows the login page instead.
+//!   `admitted_mutation` checks the CSRF value in between, so a wrong one answers `403` first.
+//!   A signed challenge or cancellation checks the session again; one lost in between answers `409`.
+//! - A login or testnet decision that does not verify gets `400` `webauthn_assertion_invalid`.
+//!   At the login, an unknown, removed or unlisted credential therefore looks like a bad signature.
+//! - A lock that stays held through a bounded wait gets a `503`, and the session stays.
+//!   The inbox page renders without its rows instead when the approval store is busy.
 //!
-//! A login reads the network's current authorization (see [`authorize`])
-//! before it verifies the assertion and again immediately before it creates
-//! the session. Every authenticated request reads it in
-//! [`require_session`]; a session whose credential the current files do
-//! not admit is dropped and answered like no session. A decision also
-//! passes the decision seam's own checks after the attestation key loads.
-//! A refused login or decision answers `400` `webauthn_assertion_invalid`,
-//! the same as a bad assertion, so no response tells an unknown, removed or
-//! unlisted credential apart.
-//! Credential-store contention answers `503` `store_busy` after a bounded wait.
-//! A credential store that fails after the assertion verified answers `503`
-//! `store_unavailable`: the passkey is right, so the answer does not blame it.
-//! A policy-state lock that a writer holds through the final retry answers the
-//! same `503` `store_busy` at every policy read, and a live session survives it.
-//! A signed-origin login holds the lock shared from before it consumes its
-//! challenge until it publishes the session.
+//! # Locks
 //!
-//! `/static/login.js` is deliberately ungated: it runs the passkey login
-//! ceremony, which IS the authentication step, so no session can exist yet
-//! for it to run behind. On standard testnet, `/enroll` and `/static/enroll.js` are
-//! pre-auth for the same reason. A WebAuthn credential is bound to its rp.id
-//! at creation, so enrollment must run from this origin before any session
-//! exists. `/enroll` (the page load, the only work this pre-auth surface
-//! does) shares the SAME token bucket both login routes use. It never
-//! accepts or persists a credential; it only runs
-//! `navigator.credentials.create()` client-side and displays the result for
-//! manual entry into the loopback-only `approve operator enroll` CLI
-//! command. The signed router mounts neither path; signed-origin enrollment
-//! runs on its own listener, [`crate::enroll_listener`].
-//! `/static/app.js`, the inbox, detail, and per-action ceremony glue, is gated behind the
-//! session cookie, mirroring the loopback approval-inbox server's own
-//! `/static/app.js` gating.
+//! No handler holds the lock of a session, challenge or rate-limit value while it reads a file.
+//! A request that needs the policy-state lock takes it before the credential store and the approval store.
 
 use std::time::Duration;
 
@@ -100,11 +75,12 @@ use crate::wire::{ActionAssertionRequest, LoginAssertionRequest};
 use crate::{RemoteServeState, SignedListener};
 use stellar_agent_approval_ui::CSRF_HEADER_NAME as CONSENT_CSRF_HEADER_NAME;
 
-/// Allows concurrent verified assertions two seconds to acquire the lock on the blocking pool.
+/// Longest wait of a login or testnet decision for the credential-store lock.
+///
+/// It exceeds the store's default of 80 ms, so concurrent assertions can queue instead of failing.
 const ASSERTION_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Build the router (without the outer middleware stack, applied by
-/// [`crate::build_router`]).
+/// The standard-testnet routes, without the layers that [`crate::build_router`] adds.
 pub(crate) fn build_router(
     context: std::sync::Arc<stellar_agent_approval_ui::DecisionContext>,
 ) -> Router<RemoteServeState> {
@@ -127,7 +103,9 @@ pub(crate) fn build_router(
         .route("/static/app.js", get(app_js_get))
 }
 
-/// Login, listings, and assets shared with signed consent routes.
+/// The login, inbox and script routes of a signed origin, which the caller merges with the consent routes.
+///
+/// It has no enrollment page: [`crate::enroll_listener`] runs a signed-origin enrollment.
 pub(crate) fn signed_router() -> Router<RemoteServeState> {
     Router::new()
         .route("/", get(login_page_get))
@@ -174,6 +152,7 @@ impl stellar_agent_approval_ui::presence::ConsentSessionGate for RemoteServeStat
         nonce: &str,
         admit: &dyn Fn() -> Result<PolicyAdmission, Response>,
     ) -> Result<(SessionState, PolicyAdmission), Response> {
+        // Cookie and CSRF come first, so an unauthenticated request never takes the policy lock.
         let session = live_session(self, headers)?;
         require_csrf(&session, headers, CONSENT_CSRF_HEADER_NAME, nonce)?;
         let admission = admit()?;
@@ -196,8 +175,11 @@ impl stellar_agent_approval_ui::presence::ConsentSessionGate for RemoteServeStat
     }
 }
 
-/// The consent gate's check of a verified presence, with the policy read
-/// through `admission` when the request holds one.
+/// Accepts a verified presence while the current policy lists its credential with the same key,
+/// and records its counter.
+///
+/// A policy-state or credential-store lock that stays held through its bounded wait refuses as busy.
+/// A counter regression refuses as invalid. Other store failures refuse as unavailable.
 fn verified_under(
     state: &RemoteServeState,
     presence: &stellar_agent_core::approval::VerifiedPresence,
@@ -227,27 +209,20 @@ fn verified_under(
         })
 }
 
-/// What the current owner-signed policy says about one credential.
 enum PolicyCredential {
-    /// The policy lists the credential for this listener's origin.
     Listed(PresenceApprovalCredential),
-    /// The policy does not list it, or cannot be loaded and verified.
+    /// The policy does not list it, does not match this listener, or cannot be verified.
     Unlisted,
-    /// The policy-state lock stays held by a writer through the final retry.
     Busy,
 }
 
-/// The outcome of a current authorization read.
 enum Authorization {
-    /// The current files admit the credential.
     Admitted,
     /// The current files do not admit it, or cannot be read.
     Refused,
-    /// The policy-state lock stays held by a writer through the final retry.
     Busy,
 }
 
-/// Whether `error` is a policy-state lock that stayed busy.
 fn is_policy_busy(error: &stellar_agent_core::WalletError) -> bool {
     matches!(
         error,
@@ -257,10 +232,10 @@ fn is_policy_busy(error: &stellar_agent_core::WalletError) -> bool {
     )
 }
 
-/// Reads the current policy of the signed `listener` and looks up the
-/// credential `id` in it. A busy policy-state lock is
-/// [`PolicyCredential::Busy`], never a missing credential. A request that
-/// holds `admission` reads through its guard and takes no lock.
+/// Looks up the credential `id` in the current policy of `listener`.
+///
+/// The caller must distinguish `Busy` from `Unlisted`: only `Unlisted` ends a session.
+/// A request that holds `admission` reads through it and takes no second lock.
 fn policy_credential(
     state: &RemoteServeState,
     listener: &SignedListener,
@@ -281,13 +256,12 @@ fn policy_credential(
     }
 }
 
-/// The shared policy-state guard of a signed-origin login, taken before the
-/// login consumes its challenge. Standard testnet reads no policy and returns `None`.
+/// The policy-state guard of a signed-origin login; `None` on standard testnet.
 ///
-/// The guard covers the policy loads, the counter commit, and the session
-/// publication, so no writer changes the pin between them. Every policy read
-/// of the login goes through it, so the login takes the lock once. A writer
-/// that arrives later waits for the release.
+/// The login takes it before it consumes the challenge and holds it until the session is stored.
+/// No writer can therefore change the policy pin between the check and the session.
+/// A busy lock leaves the challenge, the counter and the session unchanged; the rate-limit token is spent.
+/// Each policy read under the guard still verifies the file.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return Response for the refusal"
@@ -303,8 +277,7 @@ fn signed_admission(state: &RemoteServeState) -> Result<Option<PolicyAdmission>,
     }
 }
 
-/// The credential `id` of the loaded policy `current`, when the policy serves
-/// this listener's scope, profile, origin, relying party and certificate pin.
+/// The credential `id` of `current`, when that policy still authorizes this listener.
 fn listed_credential(
     state: &RemoteServeState,
     current: &stellar_agent_core::approval::CurrentPresencePolicy,
@@ -320,16 +293,14 @@ fn listed_credential(
         .cloned()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Shared response helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Records a verified counter on the blocking pool.
+/// Records the counter of a verified assertion.
 ///
-/// Only a counter that did not advance and a credential that is no longer
-/// enrolled answer like an invalid assertion. A busy store answers
-/// `store_busy`. Every other failure is the wallet's own: it is logged with
-/// its cause and answers `store_unavailable`.
+/// The wait for the store lock runs on the blocking pool, so it does not stall other requests.
+/// `policy_key` selects the counter of a policy credential instead of that of an enrolled one.
+///
+/// A counter regression and a removed enrollment answer like an invalid assertion.
+/// A lock timeout answers `store_busy`. Other store failures answer `store_unavailable`.
+/// The challenge is spent by then, so a retry needs a new one.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return Response for the counter failure"
@@ -398,18 +369,11 @@ fn store_unavailable() -> Response {
     )
 }
 
-/// Recovers the [`SessionState`] iff the request carries a valid, unexpired
-/// session cookie for the CURRENT (single, live) session.
+/// Returns the live session of a request, after checking that its credential is still authorized.
 ///
-/// An expired session (see [`SessionState::is_expired`]) is treated exactly
-/// like no session at all: the same `404` response, and the stale session is
-/// dropped from `state.session` so the next login starts clean rather than
-/// leaving a dead entry around indefinitely.
-///
-/// The session's credential must also pass current authorization through [`authorize`].
-/// Signed-origin sessions require a current policy credential; standard-testnet sessions require allowlisting and enrollment.
-/// A failed authorization drops the session and returns the same `404`.
-/// A busy policy-state lock keeps the session and returns `503` `store_busy`.
+/// Every route behind the login starts here or in `admitted_mutation`.
+/// A credential that lost its authorization ends the session, so removing it takes effect at the next such request.
+/// A busy policy lock answers `503` and keeps the session.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return Response for the auth-boundary rejection"
@@ -429,8 +393,7 @@ fn require_session(
     }
 }
 
-/// The live, unexpired session the request's cookie names, read under the
-/// session mutex alone, before any policy read.
+/// The unexpired session that the request's cookie names, without an authorization check.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return Response for the auth-boundary rejection"
@@ -453,7 +416,7 @@ fn live_session(state: &RemoteServeState, headers: &HeaderMap) -> Result<Session
     Ok(session.clone())
 }
 
-/// Drops `session` when it is still the live one.
+/// Ends `session`, unless a newer login has replaced it.
 fn drop_session(state: &RemoteServeState, session: &SessionState) {
     let mut guard = lock_recovering(&state.session);
     if guard
@@ -464,11 +427,11 @@ fn drop_session(state: &RemoteServeState, session: &SessionState) {
     }
 }
 
-/// Checks current policy credentials for signed-origin consent.
-/// Standard testnet requires current allowlisting and enrollment with matching chain and RP.
-/// A read failure refuses either mode. A busy policy-state lock is
-/// [`Authorization::Busy`]; standard testnet reads no policy and never answers it.
-/// A request that holds `admission` reads the policy through its guard.
+/// Checks the credential against the current files.
+///
+/// A file that cannot be read refuses, but a busy policy lock is [`Authorization::Busy`].
+/// Standard testnet requires the allowlist, the enrollment, the chain and the relying party to match.
+/// It reads no policy and never answers [`Authorization::Busy`].
 fn authorize(
     state: &RemoteServeState,
     credential_id_b64url: &str,
@@ -493,8 +456,9 @@ fn authorize(
     }
 }
 
-/// Checks the `header_name` CSRF value of `headers` against `session`'s
-/// HMAC for `nonce`; a missing, non-ASCII or wrong value is `csrf_rejected`.
+/// Stops a request that another origin forges with the operator's cookie, because its page cannot read the CSRF value.
+///
+/// The value of one entry does not authorize another.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return Response for the CSRF rejection"
@@ -516,19 +480,13 @@ fn require_csrf(
     }
 }
 
-/// Locks `mutex`, recovering the guard of a poisoned lock: every value these
-/// handlers guard stays valid after a panic in another holder.
+/// Locks `mutex`, also after a panic in another holder: each guarded value stays valid then.
 fn lock_recovering<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Handlers: login
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `GET /` serves the public login page with the asset for its listener mode.
 async fn login_page_get(State(state): State<RemoteServeState>) -> Response {
     if state.listener.is_some() {
         let destination = match state.selected_nonce.as_ref() {
@@ -555,11 +513,12 @@ async fn login_page_get(State(state): State<RemoteServeState>) -> Response {
     .into_response()
 }
 
-/// Longest nonce path segment a login destination is built from. A store
-/// nonce has `stellar_agent_core::EXPECTED_NONCE_LEN` (22) characters, so
-/// this bounds the segment with headroom.
+/// Longest nonce accepted in a login destination; a store nonce has 22 characters.
 const MAX_APPROVAL_NONCE_BYTES: usize = 64;
 
+/// The approval page path of `nonce`, or `None` unless it has 1 to 64 base64url characters.
+///
+/// The check keeps the redirect and the login destination on this listener. It does not show that `nonce` names an entry.
 fn approval_destination(nonce: &str) -> Option<String> {
     if nonce.is_empty()
         || nonce.len() > MAX_APPROVAL_NONCE_BYTES
@@ -572,6 +531,10 @@ fn approval_destination(nonce: &str) -> Option<String> {
     Some(format!("/approval/{nonce}"))
 }
 
+/// Serves the link that the command prints: the approval page with a session, else the login page that leads there.
+///
+/// A one-entry listener answers `404` for any other nonce.
+/// A busy policy lock answers `503`, because the session may still be live.
 async fn approval_link_get(
     State(state): State<RemoteServeState>,
     headers: HeaderMap,
@@ -602,9 +565,6 @@ async fn approval_link_get(
     .into_response()
 }
 
-/// `GET /static/login.js` and `GET /static/signed-login.js`: the
-/// pre-authentication login-ceremony browser glue. Ungated: the login
-/// ceremony itself IS the authentication step.
 async fn login_js_get() -> Response {
     (
         StatusCode::OK,
@@ -617,8 +577,9 @@ async fn login_js_get() -> Response {
         .into_response()
 }
 
-/// Takes one token of the process-wide bucket (see `crate::rate_limit`) for a
-/// login request, or returns its `429` `rate_limited` answer.
+/// Takes a token for a login request, or returns its `429` `rate_limited` answer.
+///
+/// Both login routes call it first, because they read files before any assertion is checked.
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return Response for the refusal"
@@ -633,10 +594,9 @@ fn admit_login_request(state: &RemoteServeState) -> Result<(), Response> {
     ))
 }
 
-/// `POST /login/challenge`: mints a single-use login challenge.
+/// Creates a login challenge while the stored profile or policy still matches this listener.
 ///
-/// Rate-limited by [`admit_login_request`]: it does work before any WebAuthn
-/// assertion is checked.
+/// The signed-origin load also advances the policy pin, so a policy rolled back afterwards refuses.
 async fn login_challenge_post(State(state): State<RemoteServeState>) -> Response {
     if let Err(response) = admit_login_request(&state) {
         return response;
@@ -677,20 +637,11 @@ async fn login_challenge_post(State(state): State<RemoteServeState>) -> Response
     )
 }
 
-/// `POST /login/assertion`: verifies a login assertion and establishes a
-/// session.
+/// Verifies a login assertion and replaces the live session.
 ///
-/// Rate-limited by [`admit_login_request`] before it parses the body: it reads
-/// the profile, the policy and the credential store, and a signed listener
-/// holds the policy-state lock shared, before the assertion is checked.
-///
-/// Reads current authorization before verification and before creating the session.
-/// Signed mode verifies with the policy key; standard testnet requires enrollment and allowlisting.
-/// Unknown and removed credentials receive the same refusal.
-///
-/// Signed mode first takes the policy admission of [`signed_admission`]. It
-/// holds it through the challenge, the counter and the session publication.
-/// A busy lock therefore answers `503` `store_busy` before anything changes.
+/// The order is authorization, single-use challenge, signature, counter, authorization again.
+/// The challenge is spent before the signature check, so the same assertion cannot be tried twice.
+/// A counter that was recorded stays recorded when the second authorization refuses.
 async fn login_assertion_post(
     State(state): State<RemoteServeState>,
     body: axum::body::Bytes,
@@ -733,9 +684,8 @@ async fn login_assertion_post(
         pubkey
     };
 
-    // The challenge is embedded in clientDataJSON. The handler consumes and
-    // verifies the bytes decoded from it, so the consumed value is exactly
-    // the one verified below.
+    // The value only selects a stored challenge. The signature check below
+    // covers the same bytes, so the consumed challenge is the verified one.
     let Some(challenge) = challenge_from_client_data(&request.assertion.response.client_data_json)
     else {
         return assertion_invalid();
@@ -759,8 +709,8 @@ async fn login_assertion_post(
 
     #[cfg(all(test, feature = "test-helpers"))]
     login_hook::fire(login_hook::Point::Verified);
-    // Sign-counter regression check: a cloned-authenticator signal refuses
-    // the login even though the signature itself verified.
+    // A counter that does not increase can mean a cloned authenticator, so it
+    // refuses the login although the signature is valid. Zero after zero passes.
     if let Err(response) = record_counter(
         &state,
         &credential_id,
@@ -776,6 +726,7 @@ async fn login_assertion_post(
 
     #[cfg(all(test, feature = "test-helpers"))]
     login_hook::fire(login_hook::Point::Counted);
+    // The credential can be removed while the counter write waits for its lock.
     match &policy_key {
         Some((listener, credential)) => {
             match policy_credential(&state, listener, &credential_id, admission.as_ref()) {
@@ -847,8 +798,6 @@ pub(crate) mod login_hook {
     }
 }
 
-/// Extracts the WebAuthn `challenge` field from raw `clientDataJSON` bytes
-/// and decodes it from base64url back to the original 32 bytes.
 fn challenge_from_client_data(client_data_json_b64url: &str) -> Option<[u8; 32]> {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -864,9 +813,6 @@ fn base64_url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// The SEC1 public key of the enrolled operator credential `credential_id`,
-/// or `None` when the store cannot be read, has no such credential, or holds
-/// a key that does not decode to 65 bytes.
 fn enrolled_public_key(state: &RemoteServeState, credential_id: &str) -> Option<[u8; 65]> {
     let record = state
         .operator_credentials
@@ -880,24 +826,11 @@ fn enrolled_public_key(state: &RemoteServeState, credential_id: &str) -> Option<
     pubkey_bytes.try_into().ok()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Handlers: enrollment helper page
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `GET /enroll`: the standard-testnet passkey-enrollment helper page. No session
-/// required: a WebAuthn credential is bound to its `rp.id` at creation, so
-/// enrollment must run from this origin before any session can exist. The
-/// signed router does not mount it.
+/// Serves the page that creates a passkey for this listener.
 ///
-/// Shares the SAME token-bucket rate limiter the login routes use, and
-/// answers an empty bucket with a page.
-///
-/// Never accepts or persists a credential. The rendered page only runs
-/// `navigator.credentials.create()` client-side (in `/static/enroll.js`).
-/// It displays the resulting credential id and public key for the operator to
-/// copy into the loopback-only `approve operator enroll` CLI command, as the
-/// crate documentation states. There is no corresponding write endpoint on
-/// this surface; signed-origin enrollment runs on [`crate::enroll_listener`].
+/// It runs without a session, because no credential exists before the first enrollment.
+/// The page only displays the values: no route of this server accepts a new credential, and the
+/// enrollment runs on the wallet host.
 async fn enroll_page_get(State(state): State<RemoteServeState>) -> Response {
     let allowed = lock_recovering(&state.login_rate_limiter).try_acquire();
     if !allowed {
@@ -914,8 +847,6 @@ async fn enroll_page_get(State(state): State<RemoteServeState>) -> Response {
     Html(render_enroll_page(&state.rp_id, &state.identity)).into_response()
 }
 
-/// `GET /static/enroll.js`: the enrollment-page browser glue. Ungated, like
-/// `/static/login.js`: it must run before any session exists.
 async fn enroll_js_get() -> Response {
     (
         StatusCode::OK,
@@ -928,20 +859,13 @@ async fn enroll_js_get() -> Response {
         .into_response()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Handlers: pending list + detail
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The outcome of taking a store snapshot: the filtered pending views, or the
-/// two ways opening the store can fail.
 enum SnapshotResult {
     Ok(Vec<PendingApprovalView>),
     Busy,
     Unavailable,
 }
 
-/// Opens the store, snapshots it, filters out expired entries, and drops the
-/// store (releasing the file lock) before returning.
+/// The unexpired entries of the store. The store lock is released on return.
 fn take_snapshot(store_path: &std::path::Path) -> SnapshotResult {
     let store = match open_store(store_path) {
         Ok(s) => s,
@@ -957,7 +881,6 @@ fn take_snapshot(store_path: &std::path::Path) -> SnapshotResult {
     SnapshotResult::Ok(snapshot.into_iter().filter(|v| !v.expired).collect())
 }
 
-/// `GET /inbox`: HTML shell seeded with the current snapshot.
 async fn inbox_get(State(state): State<RemoteServeState>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_session(&state, &headers) {
         return resp;
@@ -967,17 +890,13 @@ async fn inbox_get(State(state): State<RemoteServeState>, headers: HeaderMap) ->
             scope_snapshot(&state, &mut pending);
             Html(render_inbox_page(&pending, &state.identity)).into_response()
         }
-        // The shell still renders on a transient store failure; the
-        // client-side poll of /pending.json recovers the rows once the lock
-        // clears.
+        // The page polls `/pending.json`, which fills in the rows once the store opens.
         SnapshotResult::Busy | SnapshotResult::Unavailable => {
             Html(render_inbox_page(&[], &state.identity)).into_response()
         }
     }
 }
 
-/// `GET /pending.json`: the current pending-approval snapshot as JSON, used
-/// by `/static/app.js`'s two-second poll.
 async fn pending_json(State(state): State<RemoteServeState>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_session(&state, &headers) {
         return resp;
@@ -1001,13 +920,10 @@ fn scope_snapshot(state: &RemoteServeState, pending: &mut Vec<PendingApprovalVie
     }
 }
 
-/// `GET /approval/{nonce}`: the per-approval detail page.
+/// Serves the detail page of one entry on a standard-testnet listener.
 ///
-/// The view and the [`approval_view_digest`] the page carries come from one
-/// store handle. An approve sends that digest to [`action_challenge_post`],
-/// which mints a challenge only while it is the digest of the current entry
-/// and binds the challenge to it, so what the operator reads here is what
-/// the passkey assertion and the attestation are over.
+/// The view and its digest come from one store handle, so the digest an approve sends
+/// back is that of the terms on the page.
 async fn approval_detail_get(
     State(state): State<RemoteServeState>,
     headers: HeaderMap,
@@ -1036,8 +952,7 @@ async fn approval_detail_get(
         return Html(render_not_found_page(&state.identity)).into_response();
     };
 
-    // For an already-attested payment-style entry, surface the stored blob
-    // so a lost success response can be recovered.
+    // Lets the operator recover the attestation when the response to the approve was lost.
     let attestation_blob = if view.attested {
         store
             .get(&nonce)
@@ -1063,12 +978,7 @@ async fn approval_detail_get(
     .into_response()
 }
 
-/// `GET /static/app-shared.js`: the approval rendering both approval
-/// surfaces share. Session-gated.
-///
-/// Serves `stellar-agent-approval-ui`'s bytes verbatim: one definition of how
-/// an approval renders, so this surface cannot show an entry differently from
-/// the loopback one.
+/// Serves the rendering script of the loopback inbox, so both render an entry with the same code.
 async fn app_shared_js_get(State(state): State<RemoteServeState>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_session(&state, &headers) {
         return resp;
@@ -1084,7 +994,6 @@ async fn app_shared_js_get(State(state): State<RemoteServeState>, headers: Heade
         .into_response()
 }
 
-/// `GET /static/app.js`: the remote-specific browser glue.
 async fn app_js_get(State(state): State<RemoteServeState>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_session(&state, &headers) {
         return resp;
@@ -1100,19 +1009,11 @@ async fn app_js_get(State(state): State<RemoteServeState>, headers: HeaderMap) -
         .into_response()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Handlers: per-action ceremony
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `POST /approval/{nonce}/challenge`: mints the per-action challenge.
+/// Creates the challenge of one standard-testnet decision.
 ///
-/// An approve posts `{"view_digest":"<hex>"}`, the digest its page rendered.
-/// The mint refuses with `409` `approval.presence_changed` unless that is
-/// the digest of the current entry, so a stale page never reaches a passkey
-/// prompt; otherwise the challenge is derived over the digest and stores
-/// it. A request without a well-formed digest, as a reject sends, mints a
-/// challenge over 32 zero bytes that stores none: it can reject, and an
-/// approve over it refuses.
+/// An approve posts the view digest of its page. A digest that is not that of the current entry
+/// refuses with `409` `approval.presence_changed`, before the page asks for a passkey.
+/// A body without a well-formed digest, as for a reject, skips that comparison.
 async fn action_challenge_post(
     State(state): State<RemoteServeState>,
     headers: HeaderMap,
@@ -1155,8 +1056,11 @@ async fn action_challenge_post(
     )
 }
 
-/// `POST /approval/{nonce}/decision`: verifies the per-action assertion and
-/// applies the decision.
+/// Verifies the assertion for one standard-testnet decision and applies it.
+///
+/// A refusal before the challenge is consumed leaves it usable; after that the operator starts again.
+/// [`apply_decision`] reads the credential's authorization again before it changes the entry.
+/// An approve reads it once more after the attestation key loads, because the keyring prompt can take long.
 async fn action_decision_post(
     State(state): State<RemoteServeState>,
     axum::Extension(context): axum::Extension<
@@ -1178,17 +1082,13 @@ async fn action_decision_post(
         return assertion_invalid();
     };
 
-    // Validated immediately after parsing, before any challenge-store
-    // consumption or WebAuthn verification work: a malformed decision string
-    // is rejected before a single-use challenge is spent on it.
+    // Checked first, so an unknown decision word does not spend the challenge.
     if request.decision != "approve" && request.decision != "reject" {
         return json_response(StatusCode::BAD_REQUEST, &json!({"error": "bad_decision"}));
     }
 
-    // The assertion's credential id must be the SAME operator who logged in
-    // for this session: a session cookie alone carries no assertion, and an
-    // assertion from a different (even allowlisted) credential does not match
-    // this session.
+    // Only the credential that logged in decides in its session. Another one
+    // refuses, even when it is authorized itself.
     if request.assertion.id != session.credential_id_b64url {
         return assertion_invalid();
     }
@@ -1202,8 +1102,7 @@ async fn action_decision_post(
         return assertion_invalid();
     };
 
-    // Consume-then-verify: single-use and bound to THIS nonce. Only a
-    // challenge minted for this entry consumes here.
+    // Spent before the signature check, and only when it was created for this entry.
     let consumed = lock_recovering(&state.action_challenges).consume(&challenge, &nonce);
     let Some(consumed) = consumed else {
         return assertion_invalid();
@@ -1226,10 +1125,8 @@ async fn action_decision_post(
         return response;
     }
 
-    // The witness is bound to `nonce`, the entry being decided, and consumes
-    // the `Result` that `verify_wire_assertion` produced (mapped to `()` on
-    // success), so `VerifiedPasskeyAssertion::new_verified` yields a witness
-    // only for a verified assertion.
+    // The witness names the entry the challenge was created for, and the core
+    // refuses it for any other entry.
     let Some(witness) =
         VerifiedPasskeyAssertion::new_verified(nonce.clone(), verify_result.map(|_| ()))
     else {
@@ -1245,10 +1142,8 @@ async fn action_decision_post(
         rp_id: state.rp_id.to_string(),
     };
 
-    // `request.decision` was already validated to be exactly "approve" or
-    // "reject" immediately after body parsing, above. An approve compares the
-    // view digest the signed challenge was minted over, never one from this
-    // body, so the assertion fixes the terms the decision attests.
+    // The digest is the one stored with the signed challenge, never one from
+    // this request, so the assertion fixes the terms that are attested.
     let decision = if request.decision == "approve" {
         Decision::Approve {
             nonce,
@@ -1262,14 +1157,11 @@ async fn action_decision_post(
     outcome_to_response(outcome)
 }
 
-/// Maps an approve or reject [`stellar_agent_approval_ui::Outcome`] onto the
-/// response the loopback inbox answers, except for two outcomes.
+/// The response of the loopback inbox, except for the two outcomes below.
 fn outcome_to_response(outcome: stellar_agent_approval_ui::Outcome) -> Response {
     use stellar_agent_approval_ui::Outcome;
     match outcome {
-        // A credential the current authorization does not admit answers
-        // like an invalid assertion, so the response does not tell a
-        // removed credential from a bad signature.
+        // Answers like a bad signature, so the response does not reveal a removed credential.
         Outcome::Unauthorized => assertion_invalid(),
         Outcome::UserMismatch => json_response(StatusCode::OK, &json!({"status": "user_mismatch"})),
         outcome => stellar_agent_approval_ui::outcome_to_response(outcome),

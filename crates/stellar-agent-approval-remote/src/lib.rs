@@ -1,23 +1,36 @@
-//! TLS-protected, passkey-authenticated remote approval HTTP surface.
+//! HTTPS server for approving wallet actions from another device.
 //!
-//! Every approval and rejection requires a fresh assertion bound to the entry.
-//! Standard testnet trusts the live profile allowlist and enrolled operator keys.
-//! Protected profiles require an origin and leaf SPKI pin from the verified policy.
-//! Signed login and consent trust policy credentials alone; the store supplies counters.
-//! Each verified login or decision checks the counter once under the store lock.
+//! On an approval listener the operator signs in with a passkey.
+//! A session alone never approves or rejects: each decision needs a fresh assertion bound to its entry.
+//! At a one-entry listener a session can cancel the waiting command.
+//! A listener admits one HTTPS origin: `Host` must name it, and a write must carry it as `Origin`.
+//!
+//! # Whom a listener trusts
+//!
+//! - A standard Stellar Testnet profile trusts a credential that is enrolled in the operator store
+//!   and named in the profile's `allowed_credentials`.
+//! - A protected profile trusts policy credentials alone: those the owner-signed policy lists.
+//!   The policy also names the origin and pins the key of the served certificate.
+//!   The operator store supplies only the counter of each credential.
+//!
+//! An authorization check reads the current files as far as it needs them: the profile, and the
+//! operator store or the policy. A removed credential therefore loses access without a restart.
+//! Each login or decision that succeeds has checked its counter once, under the store lock.
 //! Receipt verification and commit do not update counters.
 //!
-//! Preparation and startup admit current profile scope before TLS and binding.
-//! Signed file loading requires explicit PEM paths; startup checks the actual served leaf pin.
-//! Every listener admits one HTTPS origin: `Host` must name it, and a write must carry it as `Origin`.
-//! A signed listener takes that origin from the policy, independent of backend ports.
-//! The secure session cookie and page CSRF header protect consent routes and assets.
-//! Fresh consent after a policy re-sign requires restart; listeners never reload TLS.
+//! # What needs a restart
 //!
-//! Persistent serving requires exposure consent at the CLI.
-//! One-shot serving prints a secret-free signed link and scopes routes to one entry.
-//! Standard-testnet enrollment writes remain local; its remote helper only displays registration data.
-//! Signed consent mounts no enrollment helper; [`enroll_listener`] serves signed-origin enrollment.
+//! A listener keeps the certificate of its start; see [`tls`].
+//! At a signed origin it also keeps the policy identity.
+//! After the owner signs a new policy, consent there refuses until the listener restarts.
+//!
+//! # Starting a listener
+//!
+//! - [`start_remote_serve`] serves the inbox of a profile until it is shut down.
+//!   It does not ask before it opens the socket, so the caller first obtains the operator's consent to expose the inbox.
+//! - [`start_remote_presence`] serves one entry to the command that waits for its consent.
+//! - [`enroll_listener`] enrolls a credential for a policy that is not yet signed.
+//!   The `/enroll` page of a standard-testnet listener enrolls nothing.
 
 #![deny(unsafe_code)]
 
@@ -67,7 +80,6 @@ use axum_server::tls_rustls::RustlsConfig;
 use stellar_agent_loopback_http::security_headers::SecurityHeadersLayer;
 use stellar_agent_loopback_http::signed_origin::{SignedHostLayer, SignedOriginLayer};
 
-/// [`axum_server::Handle`] specialized to a plain socket-address listener.
 type ServerHandle = axum_server::Handle<SocketAddr>;
 use stellar_agent_approval_ui::DecisionContext;
 use stellar_agent_approval_ui::presence::{
@@ -89,18 +101,15 @@ use challenge_store::{ActionChallengeStore, LoginChallengeStore};
 use rate_limit::TokenBucket;
 use session::SessionState;
 
-/// Maximum request body size accepted by the server: the loopback
-/// approval-inbox server's cap; assertion payloads are well under it.
+/// Largest request body a listener accepts, in bytes; the loopback inbox has the same limit.
 pub use stellar_agent_approval_ui::BODY_LIMIT_BYTES;
 
-/// Deadline for a listener's graceful shutdown to finish its connections.
+/// Time that open connections get to finish once a shutdown starts; then they are closed.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Time a listener's shutdown waits for the server task beyond
-/// [`SHUTDOWN_DEADLINE`] before it reports the task as stuck.
+/// Extra time for the server task to end after [`SHUTDOWN_DEADLINE`].
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
-/// Signals the server to stop when it goes out of scope.
 struct ShutdownGuard(ServerHandle);
 
 impl Drop for ShutdownGuard {
@@ -111,17 +120,15 @@ impl Drop for ShutdownGuard {
 
 /// The running TLS server of one listener.
 ///
-/// Dropping it, also through the cancellation of the task that owns it, stops
-/// the server at once and releases its socket.
+/// Its guard stops the server on drop, so an abandoned handle leaves no open listener.
 pub(crate) struct ListenerServer {
-    /// What the errors and the log call this listener.
     name: &'static str,
     guard: ShutdownGuard,
     task: JoinHandle<()>,
 }
 
 impl ListenerServer {
-    /// Serves `router` over TLS on the bound, nonblocking `listener`.
+    /// Serves `router` over TLS on `listener`, which must be bound and nonblocking.
     pub(crate) fn spawn(
         name: &'static str,
         listener: std::net::TcpListener,
@@ -147,12 +154,6 @@ impl ListenerServer {
         Self { name, guard, task }
     }
 
-    /// Stops the server gracefully and waits for its task.
-    ///
-    /// # Errors
-    ///
-    /// Returns a diagnostic string when the task does not stop within the
-    /// deadline or ends in a panic.
     pub(crate) async fn shutdown(self) -> Result<(), String> {
         let name = self.name;
         self.guard.0.graceful_shutdown(Some(SHUTDOWN_DEADLINE));
@@ -179,37 +180,30 @@ impl ListenerServer {
 /// Configuration for [`start_remote_serve`].
 #[non_exhaustive]
 pub struct RemoteServeConfig {
-    /// Backend address, validated at preparation and startup independently of the public origin.
+    /// Address of the socket. It may differ from the stored `bind`, and its port from the signed origin's.
     pub bind_addr: SocketAddr,
-    /// WebAuthn Relying Party ID: a lowercase DNS hostname whose last label is
-    /// not a number, never an IP literal.
+    /// WebAuthn relying-party ID: a lowercase DNS hostname whose last label is not a number.
+    /// It must equal the stored one.
     pub rp_id: String,
-    /// Where the current stored profile lives. Standard consent uses its
-    /// allowlist and enrollment; signed consent uses the canonical counter store.
-    pub authority: RemoteApprovalAuthority,
-    /// The decision context (store path, keyring ref, audit writer, profile),
-    /// reused verbatim from `stellar-agent-approval-ui`, so this crate
-    /// never re-implements attestation, grant persistence, or audit
-    /// plumbing.
-    pub decision_context: DecisionContext,
-    /// Provisioned TLS certificate and key (see [`provision_or_load`]).
-    pub tls: ProvisionedTls,
-    /// The identity the served pages announce.
+    /// Where the stored profile and the operator store live.
     ///
-    /// [`PageIdentity::neutral`] unless
-    /// [`RemoteServeConfig::with_page_identity`] supplies one: a deployment
-    /// that configured nothing serves pages with a plain title, no name, and
-    /// no mark.
+    /// Startup refuses any profile directory but the default one.
+    /// For a protected profile it also refuses any store path but the default one.
+    pub authority: RemoteApprovalAuthority,
+    /// The decision path of the loopback inbox, so both attest, persist and audit alike.
+    /// Its context must describe the stored profile of `authority`.
+    pub decision_context: DecisionContext,
+    /// Certificate and key to serve. Startup checks the pin of a signed origin on these bytes.
+    pub tls: ProvisionedTls,
     page_identity: PageIdentity,
     one_shot: Option<PresenceConfig>,
 }
 
 impl RemoteServeConfig {
-    /// Constructs a `RemoteServeConfig`.
+    /// Assembles a configuration without checking it.
     ///
-    /// `#[non_exhaustive]` blocks external struct-literal construction.
-    /// `stellar-agent-cli` builds its configuration with
-    /// [`RemoteServeConfig::from_profile`].
+    /// [`start_remote_serve`] admits it. [`RemoteServeConfig::from_profile`] also admits it now
+    /// and loads the TLS pair.
     #[must_use]
     pub fn new(
         bind_addr: SocketAddr,
@@ -229,11 +223,15 @@ impl RemoteServeConfig {
         }
     }
 
-    /// Admits the stored profile before loading TLS. Startup rereads current authority
-    /// and validates the actual public TLS bytes again.
+    /// Admits the stored profile, then loads its TLS pair.
+    ///
+    /// `remote` must be the stored `[remote_approval]` table.
+    /// [`start_remote_serve`] repeats the admission, because the files can change in between.
     ///
     /// # Errors
-    /// Returns policy, configuration, permission, or pin refusals before binding.
+    ///
+    /// Refuses when the profile or policy is not admitted, `remote` differs from the stored table,
+    /// or the TLS pair cannot be used. A refused admission reads and generates no TLS file.
     pub async fn from_profile(
         bind_addr: SocketAddr,
         remote: &stellar_agent_core::profile::schema::RemoteApprovalConfig,
@@ -267,14 +265,17 @@ impl RemoteServeConfig {
         ))
     }
 
-    /// Sets the identity the served pages announce.
+    /// Sets the identity the served pages announce, which is neutral by default.
     #[must_use = "builder setters return the updated configuration by value"]
     pub fn with_page_identity(mut self, page_identity: PageIdentity) -> Self {
         self.page_identity = page_identity;
         self
     }
 
-    /// Restricts this listener to one entry and returns presence to its command.
+    /// Restricts the listener to the entry of one command, which receives the verified presence.
+    ///
+    /// Only a signed origin serves this.
+    /// An otherwise admitted standard listener refuses it with [`RemoteServeStartError::PresenceUnsupported`].
     #[must_use]
     pub fn with_one_shot(mut self, config: PresenceConfig) -> Self {
         self.one_shot = Some(config);
@@ -282,41 +283,32 @@ impl RemoteServeConfig {
     }
 }
 
-/// The identity of a signed-origin listener and the protected authority whose
-/// policy admits it.
 #[derive(Clone)]
 pub(crate) struct SignedListener {
     pub(crate) identity: ListenerIdentity,
     pub(crate) authority: PresenceApprovalAuthority,
 }
 
-/// Shared axum state for all handlers.
 #[derive(Clone)]
 pub(crate) struct RemoteServeState {
     pub(crate) listener: Option<SignedListener>,
     pub(crate) selected_nonce: Option<std::sync::Arc<str>>,
     pub(crate) rp_id: std::sync::Arc<str>,
-    /// The exact `https://<rp_id>[:<port>]` origin every WebAuthn
-    /// assertion's `clientDataJSON.origin` must match, and the one the `Host`
-    /// and `Origin` checks admit. A signed listener takes it from the policy
-    /// and the standard-testnet listener from [`expected_https_origin`], at
-    /// server-start time, never per-request.
+    /// The one origin that an assertion's `clientDataJSON.origin` may name, and that [`origin_layers`] admits.
+    ///
+    /// It comes from the signed policy or from [`expected_https_origin`],
+    /// never from a request header, which an attacker controls.
     pub(crate) expected_origin: std::sync::Arc<str>,
-    /// The served profile's authorization source, read at every check.
     pub(crate) authority: std::sync::Arc<RemoteApprovalAuthority>,
-    /// The chain the served profile is on; a profile whose current chain
-    /// differs is no authorization.
+    /// The chain at start. A profile that moved to another chain authorizes nothing.
     pub(crate) chain: Caip2,
     pub(crate) ctx: std::sync::Arc<RemoteContext>,
     pub(crate) operator_credentials: std::sync::Arc<OperatorApprovalCredentialStore>,
     pub(crate) login_challenges: std::sync::Arc<StdMutex<LoginChallengeStore>>,
     pub(crate) action_challenges: std::sync::Arc<StdMutex<ActionChallengeStore>>,
     pub(crate) login_rate_limiter: std::sync::Arc<StdMutex<TokenBucket>>,
-    /// Single live session: remote approval is single-operator-sufficient,
-    /// and a fresh login replaces any prior session.
+    /// The single live session: one operator decides, and a new login replaces the earlier session.
     pub(crate) session: std::sync::Arc<StdMutex<Option<SessionState>>>,
-    /// The identity every served page renders, neutral unless the deployment
-    /// configured one.
     pub(crate) identity: std::sync::Arc<PageIdentity>,
 }
 
@@ -350,8 +342,8 @@ struct ListenerConfig {
 
 /// Handle to a running remote-approval server.
 ///
-/// Dropping the handle, also through the cancellation of the task that owns
-/// it, stops the server at once and releases its socket.
+/// Dropping it stops the server at once, which then releases its socket. A canceled task that owns it does the same.
+/// [`RemoteServeHandle::shutdown`] lets open connections finish first.
 pub struct RemoteServeHandle {
     local_addr: SocketAddr,
     server: ListenerServer,
@@ -384,48 +376,54 @@ impl RemoteServeHandle {
         self.test_session.clone()
     }
 
-    /// The public origin of this listener.
+    /// The origin browsers use. At a signed origin its port is the signed one, not the bound one.
     #[must_use]
     pub fn public_origin(&self) -> &str {
         &self.public_origin
     }
 
-    /// Takes the completion channel of a one-shot ceremony once.
+    /// Takes the channel that delivers the presence of a one-entry listener.
+    ///
+    /// Returns `None` for an inbox and after the first call.
     pub fn take_completion(&mut self) -> Option<PresenceCompletion> {
         self.completion.take()
     }
 
-    /// The actual bound socket address.
+    /// The bound socket address, with the assigned port when the configured port is 0.
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
-    /// Triggers graceful shutdown, awaiting the server task.
+    /// Stops accepting connections and waits for the server task to end.
     ///
     /// # Errors
     ///
-    /// Returns an error string if the server task does not stop within the
+    /// Returns a diagnostic string when the task does not end within the
     /// shutdown deadline or panicked.
     pub async fn shutdown(self) -> Result<(), String> {
         self.server.shutdown().await
     }
 }
 
-/// Errors starting the remote-approval server.
+/// Why a remote-approval or enrollment listener did not start.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RemoteServeStartError {
-    /// A verified-policy or configuration refusal before binding.
+    /// A refused profile, policy, configuration or stored entry, or the occupied socket of a one-entry
+    /// or enrollment listener.
     #[error("{0}")]
     Policy(#[from] WalletError),
-    /// A TLS file or served-leaf pin refusal before binding.
+    /// The TLS pair cannot be loaded or generated, forms no server configuration, or does not match the pin.
     #[error("{0}")]
     Tls(#[from] TlsProvisionError),
-    /// Protected remote consent requires a signed approval origin.
+    /// The start needs a signed approval origin and has none.
+    ///
+    /// The policy names no origin, a mainnet context has no policy authority, or a one-entry
+    /// start has a standard profile.
     #[error("{}", ApprovalFailure::PresenceRemoteUnsupported)]
     PresenceUnsupported,
-    /// The listener could not be bound (port in use, permission, etc.).
+    /// The socket could not be bound or set up. A one-entry or enrollment listener reports an occupied one as `Policy`.
     #[error("remote-approval listener bind failed: {kind:?}")]
     Bind {
         /// The I/O error kind.
@@ -440,7 +438,11 @@ pub enum RemoteServeStartError {
 }
 
 impl RemoteServeStartError {
-    /// Converts startup errors to their CLI envelope codes.
+    /// The wallet error to report.
+    ///
+    /// `Policy` keeps its code, `Tls` maps through [`TlsProvisionError::wallet_error`], and
+    /// `PresenceUnsupported` is `approval.presence_remote_unsupported`.
+    /// Every other variant becomes `internal.unexpected_state` with `approve.remote_serve_start_failed`.
     #[must_use]
     pub fn into_wallet_error(self) -> WalletError {
         match self {
@@ -470,6 +472,9 @@ fn validate_config(bind: &str, rp_id: &str) -> Result<SocketAddr, WalletError> {
     })
 }
 
+/// Refuses a context that does not describe the stored profile.
+///
+/// Pages and attestations use the context, and authorization uses the stored profile, so both must name one scope.
 fn check_context(
     context: &ApprovalContext,
     authority: &RemoteApprovalAuthority,
@@ -493,6 +498,9 @@ type SignedProfile = (
     SignedListener,
 );
 
+/// Binds the policy authority and the counter store to the profile of `authority`.
+///
+/// Another store path would start the counters afresh and disarm the clone check.
 fn check_protected_authority(
     authority: &RemoteApprovalAuthority,
     protected: &PresenceApprovalAuthority,
@@ -518,6 +526,11 @@ fn check_one_shot_scope(
     Ok(())
 }
 
+/// Admits the stored profile and, for a protected one, its current policy.
+///
+/// `requested` is the socket and relying party of a prepared start; `None` takes both from the profile.
+/// Callers run it before the bind, so a refusal opens no socket.
+/// For a protected profile it also advances the policy pin.
 fn admit_profile(
     requested: Option<(SocketAddr, &str)>,
     authority: &RemoteApprovalAuthority,
@@ -554,6 +567,7 @@ fn admit_profile(
         check_protected_authority(authority, protected)?;
         let current = protected.load_current()?;
         context.check_policy(&current)?;
+        // The two reads must see one profile, or the policy would vouch for settings it was not checked with.
         if loaded.profile() != current.profile() {
             return Err(policy_unavailable().into());
         }
@@ -580,7 +594,13 @@ fn admit_profile(
     Ok((loaded, current))
 }
 
-/// Checks live authority without advancing a pin or requiring the captured policy digest.
+/// Whether `current` still authorizes this listener.
+///
+/// The stored profile must equal the one that `current` was loaded with.
+/// The context, chain, relying party, origin and certificate pin must be those of the start.
+/// The policy digest may differ, so a session survives a re-signed policy that keeps these values
+/// and still lists its credential.
+/// A consent challenge then refuses with `approval.listener_policy_stale`; see [`signed_origin_consent`].
 pub(crate) fn current_listener_matches(
     state: &RemoteServeState,
     current: &CurrentPresencePolicy,
@@ -591,8 +611,8 @@ pub(crate) fn current_listener_matches(
     let Ok(loaded) = state.authority.load_current() else {
         return false;
     };
-    // The loaded snapshot already requires enabled remote approval. Full profile
-    // equality below also binds the policy snapshot to that configuration.
+    // `load_current` refuses a disabled remote configuration, and the equality
+    // of the whole profile below extends that to the profile of `current`.
     state.ctx.context.check_policy(current).is_ok()
         && check_context(&state.ctx.context, &state.authority, &loaded).is_ok()
         && loaded.chain() == state.chain
@@ -617,11 +637,18 @@ pub fn consent_bind_attempts() -> usize {
     BIND_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Starts the remote-approval HTTPS server.
+/// Starts the inbox of a profile, or the one-entry listener that `config` selects.
+///
+/// The stored profile and policy are admitted against the current files, also after
+/// [`RemoteServeConfig::from_profile`].
 ///
 /// # Errors
 ///
-/// See [`RemoteServeStartError`] variants.
+/// Returns a [`RemoteServeStartError`]. A refused profile, policy, TLS pair or stored entry opens no socket.
+///
+/// # Panics
+///
+/// Panics outside a Tokio runtime when it reaches the spawn of the server task.
 pub async fn start_remote_serve(
     config: RemoteServeConfig,
 ) -> Result<RemoteServeHandle, RemoteServeStartError> {
@@ -637,10 +664,21 @@ pub async fn start_remote_serve(
     .await
 }
 
-/// Starts the signed-origin TLS ceremony for one command without holding its audit writer.
+/// Starts the signed-origin listener of one command, which awaits [`RemoteServeHandle::take_completion`].
+///
+/// The profile and policy are admitted once, and the start keeps the settings captured then.
+/// The check of the stored entry reads the policy again, so an edit during the start can still refuse it.
+/// Each authorization check of the running listener reads the current files.
+/// The listener decides nothing and holds no audit writer.
 ///
 /// # Errors
-/// Returns policy, disabled-remote, TLS, bind, or presented-entry refusals.
+///
+/// Returns a [`RemoteServeStartError`] when the profile, policy, TLS pair or stored entry is refused,
+/// or the socket cannot be bound or set up.
+///
+/// # Panics
+///
+/// Panics outside a Tokio runtime when it reaches the spawn of the server task.
 pub async fn start_remote_presence(
     config: PresenceConfig,
 ) -> Result<RemoteServeHandle, RemoteServeStartError> {
@@ -700,7 +738,6 @@ async fn start_listener(
     start_admitted_listener(config, loaded, signed).await
 }
 
-/// Retains admission snapshots for TLS validation and listener configuration.
 async fn start_admitted_listener(
     config: ListenerConfig,
     loaded: RemoteApprovalAuthorization,
@@ -714,17 +751,18 @@ async fn start_admitted_listener(
         check_one_shot_scope(one, &config.authority, &config.decision_context.store_path)?;
         one.context.check_policy(current)?;
     }
+    // The caller can change the public TLS fields after preparation, so the
+    // pin and the pair are checked on the bytes that are served.
     if let Some((_, _, listener)) = &signed {
         tls::verify_pin(&config.tls, &listener.identity.cert_spki_sha256())?;
     }
-    // Public PEM fields may have changed since preparation.
     let rustls_config = tls::server_config(&config.tls)?;
 
     let chain = loaded.chain();
     let operator_credentials =
         OperatorApprovalCredentialStore::new(config.authority.credentials_path().to_path_buf());
 
-    // The unsigned listener sets its origin once the socket is bound.
+    // An unsigned origin contains the bound port, so it is set after the bind.
     let expected_origin: std::sync::Arc<str> = signed
         .as_ref()
         .map_or("", |(_, origin, _)| origin.as_str())
@@ -751,6 +789,7 @@ async fn start_admitted_listener(
     #[cfg(feature = "test-helpers")]
     let test_session = state.session.clone();
     let one_shot = config.one_shot.is_some();
+    // Built before the bind, so a refused entry never opens a socket.
     let signed_router = if let Some((_, origin, listener)) = signed {
         let mode = match config.one_shot {
             Some(one) => SignedOriginMode::OneShot(Box::new(one)),
@@ -834,8 +873,9 @@ async fn start_admitted_listener(
     })
 }
 
-/// Opens the approval store with the standard bounded-retry policy, mapping
-/// [`ApprovalError::WriterLocked`] distinctly for the caller.
+/// Opens the approval store, waiting briefly while another process holds it.
+///
+/// The store keeps its file lock until it is dropped, so a caller drops it before slow work.
 pub(crate) fn open_store(
     store_path: &std::path::Path,
 ) -> Result<stellar_agent_core::approval::PendingApprovalStore, ApprovalError> {
@@ -846,11 +886,9 @@ pub(crate) fn open_store(
     )
 }
 
-/// The `https://<rp_id>[:<port>]` origin of a listener bound on `port`.
+/// The origin `https://<rp_id>[:<port>]` of a standard-testnet listener bound on `port`.
 ///
-/// Browsers omit the port from `Host`, `Origin` and `clientDataJSON.origin`
-/// when it is the default port of the scheme, so the expected origin omits
-/// [`HTTPS_DEFAULT_PORT`].
+/// Port 443 is omitted, as browsers omit it from `Host`, `Origin` and `clientDataJSON.origin`.
 fn expected_https_origin(rp_id: &str, port: u16) -> String {
     if port == HTTPS_DEFAULT_PORT {
         format!("https://{rp_id}")
@@ -859,9 +897,12 @@ fn expected_https_origin(rp_id: &str, port: u16) -> String {
     }
 }
 
-/// Admits only requests for `origin` to `router`: the check of `Origin`, then
-/// around it the check of `Host`. The security headers sit outermost, so both
-/// refusals carry them too.
+/// Admits only requests for `origin` to `router`, by the checks of [`stellar_agent_loopback_http::signed_origin`].
+///
+/// The page of another site can therefore write nothing here, even with the operator's cookie.
+/// A decision still rests on the origin in the signed assertion, which
+/// [`verify::verify_wire_assertion`] checks on standard testnet.
+/// The security headers sit outermost, so both refusals carry them too.
 pub(crate) fn origin_layers(router: Router, origin: &str) -> Router {
     router
         .layer(SignedOriginLayer::new(origin))
@@ -869,13 +910,9 @@ pub(crate) fn origin_layers(router: Router, origin: &str) -> Router {
         .layer(SecurityHeadersLayer::new())
 }
 
-/// Builds the full router of the standard-testnet listener, layers included
-/// (security headers, host and origin checks of `state.expected_origin`, body
-/// limits, tracing).
+/// The standard-testnet router with its layers.
 ///
-/// Visible within the crate (not only this module) so tests can exercise the
-/// real, fully-layered response a browser receives, in particular the CSP
-/// contract, which only the layer stack applied here enforces.
+/// `state.expected_origin` must be set, because the layers admit only that origin.
 pub(crate) fn build_router(
     state: RemoteServeState,
     context: std::sync::Arc<DecisionContext>,
