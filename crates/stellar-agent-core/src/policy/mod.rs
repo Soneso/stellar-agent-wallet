@@ -1339,7 +1339,10 @@ pub enum PolicyError {
         selection: &'static str,
     },
     /// A protections table appeared in the policy of a profile with standard protections.
-    #[error("policy.protections_table_on_standard")]
+    #[error(
+        "policy.protections_table_on_standard: a standard testnet profile takes no [protections] \
+         or [mainnet] table; remove the table from the policy"
+    )]
     ProtectionsTableOnStandard,
     /// The protections table is absent on a protected non-mainnet profile, or
     /// its `chain` key disagrees with the profile's chain.

@@ -4138,7 +4138,7 @@ decision = "allow"
             ),
             ("init.rs", include_str!("profile/init.rs")),
         ] {
-            let production = source.split("\nmod tests {").next().unwrap();
+            let production = source.split("mod tests {").next().unwrap();
             assert!(
                 !production.contains("summarize("),
                 "{file} must use profile requirements"

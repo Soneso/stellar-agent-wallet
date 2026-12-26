@@ -3628,8 +3628,10 @@ pub enum WitnessUnavailableReason {
     /// may use the profile threshold table.
     #[error(
         "cross-check unavailable: no cross-check threshold applies to asset '{asset}'; for \
-         a protected profile add it to cross_check_thresholds in the signed policy, \
-         for any other to the [cross_check_thresholds] table of the profile file"
+         a protected profile add \"{asset}\" = \"{}\" under cross_check_thresholds in the \
+         [protections] or [mainnet] table of the policy and sign the policy again; \
+         for any other profile add it to the [cross_check_thresholds] table of the profile file",
+        crate::cross_check::SMALLEST_TOKEN_THRESHOLD
     )]
     NoThresholdForAsset {
         /// Canonical asset without a threshold.
@@ -5955,8 +5957,10 @@ mod tests {
             .to_string(),
             format!(
                 "cross-check unavailable: no cross-check threshold applies to asset '{asset}'; \
-                 for a protected profile add it to cross_check_thresholds in the signed policy, \
-                 for any other to the [cross_check_thresholds] table of the profile file"
+                 for a protected profile add \"{asset}\" = \"1\" under cross_check_thresholds in \
+                 the [protections] or [mainnet] table of the policy and sign the policy again; \
+                 for any other profile add it to the [cross_check_thresholds] table of the \
+                 profile file"
             )
         );
     }

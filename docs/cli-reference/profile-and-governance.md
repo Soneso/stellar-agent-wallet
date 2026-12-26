@@ -718,7 +718,7 @@ It verifies no signature, reads no policy pin or keyring entry, and writes nothi
 A present `[protections]` or `[mainnet]` table receives bootstrap validation: origin and pin must appear together.
 Stdout carries one JSON envelope. Valid input exits 0 and returns `valid: true`, `signed_origin`, and `contract_transfer_fee_cap`.
 With `--origin`, valid input declaring an origin exits 3, signed or unsigned.
-Invalid input exits 65 with its policy code. Profile access and input errors exit 1.
+Invalid input exits 65 with its policy code and a message that names what is wrong in the file. Profile access and input errors exit 1.
 Without `--origin`, input with `sep10_session_active` or `sep45_session_active` exits 65: the wallet keeps no login session. Remove the criterion the message names.
 `--origin` only reports where approvals happen and accepts both criteria, because a policy that is already signed with one still loads.
 A version 2 body may omit `sequence`. The check then validates the body with `sequence = 1`.
@@ -869,10 +869,12 @@ A full binding writes `classic_max_fee_per_op_stroops = 10000` into
 Every enablement or rotation also inserts root
 `contract_transfer_max_fee_stroops = 1000000` when absent and preserves explicit
 values, including zero. Review both fee bounds before signing.
+Every enablement or rotation also adds `"<asset>" = "1"` to `cross_check_thresholds` for each asset
+other than XLM that a payment rule allows without an entry, and the result lists these assets in `cross_check_thresholds_added`.
 The `next` list checks the profile and policy read before the rewrite fills
-defaults. It lists fee-cap, optional authorization TTL, optional cross-check
-threshold, and approval-credential hints only while their settings are missing
-or invalid. An empty threshold table also gets its hint.
+defaults. It lists fee-cap, optional authorization TTL, cross-check threshold,
+and approval-credential hints only while their settings are missing or invalid.
+An empty threshold table also gets its hint, unless the rewrite added an entry.
 The `profile sign-policy` hint appears whenever `policy_needs_signature` is
 `true`.
 
@@ -964,7 +966,8 @@ reports `profile chain and endpoint unreadable` with the path and cause.
 
 On a bound policy (one whose `[protections]` or `[mainnet]` table carries
 `profile`, `endpoint_host`, and `oracle_host`), `--rotate` replaces the nonce
-and changes only the policy's nonce digest. On any other policy, `--rotate`
+and changes only the policy's nonce digest, apart from a missing contract fee
+cap or cross-check threshold, which it adds. On any other policy, `--rotate`
 binds in full, as the first run does. The old nonce is gone; sign the updated
 policy before using its binding. This recovers a run that stored the nonce but
 could not rewrite the policy. For a mainnet profile in a build without

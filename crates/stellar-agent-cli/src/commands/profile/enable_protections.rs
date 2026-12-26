@@ -60,6 +60,9 @@
 //! `window_state`.
 //! A full binding writes `classic_max_fee_per_op_stroops = 10000` into
 //! `[protections]` or `[mainnet]` when the body states no fee cap, and keeps an authored one.
+//! Every rewrite adds the smallest `cross_check_thresholds` entry for each asset that a
+//! value-moving rule allows without one, and the result lists these assets in
+//! `cross_check_thresholds_added`.
 
 use super::policy_authoring::{
     acquire, missing_pin_lock_detail, pin_read_failure, read_pin_checked,
@@ -77,11 +80,13 @@ use serde::Serialize;
 use sha2::Digest as _;
 use std::path::Path;
 use stellar_agent_core::{
+    asset_id::CanonicalAsset,
     audit_log::{
         AuditEntry, BindingCheck,
         entry::NewToolInvocation,
         schema::{EventKind, PolicyDecision},
     },
+    cross_check::SMALLEST_TOKEN_THRESHOLD,
     envelope::{Envelope, OutputFormat},
     policy::{
         PolicyError,
@@ -644,7 +649,7 @@ pub(super) fn execute(
         .map_err(|_| precondition("nonce randomness"))?;
     let nonce = zeroize::Zeroizing::new(stellar_agent_core::hex::encode(random.as_ref()));
     let digest = stellar_agent_core::hex::encode(&sha2::Sha256::digest(nonce.as_bytes()));
-    let rewritten = rewrite_policy(
+    let (rewritten, thresholds_added) = rewrite_policy(
         &body,
         name,
         &host,
@@ -729,7 +734,7 @@ pub(super) fn execute(
     tests::observe_authoring("replace", policy_path);
     write_policy(policy_path, &rewritten.to_string())
         .map_err(|e| precondition(format!("policy rewrite: {e}")))?;
-    let next = next_steps(name, profile, &body);
+    let next = next_steps(name, profile, &body, &thresholds_added);
     Ok(serde_json::json!({
         "profile": name,
         "endpoint_host": written_endpoint_host,
@@ -738,6 +743,7 @@ pub(super) fn execute(
         "policy_path": policy_path,
         "policy_needs_signature": true,
         "rotated": exists,
+        "cross_check_thresholds_added": thresholds_added,
         "next": next,
         "spending_summary": spending_summary,
         "window_state": window_state,
@@ -747,10 +753,17 @@ pub(super) fn execute(
 /// Builds the `next` operator hints for the enablement output.
 ///
 /// Each policy hint appears only while its state is missing or invalid in
-/// `body` before the rewrite fills defaults. The sign-policy hint is always
-/// included because enablement rebinds the policy. The build-feature notice
-/// stays present for actual mainnet on builds without `mainnet-write`.
-fn next_steps(name: &str, profile: &Profile, body: &toml_edit::DocumentMut) -> Vec<String> {
+/// `body` before the rewrite fills defaults. The threshold hint is left out
+/// when the rewrite added an entry, listed in `thresholds_added`. The
+/// sign-policy hint is always included because enablement rebinds the policy.
+/// The build-feature notice stays present for actual mainnet on builds without
+/// `mainnet-write`.
+fn next_steps(
+    name: &str,
+    profile: &Profile,
+    body: &toml_edit::DocumentMut,
+    thresholds_added: &[CanonicalAsset],
+) -> Vec<String> {
     let outcomes = protected_minimum::evaluate(body, profile, name);
     let passed = |requirement: &str| {
         outcomes.iter().any(|outcome| {
@@ -786,7 +799,7 @@ fn next_steps(name: &str, profile: &Profile, body: &toml_edit::DocumentMut) -> V
     if !has_ttl {
         next.push(format!("Set optional [{table}].authorization_ttl_seconds."));
     }
-    if !has_thresholds {
+    if !has_thresholds && thresholds_added.is_empty() {
         next.push(format!("Set optional [{table}].cross_check_thresholds."));
     }
     if !has_credentials {
@@ -1286,6 +1299,9 @@ fn validate_protection_table(
 /// preserves fully bound hosts. Only legacy mainnet may omit the table; protected
 /// testnet requires an explicit matching chain. Existing caps, including zero,
 /// survive; missing caps receive the established provisioning constants.
+///
+/// Also returns the assets that received a [`SMALLEST_TOKEN_THRESHOLD`] entry.
+/// Existing entries survive, and an invalid threshold table stays as written.
 fn rewrite_policy(
     body: &toml_edit::DocumentMut,
     name: &str,
@@ -1294,7 +1310,11 @@ fn rewrite_policy(
     digest: &str,
     rotate: bool,
     requirements: stellar_agent_core::profile::ProtectionRequirements,
-) -> Result<toml_edit::DocumentMut, Failure> {
+) -> Result<(toml_edit::DocumentMut, Vec<CanonicalAsset>), Failure> {
+    // Signing and `--check` report an invalid threshold table; it is no reason
+    // to refuse the rotation of a pinned draft here.
+    let thresholds_added =
+        protected_minimum::assets_without_threshold(body, requirements).unwrap_or_default();
     let mut body = body.clone();
     let valid_version = matches!(
         body.get("version").and_then(toml_edit::Item::as_integer),
@@ -1329,6 +1349,21 @@ fn rewrite_policy(
         }
     }
     table.insert("installation_nonce_sha256", toml_edit::value(digest));
+    if !thresholds_added.is_empty()
+        && let Some(thresholds) = table
+            .entry("cross_check_thresholds")
+            // Inline, because an entry pasted below a subtable header would
+            // land in the subtable.
+            .or_insert(toml_edit::value(toml_edit::InlineTable::new()))
+            .as_table_like_mut()
+    {
+        for asset in &thresholds_added {
+            thresholds.insert(
+                &asset.to_string(),
+                toml_edit::value(SMALLEST_TOKEN_THRESHOLD),
+            );
+        }
+    }
     if needs_contract_fee {
         body["contract_transfer_max_fee_stroops"] =
             toml_edit::value(i64::from(DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS));
@@ -1346,7 +1381,7 @@ fn rewrite_policy(
     if let Some(table) = new_table {
         body[LEGACY_PROTECTIONS_TABLE] = toml_edit::Item::Table(table);
     }
-    Ok(body)
+    Ok((body, thresholds_added))
 }
 
 #[cfg(test)]
@@ -1379,6 +1414,14 @@ mod tests {
     use stellar_agent_test_support::keyring_mock;
     const FULL: &str = include_str!("../../../../stellar-agent-core/tests/fixtures/policy-v2.toml");
 
+    fn mainnet_requirements() -> stellar_agent_core::profile::ProtectionRequirements {
+        stellar_agent_core::profile::ProtectionRequirements::derive(
+            stellar_agent_core::profile::caip2::Caip2::Mainnet,
+            None,
+        )
+        .unwrap()
+    }
+
     fn rewrite_policy(
         body: &toml_edit::DocumentMut,
         name: &str,
@@ -1394,13 +1437,9 @@ mod tests {
             oracle,
             digest,
             rotate,
-            stellar_agent_core::profile::ProtectionRequirements::derive(
-                stellar_agent_core::profile::caip2::Caip2::Mainnet,
-                None,
-            )
-            .unwrap(),
+            mainnet_requirements(),
         )
-        .map(|doc| doc.to_string())
+        .map(|(doc, _)| doc.to_string())
     }
     /// The oracle host of the fixture profile's oracle URL.
     const ORACLE: &str = "oracle.example.invalid";
@@ -1798,6 +1837,10 @@ mod tests {
             )
             .unwrap();
             self.sign(&body);
+            self.verify_signed(sequence)
+        }
+        /// Loads the signed policy with installation verification.
+        fn verify_signed(&self, sequence: i64) -> VerifiedPolicy {
             let owner = self.owner.verifying_key().to_bytes();
             let verified = load_verified_policy(
                 &PolicyLoad {
@@ -5587,7 +5630,13 @@ mod tests {
     }
 
     fn cycle_fixture() -> (Fixture, stellar_agent_test_support::StellarAgentHomeGuard) {
-        let mut fixture = Fixture::new();
+        native_cycle(Fixture::new())
+    }
+
+    /// Prepares `fixture` for the native signing command.
+    fn native_cycle(
+        mut fixture: Fixture,
+    ) -> (Fixture, stellar_agent_test_support::StellarAgentHomeGuard) {
         let home = stellar_agent_test_support::StellarAgentHomeGuard::new(fixture.dir.path());
         fixture.profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
         fixture.window =
@@ -5770,7 +5819,7 @@ mod tests {
                 .as_table_like_mut()
                 .unwrap()
                 .remove("approval_credentials");
-            let hints = next_steps("operator", &fixture.profile, &draft).join("\n");
+            let hints = next_steps("operator", &fixture.profile, &draft, &[]).join("\n");
             assert!(hints.contains(&format!("[{alias}].approval_credentials")));
             fixture.args.rotate = true;
             for chain in [
@@ -6465,13 +6514,7 @@ mod tests {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         for remote in [false, true] {
-            let mut fixture = protected_fixture();
-            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(fixture.dir.path());
-            fixture.profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
-            fixture.window =
-                stellar_agent_core::profile::schema::default_policy_window_state_path_for(
-                    "operator",
-                );
+            let (mut fixture, _home) = native_cycle(protected_fixture());
             enable_native_body(&fixture, remote).await;
             let rebound = persisted(&fixture);
             assert_eq!(exit_code(&check_native_body(&mut fixture)), 1);
@@ -6604,7 +6647,7 @@ mod tests {
             .as_table_like_mut()
             .unwrap()
             .remove("classic_max_fee_per_op_stroops");
-        let isolated = next_steps("operator", &fixture.profile, &single_missing);
+        let isolated = next_steps("operator", &fixture.profile, &single_missing, &[]);
         assert!(
             isolated
                 .iter()
@@ -6647,7 +6690,7 @@ mod tests {
         );
 
         present["mainnet"]["authorization_ttl_seconds"] = toml_edit::value(999);
-        let invalid_ttl = next_steps("operator", &fixture.profile, &present);
+        let invalid_ttl = next_steps("operator", &fixture.profile, &present, &[]);
         assert!(
             invalid_ttl
                 .iter()
@@ -6658,6 +6701,7 @@ mod tests {
 
     /// Cross-check thresholds hint appears when `[mainnet].cross_check_thresholds`
     /// is missing, empty, or invalid, and disappears when populated and valid.
+    /// The rules allow XLM alone, so the rewrite adds no entry.
     #[test]
     #[serial]
     fn next_hint_cross_check_thresholds_follows_policy_state() {
@@ -6688,10 +6732,19 @@ mod tests {
                 .contains("cross_check_thresholds"),
             "{without_thresholds}"
         );
+        assert_eq!(
+            without_thresholds["cross_check_thresholds_added"],
+            serde_json::json!([])
+        );
+        assert!(
+            !std::fs::read_to_string(fixture.path())
+                .unwrap()
+                .contains("cross_check_thresholds")
+        );
 
         present["mainnet"]["cross_check_thresholds"] =
             toml_edit::Item::Table(toml_edit::Table::new());
-        let empty_thresholds = next_steps("operator", &fixture.profile, &present);
+        let empty_thresholds = next_steps("operator", &fixture.profile, &present, &[]);
         assert!(
             empty_thresholds
                 .iter()
@@ -6700,13 +6753,305 @@ mod tests {
         );
 
         present["mainnet"]["cross_check_thresholds"]["native"] = toml_edit::value("-1");
-        let invalid_thresholds = next_steps("operator", &fixture.profile, &present);
+        let invalid_thresholds = next_steps("operator", &fixture.profile, &present, &[]);
         assert!(
             invalid_thresholds
                 .iter()
                 .any(|h| h.contains("cross_check_thresholds")),
             "{invalid_thresholds:?}"
         );
+    }
+
+    /// A USDC preset signs without a threshold, so the witness check refuses
+    /// each USDC payment. Enablement adds the entry, and the signed policy
+    /// requires the second endpoint for every amount of USDC and its contract.
+    /// The entry leaves the end of the protections table open for a pasted
+    /// passkey entry.
+    #[tokio::test]
+    #[serial]
+    async fn enablement_adds_the_threshold_of_every_usdc_preset() {
+        use super::super::init::tests::usdc_body;
+        use stellar_agent_core::{
+            cross_check::{
+                CrossCheckRequirement, CrossCheckValue, ThresholdSet,
+                cross_check_requirement_for_requirements,
+            },
+            error::{NetworkError, WitnessUnavailableReason},
+            policy::v1::presets::PRESETS,
+        };
+        use stellar_agent_stablecoin::pins::{USDC_MAINNET_ISSUER, USDC_TESTNET_ISSUER};
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for (table, issuer) in [
+            ("mainnet", USDC_MAINNET_ISSUER),
+            ("protections", USDC_TESTNET_ISSUER),
+        ] {
+            for preset in PRESETS {
+                let (fixture, _home) = native_cycle(if table == "mainnet" {
+                    Fixture::new()
+                } else {
+                    protected_fixture()
+                });
+                let profile = &fixture.profile;
+                let mut full: toml_edit::DocumentMut = unbound_body(false).parse().unwrap();
+                let passkey = format!(
+                    "approval_credentials ={}",
+                    full["mainnet"]["approval_credentials"]
+                );
+                let mut body: toml_edit::DocumentMut =
+                    usdc_body(profile.chain_id, "operator", preset.name, false, true)
+                        .parse()
+                        .unwrap();
+                // Only legacy mainnet enables without a protections table.
+                if table == "protections" {
+                    let mut protections = full.remove("mainnet").unwrap();
+                    protections["chain"] = toml_edit::value("stellar:testnet");
+                    protections
+                        .as_table_like_mut()
+                        .unwrap()
+                        .remove("cross_check_thresholds");
+                    body[table] = protections;
+                }
+                fixture.sign(&body.to_string());
+
+                let usdc = CanonicalAsset::classic("USDC", issuer).unwrap();
+                let contract = CanonicalAsset::contract(
+                    &usdc.sac_contract_id(&profile.network_passphrase).unwrap(),
+                )
+                .unwrap();
+                let requirement = |signed, asset| {
+                    cross_check_requirement_for_requirements(
+                        profile.protection_requirements(),
+                        CrossCheckValue::Amount {
+                            asset,
+                            base_units: 1,
+                        },
+                        &ThresholdSet::from_profile_and_signed(profile, signed),
+                        profile.oracle_provider_url.is_some(),
+                        false,
+                    )
+                };
+                for asset in [&usdc, &contract] {
+                    assert!(matches!(
+                        requirement(None, asset),
+                        Err(NetworkError::WitnessUnavailable {
+                            reason: WitnessUnavailableReason::NoThresholdForAsset { .. }
+                        })
+                    ));
+                }
+
+                let output = fixture.run().unwrap();
+                assert_eq!(
+                    output["cross_check_thresholds_added"],
+                    serde_json::json!([usdc.to_string()]),
+                    "{table}/{}",
+                    preset.name
+                );
+                let next = output["next"].to_string();
+                assert!(!next.contains("cross_check_thresholds"), "{next}");
+                assert_eq!(
+                    next.contains("Review [mainnet].classic_max_fee_per_op_stroops"),
+                    table == "mainnet",
+                    "{next}"
+                );
+                let written = std::fs::read_to_string(fixture.path()).unwrap();
+                assert!(
+                    written.contains(&format!(
+                        "\ncross_check_thresholds = {{ \"{usdc}\" = \"1\" }}\n"
+                    )),
+                    "{written}"
+                );
+
+                let mut unpaired: toml_edit::DocumentMut = written.parse().unwrap();
+                unpaired[table]
+                    .as_table_like_mut()
+                    .unwrap()
+                    .remove("approval_credentials");
+                std::fs::write(
+                    fixture.path(),
+                    append_to_table(&unpaired.to_string(), table, &passkey),
+                )
+                .unwrap();
+                let (status, signed) = sign_bound_body(&fixture).await;
+                assert_eq!(status, 0, "{table}/{}: {signed}", preset.name);
+                let verified = fixture.verify_signed(2);
+                let thresholds = verified
+                    .protections()
+                    .unwrap()
+                    .cross_check_thresholds
+                    .as_ref();
+                assert_eq!(
+                    thresholds,
+                    Some(&std::collections::BTreeMap::from([(usdc.to_string(), 1)]))
+                );
+                for asset in [&usdc, &contract] {
+                    assert_eq!(
+                        requirement(thresholds, asset).unwrap(),
+                        CrossCheckRequirement::Required
+                    );
+                }
+            }
+        }
+    }
+
+    /// `text` with `line` pasted at the end of `[table]`, below its subtables,
+    /// where a reader sees the table end.
+    fn append_to_table(text: &str, table: &str, line: &str) -> String {
+        let start = text.find(&format!("[{table}]\n")).unwrap();
+        let end = text[start..]
+            .match_indices("\n[")
+            .map(|(offset, _)| start + offset + 1)
+            .find(|at| !text[*at..].starts_with(&format!("[{table}.")))
+            .unwrap_or(text.len());
+        format!("{}{line}\n{}", &text[..end], &text[end..])
+    }
+
+    /// `FULL` with `assets` in its allowlist and `thresholds` in place of its
+    /// threshold table, under the protections name `table`.
+    fn threshold_body(table: &str, assets: &[&str], thresholds: &str) -> String {
+        let start = FULL.find("[mainnet.cross_check_thresholds]").unwrap();
+        let end = FULL.find("\n[[rules]]").unwrap();
+        format!(
+            "contract_transfer_max_fee_stroops = 1000000\n{}{thresholds}{}",
+            &FULL[..start],
+            &FULL[end..]
+        )
+        .replace("assets = [\"native\"]", &format!("assets = {assets:?}"))
+        .replace("[mainnet", &format!("[{table}"))
+    }
+
+    const USD: &str = "USD:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    const EUR: &str = "EUR:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+
+    /// The rewrite of a bound body adds the missing entries in the form of the
+    /// table and in the order of the rules, keeps the entries that are there,
+    /// and adds nothing on a second run.
+    #[test]
+    fn rewrite_extends_the_threshold_table_in_its_form() {
+        for table in ["mainnet", "protections"] {
+            for (assets, before, added, after) in [
+                (&["native"][..], String::new(), &[][..], String::new()),
+                (
+                    &["native", USD, EUR],
+                    String::new(),
+                    &[USD, EUR],
+                    format!(
+                        "cross_check_thresholds = {{ \"{USD}\" = \"1\", \"{EUR}\" = \"1\" }}\n"
+                    ),
+                ),
+                (
+                    &[EUR, USD],
+                    format!(
+                        "cross_check_thresholds = {{ native = \"10000000000\", \"{USD}\" = \"7\" }}\n"
+                    ),
+                    &[EUR],
+                    format!(
+                        "cross_check_thresholds = {{ native = \"10000000000\", \"{USD}\" = \"7\" , \"{EUR}\" = \"1\" }}\n"
+                    ),
+                ),
+                (
+                    &[EUR, USD],
+                    format!("[mainnet.cross_check_thresholds]\n\"{USD}\" = \"7\"\n"),
+                    &[EUR],
+                    format!(
+                        "[mainnet.cross_check_thresholds]\n\"{USD}\" = \"7\"\n\"{EUR}\" = \"1\"\n"
+                    ),
+                ),
+            ] {
+                let digest = "0".repeat(64);
+                let rewrite = |text: &str| {
+                    let (doc, added) = super::rewrite_policy(
+                        &text.parse().unwrap(),
+                        "operator",
+                        "rpc.example.invalid",
+                        ORACLE,
+                        &digest,
+                        true,
+                        mainnet_requirements(),
+                    )
+                    .unwrap();
+                    let added: Vec<String> = added.iter().map(ToString::to_string).collect();
+                    (doc.to_string(), added)
+                };
+                let (rewritten, listed) = rewrite(&threshold_body(table, assets, &before));
+                assert_eq!(listed, added);
+                assert_eq!(rewritten, threshold_body(table, assets, &after));
+                assert_eq!(rewrite(&rewritten), (rewritten, Vec::new()));
+            }
+        }
+    }
+
+    /// `--rotate` adds the missing entry to a fully bound policy and keeps its
+    /// hosts. A pin admits an unsigned draft, so an invalid threshold table
+    /// stays as written there, and an allowlist entry that is no asset is
+    /// neither copied nor listed.
+    #[test]
+    #[serial]
+    fn rotation_adds_thresholds_and_keeps_an_invalid_table() {
+        use stellar_agent_test_support::rejected_value::{
+            CREDENTIAL_MARKER, assert_no_marker_in_text,
+        };
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let mut fixture = Fixture::new();
+        fixture.run().unwrap();
+        fixture.args.rotate = true;
+        let contract = CanonicalAsset::classic("USD", USD.split_once(':').unwrap().1)
+            .unwrap()
+            .sac_contract_id(&fixture.profile.network_passphrase)
+            .unwrap();
+        for (assets, before, added, after) in [
+            (
+                &["native", USD][..],
+                String::new(),
+                &[USD][..],
+                format!("cross_check_thresholds = {{ \"{USD}\" = \"1\" }}\n"),
+            ),
+            (
+                &[CREDENTIAL_MARKER, USD],
+                String::new(),
+                &[USD],
+                format!("cross_check_thresholds = {{ \"{USD}\" = \"1\" }}\n"),
+            ),
+            (
+                &[EUR],
+                format!("cross_check_thresholds = {{ \"{USD}\" = \"{CREDENTIAL_MARKER}\" }}\n"),
+                &[],
+                format!("cross_check_thresholds = {{ \"{USD}\" = \"{CREDENTIAL_MARKER}\" }}\n"),
+            ),
+            (
+                &[EUR],
+                format!(
+                    "[mainnet.cross_check_thresholds]\n\"{USD}\" = \"5\"\n{contract} = \"5\"\n"
+                ),
+                &[],
+                format!(
+                    "[mainnet.cross_check_thresholds]\n\"{USD}\" = \"5\"\n{contract} = \"5\"\n"
+                ),
+            ),
+        ] {
+            let draft = threshold_body("mainnet", assets, &before);
+            std::fs::write(fixture.path(), &draft).unwrap();
+            let mut output = fixture.run().unwrap();
+            assert_eq!(
+                output["cross_check_thresholds_added"],
+                serde_json::json!(added)
+            );
+            let next = output["next"].to_string();
+            // The spending summary shows the owner the allowlist as written.
+            output.as_object_mut().unwrap().remove("spending_summary");
+            assert_no_marker_in_text(&output.to_string(), CREDENTIAL_MARKER);
+            assert_eq!(
+                next.contains("Set optional [mainnet].cross_check_thresholds."),
+                added.is_empty(),
+                "{next}"
+            );
+            let digest = output["installation_nonce_sha256"].as_str().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(fixture.path()).unwrap(),
+                threshold_body("mainnet", assets, &after).replace(&"0".repeat(64), digest)
+            );
+        }
     }
 
     /// Credential-enrollment hint appears when `[mainnet].approval_credentials`
@@ -6742,7 +7087,7 @@ mod tests {
             .as_table_like_mut()
             .unwrap()
             .remove("approval_credentials");
-        let isolated = next_steps("operator", &fixture.profile, &single_missing);
+        let isolated = next_steps("operator", &fixture.profile, &single_missing, &[]);
         assert!(
             isolated.iter().any(|h| h.contains("approval_credentials")),
             "{isolated:?}"
@@ -6861,8 +7206,8 @@ mod tests {
 
         let profile = Fixture::profile();
         assert_eq!(
-            next_steps("operator", &profile, &bound_alias),
-            next_steps("operator", &profile, &bound_legacy)
+            next_steps("operator", &profile, &bound_alias, &[]),
+            next_steps("operator", &profile, &bound_legacy, &[])
         );
     }
 
@@ -7160,6 +7505,7 @@ mod tests {
             NAME_TO_QUOTE,
             &fixture.profile,
             &toml_edit::DocumentMut::new(),
+            &[],
         );
         let commands: Vec<_> = steps
             .iter()

@@ -889,7 +889,9 @@ It also reports an envelope mismatch when the witness binds another envelope or
 intent. The operator then builds the action again.
 The operator corrects `oracle_provider_url`, `[providers.oracle]`, or
 `[cross_check_thresholds]`. On protected profiles, a token threshold applies only when
-the signed policy names the asset, so the operator signs it there. Retry after a transient failure.
+the signed policy names the asset, so the operator adds the entry that the message names and signs the policy again.
+`profile enable-protections --rotate` adds the entry too and also replaces the nonce of the installation.
+Retry after a transient failure.
 
 ## Fee-cap codes
 

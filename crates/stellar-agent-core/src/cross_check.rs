@@ -13,6 +13,15 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
+/// The smallest signed cross-check threshold of an asset other than XLM, as a policy
+/// file writes it.
+///
+/// `profile enable-protections` writes it for an asset the owner set no
+/// threshold for, and the refusal of such an asset names it. At one base unit
+/// the second endpoint confirms every payment in the asset; the owner can
+/// raise the amount before they sign.
+pub const SMALLEST_TOKEN_THRESHOLD: &str = "1";
+
 /// Per-asset thresholds in the asset's base units.
 ///
 /// Every key is a non-native asset and every value is non-negative. The map

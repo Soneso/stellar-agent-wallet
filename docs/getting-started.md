@@ -983,7 +983,8 @@ instead names the missing prerequisite.
 Report an authorization refusal to the operator. The operator reads the failed
 check in the `precondition` field of the warn-level log entry
 `protected authorization refused`. For missing enablement, sign a v2 policy,
-run `profile enable-mainnet`, complete the policy, then run `profile sign-policy`.
+run `profile enable-mainnet`, which adds the missing cross-check thresholds,
+complete the policy, then run `profile sign-policy`.
 Then restart the MCP server. CLI entry checks can refuse missing engine,
 verified policy, or enablement before the resolver runs.
 

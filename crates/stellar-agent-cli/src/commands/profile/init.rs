@@ -1390,7 +1390,7 @@ fn next_steps(
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -2170,7 +2170,16 @@ mod tests {
                             );
                             assert!(!body.to_string().contains("stellar:mainnet"));
                         } else if matches!(asset, PresetAssetArg::Usdc) {
-                            assert_eq!(raw, usdc_body(&name, preset.name, unlisted, !table_output));
+                            assert_eq!(
+                                raw,
+                                usdc_body(
+                                    Caip2::Mainnet,
+                                    &name,
+                                    preset.name,
+                                    unlisted,
+                                    !table_output
+                                )
+                            );
                         }
                     }
                 }
@@ -2450,12 +2459,24 @@ mod tests {
         dir.join("profiles").join(format!("{name}.toml"))
     }
 
-    /// The body `init` writes for a USDC preset.
-    fn usdc_body(name: &str, preset: &str, unlisted_budget: bool, total_budget: bool) -> String {
+    /// The body that `init` generates for a USDC preset on `chain`, without
+    /// the protections table of a protected testnet profile.
+    pub(in crate::commands::profile) fn usdc_body(
+        chain: Caip2,
+        name: &str,
+        preset: &str,
+        unlisted_budget: bool,
+        total_budget: bool,
+    ) -> String {
         let derived = presets::derive(&PresetInput {
             preset: presets::find_preset(preset).unwrap(),
             asset: PresetAsset::Usdc {
-                issuer: USDC_MAINNET_ISSUER.to_owned(),
+                issuer: if chain.is_mainnet() {
+                    USDC_MAINNET_ISSUER
+                } else {
+                    USDC_TESTNET_ISSUER
+                }
+                .to_owned(),
             },
             tolerated_loss_stroops: None,
             typical_payment_stroops: None,
@@ -2463,7 +2484,7 @@ mod tests {
             total_budget,
         })
         .unwrap();
-        presets::policy_body(name, Caip2::Mainnet, &derived)
+        presets::policy_body(name, chain, &derived)
     }
 
     /// Writes the profile file that `init` builds, without its checks and keys.
@@ -2492,7 +2513,7 @@ mod tests {
         assert_eq!(out.envelope["data"]["plan"]["preset"], "api-day");
         assert_eq!(
             std::fs::read_to_string(policy_path(dir.path(), "preset-default")).unwrap(),
-            usdc_body("preset-default", "api-day", false, true)
+            usdc_body(Caip2::Mainnet, "preset-default", "api-day", false, true)
         );
         assert!(profile_path(dir.path(), "preset-default").exists());
         let written = std::fs::read_to_string(policy_path(dir.path(), "preset-default")).unwrap();
@@ -2586,7 +2607,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(policy_path(dir.path(), "api-shared")).unwrap(),
-            usdc_body("api-shared", "api-day", true, true)
+            usdc_body(Caip2::Mainnet, "api-shared", "api-day", true, true)
         );
         let limits = &out.envelope["data"]["spending_summary"]["limits"][0];
         assert_eq!(
@@ -2618,7 +2639,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(policy_path(dir.path(), "api-shared-week")).unwrap(),
-            usdc_body("api-shared-week", "api-week", false, true)
+            usdc_body(Caip2::Mainnet, "api-shared-week", "api-week", false, true)
         );
     }
 
@@ -2661,7 +2682,7 @@ mod tests {
             );
             assert_eq!(
                 std::fs::read_to_string(policy_path(dir.path(), &name)).unwrap(),
-                usdc_body(&name, "api-day", false, total),
+                usdc_body(Caip2::Mainnet, &name, "api-day", false, total),
                 "{answer:?}"
             );
         }
@@ -2687,7 +2708,7 @@ mod tests {
         assert_eq!(out.stderr.lines().count(), 1);
         assert_eq!(
             std::fs::read_to_string(policy_path(dir.path(), "total-unattended")).unwrap(),
-            usdc_body("total-unattended", "api-day", false, true)
+            usdc_body(Caip2::Mainnet, "total-unattended", "api-day", false, true)
         );
     }
 
@@ -3269,7 +3290,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(policy_path(dir.path(), "ordered")).unwrap(),
-            usdc_body("ordered", "api-day", false, true)
+            usdc_body(Caip2::Mainnet, "ordered", "api-day", false, true)
         );
         let written = std::fs::read_to_string(policy_path(dir.path(), "ordered")).unwrap();
         let parsed = written.parse::<toml_edit::DocumentMut>().unwrap();
@@ -3335,7 +3356,7 @@ mod tests {
         }
         assert_eq!(
             std::fs::read_to_string(policy_path(dir.path(), "rerun")).unwrap(),
-            usdc_body("rerun", "api-day", false, true)
+            usdc_body(Caip2::Mainnet, "rerun", "api-day", false, true)
         );
     }
 
@@ -3508,9 +3529,10 @@ mod tests {
     /// every signing gives it a new sequence, digest, and allocation.
     #[test]
     fn spending_summary_allocation_note_version_2() {
-        let doc: toml_edit::DocumentMut = usdc_body("v2-alloc", "api-day", false, true)
-            .parse()
-            .unwrap();
+        let doc: toml_edit::DocumentMut =
+            usdc_body(Caip2::Mainnet, "v2-alloc", "api-day", false, true)
+                .parse()
+                .unwrap();
         let summary = presets::summarize(&doc, MAINNET_PASSPHRASE, AuthorityStatus::Draft);
         assert_eq!(summary.policy_version, Some(2));
         let mut out = Vec::new();

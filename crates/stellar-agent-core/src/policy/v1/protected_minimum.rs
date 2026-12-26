@@ -1,7 +1,11 @@
 //! Minimum restrictions for version 2 policies of protected profiles.
 
 use super::asset_equivalence::{assets_equivalent, pinned_asset};
-use crate::{policy::PolicyError, profile::schema::Profile};
+use crate::{
+    asset_id::CanonicalAsset,
+    policy::PolicyError,
+    profile::{ProtectionRequirements, schema::Profile},
+};
 use toml_edit::{DocumentMut, Item, TableLike, Value};
 
 /// Registry tools whose value behavior is read-only, plus local reconciliation.
@@ -357,13 +361,116 @@ pub fn evaluate(
     findings.into_outcomes(!rules.is_empty())
 }
 
+/// The members of a rule that the requirements and [`assets_without_threshold`] read.
+struct RuleView<'a> {
+    matcher: Option<&'a dyn TableLike>,
+    /// The tool the rule matches, empty when the rule names none.
+    tool: &'a str,
+    decision: Option<&'a str>,
+    criteria: Vec<&'a dyn TableLike>,
+    /// The `asset_allowlist` criteria.
+    allowlists: Vec<&'a dyn TableLike>,
+}
+
+impl<'a> RuleView<'a> {
+    fn new(rule: &'a dyn TableLike) -> Self {
+        let matcher = rule.get("match").and_then(Item::as_table_like);
+        let criteria: Vec<_> = super::schema::indexed_tables(rule.get("criteria"))
+            .into_iter()
+            .map(|(_, table)| table)
+            .collect();
+        Self {
+            matcher,
+            tool: matcher
+                .and_then(|m| m.get("tool"))
+                .and_then(Item::as_str)
+                .unwrap_or(""),
+            decision: rule.get("decision").and_then(Item::as_str),
+            allowlists: criteria
+                .iter()
+                .copied()
+                .filter(|c| kind(*c) == "asset_allowlist")
+                .collect(),
+            criteria,
+        }
+    }
+
+    /// The entries of the asset allowlist as written, valid or not. A signed
+    /// rule holds one allowlist, so a further one is not read.
+    fn allowed_assets(&self) -> Vec<&'a str> {
+        self.allowlists
+            .first()
+            .and_then(|c| c.get("assets"))
+            .and_then(Item::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect()
+    }
+}
+
+/// The kind of a criterion, empty when it states none.
+fn kind(criterion: &dyn TableLike) -> &str {
+    criterion.get("kind").and_then(Item::as_str).unwrap_or("")
+}
+
+/// Returns the assets that a value-moving rule allows and no entry of
+/// `cross_check_thresholds` covers, each once in the order of the file.
+///
+/// A protected profile refuses every payment in such an asset. The native
+/// asset and its contract are left out, because the wallet holds a default
+/// threshold for them. An asset and its contract count as one asset. An
+/// allowlist entry that is no pinned asset is left out without a report:
+/// validation refuses it, and its text can hold a secret.
+///
+/// # Errors
+/// Returns [`PolicyError::PolicyFileParseFailed`] when the threshold table is
+/// invalid, or when the document holds both `[protections]` and `[mainnet]`.
+pub fn assets_without_threshold(
+    doc: &DocumentMut,
+    requirements: ProtectionRequirements,
+) -> Result<Vec<CanonicalAsset>, PolicyError> {
+    let passphrase = requirements.chain().network_passphrase();
+    let thresholds = super::verified::parse_thresholds(
+        super::schema::protections_item(doc)?
+            .and_then(Item::as_table_like)
+            .and_then(|table| table.get("cross_check_thresholds")),
+        passphrase,
+    )?
+    .unwrap_or_default();
+    let mut missing: Vec<CanonicalAsset> = Vec::new();
+    for (_, rule) in super::schema::indexed_tables(doc.get("rules")) {
+        let rule = RuleView::new(rule);
+        if rule.decision == Some("deny") || !requires_value_out_minimums(rule.tool) {
+            continue;
+        }
+        for text in rule.allowed_assets() {
+            let Ok(asset) = pinned_asset(text) else {
+                continue;
+            };
+            let same = |other: &str| assets_equivalent(text, other, passphrase);
+            if !same("native")
+                && !thresholds.keys().any(|key| same(key))
+                && !missing.iter().any(|listed| same(&listed.to_string()))
+            {
+                missing.push(asset);
+            }
+        }
+    }
+    Ok(missing)
+}
+
 /// Records the per-rule requirements of the rule at `index`.
 fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, profile: &Profile) {
-    let matcher = rule.get("match").and_then(Item::as_table_like);
-    let tool = matcher
-        .and_then(|m| m.get("tool"))
-        .and_then(Item::as_str)
-        .unwrap_or("");
+    let view = RuleView::new(rule);
+    let RuleView {
+        matcher,
+        tool,
+        decision,
+        criteria,
+        allowlists,
+    } = &view;
+    let (tool, decision) = (*tool, *decision);
     findings.rule(
         Requirement::Chain,
         index,
@@ -384,7 +491,6 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
         rule.get("allow_opaque_signing")
             .is_none_or(|opaque| opaque.as_bool() == Some(false)),
     );
-    let decision = rule.get("decision").and_then(Item::as_str);
     findings.rule(
         Requirement::RuleTtl,
         index,
@@ -394,19 +500,12 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
                 .and_then(Item::as_integer)
                 .is_some_and(|ttl| (1..=MAX_PROTECTED_RULE_TTL_SECONDS).contains(&ttl)),
     );
-    let criteria: Vec<&dyn TableLike> = super::schema::indexed_tables(rule.get("criteria"))
-        .into_iter()
-        .map(|(_, table)| table)
-        .collect();
-    fn kind<'a>(c: &&'a dyn TableLike) -> &'a str {
-        c.get("kind").and_then(Item::as_str).unwrap_or("")
-    }
     findings.rule(
         Requirement::HomeDomain,
         index,
         !criteria.iter().any(|c| {
-            kind(c) == "home_domain_resolved"
-                || (kind(c) == "counterparty_allowlist"
+            kind(*c) == "home_domain_resolved"
+                || (kind(*c) == "counterparty_allowlist"
                     && c.get("kinds")
                         .and_then(Item::as_array)
                         .is_some_and(|kinds| {
@@ -414,10 +513,6 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
                         }))
         }),
     );
-    let allowlists: Vec<_> = criteria
-        .iter()
-        .filter(|c| kind(c) == "asset_allowlist")
-        .collect();
     if PROTECTED_CLAIM_TOOLS.contains(&tool) {
         findings.rule(Requirement::AssetAllowlist, index, allowlists.is_empty());
     }
@@ -431,20 +526,13 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
         findings.rule(
             Requirement::RateLimit,
             index,
-            criteria.iter().any(|c| kind(c) == "rate_limit"),
+            criteria.iter().any(|c| kind(*c) == "rate_limit"),
         );
     }
     if !(requires_value_out_minimums(tool) || PROTECTED_TRUSTLINE_TOOLS.contains(&tool)) {
         return;
     }
-    let assets: Vec<_> = allowlists
-        .first()
-        .and_then(|c| c.get("assets"))
-        .and_then(Item::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
+    let assets = view.allowed_assets();
     findings.rule(
         Requirement::AssetAllowlist,
         index,
@@ -459,7 +547,7 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
         Requirement::Destination,
         index,
         criteria.iter().any(|c| {
-            kind(c) == "counterparty_allowlist"
+            kind(*c) == "counterparty_allowlist"
                 && c.get("kinds")
                     .and_then(Item::as_array)
                     .is_some_and(|kinds| {
@@ -482,10 +570,10 @@ fn evaluate_rule(findings: &mut Findings, index: usize, rule: &dyn TableLike, pr
         findings.rule(
             requirement,
             index,
-            criteria.iter().any(|c| kind(c) == name)
+            criteria.iter().any(|c| kind(*c) == name)
                 && assets.iter().all(|asset| {
                     criteria.iter().any(|c| {
-                        kind(c) == name
+                        kind(*c) == name
                             && c.get("asset").and_then(Item::as_str).is_some_and(|cap| {
                                 assets_equivalent(asset, cap, &profile.network_passphrase)
                             })
@@ -557,6 +645,86 @@ mod tests {
             REQUIREMENTS.get(Requirement::OriginWithoutCertPin as usize),
             Some(&REQUIREMENT_ORIGIN_WITHOUT_PIN)
         );
+    }
+
+    /// Only an asset that a value-moving, non-denying rule allows and no
+    /// threshold covers is a gap. An asset and its contract are one asset, and
+    /// an allowlist entry that is no asset is not repeated.
+    #[test]
+    fn assets_without_threshold_follow_the_rules_and_the_table() {
+        use crate::profile::caip2::Caip2;
+        use stellar_agent_test_support::rejected_value::CREDENTIAL_MARKER;
+        let issuer = stellar_strkey::ed25519::PublicKey([7; 32]);
+        let usd = format!("USD:{issuer}");
+        let eur = format!("EUR:{issuer}");
+        for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            let sac = |asset: &str| {
+                pinned_asset(asset)
+                    .unwrap()
+                    .sac_contract_id(chain.network_passphrase())
+                    .unwrap()
+            };
+            let (usd_sac, native_sac) = (sac(&usd), sac("native"));
+            let (usd, eur) = (usd.as_str(), eur.as_str());
+            let (usd_sac, native_sac) = (usd_sac.as_str(), native_sac.as_str());
+            let missing = |rules: &[(&str, &str, &[&str])], thresholds: &[&str]| {
+                let rules: Vec<String> = rules
+                    .iter()
+                    .map(|(tool, decision, assets)| {
+                        format!(
+                            "{{ match = {{ tool = \"{tool}\" }}, decision = \"{decision}\", \
+                             criteria = [{{ kind = \"asset_allowlist\", assets = {assets:?} }}] }}"
+                        )
+                    })
+                    .collect();
+                let thresholds: Vec<String> = thresholds
+                    .iter()
+                    .map(|asset| format!("\"{asset}\" = \"5\""))
+                    .collect();
+                let doc: DocumentMut = format!(
+                    "rules = [{}]\n[protections]\ncross_check_thresholds = {{ {} }}\n",
+                    rules.join(", "),
+                    thresholds.join(", ")
+                )
+                .parse()
+                .unwrap();
+                assets_without_threshold(&doc, ProtectionRequirements::effective(chain, None))
+                    .unwrap()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            };
+            let paid = |assets: &[&str], thresholds: &[&str]| {
+                missing(&[("stellar_pay", "allow", assets)], thresholds)
+            };
+            let none: [String; 0] = [];
+            assert_eq!(paid(&[usd], &[]), [usd]);
+            assert_eq!(paid(&[usd_sac], &[]), [usd_sac]);
+            assert_eq!(paid(&["native"], &[]), none);
+            assert_eq!(paid(&[native_sac], &[]), none);
+            assert_eq!(missing(&[("stellar_pay", "deny", &[usd])], &[]), none);
+            assert_eq!(
+                missing(&[("stellar_trustline", "allow", &[usd])], &[]),
+                none
+            );
+            assert_eq!(paid(&[usd], &[usd_sac]), none);
+            assert_eq!(paid(&[usd_sac], &[usd]), none);
+            assert_eq!(paid(&[CREDENTIAL_MARKER, "USD"], &[]), none);
+            assert_eq!(
+                missing(
+                    &[
+                        (
+                            "stellar_pay",
+                            "require_approval",
+                            &["native", usd, CREDENTIAL_MARKER]
+                        ),
+                        ("stellar_toolset_invoke", "allow", &[usd_sac, eur]),
+                    ],
+                    &[]
+                ),
+                [usd, eur]
+            );
+        }
     }
 
     /// A finding names the index of its rule in the file, also after an entry
