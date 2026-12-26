@@ -23,6 +23,7 @@ use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
 use super::common::ToolError;
+use stellar_agent_core::approval::ApprovalError;
 use stellar_agent_core::approval::retry::{
     DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
 };
@@ -44,10 +45,11 @@ use stellar_agent_stablecoin::{
     resolve::{ResolvedAsset, parse_denomination_input, resolve_denomination},
 };
 
+use super::help;
 use crate::server::WalletServer;
 use crate::tools::common::{
     APPROVAL_TTL_MS, DEFAULT_NONCE_TTL_MS, DispatchOutcome, commit_path_error_result,
-    ledger_err_result, mint_nonce, nonce_id_prefix,
+    ledger_err_result, mint_nonce, nonce_id_prefix, nonce_mint_error_result,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -96,44 +98,26 @@ use crate::tools::common::{
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarTrustlineArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
-    ///
-    /// Must match the loaded profile's `chain_id`.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 
-    /// G-strkey of the account that will hold the trustline.
-    ///
-    /// Must exist on-chain and hold sufficient XLM for the transaction fee.
+    /// G address of the wallet's account that holds the trustline and pays the fee.
     pub from: String,
 
-    /// Asset descriptor (denomination input).
-    ///
-    /// Grammar:
-    /// - `"USDC"` — bare code, resolved via pin table.
-    /// - `"USDC:G…ISSUER"` — explicit code+issuer.
-    ///   The code is case-sensitive.
-    /// - `"C…"` (56-char) — SAC address (deferred; returns a typed error).
+    #[doc = "`CODE:G...` with the address of the issuer, or only the code for an issuer that the \
+        wallet knows, such as `USDC`. Upper and lower case differ. A C address is refused."]
     pub asset: String,
 
-    /// Optional explicit trustline limit in stroops, decimal-string encoded.
-    ///
-    /// `null` or absent → the Stellar protocol default (`i64::MAX`, unlimited).
-    /// `"0"` removes the trustline, also of an asset the tool refuses to open.
-    /// Accepted range is `0..=i64::MAX`
-    /// (a client-side tightening over the raw `ChangeTrustOp.limit` field,
-    /// which is a signed `i64`: a negative limit is always refused
-    /// server-side, so this rejects it earlier, at the wallet boundary,
-    /// with a clearer error). A raw JSON number is rejected by the schema.
+    // The range is 0 to `i64::MAX`; a negative limit refuses here instead of at the network.
+    #[doc = "Most that the account may hold, as a whole number in a string at 10000000 to one \
+        unit. Leave out for no limit. `\"0\"` removes the trustline and needs `CODE:G...`."]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_stroops: Option<String>,
 
-    /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
+    #[doc = help::fee!()]
     #[serde(default, rename = "fee", skip_serializing_if = "Option::is_none")]
     pub classic_base: Option<String>,
-    /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on a protected profile, where a retry
-    /// with the same id returns the stored operation. Standard testnet
-    /// validates and echoes a supplied id.
+    #[doc = help::business_id!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_id: Option<String>,
 }
@@ -159,44 +143,35 @@ pub struct StellarTrustlineArgs {
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarTrustlineCommitArgs {
-    /// CAIP-2 chain identifier (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     pub chain_id: String,
 
-    /// G-strkey of the account that will hold the trustline (same as simulate).
+    #[doc = help::as_in_preparation!()]
     pub from: String,
 
-    /// Base64-url-no-pad nonce returned by the simulate step.
-    ///
-    /// HMAC-verified against `envelope_xdr`, `expires_at_unix_ms`, and the
-    /// registered commit tool name before signing. A protected commit of an
-    /// intent stored under `business_id` needs none of the three fields; every
-    /// other commit requires them.
+    #[doc = help::nonce!()]
     #[serde(default)]
     pub nonce: Option<String>,
 
-    /// Unix timestamp (milliseconds) at which the nonce expires.
+    #[doc = help::expires_at_unix_ms!()]
     #[serde(default)]
     pub expires_at_unix_ms: Option<u64>,
 
-    /// Base64 XDR envelope returned by the simulate step.
-    ///
-    /// On the nonce route this supplies the asset, issuer and limit. A decode
-    /// failure returns `simulation.divergence`. A stored commit uses its intent.
-    /// After compaction an absent or unmatched envelope returns
-    /// `operation.business_id_conflict`.
+    // A stored commit takes both from the stored operation. Once that record is reduced to its
+    // digest, only this envelope can prove the same terms; without it the commit refuses with
+    // `operation.business_id_conflict`.
+    #[doc = concat!(
+        help::envelope_xdr!(),
+        " The asset and the limit come from it.",
+    )]
     #[serde(default)]
     pub envelope_xdr: Option<String>,
 
-    /// Wallet-issued approval nonce from the simulate-step `approval` block.
-    ///
-    /// Required when the simulate step returned an `approval` block. On
-    /// protected profiles a supplied nonce is verified under `Allow` too.
+    #[doc = help::approval_nonce!()]
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
-    /// The preparation's business id. Required on a protected profile.
-    /// A different id refuses with
-    /// `operation.business_id_mismatch`.
+    #[doc = help::as_in_preparation!()]
     #[serde(default)]
     pub business_id: Option<String>,
 }
@@ -246,21 +221,19 @@ impl WalletServer {
         )
     }
 
-    /// Builds the unattested entry of a `stellar_trustline` simulate call,
-    /// which [`WalletServer::insert_classic_pending`] stores.
+    /// Builds the unattested entry of a trustline change, which
+    /// [`WalletServer::built_classic_pending_approval`] stores.
     ///
     /// Records the holder, asset issuer, and optional limit as a trustline change.
     /// A missing or `i64::MAX` limit is stored as unlimited; zero removes the trustline.
     ///
-    /// It also stages the canonical `intent`.
-    ///
     /// # Errors
     ///
-    /// Returns a string error when the process UID is unavailable, on a
-    /// trustline-field validation failure from
-    /// [`PendingApproval::new_trustline_pending`], or when staging fails.
+    /// Returns an [`ApprovalError`] when the process UID or the clock is
+    /// unavailable, or on a trustline-field validation failure from
+    /// [`PendingApproval::new_trustline_pending`].
     #[allow(clippy::too_many_arguments)]
-    fn trustline_pending_entry(
+    pub(super) fn trustline_pending_entry(
         envelope_xdr: &str,
         from_account: &str,
         summary_asset_code: &str,
@@ -269,10 +242,8 @@ impl WalletServer {
         summary_simulated_total_stroops: u32,
         summary_simulated_seq_num: i64,
         request: &stellar_agent_core::policy::ApprovalRequest,
-        intent: Option<&stellar_agent_core::approval::ClassicIntent>,
-    ) -> Result<PendingApproval, String> {
-        let uid =
-            process_uid_for_attestation().map_err(|e| format!("process UID unavailable: {e}"))?;
+    ) -> Result<PendingApproval, ApprovalError> {
+        let uid = process_uid_for_attestation()?;
 
         let entry = PendingApproval::new_trustline_pending(
             envelope_xdr.to_owned(),
@@ -285,18 +256,9 @@ impl WalletServer {
             summary_simulated_seq_num,
             uid,
             APPROVAL_TTL_MS,
-        )
-        .map_err(|e| format!("PendingApproval::new_trustline_pending failed: {e}"))?;
+        )?;
 
-        let mut entry = entry.with_policy_request(request);
-        stellar_agent_network::operation_entry::stage_pending(
-            &mut entry,
-            intent,
-            u64::from(request.ttl_seconds) * 1000,
-        )
-        .map_err(|error| error.to_string())?;
-
-        Ok(entry)
+        Ok(entry.with_policy_request(request))
     }
 
     fn trustline_preview(
@@ -306,8 +268,7 @@ impl WalletServer {
         issuer_flags: Option<&AccountFlagsView>,
         chain: &str,
     ) -> Result<(u64, TrustlinePreview), ToolError> {
-        let now_ms = now_unix_ms()
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
+        let now_ms = now_unix_ms().map_err(|e| super::common::policy_clock_result(&e))?;
         let network_key = self.context.chain_id.caip2_str();
         let opt_in_present = !change.removes()
             && self.verified_clawback_opt_in(&resolved.code, &resolved.issuer, now_ms);
@@ -354,12 +315,7 @@ impl WalletServer {
                         }
                     })?;
 
-                let now_ms = now_unix_ms().map_err(|e| {
-                    rmcp::ErrorData::internal_error(
-                        format!("approval.store_error: current time unavailable: {e}"),
-                        None,
-                    )
-                })?;
+                let now_ms = now_unix_ms().map_err(|e| super::common::policy_clock_result(&e))?;
                 let (opt_in_nonce, opt_in_expires) = store
                     .request_trustline_clawback_opt_in(
                         network_key,
@@ -420,8 +376,7 @@ impl WalletServer {
         let change = TrustlineChange::from_limit(limit_stroops).map_err(|e| {
             super::common::business_error_result("trustline.gate_refused", e.to_string())
         })?;
-        let now = now_unix_ms()
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
+        let now = now_unix_ms().map_err(|e| super::common::policy_clock_result(&e))?;
         let opt_in_present = !change.removes() && self.verified_clawback_opt_in(code, issuer, now);
         match clawback_gate(change, flags, opt_in_present) {
             GateDecision::Proceed => Ok(()),
@@ -437,60 +392,6 @@ impl WalletServer {
             )
             .into()),
         }
-    }
-
-    /// Persists a [`PendingApproval`] entry for a trustline change.
-    ///
-    /// Opens (or creates) the profile-scoped approval store, constructs an
-    /// unattested entry through [`Self::trustline_pending_entry`], inserts it,
-    /// and returns the entry for nonce/expiry extraction by the caller.
-    ///
-    /// # Errors
-    ///
-    /// Returns a string error on any I/O, store-lock, clock, or trustline-field
-    /// validation failure from [`PendingApproval::new_trustline_pending`].
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn persist_trustline_pending_approval(
-        &self,
-        envelope_xdr: &str,
-        from_account: &str,
-        summary_asset_code: &str,
-        summary_asset_issuer: &str,
-        summary_limit_stroops: Option<i64>,
-        summary_simulated_total_stroops: u32,
-        summary_simulated_seq_num: i64,
-        profile_name: &str,
-        request: &stellar_agent_core::policy::ApprovalRequest,
-        intent: Option<&stellar_agent_core::approval::ClassicIntent>,
-    ) -> Result<PendingApproval, String> {
-        let approvals_dir = self
-            .resolve_approval_dir()
-            .map_err(|e| format!("approval dir resolution failed: {e}"))?;
-        std::fs::create_dir_all(&approvals_dir)
-            .map_err(|e| format!("approval dir create_all failed: {e}"))?;
-        let store_path = approvals_dir.join(format!("{profile_name}.toml"));
-        let mut store = open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
-            .map_err(|e| format!("approval store open failed: {e}"))?;
-
-        let entry = Self::trustline_pending_entry(
-            envelope_xdr,
-            from_account,
-            summary_asset_code,
-            summary_asset_issuer,
-            summary_limit_stroops,
-            summary_simulated_total_stroops,
-            summary_simulated_seq_num,
-            request,
-            intent,
-        )?;
-
-        let now_ms = now_unix_ms()
-            .map_err(|e| format!("approval store insert: current time unavailable: {e}"))?;
-        store
-            .insert(entry.clone(), now_ms)
-            .map_err(|e| format!("approval store insert failed: {e}"))?;
-
-        Ok(entry)
     }
 }
 
@@ -524,19 +425,14 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_trustline",
-        description = "Build a ChangeTrust transaction envelope and mint a single-use nonce \
-                       (simulate step). Resolves the denomination, fetches live issuer flags, \
-                       checks clawback consent and available XLM for the fee, and returns \
-                       {envelope_xdr, nonce, expires_at_unix_ms, preview}. \
-                       The result carries operational {latest_ledger, close_time_unix, \
-                       close_lag_seconds}, the endpoint ledger the readiness check observed. \
-                       The approval response includes profile and chain_id. \
-                       A matching balance_floor rule adds an endpoint readiness \
-                       check and an operating account read. \
-                       For an envelope commit, pass the envelope, expiry and nonce to stellar_trustline_commit. \
-                       USDT is refused, except that limit_stroops \"0\" removes a held line \
-                       named as CODE:ISSUER, also of an asset the wallet refuses to open. \
-                       destructive_hint=false; read_only_hint=false.",
+        description = concat!(
+            "Prepare a trustline, which the wallet's account needs before it can hold an issued \
+            asset; or change its limit, or remove it. Nothing is signed or sent. Commit with \
+            stellar_trustline_commit. The wallet opens no trustline for USDT. \
+            trustline.clawback_opt_in_required means that the issuer can take the asset back: give \
+            the owner the message, and prepare again once they have agreed. ",
+            help::prepared!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_trustline(
@@ -549,8 +445,8 @@ impl WalletServer {
         if let Err(result) = self.payment_admission(CheckedConsumer::McpTrustline) {
             return Ok(result);
         }
-        // ── Parse limit_stroops (0..=i64::MAX; see the field rustdoc for the
-        // client-side lower-bound tightening) ─────────────────────────────
+        // ── Parse limit_stroops (0..=i64::MAX; see the comment on the field
+        // for the lower bound) ─────────────────────────────
         let limit_stroops = crate::tools::amount_wire::parse_stroops_i64_opt_field(
             "limit_stroops",
             args.limit_stroops.as_deref(),
@@ -672,12 +568,7 @@ impl WalletServer {
         .await?
         {
             Ok(n) => n,
-            Err(err) => {
-                return Ok(crate::tools::common::business_error_result(
-                    "nonce.mint_failed",
-                    err.to_string(),
-                ));
-            }
+            Err(err) => return Ok(nonce_mint_error_result(&err, None)),
         };
 
         let nonce_b64 = nonce.to_base64();
@@ -711,7 +602,6 @@ impl WalletServer {
                         total_fee_stroops,
                         source_sequence.saturating_add(1),
                         &approval.request,
-                        None,
                     ),
                 ) {
                     Ok(entry) => {
@@ -798,27 +688,10 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_trustline_commit",
-        description = "Sign and submit a ChangeTrust transaction (commit step). \
-                       On a protected profile, ok:true and ledger describe the primary endpoint observation; \
-                       the receipt stays unresolved until checked stellar_transaction_status recovery. \
-                       An unresolved source and sequence refuses before signing with \
-                       submission.tx_already_submitted and the blocking transaction hash. \
-                       Takes the nonce, expires_at_unix_ms, and envelope_xdr returned \
-                       by stellar_trustline. A protected commit of an intent stored under \
-                       business_id needs none of the three and rebuilds the envelope from \
-                       that intent at the prepared fee. After compaction, supply the envelope \
-                       to compare terms or query stellar_transaction_status. Every \
-                       other commit requires them and verifies the nonce. Also pass \
-                       approval_nonce when the simulate step returned an approval block. Pass business_id on a protected profile. Checks \
-                       the envelope and issuer consent under current policy, \
-                       obtains the cross-check witness, signs via keyring, and submits. \
-                       A matching balance_floor rule adds an endpoint readiness \
-                       check and an operating account read. \
-                       Returns {tx_hash, ledger, cross_check}. \
-                       On submission.tx_timeout the outcome is unknown: pass \
-                       error.details.tx_hash to stellar_transaction_status, and never \
-                       resubmit. \
-                       destructive_hint=true; read_only_hint=false.",
+        description = concat!(
+            "Sign and send the trustline change that stellar_trustline prepared. ",
+            help::commit!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn stellar_trustline_commit(
@@ -1260,16 +1133,9 @@ pub(crate) mod tests {
             support::signature(expected(), &protected).await;
             drop(clock);
             let _failure = stellar_agent_network::clock::set_clock_error_for_test();
-            let error = preparation
-                .assemble(91, 137, None, None)
-                .map_err(protocol)
-                .unwrap_err();
-            assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
-            assert!(
-                error.message.starts_with("envelope_build_error:"),
-                "{error:?}"
-            );
-            assert!(error.message.contains("clock"), "{error:?}");
+            let error = ToolError::from(preparation.assemble(91, 137, None, None).unwrap_err());
+            assert!(matches!(error, ToolError::Business(_)), "{error:?}");
+            assert_eq!(error.code(), "wallet.clock_error");
         }
 
         #[test]
@@ -1399,6 +1265,21 @@ pub(crate) mod tests {
             ),
         )?;
         assert!(!server.verified_clawback_opt_in("USDC", issuer, now));
+        let _clock = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(|| {
+                Err(
+                    stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                        detail: "clock unavailable".into(),
+                        source: None,
+                    },
+                )
+            }),
+        ));
+        let refused = server.commit_clawback_gate("USDC", issuer, None, None);
+        assert_eq!(
+            refused.err().map(|e| e.code()).as_deref(),
+            Some("wallet.clock_error")
+        );
         Ok(())
     }
 
@@ -1412,7 +1293,7 @@ pub(crate) mod tests {
         reason = "test fixtures and assertions"
     )]
     async fn clawback_refuse_with_warning_uses_approval_dir_override() {
-        use crate::tools::common::tests::repeated_opt_in_request;
+        use crate::tools::common::tests::{after_each_clock_failure, repeated_opt_in_request};
         use crate::tools::x402_create_payment::approval_tests::value;
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         use stellar_agent_core::approval::{
@@ -1533,7 +1414,7 @@ pub(crate) mod tests {
         .unwrap();
 
         let call = async || server.call_stellar_trustline(args.clone()).await.unwrap();
-        let (first, second) = (call().await, call().await);
+        let (first, second) = (after_each_clock_failure(&call).await, call().await);
         let name = server.profile_name_for_approval();
         let override_store_path = override_dir.join(format!("{name}.toml"));
         assert!(

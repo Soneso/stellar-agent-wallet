@@ -1667,6 +1667,48 @@ fn stored_record(run: &ClassicRun) -> Value {
         .unwrap()
 }
 
+/// Decides the first attempt of `run` as not included: the mainnet clock moves
+/// past the attempt's deadline, both endpoints answer its transaction as not
+/// found, and the recovery pass at the dispatch of another preparation of
+/// `tool` commits and projects the decision. Afterwards both endpoints answer
+/// as before. The clock stands while the returned guard lives.
+async fn decide_non_inclusion(
+    run: &ClassicRun,
+    tool: Tool,
+    context: &str,
+) -> stellar_agent_network::clock::TestClockGuard {
+    use std::sync::atomic::Ordering;
+    let max_time = stored_record(run)["attempts"][0]["exposure"]["identity"]["classic"]["max_time"]
+        .as_u64()
+        .unwrap();
+
+    let due_secs = max_time + 7;
+    let system_secs = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
+    let clock = stellar_agent_network::clock::set_now_ms_for_test(due_secs * 1_000);
+    for control in [&run.control, &run.oracle_control] {
+        control
+            .health_lead_secs
+            .store(due_secs - system_secs, Ordering::SeqCst);
+        control.transaction_unknown.store(true, Ordering::SeqCst);
+        control.ledger_history.store(true, Ordering::SeqCst);
+    }
+    let other = tool
+        .prepare(&run.f.server, &tool.prepare_args(&run.f))
+        .await;
+    let other = super::common::tests::mainnet::wire(&other);
+    assert_eq!(other["ok"], true, "{context}: {other}");
+    let decided = stored_record(run);
+    assert_eq!(decided["state"], "not_included", "{context}: {decided}");
+    let decision = &decided["attempts"][0]["decision"];
+    assert_eq!(decision["projected"], true, "{context}: {decision}");
+    assert!(decision["evidence_digest"].is_string(), "{context}");
+    for control in [&run.control, &run.oracle_control] {
+        control.transaction_unknown.store(false, Ordering::SeqCst);
+        control.ledger_history.store(false, Ordering::SeqCst);
+    }
+    clock
+}
+
 /// A same-nonce successor. A canonical commit whose transaction both
 /// endpoints answer as not found stays of unknown outcome. Once the moved
 /// mainnet clock passes its deadline, the server's own recovery pass, run
@@ -1680,7 +1722,6 @@ fn stored_record(run: &ClassicRun) -> Value {
 #[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_same_nonce_successor_admits_after_a_checked_non_inclusion() {
-    use std::sync::atomic::Ordering;
     for tool in Tool::ALL {
         for required in [true, false] {
             let context = format!("{tool:?} approval required {required}");
@@ -1699,34 +1740,7 @@ async fn a_same_nonce_successor_admits_after_a_checked_non_inclusion() {
                 stored["state"], "sent_outcome_unknown",
                 "{context}: {stored}"
             );
-            let max_time = stored["attempts"][0]["exposure"]["identity"]["classic"]["max_time"]
-                .as_u64()
-                .unwrap();
-
-            let due_secs = max_time + 7;
-            let system_secs = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
-            let _clock = stellar_agent_network::clock::set_now_ms_for_test(due_secs * 1_000);
-            for control in [&run.control, &run.oracle_control] {
-                control
-                    .health_lead_secs
-                    .store(due_secs - system_secs, Ordering::SeqCst);
-                control.transaction_unknown.store(true, Ordering::SeqCst);
-                control.ledger_history.store(true, Ordering::SeqCst);
-            }
-            let other = tool
-                .prepare(&run.f.server, &tool.prepare_args(&run.f))
-                .await;
-            let other = super::common::tests::mainnet::wire(&other);
-            assert_eq!(other["ok"], true, "{context}: {other}");
-            let decided = stored_record(&run);
-            assert_eq!(decided["state"], "not_included", "{context}: {decided}");
-            let decision = &decided["attempts"][0]["decision"];
-            assert_eq!(decision["projected"], true, "{context}: {decision}");
-            assert!(decision["evidence_digest"].is_string(), "{context}");
-            for control in [&run.control, &run.oracle_control] {
-                control.transaction_unknown.store(false, Ordering::SeqCst);
-                control.ledger_history.store(false, Ordering::SeqCst);
-            }
+            let _clock = decide_non_inclusion(&run, tool, &context).await;
 
             // The raw answer, so a refusal of any form fails this assertion
             // with its text.
@@ -1754,6 +1768,61 @@ async fn a_same_nonce_successor_admits_after_a_checked_non_inclusion() {
             }
             assert_eq!(view(&run).attempts, 2, "{context}");
         }
+    }
+}
+
+/// A receipt mark that fails after the consumption ends the attempt with an
+/// unknown outcome and nothing is sent. The approval of an envelope record is
+/// then spent on that transaction. A canonical record keeps its approval, and
+/// after a checked non-inclusion its retry sends under the same approval nonce.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn a_failed_receipt_mark_spends_the_approval_nonce_unless_a_canonical_retry_needs_it() {
+    use super::common::tests::mainnet::{is_consumed, stored_approval};
+    let tool = Tool::Pay;
+    for canonical in [false, true] {
+        let context = format!("canonical {canonical}");
+        let _wall = frozen_wallet_clock(stellar_agent_core::timefmt::now_unix_ms().unwrap());
+        let mut run = ClassicRun::new(tool).await;
+        if !canonical {
+            run = run.envelope_route();
+        }
+        let args = if canonical {
+            nonce_free(&run)
+        } else {
+            run.args.clone()
+        };
+        let failed_mark = stellar_agent_test_support::AtomicBoolGuard::set(
+            &stellar_agent_network::submission_record::FAIL_MARK_SUBMITTED,
+        );
+        let failed = run.commit_with(args.clone()).await;
+        drop(failed_mark);
+        assert_eq!(
+            failed["error"]["code"], "submission.record_unavailable",
+            "{context}: {failed}"
+        );
+        assert_eq!(run.control.count("sendTransaction"), 0, "{context}");
+        assert_eq!(
+            stored_record(&run)["state"],
+            "sent_outcome_unknown",
+            "{context}"
+        );
+        assert_eq!(
+            is_consumed(&stored_approval(&run.f, &run.entry.approval_nonce).unwrap()),
+            !canonical,
+            "{context}"
+        );
+        if !canonical {
+            continue;
+        }
+
+        let _clock = decide_non_inclusion(&run, tool, &context).await;
+        let retried = run.commit_with(args).await;
+        assert_eq!(retried["ok"], true, "{context}: {retried}");
+        assert_eq!(run.control.count("sendTransaction"), 1, "{context}");
+        assert_eq!(view(&run).attempts, 2, "{context}");
     }
 }
 
@@ -3377,7 +3446,7 @@ async fn mcp_canonical_rebuild_ready_last_observation_unready_counterexample() {
 async fn mcp_classic_late_readiness_failure_blocks_signing() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
+    use stellar_agent_test_support::timing::{ClockHold, Probe, drive_call, wait_until};
     let _hold = ClockHold::new();
 
     // 1. Both envelope and canonical commit routes fail final pre-sign readiness.
@@ -3525,7 +3594,9 @@ async fn mcp_classic_late_readiness_failure_blocks_signing() {
     // isolating the oracle bound from unrelated debug-build commit overhead.
     // Both instants are read on the held Tokio clock of this runtime, which
     // the driver moves in 10 ms steps only once the stalled read has arrived
-    // and the commit waits, so the span is the time the bound let pass.
+    // and the commit waits, so the span is the time the bound let pass. The
+    // seed read runs on a blocking thread while the clock still moves, so its
+    // instant is the last wake of the commit before it.
     let runtime = tokio::runtime::Handle::current();
     for (ttl_secs, max_oracle_ms) in [(60_u64, 3_500_u128), (2_u64, 1_800_u128)] {
         let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
@@ -3552,7 +3623,9 @@ async fn mcp_classic_late_readiness_failure_blocks_signing() {
         let seed_hook = Arc::clone(&seed_zero_at_oracle);
         let started_hook = Arc::clone(&oracle_started);
         let finished_hook = Arc::clone(&oracle_finished);
-        let (started_runtime, finished_runtime) = (runtime.clone(), runtime.clone());
+        let commit_probe = Arc::new(std::sync::Mutex::new(None::<Probe>));
+        let (probe_hook, probe_slot) = (Arc::clone(&commit_probe), commit_probe);
+        let started_runtime = runtime.clone();
         let state_path = run.f.server.window_store.path().to_path_buf();
         let seed_reads = Arc::clone(&run.f.seed_reads);
         run.oracle_control
@@ -3576,12 +3649,15 @@ async fn mcp_classic_late_readiness_failure_blocks_signing() {
             }
         });
         super::common::tests::mainnet::observe(&run.f.on_seed_read, move || {
-            let _runtime = finished_runtime.enter();
-            *finished_hook.lock().unwrap() = Some(tokio::time::Instant::now());
+            let probe = probe_hook.lock().unwrap();
+            let woken = probe.as_ref().and_then(|probe| probe.wakes().pop());
+            let mut finished = finished_hook.lock().unwrap();
+            *finished = finished.or(woken);
         });
 
         let (arrived_at, signed_at) = (Arc::clone(&oracle_started), Arc::clone(&oracle_finished));
         let result = drive_call(run.commit_with(nonce_free(&run)), |probe| async move {
+            *probe_slot.lock().unwrap() = Some(probe.clone());
             let signed = || signed_at.lock().unwrap().is_some();
             wait_until("the stalled oracle read arrives", || {
                 arrived_at.lock().unwrap().is_some()

@@ -2430,7 +2430,8 @@ async fn classic_public_attempt_send_by_matrix() {
 
 /// Rule 7 CLI matrix: a failing wall clock during readiness surfaces
 /// `wallet.clock_error` across all four CLI value verbs before account reads,
-/// signing, or sending.
+/// signing, or sending. A clock that fails only after readiness, at the first
+/// account read, surfaces the same code before signing or sending.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(clock)]
 #[serial_test::serial]
@@ -2443,13 +2444,21 @@ async fn public_readiness_clock_failure_matrix() {
         "cli-clk-fail-crt",
         "cli-clk-fail-trs",
     ];
-    for (verb_idx, verb) in Verb::ALL.into_iter().enumerate() {
-        let name = CLOCK_NAMES[verb_idx];
+    for (verb, trigger, name) in
+        ["getLedgers", "getLedgerEntries"]
+            .into_iter()
+            .flat_map(|trigger| {
+                Verb::ALL
+                    .into_iter()
+                    .zip(CLOCK_NAMES)
+                    .map(move |(verb, name)| (verb, trigger, name))
+            })
+    {
         let fail_clock = Arc::new(AtomicBool::new(false));
-        let arm_on_ledgers = Arc::clone(&fail_clock);
+        let arm = Arc::clone(&fail_clock);
         let primary_rpc = verb.ledger().with_script(move |method, _, _| {
-            if method == "getLedgers" {
-                arm_on_ledgers.store(true, Ordering::SeqCst);
+            if method == trigger {
+                arm.store(true, Ordering::SeqCst);
             }
             None
         });
@@ -2482,11 +2491,15 @@ async fn public_readiness_clock_failure_matrix() {
         let run = verb
             .run(&fixture, Some(&fresh_business_id()), Intent::Default, false)
             .await;
-        assert_eq!(run.code, 1, "{verb:?} clock failure: {}", run.envelope);
+        assert_eq!(
+            run.code, 1,
+            "{verb:?} {trigger} clock failure: {}",
+            run.envelope
+        );
         assert_eq!(
             run.error_code(),
             "wallet.clock_error",
-            "{verb:?} clock failure: {}",
+            "{verb:?} {trigger} clock failure: {}",
             run.envelope
         );
         let methods = fixture.primary_methods().await;
@@ -2494,10 +2507,12 @@ async fn public_readiness_clock_failure_matrix() {
             methods.iter().any(|m| m == "getHealth") && methods.iter().any(|m| m == "getLedgers"),
             "{verb:?} clock failure must occur inside readiness: {methods:?}"
         );
-        assert!(
-            !methods.iter().any(|m| m == "getLedgerEntries"),
-            "{verb:?} clock failure: zero account reads: {methods:?}"
-        );
+        if trigger == "getLedgers" {
+            assert!(
+                !methods.iter().any(|m| m == "getLedgerEntries"),
+                "{verb:?} clock failure: zero account reads: {methods:?}"
+            );
+        }
         assert_eq!(
             crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
             before_signers

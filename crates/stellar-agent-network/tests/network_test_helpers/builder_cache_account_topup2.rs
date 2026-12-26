@@ -995,6 +995,7 @@ async fn list_cached_hmac_mismatch_file_is_silently_skipped() {
     let resolver = StellarTomlResolver::new(
         &profile,
         stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key(&profile),
+        stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name(&profile),
         dir.path(),
         Duration::from_secs(3600),
     )
@@ -1047,6 +1048,7 @@ async fn list_cached_too_short_cache_file_is_silently_skipped() {
     let resolver = StellarTomlResolver::new(
         &profile,
         stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key(&profile),
+        stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name(&profile),
         dir.path(),
         Duration::from_secs(3600),
     )
@@ -1084,6 +1086,7 @@ async fn list_cached_no_keyring_key_returns_empty_list() {
     let resolver = StellarTomlResolver::new(
         &profile,
         stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key(&profile),
+        stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name(&profile),
         dir.path(),
         Duration::from_secs(3600),
     )

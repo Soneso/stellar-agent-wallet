@@ -51,6 +51,37 @@ test("inbox requests say approve within", () => {
   assert.equal(row.expiry, "approve within");
 });
 
+test("a settled row says how it settled, never approve within", () => {
+  const open = { expires_at_unix_ms: Date.now() + 600_000 };
+  for (const [view, word] of [
+    [{ ...open, expired: true, summary: { kind: "payment" } }, "expired"],
+    [{ expires_at_unix_ms: Date.now() - 1, summary: { kind: "payment" } }, "expired"],
+    [{ ...open, attested: true, summary: { kind: "payment" } }, "approved"],
+    [{ ...open, summary: { kind: "rejected" } }, "rejected"],
+    [{ ...open, summary: { kind: "consumed" } }, "spent"],
+    [{ ...open, expired: true, attested: true, summary: { kind: "payment" } }, "expired"],
+    [{ ...open, expired: true, summary: { kind: "rejected" } }, "expired"],
+    [{ ...open, expired: true, summary: { kind: "consumed" } }, "expired"],
+  ]) {
+    assert.equal(renderedRow(view).expiry, word);
+  }
+});
+
+test("a spent row names its kind, its outcome and its reference", () => {
+  const row = renderedRow({ summary: {
+    kind: "consumed", original_kind_name: "PaymentSimulated", outcome: "confirmed", tx_hash_redacted: "abcd" } });
+  assert.equal(row.kind, "SPENT");
+  assert.equal(row.headline, "Spent PaymentSimulated");
+  assert.equal(row.meta, "outcome confirmed · reference abcd");
+});
+
+test("the subtitle says that expired entries are not shown only when they are not", () => {
+  const waiting = "1 request is waiting for your decision.";
+  assert.equal(renderers.subtitleText(1, 0, false), waiting);
+  assert.equal(renderers.subtitleText(1, 2, false), waiting + " 2 expired and not shown.");
+  assert.equal(renderers.subtitleText(1, 2, true), waiting + " 2 expired.");
+});
+
 for (const [limit, rendered] of [
   [null, "unlimited"],
   ["0", "0 stroops (remove)"],
@@ -73,7 +104,7 @@ for (const [limit, rendered] of [
 }
 
 test("an inconsistent entry reads as one that cannot be approved", () => {
-  const view = { kind_name: "PaymentSimulated", summary: {
+  const view = { kind_name: "PaymentSimulated", expires_at_unix_ms: Date.now() + 600_000, summary: {
     kind: "inconsistent", original_kind_name: "PaymentSimulated",
     reason: "the stored digest is not the digest of the stored envelope",
   }};
@@ -81,6 +112,7 @@ test("an inconsistent entry reads as one that cannot be approved", () => {
   assert.equal(row.kind, "INCONSISTENT");
   assert.equal(row.headline, "Inconsistent PaymentSimulated");
   assert.equal(row.meta, "cannot be approved");
+  assert.equal(row.expiry, undefined, "no deadline to approve by");
 });
 
 function renderedRow(view) {
@@ -91,7 +123,7 @@ function renderedRow(view) {
     return { textContent: text, children: [] };
   }, getElementById() { return null; } };
   const container = element();
-  renderers.renderInbox(container, [view]);
+  renderers.renderRows(container, [view]);
   const row = container.children[0];
   const main = row.children[1];
   return { kind: row.children[0].textContent, headline: main.children[0].textContent,
@@ -176,7 +208,7 @@ function renderedMain(view) {
     return { textContent: text, children: [] };
   }, getElementById() { return null; } };
   const container = element();
-  renderers.renderInbox(container, [view]);
+  renderers.renderRows(container, [view]);
   return container.children[0].children[1].children.slice(1)
     .map((child) => ({ text: child.textContent, classes: child.className.split(" ") }));
 }
@@ -474,12 +506,198 @@ for (const action of ["approve", "reject"]) {
   });
 }
 
+const LIST_NOTICE = "The list cannot be read right now. This page tries again.";
+const WAITING = { approval_nonce: "W", expires_at_unix_ms: 2_000_000, summary: { kind: "payment" } };
+const REJECTED = { approval_nonce: "R", expires_at_unix_ms: 2_000_000, summary: { kind: "rejected" } };
+
+// The inbox page of one server. An `unavailable` island comes with the hidden
+// empty state and the notice in the status line that the server renders.
+// `answers` holds the reply of each poll in turn.
+function inboxPage(script, island, answers = []) {
+  const page = browser({
+    islands: { "pending-data": { pending: [], settled: [], ...island } },
+    attributes: { status: { "data-unavailable": LIST_NOTICE } },
+    elements: ["inbox", "settled", "empty-state"],
+    title: "treasury approvals",
+    reply: () => answers.shift()(),
+    globals: { console: { error() {} } },
+  });
+  for (const id of ["inbox", "settled"]) {
+    // As in a browser, assigning the text removes the children.
+    Object.defineProperty(page.byId[id], "textContent", { set() { this.children.length = 0; } });
+  }
+  page.byId.status.textContent = island.unavailable ? LIST_NOTICE : "";
+  page.byId["empty-state"].hidden = island.unavailable === true;
+  page.run("./app_shared.js");
+  page.run(script);
+  return page;
+}
+
+// Runs one poll and waits until its reply is handled.
+async function poll(page) {
+  page.intervals[0].callback();
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+const rows = (page, id) => page.byId[id].children.filter(({ name }) => name === "a").map(({ href }) => href);
+
+for (const [server, script, url] of [
+  ["loopback", "./app.js", "/pending.json?include_expired=0"],
+  ["remote", "../../../stellar-agent-approval-remote/src/web/app.js", "/pending.json"],
+]) {
+  test(`the ${server} inbox counts in its title and keeps the name of the wallet`, async () => {
+    const page = inboxPage(script, { pending: [WAITING, WAITING] }, [
+      () => jsonReply(200, { pending: [WAITING], settled: [] }),
+      () => jsonReply(200, { pending: [], settled: [] }),
+    ]);
+    assert.equal(page.document.title, "(2) treasury approvals");
+    await poll(page);
+    assert.equal(page.document.title, "(1) treasury approvals");
+    await poll(page);
+    assert.equal(page.document.title, "treasury approvals");
+    assert.deepEqual(page.fetches.map((request) => request.url), [url, url]);
+  });
+
+  test(`the ${server} inbox lists settled entries below their heading and the empty state`, async () => {
+    const page = inboxPage(script, { settled: [REJECTED] }, [() => jsonReply(200, { pending: [WAITING], settled: [] })]);
+    assert.equal(page.byId["empty-state"].hidden, false);
+    assert.deepEqual(rows(page, "inbox"), []);
+    assert.deepEqual(rows(page, "settled"), ["/approval/R"]);
+    assert.equal(page.byId.settled.children[0].name, "h2");
+    assert.equal(page.byId.settled.children[0].textContent, "Settled or expired");
+    await poll(page);
+    assert.equal(page.byId["empty-state"].hidden, true);
+    assert.deepEqual(rows(page, "inbox"), ["/approval/W"]);
+    assert.deepEqual(page.byId.settled.children, []);
+  });
+
+  test(`the ${server} inbox never shows an unreadable list as empty`, async () => {
+    const page = inboxPage(script, { unavailable: true }, [
+      () => jsonReply(503, {}),
+      () => jsonReply(200, { pending: [], settled: [] }),
+    ]);
+    for (const step of [() => {}, poll]) {
+      await step(page);
+      assert.equal(page.byId["empty-state"].hidden, true);
+      assert.equal(page.byId.status.textContent, LIST_NOTICE);
+    }
+    await poll(page);
+    assert.equal(page.byId["empty-state"].hidden, false);
+    assert.equal(page.byId.status.textContent, "No requests are waiting for your decision.");
+  });
+
+  test(`the ${server} inbox keeps its rows through failed polls and stops at the end of the session`, async () => {
+    let answerLate;
+    let readLate;
+    const page = inboxPage(script, { pending: [WAITING], settled: [REJECTED] }, [
+      () => jsonReply(503, {}),
+      () => Promise.reject(new TypeError("Failed to fetch")),
+      () => new Promise((resolve) => { answerLate = resolve; }),
+      () => Promise.resolve({ status: 200, json: () => new Promise((resolve) => { readLate = resolve; }) }),
+      () => jsonReply(404, {}),
+    ]);
+    const kept = () => {
+      assert.deepEqual(rows(page, "inbox"), ["/approval/W"]);
+      assert.deepEqual(rows(page, "settled"), ["/approval/R"]);
+      assert.equal(page.byId["empty-state"].hidden, true);
+    };
+    for (let failure = 0; failure < 2; failure++) {
+      page.byId.status.textContent = "";
+      await poll(page);
+      assert.equal(page.byId.status.textContent, LIST_NOTICE);
+      assert.deepEqual(page.cleared, []);
+      kept();
+    }
+    for (let request = 0; request < 3; request++) {
+      await poll(page);
+    }
+    const ended = "This session has ended. Open the approvals again.";
+    assert.equal(page.byId.status.textContent, ended);
+    assert.deepEqual(page.cleared, [1]);
+    answerLate(await jsonReply(503, {}));
+    readLate({ pending: [], settled: [] });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(page.byId.status.textContent, ended, "a late reply changes nothing");
+    kept();
+  });
+
+  const listed = () => jsonReply(200, { pending: [WAITING], settled: [] });
+  const oneWaits = "1 request is waiting for your decision.";
+  const nothing = { pending: [], settled: [] };
+  for (const [late, answerOld, newer, answerNew, text] of [
+    ["empty list", ({ answer }) => answer(jsonReply(200, nothing)), "a list", listed, oneWaits],
+    ["empty list", ({ answer }) => answer(jsonReply(200, nothing)), "a 503", () => jsonReply(503, {}), LIST_NOTICE],
+    ["404", ({ answer }) => answer(jsonReply(404, {})), "a list", listed, oneWaits],
+    ["failure", ({ fail }) => fail(new TypeError("Failed to fetch")), "a list", listed, oneWaits],
+  ]) {
+    test(`the ${server} inbox drops the ${late} of an older poll after ${newer}`, async () => {
+      let old;
+      const page = inboxPage(script, { pending: [WAITING] }, [
+        () => new Promise((answer, fail) => { old = { answer, fail }; }),
+        answerNew,
+      ]);
+      await poll(page);
+      await poll(page);
+      answerOld(old);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(rows(page, "inbox"), ["/approval/W"]);
+      assert.equal(page.byId["empty-state"].hidden, true);
+      assert.equal(page.document.title, "(1) treasury approvals");
+      assert.equal(page.byId.status.textContent, text);
+      assert.deepEqual(page.cleared, [], "the inbox stays live");
+    });
+  }
+
+  test(`the ${server} inbox drops a list whose body arrives after a newer answer`, async () => {
+    let readOld;
+    const page = inboxPage(script, {}, [
+      () => Promise.resolve({ status: 200, json: () => new Promise((resolve) => { readOld = resolve; }) }),
+      listed,
+    ]);
+    await poll(page);
+    await poll(page);
+    readOld(nothing);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(rows(page, "inbox"), ["/approval/W"]);
+    assert.equal(page.byId.status.textContent, oneWaits);
+  });
+
+  test(`the ${server} inbox shows each list although the next poll is always sent before it arrives`, async () => {
+    const open = [];
+    const page = inboxPage(script, {}, Array(4).fill(() => new Promise((answer) => { open.push(answer); })));
+    await poll(page);
+    for (const count of [1, 2, 3]) {
+      await poll(page);
+      open.shift()(jsonReply(200, { pending: Array(count).fill(WAITING), settled: [] }));
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(rows(page, "inbox").length, count);
+      assert.equal(page.document.title, `(${count}) treasury approvals`);
+    }
+  });
+
+  test(`the ${server} inbox stays ended when a newer poll brings a list after the 404`, async () => {
+    const open = [];
+    const page = inboxPage(script, {}, Array(2).fill(() => new Promise((answer) => { open.push(answer); })));
+    await poll(page);
+    await poll(page);
+    for (const answer of [jsonReply(404, {}), listed()]) {
+      open.shift()(answer);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(page.byId.status.textContent, "This session has ended. Open the approvals again.");
+      assert.deepEqual(rows(page, "inbox"), []);
+      assert.deepEqual(page.cleared, [1]);
+    }
+  });
+}
+
 test("background polling never sends activity; trusted interaction does, once a minute", () => {
   const page = browser({
     islands: {
-      "pending-data": { pending: [], expired_count: 0, include_expired: false, activity_csrf: "d".repeat(64) },
+      "pending-data": {
+        pending: [], settled: [], expired_count: 0, include_expired: false, activity_csrf: "d".repeat(64),
+      },
     },
-    elements: ["inbox", "status", "empty-state"],
+    elements: ["inbox", "settled", "status", "empty-state"],
     storage: { [INBOX_PROOF_KEY]: PROOF },
   });
   page.run("./app_shared.js");
@@ -513,22 +731,23 @@ test("background polling never sends activity; trusted interaction does, once a 
   assert.equal(page.fetches.length, 602);
 });
 
-for (const [includeExpired, rows, status] of [
-  [false, 1, "1 request is waiting for your decision. 2 expired and not shown."],
-  [true, 3, "1 request is waiting for your decision. 2 expired."],
+for (const [includeExpired, settledRows, status] of [
+  [false, [], "1 request is waiting for your decision. 2 expired and not shown."],
+  [true, ["/approval/N", "/approval/N"], "1 request is waiting for your decision. 2 expired."],
 ]) {
   test(`the inbox counts no expired request as waiting; expired ones listed: ${includeExpired}`, () => {
     const view = (expired) => ({ approval_nonce: "N", expired, expires_at_unix_ms: 2_000_000, summary: { kind: "payment" } });
     const page = browser({
       islands: { "pending-data": {
-        pending: includeExpired ? [view(false), view(true), view(true)] : [view(false)],
+        pending: [view(false)], settled: includeExpired ? [view(true), view(true)] : [],
         expired_count: 2, include_expired: includeExpired,
       } },
-      elements: ["inbox", "status", "empty-state"],
+      elements: ["inbox", "settled", "status", "empty-state"],
     });
     page.run("./app_shared.js");
     page.run("./app.js");
-    assert.equal(page.byId.inbox.children.length, rows);
+    assert.deepEqual(rows(page, "inbox"), ["/approval/N"]);
+    assert.deepEqual(rows(page, "settled"), settledRows);
     assert.equal(page.byId.status.textContent, status);
     assert.match(page.document.title, /^\(1\) /);
     page.intervals[0].callback();

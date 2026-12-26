@@ -8,6 +8,7 @@ use rmcp::{
 };
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -29,12 +30,7 @@ use crate::server::WalletServer;
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 struct Sep43GetNetworkArgs {
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
-    ///
-    /// Optional per SEP-43 `getNetwork` chain-agnostic semantics
-    /// (`sep-0043.md:101-104`).  When `None`, the active profile's chain is
-    /// used.  When `Some`, must match the chain configured in the active
-    /// profile.
+    #[doc = help::optional_chain_id!()]
     #[serde(default)]
     chain_id: Option<String>,
 }
@@ -80,9 +76,8 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep43_get_network",
-        description = "Returns the active network name and passphrase (SEP-43 getNetwork). \
-                       Returns { network: string, networkPassphrase: string }. \
-                       read_only_hint=true; destructive_hint=false.",
+        description = "Get the network that the wallet's profile uses, by name and passphrase. It \
+            tells which chain_id the other tools need: `stellar:testnet` or `stellar:mainnet`.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_sep43_get_network(

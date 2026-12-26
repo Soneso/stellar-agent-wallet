@@ -625,12 +625,16 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
         })
     }
 
+    /// Returns the context and the tool whose policy rule the operator approved.
     fn intent(
         context: &'a CheckedWriteContext<C>,
         consumer: CheckedConsumer,
         authenticated: Option<&MessageUseReceipt<C>>,
-    ) -> Result<Self, CheckedAuthorizationError> {
+    ) -> Result<(Self, &'static str), CheckedAuthorizationError> {
         use CheckedConsumer::{X402Authenticated, X402Create};
+        let tool = x402_consumer_tool(consumer).ok_or(CheckedAuthorizationError::Refused(
+            CheckedPrecondition::ConsumerMismatch,
+        ))?;
         match (consumer, authenticated) {
             (X402Create, None) | (X402Authenticated, Some(_)) => {}
             (X402Authenticated, None) => {
@@ -644,11 +648,14 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
                 ));
             }
         }
-        Ok(Self {
-            context,
-            consumer,
-            source: (),
-        })
+        Ok((
+            Self {
+                context,
+                consumer,
+                source: (),
+            },
+            tool,
+        ))
     }
 
     fn message(
@@ -1181,8 +1188,11 @@ impl InvalidationStage {
     }
 }
 
-/// Invalidates an open authorization before its signing claim and releases its holds.
-/// A claimed authorization keeps them, and the call refuses with `NotOpen`.
+/// Invalidates an open authorization before its signing claim and releases its
+/// holds and its native reservation. An exposed authorization keeps the
+/// reservation, and one that links a live operation keeps it until that
+/// operation's own step. A claimed authorization keeps both, and the call
+/// refuses with `NotOpen`.
 ///
 /// Logs any refusal once at `warn` with the path, precondition, stage, whether
 /// the record was already settled (`NotOpen`), and the wire code.
@@ -2596,7 +2606,7 @@ mod enabled {
             let body = policy_body(req.context, req.policy, req.enablement)?;
             // An authenticated payment continues its consumed message
             // authorization; a plain payment has none.
-            let identity =
+            let (identity, tool) =
                 OperationContext::intent(req.context, req.intent.consumer, req.authenticated)?;
             let authenticated = req.authenticated;
             // The consumed message names this profile, chain and claim store
@@ -2647,15 +2657,7 @@ mod enabled {
                 asset: Some(asset.clone()),
                 destination: Some(address_string(to)?),
             });
-            // The policy evaluates the rule of the tool the operator approved.
-            let descriptor = descriptor(
-                req.context,
-                if authenticated.is_some() {
-                    "stellar_x402_authenticated_payment"
-                } else {
-                    "stellar_x402_create_payment"
-                },
-            );
+            let descriptor = descriptor(req.context, tool);
             let engine = req.policy.engine();
             let floor = if floor_rule_matches(&engine, &descriptor) {
                 Some(

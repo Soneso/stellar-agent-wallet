@@ -3043,10 +3043,18 @@ async fn mcp_x402_identity_errors_keep_network_codes() {
                 .set_policy_engine_for_test(Arc::new(cap_engine(&profile_name, 100_000_000)));
             take_identity_deadlines_for_test();
             let started = tokio::time::Instant::now();
+            let mut deadlines = Vec::new();
             let result = if matches!(network, NetworkAnswer::ErrorObject) {
                 stellar_agent_test_support::timing::drive_call(
                     call(&fixture, tool),
-                    |probe| async move {
+                    async |probe| {
+                        // The call also parks while a blocking thread reads the
+                        // keyring, so the clock stays until the check starts.
+                        stellar_agent_test_support::timing::wait_until("identity check", || {
+                            deadlines.extend(take_identity_deadlines_for_test());
+                            !deadlines.is_empty() || probe.finished()
+                        })
+                        .await;
                         // Advance past the 1s submit_timeout: retries must still be active under
                         // the 30s readiness cap.
                         while !probe.finished() {
@@ -3066,7 +3074,7 @@ async fn mcp_x402_identity_errors_keep_network_codes() {
                 let _clock = ClockHold::new();
                 call(&fixture, tool).await
             };
-            let deadlines = take_identity_deadlines_for_test();
+            deadlines.extend(take_identity_deadlines_for_test());
             assert_eq!(
                 deadlines,
                 vec![started + Duration::from_secs(30)],

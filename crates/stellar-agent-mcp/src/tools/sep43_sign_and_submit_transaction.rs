@@ -70,6 +70,7 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_network::submit::{redact_tx_hash, submit_transaction_and_wait};
 use stellar_agent_network::{AuditWriterHandle, StellarRpcClient, SubmissionSignerKind};
 
+use super::help;
 use crate::server::WalletServer;
 use crate::tools::common::{
     SuppliedProof, ToolError, mainnet_signing_forbidden_result, policy_clock_result,
@@ -101,32 +102,21 @@ use crate::tools::submission_record::{
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43SignAndSubmitTransactionArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
-    ///
-    /// Validated against the active profile. Mismatch returns JSON-RPC
-    /// `ErrorData` from the `dispatch_gate` preamble.
+    #[doc = help::testnet_chain_id!()]
     pub chain_id: String,
 
-    /// Base64-encoded `TransactionEnvelope` XDR to sign and submit.
+    #[doc = help::transaction_xdr!()]
     pub transaction_xdr: String,
 
-    /// Optional Stellar network passphrase override.
-    ///
-    /// When provided must equal `profile.network_passphrase` exactly.
-    /// Mismatch returns SEP-43 error code -3 before anything is signed
-    /// (`InvalidNetworkPassphrase`).
+    #[doc = help::network_passphrase!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_passphrase: Option<String>,
 
-    /// Optional signer address (G-strkey).
-    ///
-    /// When provided must match the active signer enrolled in the profile.
-    /// Mismatch returns SEP-43 error code -3 before anything is signed
-    /// (`InvalidAddress`).
+    #[doc = help::signer_address!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
 
-    /// The `approval_nonce` of the approval response this call repeats.
+    #[doc = help::repeat_approval_nonce!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_nonce: Option<String>,
 }
@@ -207,16 +197,14 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep43_sign_and_submit_transaction",
-        description = "Sign and submit a TransactionEnvelope XDR (SEP-43 signAndSubmit / \
-                       WC v2 stellar_signAndSubmitXDR). Signs with the active profile signer, \
-                       submits via RPC, polls until confirmed. Standard testnet only. A mainnet \
-                       profile refuses with network.mainnet_write_forbidden and a protected \
-                       testnet profile with profile.protected_writes_unavailable, before the \
-                       policy gate, any key access, and any RPC request. \
-                       Returns { signedTxXdr: string, txHash: string, status: \"success\" | \"pending\" }. \
-                       An approval requirement returns { approval } instead; the repeat \
-                       passes approval_nonce. \
-                       read_only_hint=false; destructive_hint=true.",
+        description = concat!(
+            "Sign a finished transaction that an app supplies, and send it. For a payment of the \
+            owner use stellar_pay. status success: done. status pending is no success: never send \
+            again, ask stellar_transaction_status with txHash. ",
+            help::open_outcome!(),
+            " ",
+            help::approvable_transactions!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn stellar_sep43_sign_and_submit_transaction(

@@ -1,18 +1,19 @@
 //! Static web assets baked into the binary.
 //!
-//! Two wallet-authored, same-origin scripts, loaded in order by every page:
-//! [`APP_SHARED_JS`] at `GET /static/app-shared.js`, then [`APP_JS`] at
-//! `GET /static/app.js`. Vanilla JS, no build step, no external dependency.
-//! A third, [`SESSION_BOOTSTRAP_JS`], runs only on the page the bootstrap
-//! exchange returns, on this server and on the operator-enrollment server.
+//! Two wallet-authored, same-origin scripts, loaded in order by the inbox and
+//! the detail page: [`APP_SHARED_JS`] at `GET /static/app-shared.js`, then
+//! [`APP_JS`] at `GET /static/app.js`. Vanilla JS, no build step, no external
+//! dependency. [`SESSION_BOOTSTRAP_JS`] runs only on the page the bootstrap
+//! exchange returns, on this server and on the operator-enrollment server, and
+//! [`REVOKE_JS`] only on a page with the revocation control.
 //!
 //! The split is a single-source-of-truth boundary, not a size optimization.
 //! [`APP_SHARED_JS`] renders an approval (the row markup, the kind labels, the
-//! amount and timestamp formatting, the decision-result panel), and
-//! `stellar-agent-approval-remote` serves THESE bytes for its own
+//! amount and timestamp formatting, the decision-result panel) and runs the
+//! inbox page. `stellar-agent-approval-remote` serves THESE bytes for its own
 //! `/static/app-shared.js`, so the two approval surfaces cannot show the same
 //! entry differently. [`APP_JS`] holds only what is specific to this loopback
-//! server: its poll query, its CSRF header, its decision endpoints.
+//! server: its poll address, its CSRF header, its decision endpoints.
 
 /// Approval rendering shared by this crate and
 /// `stellar-agent-approval-remote`, served at `GET /static/app-shared.js`.

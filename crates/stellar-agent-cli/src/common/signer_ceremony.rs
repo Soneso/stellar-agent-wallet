@@ -877,19 +877,27 @@ pub(crate) mod test_fixtures {
         profile
     }
 
+    /// Stores `value` as the owner entry of `profile`, whether it is a key or not.
+    pub(super) fn store_owner_entry(profile: &Profile, value: &str) {
+        let owner_ref = &profile.policy_owner_key_id;
+        keyring_core::Entry::new(&owner_ref.service, &owner_ref.account)
+            .unwrap()
+            .set_password(value)
+            .unwrap();
+    }
+
     /// Persists independently enrolled owner evidence and an actual-chain signed record.
     pub(crate) fn persist_enrollment(profile: &Profile) {
         use stellar_agent_core::profile::{loader, schema, signer_identity::SignerIdentityRecord};
         let directory = schema::default_profile_dir().unwrap();
         loader::save_to_dir("enrolled", profile, &directory).unwrap();
         let owner = ed25519_dalek::SigningKey::from_bytes(&[19; 32]);
-        stellar_agent_network::keyring::write_keyring_string(
-            &profile.policy_owner_key_id,
+        store_owner_entry(
+            profile,
             &stellar_agent_core::profile::owner_key::encode_owner_public_key(
                 &owner.verifying_key().to_bytes(),
             ),
-        )
-        .unwrap();
+        );
         if let Ok(key) =
             stellar_strkey::ed25519::PublicKey::from_string(&profile.mcp_signer_default.account)
         {
@@ -1000,20 +1008,15 @@ pub(crate) mod test_fixtures {
                         .unwrap();
                     }
                     "malformed_owner" => {
-                        stellar_agent_network::keyring::write_keyring_string(
-                            &profile.policy_owner_key_id,
-                            "synthetic unusable owner value",
-                        )
-                        .unwrap();
+                        store_owner_entry(&profile, "synthetic unusable owner value");
                     }
                     "wrong_owner" => {
-                        stellar_agent_network::keyring::write_keyring_string(
-                            &profile.policy_owner_key_id,
+                        store_owner_entry(
+                            &profile,
                             &stellar_agent_core::profile::owner_key::encode_owner_public_key(
                                 &[20; 32],
                             ),
-                        )
-                        .unwrap();
+                        );
                     }
                     "disk_disagrees" => profile.mcp_signer_default.service = "different".into(),
                     _ => {}

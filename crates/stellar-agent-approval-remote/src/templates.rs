@@ -170,11 +170,17 @@ pub(crate) fn render_message_page(title: &str, message: &str, identity: &PageIde
 #[must_use]
 pub(crate) fn render_inbox_page(
     pending: &[PendingApprovalView],
+    settled: &[PendingApprovalView],
+    unavailable: bool,
     identity: &PageIdentity,
 ) -> String {
-    let data =
-        serde_json::json!({ "pending": stellar_agent_approval_ui::pending_json_value(pending) });
-    stellar_agent_approval_ui::render_inbox_shell(&data, pending.is_empty(), identity)
+    stellar_agent_approval_ui::render_inbox_shell(
+        pending,
+        settled,
+        unavailable,
+        serde_json::Map::new(),
+        identity,
+    )
 }
 
 #[must_use]
@@ -409,7 +415,7 @@ mod tests {
     #[test]
     fn inbox_page_has_data_island_and_app_js() {
         let dir = TempDir::new().unwrap();
-        let html = render_inbox_page(&[payment_view(&dir, false, NOW_MS)], &neutral());
+        let html = render_inbox_page(&[payment_view(&dir, false, NOW_MS)], &[], false, &neutral());
         assert!(html.contains(r#"id="pending-data""#));
         assert!(html.contains(r#"src="/static/app.js""#));
     }
@@ -758,9 +764,9 @@ mod tests {
             ),
             (
                 "inbox",
-                render_inbox_page(std::slice::from_ref(&view), identity),
+                render_inbox_page(std::slice::from_ref(&view), &[], false, identity),
             ),
-            ("empty inbox", render_inbox_page(&[], identity)),
+            ("empty inbox", render_inbox_page(&[], &[], false, identity)),
             (
                 "detail",
                 render_detail_page(
@@ -1389,14 +1395,15 @@ mod tests {
     fn inbox_empty_state_is_visible_only_when_the_island_is_empty() {
         let dir = TempDir::new().unwrap();
 
-        let empty = render_inbox_page(&[], &neutral());
+        let empty = render_inbox_page(&[], &[], false, &neutral());
         assert!(
             empty.contains(r#"<div class="empty" id="empty-state">"#),
             "{empty}"
         );
         assert!(empty.contains("All caught up &mdash; no approvals waiting."));
 
-        let seeded = render_inbox_page(&[payment_view(&dir, false, NOW_MS)], &neutral());
+        let seeded =
+            render_inbox_page(&[payment_view(&dir, false, NOW_MS)], &[], false, &neutral());
         assert!(
             seeded.contains(r#"<div class="empty" id="empty-state" hidden>"#),
             "{seeded}"
@@ -1680,7 +1687,7 @@ mod tests {
         );
         assert!(!html.contains(OTHER_G), "{html}");
         assert!(!html.contains("10000 stroops"), "{html}");
-        let inbox = render_inbox_page(std::slice::from_ref(&view), &neutral());
+        let inbox = render_inbox_page(std::slice::from_ref(&view), &[], false, &neutral());
         assert!(
             inbox.contains(r#""amount_stroops":"75000000000""#),
             "{inbox}"

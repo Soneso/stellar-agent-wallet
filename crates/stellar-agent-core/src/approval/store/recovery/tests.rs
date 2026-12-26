@@ -5,6 +5,7 @@
     reason = "test assertions"
 )]
 
+use super::super::tests::persists_during;
 use super::*;
 use crate::approval::subject::SubjectKind;
 use crate::approval::{
@@ -522,12 +523,34 @@ fn recovery_retains_explicit_protection_in_every_entry() {
                     END + 1,
                     START + 1,
                     &request,
-                    SubjectKind::EnvelopeText,
+                    entry.subject_kind,
                 )
                 .unwrap();
             assert_eq!(
                 serde_json::to_value(&retry).unwrap(),
                 serde_json::to_value(&entry).unwrap()
+            );
+            // Reuse by a retry of the other subject kind would be wrong: the
+            // approval would stand for a payment its consent does not bind.
+            let other_kind = match entry.subject_kind {
+                SubjectKind::EnvelopeText => SubjectKind::IntentDigest,
+                SubjectKind::IntentDigest => SubjectKind::EnvelopeText,
+            };
+            assert!(
+                matches!(
+                    store.recover_payment(
+                        context,
+                        &envelope(),
+                        "1000".into(),
+                        START,
+                        END,
+                        START,
+                        &request,
+                        other_kind,
+                    ),
+                    Err(ApprovalError::RecoveryInconsistent)
+                ),
+                "{route}/{chain}: another subject kind"
             );
             assert_eq!(std::fs::read(&path).unwrap(), bytes, "retry is read-only");
             for case in ["profile", "interval", "retention", "chain", "operation"] {
@@ -2147,6 +2170,29 @@ fn payment_recovery_remove_after_reject_keeps_rejection() {
         store.check_payment_recovery(&first.approval_nonce),
         Err(ApprovalError::Rejected)
     ));
+}
+
+/// Removing a nonce whose payload is gone answers `false` and still closes its
+/// active binding on disk. A second removal changes and writes nothing.
+#[test]
+#[serial_test::serial]
+fn payment_recovery_remove_without_entry_closes_the_binding() {
+    let fixture = ProtectedConsentFixture::new("recovery");
+    let policy = fixture.current_policy();
+    let path = fixture.store_path();
+    let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+    let nonce = queue(&mut store, &policy, START).unwrap().approval_nonce;
+    store.entries.clear();
+    store.persist().unwrap();
+    assert!(!store.remove(&nonce).unwrap());
+    drop(store);
+    let mut store = PendingApprovalStore::open(path).unwrap();
+    assert_eq!(
+        store.payment_recovery[0].disposition,
+        Disposition::Collected
+    );
+    let (removed, persists) = persists_during(|| store.remove(&nonce).unwrap());
+    assert_eq!((removed, persists), (false, 0));
 }
 
 #[test]

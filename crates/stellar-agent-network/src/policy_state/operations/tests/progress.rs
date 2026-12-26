@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::policy_state::WireRecoveryRun;
+use crate::policy_state::store::INSPECT_ONCE_CALLS;
 use std::cell::RefCell;
 
 thread_local! {
@@ -328,12 +329,18 @@ fn submission_progress_matches_runnability_and_clock() {
     for n in 1..=5 {
         unknown_due(&mut fx, n, T0);
     }
+    INSPECT_ONCE_CALLS.set(0);
     assert_eq!(
         OperationStatus::new(&fx.store, &fx.profile)
             .runnable_snapshot(None, T0)
             .unwrap()
             .len(),
         4
+    );
+    assert_eq!(
+        INSPECT_ONCE_CALLS.get(),
+        1,
+        "one verified image serves every attempt of a selection"
     );
     for n in 1..=5 {
         assert!(
@@ -755,4 +762,42 @@ fn submission_progress_candidate_checks_remain_admission_only() {
         "changed pin: {error:?}"
     );
     assert_eq!(fs::read(fx.store.path()).unwrap(), before);
+}
+
+/// A pair lookup that cannot read the window answers as if the pair were
+/// held, and logs one warning for each call. An absent file is no read
+/// failure.
+#[test]
+#[serial(clock)]
+#[serial]
+fn an_unreadable_window_holds_the_pair_and_warns() {
+    use stellar_agent_core::profile::receipt::EnvelopeIdentity;
+    let (_guard, _home) = homed();
+    let fx = Fx::new();
+    let hash = "81".repeat(32);
+    for (label, damaged) in [("no file", false), ("a damaged file", true)] {
+        if damaged {
+            fs::write(fx.store.path(), b"corrupt").unwrap();
+        } else {
+            assert!(!fx.store.path().exists());
+        }
+        let status = OperationStatus::new(&fx.store, &fx.profile);
+        for fact in ["a pair release", "an unsigned identity"] {
+            let (warnings, guard) = stellar_agent_test_support::WarningCapture::capture(None);
+            if fact == "a pair release" {
+                assert!(!status.pair_released(SOURCE, 7, EnvelopeIdentity::Unsigned([1; 32])));
+            } else {
+                assert_eq!(status.unsigned_identity(SOURCE, 7, &hash), None);
+            }
+            drop(guard);
+            let seen: Vec<_> = warnings
+                .seen()
+                .iter()
+                .filter_map(|event| event.get("message").cloned())
+                .collect();
+            let expected = damaged
+                .then(|| format!("operation store: {fact} could not be read; the pair stays held"));
+            assert_eq!(seen, Vec::from_iter(expected), "{label}: {fact}");
+        }
+    }
 }

@@ -1089,9 +1089,11 @@ Each rotation subcommand generates a fresh 32-byte secret from the OS CSPRNG, en
 | `rotate-attestation-key` | approval-spine attestation HMAC key (`attestation_key_id`) | 32-byte HMAC | Attestations minted under the old key fail verification. Unattested pending requests can still be approved under the new key. |
 | `rotate-audit-key` | audit-log chain-root HMAC key (`audit_log_hash_chain_key_id`) | 32-byte HMAC | Every existing per-file chain-root sidecar is re-signed with the new key, and the old key stops verifying. The checks and refusals are listed below the table. |
 | `rotate-nonce-key` | HMAC nonce key (`mcp_nonce_key_alias`) | 32-byte HMAC | All outstanding nonces minted with the old key are invalidated. |
-| `rotate-policy-state-key` | policy-window-state HMAC key (`policy_window_state_key_id`) | 32-byte HMAC | The persisted window-state store is re-signed under the new key, so accumulated `per_period_cap` / `rate_limit` history and unlisted and total-budget usage are preserved. Rotation refuses if the store file does not verify under the current key. Integrity failures and missing authenticated network provenance have no recovery verb; create a profile under a new name. Before rotation, file I/O failures refuse without changing state; retry after access is restored. |
+| `rotate-policy-state-key` | policy-window-state HMAC key (`policy_window_state_key_id`) | 32-byte HMAC | The persisted window-state store is re-signed under the new key, so accumulated `per_period_cap` / `rate_limit` history and unlisted and total-budget usage are preserved. Rotation refuses if the store file does not verify under the current key. Integrity failures and missing authenticated network provenance have no recovery verb; create a profile under a new name. Before rotation, file I/O failures refuse without changing state; retry after access is restored. The outcome of a failed rotation is described below the table. |
 
 All of the above mint raw 32-byte HMAC keys.
+
+`rotate-policy-state-key` replaces the key and re-signs the store under one hold of the store's lock. While another wallet process holds that lock, the rotation refuses and changes nothing; retry it. A stored key that is malformed or unreadable refuses too. If a later step fails, the command exits `1` with `internal.unexpected_state`, and the message names the stored key. With "the old key is stored; retry the rotation", retry it. With "the new key is stored and verifies the state", no action is needed. With "the state may not verify", retry the rotation once: it changes nothing if the state does not verify. If it refuses, create a profile under a new name. A process that ends between the key write and the file write leaves a store that the stored key does not verify. No command recovers from that. Restore the old key entry from a backup of the keyring, or create a profile under a new name.
 
 `rotate-audit-key` runs these checks. Before any key write, rotation checks the log's entry tags under the old key and refuses with that check's code (`audit.entry_tag_invalid` among them). Before the key write, rotation fences the drained outbox. A queue that still holds a row refuses with `internal.unexpected_state` (`audit.outbox_unusable`), and unusable consent evidence refuses with `audit.outbox_evidence_unusable`. It then persists the new key, switches the held writer to it, and appends `audit_entry_tags_rekeyed` (cause `rotation`) once entry tags are in force, then its `keyring_key_written` row, both tagged under the new key. No log file is rewritten; an interrupted rotation is repaired at the next keyed open with an `open_repair` rekey row. Rotation re-signs every existing per-file chain-root sidecar with the new key. A failed read back of the new key and a failed re-sign report `internal.unexpected_state` (`audit.resign_incomplete`), and the message names the step; rerun the command. `audit verify` passes under the new key, and the old key stops verifying.
 
@@ -1116,7 +1118,7 @@ Each returns the profile name and a `rotated` flag. The attestation-key, audit-k
 {"ok":true,"data":{"profile":"default","rotated":true,"key_kind":"hmac_32_bytes","sidecars_resigned":2},"request_id":"..."}
 ```
 
-A further rotation subcommand, `profile rotate-counterparty-key <NAME>`, rotates the `stellar.toml` cache-integrity HMAC key (`counterparty_cache_key_id`); it invalidates every cached counterparty binding. `counterparty refresh <domain>` rewrites the binding for that domain, and `counterparty warm-up` refreshes only the `HOME_DOMAIN` entries of the policy allowlist. Its data object adds `"key_kind": "hmac_32_bytes"` and `"cache_invalidated": true` to the `profile` and `rotated` fields. This rotates the same keyring entry as `stellar-agent counterparty rotate-hmac-key` (see [core operations](stellar-ops.md)); the two verbs are interchangeable.
+A further rotation subcommand, `profile rotate-counterparty-key <NAME>`, rotates the `stellar.toml` cache-integrity HMAC key (`counterparty_cache_key_id`); it invalidates every cached counterparty binding. `counterparty refresh <domain>` rewrites the binding for that domain, and `counterparty warm-up` refreshes only the `HOME_DOMAIN` entries of the policy allowlist. Its data object adds `"key_kind": "hmac_32_bytes"` and `"cache_invalidated": true` to the `profile` and `rotated` fields. This rotates the same keyring entry as `stellar-agent counterparty rotate-hmac-key` (see [core operations](stellar-ops.md)); the two verbs are interchangeable. During a refresh both refuse with `counterparty.writer_locked` and keep the key.
 
 Each rotation exits `1` with `validation.profile_not_found` if the profile does not exist, or with a keyring error if the platform keyring is unavailable.
 
@@ -1130,6 +1132,10 @@ Stop the MCP server and repair the audit log first. The command requires a usabl
 including testnet. It acquires that writer before the window-store lock and
 writes the reset row before minting a key, advancing the generation or replacing
 the store. A reset whose row cannot be written does not happen.
+
+While no window state exists, the command also replaces a malformed `policy_window_state_key_id` key.
+A command that writes the window state keeps that key and refuses, and so does `profile rotate-policy-state-key`.
+Both refusals name this command.
 
 A profile with a policy pin or an enrolled owner requires the owner's signature,
 including testnet and mainnet profiles without an enablement nonce.
@@ -1522,8 +1528,8 @@ See [concepts](../concepts.md) for the attestation model and [toolsets](../tools
 A `require_approval` rule's `ttl_secs` sets the pending entry's lifetime,
 from 1 second to 604800 seconds (seven days); when omitted, the lifetime is 24
 hours. Its optional `reason`, at most 512 characters, is shown in the
-MCP approval response, `approve list` JSON and table output, and the trusted
-CLI approval prompt. The reason is display text and grants no authority.
+MCP approval response, `approve list` JSON and table output, the trusted
+CLI approval prompt, and the browser detail and consent pages. The reason is display text and grants no authority.
 
 The CLI summary and both inbox detail pages show the profile name, CAIP-2 chain id, endpoint authority, and enrolled signer.
 An enrollment placeholder appears as `(not enrolled)`.
@@ -1531,7 +1537,9 @@ Pending browser pages show `Created <time>. Approve by <time> (in <duration>).`
 Only pending protected consent pages that render an intent add `After approval, the action must run within <window>.`
 The server renders the shorter of the entry lifetime and 900 seconds as whole minutes and seconds, such as `1 minute 40 seconds`.
 Detail pages and consent pages without an intent show only the approval deadline.
-Inbox rows say `approve within` before the remaining duration.
+Inbox rows that wait for a decision say `approve within` before the remaining duration.
+A waiting row that cannot be approved, because its stored terms contradict each other, shows no duration.
+Settled rows say `expired`, `approved`, `rejected` or `spent` instead.
 
 Classic intent pages show `Fee cap per operation (stroops)`.
 The value is the explicit per-operation fee when chosen, otherwise the tighter
@@ -1912,8 +1920,9 @@ shared logs.
 - `--bell`: ring the terminal bell when more approvals wait than before. The
   local server prints `approvals pending: N` on stderr at that moment, with or
   without the bell. No effect with `--remote`.
-- `--include-expired`: show expired approvals on the page too. The page hides
-  them otherwise. No effect with `--remote`.
+- `--include-expired`: also list expired entries in the inbox, as its address with
+  `?include_expired=1` does. They appear in the section `Settled or expired`, which
+  always lists approved, rejected and spent entries. No effect with `--remote`.
 
 Run `serve` as the same OS user as the agent's MCP server: approvals are
 bound to the user that parked them, and a different user's consent is

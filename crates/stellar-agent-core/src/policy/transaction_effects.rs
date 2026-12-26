@@ -6,6 +6,7 @@
 //! Another source's payments and merges into the wallet, and its reserve sponsorship, carry no value effect.
 //! Its claimable balances count only claimants other than that source and the wallet.
 //! Its other operations retain their effective source and receive the same classification as the wallet's operations.
+//! The reserve count covers every operation, since a sponsor pays for the entries of other accounts.
 //! [`transaction_effects_for_sources`](crate::policy::transaction_effects::transaction_effects_for_sources) also drops every operation of a source whose observed signer set lacks the wallet key.
 //!
 //! A transaction signature authorizes `SourceAccount` entries for the operation's source account.
@@ -15,14 +16,15 @@
 //! A native asset contract transfer debits XLM and retains its contract address in the leg.
 //! An asset contract address hashes the network and asset; the address cannot reveal the asset.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use stellar_xdr::{
     AccountId, ChangeTrustAsset, Claimant, ClawbackOp, CreateClaimableBalanceOp,
-    FeeBumpTransactionInnerTx, HostFunction, InvokeContractArgs, Limits, Memo, MuxedAccount,
-    Operation, OperationBody, OperationType, PaymentOp, Preconditions, PublicKey, ScAddress, ScVal,
-    SetOptionsOp, SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials,
-    Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope, WriteXdr,
+    FeeBumpTransactionInnerTx, HostFunction, InvokeContractArgs, LedgerKey, Limits, Memo,
+    MuxedAccount, Operation, OperationBody, OperationType, PaymentOp, Preconditions, PublicKey,
+    RevokeSponsorshipOp, ScAddress, ScVal, SetOptionsOp, SorobanAuthorizedFunction,
+    SorobanAuthorizedInvocation, SorobanCredentials, Transaction, TransactionEnvelope,
+    TransactionExt, TransactionV1Envelope, TrustLineAsset, WriteXdr,
 };
 
 use crate::DEFAULT_CLASSIC_FEE_STROOPS;
@@ -33,6 +35,9 @@ use crate::envelope_decode::{
 };
 use crate::error::ValidationError;
 use crate::policy::v1::value::{ActionKind, ValueEffects, ValueLeg};
+use crate::protocol_consts::{
+    ACCOUNT_BASE_RESERVE_ENTRIES, MAX_CLAIMABLE_BALANCE_CLAIMANTS, POOL_SHARE_TRUSTLINE_SUBENTRIES,
+};
 use crate::sc_address::scaddress_destination_strkey;
 
 /// The token legs and unknown calls in an authorized invocation tree.
@@ -280,9 +285,13 @@ pub struct TransactionEffects {
     pub unvalued: Vec<UnvaluedOperation>,
     /// The memo of a `Tx` envelope; `None` for a fee bump and for a text memo that is not UTF-8.
     pub memo: Option<ClassicMemo>,
-    /// The wallet-sourced pool share `ChangeTrust` operations with a nonzero limit.
-    /// Each can open a pool share trustline, two subentries under CAP-38.
-    pub pool_share_trustlines: u32,
+    /// The most base reserves the operations of every source add to the wallet; 0 for a fee bump.
+    /// Leaves out the credit trustlines the wallet opens and pays for, since only an account read shows
+    /// which lines it does not hold yet, and entries contract calls create.
+    pub reserve_entries: u32,
+    /// The indices of the wallet's own credit trustline operations that run while another account is
+    /// the wallet's active sponsor, so that account pays their reserve.
+    pub sponsored_trustlines: Vec<u32>,
 }
 
 impl TransactionEffects {
@@ -360,8 +369,20 @@ fn account_key(account: &AccountId) -> &[u8; 32] {
     }
 }
 
+fn is_wallet_key(key: &[u8; 32], wallet: Option<&[u8; 32]>) -> bool {
+    wallet.is_none_or(|wallet| key == wallet)
+}
+
 fn is_wallet(account: &MuxedAccount, wallet: Option<&[u8; 32]>) -> bool {
-    wallet.is_none_or(|key| base_key(account) == key)
+    is_wallet_key(base_key(account), wallet)
+}
+
+/// The operation's own source, else the transaction's.
+fn operation_source<'a>(tx: &'a Transaction, operation: &'a Operation) -> &'a MuxedAccount {
+    operation
+        .source_account
+        .as_ref()
+        .unwrap_or(&tx.source_account)
 }
 
 /// The operations a fee pays for, including the fee bump when present.
@@ -663,10 +684,7 @@ pub fn transaction_source_candidates(
     };
     if wallet.is_some() {
         for operation in tx.operations.iter() {
-            let source = operation
-                .source_account
-                .as_ref()
-                .unwrap_or(&tx.source_account);
+            let source = operation_source(&tx, operation);
             if !is_wallet(source, wallet) && !has_no_effect(&operation.body) {
                 candidates.keys.insert(*base_key(source));
             }
@@ -680,8 +698,9 @@ pub fn transaction_source_candidates(
 ///
 /// Every check of [`transaction_effects`] runs over the whole envelope first.
 /// An operation of an excluded source then adds no valued, unvalued or
-/// refused effect, and its payment leg no memo refusal. Without a wallet key,
-/// nothing is excluded.
+/// refused effect, and its payment leg no memo refusal. It still counts toward
+/// [`TransactionEffects::reserve_entries`]. Without a wallet key, nothing is
+/// excluded.
 ///
 /// # Errors
 ///
@@ -810,7 +829,8 @@ fn prepare(
         valued: Vec::new(),
         unvalued: Vec::new(),
         memo: None,
-        pool_share_trustlines: 0,
+        reserve_entries: 0,
+        sponsored_trustlines: Vec::new(),
     };
     if fee_bump {
         return Ok(Prepared::FeeBump(effects));
@@ -836,12 +856,9 @@ fn scoped_effects(
         Prepared::FeeBump(effects) => return Ok(effects),
         Prepared::Tx(tx, effects) => (tx, effects),
     };
+    count_reserve_entries(&tx, wallet, &mut effects);
     for (operation_index, operation) in (0u32..).zip(tx.operations.iter()) {
-        let source = operation
-            .source_account
-            .as_ref()
-            .unwrap_or(&tx.source_account);
-        if wallet.is_some() && excluded.contains(base_key(source)) {
+        if wallet.is_some() && excluded.contains(base_key(operation_source(&tx, operation))) {
             continue;
         }
         decode_operation(&tx, operation, operation_index, wallet, &mut effects)?;
@@ -850,6 +867,157 @@ fn scoped_effects(
         return Err(TransactionEffectsError::UnreadableMemo);
     }
     Ok(effects)
+}
+
+/// Sets [`TransactionEffects::reserve_entries`] and [`TransactionEffects::sponsored_trustlines`].
+///
+/// Under CAP-0033, the active sponsor of an entry's owner pays for a new entry, else the owner does.
+/// Nothing here reads the ledger, so an entry the wallet already pays for can count again.
+/// A removal subtracts nothing: its entry can have a sponsor, and then frees nothing for the wallet.
+///
+/// The claimable balances that a trustline deauthorization creates from pool shares do not count.
+/// Under CAP-0038, the sponsor of the pool share trustline pays for them, else its owner, or the active
+/// sponsor of that payer. The wallet starts to pay only as that active sponsor, which needs the opt-in
+/// of [`UnvaluedEffect::ReserveSponsorship`], and one operation can redeem any number of lines.
+fn count_reserve_entries(
+    tx: &Transaction,
+    wallet: Option<&[u8; 32]>,
+    effects: &mut TransactionEffects,
+) {
+    // Each sponsored account and its active sponsor.
+    let mut sponsors: BTreeMap<&[u8; 32], &[u8; 32]> = BTreeMap::new();
+    let mut data_entries = BTreeSet::new();
+    let mut removed_trustlines = BTreeSet::new();
+    for (operation_index, operation) in (0u32..).zip(tx.operations.iter()) {
+        let source = base_key(operation_source(tx, operation));
+        let sponsor = sponsors.get(source).copied();
+        let wallet_pays = is_wallet_key(sponsor.unwrap_or(source), wallet);
+        let added = match &operation.body {
+            OperationBody::BeginSponsoringFutureReserves(op) => {
+                sponsors.insert(account_key(&op.sponsored_id), source);
+                0
+            }
+            OperationBody::EndSponsoringFutureReserves => {
+                sponsors.remove(source);
+                0
+            }
+            OperationBody::ManageData(data) => i64::from(
+                wallet_pays
+                    && data.data_value.is_some()
+                    && data_entries.insert((source, &data.data_name)),
+            ),
+            // Offer id 0 creates an offer; another id names an existing one.
+            OperationBody::ManageSellOffer(offer) => {
+                i64::from(wallet_pays && offer.amount > 0 && offer.offer_id == 0)
+            }
+            OperationBody::ManageBuyOffer(offer) => {
+                i64::from(wallet_pays && offer.buy_amount > 0 && offer.offer_id == 0)
+            }
+            OperationBody::CreatePassiveSellOffer(offer) => {
+                i64::from(wallet_pays && offer.amount > 0)
+            }
+            // The XDR vector holds at most `MAX_CLAIMABLE_BALANCE_CLAIMANTS`.
+            OperationBody::CreateClaimableBalance(balance) if wallet_pays => {
+                balance.claimants.len() as i64
+            }
+            OperationBody::ChangeTrust(trust) => match &trust.line {
+                ChangeTrustAsset::PoolShare(_) if wallet_pays && trust.limit > 0 => {
+                    POOL_SHARE_TRUSTLINE_SUBENTRIES
+                }
+                ChangeTrustAsset::PoolShare(_) => 0,
+                ChangeTrustAsset::Native
+                | ChangeTrustAsset::CreditAlphanum4(_)
+                | ChangeTrustAsset::CreditAlphanum12(_) => {
+                    if !is_wallet_key(source, wallet) {
+                        i64::from(wallet_pays && trust.limit > 0)
+                    } else {
+                        if !wallet_pays {
+                            effects.sponsored_trustlines.push(operation_index);
+                        }
+                        // The account read shows a line as held that is removed and opened again
+                        // here, although a sponsor it had stops paying.
+                        if trust.limit == 0 {
+                            removed_trustlines.insert((source, &trust.line));
+                            0
+                        } else {
+                            i64::from(
+                                removed_trustlines.remove(&(source, &trust.line)) && wallet_pays,
+                            )
+                        }
+                    }
+                }
+            },
+            OperationBody::SetOptions(options) => i64::from(
+                wallet_pays
+                    && options
+                        .signer
+                        .as_ref()
+                        .is_some_and(|signer| signer.weight > 0),
+            ),
+            // Without a sponsor, the starting balance pays the new account's reserve.
+            OperationBody::CreateAccount(op) => match sponsors.get(account_key(&op.destination)) {
+                Some(sponsor) if is_wallet_key(sponsor, wallet) => ACCOUNT_BASE_RESERVE_ENTRIES,
+                _ => 0,
+            },
+            // The entry passes to the active sponsor of the operation's source, else to its owner.
+            OperationBody::RevokeSponsorship(op) => {
+                let (owner, entries) = revoked_entry(op);
+                match sponsor.or(owner.map(account_key)) {
+                    Some(payer) if is_wallet_key(payer, wallet) => entries,
+                    _ => 0,
+                }
+            }
+            OperationBody::CreateClaimableBalance(_)
+            | OperationBody::Payment(_)
+            | OperationBody::PathPaymentStrictReceive(_)
+            | OperationBody::PathPaymentStrictSend(_)
+            | OperationBody::AllowTrust(_)
+            | OperationBody::AccountMerge(_)
+            | OperationBody::Inflation
+            | OperationBody::BumpSequence(_)
+            | OperationBody::ClaimClaimableBalance(_)
+            | OperationBody::Clawback(_)
+            | OperationBody::ClawbackClaimableBalance(_)
+            | OperationBody::SetTrustLineFlags(_)
+            | OperationBody::LiquidityPoolDeposit(_)
+            | OperationBody::LiquidityPoolWithdraw(_)
+            | OperationBody::InvokeHostFunction(_)
+            | OperationBody::ExtendFootprintTtl(_)
+            | OperationBody::RestoreFootprint(_) => 0,
+        };
+        // One operation adds at most `MAX_CLAIMABLE_BALANCE_CLAIMANTS`.
+        effects.reserve_entries = effects.reserve_entries.saturating_add(added as u32);
+    }
+}
+
+/// The owner of the entry a `RevokeSponsorship` names, and the most base reserves the entry takes.
+///
+/// A claimable balance has no owner, and the operation does not give its number of claimants.
+/// The network refuses a key of a kind that takes no reserve, so such a key counts 0.
+fn revoked_entry(op: &RevokeSponsorshipOp) -> (Option<&AccountId>, i64) {
+    match op {
+        RevokeSponsorshipOp::Signer(signer) => (Some(&signer.account_id), 1),
+        RevokeSponsorshipOp::LedgerEntry(key) => match key {
+            LedgerKey::Account(key) => (Some(&key.account_id), ACCOUNT_BASE_RESERVE_ENTRIES),
+            LedgerKey::Trustline(key) => (
+                Some(&key.account_id),
+                match key.asset {
+                    TrustLineAsset::PoolShare(_) => POOL_SHARE_TRUSTLINE_SUBENTRIES,
+                    TrustLineAsset::Native
+                    | TrustLineAsset::CreditAlphanum4(_)
+                    | TrustLineAsset::CreditAlphanum12(_) => 1,
+                },
+            ),
+            LedgerKey::Offer(key) => (Some(&key.seller_id), 1),
+            LedgerKey::Data(key) => (Some(&key.account_id), 1),
+            LedgerKey::ClaimableBalance(_) => (None, MAX_CLAIMABLE_BALANCE_CLAIMANTS),
+            LedgerKey::LiquidityPool(_)
+            | LedgerKey::ContractData(_)
+            | LedgerKey::ContractCode(_)
+            | LedgerKey::ConfigSetting(_)
+            | LedgerKey::Ttl(_) => (None, 0),
+        },
+    }
 }
 
 fn invocation_operation(
@@ -955,19 +1123,13 @@ fn decode_operation(
 ) -> Result<(), TransactionEffectsError> {
     #[cfg(test)]
     tests::record_operation();
-    let source = operation
-        .source_account
-        .as_ref()
-        .unwrap_or(&tx.source_account);
+    let source = operation_source(tx, operation);
     let other_source = !is_wallet(source, wallet);
     if let OperationBody::ChangeTrust(trust) = &operation.body
         && matches!(trust.line, ChangeTrustAsset::PoolShare(_))
     {
         // Another source's pool share trustline is no effect of the wallet.
         if !other_source {
-            if trust.limit > 0 {
-                effects.pool_share_trustlines += 1;
-            }
             effects.valued.push(pool_share_operation(
                 tx,
                 source,
@@ -2517,7 +2679,15 @@ mod tests {
                     valued: Vec::new(),
                     unvalued: Vec::new(),
                     memo: Some(ClassicMemo::None),
-                    pool_share_trustlines: 0,
+                    // The claimable balance has one claimant, whatever its amount.
+                    reserve_entries: match kind {
+                        OperationType::ManageSellOffer
+                        | OperationType::ManageBuyOffer
+                        | OperationType::CreatePassiveSellOffer => u32::from(amount > 0),
+                        OperationType::CreateClaimableBalance => 1,
+                        _ => 0,
+                    },
+                    sponsored_trustlines: Vec::new(),
                 };
                 match fixture(kind).1 {
                     Outcome::Valued(route) => {
@@ -2565,6 +2735,7 @@ mod tests {
                 expected.valued.clear();
                 expected.unvalued.clear();
                 expected.memo = None;
+                expected.reserve_entries = 0;
                 assert_eq!(
                     transaction_effects(
                         &encode(&fee_bump(&tx, muxed(WALLET, None), 2000)),
@@ -3291,10 +3462,10 @@ mod tests {
         empty(&decode(&transaction(operations)));
     }
 
-    /// A wallet-sourced pool share `ChangeTrust` with a nonzero limit counts;
-    /// a removal and another source's operation count none.
+    /// Each wallet-sourced pool share `ChangeTrust` is a trustline operation,
+    /// the removal too; another source's is none.
     #[test]
-    fn pool_share_trustlines_count_the_wallet_openings() {
+    fn a_wallet_pool_share_change_is_a_trustline_operation() {
         let mut other = pool(100);
         other.source_account = Some(muxed(THIRD, None));
         let effects = decode(&transaction(vec![
@@ -3303,9 +3474,8 @@ mod tests {
             other,
             pool(i64::MAX),
         ]));
-        assert_eq!(effects.pool_share_trustlines, 2);
-        // Each wallet-sourced one is a trustline operation at its own index,
-        // the removal too, with one leg that carries no asset.
+        assert_eq!(effects.reserve_entries, 4);
+        // Each keeps its own index and has one leg that carries no asset.
         let indices: Vec<u32> = effects.valued.iter().map(|op| op.operation_index).collect();
         assert_eq!(indices, [0, 1, 3]);
         for valued in &effects.valued {
@@ -3867,5 +4037,310 @@ mod tests {
         let mut foreign_fee = tx.clone();
         foreign_fee.source_account = muxed(OTHER, None);
         assert_eq!(scoped(&foreign_fee, &[OTHER]).unwrap().fee, None);
+    }
+
+    // ─── Reserve entries ─────────────────────────────────────────────────────
+
+    /// The base reserves `operations` add when no other source lists the wallet key.
+    fn reserve(operations: Vec<Operation>) -> u32 {
+        scoped(&transaction(operations), &[])
+            .unwrap()
+            .reserve_entries
+    }
+
+    fn begin(sponsor: [u8; 32], sponsored: [u8; 32]) -> Operation {
+        sourced(
+            sponsor,
+            Some(5),
+            OperationBody::BeginSponsoringFutureReserves(BeginSponsoringFutureReservesOp {
+                sponsored_id: account(sponsored),
+            }),
+        )
+    }
+
+    fn end(sponsored: [u8; 32]) -> Operation {
+        sourced(
+            sponsored,
+            Some(6),
+            OperationBody::EndSponsoringFutureReserves,
+        )
+    }
+
+    /// `body` from an M address of `source` while `sponsor` sponsors `source`.
+    fn sponsored_by(sponsor: [u8; 32], source: [u8; 32], body: OperationBody) -> Vec<Operation> {
+        vec![
+            begin(sponsor, source),
+            sourced(source, Some(7), body),
+            end(source),
+        ]
+    }
+
+    /// Checks that the payer of the entry `body` creates is the active sponsor of its source,
+    /// else the source, and that the wallet as the payer adds `entries`.
+    fn assert_source_pays(body: &OperationBody, entries: u32) {
+        let counts = [
+            ("the wallet", vec![operation(body.clone())], entries),
+            (
+                "another account",
+                vec![sourced(OTHER, Some(7), body.clone())],
+                0,
+            ),
+            (
+                "the wallet sponsors",
+                sponsored_by(WALLET, OTHER, body.clone()),
+                entries,
+            ),
+            (
+                "the wallet is sponsored",
+                sponsored_by(OTHER, WALLET, body.clone()),
+                0,
+            ),
+            (
+                "after the end",
+                vec![
+                    begin(WALLET, OTHER),
+                    end(OTHER),
+                    sourced(OTHER, Some(7), body.clone()),
+                ],
+                0,
+            ),
+        ];
+        for (case, operations, expected) in counts {
+            assert_eq!(reserve(operations), expected, "{case}: {body:?}");
+        }
+    }
+
+    fn data(name: &str, value: Option<&[u8]>) -> OperationBody {
+        OperationBody::ManageData(ManageDataOp {
+            data_name: String64(name.try_into().unwrap()),
+            data_value: value.map(|value| DataValue(value.try_into().unwrap())),
+        })
+    }
+
+    /// A data entry counts once for its account and name, also when a removal lies between.
+    #[test]
+    fn a_data_entry_adds_one_reserve_for_each_account_and_name() {
+        assert_source_pays(&data("a", Some(b"1")), 1);
+        assert_source_pays(&data("a", None), 0);
+        let mut operations = vec![
+            operation(data("a", Some(b"1"))),
+            operation(data("a", None)),
+            sourced(WALLET, Some(3), data("a", Some(b"2"))),
+            operation(data("b", Some(b"1"))),
+        ];
+        operations.extend(sponsored_by(WALLET, OTHER, data("a", Some(b"1"))));
+        assert_eq!(reserve(operations), 3);
+    }
+
+    #[test]
+    fn only_a_new_offer_adds_one_reserve() {
+        for (amount, offer_id, entries) in [(50, 0, 1), (50, 9, 0), (0, 9, 0)] {
+            assert_source_pays(
+                &OperationBody::ManageSellOffer(ManageSellOfferOp {
+                    amount,
+                    offer_id,
+                    ..Default::default()
+                }),
+                entries,
+            );
+            assert_source_pays(
+                &OperationBody::ManageBuyOffer(ManageBuyOfferOp {
+                    buy_amount: amount,
+                    offer_id,
+                    ..Default::default()
+                }),
+                entries,
+            );
+        }
+        for (amount, entries) in [(50, 1), (0, 0)] {
+            assert_source_pays(
+                &OperationBody::CreatePassiveSellOffer(CreatePassiveSellOfferOp {
+                    amount,
+                    ..Default::default()
+                }),
+                entries,
+            );
+        }
+    }
+
+    #[test]
+    fn a_claimable_balance_adds_one_reserve_for_each_claimant() {
+        for claimants in [1, MAX_CLAIMABLE_BALANCE_CLAIMANTS as usize] {
+            assert_source_pays(&balance(&vec![THIRD; claimants]), claimants as u32);
+        }
+    }
+
+    #[test]
+    fn a_pool_share_trustline_adds_two_reserves() {
+        assert_source_pays(&pool(100).body, 2);
+        assert_source_pays(&pool(0).body, 0);
+    }
+
+    fn trustline(limit: i64) -> OperationBody {
+        amount_fixture(OperationType::ChangeTrust, "limit", limit)
+    }
+
+    /// The count leaves out the wallet's own credit trustline, and the effects name it when
+    /// another account sponsors it. Another account's counts when the wallet sponsors it.
+    #[test]
+    fn a_credit_trustline_adds_a_reserve_only_for_an_account_the_wallet_sponsors() {
+        for (limit, entries) in [(200, 1), (0, 0)] {
+            assert_eq!(
+                reserve(sponsored_by(WALLET, OTHER, trustline(limit))),
+                entries
+            );
+            assert_eq!(reserve(vec![sourced(OTHER, Some(7), trustline(limit))]), 0);
+        }
+        let mut operations = vec![operation(trustline(200))];
+        operations.extend(sponsored_by(OTHER, WALLET, trustline(200)));
+        operations.push(operation(trustline(200)));
+        let effects = scoped(&transaction(operations), &[]).unwrap();
+        assert_eq!(effects.reserve_entries, 0);
+        assert_eq!(effects.sponsored_trustlines, [2]);
+    }
+
+    /// The account read shows the line as held, so only this count has the reserve that a former
+    /// sponsor stops paying when the wallet removes the line and opens it again.
+    #[test]
+    fn a_credit_trustline_opened_again_after_its_removal_adds_one_reserve() {
+        let removal = || operation(trustline(0));
+        assert_eq!(reserve(vec![removal(), operation(trustline(200))]), 1);
+        let mut sponsored = vec![removal()];
+        sponsored.extend(sponsored_by(OTHER, WALLET, trustline(200)));
+        assert_eq!(reserve(sponsored), 0);
+    }
+
+    #[test]
+    fn a_signer_adds_a_reserve_for_an_account_the_wallet_sponsors() {
+        for (weight, entries) in [(1, 1), (0, 0)] {
+            let signer = OperationBody::SetOptions(SetOptionsOp {
+                signer: Some(Signer {
+                    key: SignerKey::Ed25519(Uint256(THIRD)),
+                    weight,
+                }),
+                ..Default::default()
+            });
+            assert_eq!(
+                reserve(sponsored_by(WALLET, OTHER, signer.clone())),
+                entries
+            );
+            assert_eq!(reserve(vec![sourced(OTHER, Some(7), signer)]), 0);
+        }
+    }
+
+    /// The sponsor of the new account decides, not the sponsor of the operation's source.
+    #[test]
+    fn a_created_account_adds_two_reserves_only_when_the_wallet_sponsors_it() {
+        let create = || {
+            OperationBody::CreateAccount(CreateAccountOp {
+                destination: account(THIRD),
+                starting_balance: 0,
+            })
+        };
+        assert_eq!(reserve(vec![operation(create())]), 0);
+        assert_eq!(reserve(sponsored_by(WALLET, OTHER, create())), 0);
+        for (sponsor, entries) in [(WALLET, 2), (FOURTH, 0)] {
+            let created = sourced(OTHER, Some(7), create());
+            assert_eq!(
+                reserve(vec![begin(sponsor, THIRD), created.clone(), end(THIRD)]),
+                entries
+            );
+            assert_eq!(reserve(vec![begin(sponsor, THIRD), end(THIRD), created]), 0);
+        }
+    }
+
+    /// The new payer is the active sponsor of the operation's source, else the entry's owner.
+    /// A claimable balance has no owner, and a kind without a reserve never counts.
+    #[test]
+    fn a_revoked_sponsorship_adds_the_entry_to_its_new_payer() {
+        let trustline_key = |owner, asset| {
+            LedgerKey::Trustline(LedgerKeyTrustLine {
+                account_id: account(owner),
+                asset,
+            })
+        };
+        let owned = |owner| {
+            [
+                (
+                    LedgerKey::Account(LedgerKeyAccount {
+                        account_id: account(owner),
+                    }),
+                    2,
+                ),
+                (trustline_key(owner, TrustLineAsset::Native), 1),
+                (
+                    trustline_key(owner, TrustLineAsset::PoolShare(PoolId(Hash([8; 32])))),
+                    2,
+                ),
+                (
+                    LedgerKey::Offer(LedgerKeyOffer {
+                        seller_id: account(owner),
+                        offer_id: 9,
+                    }),
+                    1,
+                ),
+                (
+                    LedgerKey::Data(LedgerKeyData {
+                        account_id: account(owner),
+                        data_name: Default::default(),
+                    }),
+                    1,
+                ),
+            ]
+            .map(|(key, entries)| (RevokeSponsorshipOp::LedgerEntry(key), entries))
+            .into_iter()
+            .chain([(
+                RevokeSponsorshipOp::Signer(RevokeSponsorshipOpSigner {
+                    account_id: account(owner),
+                    signer_key: SignerKey::Ed25519(Uint256(FOURTH)),
+                }),
+                1,
+            )])
+        };
+        let ownerless = [
+            (LedgerKey::ClaimableBalance(Default::default()), 10),
+            (LedgerKey::ContractCode(Default::default()), 0),
+        ]
+        .map(|(key, entries)| (RevokeSponsorshipOp::LedgerEntry(key), entries));
+        let cases = owned(WALLET)
+            .map(|(op, entries)| (op, entries, entries))
+            .chain(owned(THIRD).map(|(op, entries)| (op, entries, 0)))
+            .chain(ownerless.map(|(op, entries)| (op, entries, 0)));
+        for (op, sponsored, unsponsored) in cases {
+            let body = OperationBody::RevokeSponsorship(op);
+            let revoke = || sourced(OTHER, Some(7), body.clone());
+            assert_eq!(
+                reserve(sponsored_by(WALLET, OTHER, body.clone())),
+                sponsored,
+                "{body:?}"
+            );
+            assert_eq!(
+                reserve(sponsored_by(FOURTH, OTHER, body.clone())),
+                0,
+                "{body:?}"
+            );
+            assert_eq!(reserve(vec![revoke()]), unsponsored, "{body:?}");
+            assert_eq!(
+                reserve(vec![begin(WALLET, OTHER), end(OTHER), revoke()]),
+                unsponsored,
+                "{body:?}"
+            );
+        }
+    }
+
+    /// Without a wallet key every payer counts. The trustlines need the account read, and the
+    /// removal by one account does not make the line of another account one opened again.
+    #[test]
+    fn without_a_wallet_key_every_payer_adds_its_reserves() {
+        let mut operations = vec![
+            sourced(OTHER, None, data("a", Some(b"1"))),
+            sourced(THIRD, None, trustline(0)),
+            sourced(OTHER, None, trustline(200)),
+        ];
+        operations.extend(sponsored_by(THIRD, OTHER, balance(&[THIRD, FOURTH])));
+        let xdr = encode(&envelope(&transaction(operations)));
+        let effects = transaction_effects(&xdr, None, TESTNET).unwrap();
+        assert_eq!(effects.reserve_entries, 3);
+        assert_eq!(effects.sponsored_trustlines, Vec::<u32>::new());
     }
 }

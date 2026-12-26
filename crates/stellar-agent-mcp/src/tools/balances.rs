@@ -11,6 +11,7 @@ use rmcp::{
 use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 use crate::tools::common::redacted_wallet_error_envelope;
 use stellar_agent_network::{
@@ -24,24 +25,14 @@ use stellar_agent_network::{
 /// Maximum raw asset entries in one balance read, including duplicates.
 pub use stellar_agent_network::MAX_TRUSTLINE_ASSETS_PER_CALL;
 
-/// A non-native asset to query a trustline for.
-///
-/// Fields must pass validation before the network call:
-/// - `code` must be 1-12 ASCII alphanumeric characters.  The `:` character
-///   is not allowed (it is the `CODE:ISSUER` separator in Stellar asset notation).
-/// - `issuer` must be a valid G-strkey (ed25519 public key).
-///
-/// Invalid inputs return `invalid_params` before any network call is made.
+/// An issued asset, named by its code and its issuer.
+// Invalid values return `invalid_params` before any network call.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
 pub struct TrustlineAssetArg {
-    /// Asset code: 1-12 ASCII alphanumeric characters (e.g. `"USDC"`).
-    ///
-    /// Must not contain `:` (the character is the `CODE:ISSUER` separator).
+    /// Code of the asset without its issuer, 1 to 12 letters or digits: `USDC`.
     pub code: String,
-    /// Issuer G-strkey (ed25519 public key, 56 characters).
-    ///
-    /// Example: `"GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"`
+    /// G address of the issuer.
     pub issuer: String,
 }
 
@@ -76,23 +67,14 @@ pub struct TrustlineAssetArg {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarBalancesArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
-    ///
-    /// Must match the loaded profile's `chain_id`. The endpoint comes from the profile.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 
-    /// Stellar account G-strkey or M-strkey. An M-strkey reads its G base
-    /// account.
-    ///
-    /// Example: `GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN`
+    /// G or M address of the account; an M address reads its G account.
     pub account_id: String,
 
-    /// Optional list of non-native assets to query trustlines for.
-    ///
-    /// Each entry is `{ code: "USDC", issuer: "GA5Z..." }`.  Empty or absent
-    /// returns native XLM only.  Invalid entries return `invalid_params`
-    /// before any network call. At most 100 raw entries per call, including duplicates. A longer list
-    /// returns `invalid_params` before any network call.
+    // Duplicates count toward the limit. An invalid entry refuses before any network call.
+    /// Issued assets to read, at most 100. Leave out for XLM only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<TrustlineAssetArg>,
 }
@@ -172,10 +154,10 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_balances",
-        description = "Fetch the native XLM balance and trustlines for a Stellar account. \
-                       Optional `assets` array specifies non-native trustlines to include. \
-                       Returns the same JSON envelope as `stellar-agent balances --account <G_OR_M>`. \
-                       read_only_hint=true; destructive_hint=false.",
+        description = "Read the balances of any account: XLM always, issued assets only when they \
+            stand in assets. An asset that is missing from the answer has no trustline. balance is \
+            a decimal string in whole units of the asset; limit is the most that the trustline can \
+            hold.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_balances(

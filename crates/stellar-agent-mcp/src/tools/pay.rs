@@ -12,13 +12,14 @@ use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_xdr::Memo;
 
+use super::help;
 use crate::server::{ProtectedWriteGuard, WalletServer};
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::tools::canonical_commit::candidate_hook;
 use crate::tools::canonical_commit::check_toolset_candidate;
 use crate::tools::common::{
     DEFAULT_NONCE_TTL_MS, DispatchOutcome, ToolError, commit_path_error_result, decode_commit_args,
-    ledger_err_result, mint_nonce, nonce_id_prefix, validate_g_strkey,
+    ledger_err_result, mint_nonce, nonce_id_prefix, nonce_mint_error_result, validate_g_strkey,
     validate_payment_destination, verify_attestation_gate,
 };
 use stellar_agent_core::amount::McpMemoTextArgument;
@@ -109,86 +110,55 @@ const COMMIT_TOOL: &str = "stellar_pay_commit";
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarPayArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
-    ///
-    /// Must match the loaded profile's `chain_id`.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 
-    /// G-strkey of the source (funding) account.
-    ///
-    /// Must exist on the network. For a native payment, the source holds the
-    /// amount plus the fee above its reserve. For an issued asset, it holds
-    /// the fee above its reserve and a trustline balance that covers the amount.
+    #[doc = help::source!()]
     pub source: String,
 
-    /// G, M or C address of the recipient. A C address takes no memo. A W
-    /// address is refused.
-    ///
-    /// An M address keeps its mux ID in the payment; ledger reads use its G
-    /// base account. The destination's base account must exist. Creating an
-    /// account is a separate operation. A C address is paid through the asset's
-    /// contract.
+    // The mux ID of an M address stays in the payment; ledger reads use its G account.
+    /// G, M or C address of the recipient, from the owner. A C address takes no memo.
     pub destination: String,
 
-    /// Payment amount with explicit unit suffix.
-    ///
-    /// Use `"10 XLM"` for native or the exact asset code for issued assets,
-    /// such as `"10.5 USDC"` with `USDC:<issuer>`.
+    #[doc = "Amount with its unit: `10 XLM`, or the code of the asset, `10.5 USDC`. Give this or \
+        `amount_in_stroops`, not both."]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-amount-unit" = "ui", "x-amount-decimals" = 7))]
     pub amount: Option<String>,
 
-    /// Payment amount as a raw stroop integer, decimal-string encoded.
-    ///
-    /// Mutually exclusive with `amount`. When set, the value is a decimal
-    /// string of a positive stroop integer with no unit suffix, such as
-    /// `"10000000"`. Stellar wire amounts are i64 stroops. Zero, a negative
-    /// value, a malformed value, and a value above `i64::MAX` are rejected. A raw
-    /// JSON number is rejected by the schema: a JSON number backed by `f64`
-    /// cannot represent a stroop amount exactly once it exceeds `2^53`.
+    // A JSON number is refused, because an `f64` cannot hold every `i64`.
+    #[doc = "Amount as a positive whole number in a string, at 10000000 to one unit: \
+        `\"10000000\"` is 1 XLM. Give this or `amount`, not both."]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount_in_stroops: Option<String>,
 
-    /// Asset descriptor.
-    ///
-    /// - `"native"` or `"XLM"` for XLM (case-insensitive).
-    /// - `"CODE:G…ISSUER"` for non-native assets.
+    /// `XLM`, or `CODE:G...` with the address of the issuer.
     pub asset: String,
 
-    /// Optional UTF-8 text memo (at most 28 bytes). A control character or a
-    /// bidirectional override or isolate is refused with
-    /// `validation.memo_control_character`.
-    ///
-    /// Mutually exclusive with `memo_id`, `memo_hash_hex`, `memo_return_hex`.
+    #[doc = "Text memo from the owner, at most 28 bytes of UTF-8. Control characters and invisible \
+        format characters are refused. Only one memo field may be set."]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_text: Option<McpMemoTextArgument>,
 
-    /// Optional integer memo (u64).
-    ///
-    /// Mutually exclusive with `memo_text`, `memo_hash_hex`, `memo_return_hex`.
+    /// Memo that is a number, from 0 to 18446744073709551615. Only one memo field may be set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_id: Option<u64>,
 
-    /// Optional hash memo (64 hex characters = 32 bytes).
-    ///
-    /// Mutually exclusive with `memo_text`, `memo_id`, `memo_return_hex`.
+    /// Hash memo: 64 hex characters. Only one memo field may be set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_hash_hex: Option<String>,
 
-    /// Optional return memo (64 hex characters = 32 bytes).
-    ///
-    /// Mutually exclusive with `memo_text`, `memo_id`, `memo_hash_hex`.
+    /// Return memo: 64 hex characters. Only one memo field may be set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_return_hex: Option<String>,
 
-    /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`. For a C
-    /// address this is the inclusion bid.
+    #[doc = concat!(
+        help::fee!(),
+        " For a C address it is the bid for inclusion, and the network adds the resource fee.",
+    )]
     #[serde(default, rename = "fee", skip_serializing_if = "Option::is_none")]
     pub classic_base: Option<String>,
-    /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters without spaces. Protected profiles require it. Matching
-    /// retries replay status or resume at the stored fee within current caps.
-    /// Standard testnet validates and echoes a supplied id.
+    #[doc = help::business_id!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_id: Option<String>,
 }
@@ -239,86 +209,65 @@ pub struct StellarPayArgs {
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarPayCommitArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
+    #[doc = help::as_in_preparation!()]
     pub chain_id: String,
 
-    /// G-strkey of the source (funding) account (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     pub source: String,
 
-    /// G, M or C address of the recipient (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     pub destination: String,
 
-    /// Payment amount with explicit unit suffix (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-amount-unit" = "ui", "x-amount-decimals" = 7))]
     pub amount: Option<String>,
 
-    /// Payment amount as a raw stroop integer (same as simulate step).
-    ///
-    /// Mutually exclusive with `amount`. When set, the value is a decimal
-    /// string of a positive stroop integer with no unit suffix.
-    /// Stellar wire amounts are i64 stroops. Zero, a negative value, a
-    /// malformed value, and a value above `i64::MAX` are rejected.
+    #[doc = help::as_in_preparation!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount_in_stroops: Option<String>,
 
-    /// Asset descriptor (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     pub asset: String,
 
-    /// Optional UTF-8 text memo (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_text: Option<McpMemoTextArgument>,
 
-    /// Optional integer memo (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_id: Option<u64>,
 
-    /// Optional hash memo — 64 hex chars (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_hash_hex: Option<String>,
 
-    /// Optional return memo — 64 hex chars (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memo_return_hex: Option<String>,
 
-    /// Base64-url-no-pad nonce returned by the simulate step.
-    ///
-    /// HMAC-verified against `envelope_xdr`, `expires_at_unix_ms`, and the
-    /// registered commit tool name before signing. A direct protected operation whose
-    /// preparation stored its lasting intent needs none of the three fields;
-    /// every other commit requires all three.
+    #[doc = help::nonce!()]
     #[serde(default)]
     pub nonce: Option<String>,
 
-    /// Unix timestamp (milliseconds) at which the nonce expires.
-    ///
-    /// Must match the value returned by the simulate step exactly.
+    #[doc = help::expires_at_unix_ms!()]
     #[serde(default)]
     pub expires_at_unix_ms: Option<u64>,
 
-    /// Base64 XDR envelope returned by the simulate step.
-    ///
-    /// Passed verbatim to invocation-proof verification. Envelope-only commits
-    /// require byte equality. Canonical toolset commits sign a fresh candidate.
-    /// The envelope can supply an explicit fee after compaction. A changed policy or cap can still prevent a match.
+    // A toolset commit of a stored operation signs a fresh envelope, and this one supplies its
+    // fee.
+    #[doc = concat!(
+        help::envelope_xdr!(),
+        " A commit through stellar_toolset_invoke always needs it.",
+    )]
     #[serde(default)]
     pub envelope_xdr: Option<String>,
 
-    /// Wallet-issued approval nonce from the simulate-step `approval` block.
-    ///
-    /// Required when the simulate step returned an `approval` block. On
-    /// protected profiles a supplied nonce is verified under `Allow` too.
-    /// The server reads the recorded approval, checks an ordinary one against
-    /// the envelope hash and verifies a protected one against its durable
-    /// record. An undecided, altered or expired approval returns
-    /// `policy.approval_required`. A rejected, consumed or inconsistent one
-    /// returns its own code.
+    #[doc = help::approval_nonce!()]
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
-    /// The preparation's business id. Required on a protected profile.
-    /// A different id refuses with
-    /// `operation.business_id_mismatch`.
+    #[doc = help::as_in_preparation!()]
     #[serde(default)]
     pub business_id: Option<String>,
 }
@@ -801,7 +750,8 @@ impl WalletServer {
     /// store, under one lock and one clock observation.
     /// A verified policy binds the entry for recovery; without one, only the
     /// standard toolset path queues, as an unbound entry. A new bound entry records
-    /// `subject_kind`, which is the intent digest for a canonical operation.
+    /// `subject_kind`, which is the intent digest for a canonical operation. A
+    /// retained entry of another kind refuses.
     ///
     /// # Errors
     ///
@@ -1490,25 +1440,13 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_pay",
-        description = "Build a Payment transaction envelope and mint a single-use nonce \
-                       (simulate step). Supports native XLM and non-native assets. \
-                       The destination is a G, M or C address; an M address keeps its mux ID \
-                       and ledger reads use its G base account. \
-                       A C address is paid through the asset's contract: fee is then the \
-                       inclusion bid, and the total contract transfer cap limits the whole fee. \
-                       A memo with a C address refuses with \
-                       validation.contract_payment_memo_unsupported, and a W address with \
-                       validation.contract_payment_unavailable, before any \
-                       request; both steps check protected admission first. \
-                       Runs SEP-29 memo-required enforcement at simulate time on the primary RPC \
-                       for a G destination; an M or C destination skips it. \
-                       Pass business_id on a protected profile. A matching retry can return status alone or resume at the stored fee \
-                       within current caps. A simulation returns {envelope_xdr, nonce, expires_at_unix_ms, simulation}. \
-                       The result carries operational {latest_ledger, close_time_unix, \
-                       close_lag_seconds}, the endpoint ledger the readiness check observed. \
-                       The approval response includes profile and chain_id. \
-                       Pass the envelope, nonce and expiry to stellar_pay_commit to sign and submit. \
-                       destructive_hint=false; read_only_hint=false.",
+        description = concat!(
+            "Prepare a payment of XLM or an issued asset. Nothing is signed or sent. The \
+            recipient's account must exist; for a new one use stellar_create_account. Commit with \
+            stellar_pay_commit and the same payment fields, but without fee. A recipient that \
+            demands a memo refuses without one: ask the owner for it. ",
+            help::prepared!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_pay(
@@ -1885,6 +1823,14 @@ impl WalletServer {
         };
 
         let memo_json = memo_json(&memo);
+
+        // Read before the approval is stored, so a clock failure stores none.
+        let now_ms = match now_unix_ms() {
+            Ok(now_ms) => now_ms,
+            Err(error) => return Ok(super::common::policy_clock_result(&error)),
+        };
+        let expiry_unix_ms = now_ms.saturating_add(DEFAULT_NONCE_TTL_MS);
+
         let approval_block =
             if let DispatchOutcome::RequireApproval(ref approval) = dispatch_outcome {
                 let (created_at_ms, expires_at_ms) = match dispatch_outcome.captured_interval() {
@@ -1927,12 +1873,6 @@ impl WalletServer {
                 None
             };
 
-        let now_ms = match now_unix_ms() {
-            Ok(now_ms) => now_ms,
-            Err(error) => return Ok(super::common::policy_clock_result(&error)),
-        };
-        let expiry_unix_ms = now_ms.saturating_add(DEFAULT_NONCE_TTL_MS);
-
         let subject = match self
             .payment_nonce_subject(&envelope_xdr, contract.map(|prepared| &prepared.payment))
         {
@@ -1951,12 +1891,7 @@ impl WalletServer {
         .await?
         {
             Ok(n) => n,
-            Err(err) => {
-                return Ok(crate::tools::common::business_error_result(
-                    "nonce.mint_failed",
-                    err.to_string(),
-                ));
-            }
+            Err(err) => return Ok(nonce_mint_error_result(&err, None)),
         };
 
         let nonce_b64 = nonce.to_base64();
@@ -2128,28 +2063,10 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_pay_commit",
-        description = "Sign and submit a Payment transaction (commit step). \
-                       On a protected profile, ok:true and ledger describe the primary endpoint observation; \
-                       the receipt stays unresolved until checked stellar_transaction_status recovery. \
-                       An unresolved source and sequence refuses before signing with \
-                       submission.tx_already_submitted and the blocking transaction hash. \
-                       Takes the nonce, expires_at_unix_ms, and envelope_xdr returned \
-                       by stellar_pay. A direct protected commit of an intent stored under \
-                       business_id needs none of the three and rebuilds the envelope from \
-                       that intent at the fee per operation of the prepared envelope. \
-                       After compaction the envelope can supply an explicit fee. Policy or cap changes can prevent a match. \
-                       On a compacted conflict check stellar_transaction_status before using a new business_id. \
-                       Toolset commits retain the original triple as invocation proof while \
-                       refreshing canonical intent. Envelope-only commits require byte equality. Also pass \
-                       approval_nonce when the simulate step returned an approval block. Pass business_id on a protected profile. Checks SEP-29 for a G destination, \
-                       rebuilds the envelope, obtains the cross-check witness, signs via keyring, and submits. \
-                       An envelope with any contract call other than the verified payment to a C \
-                       destination refuses with validation.contract_payment_invalid. \
-                       Returns {tx_hash, ledger, cross_check}. \
-                       On submission.tx_timeout the outcome is unknown: pass \
-                       error.details.tx_hash to stellar_transaction_status, and never \
-                       resubmit. \
-                       destructive_hint=true; read_only_hint=false.",
+        description = concat!(
+            "Sign and send the payment that stellar_pay prepared. ",
+            help::commit!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn stellar_pay_commit(
@@ -3042,6 +2959,12 @@ pub(crate) mod tests {
             let memo = Memo::Id(45);
             let server = support::server(true);
             let preparation = preparation(&server, &source, &destination, &asset, &memo);
+            let exhausted = preparation.assemble(i64::MAX, 137, None, None);
+            assert_eq!(
+                exhausted.map_err(protocol).unwrap_err().message,
+                "envelope_build_error: XDR codec operation failed: the source account's sequence \
+                 has no successor"
+            );
             let bad = PayPreparation {
                 source: "invalid",
                 ..preparation
@@ -4764,9 +4687,10 @@ pub(crate) mod tests {
         reason = "test fixtures and assertions"
     )]
     async fn pay_explicit_fee_above_cap_names_mcp_fee_argument() {
-        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture =
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new(
+                "pay-fee",
+            );
 
         let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x21; 32]);
         let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x22; 32]);
@@ -4836,8 +4760,10 @@ pub(crate) mod tests {
         .rpc_url(rpc.uri())
         .classic_max_fee_per_op_stroops(Some(150))
         .build();
-        let server = WalletServer::new(profile).unwrap();
-        let args: StellarPayArgs = serde_json::from_value(json!({
+        let nonce_key = &profile.mcp_nonce_key_alias;
+        stellar_agent_network::keyring::load_or_mint_secret_32(nonce_key).unwrap();
+        let mut server = WalletServer::new(profile).unwrap();
+        let mut args: StellarPayArgs = serde_json::from_value(json!({
             "chain_id": "stellar:testnet",
             "source": source,
             "destination": dest,
@@ -4847,7 +4773,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
 
-        let result = server.call_stellar_pay(args).await.unwrap();
+        let result = server.call_stellar_pay(args.clone()).await.unwrap();
         let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
         assert_eq!(code, "fees.percentile_exceeds_cap");
         assert_eq!(
@@ -4882,6 +4808,38 @@ pub(crate) mod tests {
                 json!([stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr(&account)])
             );
         }
+
+        // Within the cap, only a failed clock refuses, and no such refusal
+        // leaves an approval request behind.
+        args.classic_base = Some("100".to_owned());
+        server.set_policy_engine_for_test(std::sync::Arc::new(
+            crate::tools::common::tests::MockPolicyEngine::returns(Ok(
+                stellar_agent_core::policy::Decision::RequireApproval(
+                    stellar_agent_core::policy::ApprovalRequest::new("nonce".into(), 600),
+                ),
+            )),
+        ));
+        server.set_payment_recovery_policy_for_test(fixture.current_policy());
+        let stored = || {
+            server
+                .open_payment_approval_store(&server.profile_name_for_approval())
+                .unwrap()
+                .len()
+        };
+        let paid = crate::tools::common::tests::after_each_clock_failure(async || {
+            let result = server.call_stellar_pay(args.clone()).await.unwrap();
+            if result.is_error == Some(true) {
+                assert_eq!(stored(), 0);
+            }
+            result
+        })
+        .await;
+        let paid = crate::tools::x402_create_payment::approval_tests::value(&paid);
+        assert!(
+            paid["data"]["approval"]["approval_nonce"].is_string(),
+            "{paid}"
+        );
+        assert_eq!(stored(), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]

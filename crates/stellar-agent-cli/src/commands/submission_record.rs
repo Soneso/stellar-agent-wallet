@@ -1964,7 +1964,7 @@ mod tests {
             let client = StellarRpcClient::new("http://127.0.0.1:9").unwrap();
             let report = self
                 .window
-                .reconcile_due(&self.profile, &client, None, None, now, 4)
+                .reconcile_due(&self.profile, &client, None, now, 4)
                 .await
                 .unwrap();
             assert_eq!(report.rpc_calls, 0, "local expiry asks no endpoint");

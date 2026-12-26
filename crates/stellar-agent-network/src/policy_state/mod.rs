@@ -221,7 +221,7 @@ pub use operations::{EphemeralOperations, OperationProvenance};
 pub use recovery::{
     EndpointPair, RecoveryAction, RecoveryAttemptResult, RecoveryError, RecoveryInclusion,
     RecoveryRefusal, RecoveryReport, RecoveryRequests, RecoveryResult, RecoverySubjectResult,
-    SubmissionObservation, submission_observation,
+    RecoverySurface, SubmissionObservation, submission_observation,
 };
 #[cfg(any(test, feature = "test-helpers"))]
 pub use recovery::{recover_outcomes, recover_sequences};
@@ -238,10 +238,10 @@ pub use store::{
     OwnerResetSignature, POLICY_STATE_KEY_FIELD, PersistedWindowStore, RECONCILE_BUDGET,
     RECONCILE_MIN_AGE_MS, ReconcileFailure, ReconcileFailureKind, ReconcileReport,
     RecordedTransaction, ReportedAnswer, ResetConsent, ResetError, ResetOutcome, ResetRecord,
-    ScheduleTerminal, SettledSubmission, SignedIntentLegView, SignedIntentView, StateDefect,
-    SubmissionAnchor, SubmissionHold, TotalUsage, TotalUsageError, UnrecordedAnswer,
-    deliver_accounting_expiries, deliver_accounting_expiry, drain_accounting_obligations,
-    project_accounting_expiries,
+    RotateKeyError, ScheduleTerminal, SettledSubmission, SignedIntentLegView, SignedIntentView,
+    StateDefect, StoredKey, SubmissionAnchor, SubmissionHold, TotalUsage, TotalUsageError,
+    UnrecordedAnswer, deliver_accounting_expiries, deliver_accounting_expiry,
+    drain_accounting_obligations, project_accounting_expiries,
 };
 pub(crate) use store::{EnvelopeExposure, UnsentReservation};
 
@@ -419,6 +419,12 @@ pub enum WindowStoreError {
         "`policy_window_state_key_id` names the reserved service `stellar-agent-toolsets` (validation.installation_key_coordinate)"
     )]
     InstallationKeyCoordinate,
+
+    /// The profile key coordinate names a policy pin.
+    #[error(
+        "`policy_window_state_key_id` names a policy pin; a policy pin changes only through a verified policy load (validation.policy_pin_coordinate)"
+    )]
+    PolicyPinCoordinate,
 
     /// A window bucket cannot admit the reservation.
     ///

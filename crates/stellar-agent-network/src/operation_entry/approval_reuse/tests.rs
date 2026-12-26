@@ -156,31 +156,6 @@ impl WinnerFixture {
         inbox.insert(entry, self.entry.created_at_unix_ms).unwrap();
     }
 
-    fn change_record(&self, change: impl FnOnce(&mut serde_json::Value)) {
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        const TAG_BYTES: usize = 32;
-        let bytes = std::fs::read(self.window.path()).unwrap();
-        let mut wire: serde_json::Value = serde_json::from_slice(&bytes[TAG_BYTES..]).unwrap();
-        change(&mut wire);
-        let mut changed = vec![0; TAG_BYTES];
-        changed.extend(serde_json::to_vec(&wire).unwrap());
-        std::fs::write(self.window.path(), changed).unwrap();
-        // Seal the edited fixture with a mock key and a supported numeric generation.
-        let coordinate = &self.profile.policy_window_state_key_id;
-        keyring_core::Entry::new(&coordinate.service, &coordinate.account)
-            .unwrap()
-            .set_password(&URL_SAFE_NO_PAD.encode([8_u8; 32]))
-            .unwrap();
-        keyring_core::Entry::new(
-            &coordinate.service,
-            &format!("{}-generation", coordinate.account),
-        )
-        .unwrap()
-        .set_password(&wire["generation"].as_u64().unwrap().to_string())
-        .unwrap();
-        self.window.resign(&self.profile, &[8; 32]).unwrap();
-    }
-
     fn validate(
         &self,
         now: u64,
@@ -259,7 +234,7 @@ fn reconcile_case(case: &str) {
     let mut fx = WinnerFixture::on_chain(kind, false, kind != ApprovedKind::X402Payment);
     if case == "wrong-kind" {
         fx.expected.kind = ApprovedKind::Claim;
-        fx.change_record(|wire| {
+        fx.window.reseal_edited_for_test(&fx.profile, |wire| {
             wire["approvals"]["records"][0]["kind"] = serde_json::json!("claim");
         });
     }
@@ -892,14 +867,14 @@ fn winner_comparison(field: &str) {
     match field {
         "kind" => {
             fx.expected.kind = ApprovedKind::Claim;
-            fx.change_record(|wire| {
+            fx.window.reseal_edited_for_test(&fx.profile, |wire| {
                 wire["approvals"]["records"][0]["kind"] = serde_json::json!("claim");
             });
         }
-        "record_kind" => fx.change_record(|wire| {
+        "record_kind" => fx.window.reseal_edited_for_test(&fx.profile, |wire| {
             wire["approvals"]["records"][0]["kind"] = serde_json::json!("claim");
         }),
-        "record_convention" => fx.change_record(|wire| {
+        "record_convention" => fx.window.reseal_edited_for_test(&fx.profile, |wire| {
             wire["approvals"]["records"][0]["subject_kind"] =
                 serde_json::json!(SubjectKind::IntentDigest);
         }),
@@ -918,22 +893,22 @@ fn winner_comparison(field: &str) {
                 stellar_agent_core::approval::subject::approval_subject_classic(envelope_xdr_b64);
             *envelope_sha256_hex = stellar_agent_core::hex::encode(&fx.expected.subject);
             fx.replace(changed);
-            fx.change_record(|wire| {
+            fx.window.reseal_edited_for_test(&fx.profile, |wire| {
                 wire["approvals"]["records"][0]["subject"] =
                     serde_json::json!(stellar_agent_core::hex::encode(&fx.expected.subject));
             });
         }
         "subject" => {
             fx.expected.subject = [7; 32];
-            fx.change_record(|wire| {
+            fx.window.reseal_edited_for_test(&fx.profile, |wire| {
                 wire["approvals"]["records"][0]["subject"] =
                     serde_json::json!(stellar_agent_core::hex::encode(&fx.expected.subject));
             });
         }
-        "record_subject" => fx.change_record(|wire| {
+        "record_subject" => fx.window.reseal_edited_for_test(&fx.profile, |wire| {
             wire["approvals"]["records"][0]["subject"] = serde_json::json!("07".repeat(32));
         }),
-        "intent" => fx.change_record(|wire| {
+        "intent" => fx.window.reseal_edited_for_test(&fx.profile, |wire| {
             wire["approvals"]["records"][0]["intent_digest"] = serde_json::json!("07".repeat(32));
             wire["operations"]["records"][0]["intent"]["envelope"]["intent_digest"] =
                 serde_json::json!("07".repeat(32));

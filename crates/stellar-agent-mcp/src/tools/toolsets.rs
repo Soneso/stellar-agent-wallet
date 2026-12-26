@@ -48,6 +48,7 @@ use stellar_agent_toolsets_runtime::{
     resolve_toolset_and_check, resolve_toolset_gated,
 };
 
+use super::help;
 use crate::server::WalletServer;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -88,25 +89,20 @@ struct StellarToolsetListArgs {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarToolsetInvokeArgs {
-    /// Package name of the installed toolset to invoke (e.g. `"balance-reporter"`).
+    /// `name` of the toolset, as stellar_toolset_list returns it.
     pub toolset: String,
 
-    /// Action to invoke — must be an exact registry tool name that the toolset's
-    /// declared capabilities grant (e.g. `"stellar_balances"`, `"stellar_pay"`).
+    /// Name of the wallet tool to call, for example `stellar_pay`.
     pub action: String,
 
-    /// CAIP-2 chain identifier passed to the routed tool.
-    ///
-    /// Required for tools that validate the chain identifier (`chain_id_required`).
-    /// For tools that do not require it, this field is still accepted and ignored.
+    // It replaces a `chain_id` in `args`.
+    #[doc = "Passed on to the tool as its `chain_id`; needed when that tool needs one. It must \
+        equal the chain of the wallet's profile."]
     #[serde(default)]
     pub chain_id: Option<String>,
 
-    /// Tool-specific arguments forwarded to the routed tool.
-    ///
-    /// The structure of this object depends on the specific tool being invoked.
-    /// For `stellar_balances` this must include `account_id` (G-strkey or M-strkey).
-    /// For `stellar_pay` this must include the payment parameters.
+    #[doc = "Object with the fields of the called tool, as that tool describes them, for example \
+        `{\"account_id\": \"G...\"}`."]
     #[serde(default)]
     pub args: serde_json::Value,
 }
@@ -256,12 +252,11 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_toolset_list",
-        description = "List all installed toolsets and their invocable actions. \
-                       Returns a JSON array with name, capabilities, allowed_tools, \
-                       version, and actions for each installed toolset. actions lists the \
-                       tools reachable without a grant; the gated signing commit tools are \
-                       not listed. \
-                       read_only_hint=true; destructive_hint=false.",
+        description = "List the installed toolsets: packages that let an agent use some tools of \
+            this wallet under extra limits. actions holds the names for action of \
+            stellar_toolset_invoke. The tools that sign, such as stellar_pay_commit, are not in \
+            actions; capabilities shows them as sign-payment and sign-rule-create. A toolset whose \
+            install record cannot be verified is left out.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_toolset_list(
@@ -359,19 +354,20 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_toolset_invoke",
-        description = "Invoke a named action of an installed toolset. `toolset` names the \
-                       package; `action` must be granted by the toolset's declared \
-                       capabilities, read from its authenticated install record. Signing \
-                       actions (sign-payment, sign-rule-create) route to the signing commit \
-                       tools behind a first-invoke grant. Payment consent follows the \
-                       composed policies; rule creation requires per-action approval. On \
-                       mainnet only the exact stellar_pay and stellar_pay_commit actions run, \
-                       after setup; every other action refuses. Payment commits exclude an \
-                       unresolved source and sequence before signing. ok:true describes the \
-                       primary endpoint observation; checked stellar_transaction_status recovery \
-                       establishes receipt finality on mainnet and protected testnet. \
-                       A toolset adds these gates; \
-                       it does not restrict the native tools this server also exposes.",
+        description = concat!(
+            "Call a wallet tool on behalf of an installed toolset, under the limits of that \
+            toolset. The answer is that of the called tool, and its rules apply. On mainnet only \
+            stellar_pay and stellar_pay_commit are eligible, and both require a build with \
+            mainnet-write. toolset.first_invoke_approval_required: the owner has not yet allowed \
+            this toolset to sign; repeat the same call once they say that it is allowed. \
+            policy.approval_required with error.details.approval: the payment itself waits for its \
+            own approval; repeat after it with its approval_nonce in args. Without \
+            error.details.approval report the refusal to the owner. stellar_pay_commit always \
+            needs envelope_xdr, nonce and expires_at_unix_ms here, also with business_id. ",
+            help::protected_success!(),
+            " ",
+            help::open_outcome!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn stellar_toolset_invoke(

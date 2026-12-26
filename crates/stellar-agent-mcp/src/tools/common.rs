@@ -298,8 +298,9 @@ fn policy_clock_refusal(error: &WalletLifecycleError) -> ToolError {
     ToolError::Business(policy_clock_result(error))
 }
 
-/// The tool result of [`policy_clock_refusal`]. The owned payment and
-/// toolset clock reads return it for an unreadable core clock.
+/// The tool result of [`policy_clock_refusal`]. The clock reads of the
+/// classic operations, the DeFi submissions and the toolsets return it for an
+/// unreadable core clock.
 pub(super) fn policy_clock_result(error: &WalletLifecycleError) -> rmcp::model::CallToolResult {
     ledger_err_result(&WalletError::WalletState(WalletStateError::clock_error(
         error,
@@ -317,7 +318,7 @@ pub(super) fn policy_clock_result(error: &WalletLifecycleError) -> rmcp::model::
 ///   is expected to branch on (`policy.deny.<reason>`, `policy.engine_required`,
 ///   `nonce.*`, …). These surface through the documented result envelope
 ///   (`is_error = true`, `ok: false`, `error.code`) like every other business
-///   error, carried here as a ready-to-return [`CallToolResult`].
+///   error, carried here as a ready-to-return `CallToolResult`.
 /// - **Protocol**: a genuine protocol fault or internal invariant (malformed
 ///   arguments via the dangerous-key guard, `tool.registry_missing`,
 ///   `chain_id mismatch`, a `spawn_blocking` join failure). These stay JSON-RPC
@@ -1991,11 +1992,11 @@ pub(crate) fn assert_mainnet_write_forbidden(result: &rmcp::model::CallToolResul
 ///
 /// Redacted variants:
 ///
-/// - [`NetworkError::AccountNotFound`]: `account_id` field is a full G-strkey;
+/// - `NetworkError::AccountNotFound`: `account_id` field is a full G-strkey;
 ///   redacted to first-5-last-5.
-/// - [`LedgerError::TrustlineMissing`]: `account` field is a full G-strkey;
+/// - `LedgerError::TrustlineMissing`: `account` field is a full G-strkey;
 ///   redacted to first-5-last-5.  `asset` is preserved verbatim (non-secret).
-/// - [`LedgerError::DestinationInvalid`]: `destination` field may be a full
+/// - `LedgerError::DestinationInvalid`: `destination` field may be a full
 ///   G-strkey; redacted to first-5-last-5.
 /// - [`ValidationError::MemoRequired`]: `destination` field is a full
 ///   G-strkey; redacted to first-5-last-5.
@@ -2132,7 +2133,7 @@ pub(super) fn decode_payment_required_input(
 // x402 value-descriptor helpers (shared by both x402 payment tools)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Builds the single x402-payment [`ValueLeg`] from `requirements` and the
+/// Builds the single x402-payment `ValueLeg` from `requirements` and the
 /// `amount` that [`stellar_agent_x402::exact::validate_requirements`] returned
 /// for them.
 ///
@@ -2678,14 +2679,15 @@ pub(super) struct AttestationKeyUnavailable;
 /// (as established by [`stellar_agent_core::profile::schema::KeyringEntryRef::default_attestation_key`]).
 /// The stored value is URL-safe base64 no-pad-encoded 32 bytes.
 ///
-/// A coordinate in the owner key namespace is refused before the read, and a
-/// key equal to the profile's owner public key is refused after decoding.
-/// Both refusals log `validation.key_matches_owner_public_key` at `warn`.
+/// A coordinate that names a policy pin, an owner key or the installation's
+/// key is refused before the read, and a key equal to the profile's owner
+/// public key is refused after decoding. Both refusals log their code at
+/// `warn`.
 ///
 /// # Errors
 ///
-/// [`AttestationKeyUnavailable`] on any keyring or decode failure and on an
-/// owner-key refusal.
+/// [`AttestationKeyUnavailable`] on any keyring or decode failure and on a
+/// refused coordinate or key.
 ///
 /// # Security
 ///
@@ -2699,21 +2701,21 @@ pub(super) fn load_attestation_key(
 
     let profile_name = stellar_agent_core::profile::name::profile_name_for_approval(profile);
     let entry_ref = &profile.attestation_key_id;
-    // The classified cause goes to the debug log only. An owner-key refusal is
-    // the operator's to fix, so its code is logged at warn.
-    let owner_refusal = |e: &stellar_agent_core::error::WalletError| {
+    // The classified cause goes to the debug log only. A refused coordinate or
+    // key is the operator's to fix, so its code is logged at warn.
+    let key_refusal = |e: &stellar_agent_core::error::WalletError| {
         tracing::warn!(
             profile = %profile_name,
             code = %e.code(),
-            "attestation key refused: it is or may be the owner public key"
+            "attestation key refused: it names a reserved keyring place or is the owner public key"
         );
         AttestationKeyUnavailable
     };
-    stellar_agent_core::profile::owner_key::refuse_owner_key_coordinate(
+    stellar_agent_core::profile::owner_key::refuse_reserved_key_coordinate(
         entry_ref,
         stellar_agent_core::approval::attest::ATTESTATION_KEY_FIELD,
     )
-    .map_err(|e| owner_refusal(&e))?;
+    .map_err(|e| key_refusal(&e))?;
     let entry = KeyringEntry::new(&entry_ref.service, &entry_ref.account).map_err(|e| {
         tracing::debug!(
             cause = ?classify_keyring_operation_error(&e, KeyringOperation::Construct, &entry_ref.service),
@@ -2759,7 +2761,7 @@ pub(super) fn load_attestation_key(
                 stellar_agent_core::error::ValidationError::KeyMatchesOwnerPublicKey { .. }
             )
         ) {
-            owner_refusal(&e)
+            key_refusal(&e)
         } else {
             tracing::debug!(error = %e, "owner key read failed for the attestation key check");
             AttestationKeyUnavailable
@@ -2959,7 +2961,7 @@ impl WalletServer {
     /// it to [`PolicyEngine::evaluate_with_value`](stellar_agent_core::policy::PolicyEngine::evaluate_with_value)
     /// so the value criteria size the exact effect that will be signed. A
     /// `MovesValue` tool that reaches this gate MUST supply
-    /// [`ValueClass::Value`]; supplying `ReadOnly`/`Opaque` makes the value
+    /// `ValueClass::Value`; supplying `ReadOnly`/`Opaque` makes the value
     /// criteria deny fail-closed (`policy.deny.unsizable_value_effect`).
     ///
     /// # Errors
@@ -4121,7 +4123,8 @@ fn envelope_decode_error_kind(
 /// `subject` holds the bytes the commit call authenticates: the envelope text,
 /// the subject of a contract payment, or the authorization id of an MPP charge.
 ///
-/// The inner result is the one of `mint`, so each tool keeps its own refusal.
+/// The inner result is the one of `mint`; [`nonce_mint_error_result`] builds the
+/// answer of its error.
 ///
 /// # Errors
 ///
@@ -4384,6 +4387,23 @@ fn nonce_verification_error_result(err: &NonceError) -> rmcp::model::CallToolRes
     }
 }
 
+/// Builds the business-error envelope of a preparation that cannot mint its nonce.
+///
+/// A nonce key at a reserved place, or equal to the owner public key, gets the
+/// refusal of the commit, so both steps name the same cause. Every other cause
+/// answers `other`, the tool's own refusal, or `nonce.mint_failed` without one.
+pub(super) fn nonce_mint_error_result(
+    err: &NonceError,
+    other: Option<rmcp::model::CallToolResult>,
+) -> rmcp::model::CallToolResult {
+    match err {
+        NonceError::ReservedKeyCoordinate(_) | NonceError::KeyMatchesOwnerPublicKey => {
+            nonce_verification_error_result(err)
+        }
+        _ => other.unwrap_or_else(|| business_error_result("nonce.mint_failed", err.to_string())),
+    }
+}
+
 /// Collapses commit-path memo, envelope-build, and oracle-build failures to the
 /// same public recovery envelope as expired/HMAC-mismatched nonces.
 ///
@@ -4466,9 +4486,9 @@ impl SuppliedProof {
 ///
 /// # Errors
 ///
-/// [`AuthorityRefusal::ApprovalRequired`] for an approval requirement without
-/// a proof, [`AuthorityRefusal::Gate`] with the gate's refusal, and
-/// [`AuthorityRefusal::Internal`] for an outcome without a `ProtectedDecision`
+/// `AuthorityRefusal::ApprovalRequired` for an approval requirement without
+/// a proof, `AuthorityRefusal::Gate` with the gate's refusal, and
+/// `AuthorityRefusal::Internal` for an outcome without a `ProtectedDecision`
 /// or a decision that gives no authority.
 #[allow(
     clippy::result_large_err,
@@ -6391,6 +6411,7 @@ pub(crate) mod tests {
 
     struct CacheAssertingPolicyEngine {
         observed: Arc<AtomicBool>,
+        got_snapshot: Arc<AtomicBool>,
     }
 
     impl PolicyEngine for CacheAssertingPolicyEngine {
@@ -6406,6 +6427,8 @@ pub(crate) mod tests {
             _sep45_sessions: Option<&dyn Sep45SessionView>,
             _now_ms: u64,
         ) -> Result<Decision, PolicyError> {
+            self.got_snapshot
+                .store(counterparty_cache.is_some(), Ordering::Release);
             if counterparty_cache
                 .map(|cache| cache.has_resolved("circle.com"))
                 .unwrap_or(false)
@@ -8317,8 +8340,10 @@ pub(crate) mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().ok();
         let observed = Arc::new(AtomicBool::new(false));
+        let got_snapshot = Arc::new(AtomicBool::new(false));
         let engine = CacheAssertingPolicyEngine {
             observed: Arc::clone(&observed),
+            got_snapshot: Arc::clone(&got_snapshot),
         };
         let mut server = make_server_with_engine(engine);
         server.counterparty_resolver = Arc::new(StubCounterpartyResolver);
@@ -8335,6 +8360,30 @@ pub(crate) mod tests {
             observed.load(Ordering::Acquire),
             "policy engine must observe live counterparty cache snapshot"
         );
+        assert!(got_snapshot.load(Ordering::Acquire));
+
+        // A cache key at a reserved place refuses the listing, so the policy
+        // evaluation gets no snapshot.
+        let mut profile = stellar_agent_core::profile::Profile::builder_testnet_named(
+            "reserved-cache-key",
+            "s",
+            "a",
+            "n",
+            "a",
+        )
+        .build();
+        profile.counterparty_cache_key_id =
+            stellar_agent_core::profile::schema::KeyringEntryRef::toolset_pin_key();
+        server.counterparty_resolver =
+            stellar_agent_network::counterparty::resolver_for_profile(&profile);
+        let result = server
+            .dispatch_gate("stellar_balances", &star_tool_value(), "stellar:testnet")
+            .await;
+        assert!(
+            !matches!(result, Ok(DispatchOutcome::Allow(_))),
+            "{result:?}"
+        );
+        assert!(!got_snapshot.load(Ordering::Acquire));
     }
 
     // ── dispatch_gate: Decision::Deny(PerTxCapExceeded) → policy.deny.per_tx_cap_exceeded ──
@@ -11031,6 +11080,40 @@ pub(crate) mod tests {
     pub(crate) fn window_state(path: &std::path::Path) -> Option<Value> {
         let bytes = std::fs::read(path).ok()?;
         Some(serde_json::from_slice(&bytes[32..]).unwrap())
+    }
+
+    /// Repeats `call` with a clock that fails from its first read on, then from
+    /// its second, and so on. Each failure is `wallet.clock_error`; the first
+    /// call that meets no failure returns its result.
+    pub(crate) async fn after_each_clock_failure(
+        call: impl AsyncFn() -> rmcp::model::CallToolResult,
+    ) -> rmcp::model::CallToolResult {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use stellar_agent_core::timefmt::{MockClock, now_unix_ms, test_clock};
+        let now = now_unix_ms().unwrap();
+        let mut readable = 0;
+        loop {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&reads);
+            let _clock = test_clock::install(Arc::new(MockClock::new(move || {
+                if counted.fetch_add(1, Ordering::SeqCst) < readable {
+                    return Ok(now);
+                }
+                Err(
+                    stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                        detail: "clock unavailable".into(),
+                        source: None,
+                    },
+                )
+            })));
+            let result = call().await;
+            if reads.load(Ordering::SeqCst) <= readable {
+                return result;
+            }
+            let (code, message, _) = assert_business_envelope(&result);
+            assert_eq!(code, "wallet.clock_error", "{readable} readable: {message}");
+            readable += 1;
+        }
     }
 
     /// The one clawback opt-in request in the approval store of `server`, whose
@@ -18988,11 +19071,18 @@ pub(crate) mod tests {
         /// surfaces `wallet.clock_error` across all four MCP classic prepares,
         /// all four MCP classic commits (both routes), and both MCP x402 tools,
         /// without collapsing to `endpoint_not_ready` or `payment_build_failed`.
+        /// A clock that fails only after readiness, at the first account read,
+        /// surfaces the same code from the prepares and the commits.
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn public_readiness_clock_failure_matrix() {
+            let clock_failures = || {
+                ["getLedgers", "getLedgerEntries"]
+                    .into_iter()
+                    .flat_map(|trigger| Tool::ALL.into_iter().map(move |tool| (tool, trigger)))
+            };
             let install_armed_clock = |flag: Arc<AtomicBool>| {
                 let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
                 stellar_agent_core::timefmt::test_clock::install(Arc::new(
@@ -19012,28 +19102,30 @@ pub(crate) mod tests {
             };
 
             // 1. All four classic prepares.
-            for tool in Tool::ALL {
+            for (tool, trigger) in clock_failures() {
                 let (f, control, _primary) = routed_prepare_fixture(|raw| raw).await;
                 let flag = Arc::new(AtomicBool::new(false));
                 let arm = Arc::clone(&flag);
                 control.on_request(move |method| {
-                    if method == "getLedgers" {
+                    if method == trigger {
                         arm.store(true, Ordering::SeqCst);
                     }
                 });
                 let _clock = install_armed_clock(Arc::clone(&flag));
                 let args = tool.prepare_args(&f);
                 let res = wire(&tool.prepare(&f.server, &args).await);
-                assert_eq!(res["ok"], false, "prepare {tool:?} clock: {res}");
+                assert_eq!(res["ok"], false, "prepare {tool:?} {trigger} clock: {res}");
                 assert_eq!(
                     res["error"]["code"], "wallet.clock_error",
-                    "prepare {tool:?} clock: {res}"
+                    "prepare {tool:?} {trigger} clock: {res}"
                 );
-                assert_eq!(control.count("getLedgerEntries"), 0);
+                if trigger == "getLedgers" {
+                    assert_eq!(control.count("getLedgerEntries"), 0);
+                }
             }
 
             // 2. All four classic commits (envelope & canonical).
-            for tool in Tool::ALL {
+            for (tool, trigger) in clock_failures() {
                 for route in ["envelope", "canonical"] {
                     let run = if route == "envelope" {
                         ClassicRun::new(tool).await.envelope_route()
@@ -19044,7 +19136,7 @@ pub(crate) mod tests {
                     let flag = Arc::new(AtomicBool::new(false));
                     let arm = Arc::clone(&flag);
                     run.control.on_request(move |method| {
-                        if method == "getLedgers" {
+                        if method == trigger {
                             arm.store(true, Ordering::SeqCst);
                         }
                     });
@@ -19058,10 +19150,13 @@ pub(crate) mod tests {
                         }
                         run.commit_with(args).await
                     };
-                    assert_eq!(res["ok"], false, "commit {tool:?} {route} clock: {res}");
+                    assert_eq!(
+                        res["ok"], false,
+                        "commit {tool:?} {route} {trigger} clock: {res}"
+                    );
                     assert_eq!(
                         res["error"]["code"], "wallet.clock_error",
-                        "commit {tool:?} {route} clock: {res}"
+                        "commit {tool:?} {route} {trigger} clock: {res}"
                     );
                     assert_eq!(run.seed_reads(), 0);
                     assert_eq!(run.control.count("sendTransaction"), 0);
@@ -20825,6 +20920,97 @@ pub(crate) mod tests {
             }
         }
 
+        /// Runs `prepare` once for each nonce key that the mint refuses. A
+        /// reserved place and an owner key answer the code and text of that
+        /// refusal; a missing key answers `other`.
+        async fn assert_mint_refusals(
+            server: &mut WalletServer,
+            other: &str,
+            prepare: impl AsyncFn(&WalletServer) -> rmcp::model::CallToolResult,
+        ) {
+            use base64::Engine as _;
+            const NAME: &str = "nonce-refusal";
+            let owner_key = [0x44; 32];
+            let equal_key = KeyringEntryRef::new(NAME, "equal-to-owner-key");
+            put(
+                &KeyringEntryRef::default_owner_key(NAME),
+                &stellar_agent_core::profile::owner_key::encode_owner_public_key(&owner_key),
+            );
+            put(
+                &equal_key,
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(owner_key),
+            );
+            for (nonce_key, code) in [
+                (
+                    KeyringEntryRef::new("stellar-agent-policy-window-other", "default-policy-pin"),
+                    "validation.policy_pin_coordinate",
+                ),
+                (
+                    KeyringEntryRef::new("stellar-agent-toolsets", "pin-key"),
+                    "validation.installation_key_coordinate",
+                ),
+                (
+                    KeyringEntryRef::default_owner_key("other"),
+                    "validation.key_matches_owner_public_key",
+                ),
+                (equal_key, "validation.key_matches_owner_public_key"),
+                (KeyringEntryRef::new(NAME, "missing"), other),
+            ] {
+                let mut profile = server.security_profile().clone();
+                profile.mcp_nonce_key_alias = nonce_key;
+                let mint = stellar_agent_nonce::NonceMint::from_profile(&profile, NAME).unwrap();
+                let refusal = mint.has_usable_key();
+                server.nonce_mint = Arc::new(mint);
+                let (answered, message, text) = assert_business_envelope(&prepare(server).await);
+                assert_eq!(answered, code, "{text}");
+                if code != other {
+                    assert_eq!(message, refusal.unwrap_err().to_string(), "{text}");
+                }
+            }
+        }
+
+        /// Every preparation that mints a nonce names a refused nonce key as the
+        /// commit does, and keeps its own code for another cause.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn every_preparation_names_a_refused_nonce_key() {
+            for tool in Tool::ALL {
+                let mut run = ClassicRun::allowed(tool).await;
+                let prepared = tool.prepare_args(&run.f);
+                assert_mint_refusals(&mut run.f.server, "nonce.mint_failed", async |server| {
+                    let mut args = prepared.clone();
+                    args["business_id"] = serde_json::json!(fresh_business_id());
+                    tool.prepare(server, &args).await
+                })
+                .await;
+            }
+
+            const MPP_PROFILE: &str = "mpp-nonce-refusal";
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = StellarAgentHomeGuard::new(home.path());
+            keyring_mock::install().unwrap();
+            let payer = crate::tools::mainnet_entry_refusal_tests::SOURCE_G;
+            let rpc = wiremock::MockServer::start().await;
+            crate::tools::x402_create_payment::approval_tests::mount_rpc(&rpc, payer).await;
+            let mut server = WalletServer::new(
+                Profile::builder_testnet_named(MPP_PROFILE, "svc", payer, "n-svc", "n-acct")
+                    .with_noop_engine()
+                    .rpc_url(rpc.uri())
+                    .build(),
+            )
+            .unwrap();
+            let challenge = crate::tools::mpp::tests::challenge(payer);
+            assert_mint_refusals(&mut server, "mpp.state_unavailable", async |server| {
+                server
+                    .call_stellar_mpp_charge_prepare(MPP_PROFILE.to_owned(), challenge.clone())
+                    .await
+                    .unwrap()
+            })
+            .await;
+        }
+
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial(clock)]
@@ -20861,7 +21047,7 @@ pub(crate) mod tests {
                 assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
                 assert!(
                     !is_consumed(&stored_approval(&run.f, &run.entry.approval_nonce).unwrap()),
-                    "{tool:?}: no tombstone without a send"
+                    "{tool:?}: a canonical record keeps the approval for a retry"
                 );
                 // The mint spent the approval nonce on its durable record
                 // although nothing was sent.

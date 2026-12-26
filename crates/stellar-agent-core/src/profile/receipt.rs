@@ -783,8 +783,9 @@ pub struct SubmissionReceipt {
     /// receipt to `Reorged`.  This 2-poll confirmation rule reduces false
     /// positives from read-replica lag.
     ///
-    /// Reset to `None` when the receipt is demoted (i.e. once `Reorged` is
-    /// written the field is no longer needed).
+    /// [`ReceiptStore::clear_reorg_pending`] resets it to `None` when the
+    /// transaction is found again. A demotion to `Reorged` keeps the value,
+    /// which only a `Success` receipt uses.
     ///
     /// This field is internal bookkeeping: `skip_serializing_if = "Option::is_none"`
     /// keeps the persisted JSON clean; absent means "no pending first-miss".
@@ -793,14 +794,15 @@ pub struct SubmissionReceipt {
 
     /// Whether the signed envelope may have left the wallet.
     ///
-    /// A new `Pending` receipt is written with `false`. A submission path sets
-    /// it to `true` through [`ReceiptStore::mark_submitted`] after recording
-    /// the receipt and before its first `sendTransaction` call. A path that
-    /// learns the envelope may have left the wallet by other means, such as
-    /// an exposed intent or a window record of exposure, sets it as well. A
-    /// receipt the store writes without a pending insert (a checked
-    /// projection, a recovery from a reservation, a finalize upsert) carries
-    /// `true`. `abandon_pre_submit`
+    /// A new `Pending` receipt is written with `false`, or with `true` when
+    /// [`ReceiptStore::begin_submission_to`] claims it for an operation whose
+    /// signed material is already out. A submission path sets it to `true`
+    /// through [`ReceiptStore::mark_submitted`] after recording the receipt
+    /// and before its first `sendTransaction` call. A path that learns the envelope may have left the wallet by other means, such as
+    /// an exposed intent or a window record of exposure, sets it through
+    /// [`ReceiptStore::mark_submitted_after_exposure`]. A receipt the store
+    /// writes without a pending insert (a checked projection, a recovery from
+    /// a reservation, a finalize upsert) carries `true`. `abandon_pre_submit`
     /// removes the receipt only when this is `false`, preventing abandonment
     /// of an already-submitted transaction.
     ///
@@ -820,9 +822,9 @@ pub struct SubmissionReceipt {
     /// making it un-abandonable.  `abandon_pre_submit` therefore removes only
     /// a receipt whose stored entry records `submitted` as `false`.
     ///
-    /// `false` IS written to disk when a fresh Pending entry is created: the
-    /// `skip_serializing_if` attribute is intentionally absent so
-    /// a fresh receipt reloaded after a crash keeps `submitted = false` and
+    /// `false` IS written to disk when an unexposed Pending entry is created:
+    /// the `skip_serializing_if` attribute is intentionally absent so
+    /// such a receipt reloaded after a crash keeps `submitted = false` and
     /// remains a valid abandon candidate until `mark_submitted` flips it.
     #[serde(default = "receipt_submitted_default")]
     pub submitted: bool,
@@ -995,12 +997,14 @@ pub enum ReceiptStoreError {
     /// A status transition or receipt update the store refuses.
     ///
     /// The receipt's recorded outcome may not be replaced by the requested
-    /// one: a receipt never returns to `Pending`, and a receipt whose outcome
-    /// is recorded as unknown moves only to `Success` or `Failed`. The store
-    /// also refuses a request for an absent receipt and one whose identity
-    /// conflicts with the stored receipt. In those cases, `from` holds
-    /// `"absent"` or `"conflicting identity"` in place of a status, and `to`
-    /// names the requested status or operation.
+    /// one: a receipt never returns to `Pending`, a receipt whose outcome is
+    /// recorded as unknown moves only to `Success` or `Failed`, and only
+    /// [`ReceiptStore::finalize_reorged`] records `Reorged`. The mark before a
+    /// send ([`ReceiptStore::mark_submitted`]) needs a `Pending` receipt. The
+    /// store also refuses a request for an absent receipt and one whose
+    /// identity conflicts with the stored receipt. In those cases, `from`
+    /// holds `"absent"` or `"conflicting identity"` in place of a status, and
+    /// `to` names the requested status or operation.
     #[error("receipt status transition from '{from}' to '{to}' is refused")]
     InvalidTransition {
         /// The status the receipt currently holds, or `"absent"` or
@@ -1010,6 +1014,16 @@ pub enum ReceiptStoreError {
         to: &'static str,
     },
 }
+
+/// What [`ReceiptStoreError::InvalidTransition`] reports as `from` when no
+/// receipt exists. No [`ReceiptStatus::label`] has this value, so a refusal
+/// for a missing receipt cannot be read as one for a stored status.
+const ABSENT_RECEIPT: &str = "absent";
+
+/// What [`ReceiptStoreError::InvalidTransition`] reports as `to` when a receipt
+/// refuses the submitted mark. The mark is a field of the receipt and not a
+/// [`ReceiptStatus`], so no status label names it.
+const SUBMITTED_MARK: &str = "submitted";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ReceiptStore
@@ -1613,6 +1627,7 @@ impl ReceiptStore {
             recorded_at_ledger,
             None,
             destinations,
+            false,
         )?;
 
         Ok(BeginOutcome::Winner)
@@ -1836,6 +1851,7 @@ impl ReceiptStore {
             approval_nonce,
             Some(releases),
             &PaymentDestinations::None,
+            false,
         )
     }
 
@@ -1848,6 +1864,9 @@ impl ReceiptStore {
     /// confirms every such holder through
     /// [`SequenceReleases::carries_approval`].
     /// `destinations` records the envelope's complete payment provenance.
+    /// `submitted` is the first value of [`SubmissionReceipt::submitted`]. Pass
+    /// `true` when signed material of the operation already left the wallet, so
+    /// that a stop right after the claim leaves no receipt that reads as unsent.
     ///
     /// # Errors
     ///
@@ -1872,6 +1891,7 @@ impl ReceiptStore {
         approval_nonce: Option<&str>,
         releases: Option<&dyn SequenceReleases>,
         destinations: &PaymentDestinations,
+        submitted: bool,
     ) -> Result<BeginSubmissionOutcome, ReceiptStoreError> {
         let releases = releases.unwrap_or(&NoSequenceReleases);
         let mut session = self.write_session()?;
@@ -1908,6 +1928,7 @@ impl ReceiptStore {
             recorded_at_ledger,
             approval_nonce,
             destinations,
+            submitted,
         )?;
 
         Ok(BeginSubmissionOutcome::Recorded)
@@ -1964,7 +1985,7 @@ impl ReceiptStore {
         let mut session = self.write_session()?;
         let receipt = session.guard.map.get_mut(envelope_hash).ok_or(
             ReceiptStoreError::InvalidTransition {
-                from: "absent",
+                from: ABSENT_RECEIPT,
                 to: "approval_settled",
             },
         )?;
@@ -1987,12 +2008,14 @@ impl ReceiptStore {
     ///
     /// A receipt never returns to `Pending`, and a receipt whose outcome is
     /// recorded as unknown (`Ambiguous`, `ClearedByOperator`) moves only to
-    /// `Success` or `Failed` ([`ReceiptStatus::is_definitive_outcome`]). The
-    /// rule checks statuses only; the caller holds the evidence for the
-    /// status it writes. A transition the rule refuses returns
+    /// `Success` or `Failed` ([`ReceiptStatus::is_definitive_outcome`]).
+    /// `Reorged` is refused for every receipt, an absent and an already
+    /// `Reorged` one included: [`Self::finalize_reorged`] records it with the
+    /// prior ledger. The rule checks statuses only; the caller holds the
+    /// evidence for the status it writes. A transition the rule refuses returns
     /// [`ReceiptStoreError::InvalidTransition`] and leaves the receipt as it
-    /// stands; writing the status a receipt already holds is accepted and
-    /// refreshes its ledger.
+    /// stands; writing any other status a receipt already holds is accepted
+    /// and refreshes its ledger.
     ///
     /// # Release evidence
     ///
@@ -2077,7 +2100,10 @@ impl ReceiptStore {
     /// [`ReleaseEvidence::AccountingExpired`]. A `ClearedByOperator`,
     /// `Success`, `Failed` or `Reorged` receipt keeps its status and code.
     /// Every receipt records the decision identifier in
-    /// [`SubmissionReceipt::settlement_decision_id`].
+    /// [`SubmissionReceipt::settlement_decision_id`]. A receipt that already
+    /// holds the projection is not rewritten: the store confirms the file and
+    /// its directory durable instead, because an earlier write can fail after
+    /// its rename.
     ///
     /// The receipt is display data. The caller reads the projection from
     /// authenticated window state, and the receipt can be rebuilt from it.
@@ -2087,8 +2113,8 @@ impl ReceiptStore {
     /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
     /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
     ///   sidecar lock for the whole retry window.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on read or
-    ///   persist failure.
+    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on read,
+    ///   persist or durability failure.
     ///
     /// # Panics
     ///
@@ -2110,7 +2136,7 @@ impl ReceiptStore {
                         || (receipt.status == ReceiptStatus::Ambiguous
                             && receipt.release_code == Some(ReleaseEvidence::AccountingExpired)))
                 {
-                    return Ok(());
+                    return confirm_durable(&session.guard);
                 }
                 if open {
                     receipt.status = ReceiptStatus::Ambiguous;
@@ -2228,9 +2254,8 @@ impl ReceiptStore {
     ) -> Result<(), ReceiptStoreError> {
         let mut session = self.write_session()?;
 
-        if let Some(existing) = session.guard.map.get(envelope_hash) {
-            check_transition(&existing.status, &status)?;
-        }
+        let stored = session.guard.map.get(envelope_hash);
+        check_transition(stored.map(|receipt| &receipt.status), &status)?;
         let keeps_evidence = status == ReceiptStatus::Ambiguous;
 
         // Upsert: update existing entry or insert a minimal terminal receipt.
@@ -2392,7 +2417,7 @@ impl ReceiptStore {
 
         let Some(r) = session.guard.map.get_mut(envelope_hash) else {
             return Err(ReceiptStoreError::InvalidTransition {
-                from: "absent",
+                from: ABSENT_RECEIPT,
                 to: ReceiptStatus::ClearedByOperator.label(),
             });
         };
@@ -2430,18 +2455,22 @@ impl ReceiptStore {
     /// # Success-only guard
     ///
     /// Only receipts with `status == Success` are demotable to `Reorged`.
-    /// If the entry is missing **or** has any other status (`Pending`, `Failed`,
-    /// `Ambiguous`, already `Reorged`), this method is a **clean no-op**;
-    /// it returns `Ok(())` without modifying the store.  This ensures that
+    /// If the entry is missing **or** has any other status, this method returns
+    /// `Ok(())` without modifying the store.  This ensures that
     /// already-terminal non-Success states cannot be corrupted by a stale
     /// reconciliation call.
+    ///
+    /// For a receipt that is already `Reorged`, it first confirms that the
+    /// stored demotion is durable, because the earlier write can have failed
+    /// after it replaced the file.
     ///
     /// # Errors
     ///
     /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
     /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
     ///   sidecar lock for the whole retry window.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
+    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist
+    ///   or durability failure.
     ///
     /// # Panics
     ///
@@ -2449,53 +2478,106 @@ impl ReceiptStore {
     pub fn finalize_reorged(&self, envelope_hash: &str) -> Result<(), ReceiptStoreError> {
         let mut session = self.write_session()?;
 
-        if let Some(r) = session.guard.map.get_mut(envelope_hash) {
-            if r.status != ReceiptStatus::Success {
-                return Ok(());
-            }
-            r.prior_ledger = r.ledger;
-            r.status = ReceiptStatus::Reorged;
-            r.ledger = None;
-        } else {
+        let Some(r) = session.guard.map.get_mut(envelope_hash) else {
             return Ok(());
+        };
+        match r.status {
+            ReceiptStatus::Success => {}
+            ReceiptStatus::Reorged => return confirm_durable(&session.guard),
+            _ => return Ok(()),
         }
+        r.prior_ledger = r.ledger;
+        r.status = ReceiptStatus::Reorged;
+        r.ledger = None;
 
         persist_locked(&mut session.guard)
     }
 
-    /// Marks the receipt for `envelope_hash` as submitted (sets `submitted = true`).
+    /// Marks the `Pending` receipt for `envelope_hash` as submitted before a send.
     ///
     /// The mark records that the envelope may have left the wallet. A
     /// submission path sets it after recording the receipt and **before** its
-    /// first `sendTransaction` call, and whenever it learns the envelope may
-    /// have reached the network by other means, so that crash-recovery can
-    /// distinguish "Pending but never sent" (safe to abandon) from "Pending and
-    /// possibly on the network" (must be polled / cannot be abandoned).
+    /// first `sendTransaction` call, so that crash-recovery can distinguish
+    /// "Pending but never sent" (safe to abandon) from "Pending and possibly on
+    /// the network" (must be polled / cannot be abandoned).
     ///
-    /// If the entry does not exist or is already in a terminal state, this is a
-    /// clean no-op.
+    /// Only a `Pending` receipt passes, also when it already carries the mark.
+    /// Another process can withdraw the receipt or settle it while the checks
+    /// before the send run. An absent or operator-cleared receipt no longer
+    /// holds its sequence, so a send could pay a rebuilt payment twice. A path
+    /// that has already exposed signed material uses
+    /// [`Self::mark_submitted_after_exposure`].
+    ///
+    /// A receipt that already carries the mark is not rewritten: the store
+    /// confirms the file and its directory durable instead, because an earlier
+    /// write can fail after its rename.
     ///
     /// # Errors
     ///
+    /// - [`ReceiptStoreError::InvalidTransition`] with `to: "submitted"` when
+    ///   the receipt is absent or its status is not `Pending`.
     /// - [`ReceiptStoreError::MutexPoisoned`] if the lock is poisoned.
     /// - [`ReceiptStoreError::WriterLocked`] if another process holds the
     ///   sidecar lock for the whole retry window.
-    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on persist failure.
+    /// - [`ReceiptStoreError::Io`] or [`ReceiptStoreError::Json`] on read,
+    ///   persist or durability failure.
     ///
     /// # Panics
     ///
     /// Never panics.
     pub fn mark_submitted(&self, envelope_hash: &str) -> Result<(), ReceiptStoreError> {
+        self.mark_submitted_where(envelope_hash, |status| *status == ReceiptStatus::Pending)
+    }
+
+    /// Marks a receipt whose envelope may already have left the wallet as
+    /// submitted, whatever its status, and leaves the status as it is.
+    ///
+    /// The mark permits no send. It keeps the record of an exposure truthful
+    /// when the receipt was cleared or settled in the meantime, so that the
+    /// receipt is never read as unsent. A repeated mark confirms durability as
+    /// [`Self::mark_submitted`] does.
+    ///
+    /// # Errors
+    ///
+    /// - [`ReceiptStoreError::InvalidTransition`] with `from: "absent"` when
+    ///   no receipt exists for `envelope_hash`.
+    /// - The store errors [`Self::mark_submitted`] names.
+    ///
+    /// # Panics
+    ///
+    /// Never panics.
+    pub fn mark_submitted_after_exposure(
+        &self,
+        envelope_hash: &str,
+    ) -> Result<(), ReceiptStoreError> {
+        self.mark_submitted_where(envelope_hash, |_| true)
+    }
+
+    /// Sets the submitted mark when `accepts` admits the receipt's status.
+    fn mark_submitted_where(
+        &self,
+        envelope_hash: &str,
+        accepts: fn(&ReceiptStatus) -> bool,
+    ) -> Result<(), ReceiptStoreError> {
+        let refused = |from| ReceiptStoreError::InvalidTransition {
+            from,
+            to: SUBMITTED_MARK,
+        };
         let mut session = self.write_session()?;
 
-        if let Some(r) = session.guard.map.get_mut(envelope_hash)
-            && !r.submitted
-        {
-            r.submitted = true;
-            persist_locked(&mut session.guard)?;
+        let receipt = session
+            .guard
+            .map
+            .get_mut(envelope_hash)
+            .ok_or(refused(ABSENT_RECEIPT))?;
+        if !accepts(&receipt.status) {
+            return Err(refused(receipt.status.label()));
         }
-
-        Ok(())
+        if receipt.submitted {
+            return confirm_durable(&session.guard);
+        }
+        receipt.submitted = true;
+        persist_locked(&mut session.guard)
     }
 
     /// Removes a `Pending` receipt that was never submitted to the network.
@@ -2506,9 +2588,9 @@ impl ReceiptStore {
     ///
     /// # Design invariant
     ///
-    /// `submitted == false` means `send_transaction` was never called, so there
-    /// is no double-apply risk: the inner transaction was never exposed to the
-    /// network.  Removing the receipt allows a subsequent call for the same key
+    /// `submitted == false` means `send_transaction` was never called and no
+    /// signed material of the operation was out at the claim, so there is no
+    /// double-apply risk.  Removing the receipt allows a subsequent call for the same key
     /// to re-enter as winner and retry (e.g. after a transient signing failure).
     ///
     /// `submitted == true` means the transaction MAY have reached the network;
@@ -2777,6 +2859,7 @@ fn insert_pending(
     recorded_at_ledger: u32,
     approval_nonce: Option<&str>,
     destinations: &PaymentDestinations,
+    submitted: bool,
 ) -> Result<(), ReceiptStoreError> {
     let receipt = SubmissionReceipt {
         unsigned_envelope_sha256: unsigned_identity.map(|hash| crate::hex::encode(&hash)),
@@ -2793,7 +2876,7 @@ fn insert_pending(
         max_time,
         prior_ledger: None,
         reorg_pending_at_ledger: None,
-        submitted: false,
+        submitted,
         approval_nonce: approval_nonce.map(str::to_owned),
         approval_consumed: false,
         recovered_from_reservation: false,
@@ -2807,32 +2890,36 @@ fn insert_pending(
     persist_locked(guard)
 }
 
-/// Applies the [`ReceiptStore::finalize`] transition rule.
-fn check_transition(from: &ReceiptStatus, to: &ReceiptStatus) -> Result<(), ReceiptStoreError> {
-    if from == to {
-        return Ok(());
-    }
-    let allowed = if *to == ReceiptStatus::Pending {
+/// Applies the [`ReceiptStore::finalize`] transition rule. `from` is `None`
+/// when no receipt is stored.
+fn check_transition(
+    from: Option<&ReceiptStatus>,
+    to: &ReceiptStatus,
+) -> Result<(), ReceiptStoreError> {
+    let allowed = match from {
+        // A re-org demotion has its own entry point, which carries the prior
+        // ledger this one would drop.
+        _ if *to == ReceiptStatus::Reorged => false,
+        None => true,
+        Some(from) if from == to => true,
         // A submission that has been recorded never becomes un-recorded.
-        false
-    } else {
-        match from {
-            // A receipt that has not settled yet accepts any recorded outcome.
-            ReceiptStatus::Pending => true,
-            // An unknown outcome moves only to a settled outcome.
-            ReceiptStatus::Ambiguous | ReceiptStatus::ClearedByOperator => {
-                to.is_definitive_outcome()
-            }
-            // A recorded outcome stands; a re-org demotion has its own
-            // entry point, which carries the prior ledger this one would drop.
-            ReceiptStatus::Success | ReceiptStatus::Failed { .. } | ReceiptStatus::Reorged => false,
+        Some(_) if *to == ReceiptStatus::Pending => false,
+        // A receipt that has not settled yet accepts any recorded outcome.
+        Some(ReceiptStatus::Pending) => true,
+        // An unknown outcome moves only to a settled outcome.
+        Some(ReceiptStatus::Ambiguous | ReceiptStatus::ClearedByOperator) => {
+            to.is_definitive_outcome()
+        }
+        // A recorded outcome stands.
+        Some(ReceiptStatus::Success | ReceiptStatus::Failed { .. } | ReceiptStatus::Reorged) => {
+            false
         }
     };
     if allowed {
         Ok(())
     } else {
         Err(ReceiptStoreError::InvalidTransition {
-            from: from.label(),
+            from: from.map_or(ABSENT_RECEIPT, ReceiptStatus::label),
             to: to.label(),
         })
     }
@@ -3204,6 +3291,7 @@ mod tests {
                 None,
                 None,
                 &PaymentDestinations::Single(muxed.clone()),
+                false,
             )
             .unwrap();
         let projection = checked(ReceiptStatus::Success, Some(120));
@@ -3248,6 +3336,7 @@ mod tests {
                             .clone()
                             .map(PaymentDestinations::Single)
                             .unwrap_or_default(),
+                        false,
                     )
                     .unwrap();
                 let before = std::fs::read(store.file_path().unwrap()).unwrap();
@@ -3758,43 +3847,117 @@ mod tests {
         assert_eq!(after.status, ReceiptStatus::Pending);
     }
 
-    /// `mark_submitted` on an unknown hash is a clean no-op.
+    /// `mark_submitted` refuses an unknown hash and records nothing. Success
+    /// would be wrong here: the caller sends next, and that send would have no
+    /// receipt.
     #[test]
-    fn mark_submitted_unknown_hash_is_noop() {
+    fn mark_submitted_refuses_an_unknown_hash() {
         let (_dir, store) = open_temp_store();
-        store.mark_submitted(HASH_A).unwrap();
+        assert!(matches!(
+            store.mark_submitted(HASH_A),
+            Err(ReceiptStoreError::InvalidTransition {
+                from: "absent",
+                to: "submitted"
+            })
+        ));
         assert!(store.get(HASH_A).unwrap().is_none());
     }
 
-    /// `mark_submitted` on an already-submitted receipt is idempotent.
-    #[test]
-    fn mark_submitted_idempotent() {
-        let (_dir, store) = open_temp_store();
-        store
-            .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
-            .unwrap();
-        store.mark_submitted(HASH_A).unwrap();
-        store.mark_submitted(HASH_A).unwrap();
-        let r = store.get(HASH_A).unwrap().unwrap();
-        assert!(r.submitted);
+    /// Runs `write` with a failing directory sync, so its first write renames
+    /// the file and then fails. The repeated `write` finds the state it wants
+    /// and still fails while the sync does. Once the sync works, it succeeds
+    /// without another write.
+    fn assert_repeat_confirms_durability(
+        store: &ReceiptStore,
+        write: impl Fn() -> Result<(), ReceiptStoreError>,
+    ) {
+        let disarm = Disarm;
+        DIRECTORY_SYNC_FAILS.set(true);
+        assert!(matches!(write(), Err(ReceiptStoreError::Io { .. })));
+        let stored = store.get(HASH_A).unwrap();
+        PERSIST_CALLS.set(0);
+        assert!(
+            matches!(write(), Err(ReceiptStoreError::Io { .. })),
+            "an equal state still confirms durability"
+        );
+        drop(disarm);
+        write().unwrap();
+        assert_eq!(PERSIST_CALLS.get(), 0, "durability needs no rewrite");
+        assert_eq!(store.get(HASH_A).unwrap(), stored);
     }
 
-    /// `mark_submitted` on a terminal (Success) receipt is a no-op.
+    /// A repeated `mark_submitted` confirms the stored mark durable.
     #[test]
-    fn mark_submitted_on_terminal_receipt_is_noop() {
+    fn mark_submitted_repeat_confirms_durability() {
         let (_dir, store) = open_temp_store();
         store
             .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
             .unwrap();
-        store
-            .finalize(HASH_A, ReceiptStatus::Success, Some(5))
-            .unwrap();
+        assert_repeat_confirms_durability(&store, || store.mark_submitted(HASH_A));
+        assert!(store.get(HASH_A).unwrap().unwrap().submitted);
+    }
 
-        // Calling mark_submitted on a finalized receipt succeeds and keeps its
-        // terminal status.
-        store.mark_submitted(HASH_A).unwrap();
-        let r = store.get(HASH_A).unwrap().unwrap();
-        assert_eq!(r.status, ReceiptStatus::Success);
+    /// Before a send, only a `Pending` receipt takes the mark: a settled or
+    /// operator-cleared receipt refuses and stays as it is. After an exposure
+    /// the same receipt takes the mark and keeps its status, which does not
+    /// make it sendable.
+    #[test]
+    fn only_a_pending_receipt_is_marked_before_a_send() {
+        type Settle = fn(&ReceiptStore);
+        let settled: [(&str, Settle); 5] = [
+            ("success", |store| {
+                store
+                    .finalize(HASH_A, ReceiptStatus::Success, Some(5))
+                    .unwrap();
+            }),
+            ("failed", |store| {
+                let code = "ledger.op_failed".to_owned();
+                store
+                    .finalize(HASH_A, ReceiptStatus::Failed { code }, Some(5))
+                    .unwrap();
+            }),
+            ("ambiguous", |store| {
+                store
+                    .finalize(HASH_A, ReceiptStatus::Ambiguous, None)
+                    .unwrap();
+            }),
+            ("reorged", |store| {
+                store
+                    .finalize(HASH_A, ReceiptStatus::Success, Some(5))
+                    .unwrap();
+                store.finalize_reorged(HASH_A).unwrap();
+            }),
+            ("cleared_by_operator", |store| {
+                store.clear_by_operator(HASH_A).unwrap();
+            }),
+        ];
+        for (label, settle) in settled {
+            let (_dir, store) = open_temp_store();
+            store
+                .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
+                .unwrap();
+            settle(&store);
+            let mut expected = store.get(HASH_A).unwrap().unwrap();
+            assert!(!expected.submitted, "{label}");
+            let assert_refused = || {
+                assert!(
+                    matches!(
+                        store.mark_submitted(HASH_A),
+                        Err(ReceiptStoreError::InvalidTransition { from, to: "submitted" })
+                            if from == label
+                    ),
+                    "{label}"
+                );
+            };
+
+            assert_refused();
+            assert_eq!(store.get(HASH_A).unwrap().as_ref(), Some(&expected));
+
+            store.mark_submitted_after_exposure(HASH_A).unwrap();
+            expected.submitted = true;
+            assert_eq!(store.get(HASH_A).unwrap().as_ref(), Some(&expected));
+            assert_refused();
+        }
     }
 
     /// `mark_submitted` result survives a store reload.
@@ -4027,6 +4190,36 @@ mod tests {
         );
     }
 
+    /// `finalize` refuses `Reorged` for a pending, an absent and an already
+    /// `Reorged` receipt, and leaves the receipt as it is.
+    #[test]
+    fn finalize_refuses_reorged_for_every_receipt() {
+        let (_dir, store) = open_temp_store();
+        let assert_refused = |stored_label: &str| {
+            let before = store.get(HASH_A).unwrap();
+            let refusal = store.finalize(HASH_A, ReceiptStatus::Reorged, Some(42));
+            assert!(
+                matches!(
+                    refusal,
+                    Err(ReceiptStoreError::InvalidTransition { from, to: "reorged" })
+                        if from == stored_label
+                ),
+                "{stored_label}: {refusal:?}"
+            );
+            assert_eq!(store.get(HASH_A).unwrap(), before, "{stored_label}");
+        };
+        assert_refused("absent");
+        store
+            .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
+            .unwrap();
+        assert_refused("pending");
+        store
+            .finalize(HASH_A, ReceiptStatus::Success, Some(42))
+            .unwrap();
+        store.finalize_reorged(HASH_A).unwrap();
+        assert_refused("reorged");
+    }
+
     /// `finalize_reorged` on a Pending receipt is a no-op (guard: Success-only).
     #[test]
     fn finalize_reorged_on_pending_is_noop() {
@@ -4100,10 +4293,9 @@ mod tests {
         assert!(store.get(HASH_A).unwrap().is_none());
     }
 
-    /// Calling `finalize_reorged` twice on a Success receipt is idempotent on the
-    /// second call (already Reorged, no-op).
+    /// A repeated `finalize_reorged` keeps the demotion and confirms it durable.
     #[test]
-    fn finalize_reorged_idempotent_second_call() {
+    fn finalize_reorged_repeat_confirms_durability() {
         let (_dir, store) = open_temp_store();
         store
             .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
@@ -4112,9 +4304,7 @@ mod tests {
             .finalize(HASH_A, ReceiptStatus::Success, Some(77))
             .unwrap();
 
-        store.finalize_reorged(HASH_A).unwrap();
-        // Second call: already Reorged, so this is a no-op.
-        store.finalize_reorged(HASH_A).unwrap();
+        assert_repeat_confirms_durability(&store, || store.finalize_reorged(HASH_A));
 
         let r = store.get(HASH_A).unwrap().unwrap();
         assert_eq!(r.status, ReceiptStatus::Reorged);
@@ -4811,6 +5001,7 @@ mod tests {
                         None,
                         None,
                         &PaymentDestinations::None,
+                        false,
                     ),
                 }
                 .unwrap();
@@ -5122,6 +5313,7 @@ mod tests {
                             None,
                             None,
                             &PaymentDestinations::None,
+                            false,
                         )
                         .unwrap(),
                     BeginSubmissionOutcome::DuplicateSequence(_)
@@ -5231,6 +5423,7 @@ mod tests {
                                 nonce,
                                 Some(&releases),
                                 &PaymentDestinations::None,
+                                false,
                             ),
                         }
                         .unwrap();
@@ -6203,6 +6396,7 @@ mod tests {
                         Some("approval"),
                         Some(lineage),
                         &PaymentDestinations::None,
+                        false,
                     )
                     .unwrap()
             };
@@ -6474,6 +6668,32 @@ mod tests {
             assert_eq!(after.release_code, before.release_code);
             assert_eq!(after.ledger, before.ledger);
             assert_eq!(after.settlement_decision_id.as_deref(), Some("d3"));
+        }
+    }
+
+    /// A repeated accounting expiry projection confirms the stored receipt
+    /// durable, for a receipt the projection rebuilt and for a settled one.
+    #[test]
+    fn accounting_expiry_receipt_repeat_confirms_durability() {
+        for settled in [false, true] {
+            let (_dir, store) = open_temp_store();
+            if settled {
+                store
+                    .finalize(HASH_A, ReceiptStatus::Success, Some(9))
+                    .unwrap();
+            }
+            assert_repeat_confirms_durability(&store, || {
+                store.project_accounting_expiry(&AccountingExpiryProjection {
+                    destinations: Default::default(),
+                    envelope_hash: HASH_A,
+                    tx_hash: TX_HASH_A,
+                    source: SOURCE_A,
+                    sequence: SEQ_A,
+                    max_time: 77,
+                    recorded_at_ledger: 50,
+                    decision_id: "d1",
+                })
+            });
         }
     }
 

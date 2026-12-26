@@ -29,7 +29,7 @@
 //! - A login or testnet decision that does not verify gets `400` `webauthn_assertion_invalid`.
 //!   At the login, an unknown, removed or unlisted credential therefore looks like a bad signature.
 //! - A lock that stays held through a bounded wait gets a `503`, and the session stays.
-//!   The inbox page renders without its rows instead when the approval store is busy.
+//!   The inbox page shows a notice instead of its rows while the approval store cannot be read.
 //!
 //! # Locks
 //!
@@ -48,8 +48,8 @@ use axum::{
 use serde_json::json;
 
 use stellar_agent_approval_ui::{
-    ConsentState, Decision, RequestIdentity, apply_decision, consent_changed, shown_view_digest,
-    store_busy,
+    ConsentState, Decision, RequestIdentity, apply_decision, consent_changed, pending_json_value,
+    shown_view_digest, store_busy,
 };
 use stellar_agent_core::approval::error::ApprovalError;
 use stellar_agent_core::approval::operator_credentials::OperatorApprovalCredentialStore;
@@ -861,12 +861,18 @@ async fn enroll_js_get() -> Response {
 }
 
 enum SnapshotResult {
-    Ok(Vec<PendingApprovalView>),
+    Ok {
+        /// The entries that await a decision.
+        pending: Vec<PendingApprovalView>,
+        /// Every other unexpired entry.
+        settled: Vec<PendingApprovalView>,
+    },
     Busy,
     Unavailable,
 }
 
-/// The unexpired entries of the store. The store lock is released on return.
+/// Splits the unexpired entries of the store by whether they await a decision.
+/// The store lock is released on return.
 fn take_snapshot(store_path: &std::path::Path) -> SnapshotResult {
     let store = match open_store(store_path) {
         Ok(s) => s,
@@ -879,23 +885,37 @@ fn take_snapshot(store_path: &std::path::Path) -> SnapshotResult {
     };
     let snapshot = store.snapshot(now_ms);
     drop(store);
-    SnapshotResult::Ok(snapshot.into_iter().filter(|v| !v.expired).collect())
+    let (pending, settled) = snapshot
+        .into_iter()
+        .filter(|v| !v.expired)
+        .partition(PendingApprovalView::awaits_decision);
+    SnapshotResult::Ok { pending, settled }
 }
 
 async fn inbox_get(State(state): State<RemoteServeState>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_session(&state, &headers) {
         return resp;
     }
-    match take_snapshot(&state.ctx.store_path) {
-        SnapshotResult::Ok(mut pending) => {
+    let (pending, settled, unavailable) = match take_snapshot(&state.ctx.store_path) {
+        SnapshotResult::Ok {
+            mut pending,
+            mut settled,
+        } => {
             scope_snapshot(&state, &mut pending);
-            Html(render_inbox_page(&pending, &state.identity)).into_response()
+            scope_snapshot(&state, &mut settled);
+            (pending, settled, false)
         }
-        // The page polls `/pending.json`, which fills in the rows once the store opens.
-        SnapshotResult::Busy | SnapshotResult::Unavailable => {
-            Html(render_inbox_page(&[], &state.identity)).into_response()
-        }
-    }
+        // The page still renders and says so; its poll of `/pending.json` fills in
+        // the rows once the store opens.
+        SnapshotResult::Busy | SnapshotResult::Unavailable => (Vec::new(), Vec::new(), true),
+    };
+    Html(render_inbox_page(
+        &pending,
+        &settled,
+        unavailable,
+        &state.identity,
+    ))
+    .into_response()
 }
 
 async fn pending_json(State(state): State<RemoteServeState>, headers: HeaderMap) -> Response {
@@ -903,11 +923,18 @@ async fn pending_json(State(state): State<RemoteServeState>, headers: HeaderMap)
         return resp;
     }
     match take_snapshot(&state.ctx.store_path) {
-        SnapshotResult::Ok(mut pending) => {
+        SnapshotResult::Ok {
+            mut pending,
+            mut settled,
+        } => {
             scope_snapshot(&state, &mut pending);
+            scope_snapshot(&state, &mut settled);
             json_response(
                 StatusCode::OK,
-                &json!({ "pending": stellar_agent_approval_ui::pending_json_value(&pending) }),
+                &json!({
+                    "pending": pending_json_value(&pending),
+                    "settled": pending_json_value(&settled),
+                }),
             )
         }
         SnapshotResult::Busy => store_busy(),
@@ -915,9 +942,10 @@ async fn pending_json(State(state): State<RemoteServeState>, headers: HeaderMap)
     }
 }
 
-fn scope_snapshot(state: &RemoteServeState, pending: &mut Vec<PendingApprovalView>) {
+/// Keeps only the entry this listener was started for, when it serves a single one.
+fn scope_snapshot(state: &RemoteServeState, entries: &mut Vec<PendingApprovalView>) {
     if let Some(nonce) = &state.selected_nonce {
-        pending.retain(|entry| entry.approval_nonce == nonce.as_ref());
+        entries.retain(|entry| entry.approval_nonce == nonce.as_ref());
     }
 }
 
@@ -2738,6 +2766,77 @@ mod tests {
             let cleared = fx.state.session.lock().unwrap().is_none();
             assert!(cleared, "an expired session must be cleared from state");
         });
+    }
+
+    /// Both remote inbox sinks list settled entries apart from waiting ones, a
+    /// listener for one entry lists that one alone, and a store that is held by
+    /// another process reads as unavailable, never as empty. A settled row
+    /// carries a memo's U+202E only as the visible escape.
+    #[tokio::test]
+    #[serial]
+    async fn inbox_sinks_split_scope_and_never_claim_an_empty_list() {
+        use stellar_agent_core::approval::fixtures;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fx = fixture("inbox-settled");
+        let store_path = fx.state.ctx.store_path.clone();
+        let [waiting, settled @ ..] =
+            fixtures::insert_payment_per_state(&store_path, Some("memo\u{202e}"));
+        let [inconsistent, passkey] = fixtures::insert_unapprovable(&store_path);
+        let router = build_router(fx.state.ctx.decision.clone().unwrap());
+        let cookie = login(&router, &fx.state, &fx.authenticator).await;
+        let get = async |state: &RemoteServeState, uri: &str| {
+            let request = Request::builder()
+                .uri(uri)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap();
+            let router = router.clone().with_state(state.clone());
+            html_body(router.oneshot(request).await.unwrap()).await
+        };
+        let nonces = |entries: &serde_json::Value| -> Vec<String> {
+            entries
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["approval_nonce"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        for scope in [None, Some(waiting.clone()), Some(settled[0].clone())] {
+            let served = |nonce: &&String| scope.as_ref().is_none_or(|only| only == *nonce);
+            fx.state.selected_nonce = scope.as_deref().map(Into::into);
+            let island = data_island(&get(&fx.state, "/inbox").await, "pending-data");
+            assert_eq!(island["unavailable"], false);
+            let body = get(&fx.state, "/pending.json").await;
+            assert!(!body.contains('\u{202e}'), "{body}");
+            let poll: serde_json::Value = serde_json::from_str(&body).unwrap();
+            for data in [&island, &poll] {
+                let expected: Vec<_> = [&waiting, &inconsistent, &passkey]
+                    .into_iter()
+                    .filter(served)
+                    .collect();
+                assert_eq!(
+                    nonces(&data["pending"]).iter().collect::<Vec<_>>(),
+                    expected
+                );
+                let expected: Vec<_> = settled.iter().filter(served).collect();
+                assert_eq!(
+                    nonces(&data["settled"]).iter().collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+
+        let _holder = PendingApprovalStore::open(store_path).unwrap();
+        let html = get(&fx.state, "/inbox").await;
+        assert_eq!(data_island(&html, "pending-data")["unavailable"], true);
+        assert!(html.contains(r#"id="empty-state" hidden>"#), "{html}");
+        assert!(
+            html.contains(">The list cannot be read right now. This page tries again.</p>"),
+            "{html}"
+        );
     }
 
     /// Both remote inbox sinks, the `/inbox` data island and the

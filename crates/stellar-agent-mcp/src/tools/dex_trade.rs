@@ -57,6 +57,7 @@ use stellar_agent_dex::{
     value::dex_trade_value_leg,
 };
 
+use super::help;
 use crate::server::WalletServer;
 
 /// The refusal of a `chain_id` with no pinned Soroswap router. It names the
@@ -80,41 +81,26 @@ const UNRECOGNISED_NETWORK_TEXT: &str = "dex.unrecognised_network: chain_id must
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct DexTradeArgs {
-    /// CAIP-2 chain identifier `stellar:testnet` on standard testnet.
+    #[doc = help::testnet_chain_id!()]
     pub chain_id: String,
-    /// Wallet smart-account address submitting the swap (C-strkey).
+    #[doc = help::smart_account!()]
     pub from_address: String,
-    /// Exact input token amount in native base units (7-decimal i128), as a
-    /// decimal string (e.g. `"250000000"`). A raw JSON number is rejected —
-    /// `serde_json::from_value` backs numbers with `f64`, which cannot
-    /// represent an i128 exactly above `2^53`.
-    ///
-    /// Named `qty_in` so raw on-chain integer fields use `qty_*` rather than
-    /// `amount_*`, avoiding conflation with the `McpAmountArgument` dual-unit
-    /// schema.
+    // Raw amounts are called `qty_*`, apart from `amount`, which carries a unit. A JSON number is
+    // refused, because an `f64` cannot hold every `i128`.
+    #[doc = "Exact amount to give, as a whole number in a string in the smallest unit of the first \
+        token. At 7 decimals `\"250000000\"` is 25."]
     pub qty_in: String,
-    /// Minimum output token amount (absolute floor, required), as a decimal
-    /// string. A raw JSON number is rejected (see `qty_in`).
-    ///
-    /// MUST be a non-negative integer (not a percent string).
-    /// Named `qty_out_min` for the same naming reason as `qty_in`. The
-    /// slippage floor is explicit and absolute.
+    #[doc = "Least amount to accept, as a whole number in a string in the smallest unit of the \
+        last token; not a percentage. `\"0\"` accepts any price."]
     pub qty_out_min: String,
-    /// Swap path: first element is the input token, last is the output token.
-    ///
-    /// Each element is a C-strkey, `"native"`, or `"CODE:ISSUER"` classic asset.
-    /// Supply 2 to 5 elements.
+    #[doc = "2 to 5 tokens, from the one to give to the one to receive, each as `C...` address, \
+        `native` or `CODE:G...`."]
     pub path: Vec<String>,
-    /// Swap deadline as a Unix timestamp (seconds).
-    ///
-    /// Supply a time 1 to 3600 seconds ahead. The preview reports the effective
-    /// deadline, including the default set 300 seconds ahead after settling open reservations.
+    #[doc = "Unix time in seconds, 1 to 3600 seconds ahead, after which the swap fails. Default: \
+        300 seconds ahead."]
     #[serde(default)]
     pub deadline: Option<u64>,
-    /// On standard testnet, this overrides the profile secondary endpoint.
-    /// If omitted, the tool uses the profile endpoint.
-    /// A secondary on a different host is required before policy evaluation.
-    /// URL credentials are refused.
+    #[doc = help::secondary_rpc_url!()]
     #[serde(default)]
     pub secondary_rpc_url: Option<String>,
 }
@@ -126,17 +112,11 @@ pub struct DexTradeArgs {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct DexQuoteArgs {
-    /// CAIP-2 chain identifier, `stellar:testnet` or `stellar:mainnet`. It
-    /// must match the profile.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
-    /// Exact input token amount in native base units, as a decimal string
-    /// (e.g. `"250000000"`). A raw JSON number is rejected (see
-    /// `DexTradeArgs.qty_in`).
-    ///
-    /// Named `qty_in` so raw on-chain integer fields use `qty_*`, avoiding
-    /// conflation with the `McpAmountArgument` dual-unit schema.
+    /// Amount to give, as in stellar_dex_trade.
     pub qty_in: String,
-    /// Swap path (same format as `stellar_dex_trade.path`).
+    /// Tokens of the swap, as in stellar_dex_trade.
     pub path: Vec<String>,
 }
 
@@ -183,12 +163,15 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_dex_trade",
-        description = "Swap tokens via Soroswap ROUTER-DIRECT path. Enforces ordered trust gate: \
-                       venue allowlist, router WASM-hash pin, on-chain slippage re-verify. \
-                       Requires absolute qty_out_min floor (not a percent). Signs and submits \
-                       via smart-account. Standard testnet only. Protected testnet refuses with \
-                       profile.protected_writes_unavailable and mainnet with \
-                       network.mainnet_write_forbidden at entry. destructive_hint=true, read_only_hint=false.",
+        description = concat!(
+            "Swap tokens on Soroswap from the owner's smart account. This one call signs and \
+            sends, so ask stellar_dex_quote first and agree on qty_out_min with the owner. Works \
+            only on a testnet profile without protections. status submitted means that the swap is \
+            confirmed; the answer holds no transaction hash. ",
+            help::no_approval_route!(),
+            " ",
+            help::open_outcome!(),
+        ),
         annotations(destructive_hint = true, read_only_hint = false)
     )]
     async fn stellar_dex_trade(
@@ -354,9 +337,10 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_dex_quote",
-        description = "Fetch an on-chain Soroswap swap quote via router_get_amounts_out (read-only). \
-                       Returns the expected output amounts for the given path. \
-                       destructive_hint=false, read_only_hint=true.",
+        description = "Ask what a Soroswap swap would give now. Nothing is signed or sent. \
+            expected_out is a whole number in the smallest unit of the last token. Set qty_out_min \
+            of stellar_dex_trade below it by the loss that the owner accepts. The quote reserves \
+            nothing, and the price can change.",
         annotations(destructive_hint = false, read_only_hint = true)
     )]
     async fn stellar_dex_quote(

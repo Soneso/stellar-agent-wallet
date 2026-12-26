@@ -20,6 +20,7 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 
 use stellar_agent_sep48::discover_claimed_seps;
 
+use super::help;
 use crate::server::WalletServer;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -35,13 +36,10 @@ use crate::server::WalletServer;
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep47DiscoverArgs {
-    /// The C-strkey of the contract to inspect (e.g.
-    /// `"CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA"`).
+    /// C address of the contract.
     pub contract_id: String,
 
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
-    ///
-    /// Must match the loaded profile's `chain_id`. The endpoint comes from the profile.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 }
 
@@ -90,10 +88,10 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep47_discover",
-        description = "Returns the SEPs a contract claims to implement per SEP-47 Contract \
-                       Interface Discovery (reads the contractmetav0 'sep' meta entry). \
-                       Returns { supported_seps: [\"41\", \"40\"] }. \
-                       read_only_hint=true; destructive_hint=false.",
+        description = "Read which Stellar standards (SEPs) a contract claims to follow. \
+            supported_seps is the claim of its author and proves nothing; an empty list means that \
+            the contract claims none. To see what a call to the contract does, use \
+            stellar_sep48_preview_invocation.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_sep47_discover(

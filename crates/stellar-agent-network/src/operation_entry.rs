@@ -578,7 +578,6 @@ pub fn intent_envelope(
     max_time_s: u64,
 ) -> Result<String, WalletError> {
     use stellar_agent_core::amount::StellarAmount;
-    require_sequence_successor(sequence)?;
     let base = intent.base();
     let mut builder = crate::ClassicOpBuilder::new(
         base.source(),

@@ -420,7 +420,6 @@ async fn success_report_keeps_the_reservation_and_finalizes_the_receipt() {
             .reconcile_due(
                 &fx.profile,
                 &client,
-                None,
                 Some(&fx.receipts),
                 now,
                 RECONCILE_BUDGET,
@@ -506,7 +505,6 @@ async fn success_with_undecodable_meta_keeps_the_reservation() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -574,7 +572,6 @@ async fn success_report_does_not_backdate_spend() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -637,7 +634,6 @@ async fn failed_retains_the_reservation_and_writes_no_failed_row() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -707,7 +703,6 @@ async fn not_found_with_a_consumed_sequence_retains_the_reservation() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -770,7 +765,6 @@ async fn not_found_with_a_passed_time_bound_retains_the_reservation() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -856,7 +850,6 @@ async fn not_found_with_an_unconsumed_sequence_keeps_the_reservation() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -926,7 +919,6 @@ async fn not_found_past_the_retention_floor_keeps_the_reservation() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -1008,7 +1000,6 @@ async fn a_pass_is_bounded_and_takes_the_oldest_due_reservations() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -1066,7 +1057,6 @@ async fn a_pass_is_bounded_and_takes_the_oldest_due_reservations() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -1135,7 +1125,6 @@ async fn a_transport_failure_settles_nothing() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -1200,7 +1189,6 @@ async fn reconcile_one_examines_a_named_reservation_whatever_its_age() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -1214,7 +1202,7 @@ async fn reconcile_one_examines_a_named_reservation_whatever_its_age() {
 
     let named = fx
         .window
-        .reconcile_one(&fx.profile, &client, None, Some(&fx.receipts), &res.id, now)
+        .reconcile_one(&fx.profile, &client, Some(&fx.receipts), &res.id, now)
         .await
         .unwrap();
     assert_eq!(
@@ -1283,7 +1271,6 @@ async fn reservations_the_endpoint_cannot_answer_for_do_not_hold_the_budget() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -1349,7 +1336,7 @@ async fn the_automatic_pass_finishes_a_checkpointed_accounting_expiry() {
         let client = StellarRpcClient::new(&server.uri()).unwrap();
         assert!(matches!(
             fx.window
-                .reconcile_one(&fx.profile, &client, None, Some(&fx.receipts), &res.id, now)
+                .reconcile_one(&fx.profile, &client, Some(&fx.receipts), &res.id, now)
                 .await,
             Err(stellar_agent_network::policy_state::WindowStoreError::WriterLocked)
         ));
@@ -1391,7 +1378,6 @@ async fn the_automatic_pass_finishes_a_checkpointed_accounting_expiry() {
             .reconcile_due(
                 &fx.profile,
                 &client,
-                None,
                 Some(&fx.receipts),
                 now,
                 RECONCILE_BUDGET,
@@ -1489,7 +1475,6 @@ async fn a_checkpointed_evidence_release_beyond_retention_keeps_the_reservation(
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -1644,7 +1629,6 @@ async fn an_orphaned_reservation_stands_after_its_sequence_is_consumed() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -1688,7 +1672,6 @@ async fn an_orphaned_reservation_stands_after_its_sequence_is_consumed() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -1765,7 +1748,6 @@ async fn a_local_receipt_read_failure_refuses_clear_and_keeps_the_reservation_co
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -1860,7 +1842,6 @@ async fn transaction_landing_during_sequence_read_keeps_its_debit() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -1923,7 +1904,6 @@ async fn lost_receipt_success_preserves_spend_and_restores_identity() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -1974,7 +1954,6 @@ async fn lost_receipt_outside_retention_keeps_the_reservation() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -2067,7 +2046,6 @@ async fn host_clock_ahead_and_invalid_chain_times_keep_headroom() {
             .reconcile_due(
                 &fx.profile,
                 &client,
-                None,
                 Some(&fx.receipts),
                 now + 60_000,
                 RECONCILE_BUDGET,
@@ -2131,7 +2109,6 @@ async fn time_bound_fresh_answer_records_success_and_retains_failure() {
             .reconcile_due(
                 &fx.profile,
                 &client,
-                None,
                 Some(&fx.receipts),
                 now,
                 RECONCILE_BUDGET,
@@ -2196,7 +2173,6 @@ async fn unavailable_ledgers_leave_sequence_settlement_available() {
             fx.window.reconcile_due(
                 &fx.profile,
                 &client,
-                None,
                 Some(&fx.receipts),
                 now,
                 RECONCILE_BUDGET,
@@ -2255,7 +2231,7 @@ async fn orphan_markers_survive_restart_and_free_the_next_pass_budget() {
     let client = StellarRpcClient::new(&server.uri()).unwrap();
     let first = fx
         .window
-        .reconcile_due(&fx.profile, &client, None, Some(&fx.receipts), now, 5)
+        .reconcile_due(&fx.profile, &client, Some(&fx.receipts), now, 5)
         .await
         .unwrap();
     assert_eq!(first.examined, 5);
@@ -2265,14 +2241,14 @@ async fn orphan_markers_survive_restart_and_free_the_next_pass_budget() {
     assert_eq!(held.iter().filter(|r| r.operator_required).count(), 5);
     assert_eq!(fx.window_total(now), (70, 7));
     let second = reopened
-        .reconcile_due(&fx.profile, &client, None, Some(&fx.receipts), now, 5)
+        .reconcile_due(&fx.profile, &client, Some(&fx.receipts), now, 5)
         .await
         .unwrap();
     assert_eq!(second.examined, 2);
     assert_eq!(second.confirmed, 1);
     assert_eq!(second.retention_expired, 1);
     let third = reopened
-        .reconcile_due(&fx.profile, &client, None, Some(&fx.receipts), now, 5)
+        .reconcile_due(&fx.profile, &client, Some(&fx.receipts), now, 5)
         .await
         .unwrap();
     assert_eq!(third.examined, 0);
@@ -2318,7 +2294,7 @@ async fn failed_orphan_marker_write_keeps_the_reservation_selectable() {
     let client = StellarRpcClient::new(&server.uri()).unwrap();
     let result = fx
         .window
-        .reconcile_due(&fx.profile, &client, None, Some(&fx.receipts), now, 5)
+        .reconcile_due(&fx.profile, &client, Some(&fx.receipts), now, 5)
         .await;
     assert!(
         matches!(
@@ -2332,7 +2308,7 @@ async fn failed_orphan_marker_write_keeps_the_reservation_selectable() {
     drop(lock);
     let next = fx
         .window
-        .reconcile_due(&fx.profile, &client, None, Some(&fx.receipts), now, 5)
+        .reconcile_due(&fx.profile, &client, Some(&fx.receipts), now, 5)
         .await
         .unwrap();
     assert_eq!(next.examined, 1);
@@ -2369,7 +2345,7 @@ async fn chain_observation_is_shared_and_charged_once_per_pass() {
     let client = StellarRpcClient::new(&server.uri()).unwrap();
     let report = fx
         .window
-        .reconcile_due(&fx.profile, &client, None, Some(&fx.receipts), now, 2)
+        .reconcile_due(&fx.profile, &client, Some(&fx.receipts), now, 2)
         .await
         .unwrap();
     assert_eq!(
@@ -2440,7 +2416,7 @@ async fn an_endpoint_failure_survives_a_later_successful_read() {
 
     let report = fx
         .window
-        .reconcile_one(&fx.profile, &client, None, Some(&fx.receipts), &res.id, now)
+        .reconcile_one(&fx.profile, &client, Some(&fx.receipts), &res.id, now)
         .await
         .unwrap();
 
@@ -2532,7 +2508,7 @@ async fn a_success_waits_for_its_receipt_and_retries() {
     let client = StellarRpcClient::new(&server.uri()).unwrap();
     let report = fx
         .window
-        .reconcile_one(&fx.profile, &client, None, Some(&fx.receipts), &res.id, now)
+        .reconcile_one(&fx.profile, &client, Some(&fx.receipts), &res.id, now)
         .await
         .unwrap();
     assert_eq!(report.receipt_write_failed, 1, "{report:?}");
@@ -2548,7 +2524,7 @@ async fn a_success_waits_for_its_receipt_and_retries() {
 
     let retried = fx
         .window
-        .reconcile_one(&fx.profile, &client, None, Some(&fx.receipts), &res.id, now)
+        .reconcile_one(&fx.profile, &client, Some(&fx.receipts), &res.id, now)
         .await
         .unwrap();
     assert_eq!(retried.receipt_write_failed, 0);
@@ -2590,7 +2566,7 @@ async fn assert_expiry_commits_before_projection(missing: bool) {
     let client = StellarRpcClient::new(&server.uri()).unwrap();
     let report = fx
         .window
-        .reconcile_one(&fx.profile, &client, None, Some(&fx.receipts), &res.id, now)
+        .reconcile_one(&fx.profile, &client, Some(&fx.receipts), &res.id, now)
         .await
         .unwrap();
     assert_eq!(report.released, 1, "{report:?}");
@@ -2616,7 +2592,6 @@ async fn assert_expiry_commits_before_projection(missing: bool) {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -2708,7 +2683,6 @@ async fn a_backdated_success_keeps_the_spend_in_the_window() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -2775,7 +2749,6 @@ async fn a_reservation_without_a_submission_ledger_never_releases_on_not_found()
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -2897,7 +2870,6 @@ async fn authentic_decision_overrides_forged_release_code() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -3040,7 +3012,6 @@ async fn a_forged_release_code_does_not_release_the_reservation() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -3096,7 +3067,6 @@ async fn a_forged_release_code_does_not_stop_a_success_confirming() {
         .reconcile_due(
             &fx.profile,
             &client,
-            None,
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -3202,11 +3172,9 @@ impl Endpoints {
         mount(&self.oracle, rpc_method, result, &self.oracle_counts).await;
     }
 
-    fn clients(&self) -> (StellarRpcClient, StellarRpcClient) {
-        (
-            StellarRpcClient::new(&self.primary.uri()).unwrap(),
-            StellarRpcClient::new(&self.oracle.uri()).unwrap(),
-        )
+    /// The primary's client. The passes under test take no oracle client.
+    fn primary_client(&self) -> StellarRpcClient {
+        StellarRpcClient::new(&self.primary.uri()).unwrap()
     }
 }
 
@@ -3278,14 +3246,13 @@ async fn a_protected_success_answer_is_not_read_by_legacy_reconciliation() {
         endpoints
             .oracle_answers("getTransaction", get_transaction("SUCCESS"))
             .await;
-        let (primary, oracle) = endpoints.clients();
+        let primary = endpoints.primary_client();
 
         let report = fx
             .window
             .reconcile_due(
                 &fx.profile,
                 &primary,
-                Some(&oracle),
                 Some(&fx.receipts),
                 now,
                 RECONCILE_BUDGET,
@@ -3326,14 +3293,13 @@ async fn a_mainnet_failed_answer_the_oracle_confirms_retains_the_reservation() {
             get_transaction_failed_with(stellar_xdr::TransactionResultResult::TxBadSeq),
         )
         .await;
-    let (primary, oracle) = endpoints.clients();
+    let primary = endpoints.primary_client();
 
     let report = fx
         .window
         .reconcile_due(
             &fx.profile,
             &primary,
-            Some(&oracle),
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -3350,53 +3316,48 @@ async fn a_mainnet_failed_answer_the_oracle_confirms_retains_the_reservation() {
     );
 }
 
-/// A primary `FAILED` with an oracle that cannot answer, and with no oracle
-/// at all, keeps the reservation without a legacy request.
+/// A primary `FAILED` that no oracle answer accompanies keeps the reservation
+/// without a legacy request.
 #[tokio::test]
 #[serial]
 async fn a_mainnet_failed_answer_without_an_oracle_answer_stands() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    for with_oracle in [true, false] {
-        let now = now_ms();
-        let fx = mainnet_fixture(if with_oracle {
-            "reconcile-mainnet-oracle-down"
-        } else {
-            "reconcile-mainnet-no-oracle"
-        });
-        let source = account_id_for_seed([0x43; 32]);
-        let res = reservation(&"b3".repeat(32), &source, 7, due_since(now));
-        fx.take_reservation(now, &res, 500);
+    let now = now_ms();
+    let fx = mainnet_fixture("reconcile-mainnet-no-oracle");
+    let source = account_id_for_seed([0x43; 32]);
+    let res = reservation(&"b3".repeat(32), &source, 7, due_since(now));
+    fx.take_reservation(now, &res, 500);
 
-        // The oracle answers nothing it is asked.
-        let endpoints = Endpoints::start().await;
-        endpoints
-            .primary_answers("getTransaction", get_transaction_failed())
-            .await;
-        let (primary, oracle) = endpoints.clients();
+    // The oracle answers nothing it is asked.
+    let endpoints = Endpoints::start().await;
+    endpoints
+        .primary_answers("getTransaction", get_transaction_failed())
+        .await;
+    let primary = endpoints.primary_client();
 
-        let report = fx
-            .window
-            .reconcile_due(
-                &fx.profile,
-                &primary,
-                with_oracle.then_some(&oracle),
-                Some(&fx.receipts),
-                now,
-                RECONCILE_BUDGET,
-            )
-            .await
-            .unwrap();
+    let report = fx
+        .window
+        .reconcile_due(
+            &fx.profile,
+            &primary,
+            Some(&fx.receipts),
+            now,
+            RECONCILE_BUDGET,
+        )
+        .await
+        .unwrap();
 
-        assert_eq!(report.kept_pending, 1, "{report:?}");
-        assert_no_legacy_settlement(&report, &endpoints).await;
-        assert_eq!(fx.window_total(now), (500, 1), "the debit stays");
-        assert_eq!(
-            fx.receipts.get(&res.id).unwrap().unwrap().status,
-            ReceiptStatus::Pending
-        );
-    }
+    // An unexpired mainnet hold is not selected: this pass can only expire
+    // it, so it takes no budget and the report counts nothing.
+    assert_eq!(report.examined, 0, "{report:?}");
+    assert_no_legacy_settlement(&report, &endpoints).await;
+    assert_eq!(fx.window_total(now), (500, 1), "the debit stays");
+    assert_eq!(
+        fx.receipts.get(&res.id).unwrap().unwrap().status,
+        ReceiptStatus::Pending
+    );
 }
 
 /// A consumed sequence on either endpoint settles nothing: neither account
@@ -3434,14 +3395,13 @@ async fn a_mainnet_sequence_fixture_causes_no_legacy_reads() {
     endpoints
         .oracle_answers("getLedgerEntries", account_at_sequence(&source, 3))
         .await;
-    let (primary, oracle) = endpoints.clients();
+    let primary = endpoints.primary_client();
 
     let report = fx
         .window
         .reconcile_due(
             &fx.profile,
             &primary,
-            Some(&oracle),
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -3449,7 +3409,9 @@ async fn a_mainnet_sequence_fixture_causes_no_legacy_reads() {
         .await
         .unwrap();
 
-    assert_eq!(report.kept_pending, 1, "{report:?}");
+    // An unexpired mainnet hold is not selected: this pass can only expire
+    // it, so it takes no budget and the report counts nothing.
+    assert_eq!(report.examined, 0, "{report:?}");
     assert_no_legacy_settlement(&report, &endpoints).await;
     assert_eq!(fx.window_total(now), (500, 1), "the debit stays");
     for counts in [&endpoints.oracle_counts, &endpoints.primary_counts] {
@@ -3487,14 +3449,13 @@ async fn a_mainnet_oracle_time_bound_retains_the_reservation() {
     endpoints
         .oracle_answers("getLedgerEntries", account_at_sequence(&source, 9))
         .await;
-    let (primary, oracle) = endpoints.clients();
+    let primary = endpoints.primary_client();
 
     let report = fx
         .window
         .reconcile_due(
             &fx.profile,
             &primary,
-            Some(&oracle),
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -3540,18 +3501,11 @@ async fn a_named_mainnet_reservation_stands_without_legacy_reads() {
     endpoints
         .oracle_answers("getLedgerEntries", account_at_sequence(&source, 9))
         .await;
-    let (primary, oracle) = endpoints.clients();
+    let primary = endpoints.primary_client();
 
     let report = fx
         .window
-        .reconcile_one(
-            &fx.profile,
-            &primary,
-            Some(&oracle),
-            Some(&fx.receipts),
-            &res.id,
-            now,
-        )
+        .reconcile_one(&fx.profile, &primary, Some(&fx.receipts), &res.id, now)
         .await
         .unwrap();
 
@@ -3603,14 +3557,13 @@ async fn a_mainnet_oracle_on_another_network_settles_nothing() {
         .primary_answers("getTransaction", get_transaction("NOT_FOUND"))
         .await;
     oracle_would_release(&endpoints, now, &source).await;
-    let (primary, oracle) = endpoints.clients();
+    let primary = endpoints.primary_client();
 
     let report = fx
         .window
         .reconcile_due(
             &fx.profile,
             &primary,
-            Some(&oracle),
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -3618,7 +3571,9 @@ async fn a_mainnet_oracle_on_another_network_settles_nothing() {
         .await
         .unwrap();
 
-    assert_eq!(report.kept_pending, 2, "{report:?}");
+    // An unexpired mainnet hold is not selected: this pass can only expire
+    // it, so it takes no budget and the report counts nothing.
+    assert_eq!(report.examined, 0, "{report:?}");
     assert_no_legacy_settlement(&report, &endpoints).await;
     assert_eq!(fx.window_total(now), (800, 2), "the debits stay");
     for res in [&first, &second] {
@@ -3650,18 +3605,11 @@ async fn a_mainnet_oracle_whose_identity_cannot_be_read_settles_nothing() {
         .primary_answers("getTransaction", get_transaction("NOT_FOUND"))
         .await;
     oracle_would_release(&endpoints, now, &source).await;
-    let (primary, oracle) = endpoints.clients();
+    let primary = endpoints.primary_client();
 
     let report = fx
         .window
-        .reconcile_one(
-            &fx.profile,
-            &primary,
-            Some(&oracle),
-            Some(&fx.receipts),
-            &res.id,
-            now,
-        )
+        .reconcile_one(&fx.profile, &primary, Some(&fx.receipts), &res.id, now)
         .await
         .unwrap();
 
@@ -3671,7 +3619,7 @@ async fn a_mainnet_oracle_whose_identity_cannot_be_read_settles_nothing() {
 }
 
 /// Asserts that a mainnet pass settled nothing on chain answers: every
-/// examined reservation stays pending, neither endpoint received a legacy
+/// examined reservation, if any, stays pending, neither endpoint received a legacy
 /// request, and no endpoint failure is reported.
 async fn assert_no_legacy_settlement(report: &ReconcileReport, endpoints: &Endpoints) {
     assert_eq!(report.kept_pending, report.examined, "{report:?}");
@@ -3704,18 +3652,11 @@ async fn a_mainnet_oracle_on_an_unsupported_protocol_settles_nothing() {
         .primary_answers("getTransaction", get_transaction("NOT_FOUND"))
         .await;
     oracle_would_release(&endpoints, now, &source).await;
-    let (primary, oracle) = endpoints.clients();
+    let primary = endpoints.primary_client();
 
     let report = fx
         .window
-        .reconcile_one(
-            &fx.profile,
-            &primary,
-            Some(&oracle),
-            Some(&fx.receipts),
-            &res.id,
-            now,
-        )
+        .reconcile_one(&fx.profile, &primary, Some(&fx.receipts), &res.id, now)
         .await
         .unwrap();
 
@@ -3743,18 +3684,11 @@ async fn repeated_mainnet_passes_send_no_oracle_identity_requests() {
         .primary_answers("getTransaction", get_transaction("NOT_FOUND"))
         .await;
     oracle_would_release(&endpoints, now, &source).await;
-    let (primary, oracle) = endpoints.clients();
+    let primary = endpoints.primary_client();
 
     let first = fx
         .window
-        .reconcile_one(
-            &fx.profile,
-            &primary,
-            Some(&oracle),
-            Some(&fx.receipts),
-            &res.id,
-            now,
-        )
+        .reconcile_one(&fx.profile, &primary, Some(&fx.receipts), &res.id, now)
         .await
         .unwrap();
 
@@ -3764,14 +3698,7 @@ async fn repeated_mainnet_passes_send_no_oracle_identity_requests() {
 
     let second = fx
         .window
-        .reconcile_one(
-            &fx.profile,
-            &primary,
-            Some(&oracle),
-            Some(&fx.receipts),
-            &res.id,
-            now,
-        )
+        .reconcile_one(&fx.profile, &primary, Some(&fx.receipts), &res.id, now)
         .await
         .unwrap();
 
@@ -3800,7 +3727,7 @@ async fn a_mainnet_oracle_whose_identity_answers_late_settles_nothing() {
         .primary_answers("getTransaction", get_transaction("NOT_FOUND"))
         .await;
     oracle_would_release(&endpoints, now, &source).await;
-    let (primary, oracle) = endpoints.clients();
+    let primary = endpoints.primary_client();
 
     let started = std::time::Instant::now();
     let report = fx
@@ -3808,7 +3735,6 @@ async fn a_mainnet_oracle_whose_identity_answers_late_settles_nothing() {
         .reconcile_due(
             &fx.profile,
             &primary,
-            Some(&oracle),
             Some(&fx.receipts),
             now,
             RECONCILE_BUDGET,
@@ -3821,7 +3747,9 @@ async fn a_mainnet_oracle_whose_identity_answers_late_settles_nothing() {
         elapsed < IDENTITY_BOUND + std::time::Duration::from_millis(1500),
         "the pass does not wait for the oracle: {elapsed:?}"
     );
-    assert_eq!(report.kept_pending, 1, "{report:?}");
+    // An unexpired mainnet hold is not selected: this pass can only expire
+    // it, so it takes no budget and the report counts nothing.
+    assert_eq!(report.examined, 0, "{report:?}");
     assert_no_legacy_settlement(&report, &endpoints).await;
     assert_eq!(fx.window_total(now), (500, 1), "the debit stays");
 }
@@ -3845,7 +3773,6 @@ async fn chain_flip_refuses_before_reconciliation() {
     let before = std::fs::read(fx._dir.path().join("chain-flip.window")).unwrap();
     let receipt = std::fs::read(&fx.receipt_file).unwrap();
     let primary = MockServer::start().await;
-    let oracle = MockServer::start().await;
     let counts = MethodCounts::default();
     mount(
         &primary,
@@ -3854,30 +3781,15 @@ async fn chain_flip_refuses_before_reconciliation() {
         &counts,
     )
     .await;
-    mount(
-        &oracle,
-        "getTransaction",
-        get_transaction("FAILED"),
-        &counts,
-    )
-    .await;
     let client = StellarRpcClient::new(&primary.uri()).unwrap();
-    let witness = StellarRpcClient::new(&oracle.uri()).unwrap();
     let mut edited = fx.profile.clone();
     edited.chain_id = stellar_agent_core::profile::caip2::Caip2::Testnet;
     for result in [
         fx.window
-            .reconcile_one(
-                &edited,
-                &client,
-                Some(&witness),
-                Some(&fx.receipts),
-                &hold.id,
-                now,
-            )
+            .reconcile_one(&edited, &client, Some(&fx.receipts), &hold.id, now)
             .await,
         fx.window
-            .reconcile_due(&edited, &client, Some(&witness), Some(&fx.receipts), now, 5)
+            .reconcile_due(&edited, &client, Some(&fx.receipts), now, 5)
             .await,
     ] {
         assert!(matches!(
@@ -3886,7 +3798,6 @@ async fn chain_flip_refuses_before_reconciliation() {
         ));
     }
     assert!(primary.received_requests().await.unwrap().is_empty());
-    assert!(oracle.received_requests().await.unwrap().is_empty());
     assert_eq!(
         std::fs::read(fx._dir.path().join("chain-flip.window")).unwrap(),
         before
@@ -3938,13 +3849,12 @@ async fn inflated_primary_anchor_and_delayed_absence_retain_exposure() {
     endpoints
         .oracle_answers("getLedgerEntries", account_at_sequence(&source, 10))
         .await;
-    let (primary, oracle) = endpoints.clients();
+    let primary = endpoints.primary_client();
     let report = fx
         .window
         .reconcile_one(
             &fx.profile,
             &primary,
-            Some(&oracle),
             Some(&fx.receipts),
             &hold.id,
             now + 86_400_000,
@@ -4001,14 +3911,7 @@ async fn reported_success_keeps_short_window(delayed: bool) {
     let _clock = stellar_agent_network::clock::set_now_ms_for_test(observed);
     let report = fx
         .window
-        .reconcile_one(
-            &fx.profile,
-            &client,
-            None,
-            Some(&fx.receipts),
-            &hold.id,
-            observed,
-        )
+        .reconcile_one(&fx.profile, &client, Some(&fx.receipts), &hold.id, observed)
         .await
         .unwrap();
     assert_eq!(report.confirmed, 1);
@@ -4064,17 +3967,10 @@ async fn assert_negative_answers(answers: Vec<serde_json::Value>) {
         endpoints
             .oracle_answers("getLedgerEntries", account_at_sequence(&source, 10))
             .await;
-        let (primary, oracle) = endpoints.clients();
+        let primary = endpoints.primary_client();
         let report = fx
             .window
-            .reconcile_one(
-                &fx.profile,
-                &primary,
-                Some(&oracle),
-                Some(&fx.receipts),
-                &hold.id,
-                now,
-            )
+            .reconcile_one(&fx.profile, &primary, Some(&fx.receipts), &hold.id, now)
             .await
             .unwrap();
         assert_eq!(report.released, 0);

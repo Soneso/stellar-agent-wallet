@@ -136,10 +136,10 @@ pub struct RecoverySubjectResult {
     settlement_commit_id: Option<String>,
     /// The normalized retry class, when a run or advice applies.
     #[serde(skip_serializing_if = "Option::is_none")]
-    class: Option<RecoveryClass>,
+    pub(super) class: Option<RecoveryClass>,
     /// Earliest automatic retry time in Unix milliseconds, when bounded.
     #[serde(skip_serializing_if = "Option::is_none")]
-    earliest_retry_ms: Option<u64>,
+    pub(super) earliest_retry_ms: Option<u64>,
     /// Whether checked evidence already released the subject's sequence pair.
     pub(super) sequence_released: bool,
 }

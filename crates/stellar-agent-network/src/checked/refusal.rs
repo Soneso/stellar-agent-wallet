@@ -418,7 +418,7 @@ pub enum CheckedAuthorizationError {
         tx_hash: [u8; 32],
     },
     /// The policy denies evaluation or admission.
-    #[error("mainnet policy denied")]
+    #[error("protected policy denied")]
     PolicyDenied(Box<stellar_agent_core::policy::DenyReason>),
     /// This build has no mainnet writes.
     #[error("this build has no mainnet writes")]

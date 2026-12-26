@@ -284,9 +284,10 @@ fn specialized_identity(
             let result = OperationContext::intent(context, consumer, authenticated);
             match (consumer, authenticated.is_some()) {
                 (X402Create, false) | (X402Authenticated, true) => {
-                    let identity = result.unwrap();
+                    let (identity, tool) = result.unwrap();
                     assert!(std::ptr::eq(identity.context, context));
                     assert_eq!(identity.consumer, consumer);
+                    assert_eq!(Some(tool), x402_consumer_tool(consumer));
                 }
                 (X402Authenticated, false) => refusal(result, P::IntentRecordMismatch),
                 _ => refusal(result, P::ConsumerMismatch),

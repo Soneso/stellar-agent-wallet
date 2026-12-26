@@ -1,7 +1,7 @@
 //! Shared keyring helpers for the profile commands that write a key.
 //!
 //! [`rotate_hmac_like_key`] generates 32 CSPRNG bytes for HMAC-keyed
-//! operations (attestation, audit-log chain root, policy-window-state).  The
+//! operations (attestation, audit-log chain root).  The
 //! bytes are consumed as `HMAC-SHA256(key, …)`.
 //! The stored value is URL-safe base64 (no padding) encoded; the path
 //! delegates to [`stellar_agent_network::keyring::rotate_keyring_secret_32`],
@@ -24,23 +24,22 @@ use stellar_agent_core::{
     error::WalletError,
     profile::{
         ResolvedProfileName, loader,
-        owner_key::{self, OwnerKeyDecodeError, decode_owner_public_key},
+        owner_key::{OwnerKeyDecodeError, decode_owner_public_key, refuse_reserved_key_coordinate},
         schema::{KeyringEntryRef, Profile},
     },
+};
+use stellar_agent_network::counterparty::cache::{
+    COUNTERPARTY_KEY_FIELD, CacheKeyRotationError, rotate_cache_key,
 };
 use stellar_agent_network::keyring::{
     KeyringOperation, map_keyring_operation_error, rotate_keyring_secret_32,
 };
 use zeroize::Zeroizing;
 
+use crate::commands::counterparty::{counterparty_cache_dir, to_counterparty_envelope};
 use crate::common::profile_access::{
     ProfileAccessError, profile_access_envelope, reconcile_loaded_profile,
 };
-
-/// The profile field an owner refusal of `profile rotate-counterparty-key` and
-/// `counterparty rotate-hmac-key` names; both write the key at that field's
-/// coordinate.
-const COUNTERPARTY_KEY_FIELD: &str = "counterparty_cache_key_id";
 
 /// Refuses a blank or whitespace-only `--reason` with `validation.reason_empty`.
 pub(super) fn validate_nonblank_reason(reason: &str) -> Result<(), Envelope<()>> {
@@ -174,7 +173,7 @@ pub(super) fn read_enrolled_owner_pubkey(
 pub(in crate::commands) enum RotationPreludeError {
     /// Profile loading or reconciliation refused.
     ProfileAccess(ProfileAccessError),
-    /// Reserved-namespace check, keyring initialization, or key rotation failed.
+    /// The reserved-place check or the keyring initialization failed.
     Wallet(WalletError),
 }
 
@@ -195,18 +194,9 @@ impl RotationPreludeError {
     }
 }
 
-/// Refuses `coord` when it sits in the installation-key or the owner-key
-/// namespace, where a key of the wallet would replace a key of the owner.
-pub(super) fn refuse_reserved_coordinate(
-    coord: &KeyringEntryRef,
-    key_field: &'static str,
-) -> Result<(), WalletError> {
-    owner_key::refuse_installation_key_coordinate(coord, key_field)?;
-    owner_key::refuse_owner_key_coordinate(coord, key_field)
-}
-
-/// Loads and reconciles the profile, refuses reserved installation/owner
-/// coordinates for `key_field`, and initializes the platform keyring store.
+/// Loads and reconciles the profile, refuses a reserved place for `key_field`
+/// with [`refuse_reserved_key_coordinate`], and initializes the platform keyring
+/// store.
 pub(in crate::commands) fn prepare_key_rotation(
     resolved: &ResolvedProfileName,
     load_profile: impl FnOnce(&str) -> Result<Profile, loader::ProfileLoadError>,
@@ -216,7 +206,7 @@ pub(in crate::commands) fn prepare_key_rotation(
 ) -> Result<Profile, RotationPreludeError> {
     let profile = reconcile_loaded_profile(load_profile(&resolved.name), resolved)
         .map_err(RotationPreludeError::ProfileAccess)?;
-    refuse_reserved_coordinate(entry_ref(&profile), key_field)
+    refuse_reserved_key_coordinate(entry_ref(&profile), key_field)
         .map_err(RotationPreludeError::Wallet)?;
     init_keyring().map_err(RotationPreludeError::Wallet)?;
     Ok(profile)
@@ -225,31 +215,45 @@ pub(in crate::commands) fn prepare_key_rotation(
 /// Shared counterparty cache HMAC rotation core for `profile
 /// rotate-counterparty-key` and `counterparty rotate-hmac-key`.
 ///
-/// `log_rotation_error` runs on a keyring write failure so each command
-/// preserves its own debug message and tracing target.
+/// The new key is written by [`rotate_cache_key`], under the lock that a refresh
+/// holds. `log_profile_access` runs on a refused profile and
+/// `log_rotation_error` on a failed rotation, so each command preserves its own
+/// debug messages and tracing target.
+///
+/// # Errors
+///
+/// The envelope of the refusal. Every refusal keeps the stored key:
+/// `counterparty.writer_locked` while a refresh runs, `counterparty.io` when the
+/// cache directory cannot be used, and the keyring's own code for a failed key
+/// write.
 pub(in crate::commands) fn rotate_counterparty_cache_key(
     resolved: &ResolvedProfileName,
     load_profile: impl FnOnce(&str) -> Result<Profile, loader::ProfileLoadError>,
     init_keyring: impl FnOnce() -> Result<(), WalletError>,
-    log_rotation_error: impl FnOnce(&WalletError),
-) -> Result<Profile, RotationPreludeError> {
+    log_profile_access: impl FnOnce(&ProfileAccessError),
+    log_rotation_error: impl FnOnce(&CacheKeyRotationError),
+) -> Result<Profile, Envelope<()>> {
     let profile = prepare_key_rotation(
         resolved,
         load_profile,
         init_keyring,
         |p| &p.counterparty_cache_key_id,
         COUNTERPARTY_KEY_FIELD,
-    )?;
-    let entry_ref = &profile.counterparty_cache_key_id;
-    rotate_keyring_secret_32(&entry_ref.service, &entry_ref.account)
+    )
+    .map_err(|error| error.into_envelope(log_profile_access))?;
+    let cache_dir = counterparty_cache_dir(&resolved.name).map_err(|e| Envelope::err(&e))?;
+    rotate_cache_key(&cache_dir, &profile.counterparty_cache_key_id)
         .inspect_err(log_rotation_error)
-        .map_err(RotationPreludeError::Wallet)?;
+        .map_err(|error| match error {
+            CacheKeyRotationError::Cache(e) => to_counterparty_envelope(&e),
+            CacheKeyRotationError::Key(e) => Envelope::err(&e),
+        })?;
     Ok(profile)
 }
 
 /// Logs a shared HMAC-like key rotation failure under this module's tracing
 /// target.
-pub(super) fn log_hmac_rotation_failure(e: &WalletError, caller_tag: &str) {
+pub(super) fn log_hmac_rotation_failure(e: &impl std::error::Error, caller_tag: &str) {
     tracing::debug!(
         error = %e,
         caller = caller_tag,
@@ -258,7 +262,7 @@ pub(super) fn log_hmac_rotation_failure(e: &WalletError, caller_tag: &str) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HMAC-key path (attestation, audit, policy-window-state)
+// HMAC-key path (attestation, audit)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Generates a fresh 32-byte HMAC key and atomically replaces the keyring

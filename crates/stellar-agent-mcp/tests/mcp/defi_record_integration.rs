@@ -26,6 +26,7 @@ use stellar_agent_core::policy::{
 use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::timefmt::{MockClock, now_unix_ms, test_clock};
+use stellar_agent_core::wallet::WalletLifecycleError;
 use stellar_agent_defindex::pins::DEFINDEX_VAULT_WASM_HASH;
 use stellar_agent_dex::pins::{SOROSWAP_ROUTER_ADDRESS_TESTNET, SOROSWAP_ROUTER_WASM_HASH_TESTNET};
 use stellar_agent_mcp::server::{
@@ -402,7 +403,7 @@ fn assert_window_total(
     );
 }
 
-/// A signer-load failure a case puts at the profile's signer coordinate.
+/// A failure a case puts at the read of the profile's signer coordinate.
 #[derive(Clone, Copy)]
 enum SignerFault {
     /// No entry at the coordinate.
@@ -411,6 +412,8 @@ enum SignerFault {
     OtherKey,
     /// The credential store fails the read with backend text of its own.
     StoreFailure,
+    /// The signer loads, and the clock cannot be read from then on.
+    ClockAfterLoad,
 }
 
 impl SignerFault {
@@ -422,6 +425,7 @@ impl SignerFault {
             Self::Missing => 6,
             Self::OtherKey => 7,
             Self::StoreFailure => 13,
+            Self::ClockAfterLoad => 14,
         }
     }
 }
@@ -496,7 +500,9 @@ async fn exercise(
     let source = account_id_for_seed(seed);
     let signer_seed = secret_strkey(seed);
     let stored_seed = match fault {
-        None | Some(SignerFault::StoreFailure) => Some(signer_seed.clone()),
+        None | Some(SignerFault::StoreFailure | SignerFault::ClockAfterLoad) => {
+            Some(signer_seed.clone())
+        }
         Some(SignerFault::OtherKey) => Some(secret_strkey(OTHER_SEED)),
         Some(SignerFault::Missing) => None,
     };
@@ -603,6 +609,27 @@ async fn exercise(
             Ok(tick.fetch_add(1000, Ordering::Relaxed))
         })))
     });
+    let _clock_fault = matches!(fault, Some(SignerFault::ClockAfterLoad)).then(|| {
+        let loaded = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&loaded);
+        let hook = keyring_mock::ReadHook::new(
+            "svc",
+            &source,
+            Arc::new(move || seen.store(true, Ordering::SeqCst)),
+        );
+        let hooks = keyring_mock::hook_reads(vec![hook])
+            .unwrap_or_else(|e| panic!("case {case}: hook_reads failed: {e}"));
+        let clock = test_clock::install(Arc::new(MockClock::new(move || {
+            if loaded.load(Ordering::SeqCst) {
+                return Err(WalletLifecycleError::ClockError {
+                    detail: "clock unavailable".to_owned(),
+                    source: None,
+                });
+            }
+            Ok(start)
+        })));
+        (hooks, clock)
+    });
     let result = if let Some(after) = disagrees_after {
         // The retry follows the last answer before it by one ledger interval: two
         // answers to the pin and two to the instance in each inspection.
@@ -694,6 +721,10 @@ async fn exercise(
                 "keyring operation failed: read unknown credential store: \
                  credential store operation failed"
                     .to_owned(),
+            ),
+            SignerFault::ClockAfterLoad => (
+                "wallet.clock_error",
+                "system clock error: wallet clock error: clock unavailable".to_owned(),
             ),
         };
         assert_eq!(code, expected_code, "case {case} ({}): {text}", tool.name());
@@ -1071,4 +1102,19 @@ async fn defi_signer_faults_preserve_auth_errors() {
     for (case, tool, fault) in CASES {
         exercise(case, tool, false, Some(fault), None).await;
     }
+}
+
+/// A submission whose clock cannot be read answers `wallet.clock_error` as a
+/// tool result, like the other tools, and sends nothing.
+#[tokio::test]
+#[serial]
+async fn defi_submission_reports_an_unreadable_clock() {
+    exercise(
+        "trade_clock_unreadable",
+        Tool::Trade,
+        false,
+        Some(SignerFault::ClockAfterLoad),
+        None,
+    )
+    .await;
 }

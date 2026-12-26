@@ -24,6 +24,7 @@ use rmcp::{
 };
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 use crate::tools::common::{SuppliedProof, ToolError};
 use crate::tools::sep43_effects::{SuppliedCall, SuppliedMode};
@@ -46,27 +47,21 @@ use crate::tools::sep43_effects::{SuppliedCall, SuppliedMode};
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43SignTransactionArgs {
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
+    #[doc = help::testnet_chain_id!()]
     pub chain_id: String,
 
-    /// Base64-encoded `TransactionEnvelope` XDR to sign.
+    #[doc = help::transaction_xdr!()]
     pub transaction_xdr: String,
 
-    /// Optional Stellar network passphrase override.
-    ///
-    /// If provided, must equal the profile's `network_passphrase` exactly.
-    /// Mismatch → error code -3.
+    #[doc = help::network_passphrase!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_passphrase: Option<String>,
 
-    /// Optional signer address (G-strkey).
-    ///
-    /// If provided, must match the active signer enrolled in the profile.
-    /// Mismatch → error code -3.
+    #[doc = help::signer_address!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
 
-    /// The `approval_nonce` of the approval response this call repeats.
+    #[doc = help::repeat_approval_nonce!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_nonce: Option<String>,
 }
@@ -121,14 +116,13 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep43_sign_transaction",
-        description = "Sign a TransactionEnvelope XDR (SEP-43 signTransaction). \
-                       Does NOT submit; signing only. Standard testnet only. A mainnet profile \
-                       refuses with network.mainnet_write_forbidden and a protected testnet \
-                       profile with profile.protected_writes_unavailable, before signing. \
-                       Returns { signedTxXdr: string, signerAddress: string }. \
-                       An approval requirement returns { approval } instead; the repeat \
-                       passes approval_nonce. \
-                       read_only_hint=false; destructive_hint=false.",
+        description = concat!(
+            "Sign a finished transaction that an app supplies, without sending it. The answer \
+            holds signedTxXdr: whoever has it can send it, so sign only what the owner ordered. To \
+            send it too, use stellar_sep43_sign_and_submit_transaction; for a payment of the owner \
+            use stellar_pay. Works only on a testnet profile without protections. ",
+            help::approvable_transactions!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_sep43_sign_transaction(

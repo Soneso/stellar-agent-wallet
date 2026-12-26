@@ -3,7 +3,7 @@
 //!
 //! Generates 32 bytes from `OsRng`, encodes as URL-safe base64 (no padding),
 //! and atomically replaces the keyring entry identified by
-//! `profile.counterparty_cache_key_id`.
+//! `profile.counterparty_cache_key_id`, while it holds the lock of the cache.
 //!
 //! # Impact on cached stellar.toml files
 //!
@@ -39,8 +39,9 @@
 //!
 //! # Errors
 //!
-//! Returns exit code `1` when the profile cannot be loaded or the keyring
-//! operation fails.
+//! Returns exit code `1` when the profile cannot be loaded, the key place is
+//! reserved, a refresh holds the cache lock (`counterparty.writer_locked`), or
+//! the keyring operation fails. Each of them keeps the stored key.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
@@ -120,18 +121,19 @@ where
     InitKeyring: FnOnce() -> Result<(), WalletError>,
 {
     let resolved = ResolvedProfileName::from_flag(args.profile_name());
-    let profile =
-        match rotate_counterparty_cache_key(&resolved, load_profile, init_keyring, |err| {
-            log_hmac_rotation_failure(err, "rotate_counterparty_key")
-        }) {
-            Ok(p) => p,
-            Err(e) => {
-                render::render_json(&e.into_envelope(|err| {
-                    tracing::debug!(error = %err, "profile access refused");
-                }));
-                return 1;
-            }
-        };
+    let profile = match rotate_counterparty_cache_key(
+        &resolved,
+        load_profile,
+        init_keyring,
+        |err| tracing::debug!(error = %err, "profile access refused"),
+        |err| log_hmac_rotation_failure(err, "rotate_counterparty_key"),
+    ) {
+        Ok(p) => p,
+        Err(envelope) => {
+            render::render_json(&envelope);
+            return 1;
+        }
+    };
     let request_id = Uuid::new_v4().to_string();
     emit_keyring_key_written(
         &profile,

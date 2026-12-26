@@ -358,6 +358,7 @@ mod tests {
         clippy::panic,
         reason = "test fixtures fail loudly"
     )]
+    use super::super::sign_policy::tests::enroll_owner_pubkey;
     use super::*;
     use serial_test::serial;
     use std::sync::{
@@ -420,11 +421,7 @@ mod tests {
             )])
             .unwrap();
             let owner = SigningKey::from_bytes(&[11; 32]);
-            write_keyring_string(
-                &KeyringEntryRef::default_owner_key("v"),
-                &stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes()).to_string(),
-            )
-            .unwrap();
+            enroll_owner_pubkey("v", &owner.verifying_key().to_bytes());
             let fixture = Self {
                 dir: tempfile::tempdir().unwrap(),
                 profile,
@@ -1115,7 +1112,7 @@ mod tests {
                     &profile.audit_log_hash_chain_key_id.account,
                 )
                 .unwrap();
-                write_keyring_string(&owner_ref, &owner_g).unwrap();
+                enroll_owner_pubkey("v", &owner.verifying_key().to_bytes());
 
                 let identity_ref = signer_identity_entry_ref(&profile.mcp_signer_default);
                 let window = home.path().join("window-sub").join("state.window");
@@ -1217,7 +1214,10 @@ mod tests {
 
                     // Legacy S-strkey stored in owner entry refuses and zeroizes its bytes on drop.
                     let legacy_secret = secret_strkey(&owner);
-                    write_keyring_string(&owner_ref, &legacy_secret).unwrap();
+                    keyring_core::Entry::new(&owner_ref.service, &owner_ref.account)
+                        .unwrap()
+                        .set_password(&legacy_secret)
+                        .unwrap();
                     OWNER_ENTRY_ZEROIZED.with(|seen| seen.set(None));
                     let mut out = Vec::new();
                     let status = run_with_dependencies(
@@ -1246,7 +1246,7 @@ mod tests {
                 // 3. Valid enrolled owner (pin absent) binds v1 and owner-free v2 records while
                 // holding WindowStoreLock, zeroizes the owner entry buffer on drop, emits 1 audit
                 // row, and passes independent v2 digest and enrolled-signer verification.
-                write_keyring_string(&owner_ref, &owner_g).unwrap();
+                enroll_owner_pubkey("v", &owner.verifying_key().to_bytes());
                 OWNER_ENTRY_ZEROIZED.with(|seen| seen.set(None));
                 let lock_observed_held = std::cell::Cell::new(false);
                 let mut out = Vec::new();
@@ -1589,8 +1589,6 @@ mod tests {
         let agent = SigningKey::from_bytes(&[21; 32]).verifying_key().to_bytes();
         let agent_g = stellar_strkey::ed25519::PublicKey(agent).to_string();
         let owner = SigningKey::from_bytes(&[11; 32]);
-        let owner_g =
-            stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes()).to_string();
 
         for protected_testnet in [true, false] {
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1605,7 +1603,7 @@ mod tests {
                 &profile.audit_log_hash_chain_key_id.account,
             )
             .unwrap();
-            write_keyring_string(&KeyringEntryRef::default_owner_key("v"), &owner_g).unwrap();
+            enroll_owner_pubkey("v", &owner.verifying_key().to_bytes());
 
             let identity_ref = signer_identity_entry_ref(&profile.mcp_signer_default);
             let unbound = SignerIdentityRecord::agent(agent, "v", profile.chain_id)

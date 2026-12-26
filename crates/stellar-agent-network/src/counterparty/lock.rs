@@ -3,14 +3,15 @@
 //! # What this module does
 //!
 //! Provides `CacheLock`, which holds an advisory exclusive file lock
-//! for the duration of a cooperating refresh. The lock file lives at
+//! for the duration of a refresh or a key rotation. The lock file lives at
 //! `<cache_dir>/.lock`.
 //!
 //! # Single-writer invariant
 //!
-//! Cooperating refresh writers sharing a cache directory exclude each other.
+//! Refreshes and key rotations sharing a cache directory exclude each other.
 //! `CacheLock::acquire` refuses immediately on contention or a nonempty lock file.
-//! Refresh propagates that refusal before fetching. Listing takes no lock.
+//! A refresh propagates that refusal before fetching, and a rotation before
+//! writing the key. Listing takes no lock.
 //!
 //! # Drop discipline
 //!
@@ -28,7 +29,7 @@ use crate::counterparty::CounterpartyError;
 // CacheLock
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// An advisory exclusive lock for cooperating counterparty refresh writers.
+/// An advisory exclusive lock for counterparty refreshes and key rotations.
 ///
 /// Acquired via `CacheLock::acquire`; explicitly unlocked when the guard drops.
 ///
@@ -103,7 +104,7 @@ impl CacheLock {
             .len();
         if file_len != 0 {
             tracing::warn!(
-                path = %path.display(),
+                file = %path.file_name().unwrap_or_default().to_string_lossy(),
                 file_len,
                 "counterparty lock file has unexpected content — possible tampering; \
                  treating as WriterLocked"
@@ -199,7 +200,8 @@ mod tests {
     }
 
     /// A lock file with pre-planted content (non-zero length)
-    /// must be treated as `WriterLocked` rather than proceeding.
+    /// must be treated as `WriterLocked` rather than proceeding. The warning
+    /// names the file without its directory.
     #[test]
     fn non_empty_lock_file_returns_writer_locked() {
         let dir = TempDir::new().expect("tmpdir");
@@ -208,7 +210,13 @@ mod tests {
         // Plant content in the lock file.
         std::fs::write(&lock_path, b"attacker-planted-content").expect("write");
 
-        let result = CacheLock::acquire(&lock_path);
+        let mut result = None;
+        let logs = stellar_agent_test_support::log_capture::with_captured_logs(|| {
+            result = Some(CacheLock::acquire(&lock_path));
+        });
+        assert!(logs.contains("file=.lock"), "{logs}");
+        assert!(!logs.contains(dir.path().to_str().unwrap()), "{logs}");
+        let result = result.unwrap();
         assert!(
             matches!(result, Err(CounterpartyError::WriterLocked)),
             "non-empty lock file must return WriterLocked, got: {result:?}"

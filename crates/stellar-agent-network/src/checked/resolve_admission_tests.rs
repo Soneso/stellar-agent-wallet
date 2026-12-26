@@ -770,11 +770,16 @@ fn resolver_policy_decisions_and_observed_floor_keep_their_refusals() {
         cap_denied.decision,
         Decision::Deny(DenyReason::PerTxCapExceeded { .. })
     ));
+    let denied = check_evaluation(&engine, &cap_denied, &approval, &Unobserved)
+        .err()
+        .unwrap();
     assert!(matches!(
-        check_evaluation(&engine, &cap_denied, &approval, &Unobserved),
-        Err(CheckedAuthorizationError::PolicyDenied(reason))
-            if matches!(*reason, DenyReason::PerTxCapExceeded { .. })
+        &denied,
+        CheckedAuthorizationError::PolicyDenied(reason)
+            if matches!(**reason, DenyReason::PerTxCapExceeded { .. })
     ));
+    // The text names no network: this profile is a protected testnet profile.
+    assert_eq!(denied.to_string(), "protected policy denied");
     refused(
         check_evaluation(&engine, &cap_denied, &policy_authority, &Unobserved),
         CheckedPrecondition::FreshDecisionRequiresApproval,

@@ -14,15 +14,17 @@ use serde_json::json;
 use std::sync::OnceLock;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 use crate::tools::common::ToolError;
 use crate::tools::common::{
     APPROVAL_TTL_MS, DEFAULT_NONCE_TTL_MS, DispatchOutcome, commit_path_error_result, mint_nonce,
-    nonce_id_prefix,
+    nonce_id_prefix, nonce_mint_error_result,
 };
 use stellar_agent_claimable::error::ClaimError;
 use stellar_agent_claimable::id::BalanceId;
 use stellar_agent_claimable::preview::ClaimPreview;
+use stellar_agent_core::approval::ApprovalError;
 use stellar_agent_core::approval::store::PendingApproval;
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
 use stellar_agent_core::envelope_decode::decode_authoritative_args;
@@ -58,27 +60,19 @@ use stellar_agent_network::payment::{Operation, PayPreparation};
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarClaimArgs {
-    /// Classic fee per operation in stroops, `auto` or `auto:pNN`. Defaults to the profile bid.
+    #[doc = help::fee!()]
     #[serde(default, rename = "fee", skip_serializing_if = "Option::is_none")]
     pub classic_base: Option<String>,
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
-    ///
-    /// Must match the loaded profile's `chain_id`.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 
-    /// Claimable-balance id: a `B...` strkey, canonical 72-hex id, or bare
-    /// 64-hex hash.
+    /// Id of the claimable balance: its `B...` address, 72 hex characters, or the last 64 of them.
     pub balance_id: String,
 
-    /// G-strkey of the claiming (source) account.
-    ///
-    /// When absent, the profile's default MCP signer account is used.
+    /// G address of the wallet's account that claims. Default: the wallet's own account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_account: Option<String>,
-    /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on a protected profile, where a retry
-    /// with the same id returns the stored operation. Standard testnet
-    /// validates and echoes a supplied id.
+    #[doc = help::business_id!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_id: Option<String>,
 }
@@ -91,44 +85,36 @@ pub struct StellarClaimArgs {
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarClaimCommitArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
+    #[doc = help::as_in_preparation!()]
     pub chain_id: String,
 
-    /// Required for a stored intent. If supplied with an envelope, must name its balance.
+    #[doc = "As in the preparation. May be missing when `envelope_xdr` is given, which names the \
+        balance too."]
     #[serde(default)]
     pub balance_id: Option<String>,
 
-    /// If supplied, must match the claiming account. A stored intent defaults to the profile signer.
+    #[doc = "As in the preparation. May be missing: then the envelope names it, or it is the \
+        wallet's own account."]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_account: Option<String>,
 
-    /// Base64-url-no-pad nonce returned by the simulate step. A protected
-    /// commit of an intent stored under `business_id` needs none of the three
-    /// fields; every other commit requires them.
+    #[doc = help::nonce!()]
     #[serde(default)]
     pub nonce: Option<String>,
 
-    /// Unix timestamp (milliseconds) at which the nonce expires.
+    #[doc = help::expires_at_unix_ms!()]
     #[serde(default)]
     pub expires_at_unix_ms: Option<u64>,
 
-    /// Base64 XDR envelope returned by the simulate step.
-    ///
-    /// Compared byte-for-byte to a freshly re-built envelope; mismatch returns
-    /// `simulation.divergence`. Passed verbatim to HMAC verification.
+    #[doc = help::envelope_xdr!()]
     #[serde(default)]
     pub envelope_xdr: Option<String>,
 
-    /// Wallet-issued approval nonce from the simulate-step `approval` block.
-    ///
-    /// Required when the simulate step returned an `approval` block. On
-    /// protected profiles a supplied nonce is verified under `Allow` too.
+    #[doc = help::approval_nonce!()]
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
-    /// The preparation's business id. Required on a protected profile.
-    /// A different id refuses with
-    /// `operation.business_id_mismatch`.
+    #[doc = help::as_in_preparation!()]
     #[serde(default)]
     pub business_id: Option<String>,
 }
@@ -165,12 +151,7 @@ pub(super) fn claim_preview(
     display: Option<&OnceLock<(u64, ClaimPreview)>>,
 ) -> Box<stellar_agent_network::payment::ServerPreview<'_, ToolError>> {
     Box::new(move |source, client, record| {
-        let now = now_unix_ms().map_err(|e| {
-            ToolError::Protocol(rmcp::ErrorData::internal_error(
-                format!("clock_error: {e}"),
-                None,
-            ))
-        })?;
+        let now = now_unix_ms().map_err(|e| super::common::policy_clock_result(&e))?;
         let observed = std::time::Duration::from_millis(now);
         let preview = ClaimPreview::build(record, source, observed.as_secs())
             .map_err(|e| claim_error_result(&e))?;
@@ -201,14 +182,13 @@ fn preview_asset_string(preview: &ClaimPreview) -> String {
 
 impl WalletServer {
     /// Builds the unattested `ClaimSimulated` entry of a `stellar_claim`
-    /// simulate call from the claim summary and stages its canonical
-    /// `intent`. [`WalletServer::insert_classic_pending`] stores it.
+    /// simulate call from the claim summary.
+    /// [`WalletServer::built_classic_pending_approval`] stages and stores it.
     ///
     /// # Errors
     ///
-    /// Returns a string error description when the process UID is
-    /// unavailable or the entry fails validation or staging. The caller maps this to an
-    /// `internal_error` MCP response.
+    /// Returns an [`ApprovalError`] when the process UID or the clock is
+    /// unavailable or the entry fails validation.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn claim_pending_entry(
         envelope_xdr: &str,
@@ -220,9 +200,8 @@ impl WalletServer {
         simulated_fee_stroops: u32,
         simulated_seq_num: i64,
         request: &stellar_agent_core::policy::ApprovalRequest,
-    ) -> Result<PendingApproval, String> {
-        let uid =
-            process_uid_for_attestation().map_err(|e| format!("process UID unavailable: {e}"))?;
+    ) -> Result<PendingApproval, ApprovalError> {
+        let uid = process_uid_for_attestation()?;
         let entry = PendingApproval::new_claim_pending(
             envelope_xdr.to_owned(),
             envelope_xdr.as_bytes(),
@@ -235,8 +214,7 @@ impl WalletServer {
             simulated_seq_num,
             uid,
             APPROVAL_TTL_MS,
-        )
-        .map_err(|e| format!("PendingApproval::new_claim_pending failed: {e}"))?;
+        )?;
 
         Ok(entry.with_policy_request(request))
     }
@@ -291,20 +269,13 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_claim",
-        description = "Build a ClaimClaimableBalance transaction envelope and mint a single-use \
-                       nonce (simulate step). Fetches the on-chain claimable-balance entry, \
-                       renders a preview, selects fee (default profile bid), checks policy, claimant, \
-                       predicate, trustline, fee cap and affordability. Canonical preparation witnesses \
-                       the record before approval; legacy preparation remains unwitnessed. Returns \
-                       {envelope_xdr, nonce, expires_at_unix_ms, preview}. \
-                       The result carries operational {latest_ledger, close_time_unix, \
-                       close_lag_seconds}, the endpoint ledger the readiness check observed. \
-                       The approval response includes profile and chain_id. \
-                       A matching balance_floor rule adds an endpoint readiness \
-                       check and an operating account read. \
-                       For envelope commits, pass the triple to \
-                       stellar_claim_commit to sign and submit. \
-                       destructive_hint=false; read_only_hint=false.",
+        description = concat!(
+            "Prepare the claim of a claimable balance, money that waits on the ledger for the \
+            wallet's account. Nothing is signed or sent. preview shows the asset and the amount. \
+            An issued asset needs a trustline first: stellar_trustline. Commit with \
+            stellar_claim_commit. ",
+            help::prepared!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_claim(
@@ -400,12 +371,7 @@ impl WalletServer {
         .await?
         {
             Ok(n) => n,
-            Err(err) => {
-                return Ok(crate::tools::common::business_error_result(
-                    "nonce.mint_failed",
-                    err.to_string(),
-                ));
-            }
+            Err(err) => return Ok(nonce_mint_error_result(&err, None)),
         };
         let nonce_b64 = nonce.to_base64();
         tracing::info!(
@@ -517,26 +483,10 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_claim_commit",
-        description = "Sign and submit a ClaimClaimableBalance transaction (commit step). \
-                       On a protected profile, ok:true and ledger describe the primary endpoint observation; \
-                       the receipt stays unresolved until checked stellar_transaction_status recovery. \
-                       An unresolved source and sequence refuses before signing with \
-                       submission.tx_already_submitted and the blocking transaction hash. \
-                       Takes the nonce, expires_at_unix_ms, and envelope_xdr returned by \
-                       stellar_claim. A protected commit of an intent stored under business_id \
-                       requires balance_id, needs none of the three and rebuilds the envelope from that intent at \
-                       the fee per operation of the prepared envelope; every other commit \
-                       requires them and verifies the nonce. Supplied source_account and \
-                       balance_id must match the envelope. Also pass approval_nonce \
-                       when the simulate step returned an approval block. Pass business_id on a protected profile. Re-fetches and re-checks the \
-                       entry, re-builds the envelope, obtains the cross-check witness, signs \
-                       via keyring, and submits. A matching balance_floor rule \
-                       adds an endpoint readiness check and an operating account read. \
-                       Returns {tx_hash, ledger, cross_check}. \
-                       On submission.tx_timeout the outcome is unknown: pass \
-                       error.details.tx_hash to stellar_transaction_status, and never \
-                       resubmit. \
-                       destructive_hint=true; read_only_hint=false.",
+        description = concat!(
+            "Sign and send the claim that stellar_claim prepared. ",
+            help::commit!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn stellar_claim_commit(
@@ -857,16 +807,9 @@ pub(crate) mod tests {
             support::signature(expected(), &protected).await;
             drop(clock);
             let _failure = stellar_agent_network::clock::set_clock_error_for_test();
-            let error = preparation
-                .assemble(91, 137, None, None)
-                .map_err(protocol)
-                .unwrap_err();
-            assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
-            assert!(
-                error.message.starts_with("envelope_build_error:"),
-                "{error:?}"
-            );
-            assert!(error.message.contains("clock"), "{error:?}");
+            let error = ToolError::from(preparation.assemble(91, 137, None, None).unwrap_err());
+            assert!(matches!(error, ToolError::Business(_)), "{error:?}");
+            assert_eq!(error.code(), "wallet.clock_error");
         }
 
         #[test]

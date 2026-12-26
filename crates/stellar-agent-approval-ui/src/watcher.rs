@@ -1,7 +1,7 @@
 //! Pending-approval watcher: notifies the operator when the queue grows.
 //!
 //! A 500ms interval task opens the store (never resident), snapshots it, drops
-//! it, and compares the count of genuinely-pending entries with the previous
+//! it, and compares the count of entries that await a decision with the previous
 //! tick's. When the count increases it (a) sends the new total on an mpsc
 //! channel the CLI reads to print a one-line notice + optional terminal bell,
 //! and (b) fires a best-effort OS toast, rate-limited to at most one per 30
@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use stellar_agent_core::approval::{
-    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
+    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, PendingApprovalView, open_with_retry,
 };
 use stellar_agent_core::timefmt;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
@@ -28,6 +28,13 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 /// Minimum real-time spacing between OS toasts, regardless of how many
 /// count-increase events occur in the window.
 const TOAST_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The toast text for `count` pending approvals.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn toast_text(count: usize) -> String {
+    let noun = if count == 1 { "approval" } else { "approvals" };
+    format!("{count} {noun} pending")
+}
 
 /// Builds the exact `osascript` argv for a macOS toast of `count` pending
 /// approvals.
@@ -47,7 +54,7 @@ fn build_osascript_argv(count: usize) -> Vec<String> {
         "-e".to_owned(),
         "end run".to_owned(),
         "--".to_owned(),
-        format!("{count} approvals pending"),
+        toast_text(count),
     ]
 }
 
@@ -59,7 +66,7 @@ fn build_notify_send_argv(count: usize) -> Vec<String> {
     vec![
         "notify-send".to_owned(),
         "Stellar Agent Wallet".to_owned(),
-        format!("{count} approvals pending"),
+        toast_text(count),
     ]
 }
 
@@ -98,21 +105,10 @@ fn fire_toast(argv: Vec<String>) {
     });
 }
 
-/// Counts genuinely-pending entries in a snapshot: not a rejected tombstone,
-/// not expired, not yet attested. The count-transition check below needs only
-/// this count.
-fn pending_count(views: &[stellar_agent_core::approval::PendingApprovalView]) -> usize {
-    views
-        .iter()
-        .filter(|v| {
-            !v.expired
-                && !v.attested
-                && !matches!(
-                    v.summary,
-                    stellar_agent_core::approval::ApprovalSummaryView::Rejected { .. }
-                )
-        })
-        .count()
+/// Counts the entries of a snapshot that await a decision, which are the rows
+/// both inbox pages list as pending.
+fn pending_count(views: &[PendingApprovalView]) -> usize {
+    views.iter().filter(|view| view.awaits_decision()).count()
 }
 
 /// Spawns the watcher task with the platform OS toast. Returns its
@@ -274,6 +270,26 @@ mod tests {
             "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
         ));
         assert!(!contains_g_address("5 approvals pending"));
+    }
+
+    #[test]
+    fn both_toasts_count_in_singular_and_plural() {
+        for (count, text) in [(1, "1 approval pending"), (2, "2 approvals pending")] {
+            assert_eq!(build_osascript_argv(count).last().unwrap(), text);
+            assert_eq!(build_notify_send_argv(count).last().unwrap(), text);
+        }
+    }
+
+    /// An approved, rejected or spent entry is no longer pending.
+    #[test]
+    fn pending_count_leaves_out_settled_entries() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("default.toml");
+        fixtures::insert_payment_per_state(&path, None);
+        let store = PendingApprovalStore::open(path).unwrap();
+        let views = store.snapshot(timefmt::now_unix_ms().unwrap());
+        assert_eq!(views.len(), 4);
+        assert_eq!(pending_count(&views), 1);
     }
 
     #[test]

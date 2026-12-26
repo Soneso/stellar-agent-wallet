@@ -3,7 +3,7 @@
 //! All error variants are non-secret: they never echo key bytes, HMAC tags, or
 //! raw nonce material.
 
-use stellar_agent_core::error::AuthError;
+use stellar_agent_core::error::{AuthError, WalletError};
 
 /// Errors produced by nonce minting, verification, key loading, and rotation.
 ///
@@ -25,6 +25,7 @@ use stellar_agent_core::error::AuthError;
 /// | `KeyringError` | `keyring.error` |
 /// | `KeyTooShort` | `nonce.key_too_short` |
 /// | `KeyTooLong` | `nonce.key_too_long` |
+/// | `ReservedKeyCoordinate` | the code of the refusal it holds |
 /// | `KeyMatchesOwnerPublicKey` | `validation.key_matches_owner_public_key` |
 /// | `InputTooLong` | `nonce.input_too_long` |
 /// | `SerialiseFailed` | `nonce.serialise_failed` |
@@ -136,13 +137,17 @@ pub enum NonceError {
         actual: usize,
     },
 
-    /// The nonce key's coordinate sits in the owner key namespace, or the
-    /// loaded key equals the profile's owner public key.
+    /// The nonce key's coordinate names a policy pin, an owner key or the
+    /// installation's key.
+    ///
+    /// Wire code: that of the refusal.
+    #[error(transparent)]
+    ReservedKeyCoordinate(WalletError),
+
+    /// The loaded nonce key equals the profile's owner public key.
     ///
     /// Wire code: `validation.key_matches_owner_public_key`.
-    #[error(
-        "the key for `mcp_nonce_key_alias` is an owner public key or sits in the owner key namespace"
-    )]
+    #[error("the key for `mcp_nonce_key_alias` is an owner public key")]
     KeyMatchesOwnerPublicKey,
 
     /// A variable-length HMAC domain field exceeds the u32 length-prefix bound.
@@ -214,6 +219,7 @@ impl NonceError {
             NonceError::KeyringError(_) => "keyring.error",
             NonceError::KeyTooShort { .. } => "nonce.key_too_short",
             NonceError::KeyTooLong { .. } => "nonce.key_too_long",
+            NonceError::ReservedKeyCoordinate(refusal) => refusal.code(),
             NonceError::KeyMatchesOwnerPublicKey => "validation.key_matches_owner_public_key",
             NonceError::InputTooLong { .. } => "nonce.input_too_long",
             NonceError::SerialiseFailed { .. } => "nonce.serialise_failed",

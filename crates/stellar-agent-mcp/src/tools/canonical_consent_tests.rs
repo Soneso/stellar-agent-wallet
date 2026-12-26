@@ -555,8 +555,12 @@ fn producer_clock_failures_precede_writes() {
             }
         },
     );
+    let refused = result.unwrap_err().into_result().unwrap();
+    let (code, message, _) = crate::tools::common::assert_business_envelope(&refused);
+    assert_eq!(code, "wallet.clock_error");
     assert!(
-        matches!(result, Err(crate::tools::common::ToolError::Protocol(ref error)) if error.message.contains("approval.store_error: approval store insert: current time unavailable:") && error.message.contains("insertion clock unavailable"))
+        message.contains("insertion clock unavailable"),
+        "{message}"
     );
     assert!(
         !called.get(),

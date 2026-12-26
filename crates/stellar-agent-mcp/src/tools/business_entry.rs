@@ -33,6 +33,7 @@ use stellar_agent_network::policy_state::{
 };
 
 use crate::server::WalletServer;
+use crate::tools::common::{ToolError, policy_clock_result};
 #[cfg(test)]
 use stellar_agent_core::approval::ApprovalKind;
 
@@ -296,6 +297,23 @@ enum ProducerError {
     Durable(WalletError),
 }
 
+/// The protocol error of a failed approval store.
+pub(super) fn store_error(detail: impl std::fmt::Display) -> ToolError {
+    ToolError::Protocol(rmcp::ErrorData::internal_error(
+        format!("approval.store_error: {detail}"),
+        None,
+    ))
+}
+
+/// The refusal of an approval entry that was not built or stored:
+/// `wallet.clock_error` for an unreadable clock, else [`store_error`].
+pub(super) fn entry_refusal(error: &ApprovalError) -> ToolError {
+    match error.clock_cause() {
+        Some(clock) => ToolError::Business(policy_clock_result(clock)),
+        None => store_error(error),
+    }
+}
+
 /// Failure modes when opening a profile's approval store after ensuring its
 /// directory exists.
 pub(super) enum ApprovalStoreOpenError {
@@ -385,22 +403,17 @@ impl WalletServer {
 
     /// Reuses the linked approval or stages and stores the already built candidate.
     /// Construction precedes the insertion clock so a new entry's start is not later.
-    /// Inbox insertion retains the tool's protocol-error format. Durable
-    /// recorder refusals use the wallet error envelope.
+    /// Inbox insertion retains the tool's protocol-error format. An unreadable
+    /// clock and durable recorder refusals use the wallet error envelope.
     pub(super) fn built_classic_pending_approval(
         &self,
         handle: Option<&OperationHandle>,
         kind: ApprovedKind,
         decision: PolicyDecision,
         ttl_ms: u64,
-        entry: Result<PendingApproval, String>,
-    ) -> Result<PendingApproval, crate::tools::common::ToolError> {
-        let entry = entry.map_err(|error| {
-            crate::tools::common::ToolError::Protocol(rmcp::ErrorData::internal_error(
-                format!("approval.store_error: {error}"),
-                None,
-            ))
-        })?;
+        entry: Result<PendingApproval, ApprovalError>,
+    ) -> Result<PendingApproval, ToolError> {
+        let entry = entry.map_err(|error| entry_refusal(&error))?;
         self.classic_pending_approval(handle, kind, decision, |now| Staged {
             build: |intent: Option<&stellar_agent_core::approval::ClassicIntent>| {
                 let mut entry = entry.clone();
@@ -421,16 +434,9 @@ impl WalletServer {
         kind: ApprovedKind,
         decision: PolicyDecision,
         write: impl FnOnce(u64) -> W,
-    ) -> Result<PendingApproval, crate::tools::common::ToolError> {
-        use crate::tools::common::ToolError;
-        let now = stellar_agent_core::timefmt::now_unix_ms().map_err(|error| {
-            ToolError::Protocol(rmcp::ErrorData::internal_error(
-                format!(
-                    "approval.store_error: approval store insert: current time unavailable: {error}"
-                ),
-                None,
-            ))
-        })?;
+    ) -> Result<PendingApproval, ToolError> {
+        let now = stellar_agent_core::timefmt::now_unix_ms()
+            .map_err(|error| ToolError::Business(policy_clock_result(&error)))?;
         self.start_approval(
             handle,
             kind,
@@ -446,19 +452,11 @@ impl WalletServer {
             write(now),
         )
         .map_err(|error| match error {
-            ProducerError::Inbox(error) => ToolError::Protocol(rmcp::ErrorData::internal_error(
-                format!("approval.store_error: {error}"),
-                None,
-            )),
+            ProducerError::Inbox(error) => store_error(error),
             ProducerError::Candidate(error) => ToolError::Business(refusal(&record_error(&error))),
             ProducerError::Durable(error) => ToolError::Business(refusal(&error)),
         })?
-        .map_err(|error| {
-            ToolError::Protocol(rmcp::ErrorData::internal_error(
-                format!("approval.store_error: {error}"),
-                None,
-            ))
-        })
+        .map_err(store_error)
     }
 
     /// Reuses the linked payment approval, or recovers the entry that
@@ -627,9 +625,9 @@ impl WalletServer {
                 return Ok(inbox);
             }
             let now = self.clock.now_unix_ms().map_err(|error| {
-                WalletError::Approval(ApprovalFailure::ClockError {
-                    detail: error.to_string(),
-                })
+                WalletError::WalletState(stellar_agent_core::error::WalletStateError::clock_error(
+                    &error,
+                ))
             })?;
             producer.remove_disposable_orphans(
                 inbox,
@@ -884,35 +882,6 @@ impl WalletServer {
             .map_err(ApprovalStoreOpenError::Open)
     }
 
-    /// Opens the approval store for `profile_name`, builds `(entry, now_ms)`,
-    /// inserts `entry`, and returns it.
-    ///
-    /// # Errors
-    ///
-    /// Returns a string error description on any I/O, store-lock, or builder failure.
-    pub(super) fn insert_classic_pending_with(
-        &self,
-        profile_name: &str,
-        build: impl FnOnce() -> Result<(PendingApproval, u64), String>,
-    ) -> Result<PendingApproval, String> {
-        let mut store = self
-            .open_approval_store(profile_name)
-            .map_err(|e| match e {
-                ApprovalStoreOpenError::DirResolution(e) => {
-                    format!("approval dir resolution failed: {e}")
-                }
-                ApprovalStoreOpenError::CreateDir(e) => {
-                    format!("approval dir create_all failed: {e}")
-                }
-                ApprovalStoreOpenError::Open(e) => format!("approval store open failed: {e}"),
-            })?;
-        let (entry, now_ms) = build()?;
-        store
-            .insert(entry.clone(), now_ms)
-            .map_err(|e| format!("approval store insert failed: {e}"))?;
-        Ok(entry)
-    }
-
     /// Stores a built classic value `entry` in the approval store of
     /// `profile_name`, creating its directory, and returns it.
     ///
@@ -925,7 +894,21 @@ impl WalletServer {
         entry: PendingApproval,
         now_ms: u64,
     ) -> Result<PendingApproval, String> {
-        self.insert_classic_pending_with(profile_name, || Ok((entry, now_ms)))
+        let mut store = self
+            .open_approval_store(profile_name)
+            .map_err(|e| match e {
+                ApprovalStoreOpenError::DirResolution(e) => {
+                    format!("approval dir resolution failed: {e}")
+                }
+                ApprovalStoreOpenError::CreateDir(e) => {
+                    format!("approval dir create_all failed: {e}")
+                }
+                ApprovalStoreOpenError::Open(e) => format!("approval store open failed: {e}"),
+            })?;
+        store
+            .insert(entry.clone(), now_ms)
+            .map_err(|e| format!("approval store insert failed: {e}"))?;
+        Ok(entry)
     }
 
     /// The business id a value tool enters with.
@@ -1793,10 +1776,10 @@ mod tests {
             ApprovedKind::Claim,
             PolicyDecision::RequireApproval,
             300_000,
-            Err("draft refused".into()),
+            Err(ApprovalError::Rejected),
         );
         assert!(
-            matches!(error, Err(crate::tools::common::ToolError::Protocol(error)) if error.message == "approval.store_error: draft refused")
+            matches!(error, Err(crate::tools::common::ToolError::Protocol(error)) if error.message == "approval.store_error: approval was rejected")
         );
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -3320,7 +3303,7 @@ mod tests {
                 },
             );
             assert!(
-                matches!(clock_error, Err(ProducerError::Durable(ref error)) if error.code() == "approval.clock_error" && error.to_string().contains("cleanup clock unavailable")),
+                matches!(clock_error, Err(ProducerError::Durable(ref error)) if error.code() == "wallet.clock_error" && error.to_string().contains("cleanup clock unavailable")),
                 "cleanup preserves the clock refusal"
             );
             assert_eq!(std::fs::read(&path).unwrap(), before);

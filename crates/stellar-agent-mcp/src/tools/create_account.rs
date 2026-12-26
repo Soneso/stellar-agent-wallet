@@ -11,15 +11,17 @@ use rmcp::{
 use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 use crate::tools::common::{
     APPROVAL_TTL_MS, ClassicCommit, DEFAULT_NONCE_TTL_MS, DispatchOutcome, ToolError,
     business_error_result, commit_path_error_result, ledger_err_result, mint_nonce,
-    nonce_id_prefix, validate_g_strkey, validate_plain_account,
+    nonce_id_prefix, nonce_mint_error_result, validate_g_strkey, validate_plain_account,
 };
 use crate::tools::pay::{CommitAction, PaymentCommit};
 use stellar_agent_core::StellarAmount;
 use stellar_agent_core::amount::McpAmountArgument;
+use stellar_agent_core::approval::ApprovalError;
 use stellar_agent_core::approval::store::PendingApproval;
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
 use stellar_agent_core::envelope_decode::decode_authoritative_args;
@@ -67,36 +69,23 @@ const COMMIT_TOOL: &str = "stellar_create_account_commit";
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarCreateAccountArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
-    ///
-    /// Must match the loaded profile's `chain_id`.
+    #[doc = help::chain_id!()]
     pub chain_id: String,
 
-    /// G-strkey of the source (funding) account.
-    ///
-    /// This account pays the starting balance and the transaction fee.
-    /// Must exist on the selected network.
+    #[doc = help::source!()]
     pub source: String,
 
-    /// G-strkey of the destination (new) account to create.
-    ///
-    /// Must not yet exist on the network.
+    /// G address of the new account, from the owner. It must not exist yet.
     pub destination: String,
 
-    /// Starting balance for the new account, with explicit unit suffix.
-    ///
-    /// Example: `"1 XLM"`, the least amount: two base reserves.  The
-    /// `McpAmountArgument` wrapper enforces the unit label at the
-    /// deserialization boundary.
+    // The least amount is two base reserves.
+    /// XLM that the new account receives, with its unit. At least `1 XLM`.
     pub starting_balance: McpAmountArgument,
 
-    /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
+    #[doc = help::fee!()]
     #[serde(default, rename = "fee", skip_serializing_if = "Option::is_none")]
     pub classic_base: Option<String>,
-    /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on a protected profile, where a retry
-    /// with the same id returns the stored operation. Standard testnet
-    /// validates and echoes a supplied id.
+    #[doc = help::business_id!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_id: Option<String>,
 }
@@ -138,60 +127,35 @@ pub struct StellarCreateAccountArgs {
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarCreateAccountCommitArgs {
-    /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
+    #[doc = help::as_in_preparation!()]
     pub chain_id: String,
 
-    /// G-strkey of the source (funding) account (same as simulate step).
-    ///
-    /// A source other than the one of `envelope_xdr` returns
-    /// `simulation.divergence` before any request.
+    #[doc = help::as_in_preparation!()]
     pub source: String,
 
-    /// G-strkey of the destination (new) account (same as simulate step).
+    #[doc = help::as_in_preparation!()]
     pub destination: String,
 
-    /// Starting balance for the new account (same as simulate step).
-    ///
-    /// Re-used to re-build the envelope for the divergence check.
+    #[doc = help::as_in_preparation!()]
     pub starting_balance: McpAmountArgument,
 
-    /// Base64-url-no-pad nonce returned by the simulate step.
-    ///
-    /// HMAC-verified against `envelope_xdr`, `expires_at_unix_ms`, and the
-    /// registered commit tool name before signing. A protected commit of an
-    /// intent stored under `business_id` needs none of the three fields; every
-    /// other commit requires them.
+    #[doc = help::nonce!()]
     #[serde(default)]
     pub nonce: Option<String>,
 
-    /// Unix timestamp (milliseconds) at which the nonce expires.
-    ///
-    /// Must match the value returned by the simulate step exactly.
+    #[doc = help::expires_at_unix_ms!()]
     #[serde(default)]
     pub expires_at_unix_ms: Option<u64>,
 
-    /// Base64 XDR envelope returned by the simulate step.
-    ///
-    /// Compared byte-for-byte to a freshly re-built envelope; mismatch returns
-    /// `simulation.divergence`.  Passed verbatim to HMAC verification.
+    #[doc = help::envelope_xdr!()]
     #[serde(default)]
     pub envelope_xdr: Option<String>,
 
-    /// Wallet-issued approval nonce from the simulate-step `approval` block.
-    ///
-    /// Required when the simulate step returned an `approval` block. On
-    /// protected profiles a supplied nonce is verified under `Allow` too.
-    /// The server reads the recorded approval, checks an ordinary one against
-    /// the envelope hash and verifies a protected one against its durable
-    /// record. An undecided, altered or expired approval returns
-    /// `policy.approval_required`. A rejected, consumed or inconsistent one
-    /// returns its own code.
+    #[doc = help::approval_nonce!()]
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
-    /// The preparation's business id. Required on a protected profile.
-    /// A different id refuses with
-    /// `operation.business_id_mismatch`.
+    #[doc = help::as_in_preparation!()]
     #[serde(default)]
     pub business_id: Option<String>,
 }
@@ -201,64 +165,22 @@ pub struct StellarCreateAccountCommitArgs {
 // ─────────────────────────────────────────────────────────────────────────────
 
 impl WalletServer {
-    /// Persists a payment [`PendingApproval`] entry that sends
-    /// `summary_amount_stroops` of `summary_asset` to `summary_destination`.
-    ///
-    /// Opens (or creates) the profile-scoped approval store at
-    /// `~/.local/share/stellar-agent/approvals/<profile_name>.toml`, constructs
-    /// an unattested entry through [`Self::send_pending_entry`], inserts it,
-    /// and returns the entry for nonce / expiry extraction by the caller. A
-    /// SEP-43 path payment stores its send asset and send amount.
-    ///
-    /// # Errors
-    ///
-    /// Returns a string error description on any I/O, store-lock, or clock failure.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "approval binds the simulated payment and its policy request"
-    )]
-    pub(super) fn persist_send_pending_approval(
-        &self,
-        envelope_xdr: &str,
-        summary_destination: &str,
-        summary_asset: &str,
-        summary_amount_stroops: i64,
-        summary_simulated_total_stroops: u32,
-        summary_simulated_seq_num: i64,
-        profile_name: &str,
-        request: &stellar_agent_core::policy::ApprovalRequest,
-    ) -> Result<PendingApproval, String> {
-        self.insert_classic_pending_with(profile_name, || {
-            let entry = Self::send_pending_entry(
-                envelope_xdr,
-                summary_destination,
-                summary_asset,
-                summary_amount_stroops,
-                summary_simulated_total_stroops,
-                summary_simulated_seq_num,
-                request,
-            )?;
-            let now_ms = now_unix_ms()
-                .map_err(|e| format!("approval store insert: current time unavailable: {e}"))?;
-            Ok((entry, now_ms))
-        })
-    }
-
     /// Builds the unattested payment [`PendingApproval`] entry that sends
     /// `summary_amount_stroops` of `summary_asset` to `summary_destination`
     /// and sets its waiting interval from `request`. A `stellar_create_account`
-    /// simulate call stores its starting balance in XLM, and
-    /// [`WalletServer::insert_classic_pending`] stores the entry.
+    /// simulate call stores its starting balance in XLM, and a SEP-43 path
+    /// payment stores its send asset and send amount.
+    /// [`WalletServer::built_classic_pending_approval`] stores the entry.
     ///
     /// # Errors
     ///
-    /// Returns a string error description when the process UID is
+    /// Returns an [`ApprovalError`] when the process UID or the clock is
     /// unavailable or the entry is refused.
     #[allow(
         clippy::too_many_arguments,
         reason = "approval binds the simulated payment and its policy request"
     )]
-    fn send_pending_entry(
+    pub(super) fn send_pending_entry(
         envelope_xdr: &str,
         summary_destination: &str,
         summary_asset: &str,
@@ -266,9 +188,8 @@ impl WalletServer {
         summary_simulated_total_stroops: u32,
         summary_simulated_seq_num: i64,
         request: &stellar_agent_core::policy::ApprovalRequest,
-    ) -> Result<PendingApproval, String> {
-        let uid =
-            process_uid_for_attestation().map_err(|e| format!("process UID unavailable: {e}"))?;
+    ) -> Result<PendingApproval, ApprovalError> {
+        let uid = process_uid_for_attestation()?;
         let entry = PendingApproval::new_payment_pending(
             envelope_xdr.to_owned(),
             envelope_xdr.as_bytes(),
@@ -280,18 +201,9 @@ impl WalletServer {
             summary_simulated_seq_num,
             uid,
             APPROVAL_TTL_MS,
-        )
-        .map_err(|e| format!("PendingApproval::new_payment_pending failed: {e}"))?;
+        )?;
 
-        let mut entry = entry.with_policy_request(request);
-        stellar_agent_network::operation_entry::stage_pending(
-            &mut entry,
-            None,
-            u64::from(request.ttl_seconds) * 1000,
-        )
-        .map_err(|error| error.to_string())?;
-
-        Ok(entry)
+        Ok(entry.with_policy_request(request))
     }
 
     /// The entry of a commit under `business_id`, whose record holds the
@@ -451,17 +363,12 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_create_account",
-        description = "Build a CreateAccount transaction envelope and mint a single-use nonce \
-                       (simulate step). Returns {envelope_xdr, nonce, expires_at_unix_ms, \
-                       simulation}. \
-                       The result carries operational {latest_ledger, close_time_unix, \
-                       close_lag_seconds}, the endpoint ledger the readiness check observed. \
-                       The approval response includes profile and chain_id. \
-                       A matching balance_floor rule adds an endpoint readiness \
-                       check and an operating account read. \
-                       Pass all three to stellar_create_account_commit to sign \
-                       and submit; a commit of a stored protected operation leaves them out. \
-                       destructive_hint=false; read_only_hint=false.",
+        description = concat!(
+            "Prepare a new account that the wallet's account creates and gives its first XLM. \
+            Nothing is signed or sent. To pay an account that exists, use stellar_pay. Commit with \
+            stellar_create_account_commit and the same fields, but without fee. ",
+            help::prepared!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_create_account(
@@ -543,9 +450,10 @@ impl WalletServer {
         let envelope_xdr = prepared.xdr;
 
         // ── Mint nonce ────────────────────────────────────────────────────────
-        // An unreadable clock returns `internal_error` with `clock_error`.
-        let now_ms = now_unix_ms()
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
+        let now_ms = match now_unix_ms() {
+            Ok(now_ms) => now_ms,
+            Err(error) => return Ok(super::common::policy_clock_result(&error)),
+        };
         let expiry_unix_ms = now_ms.saturating_add(DEFAULT_NONCE_TTL_MS);
 
         let nonce = match mint_nonce(
@@ -560,12 +468,7 @@ impl WalletServer {
         .await?
         {
             Ok(n) => n,
-            Err(err) => {
-                return Ok(crate::tools::common::business_error_result(
-                    "nonce.mint_failed",
-                    err.to_string(),
-                ));
-            }
+            Err(err) => return Ok(nonce_mint_error_result(&err, None)),
         };
 
         // Emit structured audit event with nonce_id (the first 8 base64
@@ -741,7 +644,7 @@ impl WalletServer {
     /// | `SerialiseFailed` | `nonce.serialise_failed` |
     /// | Envelope divergence | `simulation.divergence` |
     ///
-    /// See [`NonceError::wire_code`] for the canonical mapping table.
+    /// See `NonceError::wire_code` for the canonical mapping table.
     ///
     /// # Errors
     ///
@@ -776,25 +679,10 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_create_account_commit",
-        description = "Sign and submit a CreateAccount transaction (commit step). \
-                       On a protected profile, ok:true and ledger describe the primary endpoint observation; \
-                       the receipt stays unresolved until checked stellar_transaction_status recovery. \
-                       An unresolved source and sequence refuses before signing with \
-                       submission.tx_already_submitted and the blocking transaction hash. \
-                       Takes the nonce, expires_at_unix_ms, and envelope_xdr returned \
-                       by stellar_create_account. A protected commit of an intent stored \
-                       under business_id needs none of the three and rebuilds the envelope \
-                       from that intent at the fee per operation of the prepared envelope; \
-                       every other commit requires them and verifies the nonce before signing. Also pass \
-                       approval_nonce when the simulate step returned an approval block. Pass business_id on a protected profile. Re-builds \
-                       the envelope, obtains the cross-check witness, signs via keyring, \
-                       and submits. A matching balance_floor rule adds an \
-                       endpoint readiness check and an operating account read. \
-                       Returns {tx_hash, ledger, cross_check}. \
-                       On submission.tx_timeout the outcome is unknown: pass \
-                       error.details.tx_hash to stellar_transaction_status, and never \
-                       resubmit. \
-                       destructive_hint=true; read_only_hint=false.",
+        description = concat!(
+            "Sign and send the account creation that stellar_create_account prepared. ",
+            help::commit!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn stellar_create_account_commit(
@@ -1033,16 +921,9 @@ pub(crate) mod tests {
             support::signature(expected(), &protected).await;
             drop(clock);
             let _failure = stellar_agent_network::clock::set_clock_error_for_test();
-            let error = preparation
-                .assemble(91, 137, None, None)
-                .map_err(protocol)
-                .unwrap_err();
-            assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
-            assert!(
-                error.message.starts_with("envelope_build_error:"),
-                "{error:?}"
-            );
-            assert!(error.message.contains("clock"), "{error:?}");
+            let error = ToolError::from(preparation.assemble(91, 137, None, None).unwrap_err());
+            assert!(matches!(error, ToolError::Business(_)), "{error:?}");
+            assert_eq!(error.code(), "wallet.clock_error");
         }
 
         #[test]
@@ -1248,8 +1129,10 @@ pub(crate) mod tests {
         .rpc_url(rpc.uri())
         .classic_max_fee_per_op_stroops(Some(150))
         .build();
-        let server = WalletServer::new(profile).unwrap();
-        let args: StellarCreateAccountArgs = serde_json::from_value(json!({
+        let nonce_key = &profile.mcp_nonce_key_alias;
+        stellar_agent_network::keyring::load_or_mint_secret_32(nonce_key).unwrap();
+        let mut server = WalletServer::new(profile).unwrap();
+        let mut args: StellarCreateAccountArgs = serde_json::from_value(json!({
             "chain_id": "stellar:testnet",
             "source": source,
             "destination": dest,
@@ -1258,7 +1141,10 @@ pub(crate) mod tests {
         }))
         .unwrap();
 
-        let result = server.call_stellar_create_account(args).await.unwrap();
+        let result = server
+            .call_stellar_create_account(args.clone())
+            .await
+            .unwrap();
         let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
         assert_eq!(code, "fees.percentile_exceeds_cap");
         assert_eq!(
@@ -1267,6 +1153,29 @@ pub(crate) mod tests {
              lower fee or raise classic_max_fee_per_op_stroops."
         );
         assert!(!message.contains("--fee"), "{message}");
+
+        // Within the cap, only a failed clock refuses, at each of its reads up
+        // to the insertion of the approval request.
+        args.classic_base = Some("100".to_owned());
+        server.set_policy_engine_for_test(std::sync::Arc::new(
+            crate::tools::common::tests::MockPolicyEngine::returns(Ok(
+                stellar_agent_core::policy::Decision::RequireApproval(
+                    stellar_agent_core::policy::ApprovalRequest::new("nonce".into(), 600),
+                ),
+            )),
+        ));
+        let created = crate::tools::common::tests::after_each_clock_failure(async || {
+            server
+                .call_stellar_create_account(args.clone())
+                .await
+                .unwrap()
+        })
+        .await;
+        let created = crate::tools::x402_create_payment::approval_tests::value(&created);
+        assert!(
+            created["data"]["approval"]["approval_nonce"].is_string(),
+            "{created}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -257,14 +257,29 @@ impl PendingApprovalStore {
         if now < binding.created || now >= binding.expires || now < created || now >= expires {
             return Err(ApprovalError::Expired);
         }
-        let entry = self
-            .get(&binding.nonce)
-            .ok_or(ApprovalError::RecoveryInconsistent)?;
+        self.bound_payment(&binding.nonce, context.chain, subject_kind)
+            .map(|entry| Some(entry.clone()))
+    }
+
+    /// Returns the stored payment `nonce` of a live binding for reuse by a
+    /// caller on `chain` whose consent binds `subject_kind`.
+    ///
+    /// # Errors
+    /// [`ApprovalError::RecoveryInconsistent`] for an absent entry, another
+    /// subject kind, a contract payment of another chain, or an entry whose
+    /// envelope does not verify.
+    fn bound_payment(
+        &self,
+        nonce: &str,
+        chain: Caip2,
+        subject_kind: super::super::subject::SubjectKind,
+    ) -> Result<&PendingApproval, ApprovalError> {
+        let entry = self.get(nonce).ok_or(ApprovalError::RecoveryInconsistent)?;
         if entry.subject_kind != subject_kind
             || matches!(
                 &entry.kind,
                 ApprovalKind::PaymentSimulated { sac_payment_context: Some(sac), .. }
-                    if sac.chain() != context.chain
+                    if sac.chain() != chain
             )
             || !matches!(
                 super::super::classic_entry_summary(&entry.kind),
@@ -273,7 +288,7 @@ impl PendingApprovalStore {
         {
             return Err(ApprovalError::RecoveryInconsistent);
         }
-        Ok(Some(entry.clone()))
+        Ok(entry)
     }
 
     /// Validates the identity of a recovery binding for an already selected nonce.
@@ -373,12 +388,18 @@ impl PendingApprovalStore {
         self.payment_recovery.iter().any(|b| b.nonce == nonce)
     }
 
-    pub(super) fn close_recovery(&mut self, nonce: &str, disposition: Disposition) {
+    /// Records `disposition` on the binding of `nonce` and returns whether it
+    /// changed. Collection closes only an active binding, so an earlier
+    /// terminal disposition stands.
+    pub(super) fn close_recovery(&mut self, nonce: &str, disposition: Disposition) -> bool {
         if let Some(binding) = self.payment_recovery.iter_mut().find(|b| b.nonce == nonce)
+            && binding.disposition != disposition
             && (binding.disposition == Disposition::Active || disposition != Disposition::Collected)
         {
             binding.disposition = disposition;
+            return true;
         }
+        false
     }
 
     fn observe_recovery_expiry(&mut self, index: usize, now: u64) -> Result<(), ApprovalError> {
@@ -431,7 +452,7 @@ impl PendingApprovalStore {
     /// Reuses the original payment consent or inserts its payload and recovery binding atomically.
     /// The store lock covers lookup, nonce allocation, and persistence. A new
     /// payload records `subject_kind`, the subject its consent binds; a
-    /// reused one keeps its own.
+    /// reused one must already record the same kind.
     ///
     /// # Errors
     /// Returns a terminal binding's status, inconsistent facts, an elapsed interval,
@@ -516,24 +537,10 @@ impl PendingApprovalStore {
             if now < binding.created || now < created || now >= expires {
                 return Err(ApprovalError::Expired);
             }
-            let entry = self
-                .get(&binding.nonce)
-                .ok_or(ApprovalError::RecoveryInconsistent)?;
-            if (sac_context.is_some()
-                || matches!(
-                    &entry.kind,
-                    ApprovalKind::PaymentSimulated {
-                        sac_payment_context: Some(_),
-                        ..
-                    }
-                ))
-                && (!matches!(&entry.kind, ApprovalKind::PaymentSimulated {
-                    sac_payment_context: stored, ..
-                } if stored.as_ref() == sac_context)
-                    || !matches!(
-                        super::super::classic_entry_summary(&entry.kind),
-                        Some(Ok(_))
-                    ))
+            let entry = self.bound_payment(&binding.nonce, context.chain, subject_kind)?;
+            if !matches!(&entry.kind, ApprovalKind::PaymentSimulated {
+                sac_payment_context: stored, ..
+            } if stored.as_ref() == sac_context)
             {
                 return Err(ApprovalError::RecoveryInconsistent);
             }

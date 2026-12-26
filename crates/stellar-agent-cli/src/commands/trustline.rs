@@ -421,6 +421,7 @@ impl<'a> TrustlineRun<'a> {
         asset: &TrustlineAsset,
         warning: &str,
         uid: &str,
+        now_ms: u64,
     ) -> Result<Envelope<serde_json::Value>, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(default_approval_dir()?)?;
         let mut store = self.approvals()?;
@@ -429,7 +430,7 @@ impl<'a> TrustlineRun<'a> {
             &asset.code,
             &asset.issuer,
             uid,
-            stellar_agent_core::timefmt::now_unix_ms()?,
+            now_ms,
         )?;
         Ok(Envelope::ok(json!({
             "outcome": "clawback_opt_in_required",
@@ -490,7 +491,7 @@ impl<'a> TrustlineRun<'a> {
             GateDecisionView::RefuseWithWarning { warning } => {
                 let uid = process_uid_for_attestation()
                     .map_err(|e| Envelope::err_raw("trustline.uid_unavailable", e.to_string()))?;
-                match self.request_opt_in(network, asset, warning, &uid) {
+                match self.request_opt_in(network, asset, warning, &uid, gate_now_ms()?) {
                     Ok(request) => {
                         self.gate.get_or_init(|| ConsentGate::Requested(request));
                     }
@@ -512,10 +513,9 @@ impl<'a> TrustlineRun<'a> {
     }
 }
 
-/// The time an opt-in is read at.
+/// The time at which an opt-in is read or requested.
 fn gate_now_ms() -> Result<u64, Envelope<()>> {
-    stellar_agent_core::timefmt::now_unix_ms()
-        .map_err(|e| Envelope::err_raw("trustline.clock_error", e.to_string()))
+    stellar_agent_network::clock::now_ms().map_err(|e| Envelope::err(&e))
 }
 
 /// Renders a refusal of the workflow under this verb's codes.
@@ -805,7 +805,7 @@ pub(crate) mod tests {
             None,
             None,
         );
-        let build = async |args: &TrustlineArgs, profile: &Profile| {
+        let build = async |args: &TrustlineArgs, profile: &Profile, source: &AccountView| {
             TrustlineRun::new(args, "bounds")
                 .unwrap()
                 .request()
@@ -820,19 +820,44 @@ pub(crate) mod tests {
         for limit in [None, Some(12345), Some(0)] {
             args.limit_stroops = limit;
             profile = bounds::profile(false, &args.from, "https://rpc.example");
-            let standard = build(&args, &profile).await.unwrap();
+            let standard = build(&args, &profile, &source).await.unwrap();
             profile = bounds::profile(true, &args.from, "https://rpc.example");
-            let protected = build(&args, &profile).await.unwrap();
+            let protected = build(&args, &profile, &source).await.unwrap();
             bounds::terms(&standard.envelope_xdr, &protected.envelope_xdr);
         }
+        let mut exhausted = source.clone();
+        exhausted.sequence_number = i64::MAX;
+        let failure = build(&args, &profile, &exhausted).await.unwrap_err();
+        let error = failure.error.unwrap();
+        assert_eq!(error.code, "trustline.envelope_build_failed");
+        assert_eq!(
+            error.message,
+            "XDR codec operation failed: the source account's sequence has no successor"
+        );
+        args.limit_stroops = None;
+        args.asset = format!("xlm:{issuer}");
+        let named = build(&args, &profile, &source).await.unwrap();
+        let stellar_xdr::TransactionEnvelope::Tx(envelope) = bounds::decode(&named.envelope_xdr)
+        else {
+            panic!("classic envelope expected")
+        };
+        assert!(
+            matches!(
+                &envelope.tx.operations[0].body,
+                stellar_xdr::OperationBody::ChangeTrust(op)
+                    if matches!(&op.line, stellar_xdr::ChangeTrustAsset::CreditAlphanum4(line)
+                        if line.asset_code.0 == *b"xlm\0")
+            ),
+            "{envelope:?}"
+        );
         drop(clock);
         let _failure = stellar_agent_network::clock::set_clock_error_for_test();
         for (bid, code) in [
-            ("137", "trustline.envelope_build_failed"),
+            ("137", "wallet.clock_error"),
             ("99", "trustline.fee_resolution_failed"),
         ] {
             args.classic_base = Some(bid.into());
-            let failure = build(&args, &profile).await.unwrap_err();
+            let failure = build(&args, &profile, &source).await.unwrap_err();
             let value = serde_json::to_value(failure).unwrap();
             assert_eq!(value["error"]["code"], code, "{bid}");
         }
@@ -3962,7 +3987,7 @@ pub(crate) mod tests {
     /// A protected testnet profile accepts the opt-in the owner consented to
     /// with a passkey under the current policy, and only while it lives. A
     /// consent without the owner's presence is none, and does not hide a later
-    /// valid one.
+    /// valid one. A clock that cannot be read refuses as a failed clock.
     #[test]
     #[serial_test::serial]
     fn a_protected_testnet_opt_in_needs_the_policy_and_ends_with_its_lifetime() {
@@ -4028,6 +4053,35 @@ pub(crate) mod tests {
         let expired = entry.expires_at_unix_ms + 1;
         let _clock = test_clock::install(std::sync::Arc::new(MockClock::new(move || Ok(expired))));
         lost(&run);
+        let unreadable = || {
+            Err(
+                stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                    detail: "clock unavailable".into(),
+                    source: None,
+                },
+            )
+        };
+        let _failure = test_clock::install(std::sync::Arc::new(MockClock::new(unreadable)));
+        let refused = run.recheck_opt_in(profile, &policy).unwrap_err();
+        assert_eq!(refused.error.unwrap().code, "wallet.clock_error");
+
+        // The gate reads the clock for the opt-in, then for its request.
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let _second_fails = test_clock::install(std::sync::Arc::new(MockClock::new(move || {
+            if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Ok(expired);
+            }
+            unreadable()
+        })));
+        let asset = TrustlineAsset {
+            code: asset.0.to_owned(),
+            issuer: asset.1.to_owned(),
+            is_pinned: false,
+        };
+        let refused = run
+            .consent(profile, &asset, Some(&clawback), Some(&policy))
+            .unwrap_err();
+        assert_eq!(refused.error.unwrap().code, "wallet.clock_error");
     }
 
     /// On protected testnet two runs name one opt-in request, and after the

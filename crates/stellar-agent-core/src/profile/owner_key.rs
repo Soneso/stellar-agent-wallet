@@ -142,10 +142,30 @@ pub fn encode_owner_public_key(key: &[u8; 32]) -> String {
         .to_owned()
 }
 
+/// The lowercase parts of a coordinate that a reserved name can occupy.
+///
+/// Some stores ignore case and name an entry `account.service`, so each dot of
+/// that name can be the border between the two. A service in the wallet
+/// namespace stays one part: it ends in a profile name, which may hold dots
+/// and repeat a reserved name.
+fn coordinate_parts(entry_ref: &KeyringEntryRef) -> Vec<String> {
+    let account = entry_ref.account.to_ascii_lowercase();
+    let service = entry_ref.service.to_ascii_lowercase();
+    let mut parts: Vec<String> = account.split('.').map(str::to_owned).collect();
+    if service.starts_with(super::schema::WALLET_SERVICE_NAMESPACE) {
+        parts.push(service);
+    } else {
+        parts.extend(service.split('.').map(str::to_owned));
+    }
+    parts
+}
+
 /// Refuses a symmetric-key coordinate in the owner key namespace.
 ///
 /// Runs before any keyring read: every real owner entry lives under
-/// [`OWNER_KEY_SERVICE_PREFIX`], so a symmetric key never does.
+/// [`OWNER_KEY_SERVICE_PREFIX`], so a symmetric key never does. The check
+/// ignores ASCII case and covers the other spellings of an owner entry in a
+/// store that joins account and service with a dot.
 ///
 /// # Errors
 ///
@@ -154,7 +174,10 @@ pub fn refuse_owner_key_coordinate(
     entry_ref: &KeyringEntryRef,
     field: &'static str,
 ) -> Result<(), WalletError> {
-    if entry_ref.service.starts_with(OWNER_KEY_SERVICE_PREFIX) {
+    if coordinate_parts(entry_ref)
+        .iter()
+        .any(|part| part.starts_with(OWNER_KEY_SERVICE_PREFIX))
+    {
         return Err(WalletError::Validation(
             ValidationError::KeyMatchesOwnerPublicKey { field },
         ));
@@ -188,8 +211,8 @@ pub fn refuse_installation_key_coordinate(
 
 /// Refuses a coordinate reserved for a policy pin.
 ///
-/// The account suffix comparison is ASCII case-insensitive. Dotted aliases
-/// also refuse because some stores join the account and service with a dot.
+/// The check ignores ASCII case and covers the other spellings of a pin entry
+/// in a store that joins account and service with a dot.
 /// Callers check this before opening the keyring.
 ///
 /// # Errors
@@ -199,21 +222,37 @@ pub fn refuse_policy_pin_coordinate(
     entry_ref: &KeyringEntryRef,
     field: &'static str,
 ) -> Result<(), WalletError> {
-    let account = entry_ref.account.to_ascii_lowercase();
-    let service = entry_ref.service.to_ascii_lowercase();
-    let names_pin = |part: &str| part.ends_with(super::schema::POLICY_PIN_SUFFIX);
-    // A wallet service ends in a profile id. Its alias reaches only a pin of a
-    // non-default window, which a mainnet profile refuses.
-    let service_alias = !service.starts_with(super::schema::WALLET_SERVICE_NAMESPACE)
-        && service
-            .rsplit_once('.')
-            .is_some_and(|(head, _)| head.split('.').any(names_pin));
-    if account.split('.').any(names_pin) || service_alias {
+    let parts = coordinate_parts(entry_ref);
+    // A pin suffix ends an account, so the last part, which belongs to the
+    // service in every spelling, never names a pin.
+    if parts[..parts.len() - 1]
+        .iter()
+        .any(|part| part.ends_with(super::schema::POLICY_PIN_SUFFIX))
+    {
         return Err(WalletError::Validation(
             ValidationError::PolicyPinCoordinate { field },
         ));
     }
     Ok(())
+}
+
+/// Refuses a coordinate where a key of the wallet would replace a policy pin,
+/// an owner key or the installation's toolset pin key, checked in that order.
+///
+/// Callers check this before opening the keyring.
+///
+/// # Errors
+///
+/// The refusal of [`refuse_policy_pin_coordinate`],
+/// [`refuse_owner_key_coordinate`] or [`refuse_installation_key_coordinate`],
+/// each naming `field`.
+pub fn refuse_reserved_key_coordinate(
+    entry_ref: &KeyringEntryRef,
+    field: &'static str,
+) -> Result<(), WalletError> {
+    refuse_policy_pin_coordinate(entry_ref, field)?;
+    refuse_owner_key_coordinate(entry_ref, field)?;
+    refuse_installation_key_coordinate(entry_ref, field)
 }
 
 /// The owner coordinates a symmetric-key loader compares a loaded key with.
@@ -390,20 +429,27 @@ mod tests {
     }
 
     #[test]
-    fn an_owner_namespace_coordinate_is_refused() {
-        let err = refuse_owner_key_coordinate(
-            &KeyringEntryRef::new("stellar-agent-owner-b", "default"),
-            "attestation_key_id",
-        )
-        .unwrap_err();
-        assert_eq!(err.code(), "validation.key_matches_owner_public_key");
-        assert!(
-            refuse_owner_key_coordinate(
-                &KeyringEntryRef::new("stellar-agent-attestation-b", "default"),
-                "attestation_key_id",
-            )
-            .is_ok()
-        );
+    fn an_owner_namespace_coordinate_is_refused_in_every_spelling() {
+        for alias in [
+            "default.stellar-agent-owner-b",
+            "default.stellar-agent-owner-a.b",
+            "my.default.stellar-agent-owner-a.b",
+            "default.StElLaR-AgEnT-OwNeR-a.b",
+        ] {
+            for (split, _) in alias.match_indices('.') {
+                let entry = KeyringEntryRef::new(&alias[split + 1..], &alias[..split]);
+                let err = refuse_owner_key_coordinate(&entry, "attestation_key_id").unwrap_err();
+                assert_eq!(err.code(), "validation.key_matches_owner_public_key");
+                assert!(err.to_string().contains("attestation_key_id"));
+            }
+        }
+        for entry in [
+            KeyringEntryRef::default_attestation_key("b"),
+            KeyringEntryRef::default_attestation_key("a.stellar-agent-owner-b"),
+            KeyringEntryRef::new("custom", "default-stellar-agent-owner-b"),
+        ] {
+            refuse_owner_key_coordinate(&entry, "attestation_key_id").unwrap();
+        }
     }
 
     #[test]

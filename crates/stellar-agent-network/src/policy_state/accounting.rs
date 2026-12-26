@@ -860,10 +860,6 @@ impl FloorSource {
         clippy::too_many_arguments,
         reason = "forwards both evaluated rules and their checked scope"
     )]
-    #[allow(
-        dead_code,
-        reason = "shared composed floors precede protected Testnet execution"
-    )]
     pub(crate) fn checked_composed_floor<C: CheckedChain>(
         &self,
         context: &CheckedWriteContext<C>,

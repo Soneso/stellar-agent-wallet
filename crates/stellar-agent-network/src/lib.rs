@@ -1,8 +1,8 @@
 //! Stellar RPC access, account queries, transaction assembly, signing, and
 //! submission for the Stellar agent wallet.
 //!
-//! Uses `stellar-rpc-client` for JSON-RPC transport and `stellar-baselib` for
-//! classic-operation XDR.
+//! Uses `stellar-rpc-client` for JSON-RPC transport, and `stellar-baselib` and
+//! `stellar_xdr` for classic-operation XDR.
 //!
 //! # API catalog
 //!
@@ -38,6 +38,7 @@ const _: () = assert!(
 
 pub mod account;
 pub mod audit_acquisition;
+mod blocking_task;
 pub mod builder;
 pub mod checked;
 pub mod client;
@@ -89,6 +90,7 @@ pub use counterparty::{
     StellarTomlResolver, is_valid_ldh_home_domain, parse_minimal_sep1,
 };
 pub use memo::parse_memo_fields;
+pub use policy_state::RecoverySurface;
 pub use redact::{
     MAX_SERVER_TEXT_CHARS, escape_server_text, quote_server_text, redact_rpc_error,
     redact_url_authority,

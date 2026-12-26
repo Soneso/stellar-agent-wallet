@@ -1512,6 +1512,8 @@ struct ReceiptSourceSpans {
     policy_digest_hex: ReceiptFieldSpan,
     policy_owner_hex: ReceiptFieldSpan,
     expected_origin: ReceiptFieldSpan,
+    cert_spki_sha256: ReceiptFieldSpan,
+    listener_policy_digest: ReceiptFieldSpan,
     issued_at_unix_ms: ReceiptFieldSpan,
     expires_at_unix_ms: ReceiptFieldSpan,
     verified_at_unix_ms: ReceiptFieldSpan,
@@ -1540,6 +1542,8 @@ impl ReceiptSourceSpans {
             &self.policy_digest_hex,
             &self.policy_owner_hex,
             &self.expected_origin,
+            &self.cert_spki_sha256,
+            &self.listener_policy_digest,
             &self.issued_at_unix_ms,
             &self.expires_at_unix_ms,
             &self.verified_at_unix_ms,
@@ -3212,11 +3216,18 @@ impl PendingApproval {
     }
 
     /// Applies the policy rule's lifetime and explanation while retaining the wallet-issued nonce.
+    ///
+    /// The lifetime of an MPP charge only shortens: its constructor already
+    /// ends it at [`MPP_APPROVAL_MAX_TTL_MS`] and at the challenge's own expiry.
     #[must_use]
     pub fn with_policy_request(mut self, request: &crate::policy::ApprovalRequest) -> Self {
-        self.expires_at_unix_ms = self
+        let requested = self
             .created_at_unix_ms
             .saturating_add(u64::from(request.ttl_seconds) * 1_000);
+        self.expires_at_unix_ms = match self.kind {
+            ApprovalKind::MppChargeSimulated { .. } => self.expires_at_unix_ms.min(requested),
+            _ => requested,
+        };
         self.reason = request.reason.clone();
         self
     }
@@ -5490,18 +5501,20 @@ impl PendingApprovalStore {
     /// Removes the entry with the given `approval_nonce` and persists the store.
     ///
     /// Returns `Ok(true)` if the entry was present and removed, `Ok(false)` if
-    /// absent. Either result invalidates that nonce's session collection evidence.
+    /// absent. Either result invalidates that nonce's session collection evidence
+    /// and closes its active recovery binding. The store is written only when
+    /// an entry left or the binding closed.
     ///
     /// # Errors
     ///
     /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence failure.
     pub fn remove(&mut self, approval_nonce: &str) -> Result<bool, ApprovalError> {
         self.collection_evidence.remove(approval_nonce);
-        self.close_recovery(approval_nonce, recovery::Disposition::Collected);
+        let closed = self.close_recovery(approval_nonce, recovery::Disposition::Collected);
         let before = self.entries.len();
         self.entries.retain(|e| e.approval_nonce != approval_nonce);
         let removed = self.entries.len() < before;
-        if removed {
+        if removed || closed {
             self.persist()?;
         }
         Ok(removed)
@@ -6784,9 +6797,7 @@ fn open_or_create_0600(path: &Path) -> io::Result<File> {
 
 /// Returns the current Unix time in milliseconds.
 fn approval_now_unix_ms() -> Result<u64, ApprovalError> {
-    crate::timefmt::now_unix_ms().map_err(|e| {
-        ApprovalError::from_io_detail(io::ErrorKind::Other, format!("system clock error: {e}"))
-    })
+    crate::timefmt::now_unix_ms().map_err(|e| ApprovalError::from_io(io::Error::other(e)))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -6839,7 +6850,7 @@ mod tests {
 
     /// Runs `run` and returns its value with the persists it performed on
     /// this thread.
-    fn persists_during<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    pub(super) fn persists_during<T>(run: impl FnOnce() -> T) -> (T, usize) {
         let before = PERSISTS.get();
         let value = run();
         (value, PERSISTS.get() - before)
@@ -13899,6 +13910,28 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
             assert!(bad.try_into::<PendingApproval>().is_err());
         }
     }
+
+    /// A policy lifetime only shortens an MPP charge: a longer one leaves the
+    /// expiry the constructor capped, and a shorter one applies.
+    #[test]
+    fn mpp_policy_lifetime_only_shortens_the_expiry() {
+        let dir = TempDir::new().unwrap();
+        let fixture = attested_mpp_store(&dir);
+        let entry = fixture.reopened.get(&fixture.nonce).unwrap();
+        let capped = entry.expires_at_unix_ms;
+        assert_eq!(capped, entry.created_at_unix_ms + MPP_APPROVAL_MAX_TTL_MS);
+        for (ttl_seconds, expires) in [
+            (24 * 60 * 60, capped),
+            (60, entry.created_at_unix_ms + 60_000),
+        ] {
+            let request = crate::policy::ApprovalRequest::new("rule".to_owned(), ttl_seconds)
+                .with_reason("review".to_owned());
+            let requested = entry.clone().with_policy_request(&request);
+            assert_eq!(requested.expires_at_unix_ms, expires, "{ttl_seconds}");
+            assert_eq!(requested.reason, request.reason, "{ttl_seconds}");
+        }
+    }
+
     /// Terms edited after consent, with the original fingerprint and its
     /// valid attestation left in place, are refused at commit by the term
     /// check alone: the fingerprint, artifact and HMAC all still match.

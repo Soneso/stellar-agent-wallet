@@ -820,27 +820,20 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     // Only an oracle that reports the exposure's chain under its protocol rule
     // answers at all. The legacy reconciliation pass below sends no chain
     // request for a protected exposure.
-    let checked_oracle = match &oracle {
-        Some(oracle) => {
-            match oracle_precheck(
-                oracle,
-                requirements,
-                &resolved,
-                &tx_hash,
-                oracle_deadline,
-                veto,
-            )
-            .await
-            {
-                Ok(checked) => Some(checked),
-                Err(refusal) => {
-                    print_error(&refusal, args.output);
-                    return 1;
-                }
-            }
-        }
-        None => None,
-    };
+    if let Some(oracle) = &oracle
+        && let Err(refusal) = oracle_precheck(
+            oracle,
+            requirements,
+            &resolved,
+            &tx_hash,
+            oracle_deadline,
+            veto,
+        )
+        .await
+    {
+        print_error(&refusal, args.output);
+        return 1;
+    }
 
     // A bounded orphan is recovered only where the endpoint cannot answer
     // for it; an untimed one is the operator's to clear on its
@@ -1001,14 +994,12 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     // keeps, the pass sends no chain request and keeps unexpired reservations
     // pending.
     let report = match window
-        .reconcile_one_within(
+        .reconcile_one(
             &profile,
             &client,
-            checked_oracle,
             Some(&receipts),
             &args.envelope_hash,
             now_ms,
-            oracle_deadline,
         )
         .await
     {
@@ -2285,9 +2276,9 @@ impl OracleVeto {
 
 /// Checks that the oracle serves the actual chain of the selected exposure's
 /// `requirements` under their protocol rule, and asks it what became of
-/// `tx_hash`, both reads bounded by `deadline`. Returns the checked read view
-/// to the caller, which passes it to `reconcile_one_within`; that legacy pass
-/// ignores the oracle and sends no chain request for a protected exposure.
+/// `tx_hash`, both reads bounded by `deadline`. Only this check asks the
+/// oracle: the legacy reconciliation pass that follows sends no chain request
+/// for a protected exposure.
 ///
 /// # Errors
 ///
@@ -2298,14 +2289,14 @@ impl OracleVeto {
 /// not answer by `deadline` is an unreachable endpoint and keeps its cause:
 /// `network.rpc_unreachable`. A `NOT_FOUND` from the oracle refuses nothing:
 /// the acknowledgement and reconciliation decide.
-async fn oracle_precheck<'o>(
-    oracle: &'o stellar_agent_network::StellarRpcClient,
+async fn oracle_precheck(
+    oracle: &stellar_agent_network::StellarRpcClient,
     requirements: stellar_agent_core::profile::ProtectionRequirements,
     resolved: &ResolvedProfileName,
     tx_hash: &str,
     deadline: tokio::time::Instant,
     veto: OracleVeto,
-) -> Result<ReadOracle<'o>, Envelope<()>> {
+) -> Result<(), Envelope<()>> {
     use stellar_agent_core::error::{NetworkError, WalletError, WitnessUnavailableReason};
     let client = oracle;
     let chain = if requirements.chain().is_mainnet() {
@@ -2378,7 +2369,7 @@ async fn oracle_precheck<'o>(
             tx_hash,
         ));
     }
-    Ok(oracle)
+    Ok(())
 }
 
 /// The refusal for a submission the chain answered for, as `source` (the
@@ -3893,7 +3884,7 @@ mod tests {
     }
 
     /// The code and message of the refusal `oracle_precheck` returned.
-    fn oracle_refusal_error(checked: Result<ReadOracle<'_>, Envelope<()>>) -> (String, String) {
+    fn oracle_refusal_error(checked: Result<(), Envelope<()>>) -> (String, String) {
         let error = checked
             .err()
             .and_then(|refusal| refusal.error)
@@ -3982,12 +3973,6 @@ mod tests {
                             status.to_lowercase()
                         )),
                         "{message}"
-                    );
-                } else {
-                    assert_eq!(
-                        checked.expect("checked").requirements(),
-                        requirements,
-                        "the view keeps the requested chain"
                     );
                 }
             }
@@ -4974,9 +4959,16 @@ mod tests {
             .try_begin(&hold.id, &hold.tx_hash, &hold.source, 3, 0, 1_000)
             .expect("receipt");
         receipts.mark_submitted(&hold.id).expect("sent");
-        receipts
-            .finalize(&hold.id, status.clone(), Some(1_005))
-            .expect("terminal receipt");
+        if *status == ReceiptStatus::Reorged {
+            receipts
+                .finalize(&hold.id, ReceiptStatus::Success, Some(1_005))
+                .expect("confirmed receipt");
+            receipts.finalize_reorged(&hold.id).expect("re-org");
+        } else {
+            receipts
+                .finalize(&hold.id, status.clone(), Some(1_005))
+                .expect("terminal receipt");
+        }
         let record = receipts.get(&hold.id).expect("read").expect("present");
         assert_eq!(&record.status, status);
         let args = |acknowledge_unbounded| ClearArgs {
@@ -6114,7 +6106,7 @@ mod tests {
 
         let (_testnet_server, testnet_oracle) =
             oracle_reporting(TESTNET_PASSPHRASE, "NOT_FOUND").await;
-        let checked = oracle_precheck(
+        oracle_precheck(
             &testnet_oracle,
             selection.requirements,
             &unnamed_profile(),
@@ -6124,7 +6116,6 @@ mod tests {
         )
         .await
         .expect("a testnet oracle serves the selected chain");
-        assert_eq!(checked.requirements(), selection.requirements);
 
         for reported in [MAINNET_PASSPHRASE, "Custom Network ; 2026"] {
             let (server, oracle) = oracle_reporting(reported, "NOT_FOUND").await;
@@ -8529,14 +8520,7 @@ mod tests {
                 .expect("the primary client");
             let now_ms = stellar_agent_core::timefmt::now_unix_ms().expect("clock");
             PersistedWindowStore::for_profile(fixture.name)
-                .reconcile_one(
-                    &profile,
-                    &client,
-                    None,
-                    Some(receipts),
-                    ENVELOPE_HASH,
-                    now_ms,
-                )
+                .reconcile_one(&profile, &client, Some(receipts), ENVELOPE_HASH, now_ms)
                 .await
                 .expect("the pass runs")
         }

@@ -824,6 +824,7 @@ async fn list_cached_ignores_non_toml_cache_files() {
     let resolver = StellarTomlResolver::new(
         &profile,
         stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key(&profile),
+        stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name(&profile),
         dir.path(),
         Duration::from_secs(3600),
     )

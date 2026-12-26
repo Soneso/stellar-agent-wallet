@@ -24,11 +24,15 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_core::profile::{
     name::derive_profile_name_from_owner_key,
+    owner_key::OwnerKeyContext,
     schema::{Profile, default_counterparty_cache_dir},
 };
 use thiserror::Error;
+
+use self::cache::COUNTERPARTY_KEY_FIELD;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Submodules
@@ -41,8 +45,8 @@ pub mod validation;
 
 // `lock` is public under `test` or `test-helpers` so integration tests can
 // call `CacheLock::acquire` to simulate the WriterLocked race scenario.
-// Production callers outside this crate do not access `lock` directly;
-// the public API is `StellarTomlResolver`, which acquires the lock internally.
+// Production callers outside this crate do not access `lock` directly:
+// `StellarTomlResolver` and `cache::rotate_cache_key` acquire the lock internally.
 // Test-only public items are feature-gated to avoid exposing internals in
 // production builds.
 #[cfg(any(test, feature = "test-helpers"))]
@@ -108,7 +112,9 @@ pub enum CounterpartyKindParseError {
 /// | [`CounterpartyError::KeyringUnavailable`] | `counterparty.keyring_unavailable` |
 /// | [`CounterpartyError::KeyMatchesOwnerPublicKey`] | `validation.key_matches_owner_public_key` |
 /// | [`CounterpartyError::InstallationKeyCoordinate`] | `validation.installation_key_coordinate` |
+/// | [`CounterpartyError::PolicyPinCoordinate`] | `validation.policy_pin_coordinate` |
 /// | [`CounterpartyError::Io`] | `counterparty.io` |
+/// | [`CounterpartyError::Internal`] | the code of the wrapped error |
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CounterpartyError {
@@ -176,7 +182,7 @@ pub enum CounterpartyError {
     /// coordinate sits in the owner key namespace. No cache entry is
     /// returned or written under it.
     #[error(
-        "the key for `counterparty_cache_key` is an owner public key or sits in the owner key namespace"
+        "the key for `counterparty_cache_key_id` is an owner public key or sits in the owner key namespace"
     )]
     KeyMatchesOwnerPublicKey,
 
@@ -186,6 +192,10 @@ pub enum CounterpartyError {
     )]
     InstallationKeyCoordinate,
 
+    /// The profile key coordinate names a policy pin.
+    #[error("{}", ValidationError::PolicyPinCoordinate { field: COUNTERPARTY_KEY_FIELD })]
+    PolicyPinCoordinate,
+
     /// Underlying I/O failure during cache access or lock acquisition and inspection.
     #[error("counterparty cache I/O failed: {kind}")]
     Io {
@@ -193,6 +203,10 @@ pub enum CounterpartyError {
         /// deliberately omitted to avoid leaking the cache-dir layout.
         kind: std::io::ErrorKind,
     },
+
+    /// A failure inside the wallet, such as a key read that did not finish.
+    #[error(transparent)]
+    Internal(WalletError),
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -273,16 +287,15 @@ impl StellarTomlBinding {
 /// # Async vs sync
 ///
 /// The trait is async because `refresh` performs an HTTPS fetch and the cache
-/// write performs file I/O.  `list_cached` is async to allow async-locked
-/// directory enumeration on platforms where blocking I/O on the dispatch
-/// thread is forbidden.
+/// write performs file I/O.  `list_cached` is async because the key store can
+/// ask for a password, so the key read runs outside the caller's thread.
 ///
 /// # Single-writer invariant
 ///
 /// `refresh` acquires the per-profile flock (`<cache_dir>/.lock`) before
-/// reading or writing the cache.  Concurrent calls from the same process or
-/// from another wallet process competing on the same profile receive
-/// [`CounterpartyError::WriterLocked`].
+/// reading or writing the cache, and so does a rotation of the cache key.
+/// Concurrent calls from the same process or from another wallet process
+/// competing on the same profile receive [`CounterpartyError::WriterLocked`].
 #[async_trait::async_trait]
 pub trait CounterpartyResolver: Send + Sync {
     /// Forces a re-fetch of `https://<home_domain>/.well-known/stellar.toml`
@@ -310,13 +323,18 @@ pub trait CounterpartyResolver: Send + Sync {
     ///
     /// # Errors
     ///
-    /// A missing cache directory yields an empty list before any key access.
-    /// Returns [`CounterpartyError::Io`] when an existing one cannot be
-    /// enumerated.  Returns [`CounterpartyError::KeyMatchesOwnerPublicKey`]
-    /// when the key reference sits in the owner key namespace or the loaded
-    /// key equals the owner public key.  A key load that fails with
-    /// [`CounterpartyError::KeyringUnavailable`] yields an empty list, for a
-    /// missing entry and a keyring backend error alike.
+    /// A key reference that names a policy pin, the owner key namespace or the
+    /// installation's service refuses first, also without a cache directory:
+    /// [`CounterpartyError::PolicyPinCoordinate`],
+    /// [`CounterpartyError::KeyMatchesOwnerPublicKey`] or
+    /// [`CounterpartyError::InstallationKeyCoordinate`].
+    /// A missing cache directory then yields an empty list before any key access.
+    /// Returns [`CounterpartyError::KeyMatchesOwnerPublicKey`] when the loaded
+    /// key equals the owner public key, and [`CounterpartyError::Internal`] when
+    /// the key read does not finish.  A missing key and a key load that fails
+    /// with [`CounterpartyError::KeyringUnavailable`] yield an empty list.
+    /// Returns [`CounterpartyError::Io`] when an existing directory cannot be
+    /// enumerated.
     async fn list_cached(&self) -> Result<Vec<StellarTomlBinding>, CounterpartyError>;
 }
 
@@ -364,6 +382,7 @@ pub fn resolver_for_profile(profile: &Profile) -> Arc<dyn CounterpartyResolver> 
     match StellarTomlResolver::new(
         profile_name,
         profile.counterparty_cache_key_id.clone(),
+        OwnerKeyContext::for_profile(profile_name, profile),
         cache_dir,
         cache::DEFAULT_TTL,
     ) {

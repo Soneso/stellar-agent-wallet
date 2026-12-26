@@ -20,6 +20,7 @@ use wiremock::{Mock, MockServer};
 
 const NOW: u64 = 1_800_000_000_000;
 
+mod detached_tests;
 mod report_tests;
 mod scan_tests;
 
@@ -211,6 +212,7 @@ impl Fixture {
             &self.writer,
             Some(&[1 ^ 0x80; 32]),
             true,
+            RecoverySurface::Dispatch,
             &mut CommittedBatch::default(),
         )
         .await
@@ -223,6 +225,24 @@ impl Fixture {
             .record()
             .unwrap()
             .clone()
+    }
+
+    /// Moves record `index` to `state` at [`NOW`], with its exposure
+    /// undecided.
+    fn close(&self, index: usize, state: OperationState) {
+        self.fx.rewrite(|wire| {
+            let record = &mut wire.operations.as_mut().unwrap().records[index];
+            record
+                .history
+                .push(crate::policy_state::operations::HistoryEntry {
+                    from: Some(record.state),
+                    to: state,
+                    at_ms: NOW,
+                    evidence: None,
+                });
+            record.state = state;
+            record.closed_at_ms = Some(NOW);
+        });
     }
 
     fn store_run(&self, run: &WireRecoveryRun) {
@@ -2699,6 +2719,7 @@ async fn driver_batch_keeps_decision_before_later_error() {
         &fx.writer,
         None,
         false,
+        RecoverySurface::Dispatch,
         &mut committed,
     )
     .await;

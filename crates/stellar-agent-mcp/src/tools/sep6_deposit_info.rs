@@ -31,6 +31,7 @@ use stellar_agent_network::counterparty::{
     parser::{MinimalSep1, parse_minimal_sep1},
 };
 
+use super::help;
 use crate::server::WalletServer;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -47,32 +48,23 @@ use crate::server::WalletServer;
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 struct Sep6DepositInfoArgs {
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
+    #[doc = help::chain_id!()]
     chain_id: String,
 
-    /// The anchor domain to resolve `TRANSFER_SERVER` from (e.g.
-    /// `"testanchor.stellar.org"`).
-    ///
-    /// Takes precedence if `transfer_server` is also given.
+    #[doc = help::anchor_domain!()]
     #[serde(default)]
     anchor_domain: Option<String>,
 
-    /// A directly-supplied `TRANSFER_SERVER` URL (HTTPS required).
-    ///
-    /// Use when you already know the transfer-server URL and do not want to
-    /// resolve it from stellar.toml.  The URL must use HTTPS and have a
-    /// public FQDN (≥2 labels, not an IP address).
-    ///
-    /// Used when `anchor_domain` is omitted.
+    // A public host name with at least two labels; an IP address is refused.
+    /// HTTPS address of the anchor's `TRANSFER_SERVER`, when you have no domain.
     #[serde(default)]
     transfer_server: Option<String>,
 
-    /// Optional asset code filter.  If supplied, passed as `?asset_code=` to
-    /// the anchor's `/info` endpoint.
+    /// Code of one asset, to read only that one. Leave out for all.
     #[serde(default)]
     asset_code: Option<String>,
 
-    /// Optional language code (RFC 4646).  Defaults to `"en"` if absent.
+    #[doc = help::language!()]
     #[serde(default)]
     lang: Option<String>,
 }
@@ -96,15 +88,11 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep6_deposit_info",
-        description = "Discover SEP-6 anchor capabilities via GET /info (public, no JWT). \
-                       Inputs: chain_id, anchor_domain OR transfer_server (direct URL), \
-                       asset_code? (filter), lang?. \
-                       Returns decoded anchor capabilities (deposit/withdraw assets, \
-                       authentication_required per asset, fee info). \
-                       This wallet NEVER initiates a deposit/withdraw, NEVER calls \
-                       /deposit, /withdraw, /customer, /fee, or /transaction(s), and \
-                       NEVER transmits any KYC field. /info ONLY. \
-                       read_only_hint=true; destructive_hint=false.",
+        description = "Read which assets an anchor takes and pays out, with its fees and limits \
+            (SEP-6). An anchor changes money outside Stellar into assets on it, and back. This \
+            tool starts nothing: to begin a deposit or withdrawal, use \
+            stellar_sep24_interactive_url. deposit and withdraw list each asset with enabled, \
+            min_amount, max_amount and authentication_required. The numbers are the anchor's own.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_sep6_deposit_info(
@@ -266,7 +254,7 @@ fn serialize_asset_map(
 // Error mapping shared with sep24_interactive_url
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Maps [`AnchorError`] to a wire-safe (dotted code, detail) pair.
+/// Maps `AnchorError` to a wire-safe (dotted code, detail) pair.
 ///
 /// The code is in the `anchor.*` namespace, matching the dotted wire-code
 /// taxonomy every other normalised tool uses. URLs are redacted to

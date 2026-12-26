@@ -24,6 +24,7 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 
 use stellar_agent_sep7::{parse_and_verify_uri, parse_uri, preview::build_preview};
 
+use super::help;
 use crate::server::WalletServer;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -46,18 +47,13 @@ use crate::server::WalletServer;
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub(super) struct Sep7ParseUriArgs {
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
+    #[doc = help::chain_id!()]
     chain_id: String,
 
-    /// The `web+stellar:` URI to parse.
+    /// The whole link, starting with `web+stellar:`.
     uri: String,
 
-    /// Whether to perform live origin_domain signature verification.
-    ///
-    /// When `true` (default), a fresh stellar.toml fetch + ed25519 verification
-    /// is performed if both `origin_domain` and `signature` are present.
-    ///
-    /// When `false`, only structural parsing is performed (no network I/O).
+    /// `false` skips the check of the signature and reads no network. Default: true.
     #[serde(default = "default_verify_origin")]
     verify_origin: bool,
 }
@@ -126,17 +122,12 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep7_parse_uri",
-        description = "Parse a web+stellar: SEP-7 URI into a structured preview. \
-                       Inputs: uri (web+stellar:tx/pay?...), chain_id, verify_origin (bool, default true). \
-                       Performs fresh stellar.toml fetch + ed25519 signature verification when \
-                       origin_domain+signature are present and verify_origin=true. \
-                       Returns structured JSON: operation, fields, callback authority (for SSRF inspection), \
-                       signature_status (verified/failed/missing_required/absent/not_checked), origin_verified, \
-                       origin_domain. origin_domain is null unless signature_status is verified: \
-                       anyone can write a domain into a link. not_checked means verify_origin=false \
-                       for a link with origin_domain+signature. \
-                       NEVER auto-signs, NEVER auto-POSTs callback, NEVER submits a transaction. \
-                       read_only_hint=true; destructive_hint=false.",
+        description = "Read a web+stellar: payment link. Nothing is signed or sent. Recipient, \
+            amount and memo come from the author of the link, so show them to the owner before you \
+            use them in stellar_pay. signature_status verified proves that origin_domain made the \
+            link. failed or missing_required: do not pay. absent or not_checked: nobody vouches \
+            for it. With operation tx the link itself holds a finished transaction in its xdr \
+            parameter; a SEP-43 tool signs it.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_sep7_parse_uri(
@@ -197,7 +188,7 @@ impl WalletServer {
 // Error mapping
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Maps a [`Sep7Error`] to a wire-safe (dotted code, detail) pair.
+/// Maps a `Sep7Error` to a wire-safe (dotted code, detail) pair.
 ///
 /// The code is in the `sep7.*` namespace, matching the dotted wire-code
 /// taxonomy every other normalised tool uses. The `detail` field never leaks

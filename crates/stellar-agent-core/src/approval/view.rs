@@ -716,6 +716,21 @@ fn summary_view(summary: ClassicSummary) -> ApprovalSummaryView {
 }
 
 impl PendingApprovalView {
+    /// Whether the entry still waits for its owner: it is not expired, holds no
+    /// consent, and is neither rejected nor spent.
+    ///
+    /// An inconsistent or passkey entry waits too, although no approval page can
+    /// approve it: its owner still has to act on it.
+    #[must_use]
+    pub fn awaits_decision(&self) -> bool {
+        !self.expired
+            && !self.attested
+            && !matches!(
+                self.summary,
+                ApprovalSummaryView::Rejected { .. } | ApprovalSummaryView::Consumed { .. }
+            )
+    }
+
     /// Builds C consent and response display from a retained entry and intent.
     /// Reopened entries require the same verified policy binding. No cap or
     /// origin is trusted from stored display metadata.
@@ -1880,6 +1895,8 @@ mod tests {
         }
     }
 
+    /// An entry is expired from its expiry on. Only an undecided entry before
+    /// its expiry awaits a decision, whatever else holds after it.
     #[test]
     fn snapshot_flags_expired_entries() {
         let dir = TempDir::new().unwrap();
@@ -1899,6 +1916,27 @@ mod tests {
             !views_before[0].expired,
             "entry one ms before expiry must not be flagged expired"
         );
+
+        let path = dir.path().join("per-state.toml");
+        let [undecided, ..] = fixtures::insert_payment_per_state(&path, None);
+        let store = PendingApprovalStore::open(path).unwrap();
+        let created = store.get(&undecided).unwrap().created_at_unix_ms;
+        let awaiting = |now| {
+            let views = store.snapshot(now);
+            views
+                .iter()
+                .map(|view| (view.expired, view.awaits_decision()))
+                .collect::<Vec<_>>()
+        };
+        // Undecided, approved, rejected and spent.
+        let unexpired = [
+            (false, true),
+            (false, false),
+            (false, false),
+            (false, false),
+        ];
+        assert_eq!(awaiting(created), unexpired);
+        assert_eq!(awaiting(u64::MAX), [(true, false); 4]);
     }
 
     #[test]

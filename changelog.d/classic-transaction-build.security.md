@@ -1,0 +1,2 @@
+- A payment and a trustline carry exactly the asset code and issuer that were asked for. The code `xlm` of an issuer previously became `XLM` of the same issuer, another asset, after the policy and the person had seen `xlm`.
+  - Library callers: `ClassicOpBuilder::payment` and `change_trust` refuse an `Asset::Credit` with an invalid code or issuer with `validation.asset_invalid`. A contract or muxed address as issuer previously caused a panic.

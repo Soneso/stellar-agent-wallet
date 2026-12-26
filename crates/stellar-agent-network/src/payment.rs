@@ -1280,7 +1280,10 @@ impl Trustline<'_> {
             None,
             |b| b.change_trust(&credit, self.limit_stroops),
         )
-        .map_err(coded("trustline.envelope_build_failed"))?;
+        .map_err(|error| match error {
+            WalletError::WalletState(WalletStateError::ClockError { .. }) => Envelope::err(&error),
+            _ => coded("trustline.envelope_build_failed")(error),
+        })?;
         let details = Details::Trustline {
             facts: (self.facts)(self.source, &format!("{}:{}", asset.code, asset.issuer)),
             requested: credit,
@@ -2920,7 +2923,7 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
         .map_err(|error| match error {
             PreparationError::Build(
                 e @ WalletError::WalletState(WalletStateError::ClockError { .. }),
-            ) if matches!(self.operation, Operation::Pay(_)) => PreparationError::Ledger(e),
+            ) => PreparationError::Ledger(e),
             other => other,
         })
     }

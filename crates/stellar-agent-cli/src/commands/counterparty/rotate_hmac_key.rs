@@ -47,8 +47,9 @@ fn rotate_hmac_key_envelope(profile: &str) -> Envelope<RotateHmacKeyData> {
 
 /// Runs `stellar-agent counterparty rotate-hmac-key [--profile <name>]`.
 ///
-/// Returns `0` on success, `1` when the profile cannot be loaded, the platform
-/// keyring cannot be initialized, or the keyring write fails.
+/// Returns `0` on success, `1` when the profile cannot be loaded, the key place
+/// is reserved, the platform keyring cannot be initialized, a refresh holds the
+/// cache lock, or the keyring write fails.
 pub(super) async fn run(args: &RotateHmacKeyArgs) -> i32 {
     run_with_dependencies(args, injected_profile_load, init_platform_keyring_store).await
 }
@@ -72,14 +73,14 @@ where
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     let profile_name = resolved_profile.name.clone();
 
-    if let Err(e) =
-        rotate_counterparty_cache_key(&resolved_profile, load_profile, init_keyring, |err| {
-            tracing::debug!(error = %err, "counterparty HMAC key rotation failed");
-        })
-    {
-        render::render_json(&e.into_envelope(|err| {
-            tracing::debug!(error = %err, "profile access refused");
-        }));
+    if let Err(envelope) = rotate_counterparty_cache_key(
+        &resolved_profile,
+        load_profile,
+        init_keyring,
+        |err| tracing::debug!(error = %err, "profile access refused"),
+        |err| tracing::debug!(error = %err, "counterparty HMAC key rotation failed"),
+    ) {
+        render::render_json(&envelope);
         return 1;
     }
 

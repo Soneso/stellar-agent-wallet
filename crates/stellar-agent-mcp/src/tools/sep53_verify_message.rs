@@ -18,6 +18,7 @@ use rmcp::{
 use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
+use super::help;
 use crate::server::WalletServer;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -38,25 +39,20 @@ use crate::server::WalletServer;
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 struct Sep53VerifyMessageArgs {
-    /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
-    ///
-    /// Required for dispatch-gate compatibility even though SEP-53 message
-    /// verification is chain-agnostic.
+    #[doc = help::chain_id!()]
     chain_id: String,
 
-    /// The original message in the same encoding used when signing.
+    /// The message exactly as it was signed, in the form that `message_encoding` names.
     message: String,
 
-    /// Message encoding: `"utf8"` (default) or `"base64"`.
-    ///
-    /// Must match the encoding used when calling `stellar_sep53_sign_message`.
+    #[doc = help::message_encoding!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message_encoding: Option<String>,
 
-    /// Standard base64-encoded 64-byte ed25519 signature to verify.
+    /// The signature: 64 bytes as base64.
     signature: String,
 
-    /// G-strkey of the public key to verify the signature against.
+    /// G address of the account that is said to have signed.
     public_key: String,
 }
 
@@ -116,10 +112,9 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_sep53_verify_message",
-        description = "Verify a SEP-53 message signature (SHA-256('Stellar Signed Message:\\n' + message) → ed25519 verify). \
-                       Inputs: message, signature (base64), public_key (G-strkey), chain_id, message_encoding ('utf8'|'base64'). \
-                       Returns { valid: true } on success or an error envelope on failure. \
-                       read_only_hint=true; destructive_hint=false (pure verification, no keyring access).",
+        description = "Check whether an account signed a message (SEP-53). valid true: it did. \
+            sep53.verify_failed: it did not, or the message was changed; do not trust it. A valid \
+            signature proves who signed, not that the content is true.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_sep53_verify_message(

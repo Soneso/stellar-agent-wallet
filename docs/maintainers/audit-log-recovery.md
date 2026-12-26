@@ -810,9 +810,10 @@ and x402 use `audit.chain_key_unavailable`. The detail names the sub-code.
 For an unexposed submission, an anchor refusal before receipt claiming writes
 no receipt and no row. After the row, cleanup attempts reservation release,
 a `value_action_failed` row and receipt removal, each best-effort and logged.
-For an exposed intent, receipt claiming precedes the first anchor check.
-Refusal retains existing records and attempts reservation recording, the
-submitted mark and approval consumption. No send starts.
+For an exposed intent, receipt claiming precedes the first anchor check and
+writes the receipt as submitted.
+Refusal retains existing records and attempts reservation recording and
+approval consumption. No send starts.
 On the authorized path, an anchor that still does not cover the
 pending row refuses with `network.protected_authorization_refused`, and the
 closing row carries that code.

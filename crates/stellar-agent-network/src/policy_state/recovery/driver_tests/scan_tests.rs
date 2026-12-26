@@ -940,7 +940,13 @@ async fn driver_history_stale_decision_cannot_replace_new_owner() {
                 run.run_started_ms += 60_000;
                 run.run_deadline_ms += 60_000;
                 OperationRecorder::new(&store, &profile, &mut *writer.lock().unwrap(), "new-owner")
-                    .write_recovery_run(&attempt, &EvidenceInput::default(), &run, None)
+                    .write_recovery_run(
+                        RecoverySurface::Dispatch,
+                        &attempt,
+                        &EvidenceInput::default(),
+                        &run,
+                        None,
+                    )
                     .unwrap();
                 *captured.borrow_mut() = Some(std::fs::read(store.path()).unwrap());
             }

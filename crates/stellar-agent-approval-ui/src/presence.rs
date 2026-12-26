@@ -28,10 +28,12 @@
 use crate::{
     PageIdentity, PresenceStartRefusal, ServeStartError,
     auth::{AuthState, OpaqueToken, SessionPurpose, SessionState, compute_csrf},
-    decision::{Decision, DecisionContext, RequestIdentity, apply_admitted_decision},
+    decision::{Decision, DecisionContext, Outcome, RequestIdentity, apply_admitted_decision},
     routes::{SESSION_ACTIVITY_NONCE, authorize_mutation, outcome_to_response, require_session},
-    templates::ConsentState,
-    templates::{ConsentPageMode, render_not_found_page, render_presence_consent_page},
+    templates::{
+        ConsentPageMode, ConsentState, DetailSurface, render_not_found_page,
+        render_presence_consent_page,
+    },
 };
 use axum::{
     Json, Router,
@@ -62,6 +64,7 @@ use stellar_agent_core::{
         presence_policy::PolicyAdmission, process_uid_for_attestation, verify_presence,
     },
 };
+use stellar_agent_loopback_http::brand::{TRUST_LINE_LOOPBACK, TRUST_LINE_SELF_HOSTED};
 use stellar_agent_loopback_http::{LoopbackPair, PairBindError, PairServer};
 use tokio::sync::oneshot;
 
@@ -471,10 +474,34 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         .map(Some)
     }
 
+    /// The answer to a decision outcome, as the inbox decision routes give it.
+    /// Their text for an entry of another OS user names a command of the wallet
+    /// host, which the reader at a signed origin cannot run.
+    fn outcome_response(&self, outcome: Outcome) -> Response {
+        match (&self.site, outcome) {
+            (Site::Signed(_), Outcome::UserMismatch) => Json(json!({
+                "status": "user_mismatch",
+                "message": "This request belongs to another user of the wallet host.",
+            }))
+            .into_response(),
+            (_, outcome) => outcome_to_response(outcome),
+        }
+    }
+
+    /// The response to a refused presence request: a presence refusal in its
+    /// one body shape and status, and an entry outcome as
+    /// [`Self::outcome_response`] answers it.
+    fn error_response(&self, error: &WalletError) -> Response {
+        self.outcome_response(
+            crate::decision::presence_refusal(error)
+                .unwrap_or_else(|| crate::decision::entry_outcome(error)),
+        )
+    }
+
     /// The detail page of an entry this listener offers no passkey consent
     /// for. The loopback inbox renders it with the inbox's decision buttons.
-    /// A ceremony and a signed-origin listener render the same card without
-    /// actions because a signed-origin rejection needs an assertion.
+    /// A ceremony has no decision routes, and a signed-origin rejection needs
+    /// an assertion, so both render the same card without actions.
     fn settled_page(
         &self,
         view: &PendingApprovalView,
@@ -494,16 +521,19 @@ impl<G: ConsentSessionGate> PresenceState<G> {
                 None,
                 &self.identity,
             ),
-            _ => crate::templates::render_detail_page_with(
+            (_, site) => crate::templates::render_detail_page_with(
                 view,
                 &self.context,
                 &csrf,
                 consent,
                 None,
                 &self.identity,
-                crate::templates::DetailSurface::Loopback {
-                    activity_csrf_hex: "",
-                    decisions: false,
+                match site {
+                    Site::Loopback => DetailSurface::Loopback {
+                        activity_csrf_hex: "",
+                        decisions: false,
+                    },
+                    Site::Signed(_) => DetailSurface::SignedOrigin,
                 },
             ),
         };
@@ -1049,16 +1079,6 @@ pub fn refusal_status_of_code(code: &str) -> StatusCode {
         })
 }
 
-/// The response to a refused presence request: a presence refusal in its one
-/// body shape and status, and an entry outcome as the inbox decision routes
-/// answer it.
-fn error_response(error: &WalletError) -> Response {
-    outcome_to_response(
-        crate::decision::presence_refusal(error)
-            .unwrap_or_else(|| crate::decision::entry_outcome(error)),
-    )
-}
-
 /// `GET /bootstrap/{token}` of a ceremony, landing on its `destination`.
 async fn bootstrap(
     State((state, destination)): State<(Arc<PresenceState>, String)>,
@@ -1119,7 +1139,7 @@ pub(crate) fn detail<G: ConsentSessionGate>(
 ) -> Response {
     match render_detail(state, session, nonce) {
         Ok(response) => response,
-        Err(error) => error_response(&error),
+        Err(error) => state.error_response(&error),
     }
 }
 
@@ -1153,7 +1173,10 @@ fn render_detail<G: ConsentSessionGate>(
             StatusCode::NOT_FOUND,
             Html(render_not_found_page(
                 &state.identity,
-                stellar_agent_loopback_http::brand::TRUST_LINE_LOOPBACK,
+                match state.site {
+                    Site::Loopback => TRUST_LINE_LOOPBACK,
+                    Site::Signed(_) => TRUST_LINE_SELF_HOSTED,
+                },
             )),
         )
             .into_response());
@@ -1244,7 +1267,8 @@ fn render_detail<G: ConsentSessionGate>(
         },
     });
     if matches!(state.site, Site::Signed(_)) {
-        // The page then runs an assertion before it posts a rejection.
+        // The page then runs an assertion before it posts a rejection, and its
+        // script's texts name no command.
         data["signed_origin"] = json!(true);
     }
     let x402_intent = match &entry.kind {
@@ -1309,7 +1333,7 @@ fn signed_action<G: ConsentSessionGate>(
         clippy::result_large_err,
         reason = "the Err variant is the ready-to-return axum Response for the refusal"
     )]
-    let take = || admit(&state.authority).map_err(|error| error_response(&error));
+    let take = || admit(&state.authority).map_err(|error| state.error_response(&error));
     let (session, admission) = match state.auth.admitted_mutation(headers, &nonce, &take) {
         Ok(admitted) => admitted,
         Err(response) => return response,
@@ -1317,7 +1341,7 @@ fn signed_action<G: ConsentSessionGate>(
     let result = (|| {
         let (presence, _) = verified_presence(state, &session, &nonce, body, &admission)?;
         state.discard(&nonce);
-        Ok(outcome_to_response(apply_admitted_decision(
+        Ok(state.outcome_response(apply_admitted_decision(
             context,
             decision(nonce),
             RequestIdentity::SignedOrigin(presence),
@@ -1326,7 +1350,7 @@ fn signed_action<G: ConsentSessionGate>(
     })();
     match result {
         Ok(response) => response,
-        Err(error) => error_response(&error),
+        Err(error) => state.error_response(&error),
     }
 }
 
@@ -1512,7 +1536,7 @@ async fn challenge<G: ConsentSessionGate>(
     })();
     match result {
         Ok(options) => Json(options).into_response(),
-        Err(error) => error_response(&error),
+        Err(error) => state.error_response(&error),
     }
 }
 
@@ -1587,14 +1611,14 @@ async fn assertion<G: ConsentSessionGate>(
         state
             .authority
             .admit()
-            .map_err(|error| error_response(&error))
+            .map_err(|error| state.error_response(&error))
     };
     let (session, admission) = match state.auth.admitted_mutation(&headers, &nonce, &take) {
         Ok(admitted) => admitted,
         Err(response) => return response,
     };
     if matches!(state.site, Site::Signed(_)) && !state.mode.serves(&nonce) {
-        return error_response(&failure(Failure::PresenceChanged));
+        return state.error_response(&failure(Failure::PresenceChanged));
     }
     let result = (|| {
         let (presence, view_digest) =
@@ -1615,7 +1639,7 @@ async fn assertion<G: ConsentSessionGate>(
         }
         drop(store);
         match &state.mode {
-            Mode::Inbox(context) => Ok(outcome_to_response(apply_admitted_decision(
+            Mode::Inbox(context) => Ok(state.outcome_response(apply_admitted_decision(
                 context,
                 Decision::Approve {
                     nonce,
@@ -1648,7 +1672,7 @@ async fn assertion<G: ConsentSessionGate>(
     })();
     match result {
         Ok(response) => response,
-        Err(error) => error_response(&error),
+        Err(error) => state.error_response(&error),
     }
 }
 
@@ -1718,7 +1742,7 @@ async fn cancel<G: ConsentSessionGate>(
     })();
     match result {
         Ok(response) => response,
-        Err(error) => error_response(&error),
+        Err(error) => state.error_response(&error),
     }
 }
 
@@ -1756,7 +1780,7 @@ async fn stale_approve(
     if let Err(response) = authorize_mutation(&state.auth, &headers, &nonce) {
         return response;
     }
-    error_response(&failure(Failure::PresenceRequired))
+    state.error_response(&failure(Failure::PresenceRequired))
 }
 
 fn session_script<G: ConsentSessionGate>(

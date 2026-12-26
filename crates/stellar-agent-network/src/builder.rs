@@ -1,4 +1,8 @@
-//! Classic-operation transaction assembly with `stellar-baselib`.
+//! Classic-operation transaction assembly.
+//!
+//! `stellar-baselib` builds the transaction and every operation except the
+//! payment and the trustline change. Those two are built in `stellar_xdr`,
+//! because `stellar-baselib` turns the code `xlm` of an issuer into `XLM`.
 //!
 //! [`ClassicOpBuilder`] assembles operations, memo, fee, source account and
 //! time bounds into unsigned base64 XDR through [`ClassicOpBuilder::build`].
@@ -8,23 +12,26 @@
 //! [`crate::signing::envelope_signing::attach_signature`].
 
 use stellar_agent_core::StellarAmount;
+use stellar_agent_core::asset_id::{
+    ClassicAssetPayload, MAX_CLASSIC_ASSET_CODE_LEN, pack_classic_asset, validate_classic_code,
+};
 use stellar_agent_core::classic_address::{MUXED_ISSUER_REASON, require_account_id};
 use stellar_agent_core::error::{InternalError, ProtocolError, ValidationError, WalletError};
 use stellar_agent_core::payment_accounts::PaymentAccount;
 use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
 use stellar_baselib::account::{Account, AccountBehavior};
-use stellar_baselib::asset::{Asset as BaselibAsset, AssetBehavior};
 use stellar_baselib::operation::Operation as BaselibOperation;
 use stellar_baselib::transaction::{Transaction, TransactionBehavior};
 use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilderBehavior};
-use stellar_xdr::{Limits, Memo as BaselibMemo, WriteXdr};
+use stellar_xdr::{
+    AccountId, ChangeTrustAsset, ChangeTrustOp, Limits, Memo, Operation, OperationBody, PaymentOp,
+    TrustLineAsset, WriteXdr,
+};
 
+use crate::operation_entry::require_sequence_successor;
 use crate::signing::Signer;
 
 pub(crate) use crate::signing::envelope_signing::attach_signature;
-
-/// Maximum byte length of a classic Stellar asset code (`stellar_xdr::AssetCode12`).
-const MAX_ASSET_CODE_LEN: usize = 12;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Asset
@@ -67,13 +74,13 @@ pub enum Asset {
     },
 }
 
-/// Validates a plain issuer G-strkey, naming `field` in the refusal.
+/// Returns the account of a plain issuer G-strkey, naming `field` in the refusal.
 ///
 /// An `M...` issuer refuses with the `AccountId` reason. Every refusal keeps
 /// the asset error code and never echoes the input.
-fn plain_issuer(issuer: &str, field: &'static str) -> Result<(), WalletError> {
-    if require_account_id(issuer, "issuer").is_ok() {
-        return Ok(());
+fn plain_issuer(issuer: &str, field: &'static str) -> Result<AccountId, WalletError> {
+    if let Ok(account) = require_account_id(issuer, "issuer") {
+        return Ok(account);
     }
     // A valid M issuer gets the base-account reason; other input gets the field.
     let text = if PaymentAccount::parse(issuer).is_ok() {
@@ -86,6 +93,15 @@ fn plain_issuer(issuer: &str, field: &'static str) -> Result<(), WalletError> {
     }))
 }
 
+/// Validates a credit asset's code, naming `field` in the refusal.
+fn validate_asset_code(code: &str, field: &'static str) -> Result<(), WalletError> {
+    validate_classic_code(code).map_err(|_| {
+        WalletError::Validation(ValidationError::AssetInvalid {
+            field: field.into(),
+        })
+    })
+}
+
 /// Validates a credit asset's code and issuer; each caller passes the field
 /// names (`code_field`, `issuer_field`) its refusals carry.
 fn validate_credit_asset(
@@ -94,16 +110,7 @@ fn validate_credit_asset(
     code_field: &'static str,
     issuer_field: &'static str,
 ) -> Result<Asset, WalletError> {
-    let code_len = code.len();
-    if code_len == 0
-        || code_len > MAX_ASSET_CODE_LEN
-        || !code.chars().all(|c| c.is_ascii_alphanumeric())
-    {
-        return Err(WalletError::Validation(ValidationError::AssetInvalid {
-            field: code_field.into(),
-        }));
-    }
-
+    validate_asset_code(code, code_field)?;
     // The issuer is an AccountId, so it must be a plain G-strkey.
     plain_issuer(issuer, issuer_field)?;
 
@@ -111,6 +118,14 @@ fn validate_credit_asset(
         code: code.to_owned(),
         issuer: issuer.to_owned(),
     })
+}
+
+/// The XDR payload of a credit asset that an operation carries, checked as
+/// [`Asset::from_code_and_issuer`] checks it. A caller can build
+/// [`Asset::Credit`] by hand, without that check.
+fn checked_credit_payload(code: &str, issuer: &str) -> Result<ClassicAssetPayload, WalletError> {
+    validate_asset_code(code, "code")?;
+    Ok(pack_classic_asset(code, plain_issuer(issuer, "issuer")?))
 }
 
 impl Asset {
@@ -215,23 +230,6 @@ impl Asset {
             .collect()
     }
 
-    /// Converts to the `stellar-baselib` `Asset` type used for operation construction.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WalletError::Protocol`] if the baselib `Asset::new` rejects the
-    /// input.
-    fn to_baselib(&self) -> Result<BaselibAsset, WalletError> {
-        match self {
-            Self::Native => Ok(BaselibAsset::native()),
-            Self::Credit { code, issuer } => BaselibAsset::new(code, Some(issuer)).map_err(|e| {
-                WalletError::Protocol(ProtocolError::XdrCodecFailed {
-                    detail: format!("asset conversion to baselib failed: {e}"),
-                })
-            }),
-        }
-    }
-
     /// Converts to a `stellar_xdr::TrustLineAsset` for `LedgerKey::Trustline`
     /// construction.
     ///
@@ -250,10 +248,7 @@ impl Asset {
     ///   issuer G-strkey cannot be decoded.
     /// - [`WalletError::Protocol`] if the asset code exceeds 12 bytes.
     pub fn to_xdr_trust_line_asset(&self) -> Result<stellar_xdr::TrustLineAsset, WalletError> {
-        use stellar_xdr::{
-            AccountId, AlphaNum4, AlphaNum12, AssetCode4, AssetCode12, PublicKey, TrustLineAsset,
-            Uint256,
-        };
+        use stellar_xdr::{PublicKey, Uint256};
 
         match self {
             Self::Native => Ok(TrustLineAsset::Native),
@@ -268,30 +263,19 @@ impl Asset {
                     })?;
                 let xdr_issuer = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes.0)));
 
-                let code_bytes = code.as_bytes();
-                if code_bytes.len() <= 4 {
-                    let mut arr = [0u8; 4];
-                    arr[..code_bytes.len()].copy_from_slice(code_bytes);
-                    Ok(TrustLineAsset::CreditAlphanum4(AlphaNum4 {
-                        asset_code: AssetCode4(arr),
-                        issuer: xdr_issuer,
-                    }))
-                } else if code_bytes.len() <= MAX_ASSET_CODE_LEN {
-                    let mut arr = [0u8; MAX_ASSET_CODE_LEN];
-                    arr[..code_bytes.len()].copy_from_slice(code_bytes);
-                    Ok(TrustLineAsset::CreditAlphanum12(AlphaNum12 {
-                        asset_code: AssetCode12(arr),
-                        issuer: xdr_issuer,
-                    }))
-                } else {
-                    Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
+                if code.len() > MAX_CLASSIC_ASSET_CODE_LEN {
+                    return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
                         detail: format!(
-                            "asset code '{}' length {} exceeds 12-byte maximum",
-                            code,
-                            code_bytes.len()
+                            "asset code '{code}' length {} exceeds \
+                             {MAX_CLASSIC_ASSET_CODE_LEN}-byte maximum",
+                            code.len()
                         ),
-                    }))
+                    }));
                 }
+                Ok(match pack_classic_asset(code, xdr_issuer) {
+                    ClassicAssetPayload::AlphaNum4(a) => TrustLineAsset::CreditAlphanum4(a),
+                    ClassicAssetPayload::AlphaNum12(a) => TrustLineAsset::CreditAlphanum12(a),
+                })
             }
         }
     }
@@ -325,7 +309,7 @@ pub fn total_classic_fee(fee_per_op: u32, op_count: usize) -> Result<u32, Valida
 /// Window in seconds used by [`ClassicOpBuilder::with_short_timebounds`].
 pub const SHORT_TIMEBOUNDS_DELTA_SECS: u64 = 30;
 
-/// A builder for classic operations using `stellar-baselib`.
+/// A builder for the envelopes of classic operations.
 ///
 /// Operation methods such as [`ClassicOpBuilder::payment`] add operations;
 /// [`ClassicOpBuilder::memo`] sets the memo; time-bound setters include
@@ -375,7 +359,7 @@ pub struct ClassicOpBuilder {
     fee: u32,
     /// Operations stored as XDR operations (workspace stellar_xdr types, re-exported by baselib).
     operations: Vec<stellar_baselib::xdr::Operation>,
-    memo: Option<BaselibMemo>,
+    memo: Option<Memo>,
     /// Optional time bounds set by `with_time_bounds` / `with_short_timebounds`.
     ///
     /// `None` → `Preconditions::None` in the built envelope.
@@ -486,8 +470,10 @@ impl ClassicOpBuilder {
     ///
     /// - [`WalletError::Validation`] wrapping [`ValidationError::AddressInvalid`]
     ///   if the destination is not a valid G or M strkey.
+    /// - [`WalletError::Validation`] wrapping [`ValidationError::AssetInvalid`]
+    ///   if the asset's code or issuer is not valid.
     /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`]
-    ///   if XDR construction fails.
+    ///   if the amount is negative.
     ///
     /// # Panics
     ///
@@ -522,18 +508,28 @@ impl ClassicOpBuilder {
             WalletError::Validation(ValidationError::address_argument("destination"))
         })?;
 
-        let baselib_asset = asset.to_baselib()?;
-        let stroops = amount.as_stroops();
+        let asset = match asset {
+            Asset::Native => stellar_xdr::Asset::Native,
+            Asset::Credit { code, issuer } => match checked_credit_payload(code, issuer)? {
+                ClassicAssetPayload::AlphaNum4(a) => stellar_xdr::Asset::CreditAlphanum4(a),
+                ClassicAssetPayload::AlphaNum12(a) => stellar_xdr::Asset::CreditAlphanum12(a),
+            },
+        };
+        let amount = amount.as_stroops();
+        if amount < 0 {
+            return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
+                detail: "payment op construction failed: amount must be nonnegative".to_owned(),
+            }));
+        }
 
-        let xdr_op = BaselibOperation::new()
-            .payment(destination.canonical(), &baselib_asset, stroops)
-            .map_err(|_| {
-                WalletError::Protocol(ProtocolError::XdrCodecFailed {
-                    detail: "payment op construction failed: amount must be nonnegative".to_owned(),
-                })
-            })?;
-
-        self.operations.push(xdr_op);
+        self.operations.push(Operation {
+            source_account: None,
+            body: OperationBody::Payment(PaymentOp {
+                destination: destination.to_muxed_account(),
+                asset,
+                amount,
+            }),
+        });
         Ok(self)
     }
 
@@ -561,7 +557,8 @@ impl ClassicOpBuilder {
     /// # Errors
     ///
     /// - [`WalletError::Validation`] wrapping [`ValidationError::AddressInvalid`]
-    ///   if either `op_source` or `sponsored_id` is not a valid G-strkey.
+    ///   if either `op_source` or `sponsored_id` is not a valid G-strkey or is a
+    ///   muxed `M...` address.
     /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`]
     ///   if baselib op construction fails.
     ///
@@ -590,11 +587,8 @@ impl ClassicOpBuilder {
         op_source: &str,
         sponsored_id: &str,
     ) -> Result<&mut Self, WalletError> {
-        stellar_strkey::ed25519::PublicKey::from_string(op_source)
-            .map_err(|_| WalletError::Validation(ValidationError::address_argument("op_source")))?;
-        stellar_strkey::ed25519::PublicKey::from_string(sponsored_id).map_err(|_| {
-            WalletError::Validation(ValidationError::address_argument("sponsored_id"))
-        })?;
+        require_account_id(op_source, "op_source")?;
+        require_account_id(sponsored_id, "sponsored_id")?;
 
         let xdr_op = BaselibOperation::with_source(op_source)
             .map_err(|e| {
@@ -628,7 +622,7 @@ impl ClassicOpBuilder {
     /// # Errors
     ///
     /// - [`WalletError::Validation`] wrapping [`ValidationError::AddressInvalid`]
-    ///   if either address is invalid.
+    ///   if either address is not a valid G-strkey or is a muxed `M...` address.
     /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`]
     ///   if baselib op construction fails.
     ///
@@ -640,11 +634,8 @@ impl ClassicOpBuilder {
         op_source: &str,
         destination: &str,
     ) -> Result<&mut Self, WalletError> {
-        stellar_strkey::ed25519::PublicKey::from_string(op_source)
-            .map_err(|_| WalletError::Validation(ValidationError::address_argument("op_source")))?;
-        stellar_strkey::ed25519::PublicKey::from_string(destination).map_err(|_| {
-            WalletError::Validation(ValidationError::address_argument("destination"))
-        })?;
+        require_account_id(op_source, "op_source")?;
+        require_account_id(destination, "destination")?;
 
         let xdr_op = BaselibOperation::with_source(op_source)
             .map_err(|e| {
@@ -681,14 +672,15 @@ impl ClassicOpBuilder {
     /// `limit = i64::MAX` is the conventional "maximum / unlimited" trustline
     /// value per the Stellar protocol.
     ///
-    /// Threshold: Medium (stellar-baselib `op_list/change_trust.rs`).
+    /// Threshold: Medium.
     ///
     /// # Errors
     ///
     /// - [`WalletError::Validation`] wrapping [`ValidationError::AssetInvalid`]
-    ///   if `asset` is [`Asset::Native`] (trustlines cannot be created for XLM).
+    ///   if `asset` is [`Asset::Native`] (trustlines cannot be created for XLM),
+    ///   or if its code or issuer is not valid.
     /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`]
-    ///   if baselib op construction fails.
+    ///   if `limit` is negative.
     ///
     /// # Panics
     ///
@@ -715,23 +707,26 @@ impl ClassicOpBuilder {
         asset: &Asset,
         limit: Option<i64>,
     ) -> Result<&mut Self, WalletError> {
-        if matches!(asset, Asset::Native) {
+        let Asset::Credit { code, issuer } = asset else {
             return Err(WalletError::Validation(ValidationError::AssetInvalid {
                 field: "native (XLM): trustlines can only be created for non-native assets".into(),
             }));
+        };
+        let line = match checked_credit_payload(code, issuer)? {
+            ClassicAssetPayload::AlphaNum4(a) => ChangeTrustAsset::CreditAlphanum4(a),
+            ClassicAssetPayload::AlphaNum12(a) => ChangeTrustAsset::CreditAlphanum12(a),
+        };
+        let limit = limit.unwrap_or(i64::MAX);
+        if limit < 0 {
+            return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
+                detail: "change_trust op construction failed: limit must be nonnegative".to_owned(),
+            }));
         }
 
-        let baselib_asset = asset.to_baselib()?;
-
-        let xdr_op = BaselibOperation::new()
-            .change_trust(&baselib_asset, limit)
-            .map_err(|e| {
-                WalletError::Protocol(ProtocolError::XdrCodecFailed {
-                    detail: format!("change_trust op construction failed: {e:?}"),
-                })
-            })?;
-
-        self.operations.push(xdr_op);
+        self.operations.push(Operation {
+            source_account: None,
+            body: OperationBody::ChangeTrust(ChangeTrustOp { line, limit }),
+        });
         Ok(self)
     }
 
@@ -893,7 +888,7 @@ impl ClassicOpBuilder {
     /// # Errors
     ///
     /// - [`WalletError::Validation`] wrapping [`ValidationError::AddressInvalid`]
-    ///   if `op_source` is not a valid G-strkey.
+    ///   if `op_source` is not a valid G-strkey or is a muxed `M...` address.
     /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`]
     ///   if baselib op construction fails.
     ///
@@ -904,8 +899,7 @@ impl ClassicOpBuilder {
         &mut self,
         op_source: &str,
     ) -> Result<&mut Self, WalletError> {
-        stellar_strkey::ed25519::PublicKey::from_string(op_source)
-            .map_err(|_| WalletError::Validation(ValidationError::address_argument("op_source")))?;
+        require_account_id(op_source, "op_source")?;
 
         let xdr_op = BaselibOperation::with_source(op_source)
             .map_err(|e| {
@@ -992,27 +986,26 @@ impl ClassicOpBuilder {
 
     /// Sets the transaction memo.
     ///
-    /// The memo is stored as supplied after text validation through
-    /// [`crate::memo::parse_memo_fields`].
+    /// A text is stored as [`crate::memo::parse_memo_fields`] returns it, so an
+    /// empty text is no memo. Every other memo is stored as supplied.
     ///
     /// # Errors
     ///
     /// - [`WalletError::Validation`] wrapping [`ValidationError::MemoInvalidType`]
     ///   if a TEXT memo exceeds 28 bytes or is not UTF-8.
     /// - [`ValidationError::MemoControlCharacter`] if text contains a refused character.
-    pub fn memo(&mut self, memo: &stellar_xdr::Memo) -> Result<&mut Self, WalletError> {
-        use stellar_xdr::Memo as CurrMemo;
-
-        if let CurrMemo::Text(text) = memo {
+    pub fn memo(&mut self, memo: &Memo) -> Result<&mut Self, WalletError> {
+        let memo = if let Memo::Text(text) = memo {
             let text = std::str::from_utf8(text.as_slice()).map_err(|_| {
                 WalletError::Validation(ValidationError::MemoInvalidType {
                     memo_type: "TEXT (invalid UTF-8)".into(),
                 })
             })?;
-            crate::memo::parse_memo_fields(Some(text), None, None, None)?;
-        }
-
-        self.memo = Some(memo.clone());
+            crate::memo::parse_memo_fields(Some(text), None, None, None)?
+        } else {
+            memo.clone()
+        };
+        self.memo = Some(memo);
         Ok(self)
     }
 
@@ -1145,8 +1138,9 @@ impl ClassicOpBuilder {
     /// - [`WalletError::Internal`] if no operations have been added.
     /// - [`WalletError::Validation`] for more operations than a transaction can hold,
     ///   or a total fee above `u32::MAX`; see [`total_classic_fee`].
-    /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] on
-    ///   source-account construction, envelope conversion or XDR serialization failure.
+    /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] for a
+    ///   sequence with no successor, or on source-account construction, envelope
+    ///   conversion or XDR serialization failure.
     ///
     /// # Panics
     ///
@@ -1228,8 +1222,10 @@ impl ClassicOpBuilder {
             }));
         }
 
-        // `TransactionBuilder::build` of stellar-baselib panics on both faults.
+        // `TransactionBuilder::build` of stellar-baselib panics on both fee faults,
+        // and adds one to the sequence without an overflow check.
         total_classic_fee(self.fee, self.operations.len())?;
+        require_sequence_successor(self.sequence_number)?;
 
         // stellar-baselib Account requires a mutable borrow for TransactionBuilder.
         let seq_str = self.sequence_number.to_string();
@@ -1397,6 +1393,246 @@ mod tests {
             "XDR codec operation failed: payment op construction failed: amount must be nonnegative"
         );
         assert_no_marker(&error, "424242");
+        let asset = Asset::from_code_and_issuer("USDC", TEST_DEST).unwrap();
+        let error = builder
+            .change_trust(&asset, Some(-424_242))
+            .err()
+            .expect("a negative limit must refuse");
+        assert_eq!(
+            error.to_string(),
+            "XDR codec operation failed: change_trust op construction failed: limit must be nonnegative"
+        );
+        assert_no_marker(&error, "424242");
+    }
+
+    /// The highest sequence has no successor, so no operation builds an
+    /// envelope from it.
+    #[test]
+    fn the_highest_sequence_refuses_for_each_operation() {
+        type AddOperation = fn(&mut ClassicOpBuilder) -> Result<&mut ClassicOpBuilder, WalletError>;
+        let operations: [(&str, AddOperation); 8] = [
+            ("payment", |b| {
+                b.payment(TEST_DEST, StellarAmount::from_stroops(1), &Asset::Native)
+            }),
+            ("create_account", |b| {
+                b.create_account(TEST_DEST, StellarAmount::from_stroops(1))
+            }),
+            ("change_trust", |b| {
+                b.change_trust(&Asset::from_code_and_issuer("USDC", TEST_DEST)?, None)
+            }),
+            ("claim_claimable_balance", |b| {
+                b.claim_claimable_balance(&"ab".repeat(32))
+            }),
+            ("begin_sponsoring_future_reserves", |b| {
+                b.begin_sponsoring_future_reserves(TEST_SOURCE, TEST_DEST)
+            }),
+            ("create_account_sponsored", |b| {
+                b.create_account_sponsored(TEST_SOURCE, TEST_DEST)
+            }),
+            ("end_sponsoring_future_reserves", |b| {
+                b.end_sponsoring_future_reserves(TEST_DEST)
+            }),
+            ("set_options_flags", |b| b.set_options_flags(0x2, None)),
+        ];
+        for (name, add) in operations {
+            let mut builder = ClassicOpBuilder::new(
+                TEST_SOURCE,
+                i64::MAX,
+                "Test SDF Network ; September 2015",
+                100,
+            );
+            add(&mut builder).unwrap();
+            let error = builder.build().unwrap_err();
+            assert_eq!(error.code(), "protocol.xdr_codec_failed", "{name}");
+            assert_eq!(
+                error.to_string(),
+                "XDR codec operation failed: the source account's sequence has no successor",
+                "{name}"
+            );
+        }
+    }
+
+    /// The signed payment and trustline carry the asset code as written, also
+    /// a lower-case code that spells the native asset.
+    #[tokio::test]
+    async fn signed_operations_keep_the_written_asset_code() {
+        use stellar_xdr::{AlphaNum4, AssetCode4, ChangeTrustAsset, OperationBody};
+
+        let asset = Asset::parse(&format!("xlm:{TEST_DEST}")).unwrap();
+        let mut builder =
+            ClassicOpBuilder::new(TEST_SOURCE, 101, "Test SDF Network ; September 2015", 100);
+        builder
+            .payment(TEST_DEST, StellarAmount::from_stroops(1), &asset)
+            .unwrap()
+            .change_trust(&asset, None)
+            .unwrap();
+        let key = crate::signing::software::SoftwareSigningKey::new_from_bytes([1u8; 32]);
+        let signed = builder.build_and_sign(&key).await.unwrap();
+        let TransactionEnvelope::Tx(envelope) =
+            TransactionEnvelope::from_xdr_base64(&signed, Limits::none()).unwrap()
+        else {
+            panic!("classic envelope expected")
+        };
+        assert_eq!(envelope.signatures.len(), 1);
+        let named = AlphaNum4 {
+            asset_code: AssetCode4(*b"xlm\0"),
+            issuer: require_account_id(TEST_DEST, "issuer").unwrap(),
+        };
+        let [payment, trustline] = envelope.tx.operations.as_slice() else {
+            panic!("two operations expected")
+        };
+        assert!(
+            matches!(&payment.body, OperationBody::Payment(op)
+                if op.asset == stellar_xdr::Asset::CreditAlphanum4(named.clone())),
+            "{payment:?}"
+        );
+        assert!(
+            matches!(&trustline.body, OperationBody::ChangeTrust(op)
+                if op.line == ChangeTrustAsset::CreditAlphanum4(named.clone())),
+            "{trustline:?}"
+        );
+    }
+
+    /// A payment and a trustline refuse an asset that skipped
+    /// [`Asset::parse`], before anything can panic on it.
+    #[test]
+    fn operations_refuse_an_invalid_asset_built_by_hand() {
+        let key = [0xA4; 32];
+        let contract = stellar_strkey::Contract(key).to_string();
+        let muxed = stellar_strkey::ed25519::MuxedAccount {
+            ed25519: key,
+            id: 17,
+        }
+        .to_string();
+        let muxed_field = format!("issuer ({MUXED_ISSUER_REASON})");
+        for (code, issuer, expected) in [
+            ("", TEST_DEST, "code"),
+            ("US-DC", TEST_DEST, "code"),
+            ("ABCDEFGHIJKLM", TEST_DEST, "code"),
+            ("USDC", contract.as_str(), "issuer"),
+            ("USDC", muxed.as_str(), muxed_field.as_str()),
+        ] {
+            let asset = Asset::Credit {
+                code: code.to_owned(),
+                issuer: issuer.to_owned(),
+            };
+            let mut builder =
+                ClassicOpBuilder::new(TEST_SOURCE, 101, "Test SDF Network ; September 2015", 100);
+            let payment = builder
+                .payment(TEST_DEST, StellarAmount::from_stroops(1), &asset)
+                .err();
+            let trustline = builder.change_trust(&asset, None).err();
+            for error in [payment, trustline] {
+                assert!(
+                    matches!(
+                        &error,
+                        Some(WalletError::Validation(ValidationError::AssetInvalid { field }))
+                            if field == expected
+                    ),
+                    "{code}:{issuer}: {error:?}"
+                );
+            }
+        }
+    }
+
+    /// The payment and trustline built here equal those of `stellar-baselib`
+    /// for upper-case codes on both sides of each code length bound, for G and
+    /// M destinations with the lowest, a middle and the highest ID, and for a
+    /// zero amount and limit.
+    #[test]
+    fn payment_and_trustline_equal_the_baselib_operations() {
+        use stellar_baselib::asset::{Asset as BaselibAsset, AssetBehavior};
+
+        let muxed = [0, 17, u64::MAX].map(|id| {
+            stellar_strkey::ed25519::MuxedAccount {
+                ed25519: [0xA4; 32],
+                id,
+            }
+            .to_string()
+        });
+        let mut assets = vec![(Asset::Native, BaselibAsset::native())];
+        for code in ["X", "USDC", "TOKEN", "ABCDEFGHIJKL"] {
+            assets.push((
+                Asset::from_code_and_issuer(code, TEST_DEST).unwrap(),
+                BaselibAsset::new(code, Some(TEST_DEST)).unwrap(),
+            ));
+        }
+        for (asset, baselib) in assets {
+            for units in [0, 1, i64::MAX] {
+                let mut builder = ClassicOpBuilder::new(TEST_SOURCE, 101, "custom network", 100);
+                let mut expected = Vec::new();
+                for destination in
+                    std::iter::once(TEST_DEST).chain(muxed.iter().map(|m| m.as_str()))
+                {
+                    builder
+                        .payment(destination, StellarAmount::from_stroops(units), &asset)
+                        .unwrap();
+                    expected.push(
+                        BaselibOperation::new()
+                            .payment(destination, &baselib, units)
+                            .unwrap(),
+                    );
+                }
+                if asset != Asset::Native {
+                    for limit in [Some(units), None] {
+                        builder.change_trust(&asset, limit).unwrap();
+                        expected.push(
+                            BaselibOperation::new()
+                                .change_trust(&baselib, limit)
+                                .unwrap(),
+                        );
+                    }
+                }
+                assert_eq!(builder.operations, expected, "{asset:?} {units}");
+            }
+        }
+    }
+
+    /// Each account field of the three sponsorship operations refuses an M
+    /// address by its name, because the operation cannot carry the ID.
+    #[test]
+    fn sponsorship_fields_refuse_a_muxed_account() {
+        let muxed = stellar_strkey::ed25519::MuxedAccount {
+            ed25519: [0xA4; 32],
+            id: 17,
+        }
+        .to_string();
+        let muxed = muxed.as_str();
+        let mut builder =
+            ClassicOpBuilder::new(TEST_SOURCE, 101, "Test SDF Network ; September 2015", 100);
+        for (field, error) in [
+            (
+                "op_source",
+                builder
+                    .begin_sponsoring_future_reserves(muxed, TEST_DEST)
+                    .err(),
+            ),
+            (
+                "sponsored_id",
+                builder
+                    .begin_sponsoring_future_reserves(TEST_SOURCE, muxed)
+                    .err(),
+            ),
+            (
+                "op_source",
+                builder.create_account_sponsored(muxed, TEST_DEST).err(),
+            ),
+            (
+                "destination",
+                builder.create_account_sponsored(TEST_SOURCE, muxed).err(),
+            ),
+            (
+                "op_source",
+                builder.end_sponsoring_future_reserves(muxed).err(),
+            ),
+        ] {
+            let error = error.expect("a muxed account must refuse");
+            assert_eq!(error.code(), "validation.address_invalid");
+            assert_eq!(
+                error.to_string(),
+                format!("{field} requires AccountId; a muxed ID cannot be encoded")
+            );
+        }
     }
 
     #[test]
@@ -1430,21 +1666,24 @@ mod tests {
     }
 
     /// Each `Memo` variant survives building, decoding and re-encoding with
-    /// the same memo value and base64 XDR.
+    /// the same memo value and base64 XDR. An empty text is no memo.
     #[test]
     fn memo_bridge_round_trip_all_variants() {
         use stellar_xdr::Memo as CurrMemo;
         use stellar_xdr::{Hash, Limits, ReadXdr, TransactionEnvelope, WriteXdr};
 
-        let variants: Vec<CurrMemo> = vec![
+        let mut variants: Vec<(CurrMemo, CurrMemo)> = [
             CurrMemo::None,
             CurrMemo::Text("hello".as_bytes().to_vec().try_into().unwrap()),
             CurrMemo::Id(42),
             CurrMemo::Hash(Hash([0xABu8; 32])),
             CurrMemo::Return(Hash([0xCDu8; 32])),
-        ];
+        ]
+        .map(|memo| (memo.clone(), memo))
+        .into();
+        variants.push((CurrMemo::Text(Default::default()), CurrMemo::None));
 
-        for memo in variants {
+        for (memo, encoded) in variants {
             let mut builder =
                 ClassicOpBuilder::new(TEST_SOURCE, 101, "Test SDF Network ; September 2015", 100);
             builder
@@ -1463,10 +1702,7 @@ mod tests {
                 TransactionEnvelope::Tx(v1) => &v1.tx.memo,
                 other => panic!("expected V1 envelope for memo {memo:?}, got: {other:?}"),
             };
-            assert_eq!(
-                decoded_memo, &memo,
-                "decoded envelope memo must match supplied memo"
-            );
+            assert_eq!(decoded_memo, &encoded, "the memo built from {memo:?}");
             let re_encoded = envelope
                 .to_xdr_base64(Limits::none())
                 .expect("re-encode must succeed");

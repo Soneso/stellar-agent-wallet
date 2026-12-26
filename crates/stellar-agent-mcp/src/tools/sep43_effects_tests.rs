@@ -22,7 +22,9 @@ use stellar_agent_core::policy::v1::{AccountReservesView, PolicyEngineV1};
 use stellar_agent_core::policy::{Decision, PolicyEngine};
 use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
 use stellar_agent_core::profile::schema::Profile;
-use stellar_agent_core::protocol_consts::MAX_TRANSACTION_SIGNATURES;
+use stellar_agent_core::protocol_consts::{
+    DEFAULT_CLASSIC_FEE_STROOPS, MAX_TRANSACTION_SIGNATURES,
+};
 use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_xdr::{
     AccountEntry, AccountEntryExt, AccountId, Asset, ContractId, Hash, HostFunction,
@@ -788,13 +790,7 @@ async fn a_payment_over_the_pay_cap_denies_through_both_tools() {
 #[serial_test::serial]
 async fn each_route_is_decided_by_its_own_tool_rule() {
     let routes = [
-        (
-            "stellar_create_account_commit",
-            OperationBody::CreateAccount(stellar_xdr::CreateAccountOp {
-                destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(B))),
-                starting_balance: 2 * XLM,
-            }),
-        ),
+        ("stellar_create_account_commit", create_account()),
         (
             "stellar_trustline_commit",
             OperationBody::ChangeTrust(stellar_xdr::ChangeTrustOp {
@@ -2489,6 +2485,135 @@ async fn another_sources_pool_share_trustline_adds_no_reserve() {
     sent(&fx, before, &submit);
 }
 
+/// The entries a transaction makes the wallet pay for raise the reserve of
+/// its payment, before and after it: at the exact balance it signs, and one
+/// stroop under it refuses. That holds also when only the payment rule has
+/// `minimum_reserve`. A removal frees nothing, and the wallet pays nothing
+/// for a trustline another account sponsors.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn a_payment_needs_the_reserve_of_every_entry_the_wallet_pays_for() {
+    let mut only_payments = reserve_rules();
+    only_payments.push(rule("stellar_trustline_commit", vec![], false));
+    for mut rules in [trustline_reserve_rules(), only_payments] {
+        // A sponsorship by the wallet needs the opt-in of the tool rule.
+        rules.splice(..tools(false).len(), tools(true));
+        let fx = Fixture::new(rules).await;
+        for stranger in [B, STRANGER] {
+            fx.source(stranger, false);
+        }
+        let account = |key| AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(key)));
+        let data = |name: &str| {
+            op(OperationBody::ManageData(stellar_xdr::ManageDataOp {
+                data_name: stellar_xdr::String64(name.try_into().unwrap()),
+                data_value: Some(stellar_xdr::DataValue(vec![1].try_into().unwrap())),
+            }))
+        };
+        let begin = |sponsor, sponsored| {
+            from(
+                sponsor,
+                None,
+                OperationBody::BeginSponsoringFutureReserves(
+                    stellar_xdr::BeginSponsoringFutureReservesOp {
+                        sponsored_id: account(sponsored),
+                    },
+                ),
+            )
+        };
+        let end = |sponsored| from(sponsored, None, OperationBody::EndSponsoringFutureReserves);
+        let create = OperationBody::CreateAccount(stellar_xdr::CreateAccountOp {
+            destination: account(B),
+            starting_balance: 0,
+        });
+        let pay = || op(payment(muxed(A, None), XLM));
+        let line = |limit| op(trustline_on(*b"USDC", limit));
+        for (case, trustlines, operations, entries) in [
+            (
+                "data entries around the payment",
+                vec![],
+                vec![data("a"), pay(), data("b")],
+                2,
+            ),
+            (
+                "a foreign account the wallet sponsors",
+                vec![],
+                vec![
+                    pay(),
+                    begin(fx.key, B),
+                    from(STRANGER, None, create),
+                    end(B),
+                ],
+                2,
+            ),
+            (
+                "a trustline another account sponsors",
+                vec![],
+                vec![begin(STRANGER, fx.key), line(100 * XLM), end(fx.key), pay()],
+                0,
+            ),
+            (
+                "a removal and a data entry",
+                vec![*b"USDC"],
+                vec![line(0), data("a"), pay()],
+                1,
+            ),
+            (
+                "a trustline after the payment",
+                vec![],
+                vec![pay(), line(100 * XLM)],
+                1,
+            ),
+            (
+                "two changes of one new trustline",
+                vec![],
+                vec![pay(), line(100 * XLM), line(200 * XLM)],
+                1,
+            ),
+            (
+                "a held trustline removed and opened again",
+                vec![*b"USDC"],
+                vec![pay(), line(0), line(100 * XLM)],
+                1,
+            ),
+            (
+                "a pool share trustline another account sponsors",
+                vec![],
+                vec![
+                    pay(),
+                    begin(STRANGER, fx.key),
+                    op(pool_share_trustline()),
+                    end(fx.key),
+                ],
+                0,
+            ),
+        ] {
+            let fee =
+                i64::from(DEFAULT_CLASSIC_FEE_STROOPS) * i64::try_from(operations.len()).unwrap();
+            let exact = RESERVE + entries * stellar_agent_core::BASE_RESERVE_STROOPS + fee + XLM;
+            let xdr = fx.ops(operations);
+            let serve = |balance| {
+                fx.serve(
+                    fx.key,
+                    Account {
+                        balance,
+                        trustlines: trustlines.clone(),
+                        ..Default::default()
+                    },
+                );
+            };
+            serve(exact);
+            signed(&fx.sign(xdr.clone()).await);
+            serve(exact - 1);
+            assert_eq!(
+                refused(&fx.sign(xdr).await).0,
+                "policy.deny.minimum_reserve_breached",
+                "{case}"
+            );
+        }
+    }
+}
+
 /// The wallet fee reduces the reserve balance exactly once.
 #[tokio::test]
 #[serial_test::serial(keyring)]
@@ -2632,9 +2757,9 @@ impl AccountReservesView for BrokenView {
 /// The spent view subtracts exactly, also below zero, propagates the errors
 /// of the balance and the reserve, and delegates reserves, observation,
 /// reservations and trustlines. A difference outside `i64` is an error.
-/// The subentries earlier operations open raise its reserve, and a sum above
-/// the largest amount is an error. Their trustlines and another source's
-/// trustline answer held.
+/// The base reserves the transaction adds raise its reserve, and a sum above
+/// the largest amount is an error. The trustlines it opens and one that costs
+/// the wallet no reserve answer held.
 #[test]
 fn spent_view_delegates_and_propagates_errors() {
     use super::SpentAccountView;
@@ -2647,7 +2772,7 @@ fn spent_view_delegates_and_propagates_errors() {
         spent_stroops,
         opened_subentries: 0,
         opened_trustlines: &[],
-        other_source: false,
+        trustline_costs_no_reserve: false,
     };
     assert_eq!(view(30).balance_stroops().unwrap(), 70);
     assert_eq!(view(101).balance_stroops().unwrap(), -1);
@@ -2665,12 +2790,12 @@ fn spent_view_delegates_and_propagates_errors() {
         view(0).holds_trustline("USDC:G", TESTNET_PASSPHRASE),
         Some(false)
     );
-    let after = |other_source| SpentAccountView {
+    let after = |trustline_costs_no_reserve| SpentAccountView {
         inner: &inner,
         spent_stroops: 0,
         opened_subentries: 2,
         opened_trustlines: &opened,
-        other_source,
+        trustline_costs_no_reserve,
     };
     assert_eq!(after(false).unspendable_native_stroops(5).unwrap(), 25);
     assert_eq!(
@@ -2695,7 +2820,7 @@ fn spent_view_delegates_and_propagates_errors() {
         spent_stroops: 0,
         opened_subentries,
         opened_trustlines: &[],
-        other_source: false,
+        trustline_costs_no_reserve: false,
     };
     assert_eq!(opening(0).unspendable_native_stroops(5).unwrap(), i128::MAX);
     assert_eq!(
@@ -2707,7 +2832,7 @@ fn spent_view_delegates_and_propagates_errors() {
         spent_stroops: 0,
         opened_subentries: 0,
         opened_trustlines: &[],
-        other_source: false,
+        trustline_costs_no_reserve: false,
     };
     assert_eq!(
         broken.balance_stroops().unwrap_err().detail,
@@ -3092,13 +3217,21 @@ async fn effects_share_the_tool_gate_snapshot() {
 }
 
 /// A failed policy clock refuses with `wallet.clock_error` before any
-/// account read.
+/// account read. A clock that fails later, up to the insertion of a payment,
+/// an account creation or a trustline approval, refuses the same way and
+/// stores nothing.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
 async fn effects_clock_failure_refuses() {
-    let fx = Fixture::new(pay_rule(vec![])).await;
-    let _broken =
+    let fx = Fixture::approving(vec![
+        rule(SIGN, vec![], false),
+        approval_rule(PAY, 600),
+        approval_rule("stellar_create_account_commit", 600),
+        approval_rule("stellar_trustline_commit", 600),
+    ])
+    .await;
+    let broken =
         stellar_agent_core::policy::v1::criteria::state_store::set_policy_clock_error_for_test();
     assert_eq!(
         refused(&fx.sign(fx.tx(vec![payment(muxed(A, None), XLM)])).await).0,
@@ -3106,6 +3239,26 @@ async fn effects_clock_failure_refuses() {
     );
     assert_eq!(fx.reads(fx.key), 0);
     assert_eq!(fx.reads(A), 0);
+    drop(broken);
+
+    let shapes = [
+        payment(muxed(A, None), XLM),
+        create_account(),
+        usdc_trustline(XLM),
+    ];
+    for (stored, operation) in shapes.into_iter().enumerate() {
+        let xdr = fx.tx(vec![operation]);
+        let parked = crate::tools::common::tests::after_each_clock_failure(async || {
+            let result = fx.sign(xdr.clone()).await;
+            if result.is_error == Some(true) {
+                assert_eq!(fx.store().len(), stored);
+            }
+            result
+        })
+        .await;
+        fx.entry(&nonce_of(&pending(&parked)));
+        assert_eq!(fx.store().len(), stored + 1);
+    }
 }
 
 // ─── Approval ────────────────────────────────────────────────────────────────
@@ -3139,6 +3292,14 @@ fn approval_rule(tool: &str, ttl_seconds: u32) -> PolicyRule {
     let mut rule = rule(tool, vec![], false);
     rule.decision = Decision::RequireApproval(ApprovalRequest::new("rule".into(), ttl_seconds));
     rule
+}
+
+/// The creation of the account `B` with 2 XLM.
+fn create_account() -> OperationBody {
+    OperationBody::CreateAccount(stellar_xdr::CreateAccountOp {
+        destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(B))),
+        starting_balance: 2 * XLM,
+    })
 }
 
 /// A trustline on `USDC` issued by `OTHER`.
@@ -3645,10 +3806,7 @@ async fn each_approvable_kind_persists_its_own_summary() {
         dest_min: 11 * XLM,
         path: Default::default(),
     });
-    let create = OperationBody::CreateAccount(stellar_xdr::CreateAccountOp {
-        destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(B))),
-        starting_balance: 2 * XLM,
-    });
+    let create = create_account();
     // Each send needs its own sequence number.
     let at = |seq, body| {
         let mut tx = tx(fx.key, 100, Memo::None, vec![op(body)]);
@@ -3901,10 +4059,7 @@ async fn an_unwritable_approval_store_is_a_protocol_error() {
     std::fs::write(&blocker, b"file").unwrap();
     fx.server
         .set_approval_dir_for_test(blocker.join("approvals"));
-    let create = OperationBody::CreateAccount(stellar_xdr::CreateAccountOp {
-        destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(B))),
-        starting_balance: 2 * XLM,
-    });
+    let create = create_account();
     for xdr in [
         fx.tx(vec![create.clone()]),
         fx.tx(vec![usdc_trustline(XLM)]),

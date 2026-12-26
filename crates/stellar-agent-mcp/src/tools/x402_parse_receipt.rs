@@ -1,7 +1,7 @@
 //! `stellar_x402_parse_receipt` MCP tool: x402 `PAYMENT-RESPONSE` receipt decode.
 //!
 //! Decodes a base64-encoded `PAYMENT-RESPONSE` header (or raw JSON) into a
-//! [`SettleResponse`] and returns a structured receipt object.  This tool is
+//! `SettleResponse` and returns a structured receipt object.  This tool is
 //! **read-only**, and it does not interact with the keyring or the network.
 //!
 //! # Input
@@ -43,11 +43,8 @@ use crate::tools::common::x402_error_to_tool_result;
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct X402ParseReceiptArgs {
-    /// Base64-encoded `PAYMENT-RESPONSE` header value OR raw JSON
-    /// `SettleResponse` object.
-    ///
-    /// The tool tries base64-decode + JSON-parse first; falls back to direct
-    /// JSON-parse when base64 decoding fails or yields non-JSON bytes.
+    // The wallet decodes base64 first, then reads the text as JSON.
+    /// Value of the `PAYMENT-RESPONSE` header: a string with its base64 or its JSON text.
     pub payment_response: String,
 }
 
@@ -120,11 +117,12 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_x402_parse_receipt",
-        description = "Decode an x402 v2 PAYMENT-RESPONSE header value into a structured settlement receipt. \
-                       Accepts base64-encoded PAYMENT-RESPONSE header or raw JSON SettleResponse. \
-                       Returns { success: bool, transaction: string, payer: string|null, network: string, errorReason: string|null }. \
-                       Read-only; does not access keyring or network. \
-                       read_only_hint=true; destructive_hint=false.",
+        description = "Decode the PAYMENT-RESPONSE header that a server returns after an x402 \
+            payment. success, transaction, payer and network are the server's word, not proof; \
+            errorReason says why it failed. To check, ask stellar_transaction_status for \
+            transaction, but only when it is 64 lowercase hexadecimal characters and network is \
+            the wallet's; stellar:pubnet is mainnet. Without such a hash the outcome stays open. \
+            success false does not prove that nothing was paid: never pay again before the check.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_x402_parse_receipt(

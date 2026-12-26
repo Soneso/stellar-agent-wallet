@@ -303,6 +303,9 @@ for (const [setup, reason] of [[{ webauthn: false }, "browser_unavailable"], [{ 
     assert.equal(JSON.parse(page.fetches.at(-1).init.body).reason, reason);
     assert.ok(page.fetches.every(({url}) => !url.endsWith("assertion")));
     assert.doesNotMatch(page.byId["presence-result"].textContent, /private exception/);
+    assert.equal(page.byId["presence-result"].textContent, reason === "browser_unavailable"
+      ? "Protected consent requires a browser with WebAuthn user verification; no approval is recorded."
+      : "Protected consent is canceled; no approval is recorded.");
   });
 }
 test("the explicit consent cancel button sends operator_cancel", async () => {
@@ -358,6 +361,17 @@ test("a busy wallet shows its message and leaves Approve enabled", async () => {
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
   assert.equal(page.byId["presence-result"].textContent, message);
   assert.equal(page.byId["presence-approve"].disabled, false);
+});
+test("the texts of the consent script at a signed origin name no command", async () => {
+  for (const [options, text] of [
+    [{ replies: { challenge: () => bareReply(404) } }, "The consent session has ended. Sign in again."],
+    [{}, "Presence verified. You can close this page."],
+  ]) {
+    const page = consentPage({ ...options, signedOrigin: true });
+    page.run("./presence.js");
+    await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
+    assert.equal(page.byId["presence-result"].textContent, text);
+  }
 });
 test("a cancel reply without a JSON body shows the ended session", async () => {
   const page = consentPage({ replies: { cancel: () => bareReply(404) } });

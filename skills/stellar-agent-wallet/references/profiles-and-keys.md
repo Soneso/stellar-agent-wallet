@@ -985,8 +985,10 @@ half is enrolled with `stellar-agent profile enroll-owner-key` (from an operator
 `S...` seed; only the public key is stored, as its G-strkey) and whose seed signs
 policy files via `stellar-agent profile sign-policy`. Re-enrolling a different
 owner key invalidates policy files signed by the previous one. Every symmetric
-key loader refuses a coordinate in the owner namespace and a key equal to the
-owner public key, with `validation.key_matches_owner_public_key`. Owner readers
+key loader refuses a coordinate that names an owner key and a key equal to the
+owner public key, with `validation.key_matches_owner_public_key`. It refuses a
+coordinate that names a policy pin with `validation.policy_pin_coordinate`, and
+the installation's key with `validation.installation_key_coordinate`. Owner readers
 accept only the G-strkey. A base64 owner entry refuses until the owner public
 key is enrolled again. Symmetric-key loaders compare both forms.
 
@@ -994,9 +996,9 @@ key is enrolled again. Symmetric-key loaders compare both forms.
 |---------|------------|-------|
 | `stellar-agent profile rotate-attestation-key <name>` | `attestation_key_id` | Fresh 32-byte HMAC key. Attestations minted under the old key fail verification. Unattested pending requests can still be approved under the new key. |
 | `stellar-agent profile rotate-audit-key <name>` | `audit_log_hash_chain_key_id` | Fresh 32-byte HMAC key. Re-signs every existing per-file chain-root sidecar with the new key, so `audit verify <LOG_PATH> --profile <name>` stays green across the rotation and the old key stops verifying; the response carries `sidecars_resigned`. |
-| `stellar-agent profile rotate-counterparty-key <name>` | `counterparty_cache_key_id` | Fresh 32-byte HMAC key. Cached `stellar.toml` entries read as absent until a refresh rewrites them. `counterparty refresh <domain>` rewrites the entry for that domain. `counterparty warm-up` refreshes only the `HOME_DOMAIN` entries of the policy allowlist. |
+| `stellar-agent profile rotate-counterparty-key <name>` | `counterparty_cache_key_id` | Fresh 32-byte HMAC key. Cached `stellar.toml` entries read as absent until a refresh rewrites them. `counterparty refresh <domain>` rewrites the entry for that domain. `counterparty warm-up` refreshes only the `HOME_DOMAIN` entries of the policy allowlist. A rotation during a refresh refuses with `counterparty.writer_locked` and keeps the key. |
 | `stellar-agent profile rotate-nonce-key <name>` | `mcp_nonce_key_alias` | Fresh 32-byte HMAC key. Outstanding nonces minted with the old key are invalidated. |
-| `stellar-agent profile rotate-policy-state-key <name>` | `policy_window_state_key_id` | Fresh 32-byte HMAC key. The window-state store is verified under the old key and re-signed under the new one, so `per_period_cap` / `rate_limit` history and unlisted and total-budget usage are preserved. A store that does not verify refuses the rotation. A rotation changes no policy digest, so it starts no new total allocation; `profile reset-window-state` clears rolling usage and keeps total usage. |
+| `stellar-agent profile rotate-policy-state-key <name>` | `policy_window_state_key_id` | Fresh 32-byte HMAC key. The window-state store is verified under the old key and re-signed under the new one, so `per_period_cap` / `rate_limit` history and unlisted and total-budget usage are preserved. A store that does not verify refuses the rotation. A failed rotation names the stored key. A rotation changes no policy digest, so it starts no new total allocation; `profile reset-window-state` clears rolling usage and keeps total usage. |
 
 ### Enroll the MCP signer
 

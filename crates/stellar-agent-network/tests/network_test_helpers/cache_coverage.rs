@@ -266,6 +266,7 @@ fn stellar_toml_resolver_new_succeeds() {
     let result = StellarTomlResolver::new(
         "default",
         stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key("default"),
+        stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("default"),
         dir.path(),
         Duration::from_secs(3600),
     );

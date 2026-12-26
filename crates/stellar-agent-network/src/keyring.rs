@@ -6,7 +6,7 @@
 //! analogue of [`super::signing::source::signer_from_env`].  Unlike the
 //! environment-variable path, the keyring path RE-LOADS the secret on every
 //! call to [`KeyringSignHandle::sign_tx_payload`], limiting the secret's
-//! residency to a single stack frame.  The handle itself holds only the
+//! residency to that one call.  The handle itself holds only the
 //! [`KeyringEntryRef`] lookup coordinates and the cached public key, with no
 //! secret material.
 //!
@@ -15,7 +15,7 @@
 //! Secrets retrieved from the keyring never leave the user's host.  Every
 //! `get_password` call goes directly to the platform keyring (macOS Keychain,
 //! Linux Secret Service, Windows Credential Manager) and the resulting bytes
-//! exist only within a single stack frame before being zeroized by
+//! exist only within one signing or resolving call before being zeroized by
 //! `Zeroizing<T>` drop semantics.  No secret is transmitted over a network,
 //! written to a file, or returned via a public API.
 //!
@@ -36,6 +36,12 @@
 //!    whose `Drop` zeroes the heap allocation.  The signer is dropped at the
 //!    end of `sign_tx_payload` so zeroization fires on every exit path including
 //!    panic.
+//!
+//! # Password prompts
+//!
+//! `get_password` holds its thread while the system asks for a password.  The
+//! async functions of this module therefore read the keyring on the runtime's
+//! blocking pool, so the other tasks of a server keep running.
 //!
 //! # stellar-strkey upstream gap
 //!
@@ -115,6 +121,7 @@ use stellar_agent_core::{
 use stellar_agent_headless_keyring::HeadlessKeyringInitError;
 use zeroize::Zeroizing;
 
+use crate::blocking_task::run_blocking;
 use crate::signing::source::{SecretStrkeySource, signer_from_s_strkey_sync};
 use crate::signing::{
     MessagePayload, Signer, SmartAccountAuthDigest, SorobanAuthPayload, TxSigningPayload,
@@ -502,8 +509,8 @@ pub fn read_rpc_credential(entry: &KeyringEntryRef) -> Result<Zeroizing<String>,
 ///
 /// # Errors
 ///
-/// - [`ValidationError::PolicyPinCoordinate`] for a policy pin coordinate.
-/// - [`ValidationError::InstallationKeyCoordinate`] for the reserved service.
+/// - The refusal of [`owner_key::refuse_reserved_key_coordinate`] for the place
+///   of a policy pin, an owner key or the installation's key.
 /// - [`NetworkError::RpcCredentialInvalid`] when the value breaks the value
 ///   rules; nothing is written.
 /// - The keyring codes of a failed write.
@@ -511,8 +518,7 @@ pub fn write_rpc_credential(
     entry: &KeyringEntryRef,
     value: &Zeroizing<String>,
 ) -> Result<(), WalletError> {
-    owner_key::refuse_policy_pin_coordinate(entry, "rpc_credential")?;
-    owner_key::refuse_installation_key_coordinate(entry, "rpc_credential")?;
+    owner_key::refuse_reserved_key_coordinate(entry, "rpc_credential")?;
     let label = rpc_credential_label(entry);
     check_rpc_credential_value(value).map_err(|reason| {
         WalletError::Network(NetworkError::RpcCredentialInvalid {
@@ -598,26 +604,40 @@ fn install_platform_store(
 ///
 /// # Errors
 ///
-/// Returns [`ValidationError::PolicyPinCoordinate`] for a policy pin coordinate.
-/// Returns [`ValidationError::InstallationKeyCoordinate`] for the reserved service.
+/// Returns the refusal of [`owner_key::refuse_reserved_key_coordinate`] for the
+/// place of a policy pin, an owner key or the installation's key.
 /// Returns [`WalletError`] when the keyring entry cannot be opened or updated.
 /// Operator-visible errors are mapped through the same secret-safe keyring
 /// error discipline as signing-key lookups.
 pub fn rotate_keyring_secret_32(service: &str, entry_name: &str) -> Result<(), WalletError> {
     let entry_ref = KeyringEntryRef::new(service, entry_name);
-    owner_key::refuse_policy_pin_coordinate(&entry_ref, "keyring_coordinate")?;
-    owner_key::refuse_installation_key_coordinate(&entry_ref, "keyring_coordinate")?;
-    let mut raw = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(raw.as_mut());
+    owner_key::refuse_reserved_key_coordinate(&entry_ref, "keyring_coordinate")?;
+    write_secret_32(&entry_ref, &random_secret_32())
+}
 
-    let encoded: Zeroizing<String> = Zeroizing::new(URL_SAFE_NO_PAD.encode(raw.as_ref()));
+/// 32 fresh bytes from the operating system's CSPRNG.
+pub(crate) fn random_secret_32() -> Zeroizing<[u8; 32]> {
+    let mut secret = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(secret.as_mut());
+    secret
+}
 
-    let entry = open_entry(&entry_ref)?;
-    entry
+/// Stores `secret` at `entry_ref` as URL-safe base64 without padding, the form
+/// [`load_hmac_key_32`] reads, replacing any current value.
+///
+/// The caller refuses the coordinates its secret must not take.
+///
+/// # Errors
+///
+/// The classified keyring error when the entry cannot be opened or written.
+pub(crate) fn write_secret_32(
+    entry_ref: &KeyringEntryRef,
+    secret: &[u8; 32],
+) -> Result<(), WalletError> {
+    let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(secret));
+    open_entry(entry_ref)?
         .set_password(&encoded)
-        .map_err(|e| map_keyring_operation_error(&e, KeyringOperation::Write, service))?;
-
-    Ok(())
+        .map_err(|e| map_keyring_operation_error(&e, KeyringOperation::Write, &entry_ref.service))
 }
 
 /// Loads a 32-byte HMAC-like secret from the keyring entry `entry_ref`,
@@ -711,46 +731,89 @@ pub fn read_toolset_pin_key() -> Result<Option<Zeroizing<[u8; 32]>>, WalletError
 ///
 /// # Errors
 ///
-/// - [`ValidationError::PolicyPinCoordinate`] for a policy pin coordinate.
+/// - The refusal of [`owner_key::refuse_reserved_key_coordinate`] for the place
+///   of a policy pin, an owner key or the installation's
+///   key. [`KeyringEntryRef::toolset_pin_key`] itself is allowed, because
+///   toolset installation mints the installation's key here.
 /// - Any error of [`read_secret_32`].
 /// - [`WalletError`] when the minted secret cannot be written.
 pub fn load_or_mint_secret_32(
     entry_ref: &KeyringEntryRef,
 ) -> Result<Zeroizing<[u8; 32]>, WalletError> {
-    owner_key::refuse_policy_pin_coordinate(entry_ref, "keyring_coordinate")?;
+    if *entry_ref != KeyringEntryRef::toolset_pin_key() {
+        owner_key::refuse_reserved_key_coordinate(entry_ref, "keyring_coordinate")?;
+    }
     if let Some(secret) = read_secret_32(entry_ref)? {
         return Ok(secret);
     }
-    let mut raw = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(raw.as_mut());
-    let encoded: Zeroizing<String> = Zeroizing::new(URL_SAFE_NO_PAD.encode(raw.as_ref()));
-    open_entry(entry_ref)?.set_password(&encoded).map_err(|e| {
-        map_keyring_operation_error(&e, KeyringOperation::Write, &entry_ref.service)
-    })?;
-    Ok(raw)
+    let secret = random_secret_32();
+    write_secret_32(entry_ref, &secret)?;
+    Ok(secret)
 }
 
-/// Decodes a `URL_SAFE_NO_PAD` secret and checks its 32-byte length.
+/// The detail of a stored secret that is not valid base64.
+const KEY_DECODE_FAILED: &str = "keyring.key_decode_failed: the stored key is not valid base64";
+
+/// The detail of a stored secret of another length, up to the length found.
+const KEY_LENGTH_ERROR: &str = "keyring.key_length_error: the stored key must be 32 bytes, got ";
+
+/// Decodes a `URL_SAFE_NO_PAD` secret and checks its 32-byte length. The
+/// errors are the ones [`malformed_secret_of`] recognizes.
 fn decode_secret_32(secret_b64: &str) -> Result<Zeroizing<[u8; 32]>, WalletError> {
     let decoded = Zeroizing::new(URL_SAFE_NO_PAD.decode(secret_b64.as_bytes()).map_err(|_| {
-        tracing::debug!("chain-root HMAC key base64 decode failed");
+        tracing::debug!("stored 32-byte secret base64 decode failed");
         WalletError::Internal(InternalError::UnexpectedState {
-            detail: "audit.key_decode_failed: keyring HMAC key is not valid base64".to_owned(),
+            detail: KEY_DECODE_FAILED.to_owned(),
         })
     })?);
 
     if decoded.len() != 32 {
         return Err(WalletError::Internal(InternalError::UnexpectedState {
-            detail: format!(
-                "audit.key_length_error: keyring HMAC key must be 32 bytes, got {}",
-                decoded.len()
-            ),
+            detail: format!("{KEY_LENGTH_ERROR}{}", decoded.len()),
         }));
     }
 
     let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(decoded.as_slice());
     Ok(key)
+}
+
+/// How a stored 32-byte secret is malformed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MalformedSecret {
+    /// The value is not base64.
+    NotBase64,
+    /// The value decodes to `got` bytes instead of 32.
+    WrongLength { got: usize },
+}
+
+/// The malformed secret `error` reports, or `None` for every other failure of
+/// a key read.
+pub(crate) fn malformed_secret_of(error: &WalletError) -> Option<MalformedSecret> {
+    let WalletError::Internal(InternalError::UnexpectedState { detail }) = error else {
+        return None;
+    };
+    if detail == KEY_DECODE_FAILED {
+        return Some(MalformedSecret::NotBase64);
+    }
+    let got = detail.strip_prefix(KEY_LENGTH_ERROR)?.parse().ok()?;
+    Some(MalformedSecret::WrongLength { got })
+}
+
+/// Gives a malformed audit key its documented `audit.key_decode_failed` or
+/// `audit.key_length_error` text. Every other error passes unchanged.
+#[must_use]
+pub fn audit_key_error(error: WalletError) -> WalletError {
+    let detail = match malformed_secret_of(&error) {
+        Some(MalformedSecret::NotBase64) => {
+            "audit.key_decode_failed: audit HMAC key is not valid base64".to_owned()
+        }
+        Some(MalformedSecret::WrongLength { got }) => {
+            format!("audit.key_length_error: audit HMAC key must be 32 bytes, got {got}")
+        }
+        None => return error,
+    };
+    WalletError::Internal(InternalError::UnexpectedState { detail })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -775,14 +838,13 @@ fn decode_secret_32(secret_b64: &str) -> Result<Zeroizing<[u8; 32]>, WalletError
 ///
 /// # Errors
 ///
-/// Returns [`ValidationError::PolicyPinCoordinate`] for a policy pin coordinate.
-/// Returns [`ValidationError::InstallationKeyCoordinate`] for the reserved service.
+/// Returns the refusal of [`owner_key::refuse_reserved_key_coordinate`] for the
+/// place of a policy pin, an owner key or the installation's key.
 /// Returns [`WalletError`] when the keyring entry cannot be opened or written,
 /// mapped through the same secret-safe keyring error discipline as signing-key
 /// lookups.
 pub fn write_keyring_string(entry_ref: &KeyringEntryRef, value: &str) -> Result<(), WalletError> {
-    owner_key::refuse_policy_pin_coordinate(entry_ref, "keyring_coordinate")?;
-    owner_key::refuse_installation_key_coordinate(entry_ref, "keyring_coordinate")?;
+    owner_key::refuse_reserved_key_coordinate(entry_ref, "keyring_coordinate")?;
     let entry = open_entry(entry_ref)?;
     entry
         .set_password(value)
@@ -855,8 +917,8 @@ impl stellar_agent_core::approval::RuleApprovalSpentStore for KeyringRuleApprova
 ///
 /// `profile_name` is the selected, reconciled profile name; the binding
 /// coordinate derives from it alone. The key's coordinate is refused first
-/// when it sits in the owner key namespace, so no binding records an owner
-/// coordinate. The recorded binding is then compared before the key loads, so
+/// when it names a policy pin, an owner key or the installation's key, so no
+/// binding records a reserved coordinate. The recorded binding is then compared before the key loads, so
 /// a changed binding refuses without a key read. The loaded key is refused
 /// when it equals the profile's owner public key. Under
 /// [`BindingCheck::Enforce`] an absent binding is recorded only after the key
@@ -873,20 +935,26 @@ impl stellar_agent_core::approval::RuleApprovalSpentStore for KeyringRuleApprova
 ///   [`ValidationError::AuditLogBindingChanged`] when the recorded binding
 ///   differs from the profile's or does not parse.
 /// - [`WalletError::Validation`] wrapping
-///   [`ValidationError::KeyMatchesOwnerPublicKey`] for an owner-namespace
-///   coordinate or a key equal to the owner public key.
+///   [`ValidationError::KeyMatchesOwnerPublicKey`] for a key equal to the
+///   owner public key.
+/// - The refusal of [`owner_key::refuse_reserved_key_coordinate`] for a
+///   reserved coordinate.
 /// - [`WalletError::Auth`] if the binding cannot be read or recorded, or if
 ///   the key's keyring entry is unavailable.
-/// - [`WalletError::Internal`] if the stored key is not valid base64 or not
-///   exactly 32 bytes.
+/// - [`WalletError::Internal`] with the text of [`audit_key_error`] if the
+///   stored key is not valid base64 or not exactly 32 bytes.
 pub fn keyed_audit_access(
     profile: &Profile,
     profile_name: &str,
     binding: BindingCheck,
 ) -> Result<KeyedAuditAccess, WalletError> {
-    owner_key::refuse_owner_key_coordinate(&profile.audit_log_hash_chain_key_id, AUDIT_KEY_FIELD)?;
+    owner_key::refuse_reserved_key_coordinate(
+        &profile.audit_log_hash_chain_key_id,
+        AUDIT_KEY_FIELD,
+    )?;
     let classified = ClassifiedBinding::read(profile, profile_name)?;
-    let hmac_key = load_hmac_key_32(&profile.audit_log_hash_chain_key_id)?;
+    let hmac_key =
+        load_hmac_key_32(&profile.audit_log_hash_chain_key_id).map_err(audit_key_error)?;
     owner_key::refuse_owner_public_key(
         hmac_key.as_ref(),
         &owner_key::OwnerKeyContext::for_profile(profile_name, profile),
@@ -1264,7 +1332,7 @@ impl TipAnchorStore for KeyringTipAnchorStore {
 /// # Secret residency
 ///
 /// The signing secret is loaded from the keyring on every [`Self::sign_tx_payload`]
-/// call and is held only within that call's stack frame.  The `KeyringEntry`
+/// call and is held only within that one call.  The `KeyringEntry`
 /// is reconstructed on each call so the OS-level keyring handle is not held
 /// open between calls (minimizing the cross-call attack surface).
 /// All signing methods are async and may yield while the keyring I/O or
@@ -1347,9 +1415,9 @@ impl KeyringSignHandle {
     /// authorization, which `attach_signature_authorized` claims before it
     /// calls the handle; see [`crate::signing::payload`].
     ///
-    /// RE-LOADS the secret from the keyring on every call.  The secret exists
-    /// only within this function's stack frame and is zeroized before the
-    /// function returns (or unwinds).
+    /// RE-LOADS the secret from the keyring on every call, on the runtime's
+    /// blocking pool.  The secret exists only within this call and is zeroized
+    /// before the function returns (or unwinds).
     ///
     /// # Zeroization sequence
     ///
@@ -1394,15 +1462,14 @@ impl KeyringSignHandle {
     /// - [`WalletError::Auth`] wrapping [`AuthError::SignerKeyMismatch`] if the
     ///   public key derived from the freshly-loaded seed does not match the
     ///   cached public key from handle construction (host-swap defense).
-    ///
+    /// - [`WalletError::Internal`] if the read task does not finish.
     /// - `network.protected_authorization_refused` for a binding to another key,
     ///   or an authorization outside its validity interval before key access
     ///   or again after the secret read, immediately before signing.
     ///
     /// # Panics
     ///
-    /// Never panics (all `unwrap`-free; panic-injection in tests uses a
-    /// production-side hook gated on the `test-hooks` feature).
+    /// Never panics.
     ///
     /// # Examples
     ///
@@ -1428,9 +1495,11 @@ impl KeyringSignHandle {
     ) -> Result<[u8; 64], WalletError> {
         payload.check_authorization_interval()?;
         payload.check_authorized_signer(self).await?;
-        let result = self.sign_bytes_checked(payload.as_bytes(), || {
-            payload.check_authorization_interval()
-        });
+        let result = self
+            .sign_bytes_checked(payload.as_bytes(), || {
+                payload.check_authorization_interval()
+            })
+            .await;
         let service = redact_keyring_coord(&self.entry_ref.service);
         let account = redact_keyring_coord(&self.entry_ref.account);
         let public_key = redact_strkey_first5_last5(self.public_key().to_string().as_ref());
@@ -1459,21 +1528,19 @@ impl KeyringSignHandle {
 
     /// Loads the seed and signs `payload` with it by delegating to
     /// [`Self::sign_bytes_checked`] with a no-op check.
-    fn sign_bytes(&self, payload: &[u8; 32]) -> Result<[u8; 64], WalletError> {
-        self.sign_bytes_checked(payload, || Ok(()))
+    async fn sign_bytes(&self, payload: &[u8; 32]) -> Result<[u8; 64], WalletError> {
+        self.sign_bytes_checked(payload, || Ok(())).await
     }
 
     /// Loads the seed, verifies its public key, runs `check`, and signs
-    /// `payload` while the guard `check` returns lives.
-    fn sign_bytes_checked<G>(
+    /// `payload` while the guard `check` returns lives. `check` runs after the
+    /// read, because a password prompt can outlast an authorization.
+    async fn sign_bytes_checked<G>(
         &self,
         payload: &[u8; 32],
-        check: impl FnOnce() -> Result<G, WalletError>,
+        check: impl FnOnce() -> Result<G, WalletError> + Send,
     ) -> Result<[u8; 64], WalletError> {
-        let entry = open_entry(&self.entry_ref)?;
-        let secret = Zeroizing::new(entry.get_password().map_err(|error| {
-            map_keyring_operation_error(&error, KeyringOperation::Read, &self.entry_ref.service)
-        })?);
+        let secret = read_seed_blocking(&self.entry_ref).await?;
         sign_payload_verifying_pubkey_checked(secret, payload, &self.cached_pubkey_bytes, check)
     }
 
@@ -1489,7 +1556,7 @@ impl KeyringSignHandle {
         &self,
         digest: &SmartAccountAuthDigest,
     ) -> Result<[u8; 64], WalletError> {
-        self.sign_bytes(digest.as_bytes())
+        self.sign_bytes(digest.as_bytes()).await
     }
 
     /// Signs a Soroban address-credentials auth-entry payload using the
@@ -1531,6 +1598,7 @@ impl KeyringSignHandle {
             payload.check_authorization_interval()?;
             check()
         })
+        .await
     }
 
     /// Signs a SEP-53 message digest using the keyring-stored seed.
@@ -1542,7 +1610,7 @@ impl KeyringSignHandle {
     ///
     /// Same variants as [`KeyringSignHandle::sign_tx_payload`].
     pub async fn sign_message(&self, payload: &MessagePayload) -> Result<[u8; 64], WalletError> {
-        self.sign_bytes(payload.as_bytes())
+        self.sign_bytes(payload.as_bytes()).await
     }
 }
 
@@ -1636,8 +1704,7 @@ pub fn lazy_signer_from_keyring(
             return Err(ValidationError::EmptyInput { field }.into());
         }
     }
-    owner_key::refuse_policy_pin_coordinate(entry_ref, "keyring_coordinate")?;
-    owner_key::refuse_installation_key_coordinate(entry_ref, "keyring_coordinate")?;
+    owner_key::refuse_reserved_key_coordinate(entry_ref, "keyring_coordinate")?;
     let public_key =
         stellar_strkey::ed25519::PublicKey::from_string(expected_source_g).map_err(|_error| {
             WalletError::Auth(AuthError::SignerKeyMismatch {
@@ -1659,7 +1726,7 @@ pub fn lazy_signer_from_keyring(
 /// Resolves a keyring signing handle from a [`KeyringEntryRef`].
 ///
 /// Looks up the keyring entry identified by `entry_ref`, reads the secret as
-/// a `Zeroizing<String>`, delegates through `signer_from_keyring_sync` to
+/// a `Zeroizing<String>` on the runtime's blocking pool, delegates to
 /// `signing::source::signer_from_s_strkey_sync` for the full
 /// parse-verify-zeroize sequence (steps 2-6 from the module-level doc),
 /// derives the cached public key bytes synchronously via
@@ -1679,6 +1746,7 @@ pub fn lazy_signer_from_keyring(
 ///   credential store operation fails.
 /// - [`WalletError::Auth`] wrapping [`AuthError::SignerKeyMismatch`] if the
 ///   derived public key does not match `expected_source_g`.
+/// - [`WalletError::Internal`] if the read task does not finish.
 ///
 /// # Panics
 ///
@@ -1703,20 +1771,38 @@ pub async fn signer_from_keyring(
     entry_ref: &KeyringEntryRef,
     expected_source_g: &str,
 ) -> Result<KeyringSignHandle, WalletError> {
-    signer_from_keyring_sync(entry_ref, expected_source_g)
+    let s_strkey = read_seed_blocking(entry_ref).await?;
+    handle_from_seed(entry_ref, s_strkey, expected_source_g)
 }
 
 fn signer_from_keyring_sync(
     entry_ref: &KeyringEntryRef,
     expected_source_g: &str,
 ) -> Result<KeyringSignHandle, WalletError> {
-    // Load the secret into a Zeroizing<String>; dropped inside
-    // signer_from_s_strkey_sync after the seed bytes are captured.
-    let entry = open_entry(entry_ref)?;
-    let s_strkey: Zeroizing<String> = Zeroizing::new(entry.get_password().map_err(|e| {
-        map_keyring_operation_error(&e, KeyringOperation::Read, &entry_ref.service)
-    })?);
+    handle_from_seed(entry_ref, read_seed(entry_ref)?, expected_source_g)
+}
 
+/// Reads the S-strkey stored at `entry_ref`.
+fn read_seed(entry_ref: &KeyringEntryRef) -> Result<Zeroizing<String>, WalletError> {
+    open_entry(entry_ref)?
+        .get_password()
+        .map(Zeroizing::new)
+        .map_err(|e| map_keyring_operation_error(&e, KeyringOperation::Read, &entry_ref.service))
+}
+
+/// [`read_seed`] on the runtime's blocking pool.
+async fn read_seed_blocking(entry_ref: &KeyringEntryRef) -> Result<Zeroizing<String>, WalletError> {
+    let entry_ref = entry_ref.clone();
+    run_blocking("signing key read", move || read_seed(&entry_ref)).await?
+}
+
+/// Builds the handle of the seed `s_strkey` read at `entry_ref`, refusing a
+/// seed that does not derive `expected_source_g`.
+fn handle_from_seed(
+    entry_ref: &KeyringEntryRef,
+    s_strkey: Zeroizing<String>,
+    expected_source_g: &str,
+) -> Result<KeyringSignHandle, WalletError> {
     // Delegate to the canonical parse-verify-zeroize helper in signing::source.
     // It applies the full zeroization sequence (PrivateKey residue,
     // Zeroizing<String> drop, SecretBox heap) and verifies the G-strkey before
@@ -1812,18 +1898,25 @@ pub fn enrolled_keyring_signer_sync(
 /// The identity record beside the seed must serve this profile and chain,
 /// and on protected profiles the established `owner`, before the seed is read:
 /// see [`read_and_check_signer_binding`]. Standard testnet callers may pass `None`.
+/// The whole check runs on the runtime's blocking pool, because it reads the
+/// keyring for the record and again for the seed.
 ///
 /// # Errors
 /// Refuses invalid enrollment, an identity record that is absent or serves
 /// another profile, chain or owner (`auth.enrolled_identity_unusable`), a
-/// different stored key, or a keyring load failure.
+/// different stored key, a keyring load failure, or a check that does not finish.
 pub async fn enrolled_keyring_signer(
     profile_name: &str,
     profile: &stellar_agent_core::profile::Profile,
     expected_source_g: &str,
     owner: Option<&[u8; 32]>,
 ) -> Result<KeyringSignHandle, WalletError> {
-    enrolled_keyring_signer_sync(profile_name, profile, expected_source_g, owner)
+    let (profile_name, profile) = (profile_name.to_owned(), profile.clone());
+    let (expected_source_g, owner) = (expected_source_g.to_owned(), owner.copied());
+    run_blocking("enrolled signer check", move || {
+        enrolled_keyring_signer_sync(&profile_name, &profile, &expected_source_g, owner.as_ref())
+    })
+    .await?
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2234,22 +2327,6 @@ fn sign_payload_verifying_pubkey_checked<G>(
     // Step 5: release the heap String holding the raw S-strkey.
     drop(s_strkey);
 
-    // Panic-injection hook: only compiled when `test-hooks` feature is enabled.
-    // When armed, panics here (after drop(s_strkey) and with seed_bytes still
-    // live on the stack) to prove that Zeroizing::Drop fires during unwind.
-    // The test arms PANIC_AFTER_LOAD, constructs a Drop-instrumented sentinel,
-    // calls sign_tx_payload inside catch_unwind, and asserts DROP_COUNTER
-    // incremented, proving the sentinel's Drop ran across the unwind path.
-    #[cfg(feature = "test-hooks")]
-    #[allow(
-        clippy::panic,
-        reason = "test-only panic injection hook gated on test-hooks feature"
-    )]
-    if PANIC_AFTER_LOAD.load(std::sync::atomic::Ordering::SeqCst) {
-        DROP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        panic!("panic-injection test: PANIC_AFTER_LOAD triggered");
-    }
-
     // Host-swap defense: derive the public key from the freshly-loaded seed
     // and compare to the cached bytes from handle construction.
     // Mismatch → SignerKeyMismatch (no secret echo).  One ed25519 scalar-mult
@@ -2283,38 +2360,6 @@ fn sign_payload_verifying_pubkey_checked<G>(
     // `signer` drops here; SecretBox::drop zeroes the heap allocation.
     Ok(sig)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Test-only hooks for panic-injection
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Toggle set to `true` by the panic-injection integration test before calling
-/// `KeyringSignHandle::sign_tx_payload`.  When armed,
-/// `sign_payload_verifying_pubkey_checked` panics after `drop(s_strkey)` and
-/// with `seed_bytes` live on the stack, proving that `Zeroizing::drop` fires
-/// during unwind.
-///
-/// Only compiled when the `test-hooks` Cargo feature is enabled.  Never include
-/// `test-hooks` in production or release builds.
-#[cfg(feature = "test-hooks")]
-#[doc(hidden)]
-pub static PANIC_AFTER_LOAD: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Counter incremented by the panic-injection hook and by the `DropSentinel`
-/// in the panic-injection integration test.
-///
-/// The test arms `PANIC_AFTER_LOAD`, places a `DropSentinel` (whose `Drop`
-/// increments this counter) on the call stack alongside `seed_bytes`, then
-/// calls `sign_tx_payload` inside `catch_unwind`.  After `catch_unwind` the
-/// counter reflects the number of `Drop` calls that fired during unwind,
-/// confirming that the sentinel's `Drop` (and thus `Zeroizing::drop` on the
-/// same unwind path) fired correctly.
-///
-/// Only compiled when the `test-hooks` Cargo feature is enabled.
-#[cfg(feature = "test-hooks")]
-#[doc(hidden)]
-pub static DROP_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
@@ -2913,6 +2958,42 @@ mod tests {
             result.expect("handle").public_key().to_string().to_string(),
             gstrkey_for_seed([1; 32])
         );
+    }
+
+    /// Resolving a signer, signing with it and checking an enrolled signer leave
+    /// the only worker free while the key store waits for a password.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn a_waiting_seed_read_leaves_the_worker_free() {
+        use crate::blocking_task::tests::WaitingRead;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let address = gstrkey_for_seed([1; 32]);
+        let profile = enrolled_profile(false, &address);
+        let seed = &profile.mcp_signer_default;
+
+        let waiting = WaitingRead::install(seed);
+        store_sstrkey(&seed.service, &seed.account, &sstrkey_for_seed([1; 32]));
+        let handle = waiting
+            .run(signer_from_keyring(seed, &address))
+            .await
+            .unwrap();
+
+        let waiting = WaitingRead::install(seed);
+        store_sstrkey(&seed.service, &seed.account, &sstrkey_for_seed([1; 32]));
+        let digest = SmartAccountAuthDigest::from_bytes_for_test([0x5a; 32]);
+        waiting.run(handle.sign_auth_digest(&digest)).await.unwrap();
+
+        let waiting = WaitingRead::install(seed);
+        store_sstrkey(&seed.service, &seed.account, &sstrkey_for_seed([1; 32]));
+        bind_identity(&profile, [1; 32]);
+        waiting
+            .run(enrolled_keyring_signer(
+                "enrolled", &profile, &address, None,
+            ))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -3655,7 +3736,7 @@ mod tests {
         // flattened event holds only the formatter's metadata and the message.
         let event = events[0].as_object().expect("event object");
         assert_eq!(
-            event["message"], "chain-root HMAC key base64 decode failed",
+            event["message"], "stored 32-byte secret base64 decode failed",
             "{logs}"
         );
         let mut keys: Vec<&str> = event.keys().map(String::as_str).collect();
@@ -3667,6 +3748,55 @@ mod tests {
 
     fn audit_ref() -> KeyringEntryRef {
         KeyringEntryRef::new("stellar-agent-audit-anchor-test", "default")
+    }
+
+    /// A malformed key of the installation reports the store's own text, and only
+    /// an audit key gets the `audit.*` text.
+    #[test]
+    #[serial_test::serial]
+    fn only_a_malformed_audit_key_is_reported_as_one() {
+        keyring_mock::install().unwrap();
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile =
+            stellar_agent_core::profile::Profile::builder_testnet_named("m", "s", "a", "n", "a")
+                .build();
+        let store = |place: &KeyringEntryRef, value: &str| {
+            KeyringEntry::new(&place.service, &place.account)
+                .unwrap()
+                .set_password(value)
+                .unwrap();
+        };
+        for (stored, toolset, audit) in [
+            (
+                "not base64!",
+                "keyring.key_decode_failed: the stored key is not valid base64",
+                "audit.key_decode_failed: audit HMAC key is not valid base64",
+            ),
+            (
+                "AAAA",
+                "keyring.key_length_error: the stored key must be 32 bytes, got 3",
+                "audit.key_length_error: audit HMAC key must be 32 bytes, got 3",
+            ),
+        ] {
+            store(&KeyringEntryRef::toolset_pin_key(), stored);
+            store(&profile.audit_log_hash_chain_key_id, stored);
+            for (error, text) in [
+                (read_toolset_pin_key().err().unwrap(), toolset),
+                (
+                    keyed_audit_access(&profile, "m", BindingCheck::CheckOnly)
+                        .err()
+                        .unwrap(),
+                    audit,
+                ),
+            ] {
+                assert_eq!(error.code(), "internal.unexpected_state");
+                assert_eq!(
+                    error.to_string(),
+                    format!("unexpected internal state: {text}")
+                );
+            }
+        }
     }
 
     #[test]
@@ -4340,7 +4470,10 @@ mod tests {
             &KeyringEntryRef::default_owner_key("owner-audit"),
             &profile.audit_log_hash_chain_key_id,
         ] {
-            write_keyring_string(coordinate, &older_form).expect("plant");
+            keyring_core::Entry::new(&coordinate.service, &coordinate.account)
+                .expect("entry")
+                .set_password(&older_form)
+                .expect("plant");
         }
         let err = keyed_audit_access(&profile, "owner-audit", BindingCheck::Enforce)
             .expect_err("an audit key equal to the owner key refuses");
@@ -5612,21 +5745,20 @@ mod tests {
     }
 
     fn assert_installation_write_refused(
+        coordinates: &[KeyringEntryRef],
         write: impl Fn(&KeyringEntryRef) -> Result<(), WalletError>,
     ) {
-        for service in ["stellar-agent-toolsets", "StElLaR-AgEnT-ToOlSeTs"] {
-            for account in ["pin-key", "another-account"] {
-                for initial in [None, Some("untouched")] {
-                    keyring_mock::install().unwrap();
-                    let coordinate = KeyringEntryRef::new(service, account);
-                    let entry = keyring_core::Entry::new(service, account).unwrap();
-                    if let Some(value) = initial {
-                        entry.set_password(value).unwrap();
-                    }
-                    let error = write(&coordinate).unwrap_err();
-                    assert_eq!(error.code(), "validation.installation_key_coordinate");
-                    assert_eq!(entry.get_password().ok().as_deref(), initial);
+        for coordinate in coordinates {
+            for initial in [None, Some("untouched")] {
+                keyring_mock::install().unwrap();
+                let entry =
+                    keyring_core::Entry::new(&coordinate.service, &coordinate.account).unwrap();
+                if let Some(value) = initial {
+                    entry.set_password(value).unwrap();
                 }
+                let error = write(coordinate).unwrap_err();
+                assert_eq!(error.code(), "validation.installation_key_coordinate");
+                assert_eq!(entry.get_password().ok().as_deref(), initial);
             }
         }
     }
@@ -5634,13 +5766,48 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn generic_writers_refuse_installation_service() {
-        assert_installation_write_refused(|entry| {
+        let coordinates = [
+            KeyringEntryRef::toolset_pin_key(),
+            KeyringEntryRef::new("stellar-agent-toolsets", "another-account"),
+            KeyringEntryRef::new("StElLaR-AgEnT-ToOlSeTs", "pin-key"),
+            KeyringEntryRef::new("StElLaR-AgEnT-ToOlSeTs", "another-account"),
+        ];
+        assert_installation_write_refused(&coordinates, |entry| {
             rotate_keyring_secret_32(&entry.service, &entry.account)
         });
-        assert_installation_write_refused(|entry| write_keyring_string(entry, "replacement"));
-        assert_installation_write_refused(|entry| {
+        assert_installation_write_refused(&coordinates, |entry| {
+            write_keyring_string(entry, "replacement")
+        });
+        assert_installation_write_refused(&coordinates, |entry| {
             write_rpc_credential(entry, &Zeroizing::new("replacement".to_owned()))
         });
+        // The install mints its own pin key, the first coordinate, through this
+        // writer.
+        assert_installation_write_refused(&coordinates[1..], |entry| {
+            load_or_mint_secret_32(entry).map(drop)
+        });
+    }
+
+    /// Every generic writer keeps an owner public key, whoever calls it.
+    #[test]
+    #[serial_test::serial]
+    fn generic_writers_refuse_the_owner_key_place() {
+        type Writer = fn(&KeyringEntryRef) -> Result<(), WalletError>;
+        let writers: [Writer; 4] = [
+            |entry| rotate_keyring_secret_32(&entry.service, &entry.account),
+            |entry| load_or_mint_secret_32(entry).map(drop),
+            |entry| write_keyring_string(entry, "replacement"),
+            |entry| write_rpc_credential(entry, &Zeroizing::new("replacement".to_owned())),
+        ];
+        keyring_mock::install().unwrap();
+        let owner = KeyringEntryRef::default_owner_key("write-target");
+        let entry = keyring_core::Entry::new(&owner.service, &owner.account).unwrap();
+        entry.set_password("untouched").unwrap();
+        for write in writers {
+            let error = write(&owner).unwrap_err();
+            assert_eq!(error.code(), "validation.key_matches_owner_public_key");
+            assert_eq!(entry.get_password().unwrap(), "untouched");
+        }
     }
 
     #[test]

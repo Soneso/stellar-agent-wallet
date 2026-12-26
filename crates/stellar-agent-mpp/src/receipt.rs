@@ -15,18 +15,18 @@ use crate::{
     limits::{MAX_ENCODED_RECEIPT_BYTES, MAX_FIELD_BYTES, MAX_LONG_FIELD_BYTES, MAX_RECEIPT_BYTES},
 };
 
-/// Transport-tagged receipt input from a trusted host.
+/// The receipt that a server returned for an MPP payment.
 #[derive(Clone, Debug, Deserialize, schemars::JsonSchema, Serialize)]
 #[serde(tag = "transport", rename_all = "snake_case")]
 pub enum ReceiptInput {
-    /// Raw base64url `Payment-Receipt` field value.
+    /// Receipt of an HTTP server.
     Http {
-        /// Field value without the `Payment-Receipt:` field name.
+        /// Value of the `Payment-Receipt` header, unchanged.
         value: String,
     },
-    /// Native `org.paymentauth/receipt` object.
+    /// Receipt of an MCP server.
     Mcp {
-        /// Receipt object extracted from response metadata.
+        /// The `org.paymentauth/receipt` object of the answer, unchanged.
         receipt: Value,
     },
 }

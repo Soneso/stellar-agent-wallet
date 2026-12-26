@@ -151,6 +151,13 @@ fn floor_release_on_chain(chain: Caip2) {
         .invalidate_authorization(&l.profile, legacy.id, "unused")
         .unwrap();
     assert_eq!(l.record(legacy.id).state, AuthorizationState::Invalidated);
+    // Nothing can sign under a revoked authorization that was never claimed,
+    // so the revocation proves it unspent. Only a claimed one keeps counting.
+    assert_eq!(
+        floor_sum(&l, Some(floor_seen())).unwrap(),
+        0,
+        "an unclaimed revocation releases without inferred amounts"
+    );
     let expiring = l.mint(&l.request(tx(3), vec![])).unwrap();
     l.clock.set(T0 + TTL_MS + 1);
     l.store.record_and_persist(&l.profile, &[]).unwrap();
@@ -160,9 +167,10 @@ fn floor_release_on_chain(chain: Caip2) {
         ReleaseBound::Always,
         "unused expiry proves release without inferred amounts"
     );
-    assert!(
-        floor_unread(floor_sum(&l, Some(floor_seen()))),
-        "revocation is not release evidence"
+    assert_eq!(
+        floor_sum(&l, Some(floor_seen())).unwrap(),
+        0,
+        "neither unused record counts"
     );
     l.clock.set(T0 + 100 * 86_400_000);
     l.store.record_and_persist(&l.profile, &[]).unwrap();
@@ -172,8 +180,8 @@ fn floor_release_on_chain(chain: Caip2) {
             .iter()
             .map(|auth| auth.id)
             .collect::<Vec<_>>(),
-        vec![legacy.id],
-        "released and valueless records are collected; the revoked value record has no release row and stays"
+        Vec::new(),
+        "released and valueless records are collected, the revoked one among them"
     );
 }
 
@@ -231,10 +239,100 @@ fn floor_numeric_and_ambiguous_zero_refuse_only_use() {
         AuthorizationState::Invalidated,
         "revocation remains available"
     );
-    assert!(
-        floor_unread(floor_sum(&l, Some(floor_seen()))),
-        "revocation alone is not release evidence"
+    // No claim precedes the revocation, so no signature exists and the
+    // ambiguous amount cannot be spent. Only a claimed one keeps refusing.
+    assert_eq!(
+        floor_sum(&l, Some(floor_seen())).unwrap(),
+        0,
+        "an unclaimed revocation is release evidence"
     );
+}
+
+/// An unlinked payment that is abandoned before its signing claim stops
+/// counting toward the native floor, so the next payment is admitted, and a
+/// later reset drops its record.
+#[test]
+#[serial(clock)]
+#[serial]
+fn an_unused_invalidation_frees_the_floor_and_a_reset_drops_it() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let l = Ledger::new();
+    cover(&l);
+    let abandoned = l.mint(&floor_request(&l, 1, T0, 100)).unwrap();
+    let blocked = l.mint(&floor_request(&l, 2, T0, 100));
+    assert!(
+        matches!(blocked, Err(WindowStoreError::PolicyDenied { .. })),
+        "the open payment blocks a second one: {blocked:?}"
+    );
+    assert!(
+        l.store
+            .invalidate_authorization(&l.profile, abandoned.id, "abandoned")
+            .unwrap()
+    );
+    let record = l.record(abandoned.id);
+    assert_eq!(record.state, AuthorizationState::Invalidated);
+    assert_eq!(record.invalidation.as_deref(), Some("abandoned"));
+    assert_eq!(record.disposition, Some(Disposition::Unused));
+    assert_eq!(floor_sum(&l, Some(floor_seen())).unwrap(), 0);
+    let next = l.mint(&floor_request(&l, 2, T0, 100)).unwrap();
+
+    l.clock.set(T0 + APPROVAL_MS + 1);
+    l.reset(T0 + APPROVAL_MS + 1).unwrap();
+    let kept: Vec<_> = l.wire().authorizations.iter().map(|auth| auth.id).collect();
+    assert!(!kept.contains(&abandoned.id), "{kept:?}");
+    assert!(!kept.contains(&next.id), "{kept:?}");
+}
+
+/// The next write heals an invalidated record that a store holds without a
+/// release row, and the write after that finds nothing to commit. A reset
+/// that is the next write heals the record first and then drops it.
+#[test]
+#[serial(clock)]
+#[serial]
+fn a_stored_invalidation_heals_once() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let l = Ledger::new();
+    cover(&l);
+    let minted = l.mint(&floor_request(&l, 1, T0, 100)).unwrap();
+    let mut wire = l.wire();
+    wire.holds.clear();
+    let auth = &mut wire.authorizations[0];
+    auth.state = AuthorizationState::Invalidated;
+    auth.settled_ms = Some(T0);
+    auth.invalidation = Some("abandoned".to_owned());
+    seal_floor(&l, wire);
+    assert_eq!(floor_sum(&l, Some(floor_seen())).unwrap(), 50);
+
+    let mut reset = l.wire();
+    reset_survivors(&mut reset, T0 + APPROVAL_MS + 1);
+    assert!(
+        reset.authorizations.is_empty(),
+        "a reset heals before it retains"
+    );
+
+    let again = || {
+        l.store
+            .invalidate_authorization(&l.profile, minted.id, "again")
+            .unwrap()
+    };
+    assert!(!again(), "a settled record is not invalidated twice");
+    let record = l.record(minted.id);
+    assert_eq!(record.disposition, Some(Disposition::Unused));
+    assert_eq!(record.invalidation.as_deref(), Some("abandoned"));
+    let release = record.native_release.unwrap();
+    assert_eq!(release.class, ReleaseClass::ProvedUnspent);
+    assert_eq!(
+        release.bound,
+        super::super::operations::ReleaseBound::Always
+    );
+    assert_eq!(floor_sum(&l, Some(floor_seen())).unwrap(), 0);
+    let healed = l.bytes();
+    assert!(!again());
+    assert_eq!(l.bytes(), healed, "a second sweep commits nothing");
 }
 
 fn floor_request(l: &Ledger, id: u8, at: u64, balance: i64) -> MintRequest {

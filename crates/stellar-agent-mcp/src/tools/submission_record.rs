@@ -28,7 +28,10 @@ use stellar_agent_network::{
     StellarRpcClient, SubmitGrant, WalletSubmissionRecorder, enrolled_keyring_signer,
 };
 
-use super::common::{DispatchOutcome, ToolError, business_error_result, profile_bound_descriptor};
+use super::common::{
+    DispatchOutcome, ToolError, business_error_result, policy_clock_result,
+    profile_bound_descriptor,
+};
 use crate::server::WalletServer;
 
 /// Builds the primary RPC client and, when the call names one, the secondary.
@@ -145,12 +148,8 @@ impl WalletServer {
         ctx.sequence_floor = Some(&sequence_floor_hook);
         ctx.audit_writer = Some(std::sync::Arc::clone(&audit_writer));
 
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms().map_err(|e| {
-            ToolError::Protocol(rmcp::ErrorData::internal_error(
-                format!("clock_error: {e}"),
-                None,
-            ))
-        })?;
+        let now_ms = stellar_agent_core::timefmt::now_unix_ms()
+            .map_err(|error| ToolError::Business(policy_clock_result(&error)))?;
         let recorder = build_recorder(
             CommitRecord {
                 policy_decision: dispatch_outcome.audit_decision(),
@@ -405,6 +404,8 @@ fn sign_failure_stage(
 /// runs after every check here that needs no signature and before the
 /// authorization or the signature, so an earlier refusal leaves the nonce
 /// usable. The enrollment is then read again, since the replay store can wait.
+/// The resolver reads the clock after the spend for the same reason: a deadline
+/// that passed during the wait refuses.
 /// A caller without a nonce to spend here passes `None` and has one read.
 /// The mint repeats the authority, policy and ledger checks later.
 #[allow(
@@ -2850,7 +2851,7 @@ mod tests {
                 stellar_agent_network::StellarRpcClient::new("http://127.0.0.1:9").unwrap();
             let report = self
                 .window
-                .reconcile_due(&self.profile, &client, None, None, now, 4)
+                .reconcile_due(&self.profile, &client, None, now, 4)
                 .await
                 .unwrap();
             assert_eq!(report.rpc_calls, 0, "local expiry asks no endpoint");

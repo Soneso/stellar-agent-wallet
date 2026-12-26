@@ -77,6 +77,7 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_network::checked::CheckedConsumer;
 use stellar_agent_network::cross_check::{CrossCheckWitness, SorobanCrossCheck};
 
+use super::help;
 use crate::server::{WalletServer, WriteContext};
 use crate::tools::common::{
     business_error_result, decode_payment_required_input, x402_canonical_asset,
@@ -109,35 +110,18 @@ use stellar_agent_network::{CheckedChain, CheckedWriteContext};
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct X402CreatePaymentArgs {
-    /// Wallet-issued approval nonce from the queueing call's `data.approval` block.
-    /// Supply it when the policy requires approval, on either network.
+    #[doc = help::repeat_approval_nonce!()]
     pub approval_nonce: Option<String>,
-    /// Base64-encoded `PAYMENT-REQUIRED` header value OR raw JSON
-    /// `PaymentRequirements` object.
-    ///
-    /// The tool tries base64-decode + JSON-parse first; falls back to direct
-    /// JSON-parse when base64 decoding fails or yields non-JSON bytes.
+    #[doc = help::payment_required!()]
     pub payment_required: String,
 
-    /// The wallet's CAIP-2 chain identifier: `"stellar:testnet"` or
-    /// `"stellar:mainnet"`. The x402 requirement `network` spells mainnet
-    /// `"stellar:pubnet"`; this argument does not.
-    ///
-    /// Validated against the active profile after the payment requirements:
-    /// invalid requirements answer their own `x402.*` code first. A mismatch
-    /// returns a JSON-RPC `ErrorData` before policy evaluation.
+    #[doc = help::x402_chain_id!()]
     pub chain_id: String,
 
-    /// Optional signer address (G-strkey).
-    ///
-    /// When provided must match the active signer enrolled in the profile.
-    /// Omit to use the profile default signer.
+    #[doc = help::signer_address!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
-    /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on protected profiles, where the same id
-    /// resumes or replays the operation. Standard testnet validates and
-    /// echoes a supplied id.
+    #[doc = help::business_id!()]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_id: Option<String>,
 }
@@ -239,24 +223,14 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_x402_create_payment",
-        description = "Construct and sign an x402 v2 PAYMENT-SIGNATURE payload for the Exact Stellar scheme. \
-                       Accepts a PaymentRequirements object (base64 PAYMENT-REQUIRED header or raw JSON), \
-                       runs local checks, oracle preparation, and signer load, enforces primary endpoint \
-                       identity, payee protocol, and operational readiness before window admission, \
-                       reads account inputs and runs bounded unsigned simulation under the fixed \
-                       30-second preparation budget, obtains the cross-check witness, signs the SAC \
-                       transfer auth-entry, runs bounded signed re-simulation under the profile submit \
-                       timeout and fixed send-by bound, checks the wall-clock bound at release, and \
-                       returns { paymentSignature: string, \
-                       payer: string, asset: string, amount: string, payTo: string, \
-                       network: string, cross_check: object }. \
-                       When policy requires approval, the first call returns an approval block \
-                       and signs nothing. The repeat call passes \
-                       approval_nonce. Protected payments require business_id. Repeating a \
-                       completed payment with that id returns its status without a signature. \
-                       RPC URL and passphrase come from the active profile (never from input). \
-                       The wallet is a payer; the MCP host performs the HTTP 402 request. \
-                       read_only_hint=false; destructive_hint=false.",
+        description = concat!(
+            "Sign a payment for a server that answers HTTP 402 with x402 requirements. When the \
+            owner also wants the server identified, use stellar_x402_authenticated_payment; for an \
+            MPP challenge use stellar_mpp_charge_prepare. The answer holds paymentSignature: \
+            repeat the HTTP request with it as the PAYMENT-SIGNATURE header, once. The wallet \
+            does not submit the payment. Read the reply with stellar_x402_parse_receipt. ",
+            help::x402_payment!(),
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_x402_create_payment(
@@ -1661,26 +1635,13 @@ impl stellar_agent_network::signing::Signer for X402CheckedSigner<'_> {
             return self.inner.sign_soroban_address_auth_payload(payload).await;
         };
         // Approval preparation precedes both enrollment and signing key reads.
-        let name = self.server.profile_name_for_approval();
-        let profile = self.server.profile.clone();
-        let payer = self.inner.public_key().to_string().to_string();
-        let owner = self.server.established_owner();
-        let signer = tokio::task::spawn_blocking(move || {
-            tokio::runtime::Handle::current().block_on(
-                stellar_agent_network::keyring::enrolled_keyring_signer(
-                    &name,
-                    &profile,
-                    &payer,
-                    owner.as_ref(),
-                ),
-            )
-        })
-        .await
-        .map_err(
-            |_| stellar_agent_core::error::InternalError::UnexpectedState {
-                detail: "the x402 signer load does not complete".into(),
-            },
-        )??;
+        let signer = stellar_agent_network::keyring::enrolled_keyring_signer(
+            &self.server.profile_name_for_approval(),
+            &self.server.profile,
+            self.inner.public_key().to_string().as_str(),
+            self.server.established_owner().as_ref(),
+        )
+        .await?;
         signer
             .sign_soroban_address_auth_payload_checked(payload, || {
                 x402_pre_sign_guard(self.server, proof).map_err(|result| {

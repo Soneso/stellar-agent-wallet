@@ -540,8 +540,7 @@ fn check_signer_coordinate(
     profile_name: &str,
     signer_ref: &KeyringEntryRef,
 ) -> Result<(), Envelope<()>> {
-    owner_key::refuse_policy_pin_coordinate(signer_ref, SIGNER_FIELD)
-        .and_then(|()| owner_key::refuse_installation_key_coordinate(signer_ref, SIGNER_FIELD))
+    owner_key::refuse_reserved_key_coordinate(signer_ref, SIGNER_FIELD)
         .map_err(|e| Envelope::<()>::err(&e))?;
     if profile.protection_requirements().is_protected()
         && signer_ref.service != KeyringEntryRef::default_signer(profile_name).service

@@ -20,26 +20,26 @@ use crate::{
     },
 };
 
-/// Transport-tagged MPP challenge input.
+/// An MPP payment demand and the request that it is for.
 #[derive(Clone, Debug, Deserialize, schemars::JsonSchema, Serialize)]
 #[serde(tag = "transport", rename_all = "snake_case")]
 pub enum ChallengeInput {
-    /// One or more raw `WWW-Authenticate` field values and their HTTP context.
+    /// A server demands the payment with HTTP 402.
     Http {
-        /// Raw header field values. Each must be bounded and independently valid.
+        /// Every `WWW-Authenticate` value of the 402 answer, unchanged.
         www_authenticate: Vec<String>,
-        /// Optional challenge identifier used to resolve multiple supported options.
+        /// `id` of the challenge to pay. Needed only when several fit.
         selected_challenge_id: Option<String>,
-        /// Request context the challenge authorizes.
+        /// The HTTP request that the payment is for.
         context: HttpRequestContext,
     },
-    /// Native JSON challenge objects and their MCP context.
+    /// An MCP server demands the payment.
     Mcp {
-        /// Native challenge objects from the payment-required error.
+        /// The challenge objects of the payment error, unchanged.
         challenges: Vec<Value>,
-        /// Optional challenge identifier used to resolve multiple supported options.
+        /// `id` of the challenge to pay. Needed only when several fit.
         selected_challenge_id: Option<String>,
-        /// Original MCP operation context.
+        /// The MCP request that the payment is for.
         context: McpRequestContext,
     },
 }

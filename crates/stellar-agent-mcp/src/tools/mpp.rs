@@ -27,57 +27,60 @@ use stellar_agent_mpp::{
 use stellar_agent_network::keyring::lazy_signer_from_keyring;
 use stellar_agent_nonce::Nonce;
 
+use super::help;
 use crate::{
     server::WalletServer,
     tools::common::{
         DEFAULT_NONCE_TTL_MS, DispatchOutcome, business_error_result,
         commit_envelope_and_verify_nonce, ledger_err_result, load_attestation_key, mint_nonce,
-        policy_denial_error_result, verify_nonce_hmac,
+        nonce_mint_error_result, policy_denial_error_result, verify_nonce_hmac,
     },
 };
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
 struct MppPrepareArgs {
-    /// Active profile name; must match the server profile.
+    /// Name of the profile that this server runs with, for example `default`; another name refuses.
     profile: String,
-    /// Tagged HTTP or native MCP challenge and exact request context.
+    #[doc = "The payment that the server demands and the request that it is for; `transport` is \
+        `http` or `mcp`."]
     challenge: ChallengeInput,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
 struct MppCommitArgs {
-    /// Opaque identifier returned by prepare.
+    #[doc = help::authorization_id!()]
     authorization_id: String,
-    /// Base64url process-bound commit nonce returned by prepare.
+    // It binds the authorization to this server process.
+    /// `nonce` of the preparation.
     nonce: String,
-    /// Nonce expiry returned by prepare, in Unix milliseconds.
+    /// `nonce_expires_at_unix_ms` of the preparation, unchanged; not `expires_at_unix`.
     expires_at_unix_ms: u64,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
 struct MppReceiptArgs {
-    /// Opaque authorization identifier.
+    #[doc = help::authorization_id!()]
     authorization_id: String,
-    /// Tagged HTTP or MCP receipt value.
+    /// The receipt that the server returned; `transport` is `http` or `mcp`.
     receipt: ReceiptInput,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
 struct MppReconcileArgs {
-    /// Opaque authorization identifier.
+    #[doc = help::authorization_id!()]
     authorization_id: String,
-    /// Strict lowercase 64-hex transaction hash.
+    /// 64 lowercase hex characters, for example `reference` of the server's receipt.
     transaction_hash: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde", deny_unknown_fields)]
 struct MppStatusArgs {
-    /// Opaque authorization identifier.
+    #[doc = help::authorization_id!()]
     authorization_id: String,
 }
 
@@ -94,7 +97,17 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_mpp_charge_prepare",
-        description = "Validate an HTTP or MCP Payment challenge, simulate a sponsored Stellar testnet charge, evaluate policy, and durably return an authorization preview plus commit nonce. Never signs or returns a credential.",
+        description = concat!(
+            "Prepare a payment that a server demands with an MPP challenge; for x402 use \
+            stellar_x402_create_payment. Works only on a testnet profile without protections. \
+            Nothing is signed. Check amount, currency and recipient in authorization against the \
+            owner's order. When authorization holds approval_id, tell the owner what the payment \
+            is and wait for the approval. Then commit with stellar_mpp_charge_commit. To get a new \
+            nonce, prepare the same challenge again, but only while \
+            stellar_mpp_authorization_status shows ",
+            help::unclaimed_status!(),
+            ": authorization_id and its approval stay.",
+        ),
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_mpp_charge_prepare(
@@ -244,7 +257,7 @@ impl WalletServer {
         .await?
         {
             Ok(nonce) => nonce,
-            Err(_) => return Ok(mpp_state_error()),
+            Err(err) => return Ok(nonce_mint_error_result(&err, Some(mpp_state_error()))),
         };
         Ok(success(json!({
             "authorization": preview,
@@ -263,7 +276,19 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_mpp_charge_commit",
-        description = "Commit a previously prepared sponsored MPP charge using only its authorization ID and process-bound nonce. Reloads exact terms, verifies approval, re-evaluates policy, signs, re-simulates, audits, and returns one credential.",
+        description = concat!(
+            "Sign the prepared MPP payment and return its credential, once. Commit after the \
+            owner's approval, which the wallet finds through authorization_id. Send the credential \
+            once, with the request that the challenge was for: in HTTP credential.authorization is \
+            the value of the Authorization header, in MCP credential.credential is the \
+            org.paymentauth/credential object. Keep it secret; the server sends the transaction, \
+            not the wallet. After any error ask stellar_mpp_authorization_status first. Commit \
+            again only in ",
+            help::unclaimed_status!(),
+            "; after nonce.replayed or nonce.expired prepare the same challenge again before that. \
+            After the server's answer store the receipt with stellar_mpp_record_receipt and check \
+            with stellar_mpp_reconcile_transaction.",
+        ),
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn stellar_mpp_charge_commit(
@@ -479,7 +504,9 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_mpp_record_receipt",
-        description = "Validate and durably record a trusted-host MPP receipt. This records host observation only and does not claim ledger settlement.",
+        description = "Store the receipt that a server returned for an MPP payment. It is the \
+            server's word and proves nothing: ledger_settlement stays unknown. Then check the \
+            payment with stellar_mpp_reconcile_transaction.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_mpp_record_receipt(
@@ -544,7 +571,15 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_mpp_reconcile_transaction",
-        description = "Fetch a final Stellar testnet transaction, verify direct or fee-bump envelope semantics against a stored MPP authorization, and record settled or failed ledger outcome.",
+        description = "Check on the ledger whether a transaction settled an MPP payment, and store \
+            the result. outcome settled: paid. outcome failed: this transaction moved no money, \
+            but the server can still settle the same payment with another one. Make no new payment \
+            then; reconcile the new hash. mpp.reconciliation_unavailable: the wallet could not \
+            verify settlement, or the stored receipt names another transaction. The outcome stays \
+            open: never pay again, ask later, and tell the owner when it stays so. \
+            mpp.authorization_replayed: it is this payment, but the wallet cannot store the \
+            result; ask stellar_transaction_status for the hash. To check other payments, use that \
+            tool too.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn stellar_mpp_reconcile_transaction(
@@ -607,7 +642,15 @@ impl WalletServer {
     )]
     #[tool(
         name = "stellar_mpp_authorization_status",
-        description = "Return redacted MPP authorization, approval, policy-accounting, host-observation, and independent ledger-outcome status. Never returns challenge, receipt, XDR, reference, or credential values.",
+        description = concat!(
+            "Read what the wallet has stored about an MPP payment. It asks no network. In ",
+            help::unclaimed_status!(),
+            " nothing is signed yet. status settled: paid. In any other status never prepare or pay \
+            again, also when credential_constructed is false: the signed payment may already be \
+            with the network or the server. Reconcile it with stellar_mpp_reconcile_transaction; \
+            without a transaction hash tell the owner. approval_required says that the payment has \
+            an approval, not that it still waits; ask stellar_approval_status for that.",
+        ),
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn stellar_mpp_authorization_status(

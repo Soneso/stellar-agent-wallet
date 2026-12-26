@@ -1,0 +1,7 @@
+- An authorization that ends before anything signs under it stops counting toward the balance floor. Later payments no longer refuse with `account.floor_refused` or `account.unread` because of it. The next wallet write also releases such authorizations that a store already holds.
+- `stellar-agent tx status` and `stellar_transaction_status` report `ConfigurationRequired` with the action `EvidenceRequired` when the second endpoint is not available. They reported `MissingField` before.
+- Before a value call on mainnet, reservations that only a checked recovery can settle no longer keep the wallet from expiring an older reservation.
+- A write on mainnet or a protected testnet profile waits up to 100 ms while another wallet process holds the policy state. It refused at once before.
+- Recovery of a signed transaction without a receipt reports `Disagreement` with the action `Wait` when both endpoints date the same ledger differently. It reported that the transaction waits for its expiry. A later `--retry-recovery` no longer refuses with `recovery.retry_refused` because of a stored run without its ledger.
+- The wallet logs a warning when it cannot read its policy state while it checks whether a sequence number is free.
+- The audit row of a checked recovery names what ran it: `tx status`, `stellar_transaction_status`, or `reconcile_dispatch` for the recovery before a value call. It always named `tx status` before.

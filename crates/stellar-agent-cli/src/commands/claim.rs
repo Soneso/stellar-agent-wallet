@@ -143,7 +143,7 @@ use stellar_agent_claimable::{
     entry::guard_claim, error::ClaimError, id::BalanceId, preview::ClaimPreview,
 };
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{InternalError, ValidationError, WalletError};
+use stellar_agent_core::error::{ValidationError, WalletError, WalletStateError};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::cross_check::{CrossCheckOutcome, CrossCheckView};
 use stellar_agent_network::payment::{Claim, Mode, Request};
@@ -476,10 +476,7 @@ impl ClaimArgs {
                     .map(std::time::Duration::from_millis)
                     .map_err(|e| {
                         claim_error_envelope(
-                            &WalletError::Internal(InternalError::UnexpectedState {
-                                detail: format!("system clock unavailable: {e}"),
-                            })
-                            .into(),
+                            &WalletError::WalletState(WalletStateError::clock_error(&e)).into(),
                         )
                     })?;
                 let source = self.source.clone();
@@ -2592,7 +2589,7 @@ pub(crate) mod tests {
             .err()
             .unwrap();
         assert!(failure.error.as_ref().unwrap().details.as_ref().unwrap()["preview"].is_object());
-        assert!(failure.error.unwrap().message.contains("clock"));
+        assert_eq!(failure.error.unwrap().code, "wallet.clock_error");
         assert!(
             !received_methods(&rpc)
                 .await

@@ -1531,16 +1531,15 @@ fn ambiguous_operation_provenance_refuses() {
     }
 }
 
-/// Re-signing reads the window without the snapshot checks, so its scope
-/// check still refuses a record whose explicit provenance names another chain
-/// than the window, and the file stays as it was.
+/// A rotation signs no record whose explicit provenance names another chain
+/// than the window, although the tag verifies, and the file stays as it was.
 #[test]
 #[serial(clock)]
 #[serial]
-fn resign_refuses_provenance_outside_the_window_scope() {
+fn a_rotation_refuses_provenance_outside_the_window_scope() {
     let (_guard, _home) = homed();
     let mut fx = testnet_fx(ProtectionSetting::Standard);
-    fx.open_new(&request("resign-order", canonical(1)));
+    fx.open_new(&request("rotation-order", canonical(1)));
     let mut bad = fx.wire();
     bad.operations.as_mut().unwrap().records[0].provenance =
         Some(OperationProvenance::for_requirements(
@@ -1548,10 +1547,13 @@ fn resign_refuses_provenance_outside_the_window_scope() {
         ));
     fx.store.seal_unchecked_for_test(&fx.profile, &bad);
     let before = fs::read(fx.store.path()).unwrap();
-    let error = fx.store.resign(&fx.profile, &[9; 32]).unwrap_err();
+    let error = fx.store.rotate_key(&fx.profile).unwrap_err();
     assert!(
-        matches!(error, WindowStoreError::Invalid { .. }),
-        "resign must refuse the out-of-scope provenance, got {error:?}"
+        matches!(
+            error,
+            crate::policy_state::RotateKeyError::State(WindowStoreError::Invalid { .. })
+        ),
+        "{error:?}"
     );
     assert_eq!(fs::read(fx.store.path()).unwrap(), before);
 }

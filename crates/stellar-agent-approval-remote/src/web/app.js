@@ -9,9 +9,8 @@
 // which page it is on by the presence of the corresponding JSON data island
 // (#pending-data or #approval-data).
 //
-// Inbox: reads #pending-data, renders one row per pending approval (each a
-// link to /approval/<nonce>), then re-fetches /pending.json every two
-// seconds to keep the rows and the document-title badge current.
+// Inbox: reads #pending-data and hands it to the shared startInbox with this
+// server's poll address.
 //
 // Detail: reads #approval-data (nonce, CSRF value and view digest) and wires
 // the Approve / Reject buttons to the full per-action ceremony: mint a
@@ -32,9 +31,7 @@
 
   var shared = stellarAgentApproval;
   var CSRF_HEADER = "x-stellar-remote-approval-csrf";
-  // The inbox re-fetch period and the WebAuthn ceremony timeout, in
-  // milliseconds.
-  var POLL_INTERVAL_MS = 2000;
+  // The WebAuthn ceremony timeout in milliseconds.
   var WEBAUTHN_TIMEOUT_MS = 60000;
 
   function assertionToWire(assertion) {
@@ -46,46 +43,6 @@
         signature: shared.b64urlEncode(assertion.response.signature),
       },
     };
-  }
-
-  // ── Inbox ──────────────────────────────────────────────────────────────
-
-  function updateBadge(count) {
-    var base = "Stellar Agent Wallet — Remote Approval";
-    document.title = count > 0 ? "(" + count + ") " + base : base;
-  }
-
-  function startInbox(island) {
-    var container = document.getElementById("inbox");
-    var status = document.getElementById("status");
-
-    function apply(data) {
-      var pending = data.pending || [];
-      shared.renderInbox(container, pending);
-      updateBadge(pending.length);
-      if (status) {
-        status.textContent = shared.subtitleText(pending.length, 0);
-      }
-    }
-
-    apply(island);
-
-    function poll() {
-      fetch("/pending.json", { headers: { Accept: "application/json" } })
-        .then(function (r) {
-          return r.ok ? r.json() : null;
-        })
-        .then(function (data) {
-          if (data) {
-            apply(data);
-          }
-        })
-        .catch(function () {
-          /* transient; next tick retries */
-        });
-    }
-
-    setInterval(poll, POLL_INTERVAL_MS);
   }
 
   // ── Detail / per-action ceremony ──────────────────────────────────────
@@ -193,7 +150,7 @@
 
   var inboxIsland = shared.readIsland("pending-data");
   if (inboxIsland) {
-    startInbox(inboxIsland);
+    shared.startInbox(inboxIsland, "/pending.json");
   } else {
     var detailIsland = shared.readIsland("approval-data");
     if (detailIsland) {
