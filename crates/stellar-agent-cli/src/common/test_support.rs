@@ -160,6 +160,96 @@ pub(crate) fn capture_with_env(name: &str, env: &[(&str, &str)]) -> Option<(Stri
     Some((stdout, stderr))
 }
 
+/// The doubles of the tests that watch the locks while a key loads.
+#[allow(
+    dead_code,
+    reason = "the tests that use it need the mainnet-write or the test-helpers feature"
+)]
+pub(crate) mod key_wait {
+    /// Runs an action at one read of a profile's key, which stands for the time a
+    /// keyring asks the owner for a password.
+    pub(crate) struct KeyWait {
+        armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        fired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        _store: stellar_agent_test_support::keyring_mock::DefaultStoreGuard,
+    }
+
+    impl KeyWait {
+        /// Hooks the reads of `key` in the installed keyring store. `action` runs
+        /// at the first read after the returned arming closure runs, and once only.
+        pub(crate) fn install(
+            key: &stellar_agent_core::profile::schema::KeyringEntryRef,
+            action: impl Fn() + Send + Sync + 'static,
+        ) -> Self {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let armed = std::sync::Arc::new(AtomicBool::new(false));
+            let fired = std::sync::Arc::new(AtomicBool::new(false));
+            let (hook_armed, hook_fired) = (armed.clone(), fired.clone());
+            let hook = stellar_agent_test_support::keyring_mock::ReadHook::new(
+                &key.service,
+                &key.account,
+                std::sync::Arc::new(move || {
+                    if hook_armed.swap(false, Ordering::SeqCst) {
+                        action();
+                        hook_fired.store(true, Ordering::SeqCst);
+                    }
+                }),
+            );
+            let store = stellar_agent_test_support::keyring_mock::hook_reads(vec![hook]).unwrap();
+            Self {
+                armed,
+                fired,
+                _store: store,
+            }
+        }
+
+        /// The closure that arms the action for the next read.
+        pub(crate) fn arm(&self) -> impl Fn() + 'static {
+            let armed = self.armed.clone();
+            move || armed.store(true, std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Whether the action ran to its end.
+        pub(crate) fn fired(&self) -> bool {
+            self.fired.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// Asserts that no command holds the policy guard or the approval store at
+    /// `store_path`: another process can take both.
+    pub(crate) fn assert_locks_free(
+        name: &str,
+        profile: &stellar_agent_core::profile::schema::Profile,
+        store_path: &std::path::Path,
+    ) {
+        drop(
+            stellar_agent_core::policy::state_lock::WindowStoreLock::acquire_for(
+                &stellar_agent_core::profile::schema::default_policy_window_state_path_for(name),
+                &profile.policy_window_state_key_id,
+            )
+            .expect("the policy guard is free"),
+        );
+        assert_store_free(store_path);
+    }
+
+    /// Asserts that another process can take the approval store at `store_path`.
+    pub(crate) fn assert_store_free(store_path: &std::path::Path) {
+        drop(
+            stellar_agent_core::approval::PendingApprovalStore::open(store_path.to_owned())
+                .expect("the approval store is free"),
+        );
+    }
+
+    /// Shortens the lifetime of the stored entry `nonce` by one millisecond, so its
+    /// terms are no longer the shown ones and the entry stays live.
+    pub(crate) fn change_entry(store_path: &std::path::Path, nonce: &str) {
+        stellar_agent_core::approval::fixtures::edit_inbox_row(store_path, nonce, |row| {
+            let expires = row["expires_at_unix_ms"].as_integer().unwrap();
+            row["expires_at_unix_ms"] = (expires - 1).into();
+        });
+    }
+}
+
 /// A child process that is killed and reaped when the guard drops, so a
 /// panic on any path leaves no child running.
 pub(crate) struct ChildGuard(pub(crate) std::process::Child);

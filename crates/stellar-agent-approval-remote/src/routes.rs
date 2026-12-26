@@ -48,15 +48,15 @@ use axum::{
 use serde_json::json;
 
 use stellar_agent_approval_ui::{
-    ConsentState, Decision, RequestIdentity, apply_decision, consent_changed, pending_json_value,
-    shown_view_digest, store_busy,
+    ConsentState, Decision, RequestIdentity, apply_decision, consent_changed, is_policy_busy,
+    pending_json_value, shown_view_digest, store_busy,
 };
 use stellar_agent_core::approval::error::ApprovalError;
 use stellar_agent_core::approval::operator_credentials::OperatorApprovalCredentialStore;
 use stellar_agent_core::approval::presence_policy::PolicyAdmission;
 use stellar_agent_core::approval::user_id::{ApproverIdentity, VerifiedPasskeyAssertion};
 use stellar_agent_core::approval::{
-    PendingApprovalView, PresenceApprovalCredential, approval_view_digest,
+    PendingApprovalView, PresenceApprovalCredential, approval_view_digest, store_busy_or,
 };
 use stellar_agent_core::timefmt;
 
@@ -203,10 +203,9 @@ fn verified_under(
         .check_policy_sign_count(presence.credential(), &state.rp_id, presence.sign_count())
         .map_err(|error| match error {
             ApprovalError::SignCounterRegression { .. } => invalid(),
-            ApprovalError::WriterLocked => {
-                WalletError::Approval(ApprovalFailure::PresencePolicyBusy)
-            }
-            _ => WalletError::Approval(ApprovalFailure::PresenceUnavailable),
+            error => store_busy_or(&error, |_| {
+                WalletError::Approval(ApprovalFailure::PresenceUnavailable)
+            }),
         })
 }
 
@@ -222,15 +221,6 @@ enum Authorization {
     /// The current files do not admit it, or cannot be read.
     Refused,
     Busy,
-}
-
-fn is_policy_busy(error: &stellar_agent_core::WalletError) -> bool {
-    matches!(
-        error,
-        stellar_agent_core::WalletError::Approval(
-            stellar_agent_core::ApprovalFailure::PresencePolicyBusy
-        )
-    )
 }
 
 /// Looks up the credential `id` in the current policy of `listener`.

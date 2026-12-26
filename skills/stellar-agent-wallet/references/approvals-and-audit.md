@@ -794,9 +794,11 @@ the trust model, DNS requirements) is out of scope here; see
 `docs/remote-approval.md` in the wallet repository for the full operator
 guide.
 
-A remote approve or reject is recorded in the audit log under
-`approval_attested_remote` / `approval_rejected_remote` event kinds rather than
-the loopback `approval_attested` / `approval_rejected` ones. This is the distinguishing detail when reading the audit log directly. Both remote kinds also carry
+The audit log records a remote decision on standard testnet under the event kinds
+`approval_attested_remote` and `approval_rejected_remote`. A loopback decision
+uses `approval_attested` and `approval_rejected`. At a signed origin, an approve
+writes `approval_attested` with the origin `serve-remote` and the facts of its
+passkey ceremony, and a reject writes `approval_rejected_remote`. Both remote kinds carry
 `operator_credential_id_redacted`, a stable, non-reversible pseudonym for
 which passkey credential consented (the first 8 hex characters of
 `SHA-256(credential_id_b64url)`). Nothing else about the attestation or its

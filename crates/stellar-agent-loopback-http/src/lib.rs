@@ -23,6 +23,7 @@
 //! `127.0.0.1:<port>` and `[::1]:<port>` together before a ceremony creates
 //! any token, and [`PairServer`] serves one router on both and closes both
 //! together. A ceremony that cannot hold both addresses does not start.
+//! [`join_or_abort`] is the timed end of every listener task.
 //!
 //! [`brand`] is the second shared surface: the stylesheet and inline mark the
 //! operator-facing pages render, plus [`brand::PageIdentity`], the optional
@@ -66,7 +67,7 @@ use host_header::HostHeaderAllowlistLayer;
 use origin_header::OriginHeaderAllowlistLayer;
 use security_headers::SecurityHeadersLayer;
 
-pub use loopback_pair::{LoopbackFamily, LoopbackPair, PairBindError, PairServer};
+pub use loopback_pair::{LoopbackFamily, LoopbackPair, PairBindError, PairServer, join_or_abort};
 pub use signed_origin::{SignedHostLayer, SignedOriginLayer};
 
 /// Guards `router`, served by a loopback listener at `address`.

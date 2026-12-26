@@ -61,7 +61,9 @@ Ordinary remote authorization refuses protected requirements with `approval.remo
 The CLI retains `approval.presence_remote_unsupported` when a protected profile declares no usable signed origin.
 Signed-origin consent records attestation version 5 for an envelope and version 6 for a canonical intent digest. Each carries a version 2 presence receipt and a mainnet passkey approver.
 The receipt binds the signed origin, policy digest and served leaf pin.
-The audit log distinguishes remote `approval_attested_remote` / `approval_rejected_remote` events from loopback `approval_attested` / `approval_rejected` events.
+On standard testnet the audit log records a remote decision as `approval_attested_remote` or `approval_rejected_remote`. Both name the passkey by a pseudonym.
+At a signed origin an approval writes `approval_attested` with the origin `serve-remote` and the facts of its passkey ceremony. A rejection there writes `approval_rejected_remote`.
+A decision on the loopback inbox writes `approval_attested` or `approval_rejected`.
 Each row is written before the decision takes effect; a decision whose row cannot be written is refused and the entry stays pending.
 
 Classic intent pages show `Fee cap per operation (stroops)` with the explicit
@@ -198,6 +200,8 @@ A policy-state lock that stays busy through its retries returns the same 503 res
 A login, consent assertion, or rejection takes the lock shared, and a revocation takes it exclusively, before it consumes its challenge.
 Each holds that one guard until it answers, and a revocation writes its durable record under it.
 Its busy answer changes no challenge, counter, session, or entry, so the same request succeeds once the lock is free.
+An approval store that another request holds returns the same 503 response.
+An assertion that meets it has spent its challenge, so the next attempt needs a fresh one.
 A login with an equal nonzero or lower counter returns HTTP 400 `webauthn_assertion_invalid`.
 A signed decision with an equal nonzero or lower counter returns HTTP 403 `approval.presence_invalid`.
 Zero may follow zero.

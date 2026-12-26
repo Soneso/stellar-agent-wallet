@@ -677,6 +677,18 @@ pub(crate) mod tests {
                 "approval.presence_unavailable",
                 "The presence ceremony cannot start or complete; no approval is recorded.",
             ),
+            (
+                PresenceStartRefusal::PolicyBusy,
+                "approval.presence_policy_busy",
+                "The owner-signed policy, the passkey records or the approval store are in use \
+                 by another request; try again.",
+            ),
+            (
+                PresenceStartRefusal::ListenerPolicyStale,
+                "approval.listener_policy_stale",
+                "The approval listener serves an earlier owner-signed protected policy; restart \
+                 it under the current policy.",
+            ),
         ] {
             let error = start_error_to_wallet_error(&ServeStartError::Presence(refusal));
             assert_eq!(error.code(), code, "{refusal:?}");

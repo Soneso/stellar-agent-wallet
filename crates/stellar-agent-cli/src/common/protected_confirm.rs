@@ -3,7 +3,7 @@
 //! [`confirm_protected_write`] renders the authoritative summary of the
 //! stored intent or envelope, parks its pending entry, releases the pending store and awaits
 //! the verified WebAuthn presence of an approval credential in the
-//! owner-signed policy. It then reopens the store and records the version 5 or 6
+//! owner-signed policy. It then loads the attestation key, reopens the store and records the version 5 or 6
 //! consent; the core attester checks the parked snapshot, the current policy
 //! and both challenge deadlines again under the store lock. No terminal input
 //! is consent.
@@ -1146,6 +1146,10 @@ fn open_store(store_path: &Path) -> Result<PendingApprovalStore, WalletError> {
 /// Attests `entry` under `presence`, commits the consent to the operation's
 /// durable record, and returns the witness only after that commit and the
 /// durable check succeed.
+///
+/// The attestation key loads before any lock is taken. The entry and its
+/// durable record are then read and checked again, so an entry that changed or
+/// was revoked during the ceremony or the key load refuses before the row.
 #[allow(
     clippy::too_many_arguments,
     reason = "the ceremony's inputs and its durable check are each explicit"
@@ -1163,15 +1167,27 @@ fn persist_confirmation(
     let profile = context.profile();
     let name = context.profile_name();
     let published = reservation.is_some();
-    let admission = PresenceApprovalAuthority::for_profile(name)?.admit()?;
-    let mut pending = open_store(store_path)?;
+    // The keyring can ask for a password, so the key loads before the policy
+    // guard and the inbox lock are taken.
     let key = load_attestation_key(
         &profile.attestation_key_id,
         &OwnerKeyContext::for_profile(name, profile),
     )?;
+    let admission = PresenceApprovalAuthority::for_profile(name)?.admit()?;
+    let binding = AttestationBinding::new(name, context.chain().caip2_str());
+    let (mut pending, entry) =
+        crate::commands::approve::reopen_shown_entry(store_path, &binding, entry)?;
+    let entry = &entry;
+    // Revocation may commit while the ceremony and the key load hold no inbox lock.
+    crate::commands::approve::run::durable_approval(
+        &PersistedWindowStore::for_profile(name),
+        profile,
+        &ApprovalContext::from_profile(name, profile),
+        entry,
+        check.intent.map(|(intent, _)| intent),
+    )?;
     let sink = acquire_operator_row_sink(profile, name, WriterHold::Process)?
         .with_evidence_reservation(reservation);
-    let binding = AttestationBinding::new(name, context.chain().caip2_str());
     let attest = |pending: &mut PendingApprovalStore, audit, presence| {
         attest_protected_confirmation_admitted_with_row(
             pending,

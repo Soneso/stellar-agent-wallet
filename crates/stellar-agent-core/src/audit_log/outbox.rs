@@ -1937,6 +1937,12 @@ impl Extent {
 }
 
 impl PreparedOutboxAppend<'_> {
+    /// Whether the outbox has the audit key, so its row can be queued with a
+    /// reference.
+    pub(crate) fn is_keyed(&self) -> bool {
+        matches!(self.coordinates, Coordinates::Keyed { .. })
+    }
+
     /// Writes one row while retaining the acquired lock, and commits it for
     /// an unkeyed outbox.
     ///

@@ -39,7 +39,12 @@ use std::{
 };
 
 use axum::Router;
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::watch,
+    task::{AbortHandle, JoinHandle},
+    time::error::Elapsed,
+};
 
 /// The number of ports [`LoopbackPair::bind`] tries for an ephemeral pair
 /// before it refuses with [`PairBindError::Exhausted`].
@@ -368,6 +373,37 @@ impl Drop for ServerTask {
     }
 }
 
+/// Waits for `joined`, the join of `tasks`, and aborts every one of `tasks`
+/// when `timeout` expires.
+///
+/// After a timeout it waits for the aborted tasks to end, so no task still
+/// owns its listener or its files when this returns. An abort takes effect
+/// where the task next yields. A request handler that already runs has its own
+/// connection task, which no abort here reaches; it ends by itself.
+///
+/// Dropping this future aborts nothing.
+///
+/// # Errors
+///
+/// [`Elapsed`] after a timeout, once every task has ended.
+pub async fn join_or_abort<T>(
+    joined: impl Future<Output = T>,
+    tasks: impl IntoIterator<Item = AbortHandle>,
+    timeout: Duration,
+) -> Result<T, Elapsed> {
+    let mut joined = std::pin::pin!(joined);
+    match tokio::time::timeout(timeout, &mut joined).await {
+        Ok(result) => Ok(result),
+        Err(elapsed) => {
+            for task in tasks {
+                task.abort();
+            }
+            let _canceled = joined.await;
+            Err(elapsed)
+        }
+    }
+}
+
 /// The two running servers of a [`LoopbackPair`].
 ///
 /// [`PairServer::shutdown`] asks both to stop. When either server task ends
@@ -392,7 +428,7 @@ impl PairServer {
     /// Observes both listener tasks; completion means their listeners were dropped.
     #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
-    pub fn listener_tasks(&self) -> [tokio::task::AbortHandle; 2] {
+    pub fn listener_tasks(&self) -> [AbortHandle; 2] {
         self.tasks.each_ref().map(|task| task.0.abort_handle())
     }
 
@@ -454,29 +490,17 @@ impl PairServer {
 
     /// Waits for both servers, aborting both if `timeout` expires.
     ///
-    /// A timeout waits for both task cancellations before returning, so neither
-    /// task still owns a listener. Dropping this future aborts without waiting.
+    /// A timeout waits for both task cancellations before returning, as
+    /// [`join_or_abort`] does, so neither task still owns a listener. Dropping
+    /// this future aborts without waiting.
     ///
     /// # Errors
     ///
     /// The outer error reports an expired timeout after both tasks have ended.
     /// The inner result carries the errors of [`Self::join`].
-    pub async fn join_with_timeout(
-        self,
-        timeout: Duration,
-    ) -> Result<io::Result<()>, tokio::time::error::Elapsed> {
-        let aborts = self.tasks.each_ref().map(|task| task.0.abort_handle());
-        let mut join = std::pin::pin!(self.join());
-        match tokio::time::timeout(timeout, &mut join).await {
-            Ok(result) => Ok(result),
-            Err(elapsed) => {
-                for task in aborts {
-                    task.abort();
-                }
-                let _canceled = join.await;
-                Err(elapsed)
-            }
-        }
+    pub async fn join_with_timeout(self, timeout: Duration) -> Result<io::Result<()>, Elapsed> {
+        let tasks = self.tasks.each_ref().map(|task| task.0.abort_handle());
+        join_or_abort(self.join(), tasks, timeout).await
     }
 }
 

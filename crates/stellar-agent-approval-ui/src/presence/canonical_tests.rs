@@ -7,6 +7,11 @@ use stellar_agent_core::approval::{
 struct Lookup {
     nonce: String,
     intent: Mutex<Option<ClassicIntent>>,
+    /// The approval store at `path`, which another request takes at the lookup
+    /// that `hold_at` counts down to and keeps until the test drops it.
+    path: PathBuf,
+    hold_at: std::sync::atomic::AtomicUsize,
+    held: Mutex<Option<PendingApprovalStore>>,
 }
 
 impl IntentLookup for Lookup {
@@ -17,6 +22,15 @@ impl IntentLookup for Lookup {
     ) -> Result<Option<ClassicIntent>, WalletError> {
         if nonce != self.nonce {
             return Err(failure(Failure::PresenceChanged));
+        }
+        let hold_at = self.hold_at.load(std::sync::atomic::Ordering::SeqCst);
+        if hold_at > 0 {
+            self.hold_at
+                .store(hold_at - 1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if hold_at == 1 {
+            *self.held.lock().unwrap() =
+                Some(PendingApprovalStore::open(self.path.clone()).unwrap());
         }
         Ok(self.intent.lock().unwrap().clone())
     }
@@ -156,6 +170,9 @@ impl Routes {
         let lookup = Arc::new(Lookup {
             nonce: entry.approval_nonce.clone(),
             intent: Mutex::new(Some(intent.clone())),
+            path: fixture.store_path(),
+            hold_at: std::sync::atomic::AtomicUsize::new(0),
+            held: Mutex::new(None),
         });
         let recording = Arc::new(crate::tests::RecordingConsent::default());
         let context = Arc::new(
@@ -235,6 +252,58 @@ impl Routes {
         }
     }
 
+    /// Makes another handle attest the entry during the next approve's key wait.
+    fn race(&self) {
+        let policy = self.fixture.current_policy();
+        let presence = self.fixture.intent_presence(&self.entry, &policy, &self.intent);
+        let path = self.fixture.store_path();
+        let entry = self.entry.clone();
+        let name = self.fixture.name().to_owned();
+        let writer = self.context.writer_for_test();
+        crate::decision::wait_hook::install(crate::decision::wait_hook::Wait::Key, move || {
+            let binding = stellar_agent_core::approval::AttestationBinding::new(
+                &name,
+                stellar_agent_core::approval::presence::MAINNET_CHAIN_ID,
+            );
+            stellar_agent_core::approval::attest_and_persist(
+                &mut PendingApprovalStore::open(path).unwrap(),
+                &entry,
+                &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
+                &binding,
+                stellar_agent_core::approval::Surface::Serve,
+                stellar_agent_core::approval::ConsentAudit::Writer(&mut writer.lock().unwrap()),
+                stellar_agent_core::approval::ConsentAuthorization::Presence {
+                    presence,
+                    policy: &policy,
+                },
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+        });
+    }
+
+    /// The outcome of an approve with a fresh presence.
+    fn approve(&self) -> crate::decision::Outcome {
+        crate::decision::apply_decision(
+            &self.context,
+            crate::decision::Decision::Approve {
+                nonce: self.entry.approval_nonce.clone(),
+                shown_view_digest: Some(
+                    stellar_agent_core::approval::approval_view_digest(
+                        &self.entry,
+                        &self.fixture.binding(),
+                    )
+                    .unwrap(),
+                ),
+            },
+            crate::decision::RequestIdentity::Presence(self.fixture.intent_presence(
+                &self.entry,
+                &self.fixture.current_policy(),
+                &self.intent,
+            )),
+        )
+    }
+
     async fn send(&self, action: Option<&str>, body: serde_json::Value) -> Response {
         let nonce = &self.entry.approval_nonce;
         let path = action.map_or_else(
@@ -283,6 +352,48 @@ impl Routes {
     }
 }
 
+/// Another request takes the approval store before the completion opens it
+/// again. The approve that attested the entry, the one that lost the race and
+/// the repeated one answer busy, and so does the stored page: none of them says
+/// that the consent failed. A later load completes the consent.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_store_held_during_the_completion_answers_busy() {
+    use std::sync::atomic::Ordering;
+    for raced in [false, true] {
+        let h = Routes::new(false, false, 0);
+        if raced {
+            h.race();
+        }
+        for attempt in ["first", "repeated"] {
+            h.lookup.hold_at.store(1, Ordering::SeqCst);
+            let (status, body) = page_text(outcome_to_response(h.approve())).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                busy_body(),
+                "raced: {raced}, {attempt}"
+            );
+            assert!(h.lookup.held.lock().unwrap().take().is_some(), "{attempt}");
+        }
+        // The page looks the intent up for its own snapshot first.
+        h.lookup.hold_at.store(2, Ordering::SeqCst);
+        let (status, body) = page_text(h.send(None, json!({})).await).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            busy_body()
+        );
+        assert!(h.lookup.held.lock().unwrap().take().is_some());
+        assert!(h.recording.calls().is_empty());
+
+        let (status, html) = page_text(h.send(None, json!({})).await).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert_eq!(h.recording.calls().len(), 1);
+        assert_eq!(attested_rows(&h.fixture), 1);
+    }
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn canonical_routes_share_stored_intent_and_recover() {
@@ -291,50 +402,9 @@ async fn canonical_routes_share_stored_intent_and_recover() {
         h.recording
             .refuse
             .store(refuse, std::sync::atomic::Ordering::SeqCst);
-        let policy = h.fixture.current_policy();
-        let presence = h.fixture.intent_presence(&h.entry, &policy, &h.intent);
-        let path = h.fixture.store_path();
-        let entry = h.entry.clone();
-        let name = h.fixture.name().to_owned();
-        let writer = h.context.writer_for_test();
-        crate::decision::wait_hook::install(move || {
-            let binding = stellar_agent_core::approval::AttestationBinding::new(
-                &name,
-                stellar_agent_core::approval::presence::MAINNET_CHAIN_ID,
-            );
-            stellar_agent_core::approval::attest_and_persist(
-                &mut PendingApprovalStore::open(path).unwrap(),
-                &entry,
-                &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
-                &binding,
-                stellar_agent_core::approval::Surface::Serve,
-                stellar_agent_core::approval::ConsentAudit::Writer(&mut writer.lock().unwrap()),
-                stellar_agent_core::approval::ConsentAuthorization::Presence {
-                    presence,
-                    policy: &policy,
-                },
-                |_, _| unreachable!(),
-            )
-            .unwrap();
-        });
+        h.race();
         for attempt in 0..2 {
-            let presence =
-                h.fixture
-                    .intent_presence(&h.entry, &h.fixture.current_policy(), &h.intent);
-            let outcome = crate::decision::apply_decision(
-                &h.context,
-                crate::decision::Decision::Approve {
-                    nonce: h.entry.approval_nonce.clone(),
-                    shown_view_digest: Some(
-                        stellar_agent_core::approval::approval_view_digest(
-                            &h.entry,
-                            &h.fixture.binding(),
-                        )
-                        .unwrap(),
-                    ),
-                },
-                crate::decision::RequestIdentity::Presence(presence),
-            );
+            let outcome = h.approve();
             assert!(
                 if refuse {
                     matches!(outcome, crate::decision::Outcome::Unavailable)

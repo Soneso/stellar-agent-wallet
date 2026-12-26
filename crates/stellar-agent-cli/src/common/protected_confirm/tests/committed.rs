@@ -1,5 +1,6 @@
 //! The durable check of a committed consent: the presented proof against
-//! the committed record, the request and the admitted operation.
+//! the committed record, the request and the admitted operation. The key wait
+//! before that consent, and a key that is rotated after it.
 
 use super::*;
 use stellar_agent_core::approval::witness::ApprovedKind;
@@ -645,4 +646,96 @@ async fn committed_check_lineage_receipt_passes_the_receipt_check() {
         reads,
         "the receipt refuses before the record read"
     );
+}
+
+/// The key loads after the ceremony with the policy guard and the approval
+/// store free. An entry that changed meanwhile refuses with no row.
+#[tokio::test]
+#[serial_test::serial]
+async fn confirm_loads_the_key_without_a_lock() {
+    use crate::common::test_support::key_wait::{KeyWait, assert_locks_free, change_entry};
+    for changed in [false, true] {
+        let (fixture, context, envelope) =
+            confirmation_fixture(&format!("confirm-key-wait-{changed}"));
+        let nonce = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let (name, profile, path, changed_nonce) = (
+            fixture.name().to_owned(),
+            fixture.profile().clone(),
+            fixture.store_path(),
+            nonce.clone(),
+        );
+        let wait = KeyWait::install(&fixture.profile().attestation_key_id, move || {
+            assert_locks_free(&name, &profile, &path);
+            if changed {
+                change_entry(&path, &changed_nonce.lock().unwrap());
+            }
+        });
+        let arm = wait.arm();
+        let mut answer = driver::fixture_credential();
+        let _presence = driver::install(Box::new(move |ceremony| {
+            nonce.lock().unwrap().clone_from(&ceremony.nonce);
+            arm();
+            answer(ceremony)
+        }));
+        let summary =
+            ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+                .unwrap();
+        let confirmed = confirm(&fixture, &context, &summary).await;
+        assert!(wait.fired());
+        if changed {
+            assert_eq!(confirmed.unwrap_err().code(), "approval.presence_changed");
+            assert_eq!(consent_rows(&context), 0);
+            assert!(inbox(&fixture)[0].attestation_blob_b64.is_none());
+        } else {
+            confirmed.unwrap();
+            assert_eq!(consent_rows(&context), 1);
+        }
+    }
+}
+
+/// `profile rotate-attestation-key` takes no store lock. A rotation after the
+/// confirmation loaded its key, and before it records the consent, refuses
+/// at the commit: the attestation does not verify under the current key.
+#[tokio::test]
+#[serial_test::serial]
+async fn confirm_refuses_an_attestation_under_a_rotated_key() {
+    let (fixture, context, envelope) = confirmation_fixture("confirm-rotated-key");
+    let attestation = fixture.profile().attestation_key_id.clone();
+    // The audit sink reads its key after the attestation key is loaded.
+    let wait = crate::common::test_support::key_wait::KeyWait::install(
+        &fixture.profile().audit_log_hash_chain_key_id,
+        move || {
+            stellar_agent_network::keyring::rotate_keyring_secret_32(
+                &attestation.service,
+                &attestation.account,
+            )
+            .unwrap();
+        },
+    );
+    let arm = wait.arm();
+    let mut answer = driver::fixture_credential();
+    let _presence = driver::install(Box::new(move |ceremony| {
+        arm();
+        answer(ceremony)
+    }));
+    let summary =
+        ProtectedWriteSummary::from_envelope(&envelope, ClassicCliConsumer::Pay, 500, None)
+            .unwrap();
+    let error = confirm(&fixture, &context, &summary).await.unwrap_err();
+    assert!(wait.fired());
+    assert_eq!(error.code(), "approval.attestation_invalid");
+    let entry = inbox(&fixture).remove(0);
+    assert!(
+        entry.attestation_blob_b64.is_some(),
+        "the attestation was recorded under the earlier key"
+    );
+    let record = ApprovalStatus::new(
+        &PersistedWindowStore::for_profile(context.profile_name()),
+        context.profile(),
+    )
+    .find_by_nonce(&entry.approval_nonce)
+    .unwrap()
+    .unwrap()
+    .record;
+    assert!(record.consent.is_none(), "no durable consent");
 }

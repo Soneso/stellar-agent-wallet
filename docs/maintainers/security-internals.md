@@ -1700,7 +1700,8 @@ it under the listener's `ListenerIdentity`. A same-pin policy re-sign after capt
 refuses consent with `approval.listener_policy_stale` and mints nothing.
 A changed pin fails the session gate first with redacted HTTP 404.
 They attribute an inbox consent to the `serve-remote` surface with the mainnet
-passkey approver. A rejection there needs a fresh assertion over the entry's
+passkey approver. A rejection writes `approval_rejected_remote` with the
+pseudonym of its passkey. It needs a fresh assertion over the entry's
 challenge, verified as a consent assertion is; the session cookie and the
 CSRF value alone decide nothing. The attester admits the `serve-remote`
 surface only for a receipt that names a listener identity. After it reloads
@@ -1854,6 +1855,20 @@ an observed credential removal cannot be rolled back through wallet commands,
 and with `PinMode::CompareOnly` at the witness. An admitted request takes the
 policy guard before the inbox lock and reuses that guard for later reads.
 Consent commit runs after releasing the inbox, writer and admission.
+
+No command waits for the owner while it holds the inbox lock. `approve` releases
+the inbox before its question and its passkey ceremony. `approve` and the
+confirmation of a protected write load the attestation key before they take the
+policy guard and the inbox lock. The approval page releases the inbox for that
+load and keeps only its shared policy guard. After the wait they read the
+entry again and run every check on it. An entry whose view digest differs from
+the shown one refuses with `approval.presence_changed`. A key that is rotated
+between the load and the row refuses at the commit.
+
+Some keyring reads stay under the inbox lock: the policy load through a held
+guard, the protected-origin check, the evidence precheck, the consent completion
+and the audit anchor. The witness and x402 load the attestation key only for a
+recorded approval, so a caller cannot measure whether one exists.
 
 The `approval_attested` row of protected consent carries `mainnet_presence`:
 the credential fingerprint, the challenge and receipt digests, the policy
@@ -3801,10 +3816,18 @@ policy guard before the inbox store. After keyring and writer waits, it calls
 the recording's read-only `check_revocation` before writing an attestation row.
 Revoked records and durable read failures refuse even for unpublished kinds;
 authenticated absence preserves the existing compatibility path.
-After the attestation persists, it
+
+An approve and a reject prepare the audit sink before their last checks.
+The preparation completes the drain and rotation of the writer, or takes the
+outbox lock and its admission. The checks of authorization, origin and
+revocation run after it, so a passkey removed during that wait decides nothing.
+A decision refused there drops the prepared sink, which writes and anchors no row.
+After the attestation persists, the approve
 releases its audit sink, the writer or the outbox, and verifies the stored proof under that
 guard. It then releases the inbox store and the guard before the recording
-completes consent. The recording reads the record and commits
+completes consent. An approval store that another request holds during that
+completion answers HTTP 503 `store_busy`, and a held window lock answers HTTP 503
+with the status `unavailable`. The recording reads the record and commits
 under the window lock alone and appends no audit row. For a published kind,
 the publication handoff names the row: `queued` with its outbox reference
 when the row went to the outbox, and `written` when it went to the log. An

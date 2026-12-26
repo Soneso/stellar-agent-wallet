@@ -4095,9 +4095,8 @@ impl AuditEntry {
 
     /// Constructs an `ApprovalAttested` audit entry.
     ///
-    /// Emitted from the shared `stellar_agent_core::approval::attest` path
-    /// after a pending approval's attestation (or recorded consent) is
-    /// durably persisted. The nonce prefix is its first eight bytes when byte
+    /// The shared `stellar_agent_core::approval::attest` path writes it before
+    /// it stores a pending approval's attestation or grant. The nonce prefix is its first eight bytes when byte
     /// eight is a character boundary; shorter or boundary-crossing inputs pass
     /// through unchanged. Callers must pass the full `approval_nonce`.
     #[must_use]
@@ -4192,7 +4191,7 @@ impl AuditEntry {
 
     /// Constructs an `ApprovalRejected` audit entry.
     ///
-    /// Emitted after a pending approval is replaced by a rejection
+    /// Written before a pending approval is replaced by a rejection
     /// tombstone. The nonce prefix is its first eight bytes when byte eight
     /// is a character boundary; shorter or boundary-crossing inputs pass
     /// through unchanged. Callers must pass the full `approval_nonce`.
@@ -4261,10 +4260,9 @@ impl AuditEntry {
 
     /// Constructs an `ApprovalAttestedRemote` audit entry.
     ///
-    /// Emitted after a remote-approval-surface attestation (or recorded
-    /// consent) is durably persisted, from an operator identity
-    /// authenticated by a WebAuthn passkey assertion rather than the OS
-    /// process boundary. The nonce prefix is its first eight bytes when byte
+    /// Written before the attestation or the grant of a standard-testnet
+    /// remote approval is stored, for an operator identity authenticated by a
+    /// WebAuthn passkey assertion rather than the OS process boundary. The nonce prefix is its first eight bytes when byte
     /// eight is a character boundary; shorter or boundary-crossing inputs pass
     /// through unchanged. `operator_credential_id_b64url` is hashed into its
     /// redacted pseudonym. Callers must pass the full `approval_nonce` and
@@ -4306,8 +4304,8 @@ impl AuditEntry {
 
     /// Constructs an `ApprovalRejectedRemote` audit entry.
     ///
-    /// Emitted after a pending approval is rejected by an operator
-    /// authenticated over the remote-approval HTTP surface.
+    /// Written before a pending approval is replaced by a rejection
+    /// tombstone, for a rejection that a passkey assertion authorized.
     /// The nonce prefix is its first eight bytes when byte eight is a character
     /// boundary; shorter or boundary-crossing inputs pass through unchanged.
     /// `operator_credential_id_b64url` is hashed into its redacted pseudonym.
@@ -4581,10 +4579,9 @@ fn redact_tx_hashes(input: &str) -> String {
 ///
 /// # Examples
 ///
-/// ```
-/// # // Private function; tested via the public constructor tests.
-/// // "admin-rule" → "adm len=10"
-/// // "go"         → "go len=2"
+/// ```text
+/// "admin-rule" → "adm len=10"
+/// "go"         → "go len=2"
 /// ```
 fn redact_free_text_name(name: &str) -> String {
     let prefix: String = name.chars().take(3).collect();

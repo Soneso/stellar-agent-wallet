@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use stellar_agent_core::approval::error::ApprovalError;
 use stellar_agent_core::approval::{
-    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, PendingApprovalStore, open_with_retry,
+    ApproverIdentity, AttestationBinding, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF,
+    PendingApproval, PendingApprovalStore, approval_view_digest, open_with_retry,
+    reload_shown_entry,
 };
 use stellar_agent_core::error::{ApprovalFailure, ValidationError, WalletError};
 use stellar_agent_core::profile::loader::list_profiles;
@@ -85,6 +87,38 @@ pub(crate) fn approval_store_open_error(e: &ApprovalError) -> WalletError {
         },
         _ => ApprovalFailure::StoreOpenFailed { detail },
     })
+}
+
+/// Opens the pending store again after a wait that held no store lock, and
+/// loads the entry whose terms the command `shown` to the owner.
+///
+/// The caller records its consent with the entry this returns: another process
+/// can change the stored entry while a question, a passkey ceremony or a keyring
+/// waits.
+///
+/// # Errors
+///
+/// The refusals of [`approval_store_open_error`], and those of
+/// [`reload_shown_entry`], among them `approval.presence_changed` for an entry
+/// whose terms are no longer the shown ones.
+pub(crate) fn reopen_shown_entry(
+    store_path: &std::path::Path,
+    binding: &AttestationBinding<'_>,
+    shown: &PendingApproval,
+) -> Result<(PendingApprovalStore, PendingApproval), WalletError> {
+    let digest = approval_view_digest(shown, binding)?;
+    let store = open_with_retry(store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
+        .map_err(|error| approval_store_open_error(&error))?;
+    // `shown` was validated against this process's user, which cannot change.
+    let entry = reload_shown_entry(
+        &store,
+        &shown.approval_nonce,
+        &ApproverIdentity::OsUid(shown.process_uid.clone()),
+        &[],
+        binding,
+        Some(digest),
+    )?;
+    Ok((store, entry))
 }
 
 #[cfg(test)]

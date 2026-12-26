@@ -103,9 +103,10 @@ pub mod witness;
 
 pub use assertion_input::AssertionInput;
 pub use attest::{
-    ConsentAudit, ConsentAuthorization, OperatorRowSink, OperatorRowSinkSource, Surface,
-    ToolsetGrantRequest, attest_and_persist, attest_protected_confirmation, classic_entry_summary,
-    decode_sha256_hex, load_and_validate_entry, load_attestation_key,
+    ConsentAudit, ConsentAuthorization, OperatorRowSink, OperatorRowSinkSource,
+    PreparedConsentAudit, Surface, ToolsetGrantRequest, attest_and_persist,
+    attest_protected_confirmation, check_shown_terms, classic_entry_summary, decode_sha256_hex,
+    load_and_validate_entry, load_attestation_key, reload_shown_entry, store_busy_or,
 };
 pub use attestation::AttestationBinding;
 pub use attestation::{

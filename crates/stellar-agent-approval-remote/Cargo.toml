@@ -87,8 +87,9 @@ stellar-agent-core = { path = "../stellar-agent-core", features = ["test-helpers
 # software authenticator over HTTP.
 stellar-agent-approval-ui = { path = "../stellar-agent-approval-ui", features = ["test-helpers"] }
 # The cross-port browser acceptance tests run a second loopback HTTP service
-# on a raw socket.
-tokio = { workspace = true, features = ["io-util", "net"] }
+# on a raw socket. `test-util` gives the shutdown test a paused clock; the
+# production `tokio` dependency above never enables it.
+tokio = { workspace = true, features = ["io-util", "net", "test-util"] }
 stellar-agent-test-support = { path = "../stellar-agent-test-support" }
 serial_test = { workspace = true }
 keyring-core = { workspace = true }

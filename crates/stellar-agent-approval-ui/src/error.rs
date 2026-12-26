@@ -77,7 +77,8 @@ pub enum PresenceStartRefusal {
     /// The current owner-signed approval policy cannot be verified, or names
     /// another profile or network: `approval.presence_policy_unavailable`.
     PolicyUnavailable,
-    /// The policy-state lock stays held by a writer through the final retry:
+    /// The policy-state lock or the lock of the pending store stays held by
+    /// another request through the final retry:
     /// `approval.presence_policy_busy`.
     PolicyBusy,
     /// The stored pending entry differs from the one the command presents:
@@ -89,6 +90,10 @@ pub enum PresenceStartRefusal {
     /// The current owner-signed policy names an approval origin, so local
     /// serving refuses: `approval.origin_signed_remote`.
     OriginSignedRemote,
+    /// The signed-origin listener was captured from an earlier owner-signed
+    /// policy, so it has to restart under the current one:
+    /// `approval.listener_policy_stale`.
+    ListenerPolicyStale,
 }
 
 impl PresenceStartRefusal {
@@ -103,6 +108,7 @@ impl PresenceStartRefusal {
             Self::Changed => F::PresenceChanged,
             Self::Unavailable => F::PresenceUnavailable,
             Self::OriginSignedRemote => F::OriginSignedRemote,
+            Self::ListenerPolicyStale => F::ListenerPolicyStale,
         }
     }
 }
@@ -113,7 +119,8 @@ impl PresenceStartRefusal {
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub enum ServeShutdownError {
-    /// A spawned task did not stop within the shutdown deadline.
+    /// A spawned task did not stop within the shutdown deadline and was
+    /// aborted.
     #[error("approval-inbox server did not shut down within the deadline")]
     Timeout,
 

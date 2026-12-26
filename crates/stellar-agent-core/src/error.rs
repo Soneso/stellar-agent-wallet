@@ -843,9 +843,11 @@ pub enum ApprovalFailure {
     /// Another request holds a lock this one needs, through the final retry.
     ///
     /// The lock is the policy-state lock, before the pin freshness check of
-    /// the current owner-signed protected policy, or the write lock of the
+    /// the current owner-signed protected policy, the write lock of the
     /// credential store, before the counter of a verified passkey is
-    /// recorded. Nothing is recorded, so a new request can succeed.
+    /// recorded, or the lock of the pending-approval store. The request
+    /// approves nothing. A completion that meets the lock leaves the recorded
+    /// approval, and the next request completes it.
     ///
     /// # Wire code
     ///
@@ -1019,8 +1021,7 @@ impl ApprovalFailure {
     const PRESENCE_CONSUMED: &'static str =
         "The presence challenge is unavailable or already used; start a new approval ceremony.";
     const PRESENCE_POLICY_UNAVAILABLE: &'static str = "The current owner-signed protected policy cannot be verified; restore a valid policy and start a new approval ceremony.";
-    const PRESENCE_POLICY_BUSY: &'static str =
-        "The owner-signed policy or the passkey records are in use by another request; try again.";
+    const PRESENCE_POLICY_BUSY: &'static str = "The owner-signed policy, the passkey records or the approval store are in use by another request; try again.";
     const LISTENER_POLICY_STALE: &'static str = "The approval listener serves an earlier owner-signed protected policy; restart it under the current policy.";
     const ORIGIN_SIGNED_REMOTE: &'static str =
         "The owner-signed policy serves protected consent at its approval origin; approve there.";
@@ -7436,7 +7437,7 @@ mod tests {
             (
                 ApprovalFailure::PresencePolicyBusy,
                 "approval.presence_policy_busy",
-                "The owner-signed policy or the passkey records are in use by another request; try again.",
+                "The owner-signed policy, the passkey records or the approval store are in use by another request; try again.",
             ),
             (
                 ApprovalFailure::ListenerPolicyStale,

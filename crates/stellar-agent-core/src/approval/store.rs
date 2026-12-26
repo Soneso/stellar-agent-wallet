@@ -4643,6 +4643,70 @@ fn validate_toolset_first_invoke_gate_invariants(
     Ok(())
 }
 
+/// Refuses unless `policy` is the current owner-signed policy of the profile
+/// and chain of `binding`, read through `admission` when the caller holds one.
+fn require_current_opt_in_policy(
+    binding: &super::AttestationBinding<'_>,
+    policy: &crate::protected::verified_policy::VerifiedPolicy,
+    admission: Option<&super::presence_policy::PolicyAdmission>,
+) -> Result<(), crate::error::WalletError> {
+    super::presence_policy::require_policy_scope(policy, binding)?;
+    let authority =
+        super::presence_policy::PresenceApprovalAuthority::for_profile(binding.profile_name)?;
+    let current = match admission {
+        Some(admission) => authority.load_admitted(admission)?,
+        None => authority.load_current_compare_only()?,
+    };
+    if current.profile().chain_id.caip2_str() != binding.chain_id || !current.is(policy) {
+        return Err(crate::error::WalletError::Approval(
+            crate::error::ApprovalFailure::PresencePolicyUnavailable,
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `entry` is a live clawback opt-in on `binding.chain_id` whose
+/// version 5 attestation verifies under `key` and whose receipt verifies again
+/// under `policy`.
+fn protected_opt_in_verifies(
+    entry: &PendingApproval,
+    key: &[u8; 32],
+    binding: &super::AttestationBinding<'_>,
+    policy: &crate::protected::verified_policy::VerifiedPolicy,
+    now_ms: u64,
+) -> bool {
+    use super::attestation::{
+        AttestationScope, compute_trustline_clawback_opt_in_digest, verify_attestation,
+    };
+
+    let ApprovalKind::TrustlineClawbackOptIn {
+        network,
+        code,
+        issuer,
+    } = &entry.kind
+    else {
+        return false;
+    };
+    if network != binding.chain_id || entry.is_expired(now_ms) {
+        return false;
+    }
+    let Some(blob) = entry.decoded_attestation_blob() else {
+        return false;
+    };
+    let Some(scope @ AttestationScope::V5(_, _, receipt)) = entry.attestation_scope() else {
+        return false;
+    };
+    verify_attestation(
+        key,
+        binding,
+        &entry.approval_nonce,
+        &compute_trustline_clawback_opt_in_digest(network, code, issuer),
+        &entry.process_uid,
+        &scope,
+        &blob,
+    ) && super::presence::verify_receipt(entry, receipt, binding, policy, now_ms).is_ok()
+}
+
 /// Validates all `TrustlineClawbackOptIn` field invariants.
 ///
 /// Invoked from both `PendingApproval::new_trustline_clawback_opt_in_pending`
@@ -6029,46 +6093,38 @@ impl PendingApprovalStore {
         now_ms: u64,
         admission: Option<&super::presence_policy::PolicyAdmission>,
     ) -> Result<bool, crate::error::WalletError> {
-        use super::attestation::{
-            AttestationScope, compute_trustline_clawback_opt_in_digest, verify_attestation,
-        };
-
-        super::presence_policy::require_policy_scope(policy, binding)?;
-        let authority =
-            super::presence_policy::PresenceApprovalAuthority::for_profile(binding.profile_name)?;
-        let current = match admission {
-            Some(admission) => authority.load_admitted(admission)?,
-            None => authority.load_current_compare_only()?,
-        };
-        if current.profile().chain_id.caip2_str() != binding.chain_id || !current.is(policy) {
-            return Err(crate::error::WalletError::Approval(
-                crate::error::ApprovalFailure::PresencePolicyUnavailable,
-            ));
-        }
-        let digest = compute_trustline_clawback_opt_in_digest(binding.chain_id, code, issuer);
-        Ok(self.entries.iter().any(|e| {
-            if e.is_expired(now_ms) {
-                return false;
-            }
-            if !e.is_clawback_opt_in_for(binding.chain_id, code, issuer) {
-                return false;
-            }
-            let Some(blob) = e.decoded_attestation_blob() else {
-                return false;
-            };
-            let Some(scope @ AttestationScope::V5(_, _, receipt)) = e.attestation_scope() else {
-                return false;
-            };
-            verify_attestation(
-                key,
-                binding,
-                &e.approval_nonce,
-                &digest,
-                &e.process_uid,
-                &scope,
-                &blob,
-            ) && super::presence::verify_receipt(e, receipt, binding, policy, now_ms).is_ok()
+        require_current_opt_in_policy(binding, policy, admission)?;
+        Ok(self.entries.iter().any(|entry| {
+            entry.is_clawback_opt_in_for(binding.chain_id, code, issuer)
+                && protected_opt_in_verifies(entry, key, binding, policy, now_ms)
         }))
+    }
+
+    /// Whether the entry `nonce` itself is a live, passkey-consented
+    /// `TrustlineClawbackOptIn` on `binding.chain_id`.
+    ///
+    /// It runs the checks of
+    /// [`Self::verify_protected_trustline_clawback_opt_in_admitted`] on this one
+    /// entry. A page that shows an entry as approved uses it, because another
+    /// valid opt-in for the same asset proves nothing about the shown receipt.
+    /// An absent entry and an entry of another kind return `false`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::verify_protected_trustline_clawback_opt_in_admitted`].
+    pub fn verify_protected_opt_in_entry_admitted(
+        &self,
+        nonce: &str,
+        key: &[u8; 32],
+        binding: &super::AttestationBinding<'_>,
+        policy: &crate::protected::verified_policy::VerifiedPolicy,
+        now_ms: u64,
+        admission: &super::presence_policy::PolicyAdmission,
+    ) -> Result<bool, crate::error::WalletError> {
+        require_current_opt_in_policy(binding, policy, Some(admission))?;
+        Ok(self
+            .get(nonce)
+            .is_some_and(|entry| protected_opt_in_verifies(entry, key, binding, policy, now_ms)))
     }
 
     /// Records a protected consent in one store replacement. It stores the
