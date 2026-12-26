@@ -1192,7 +1192,7 @@ pub fn timeout_profile_for(
 ///
 /// # Panics
 ///
-/// Panics if a line is not JSON.
+/// Panics if the log exists but cannot be read, or if a line is not JSON.
 #[must_use]
 #[allow(
     dead_code,
@@ -1201,7 +1201,7 @@ pub fn timeout_profile_for(
 pub fn audit_rows(
     profile: &stellar_agent_core::profile::schema::Profile,
 ) -> Vec<serde_json::Value> {
-    let raw = std::fs::read_to_string(&profile.audit_log_path).unwrap_or_default();
+    let raw = stellar_agent_test_support::read_or_empty(&profile.audit_log_path);
     raw.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).expect("each audit row must be JSON"))
@@ -1213,7 +1213,7 @@ pub fn audit_rows(
 ///
 /// # Panics
 ///
-/// Panics if a line is not JSON.
+/// Panics if the log exists but cannot be read, or if a line is not JSON.
 #[must_use]
 #[allow(
     dead_code,
@@ -1224,7 +1224,7 @@ pub fn audit_rows_for(
     profile: &stellar_agent_core::profile::schema::Profile,
     case_label: &str,
 ) -> Vec<serde_json::Value> {
-    let raw = std::fs::read_to_string(&profile.audit_log_path).unwrap_or_default();
+    let raw = stellar_agent_test_support::read_or_empty(&profile.audit_log_path);
     raw.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| {

@@ -658,21 +658,23 @@ impl<C: CheckedChain> std::fmt::Debug for CheckedCounterpartySession<C> {
 /// 6. Prepare the ephemeral authentication with [`prepare_ephemeral_auth`],
 ///    which refuses a challenge for another account or with a memo before
 ///    anything is authorized.
-/// 7. Resolve the message authorization of the prepared message facts for
+/// 7. Refuse a challenge that left its time bounds since its fetch.
+/// 8. Resolve the message authorization of the prepared message facts for
 ///    the authenticated payment with [`resolve_message_sign`].
-/// 8. Consume it with [`consume_message_sign`].
-/// 9. Sign and submit the challenge with
-///    [`complete_ephemeral_auth_authorized`] under the receipt.
+/// 9. Consume it with [`consume_message_sign`].
+/// 10. Sign and submit the challenge with
+///     [`complete_ephemeral_auth_authorized`] under the receipt, which checks
+///     the challenge's time bounds again before the signature.
 ///
 /// The Message authorization is consumed before the SEP-10 signature.
 ///
-/// A failure before step 7 leaves the authorization ledger untouched and the
+/// A failure before step 8 leaves the authorization ledger untouched and the
 /// approval unspent. A refused resolution writes no record. A refused
 /// consume bypasses cleanup for profile, chain, claim-store and unknown-record
 /// refusals. Other refusals attempt invalidation; settled records stay settled
 /// and legitimate expiry maintenance may commit. Cleanup failure preserves the
 /// primary refusal and an open record's original expiry. A failure
-/// at step 9 leaves the record `Used`: the approval is spent and the
+/// at step 10 leaves the record `Used`: the approval is spent and the
 /// operator approves again.
 ///
 /// The ordinary entries refuse a mainnet passphrase in every build.
@@ -682,8 +684,8 @@ impl<C: CheckedChain> std::fmt::Debug for CheckedCounterpartySession<C> {
 /// - Every [`IdentityError`] of [`resolve_and_verify_counterparty`] for the
 ///   resolution, the bind and the SEP-10 exchange.
 /// - [`IdentityError::ProtectedAuthorizationRefused`] when the message
-///   authorization is refused at its resolution or consume, or the completion
-///   refuses before its submission.
+///   authorization is refused at its resolution or consume, the authorization
+///   clock is unavailable, or the completion refuses before its submission.
 /// - [`IdentityError::MainnetSigningForbidden`] when the authorization
 ///   reports `FeatureDisabled`, which maps to the signing refusal.
 ///
@@ -764,6 +766,13 @@ async fn complete_authorized_gate<C: CheckedChain>(
     .await
     .map_err(sep10_failure)?;
     let message = prepared.message_facts();
+    // The steps below use up the approval, so a challenge outside its time
+    // bounds refuses before them.
+    let now_ms = stellar_agent_network::clock::now_ms().map_err(|error| {
+        warn!(%error, "x402-identity: the authorization clock is unavailable");
+        IdentityError::ProtectedAuthorizationRefused
+    })?;
+    prepared.check_time(now_ms / 1_000).map_err(sep10_failure)?;
     let authorization = resolve_message_sign(MessageSignRequest {
         approval_operation: inputs.approval_operation,
         context: inputs.context,

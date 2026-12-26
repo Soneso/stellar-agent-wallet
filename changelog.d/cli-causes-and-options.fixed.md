@@ -1,0 +1,12 @@
+- `stellar-agent mpp` names the real cause when it cannot read its input or open the key store. A missing, linked, or unreadable input file is `mpp.input_unreadable`, one that is too large is `mpp.input_too_large`, and an empty reason for `mpp state prune` is `validation.empty_input`. A key store that does not open keeps its own code. All of these reported `mpp.state_unavailable` before.
+- `stellar-agent accounts create --generate` refuses `--output table` with the new code `accounts.create.generate_requires_json`. The table does not show the secret key of the new account, so the key was lost when the command ended.
+- `stellar-agent fees stats` reads the profile that `STELLAR_AGENT_PROFILE` names when `--profile` is absent. It showed the fees of testnet before.
+- `stellar-agent approve serve --include-expired` shows expired approvals on the local page. The option had no effect before.
+- `stellar-agent approve serve` prints the notice of waiting approvals on a protected profile too, and `--bell` rings there.
+- Commands that a message prints quote a profile name with spaces, apostrophes, or shell characters, so that they can be copied and run.
+- `stellar-agent approve serve --remote` renews its own TLS pair when the stored key belongs to another certificate. A stop during a renewal could leave such a pair, which blocked every later start.
+- A swap reports a simulation answer that the wallet cannot read as a failed simulation, not as an invalid argument.
+- A DeFindex deposit or withdrawal through the library refuses a contract pin of another vault than the one it calls.
+- The error for a network without a verified Soroswap router code hash no longer holds an instruction for the maintainers of the wallet.
+- The testnet acceptance script finds every suite of its lists under load. It could skip the build that a suite needs.
+- The help of `stellar-agent tx status` says that a business ID whose operation exposes no transaction hash shows the state that the wallet stored.

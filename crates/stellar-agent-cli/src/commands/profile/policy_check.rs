@@ -8,7 +8,7 @@ use stellar_agent_core::policy::PolicyError;
 use stellar_agent_core::policy::v1::{
     approval_origin::validate_bootstrap,
     presets::{AuthorityStatus, contract_transfer_fee_report},
-    validate_unsigned_policy,
+    refuse_unmeetable_criteria, validate_unsigned_policy,
 };
 use stellar_agent_core::profile::{loader::default_policy_dir, schema::Profile};
 
@@ -32,7 +32,8 @@ const INVALID_BODY: &str = "The policy body fails unsigned validation.";
 pub(crate) struct PolicyCheckArgs {
     #[arg(long, value_name = "NAME", help = help::PROFILE_REQUIRED)]
     pub(super) profile: String,
-    /// Report by exit code 3 that the draft names an approval address.
+    /// Only report where approvals happen: exit code 3 means that the draft names an approval
+    /// address. A rule that needs a login session is not refused.
     #[arg(long)]
     origin: bool,
 }
@@ -135,6 +136,17 @@ fn report(body: &str, args: &PolicyCheckArgs, profile: &Profile) -> i32 {
             super::INVALID_INPUT_EXIT_CODE
         }
         Ok(validated) => {
+            // `--origin` only answers where approvals happen. `scripts/deploy/cli-launch`
+            // asks this of the installed policy, which still loads with such a criterion.
+            if !args.origin
+                && let Err(error) = refuse_unmeetable_criteria(&validated.document)
+            {
+                render_json(&Envelope::<()>::err_raw(
+                    error.wire_code(),
+                    error.to_string(),
+                ));
+                return super::INVALID_INPUT_EXIT_CODE;
+            }
             let signed_origin = validated.origin.is_some();
             let contract_transfer_fee_cap = contract_transfer_fee_report(
                 &validated.document,
@@ -358,6 +370,45 @@ pub(crate) mod tests {
             );
             assert_eq!(take_rendered_for_test()[0]["error"]["code"], code);
         }
+    }
+
+    /// `policy-check` refuses a criterion that no call can meet and names its
+    /// rule. With `--origin` it still reports the approval address of the
+    /// installed signed policy, and the policy keeps its signed origin, so the
+    /// deployment wrapper, the listener mode and the operator-open guard stay
+    /// as they are.
+    #[test]
+    #[serial_test::serial]
+    fn a_session_criterion_fails_the_check_and_keeps_the_signed_origin() {
+        let fixture = ProtectedConsentFixture::new("main");
+        fixture.write_signed(&body(true).replacen(
+            "criteria = [",
+            "criteria = [{ kind = \"sep10_session_active\" },",
+            1,
+        ));
+        let installed = std::fs::read_to_string(fixture.policy_path()).unwrap();
+        assert!(has_signed_origin("main", fixture.profile()));
+        let check = |origin| {
+            take_rendered_for_test();
+            let args = PolicyCheckArgs {
+                profile: "main".into(),
+                origin,
+            };
+            let exit = report(&installed, &args, fixture.profile());
+            (exit, take_rendered_for_test().remove(0))
+        };
+        let (exit, envelope) = check(true);
+        assert_eq!(exit, 3, "{envelope}");
+        assert_eq!(envelope["data"]["signed_origin"], true, "{envelope}");
+        let (exit, envelope) = check(false);
+        assert_eq!(exit, super::super::INVALID_INPUT_EXIT_CODE, "{envelope}");
+        let error = &envelope["error"];
+        assert_eq!(error["code"], "policy.policy_file_parse_failed");
+        assert_eq!(
+            error["message"],
+            "policy file parse failed: rule[0].criteria[0]: sep10_session_active can never be \
+             met, because this wallet keeps no login session; remove the criterion"
+        );
     }
 
     #[test]

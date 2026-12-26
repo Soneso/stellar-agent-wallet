@@ -36,15 +36,15 @@ pub enum AuthGuardError {
         reason: String,
     },
 
-    /// The simulation could not be built, failed or reported an error.
+    /// The simulation could not be built, failed or reported an error, or its
+    /// result does not decode.
     #[error("multi-auth guard: simulate failed: {reason}")]
     SimulateFailed {
         /// The cause.
         reason: String,
     },
 
-    /// The simulation asks for no authorization of the wallet, or its result
-    /// does not decode.
+    /// The simulation asks for no authorization of the wallet, or has no result.
     #[error(
         "multi-auth guard: simulate returned 0 wallet-credentialled root auth entries; \
          expected exactly 1 for a Soroswap ROUTER-DIRECT swap"
@@ -72,8 +72,8 @@ pub enum AuthGuardError {
 ///
 /// # Errors
 ///
-/// [`AuthGuardError`] when an address is invalid, the simulation fails or the
-/// number of entries is not one.
+/// [`AuthGuardError`] when an address is invalid, the simulation fails, its
+/// result does not decode or the number of entries is not one.
 pub async fn count_wallet_auth_entries(
     wallet_address: &str,
     router_address: &str,
@@ -164,11 +164,13 @@ pub async fn count_wallet_auth_entries(
         });
     }
 
-    // A result that is absent or does not decode gives an empty list, which the
-    // count check refuses.
+    // An absent result gives an empty list, which the count check refuses.
     let auth_entries: Vec<_> = decode_simulation_results(&simulate_response)
-        .ok()
-        .and_then(|rs| rs.into_iter().next())
+        .map_err(|e| AuthGuardError::SimulateFailed {
+            reason: format!("simulate results decode failed: {e}"),
+        })?
+        .into_iter()
+        .next()
         .map(|r| r.auth)
         .unwrap_or_default();
 
@@ -281,12 +283,59 @@ mod tests {
     // ── Unit tests for the production counting + classification logic ─────────
 
     #[tokio::test]
-    async fn auth_guard_simulate_retries_busy_and_quotes_the_endpoint() {
+    async fn the_guard_retries_busy_and_names_each_simulation_failure() {
         use stellar_xdr::{Limits, WriteXdr};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let refusal = format!("contract error:\n\"swap\" {}", "x".repeat(300));
-        for (busy, refused) in [(1, false), (4, false), (0, true)] {
+        let counted = serde_json::json!({"latestLedger": 100, "minResourceFee": "100",
+            "results": [{"xdr": ScVal::Void.to_xdr_base64(Limits::none()).unwrap(),
+                "auth": [make_auth_entry_for(make_wallet_sc_addr())
+                    .to_xdr_base64(Limits::none()).unwrap()]}]});
+        let mut undecodable = counted.clone();
+        undecodable["results"][0]["auth"][0] = "AAAA".into();
+        let failed = |reason: String| Err(format!("multi-auth guard: simulate failed: {reason}"));
+        for (busy, answered, expected, sent) in [
+            (1, counted.clone(), Ok(1), 2),
+            (
+                4,
+                counted,
+                failed(format!(
+                    r#"simulate_transaction_envelope failed: "ErrorObject {{ code: ServerError(-32004), message: \"{}"..."#,
+                    "q".repeat(148)
+                )),
+                4,
+            ),
+            (
+                0,
+                serde_json::json!({"latestLedger": 100, "error": refusal}),
+                failed(format!(
+                    r#"simulation returned error: "contract error: \"swap\" {}"..."#,
+                    "x".repeat(175)
+                )),
+                1,
+            ),
+            (
+                0,
+                undecodable,
+                failed(
+                    "simulate results decode failed: xdr processing error: failed to fill whole \
+                     buffer"
+                        .to_owned(),
+                ),
+                1,
+            ),
+            (
+                0,
+                serde_json::json!({"latestLedger": 100}),
+                Err(
+                    "multi-auth guard: simulate returned 0 wallet-credentialled root auth \
+                     entries; expected exactly 1 for a Soroswap ROUTER-DIRECT swap"
+                        .to_owned(),
+                ),
+                1,
+            ),
+        ] {
             let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
                 .await
                 .unwrap();
@@ -321,15 +370,8 @@ mod tests {
                     let answer = if requests.get() <= busy {
                         serde_json::json!({"jsonrpc": "2.0", "id": body["id"],
                             "error": {"code": -32004, "message": "q".repeat(300)}})
-                    } else if refused {
-                        serde_json::json!({"jsonrpc": "2.0", "id": body["id"], "result": {
-                            "latestLedger": 100, "error": refusal}})
                     } else {
-                        serde_json::json!({"jsonrpc": "2.0", "id": body["id"], "result": {
-                            "latestLedger": 100, "minResourceFee": "100",
-                            "results": [{"xdr": ScVal::Void.to_xdr_base64(Limits::none()).unwrap(),
-                                "auth": [make_auth_entry_for(make_wallet_sc_addr())
-                                    .to_xdr_base64(Limits::none()).unwrap()]}]}})
+                        serde_json::json!({"jsonrpc": "2.0", "id": body["id"], "result": answered})
                     }
                     .to_string();
                     let response = format!(
@@ -344,27 +386,8 @@ mod tests {
                 result = count_wallet_auth_entries(TEST_WALLET, TEST_WALLET, &[], &url) => result,
                 () = serve => panic!("the endpoint stays available"),
             };
-            if busy == 1 {
-                assert!(matches!(result, Ok(1)), "{result:?}");
-                assert_eq!(requests.get(), 2);
-                continue;
-            }
-            let Err(AuthGuardError::SimulateFailed { reason }) = &result else {
-                panic!("the simulation must fail: {result:?}")
-            };
-            let expected = if refused {
-                format!(
-                    r#"simulation returned error: "contract error: \"swap\" {}"..."#,
-                    "x".repeat(175)
-                )
-            } else {
-                format!(
-                    r#"simulate_transaction_envelope failed: "ErrorObject {{ code: ServerError(-32004), message: \"{}"..."#,
-                    "q".repeat(148)
-                )
-            };
-            assert_eq!(reason, &expected);
-            assert_eq!(requests.get(), if refused { 1 } else { 4 });
+            assert_eq!(result.map_err(|e| e.to_string()), expected);
+            assert_eq!(requests.get(), sent);
         }
     }
 

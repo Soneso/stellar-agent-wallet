@@ -8,9 +8,9 @@ use rmcp::{
 };
 use serde_json::json;
 use stellar_agent_core::{
-    approval::{store::PendingApprovalStore, user_id::process_uid_for_attestation},
+    approval::user_id::process_uid_for_attestation,
     policy::{Decision, v1::ValueClass},
-    profile::caip2::TESTNET_PASSPHRASE,
+    profile::caip2::{Caip2, TESTNET_PASSPHRASE},
 };
 use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_mpp::{
@@ -19,9 +19,10 @@ use stellar_agent_mpp::{
     authorization_status, mpp_value_effects, parse_receipt, persist_prepared_authorization,
     prepare_sponsored, reconcile_transaction, select_and_validate,
     service::{
-        CommitError, commit_with_audit, unix_secs_to_ms, write_receipt_row, write_settlement_row,
+        ApprovalStoreOpener, COMMIT_TOOL, CommitError, PREPARE_TOOL, commit_with_audit,
+        open_and_verify_approval, open_mpp_approval_store, unix_secs_to_ms, write_receipt_row,
+        write_settlement_row,
     },
-    verify_pending_approval,
 };
 use stellar_agent_network::keyring::lazy_signer_from_keyring;
 use stellar_agent_nonce::Nonce;
@@ -31,7 +32,7 @@ use crate::{
     tools::common::{
         DEFAULT_NONCE_TTL_MS, DispatchOutcome, business_error_result,
         commit_envelope_and_verify_nonce, ledger_err_result, load_attestation_key, mint_nonce,
-        policy_denial_error_result,
+        policy_denial_error_result, verify_nonce_hmac,
     },
 };
 
@@ -134,9 +135,9 @@ impl WalletServer {
             .map_err(|_| rmcp::ErrorData::invalid_params("invalid MPP arguments", None))?;
         let gate = match self
             .dispatch_gate_with_value(
-                "stellar_mpp_charge_prepare",
+                PREPARE_TOOL,
                 &args_value,
-                "stellar:testnet",
+                Caip2::Testnet.caip2_str(),
                 ValueClass::Value(effects.clone()),
                 None,
                 None,
@@ -161,9 +162,9 @@ impl WalletServer {
         };
         let commit = match self
             .evaluate_policy_in_snapshot(
-                "stellar_mpp_charge_commit",
+                COMMIT_TOOL,
                 &json!({"authorization_id": record.authorization_id()}),
-                "stellar:testnet",
+                Caip2::Testnet.caip2_str(),
                 Some(ValueClass::Value(effects)),
                 None,
                 None,
@@ -197,17 +198,9 @@ impl WalletServer {
             Err(error) => return Ok(mpp_error_result(&error)),
         };
         let mut approvals = if disposition == ApprovalDisposition::RequireApproval {
-            let path = match self.resolve_approval_dir() {
-                Ok(dir) => dir.join(format!("{}.toml", args.profile)),
-                Err(_) => return Ok(mpp_state_error()),
-            };
-            match PendingApprovalStore::open(path) {
+            match open_mpp_approval_store(self.resolve_approval_dir(), &args.profile) {
                 Ok(store) => Some(store),
-                Err(error) => {
-                    let refusal =
-                        MppError::approval_store_refusal(&error, MppError::state_unavailable());
-                    return Ok(mpp_error_result(&refusal));
-                }
+                Err(error) => return Ok(mpp_error_result(&error)),
             }
         } else {
             None
@@ -229,6 +222,9 @@ impl WalletServer {
             Ok(preview) => preview,
             Err(error) => return Ok(mpp_error_result(&error)),
         };
+        // The key store call of the nonce can wait for a person, and `approve`
+        // needs the store meanwhile.
+        drop(approvals);
         let nonce_expiry = match (
             now_ms.checked_add(DEFAULT_NONCE_TTL_MS),
             unix_secs_to_ms(preview.expires_at_unix),
@@ -242,8 +238,8 @@ impl WalletServer {
             preview.authorization_id.as_bytes(),
             now_ms,
             nonce_expiry,
-            "stellar_mpp_charge_commit",
-            "stellar:testnet",
+            COMMIT_TOOL,
+            Caip2::Testnet.caip2_str(),
         )
         .await?
         {
@@ -296,16 +292,17 @@ impl WalletServer {
             Err(error) => return Ok(ledger_err_result(&error)),
         };
         let now_unix = (now_ms / 1_000).cast_signed();
-        if let Err(error) = commit_envelope_and_verify_nonce(
+        // Only a holder of a valid nonce learns the state of a charge. The nonce
+        // is recorded directly before the claim, so a commit refused before
+        // then can be repeated with it, for example after the approval.
+        if let Err(error) = verify_nonce_hmac(
             &self.nonce_mint,
-            &self.replay_window,
             &nonce,
-            &args.authorization_id,
+            args.authorization_id.as_bytes(),
             args.expires_at_unix_ms,
-            "stellar:testnet",
-            "stellar_mpp_charge_commit",
+            Caip2::Testnet.caip2_str(),
+            COMMIT_TOOL,
             now_ms,
-            None,
         )
         .await
         {
@@ -339,9 +336,9 @@ impl WalletServer {
         let gate_args = json!({"authorization_id": args.authorization_id});
         let disposition = match self
             .dispatch_gate_with_value(
-                "stellar_mpp_charge_commit",
+                COMMIT_TOOL,
                 &gate_args,
-                "stellar:testnet",
+                Caip2::Testnet.caip2_str(),
                 ValueClass::Value(effects.clone()),
                 None,
                 None,
@@ -356,29 +353,19 @@ impl WalletServer {
         {
             return Ok(mpp_approval_error());
         }
-        let mut approval_store = None;
+        let open_store = || open_mpp_approval_store(self.resolve_approval_dir(), &profile_name);
+        let mut open_approvals: Option<&ApprovalStoreOpener<'_>> = None;
         let mut approval_key = None;
         if record.approval_nonce().is_some() {
-            let path = match self.resolve_approval_dir() {
-                Ok(dir) => dir.join(format!("{profile_name}.toml")),
-                Err(_) => return Ok(mpp_state_error()),
-            };
-            approval_store = match PendingApprovalStore::open(path) {
-                Ok(store) => Some(store),
-                Err(error) => {
-                    let refusal =
-                        MppError::approval_store_refusal(&error, MppError::approval_invalid());
-                    return Ok(mpp_error_result(&refusal));
-                }
-            };
+            open_approvals = Some(&open_store);
             approval_key = match load_attestation_key(&self.profile) {
                 Ok(key) => Some(key),
                 Err(_) => return Ok(mpp_approval_error()),
             };
         }
-        if let Err(error) = verify_pending_approval(
+        if let Err(error) = open_and_verify_approval(
             &state,
-            approval_store.as_ref(),
+            open_approvals,
             approval_key.as_deref(),
             &binding,
             &args.authorization_id,
@@ -391,7 +378,8 @@ impl WalletServer {
         // `stellar-agent approve` queued for this charge is in the log before
         // the signing key loads, unless the drain defers the batch. Fail
         // closed: a refused drain stops the signing. It follows the profile,
-        // nonce, dispatch, and approval checks, so their codes keep precedence.
+        // nonce signature, dispatch, and approval checks, so their codes keep
+        // precedence. The nonce is recorded later.
         if let Err(error) = crate::tools::value_audit::require_value_audit_writer(
             &self.profile,
             &profile_name,
@@ -419,17 +407,47 @@ impl WalletServer {
             Ok(rpc) => rpc,
             Err(error) => return Ok(mpp_error_result(&error)),
         };
-        let descriptor = match self.policy_descriptor("stellar_mpp_charge_commit") {
+        let descriptor = match self.policy_descriptor(COMMIT_TOOL) {
             Some(descriptor) => descriptor,
             None => return Ok(mpp_state_error()),
         };
+        // The steps above can wait. A nonce that expired meanwhile refuses on this
+        // reading, before the call reads its key.
+        let nonce_check_ms = match stellar_agent_network::clock::now_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(ledger_err_result(&error)),
+        };
+        // Records the nonce before anything is claimed or signed, so one nonce
+        // reaches the signing call once, also with two commits at once.
+        //
+        // The commit counts from the clock reading that recorded the nonce. The
+        // policy gate waits for the network, and a key store call, also the one
+        // of this nonce check, can wait for a person. With a time from before
+        // them, an expired approval could pass and the signature could outlive
+        // the challenge.
+        let commit_ms = match commit_envelope_and_verify_nonce(
+            &self.nonce_mint,
+            &self.replay_window,
+            &nonce,
+            &args.authorization_id,
+            args.expires_at_unix_ms,
+            Caip2::Testnet.caip2_str(),
+            COMMIT_TOOL,
+            nonce_check_ms,
+            None,
+        )
+        .await
+        {
+            Ok(recorded_ms) => recorded_ms,
+            Err(error) => return error.into_result(),
+        };
         match commit_with_audit(
             &state,
-            approval_store.as_ref(),
+            open_approvals,
             approval_key.as_deref(),
             &binding,
             &args.authorization_id,
-            now_unix,
+            (commit_ms / 1_000).cast_signed(),
             self.context.network_passphrase(),
             &signer,
             &rpc,

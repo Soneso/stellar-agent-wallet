@@ -92,8 +92,9 @@ migrate`, `profile halt`, `profile resume`, the `profile rotate-*` commands,
 `profile reset-window-state`, and `profile reset-mpp-state` require an explicit
 positional `<NAME>` or `--profile <NAME>`. `profile policy-check`,
 `profile apply-fragment`, `profile bind-signer`, `profile policy add-counterparty`,
-and `profile enable-mainnet` require an explicit `--profile <NAME>`. `fees stats` loads a profile only with `--profile`, and
-otherwise queries `--rpc-url` or the testnet RPC endpoint. When no name
+and `profile enable-mainnet` require an explicit `--profile <NAME>`. `fees stats` loads a profile only when
+`--profile` or `STELLAR_AGENT_PROFILE` names one, and otherwise queries
+`--rpc-url` or the testnet RPC endpoint. When no name
 was given and no `default.toml` exists yet, both fall back to an in-memory
 testnet configuration: the MCP server so it can still serve read-only
 requests, the CLI so `pay`, `claim`, and `accounts create` work before any
@@ -393,7 +394,7 @@ addresses (`C...`).
 Native aliases, including `native` and `xlm` in any case, are refused.
 CLI `pay`, `claim`, and `accounts create` report the refusal as `profile.load_failed`, and `profile show` as `validation.config_invalid`.
 Use `cross_check_threshold_stroops` for native XLM and its SAC.
-A classic key also covers its Stellar Asset Contract on the profile's network.
+A classic key also covers its Stellar Asset Contract on the profile's network, and a contract key also covers the classic asset.
 Naming both identities for one asset refuses the load.
 Values are non-negative integers or ASCII digit strings within the `i128` range.
 The string form supports values above TOML's integer range.
@@ -595,7 +596,7 @@ A client reads the key from the keyring when it is built for the role's URL from
 A URL that differs by any byte, such as a CLI flag or the `stellar_fee_stats` `rpc_url` input, gets no credential, and no keyring entry is opened.
 A standard testnet environment overlay of the role's URL keeps the credential, because the loader checked the record against the merged URL.
 
-These commands send the primary credential: `pay`, `claim`, `accounts create --sponsor`, `trustline`, `pool init`, `pool list`, `tx status`, `tx receipt clear`, and `fees stats --profile`.
+These commands send the primary credential: `pay`, `claim`, `accounts create --sponsor`, `trustline`, `pool init`, `pool list`, `tx status`, `tx receipt clear`, and `fees stats` when `--profile` or `STELLAR_AGENT_PROFILE` names a profile.
 The MCP classic tools send it too: `stellar_pay`, `stellar_create_account`, `stellar_trustline`, `stellar_claim` and their commits, `stellar_balances`, `stellar_transaction_status`, `stellar_fee_stats`, and the x402 tools.
 The cross-check witness sends the oracle credential.
 `balances` takes `--rpc-url` without a profile and sends none.

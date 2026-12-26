@@ -591,7 +591,10 @@ Exits `1` on refusal:
 - `sign_policy.policy_body_invalid`: the engine would refuse the policy body,
   for example an unsupported `version`, a `scope` for another profile, an
   unknown criterion kind or decision, or a `ttl_secs` out of range. The message
-  carries the engine's detail.
+  carries the engine's detail. The code also covers a policy with
+  `sep10_session_active` or `sep45_session_active`, which no call can meet.
+  Remove the criterion the message names, then sign again. A policy that is
+  already signed with one still loads.
 - A keyring error: the platform keyring is unavailable.
 
 The signature covers each rule's `reason`, `ttl_secs`, and
@@ -702,6 +705,8 @@ A present `[protections]` or `[mainnet]` table receives bootstrap validation: or
 Stdout carries one JSON envelope. Valid input exits 0 and returns `valid: true`, `signed_origin`, and `contract_transfer_fee_cap`.
 With `--origin`, valid input declaring an origin exits 3, signed or unsigned.
 Invalid input exits 65 with its policy code. Profile access and input errors exit 1.
+Without `--origin`, input with `sep10_session_active` or `sep45_session_active` exits 65: the wallet keeps no login session. Remove the criterion the message names.
+`--origin` only reports where approvals happen and accepts both criteria, because a policy that is already signed with one still loads.
 A version 2 body may omit `sequence`. The check then validates the body with `sequence = 1`.
 A `[protections]` or `[mainnet]` table on a standard testnet profile exits 65 with `policy.protections_table_on_standard`.
 
@@ -1025,6 +1030,7 @@ Exits `1` on refusal:
 - `network.protected_keyring_backend_unsupported`: `STELLAR_AGENT_KEYRING_BACKEND` is set to any value.
 - `profile.enable_protections_precondition`: a precondition or effect failed. The message names the failed check with its accepted form or cause, or carries the underlying error text.
 - `profile.enable_protections_nonce_exists`: rerun with `--rotate` to replace the nonce.
+- `sign_policy.policy_body_invalid`: the policy holds `sep10_session_active` or `sep45_session_active`, and nothing is written. Remove the criterion. Without a stored nonce, sign the policy, rerun, and sign the policy once more. With a stored nonce, rerun with `--rotate`, then sign the policy.
 - `policy.pin_absent`: the installation holds a nonce but no pin; see the recovery above.
 - `policy.pin_unusable`: the pin cannot be read or is malformed, and nothing is written. Rerun once the keyring is reachable if it was unavailable. No command repairs a malformed pin in this release, since a replacement could lower its recorded sequence; create a profile under a new name.
 - Strict audit errors retain their own codes.
@@ -1751,7 +1757,7 @@ State-changing. Opens the pending-approval store and collects expired pending, a
 - `--include-consumed`: also collects consumed payloads before expiry. Every consumed tombstone requires independent durable consumption evidence, even after expiry.
 
 `evicted_count` counts each removed entry once, so an expired consumed entry counts one.
-Submission receipts, protected spent markers and payment authorization state preserve replay protection independently of collected payloads. `gc` accepts a receipt marked submitted and approval-consumed, a protected nonce marker, authenticated durable Consumed state, or an MPP authorization that is Authorized, AuthorizedWithheld, ReceiptObserved or Settled. On standard testnet, it also accepts the protected time floor at or past the expiry of a consumed x402 payment, rule, payment or trustline approval. This shortcut requires authenticated absence of retained protected origin and no protected entry evidence. Consumed tombstones without such evidence remain, even after expiry. Expired pending, attested and rejected payloads are collected without evidence.
+Submission receipts, protected spent markers and payment authorization state preserve replay protection independently of collected payloads. `gc` accepts a receipt marked submitted and approval-consumed, a protected nonce marker, authenticated durable Consumed state, or an MPP authorization that is Authorized, ReceiptObserved or in a terminal state (Settled, Failed, Refused, ExpiredUnresolved, AuthorizedWithheld or Indeterminate). On standard testnet, it also accepts the protected time floor at or past the expiry of a consumed x402 payment, rule, payment or trustline approval. This shortcut requires authenticated absence of retained protected origin and no protected entry evidence. Consumed tombstones without such evidence remain, even after expiry. Expired pending, attested and rejected payloads are collected without evidence.
 
 When the `gc` subcommand is present, any `--id` is ignored. Evicting zero entries is a success.
 The report names `profile` only when the name resolves to a saved profile.
@@ -1813,6 +1819,12 @@ It is not a chain transaction hash. Protected payments hash the final envelope's
 Standard testnet hashes the signed authorization entries' XDR vector. JSON reports it redacted in `summary.tx_hash_redacted`.
 Its table row reads
 `spent (X402Payment), payment digest <redacted digest>, outcome <outcome>`.
+
+For a consumed MPP approval, `tx_hash` holds the charge digest: the SHA-256 that the approval's attestation covers.
+It is not a transaction hash either. The commit writes it before it signs, so the outcome is `unknown`.
+Whether the charge is paid is in `mpp authorization status`.
+Its table row reads
+`spent (MppChargeSimulated), charge digest <redacted digest>, outcome unknown`.
 
 ### `approve serve`
 
@@ -1896,8 +1908,12 @@ shared logs.
   headless standard-testnet hosts). A protected local server refuses it with
   `approval.presence_browser_required`; use `--open-by-operator` there.
 - `--notify on|off`: best-effort OS notification on new entries (count only,
-  never amounts or addresses); `--bell` adds a terminal bell.
-- `--include-expired`: grey-list expired entries in the inbox.
+  never amounts or addresses).
+- `--bell`: ring the terminal bell when more approvals wait than before. The
+  local server prints `approvals pending: N` on stderr at that moment, with or
+  without the bell. No effect with `--remote`.
+- `--include-expired`: show expired approvals on the page too. The page hides
+  them otherwise. No effect with `--remote`.
 
 Run `serve` as the same OS user as the agent's MCP server: approvals are
 bound to the user that parked them, and a different user's consent is

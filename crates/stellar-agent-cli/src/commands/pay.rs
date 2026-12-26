@@ -85,6 +85,8 @@
 //! spends funds. An envelope the decoder cannot classify into a sized shape follows
 //! the opaque-signing posture (`policy.deny.unsizable_value_effect` under a
 //! matched value rule, unless the rule sets `allow_opaque_signing = true`).
+//! An asset code that the network refuses ends the command before the policy,
+//! with `validation.asset_invalid`.
 //! Every stage evaluates against the operator-signed `PolicyEngineV1` (V1
 //! profiles) or the permissive `NoopPolicyEngine` (`Noop` profiles), mirroring
 //! the `stellar_pay` / `stellar_pay_commit` MCP tools' dispatch gates. When NO
@@ -4966,6 +4968,70 @@ pub(crate) mod tests {
         assert!(
             crate::test_rpc::methods(&server).await.is_empty(),
             "an opaque envelope is signed without any request"
+        );
+    }
+
+    /// A supplied payment whose asset code the network refuses is never an
+    /// opaque envelope. It refuses as an invalid asset, before the gate and the
+    /// signer, under the no-op engine and under a policy that allows opaque
+    /// signing.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_supplied_payment_with_an_invalid_asset_code_refuses_before_the_gate() {
+        use stellar_xdr::{AlphaNum4, AlphaNum12, AssetCode4, AssetCode12};
+        const INVALID: &str = "validation.asset_invalid";
+        let _isolation = zero_config();
+        let signer = EnvSigner::new([0x66; 32], "PAY_INVALID_ASSET_CODE_SK");
+        let server = crate::test_rpc::ClassicRpc::testnet(&[&signer.g, DEST_G])
+            .serve()
+            .await;
+        let issuer = g_to_account_id(DEST_G);
+        for asset in [
+            Asset::CreditAlphanum4(AlphaNum4 {
+                asset_code: AssetCode4([0xff, 0, 0, 0]),
+                issuer: issuer.clone(),
+            }),
+            Asset::CreditAlphanum12(AlphaNum12 {
+                asset_code: AssetCode12(*b"USD\0\0\0\0\0\0\0\0\0"),
+                issuer,
+            }),
+        ] {
+            let envelope = build_envelope_b64(
+                &signer.g,
+                Operation {
+                    source_account: None,
+                    body: OperationBody::Payment(PaymentOp {
+                        destination: g_to_muxed(DEST_G),
+                        asset,
+                        amount: 1,
+                    }),
+                },
+            );
+            let mut sign = signed_payment_args(&signer, &server.uri());
+            sign.sign_only = Some(envelope.clone());
+            let mut submit = signed_payment_args(&signer, &server.uri());
+            submit.submit_only = Some(envelope);
+
+            assert_eq!(
+                opaque_staged_refusal(
+                    &sign.flags(),
+                    stellar_agent_network::payment::Request::Pay(&sign.payment())
+                )
+                .await,
+                (INVALID.to_owned(), 0, 0),
+                "no gate entry and no signer"
+            );
+            for args in [sign, submit] {
+                assert_eq!(
+                    run_with_dependencies(&args, absent_profile_file, || Ok(())).await,
+                    1
+                );
+                assert_eq!(crate::test_rpc::last_rendered()["error"]["code"], INVALID);
+            }
+        }
+        assert!(
+            crate::test_rpc::sent_envelopes(&server).await.is_empty(),
+            "nothing is sent"
         );
     }
 

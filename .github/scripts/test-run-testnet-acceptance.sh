@@ -28,6 +28,8 @@
 #     receives the directory, with HOME unchanged, and the remote crate
 #     builds with mainnet-write under MAINNET_WRITE=on; a failed setup
 #     returns 3 before cargo; any other suite prepares nothing.
+# (l) is_listed finds the first and the last entry of a list of several
+#     thousand, and neither a part of an entry nor an absent one.
 set -uo pipefail
 
 if (($# != 0)); then
@@ -2703,6 +2705,21 @@ else
 fi
 rm -f "$STUB/sleep" "$STUB/sleeps" "$STUB/summary"
 rm -f "$STUB/cargo" "$STUB/args" "$STUB/env" "$STUB/certutil" "$STUB/certutil-args" "$STUB/uname"
+
+# (l) A list long enough that a writer into an early-ending reader still writes.
+LONG_LIST=(first_suite)
+for ((i = 0; i < 5000; i++)); do
+  LONG_LIST+=("suite_${i}_testnet_acceptance")
+done
+for case in 0:first_suite 0:suite_4999_testnet_acceptance 1:suite_4999 1:absent_suite; do
+  rc=0
+  is_listed "${case#*:}" "${LONG_LIST[@]}" || rc=$?
+  if [ "$rc" -eq "${case%%:*}" ]; then
+    pass "(l) is_listed ${case#*:} returns $rc"
+  else
+    fail "(l) is_listed ${case#*:}: exit $rc, expected ${case%%:*}"
+  fi
+done
 
 if [ "$test_failures" -gt 0 ]; then
   echo "$test_failures testnet acceptance driver check(s) failed" >&2

@@ -36,11 +36,7 @@ use crate::retry::{
 use crate::submit::{MAINNET_PASSPHRASE, RECHECK_INTERVAL, sleep_before_next_poll};
 use crate::transaction_record::TransactionRecord;
 use stellar_agent_core::profile::ProtectionRequirements;
-
-/// The XDR depth limit `stellar-rpc-client` encodes a `sendTransaction`
-/// envelope and decodes a refused send's result under; the wallet's own send
-/// request and its status read use the same one.
-const SEND_XDR_DEPTH_LIMIT: u32 = 500;
+use stellar_agent_xdr_limits::{XDR_DECODE_MAX_DEPTH, untrusted_decode_limits};
 
 /// The text that replaces a credential in an error or log text.
 const REDACTED_CREDENTIAL: &str = "[redacted]";
@@ -519,9 +515,10 @@ impl StellarRpcClient {
     /// The retries follow the classification of
     /// [`Self::endpoint_identity`]: a transport failure or a JSON-RPC error
     /// object is retried with bounded exponential backoff under `deadline`,
-    /// the caller's own deadline. An answer whose body does not deserialize,
+    /// the caller's own deadline. An answer whose JSON does not deserialize,
     /// for example one without `ledgerRetentionWindow`, is not retried, and
-    /// neither is an HTTP 401 or 403 answer. The answer is returned as
+    /// neither is an HTTP 401 or 403 answer. A body that starts with neither
+    /// `{` nor `[` counts as a transport failure and is retried. The answer is returned as
     /// received; judging its `status` is the caller's part.
     ///
     /// # Errors
@@ -916,9 +913,9 @@ impl StellarRpcClient {
     /// status included.
     ///
     /// The request is the one `stellar_rpc_client::Client::send_transaction`
-    /// builds: the envelope as base64 XDR at the client's depth limit, under
-    /// the `transaction` parameter. A request that produced no answer is
-    /// reported the way that method reports it,
+    /// builds: the envelope as base64 XDR under the `transaction` parameter. The
+    /// client's depth limit equals [`XDR_DECODE_MAX_DEPTH`]. A request that
+    /// produced no answer is reported the way that method reports it,
     /// `TransactionSubmissionFailed` prefixed with `No status yet:`, so the
     /// submit layer's classification of a failure without an answer holds
     /// for both. The caller reads the status.
@@ -935,7 +932,7 @@ impl StellarRpcClient {
             "transaction",
             stellar_xdr::WriteXdr::to_xdr_base64(
                 envelope,
-                stellar_xdr::Limits::depth(SEND_XDR_DEPTH_LIMIT),
+                stellar_xdr::Limits::depth(XDR_DECODE_MAX_DEPTH),
             )?,
         )?;
         #[cfg(feature = "test-hooks")]
@@ -964,10 +961,11 @@ impl StellarRpcClient {
     /// are retried with bounded exponential backoff under `deadline`, the
     /// caller's own deadline, using the classification of `sendTransaction`
     /// (`is_retryable_send_error`)
-    /// with two exceptions: an answer whose body does not deserialize, for
+    /// with two exceptions: an answer whose JSON does not deserialize, for
     /// example one without `protocolVersion`, is not retried, and neither is
-    /// an HTTP 401 or 403 answer, which no retry changes. A passphrase
-    /// mismatch is not retried either.
+    /// an HTTP 401 or 403 answer, which no retry changes. A body that starts
+    /// with neither `{` nor `[` counts as a transport failure and is retried.
+    /// A passphrase mismatch is not retried either.
     ///
     /// The checks run in this order: an endpoint reporting the mainnet
     /// passphrase is refused whatever `expected_passphrase` is, then a
@@ -1220,7 +1218,7 @@ pub(crate) fn accepted_hash(
                 <stellar_xdr::TransactionResult as stellar_xdr::ReadXdr>::read_xdr_base64(
                     &mut stellar_xdr::Limited::new(
                         xdr.as_bytes(),
-                        stellar_xdr::Limits::depth(SEND_XDR_DEPTH_LIMIT),
+                        untrusted_decode_limits(xdr.len()),
                     ),
                 )
                 .map_err(|_| stellar_rpc_client::Error::InvalidResponse)
@@ -1633,6 +1631,29 @@ mod tests {
     )]
 
     use super::*;
+
+    /// A refused send whose result declares more operation results than the
+    /// text holds is an invalid answer.
+    #[test]
+    fn a_send_result_with_a_false_length_is_an_invalid_response() {
+        use base64::Engine as _;
+        // The fee, the code `txFAILED` and the operation result count.
+        let mut result = 100_i64.to_be_bytes().to_vec();
+        result.extend((-1_i32).to_be_bytes());
+        result.extend(u32::MAX.to_be_bytes());
+        let answer = stellar_rpc_client::SendTransactionResponse {
+            hash: String::new(),
+            status: "ERROR".to_owned(),
+            error_result_xdr: Some(base64::engine::general_purpose::STANDARD.encode(result)),
+            latest_ledger: 1000,
+            latest_ledger_close_time: 1_699_999_999,
+        };
+        assert!(matches!(
+            accepted_hash(answer),
+            Err(stellar_rpc_client::Error::InvalidResponse)
+        ));
+    }
+
     #[test]
     fn protected_identity_verdict_binds_chain_protocol_and_digest() {
         use stellar_agent_core::protected::fact::{FACT_LABEL_ENDPOINT, FactDigest};

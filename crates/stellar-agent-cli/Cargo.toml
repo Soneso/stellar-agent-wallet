@@ -143,8 +143,9 @@ reqwest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 # parse_capability_value_pub + CapabilitySet in tests.
 stellar-agent-toolsets = { path = "../stellar-agent-toolsets", features = ["test-helpers"] }
-# build_attestation_preimage in the install tests.
-stellar-agent-toolsets-install = { path = "../stellar-agent-toolsets-install" }
+# build_attestation_preimage in the install tests; test-helpers adds
+# write_toolset_for_test for the uninstall tests.
+stellar-agent-toolsets-install = { path = "../stellar-agent-toolsets-install", features = ["test-helpers"] }
 # test-helpers enables the STELLAR_AGENT_HOME override on default_passkeys_dir()
 # in test builds.
 stellar-agent-core = { path = "../stellar-agent-core", features = ["test-helpers"] }

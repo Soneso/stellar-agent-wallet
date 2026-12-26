@@ -27,7 +27,8 @@
 //! `NOT_FOUND` so confirmation polling continues at `POLL_INTERVAL`.
 //! [`retry_preflight_busy`] retries simulation queue refusals.
 //! `is_retryable_identity_error` follows send classification but excludes
-//! JSON deserialization failures and HTTP 401 or 403 answers.
+//! JSON deserialization failures and HTTP 401 or 403 answers. A body that is
+//! not JSON at all is a transport error and is retried.
 //!
 //! ## Jitter source
 //!
@@ -323,12 +324,17 @@ pub(crate) fn is_retryable_send_error(e: &stellar_rpc_client::Error) -> bool {
 /// Returns `true` if a `getNetwork` error met by the endpoint identity check
 /// is worth retrying.
 ///
-/// The classification is [`is_retryable_send_error`] with one exception: an
-/// answer whose body does not deserialize, which arrives as
+/// The classification is [`is_retryable_send_error`] with two exceptions. An
+/// answer whose JSON does not deserialize, which arrives as
 /// `JsonRpc(ClientError::ParseError(_))`, is not retried. An answer without
 /// `protocolVersion`, or with a value of the wrong type, is one. The endpoint
 /// did answer, and a further attempt would only spend the caller's deadline
 /// on the same answer.
+///
+/// A body that starts with neither `{` nor `[`, such as HTML or an empty one,
+/// never reaches the JSON decoder: `jsonrpsee` reports it as a transport
+/// error, so it is retried. The requests classified here are reads, so a
+/// repeat has no effect on the ledger.
 ///
 /// An HTTP 401 or 403 answer is not retried either: the endpoint refused the
 /// request's credential, and the same request gets the same answer.
@@ -1611,8 +1617,8 @@ mod tests {
 
     // ─── is_retryable_identity_error ─────────────────────────────────────────
 
-    /// A `getNetwork` body that does not deserialize is not retried; every
-    /// other error is classified as the send path classifies it.
+    /// A `getNetwork` answer whose JSON does not deserialize is not retried;
+    /// every other error is classified as the send path classifies it.
     #[test]
     fn identity_parse_error_is_not_retryable_and_the_rest_follow_the_send_classifier() {
         let parse = serde_json::from_str::<u32>("\"protocolVersion\"").unwrap_err();

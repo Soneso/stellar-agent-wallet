@@ -351,6 +351,9 @@ mod tests {
     use std::time::Duration;
     use stellar_agent_core::{asset_id::CanonicalAsset, profile::caip2::TESTNET_PASSPHRASE};
     use stellar_agent_test_support::EchoIdResponder;
+    use stellar_agent_test_support::timing::{
+        AnswerHolds, ClockHold, HeldStep, drive_held_answers,
+    };
     use stellar_xdr::*;
     use wiremock::matchers::{body_partial_json, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -462,10 +465,7 @@ mod tests {
             CrossCheckValue::Unvalued,
             inputs,
             "test_witness",
-            WitnessTiming {
-                attempt_budget: Duration::from_millis(300),
-                retry_backoff: Duration::from_millis(1),
-            },
+            timing_without_backoff(),
         )
         .await
     }
@@ -1353,10 +1353,7 @@ mod tests {
             CrossCheckValue::Unvalued,
             pay(),
             "test_witness",
-            WitnessTiming {
-                attempt_budget: Duration::from_millis(300),
-                retry_backoff: Duration::from_millis(1),
-            },
+            timing_without_backoff(),
         )
         .await
     }
@@ -1464,25 +1461,39 @@ mod tests {
         );
     }
 
-    async fn deadline_case(identity_delay: Duration, read_delay: Duration) {
+    /// Runs one witness whose oracle holds the identity answer for
+    /// `identity_time` and the ledger answer for `read_time` of the moved clock.
+    /// The ledger answer arrives after the attempt has ended.
+    async fn deadline_case(identity_time: Duration, read_time: Duration) {
+        let _hold = ClockHold::new();
+        let holds = AnswerHolds::default();
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(body_partial_json(json!({"method": "getNetwork"})))
-            .respond_with(move |request: &wiremock::Request| {
-                wiremock::Respond::respond(&EchoIdResponder::new(network()), request)
-                    .set_delay(identity_delay)
-            })
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(body_partial_json(json!({"method": "getLedgerEntries"})))
-            .respond_with(move |request: &wiremock::Request| {
-                wiremock::Respond::respond(&EchoIdResponder::new(pay_answer()), request)
-                    .set_delay(read_delay)
-            })
-            .mount(&server)
-            .await;
-        let error = run(&server, pay()).await.unwrap_err();
+        for (rpc_method, body) in [
+            ("getNetwork", network()),
+            ("getLedgerEntries", pay_answer()),
+        ] {
+            let holds = holds.clone();
+            let answer = EchoIdResponder::new(body);
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": rpc_method})))
+                .respond_with(move |request: &wiremock::Request| {
+                    holds.hold(rpc_method);
+                    wiremock::Respond::respond(&answer, request)
+                })
+                .mount(&server)
+                .await;
+        }
+        let error = drive_held_answers(
+            "classic witness",
+            &holds,
+            &[
+                HeldStep::new("getNetwork", identity_time),
+                HeldStep::new("getLedgerEntries", read_time),
+            ],
+            run(&server, pay()),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(
                 error,
@@ -1495,22 +1506,26 @@ mod tests {
         assert_eq!(methods(&server).await, ["getNetwork", "getLedgerEntries"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_deadline_is_witness_unavailable() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        deadline_case(Duration::ZERO, Duration::from_millis(600)).await;
+        deadline_case(Duration::ZERO, WITNESS_ATTEMPT_BUDGET * 2).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn classic_identity_and_reads_share_attempt_deadline() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        deadline_case(Duration::from_millis(200), Duration::from_millis(200)).await;
+        // Each answer alone fits the budget; both together exceed it.
+        let share = WITNESS_ATTEMPT_BUDGET * 2 / 3;
+        deadline_case(share, share).await;
     }
 
     #[tokio::test]

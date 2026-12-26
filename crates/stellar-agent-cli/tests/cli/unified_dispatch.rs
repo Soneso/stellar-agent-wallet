@@ -513,6 +513,7 @@ fn unavailable_backend_preserves_noop_read_only_startup() {
             stderr.contains("platform keyring store unavailable"),
             "{stderr}"
         );
+        assert!(stderr.contains("commit nonce"), "{stderr}");
         assert_ne!(responses[2]["result"]["isError"], true);
         assert!(responses[2].get("error").is_none());
         let trace = std::fs::read_to_string(binary.home.path().join("trace")).unwrap();
@@ -587,6 +588,25 @@ fn init_once_per_route() {
             "{trace}"
         );
     }
+}
+
+/// The server role starts only through the guard that refuses a process that
+/// stays dumpable. A failing system call cannot be provoked in the binary.
+#[test]
+fn the_server_role_starts_behind_the_hardening_guard() {
+    stellar_agent_test_support::source_order::assert_calls_in_order(
+        "main.rs",
+        include_str!("../../src/main.rs"),
+        "fn main()",
+        &[
+            "role::Role::Server {",
+            "guarded_start(",
+            "stellar_agent_mcp::entry::harden_process,",
+            "process_hardening::report_server_refusal(&mut std::io::stderr(), errno)",
+            "run_server_process(",
+            "role::Role::Tool =>",
+        ],
+    );
 }
 
 #[test]

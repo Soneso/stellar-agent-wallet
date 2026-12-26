@@ -403,7 +403,6 @@ fn from_flag_is_confined_to_explicit_argument_boundaries() {
         ("commands/profile/reset_mpp_state.rs", "run"),
         ("commands/profile/halt.rs", "run_halt"),
         ("commands/profile/halt.rs", "run_resume"),
-        ("commands/fees/stats.rs", "resolve_rpc_url"),
         ("commands/mpp.rs", "prune"),
         ("commands/audit/mod.rs", "load_profile"),
         ("commands/audit/bind_carriers.rs", "run"),

@@ -47,6 +47,17 @@
 
 use thiserror::Error;
 
+use crate::asset_id::{CLASSIC_ASSET_CODE_SHORT_MAX_LEN, MAX_CLASSIC_ASSET_CODE_LEN};
+
+/// The tool that commits a payment.
+const PAY_COMMIT_TOOL: &str = "stellar_pay_commit";
+/// The tool that commits an account creation.
+const CREATE_ACCOUNT_COMMIT_TOOL: &str = "stellar_create_account_commit";
+/// The tool that commits a trustline change.
+const TRUSTLINE_COMMIT_TOOL: &str = "stellar_trustline_commit";
+/// The tool that commits a claim of a claimable balance.
+const CLAIM_COMMIT_TOOL: &str = "stellar_claim_commit";
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Error type
 // ─────────────────────────────────────────────────────────────────────────────
@@ -104,7 +115,7 @@ pub enum EnvelopeDecodeError {
     /// decoded op is a `CreateAccount`.
     #[error("operation kind mismatch: tool {tool} expects {expected}, found {found}")]
     OperationKindMismatch {
-        /// The tool name passed to `decode_authoritative_args`.
+        /// The commit tool whose operation the decoder expects.
         tool: &'static str,
         /// The expected operation kind(s) for the tool.
         expected: &'static str,
@@ -132,11 +143,15 @@ pub enum EnvelopeDecodeError {
         detail: String,
     },
 
-    /// An asset code is not 1 to 12 ASCII letters and digits followed only
-    /// by NUL padding.
+    /// An asset code is not ASCII letters and digits followed only by NUL
+    /// padding, or its length does not belong to its width: 1 to 4 characters
+    /// in the 4-byte form, 5 to 12 in the 12-byte form.
     ///
-    /// Returned by [`classic_summary`]; the code bytes are not echoed.
-    #[error("asset code is not 1 to 12 ASCII letters and digits")]
+    /// The code bytes are not echoed.
+    #[error(
+        "asset code is not 1 to 4 ASCII letters and digits in the 4-byte form, \
+         or 5 to 12 in the 12-byte form"
+    )]
     AssetCodeInvalid,
 }
 
@@ -207,48 +222,6 @@ fn account_id_to_strkey(account_id: &stellar_xdr::AccountId) -> String {
             // Same `heapless::String` → `std::string::String` conversion as
             // in `muxed_account_to_strkey`.
             format!("{}", stellar_strkey::ed25519::PublicKey(uint256.0))
-        }
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// XDR asset → "CODE:Gissuer" / "XLM" string
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Extracts a lenient UTF-8 asset code from a fixed-width XDR code field,
-/// falling back to `""` on invalid UTF-8 and trimming trailing NUL bytes.
-fn lenient_asset_code(bytes: &[u8]) -> String {
-    std::str::from_utf8(bytes)
-        .unwrap_or("")
-        .trim_end_matches('\0')
-        .to_owned()
-}
-
-/// Converts a `stellar_xdr::Asset` to the string form used in the
-/// policy-engine args JSON.
-///
-/// - `Asset::Native` → `"XLM"`.
-/// - `Asset::CreditAlphanum4` → `"CODE:Gissuer"`.
-/// - `Asset::CreditAlphanum12` → `"CODE:Gissuer"`.
-///
-/// The asset code is trimmed of trailing null bytes (XDR pads fixed-length
-/// code fields to 4 or 12 bytes with `\0`).
-fn xdr_asset_to_string(asset: &stellar_xdr::Asset) -> String {
-    match asset {
-        stellar_xdr::Asset::Native => "XLM".to_owned(),
-        stellar_xdr::Asset::CreditAlphanum4(a) => {
-            format!(
-                "{}:{}",
-                lenient_asset_code(&a.asset_code.0),
-                account_id_to_strkey(&a.issuer)
-            )
-        }
-        stellar_xdr::Asset::CreditAlphanum12(a) => {
-            format!(
-                "{}:{}",
-                lenient_asset_code(&a.asset_code.0),
-                account_id_to_strkey(&a.issuer)
-            )
         }
     }
 }
@@ -370,17 +343,32 @@ pub const TRANSACTION_ENVELOPE_XDR_FORM: &str = "must be base64-encoded Transact
 pub const MAX_ENVELOPE_BASE64_LEN: usize = 2 * 1024 * 1024;
 pub(crate) const ENVELOPE_INPUT_TOO_LONG: &str = "the envelope exceeds the input length limit";
 
-#[derive(Debug)]
-pub(crate) enum EnvelopeReadError {
+/// Why [`read_envelope`] refuses an envelope text.
+///
+/// The message never quotes the envelope.
+#[derive(Debug, Error)]
+pub enum EnvelopeReadError {
+    /// The text is longer than [`MAX_ENVELOPE_BASE64_LEN`].
+    #[error("{}", ENVELOPE_INPUT_TOO_LONG)]
     InputTooLong,
+    /// The text is not base64 XDR of an envelope, or exceeds the limits of the
+    /// decoder.
+    #[error("{}", describe_xdr_decode_error(.0))]
     Xdr(stellar_xdr::Error),
 }
 
-/// Reads an envelope within fixed input and protocol collection bounds.
+/// Reads an envelope of any origin within fixed input and protocol collection
+/// bounds.
 ///
+/// [`untrusted_decode_limits`](stellar_agent_xdr_limits::untrusted_decode_limits)
+/// bounds the nesting and the declared lengths.
 /// `stellar-xdr` limits `Transaction.operations` to 100 and `CreateClaimableBalanceOp.claimants` to 10.
 /// Its `VecM::read_xdr` checks each bound before reading the collection's elements.
-pub(crate) fn read_envelope(
+///
+/// # Errors
+///
+/// [`EnvelopeReadError`] for a text that is too long or does not decode.
+pub fn read_envelope(
     envelope_xdr_b64: &str,
 ) -> Result<stellar_xdr::TransactionEnvelope, EnvelopeReadError> {
     use stellar_xdr::ReadXdr;
@@ -423,10 +411,7 @@ fn decode_single_operation(
 ) -> Result<(stellar_xdr::Transaction, stellar_xdr::Operation, String), EnvelopeDecodeError> {
     use stellar_xdr::TransactionEnvelope;
     let envelope = read_envelope(envelope_xdr_b64).map_err(|e| EnvelopeDecodeError::XdrDecode {
-        detail: match e {
-            EnvelopeReadError::InputTooLong => ENVELOPE_INPUT_TOO_LONG.to_owned(),
-            EnvelopeReadError::Xdr(error) => describe_xdr_decode_error(&error),
-        },
+        detail: e.to_string(),
     })?;
 
     // Extract the TransactionV1 body.
@@ -557,7 +542,10 @@ fn decode_single_operation(
 ///   non-UTF-8 text memo.
 /// - [`EnvelopeDecodeError::NotTransactionV1`]: envelope is not a `Tx` v1 envelope.
 /// - [`EnvelopeDecodeError::UnexpectedOperationCount`]: transaction has ≠ 1 operations.
-/// - [`EnvelopeDecodeError::OperationKindMismatch`]: op body does not match the tool.
+/// - [`EnvelopeDecodeError::OperationKindMismatch`]: op body does not match the
+///   tool, or a trustline is on XLM or on a pool share.
+/// - [`EnvelopeDecodeError::AssetCodeInvalid`]: an asset code that the network
+///   refuses.
 /// - Source, destination, and credit-asset issuer accounts encode infallibly
 ///   from XDR-decoded 32-byte keys.
 /// - Note: `Memo::Hash` and `Memo::Return` keep `memo = null` and additionally
@@ -581,10 +569,10 @@ pub fn decode_authoritative_args(
 ) -> Result<serde_json::Value, EnvelopeDecodeError> {
     // Validate tool name before touching the XDR (fail fast on bad tool).
     match tool {
-        "stellar_pay_commit"
-        | "stellar_create_account_commit"
-        | "stellar_trustline_commit"
-        | "stellar_claim_commit" => {}
+        PAY_COMMIT_TOOL
+        | CREATE_ACCOUNT_COMMIT_TOOL
+        | TRUSTLINE_COMMIT_TOOL
+        | CLAIM_COMMIT_TOOL => {}
         _ => {
             return Err(EnvelopeDecodeError::UnsupportedTool);
         }
@@ -595,12 +583,10 @@ pub fn decode_authoritative_args(
 
     // Dispatch by tool.
     let mut args = match tool {
-        "stellar_pay_commit" => decode_pay_args(tx.fee, tx.seq_num.0, op, &source_strkey, tool),
-        "stellar_create_account_commit" => {
-            decode_create_account_args(tx.fee, op, &source_strkey, tool)
-        }
-        "stellar_trustline_commit" => decode_change_trust_args(tx.fee, op, &source_strkey, tool),
-        "stellar_claim_commit" => decode_claim_args(tx.fee, op, &source_strkey, tool),
+        PAY_COMMIT_TOOL => decode_pay_args(tx.fee, tx.seq_num.0, op, &source_strkey),
+        CREATE_ACCOUNT_COMMIT_TOOL => decode_create_account_args(tx.fee, op, &source_strkey),
+        TRUSTLINE_COMMIT_TOOL => decode_change_trust_args(tx.fee, op, &source_strkey),
+        CLAIM_COMMIT_TOOL => decode_claim_args(tx.fee, op, &source_strkey),
         // The validation above is exhaustive; this arm is unreachable.
         _ => unreachable!("tool name validated in step 1"),
     }?;
@@ -665,13 +651,7 @@ impl From<&crate::sac_payment::VerifiedSacPayment> for DecodedPayEnvelope {
 
 fn decode_classic_pay(envelope_xdr_b64: &str) -> Result<DecodedPayEnvelope, EnvelopeDecodeError> {
     let (tx, op, source_strkey) = decode_single_operation(envelope_xdr_b64)?;
-    let mut decoded = decode_pay_fields(
-        tx.fee,
-        tx.seq_num.0,
-        &op,
-        source_strkey,
-        "stellar_pay_commit",
-    )?;
+    let mut decoded = decode_pay_fields(tx.fee, tx.seq_num.0, &op, source_strkey)?;
     ClassicMemo::try_from(&tx.memo)?.insert_policy_fields(&mut decoded.args);
     Ok(decoded)
 }
@@ -699,7 +679,7 @@ pub fn decode_claim_envelope(
     envelope_xdr_b64: &str,
 ) -> Result<DecodedClaimEnvelope, EnvelopeDecodeError> {
     let (tx, op, source_strkey) = decode_single_operation(envelope_xdr_b64)?;
-    let mut args = decode_claim_args(tx.fee, &op, &source_strkey, "stellar_claim_commit")?;
+    let mut args = decode_claim_args(tx.fee, &op, &source_strkey)?;
     ClassicMemo::try_from(&tx.memo)?.insert_policy_fields(&mut args);
     args["balance_id"] = args["balance_id_hex72"].clone();
     Ok(DecodedClaimEnvelope {
@@ -749,14 +729,12 @@ fn decode_pay_args(
     sequence_number: i64,
     op: &stellar_xdr::Operation,
     source_strkey: &str,
-    tool: &'static str,
 ) -> Result<serde_json::Value, EnvelopeDecodeError> {
     decode_pay_fields(
         total_fee_stroops,
         sequence_number,
         op,
         source_strkey.to_owned(),
-        tool,
     )
     .map(|decoded| decoded.args)
 }
@@ -766,7 +744,6 @@ fn decode_pay_fields(
     sequence_number: i64,
     op: &stellar_xdr::Operation,
     source_strkey: String,
-    tool: &'static str,
 ) -> Result<DecodedPayEnvelope, EnvelopeDecodeError> {
     use stellar_xdr::OperationBody;
 
@@ -819,7 +796,7 @@ fn decode_pay_fields(
 
         other => {
             return Err(EnvelopeDecodeError::OperationKindMismatch {
-                tool,
+                tool: PAY_COMMIT_TOOL,
                 expected: "Payment, PathPaymentStrictReceive, or PathPaymentStrictSend",
                 found: op_body_kind_name(other).to_owned(),
             });
@@ -833,7 +810,7 @@ fn decode_pay_fields(
             amount,
         } => {
             let dest_strkey = muxed_account_to_display_strkey(dest);
-            let asset_str = xdr_asset_to_string(asset);
+            let asset_str = strict_asset_string(asset)?;
             let args = serde_json::json!({
                 "source": &source_strkey,
                 "total_fee_stroops": total_fee_stroops,
@@ -851,8 +828,8 @@ fn decode_pay_fields(
             dest_amount,
         } => {
             let dest_strkey = muxed_account_to_display_strkey(dest);
-            let send_asset_str = xdr_asset_to_string(send_asset);
-            let dest_asset_str = xdr_asset_to_string(dest_asset);
+            let send_asset_str = strict_asset_string(send_asset)?;
+            let dest_asset_str = strict_asset_string(dest_asset)?;
             let args = serde_json::json!({
                 "source": &source_strkey,
                 "total_fee_stroops": total_fee_stroops,
@@ -882,7 +859,6 @@ fn decode_create_account_args(
     total_fee_stroops: u32,
     op: &stellar_xdr::Operation,
     source_strkey: &str,
-    tool: &'static str,
 ) -> Result<serde_json::Value, EnvelopeDecodeError> {
     use stellar_xdr::OperationBody;
 
@@ -890,7 +866,7 @@ fn decode_create_account_args(
         OperationBody::CreateAccount(ca) => ca,
         other => {
             return Err(EnvelopeDecodeError::OperationKindMismatch {
-                tool,
+                tool: CREATE_ACCOUNT_COMMIT_TOOL,
                 expected: "CreateAccount",
                 found: op_body_kind_name(other).to_owned(),
             });
@@ -924,59 +900,35 @@ fn decode_create_account_args(
 /// ```
 ///
 /// `limit_stroops` mirrors `ChangeTrustOp.limit` exactly, as a decimal
-/// string.  When the caller
-/// built the envelope without an explicit limit, the baselib sets
-/// `ChangeTrustOp.limit = i64::MAX` (Stellar default unlimited trustline).
+/// string.  An envelope built without an explicit limit carries `i64::MAX`, the
+/// unlimited trustline.
 ///
 /// # Errors
 ///
 /// Returns [`EnvelopeDecodeError::OperationKindMismatch`] when the single
-/// operation is not a `ChangeTrust` on a non-pool-share asset. Issuer G-strkey
-/// encoding is infallible for XDR-decoded 32-byte keys.
+/// operation is not a `ChangeTrust` on a credit asset, and
+/// [`EnvelopeDecodeError::AssetCodeInvalid`] when [`strict_asset_code`] refuses
+/// its asset code. Issuer G-strkey encoding is infallible for XDR-decoded
+/// 32-byte keys.
 fn decode_change_trust_args(
     total_fee_stroops: u32,
     op: &stellar_xdr::Operation,
     source_strkey: &str,
-    tool: &'static str,
 ) -> Result<serde_json::Value, EnvelopeDecodeError> {
-    use stellar_xdr::{ChangeTrustAsset, OperationBody};
+    use stellar_xdr::OperationBody;
 
     let ct = match &op.body {
         OperationBody::ChangeTrust(ct) => ct,
         other => {
             return Err(EnvelopeDecodeError::OperationKindMismatch {
-                tool,
+                tool: TRUSTLINE_COMMIT_TOOL,
                 expected: "ChangeTrust",
                 found: op_body_kind_name(other).to_owned(),
             });
         }
     };
 
-    // Extract code and issuer from the ChangeTrustAsset.
-    // ChangeTrustAsset mirrors the Asset encoding with an additional PoolShare
-    // variant (see stellar-xdr generated.rs for the XDR discriminant layout).
-    let (asset_code, asset_issuer) = match &ct.line {
-        ChangeTrustAsset::Native => {
-            // Trustlines on XLM are not valid per Stellar protocol, but handle
-            // defensively so we surface a coherent args shape.
-            ("XLM".to_owned(), String::new())
-        }
-        ChangeTrustAsset::CreditAlphanum4(a) => (
-            lenient_asset_code(&a.asset_code.0),
-            account_id_to_strkey(&a.issuer),
-        ),
-        ChangeTrustAsset::CreditAlphanum12(a) => (
-            lenient_asset_code(&a.asset_code.0),
-            account_id_to_strkey(&a.issuer),
-        ),
-        ChangeTrustAsset::PoolShare(_) => {
-            return Err(EnvelopeDecodeError::OperationKindMismatch {
-                tool,
-                expected: "ChangeTrust with credit asset",
-                found: "ChangeTrust(PoolShare)".to_owned(),
-            });
-        }
-    };
+    let (asset_code, asset_issuer) = trustline_credit_asset(&ct.line)?;
 
     Ok(serde_json::json!({
         "source": source_strkey,
@@ -1024,7 +976,6 @@ fn decode_claim_args(
     total_fee_stroops: u32,
     op: &stellar_xdr::Operation,
     source_strkey: &str,
-    tool: &'static str,
 ) -> Result<serde_json::Value, EnvelopeDecodeError> {
     use stellar_xdr::OperationBody;
 
@@ -1032,7 +983,7 @@ fn decode_claim_args(
         OperationBody::ClaimClaimableBalance(c) => c,
         other => {
             return Err(EnvelopeDecodeError::OperationKindMismatch {
-                tool,
+                tool: CLAIM_COMMIT_TOOL,
                 expected: "ClaimClaimableBalance",
                 found: op_body_kind_name(other).to_owned(),
             });
@@ -1293,9 +1244,8 @@ pub struct ClassicSummary {
 /// accepts `CreateAccount` alongside payment and path-payment operations,
 /// whereas [`decode_authoritative_args`] splits `stellar_pay_commit` from
 /// `stellar_create_account_commit`. It refuses what an approval surface cannot
-/// show faithfully: a text memo that is not UTF-8, an asset code that is not 1
-/// to 12 ASCII letters and digits padded with NUL bytes, and a trustline on a
-/// pool share or on XLM.
+/// show faithfully: a text memo that is not UTF-8, an asset code that
+/// [`strict_asset_code`] refuses, and a trustline on a pool share or on XLM.
 ///
 /// # Errors
 ///
@@ -1309,7 +1259,7 @@ pub fn classic_summary(
     envelope_xdr_b64: &str,
     kind: ClassicTransactionKind,
 ) -> Result<ClassicSummary, EnvelopeDecodeError> {
-    use stellar_xdr::{ChangeTrustAsset, OperationBody};
+    use stellar_xdr::OperationBody;
 
     let (tx, op, source) = decode_single_operation(envelope_xdr_b64)?;
     let memo = ClassicMemo::try_from(&tx.memo)?;
@@ -1353,31 +1303,21 @@ pub fn classic_summary(
         }
         (ClassicTransactionKind::Payment, other) => {
             return Err(mismatch(
-                "stellar_pay_commit",
+                PAY_COMMIT_TOOL,
                 "Payment, PathPaymentStrictReceive, PathPaymentStrictSend, or CreateAccount",
                 other,
             ));
         }
         (ClassicTransactionKind::Trustline, OperationBody::ChangeTrust(ct)) => {
-            let (code_bytes, issuer): (&[u8], _) = match &ct.line {
-                ChangeTrustAsset::CreditAlphanum4(a) => (&a.asset_code.0, &a.issuer),
-                ChangeTrustAsset::CreditAlphanum12(a) => (&a.asset_code.0, &a.issuer),
-                ChangeTrustAsset::Native | ChangeTrustAsset::PoolShare(_) => {
-                    return Err(EnvelopeDecodeError::OperationKindMismatch {
-                        tool: "stellar_trustline_commit",
-                        expected: "ChangeTrust with credit asset",
-                        found: "ChangeTrust on a non-credit asset".to_owned(),
-                    });
-                }
-            };
+            let (asset_code, asset_issuer) = trustline_credit_asset(&ct.line)?;
             ClassicOperation::ChangeTrust {
-                asset_code: strict_asset_code(code_bytes)?,
-                asset_issuer: account_id_to_strkey(issuer),
+                asset_code,
+                asset_issuer,
                 limit_stroops: (ct.limit != i64::MAX).then_some(ct.limit),
             }
         }
         (ClassicTransactionKind::Trustline, other) => {
-            return Err(mismatch("stellar_trustline_commit", "ChangeTrust", other));
+            return Err(mismatch(TRUSTLINE_COMMIT_TOOL, "ChangeTrust", other));
         }
         (ClassicTransactionKind::Claim, OperationBody::ClaimClaimableBalance(claim)) => {
             let (balance_id_hex72, balance_id_strkey) = claimable_balance_ids(&claim.balance_id);
@@ -1387,11 +1327,7 @@ pub fn classic_summary(
             }
         }
         (ClassicTransactionKind::Claim, other) => {
-            return Err(mismatch(
-                "stellar_claim_commit",
-                "ClaimClaimableBalance",
-                other,
-            ));
+            return Err(mismatch(CLAIM_COMMIT_TOOL, "ClaimClaimableBalance", other));
         }
     };
 
@@ -1419,8 +1355,8 @@ fn muxed_account_to_display_strkey(muxed: &stellar_xdr::MuxedAccount) -> String 
     }
 }
 
-/// Renders an asset as `"XLM"` or `"CODE:Gissuer"`, refusing an asset code
-/// outside the protocol's alphabet.
+/// Renders an asset as `"XLM"` or `"CODE:Gissuer"`, refusing every asset code
+/// that [`strict_asset_code`] refuses.
 fn strict_asset_string(asset: &stellar_xdr::Asset) -> Result<String, EnvelopeDecodeError> {
     match asset {
         stellar_xdr::Asset::Native => Ok("XLM".to_owned()),
@@ -1437,18 +1373,59 @@ fn strict_asset_string(asset: &stellar_xdr::Asset) -> Result<String, EnvelopeDec
     }
 }
 
-/// Returns the asset code of a fixed-width XDR code field: one or more ASCII
-/// letters and digits, followed only by NUL padding.
-fn strict_asset_code(bytes: &[u8]) -> Result<String, EnvelopeDecodeError> {
+/// Returns the asset code and the issuer G-strkey of a trustline on a credit
+/// asset, refusing one on XLM or on a pool share and every asset code that
+/// [`strict_asset_code`] refuses.
+fn trustline_credit_asset(
+    line: &stellar_xdr::ChangeTrustAsset,
+) -> Result<(String, String), EnvelopeDecodeError> {
+    use stellar_xdr::ChangeTrustAsset;
+    let (code, issuer): (&[u8], _) = match line {
+        ChangeTrustAsset::CreditAlphanum4(a) => (&a.asset_code.0, &a.issuer),
+        ChangeTrustAsset::CreditAlphanum12(a) => (&a.asset_code.0, &a.issuer),
+        ChangeTrustAsset::Native | ChangeTrustAsset::PoolShare(_) => {
+            return Err(EnvelopeDecodeError::OperationKindMismatch {
+                tool: TRUSTLINE_COMMIT_TOOL,
+                expected: "ChangeTrust with credit asset",
+                found: "ChangeTrust on a non-credit asset".to_owned(),
+            });
+        }
+    };
+    Ok((strict_asset_code(code)?, account_id_to_strkey(issuer)))
+}
+
+/// Returns the asset code of a 4-byte or 12-byte XDR code field as the network
+/// reads it: ASCII letters and digits, followed only by NUL padding. A code of
+/// 1 to 4 characters belongs in the 4-byte form, a longer one in the 12-byte
+/// form.
+///
+/// # Errors
+///
+/// Returns [`EnvelopeDecodeError::AssetCodeInvalid`] for any other bytes.
+///
+/// # Examples
+///
+/// ```
+/// use stellar_agent_core::envelope_decode::strict_asset_code;
+///
+/// assert_eq!(strict_asset_code(b"USD\0").unwrap(), "USD");
+/// assert!(strict_asset_code(b"USD\0\0\0\0\0\0\0\0\0").is_err());
+/// ```
+pub fn strict_asset_code(bytes: &[u8]) -> Result<String, EnvelopeDecodeError> {
     let len = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
     let (code, padding) = bytes.split_at(len);
-    if code.is_empty()
+    let width_fits = match bytes.len() {
+        CLASSIC_ASSET_CODE_SHORT_MAX_LEN => true,
+        MAX_CLASSIC_ASSET_CODE_LEN => len > CLASSIC_ASSET_CODE_SHORT_MAX_LEN,
+        _ => false,
+    };
+    if !width_fits
+        || code.is_empty()
         || !code.iter().all(u8::is_ascii_alphanumeric)
         || padding.iter().any(|b| *b != 0)
     {
         return Err(EnvelopeDecodeError::AssetCodeInvalid);
     }
-    // ASCII alphanumeric bytes are UTF-8.
     Ok(code.iter().map(|b| char::from(*b)).collect())
 }
 
@@ -1720,7 +1697,6 @@ mod tests {
 
     #[test]
     fn happy_path_payment_usdc_non_native() {
-        use stellar_xdr::{AlphaNum4, AssetCode4};
         let op = Operation {
             source_account: None,
             body: OperationBody::Payment(PaymentOp {
@@ -1742,55 +1718,6 @@ mod tests {
         assert_eq!(result["memo"], serde_json::Value::Null);
         assert!(result.get("memo_hash").is_none());
         assert!(result.get("memo_return").is_none());
-
-        use stellar_xdr::{AlphaNum12, AssetCode12};
-        let issuer = g_to_account_id(USDC_ISSUER_G);
-        let lenient_cases = [
-            (
-                Asset::CreditAlphanum4(AlphaNum4 {
-                    asset_code: AssetCode4([0xff, 0, 0, 0]),
-                    issuer: issuer.clone(),
-                }),
-                "",
-            ),
-            (
-                Asset::CreditAlphanum12(AlphaNum12 {
-                    asset_code: AssetCode12([0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-                    issuer: issuer.clone(),
-                }),
-                "",
-            ),
-            (
-                Asset::CreditAlphanum4(AlphaNum4 {
-                    asset_code: AssetCode4([b'A', 0, b'B', 0]),
-                    issuer: issuer.clone(),
-                }),
-                "A\0B",
-            ),
-            (
-                Asset::CreditAlphanum12(AlphaNum12 {
-                    asset_code: AssetCode12([b'A', 0, b'B', 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-                    issuer,
-                }),
-                "A\0B",
-            ),
-        ];
-        for (asset, expected_code) in lenient_cases {
-            let op = Operation {
-                source_account: None,
-                body: OperationBody::Payment(PaymentOp {
-                    destination: g_to_muxed(DEST_G),
-                    asset,
-                    amount: 50_000_000,
-                }),
-            };
-            let decoded = decode_authoritative_args(
-                &to_b64(&build_envelope(SOURCE_G, op, Memo::None)),
-                "stellar_pay_commit",
-            )
-            .unwrap();
-            assert_eq!(decoded["asset"], format!("{expected_code}:{USDC_ISSUER_G}"));
-        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -2529,54 +2456,154 @@ mod tests {
         assert_eq!(result["asset_code"], "STELARGO");
         assert_eq!(result["asset_issuer"], USDC_ISSUER_G);
         assert_eq!(result["limit_stroops"], "500000000");
+    }
 
-        use stellar_xdr::{AlphaNum4, AssetCode4};
+    /// The policy decoder and the summary read each asset code as the network
+    /// does, in every operation that names an asset. They refuse other bytes
+    /// and a code in the form of another length.
+    #[test]
+    fn every_decoder_accepts_only_the_asset_codes_of_the_network() {
+        use stellar_xdr::{
+            AlphaNum4, AlphaNum12, AssetCode4, AssetCode12, ChangeTrustAsset, ChangeTrustOp,
+            PathPaymentStrictReceiveOp, PathPaymentStrictSendOp,
+        };
         let issuer = g_to_account_id(USDC_ISSUER_G);
-        let lenient_cases = [
-            (
-                ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
-                    asset_code: AssetCode4([0xff, 0, 0, 0]),
-                    issuer: issuer.clone(),
-                }),
-                "",
-            ),
-            (
-                ChangeTrustAsset::CreditAlphanum12(AlphaNum12 {
-                    asset_code: AssetCode12([0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-                    issuer: issuer.clone(),
-                }),
-                "",
-            ),
-            (
-                ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
-                    asset_code: AssetCode4([b'A', 0, b'B', 0]),
-                    issuer: issuer.clone(),
-                }),
-                "A\0B",
-            ),
-            (
-                ChangeTrustAsset::CreditAlphanum12(AlphaNum12 {
-                    asset_code: AssetCode12([b'A', 0, b'B', 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-                    issuer,
-                }),
-                "A\0B",
-            ),
-        ];
-        for (line, expected_code) in lenient_cases {
+        let short = |code| AlphaNum4 {
+            asset_code: AssetCode4(code),
+            issuer: issuer.clone(),
+        };
+        let long = |code| AlphaNum12 {
+            asset_code: AssetCode12(code),
+            issuer: issuer.clone(),
+        };
+        let short_codes = [
+            (*b"USDC", Some("USDC")),
+            (*b"USD\0", Some("USD")),
+            (*b"US\x1bD", None),
+            (*b"\0USD", None),
+            (*b"U\0SD", None),
+            (*b"\xff\0\0\0", None),
+            ([0; 4], None),
+        ]
+        .map(|(code, read)| {
+            let line = ChangeTrustAsset::CreditAlphanum4(short(code));
+            (Asset::CreditAlphanum4(short(code)), line, read)
+        });
+        let long_codes = [
+            (*b"ABCDE\0\0\0\0\0\0\0", Some("ABCDE")),
+            (*b"ABCDEFGHIJ12", Some("ABCDEFGHIJ12")),
+            (*b"USD\0\0\0\0\0\0\0\0\0", None),
+            (*b"USDC\0\0\0\0\0\0\0\0", None),
+            (*b"ABCDE\0F\0\0\0\0\0", None),
+            (*b"\xff\0\0\0\0\0\0\0\0\0\0\0", None),
+            ([0; 12], None),
+        ]
+        .map(|(code, read)| {
+            let line = ChangeTrustAsset::CreditAlphanum12(long(code));
+            (Asset::CreditAlphanum12(long(code)), line, read)
+        });
+        for (asset, line, read) in short_codes.into_iter().chain(long_codes) {
+            let payment = OperationBody::Payment(PaymentOp {
+                destination: g_to_muxed(DEST_G),
+                asset: asset.clone(),
+                amount: 1,
+            });
+            let receive = |send_asset, dest_asset| {
+                OperationBody::PathPaymentStrictReceive(PathPaymentStrictReceiveOp {
+                    send_asset,
+                    send_max: 1,
+                    destination: g_to_muxed(DEST_G),
+                    dest_asset,
+                    dest_amount: 1,
+                    path: VecM::default(),
+                })
+            };
+            let send = |send_asset, dest_asset| {
+                OperationBody::PathPaymentStrictSend(PathPaymentStrictSendOp {
+                    send_asset,
+                    send_amount: 1,
+                    destination: g_to_muxed(DEST_G),
+                    dest_asset,
+                    dest_min: 1,
+                    path: VecM::default(),
+                })
+            };
+            let named = read.map(|code| format!("{code}:{USDC_ISSUER_G}"));
+            let read = read.map(str::to_owned);
+            for (body, field, expected) in [
+                (payment, "asset", &named),
+                (receive(asset.clone(), Asset::Native), "asset", &named),
+                (receive(Asset::Native, asset.clone()), "dest_asset", &named),
+                (send(asset.clone(), Asset::Native), "asset", &named),
+                (send(Asset::Native, asset), "dest_asset", &named),
+                (
+                    OperationBody::ChangeTrust(ChangeTrustOp { line, limit: 1 }),
+                    "asset_code",
+                    &read,
+                ),
+            ] {
+                let (tool, kind) = if matches!(body, OperationBody::ChangeTrust(_)) {
+                    (
+                        "stellar_trustline_commit",
+                        ClassicTransactionKind::Trustline,
+                    )
+                } else {
+                    ("stellar_pay_commit", ClassicTransactionKind::Payment)
+                };
+                let op = Operation {
+                    source_account: None,
+                    body,
+                };
+                let xdr_b64 = to_b64(&build_envelope(SOURCE_G, op.clone(), Memo::None));
+                let decoded = decode_authoritative_args(&xdr_b64, tool);
+                let summary = classic_summary(&xdr_b64, kind);
+                if let Some(expected) = expected {
+                    assert_eq!(decoded.unwrap()[field], *expected, "{op:?}");
+                    summary.unwrap();
+                } else {
+                    assert!(
+                        matches!(decoded, Err(EnvelopeDecodeError::AssetCodeInvalid)),
+                        "{op:?}: {decoded:?}"
+                    );
+                    assert!(
+                        matches!(summary, Err(EnvelopeDecodeError::AssetCodeInvalid)),
+                        "{op:?}: {summary:?}"
+                    );
+                }
+            }
+        }
+        for width in [0, 3, 5, 13] {
+            assert!(strict_asset_code(&vec![b'A'; width]).is_err(), "{width}");
+        }
+    }
+
+    /// A trustline on XLM or on a pool share names no credit asset, so the
+    /// policy decoder and the summary refuse it.
+    #[test]
+    fn a_trustline_without_a_credit_asset_is_refused() {
+        use stellar_xdr::{ChangeTrustAsset, ChangeTrustOp, LiquidityPoolParameters};
+        for line in [
+            ChangeTrustAsset::Native,
+            ChangeTrustAsset::PoolShare(LiquidityPoolParameters::default()),
+        ] {
             let op = Operation {
                 source_account: None,
-                body: OperationBody::ChangeTrust(ChangeTrustOp {
-                    line,
-                    limit: 500_000_000,
-                }),
+                body: OperationBody::ChangeTrust(ChangeTrustOp { line, limit: 1 }),
             };
-            let decoded = decode_authoritative_args(
-                &to_b64(&build_envelope(SOURCE_G, op, Memo::None)),
-                "stellar_trustline_commit",
-            )
-            .unwrap();
-            assert_eq!(decoded["asset_code"], expected_code);
-            assert_eq!(decoded["asset_issuer"], USDC_ISSUER_G);
+            let xdr_b64 = to_b64(&build_envelope(SOURCE_G, op, Memo::None));
+            for error in [
+                decode_authoritative_args(&xdr_b64, "stellar_trustline_commit").unwrap_err(),
+                classic_summary(&xdr_b64, ClassicTransactionKind::Trustline).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(
+                        &error,
+                        EnvelopeDecodeError::OperationKindMismatch { found, .. }
+                            if found == "ChangeTrust on a non-credit asset"
+                    ),
+                    "{error}"
+                );
+            }
         }
     }
 
@@ -2922,34 +2949,10 @@ mod tests {
         );
     }
 
-    /// A summary refuses what it cannot show faithfully: an asset code with a
-    /// byte outside ASCII letters and digits, a text memo that is not UTF-8,
-    /// and an operation of another kind.
+    /// A summary refuses what it cannot show faithfully: a text memo that is
+    /// not UTF-8, and an operation of another kind.
     #[test]
     fn classic_summary_refuses_unshowable_envelopes() {
-        use stellar_xdr::{AlphaNum4, AssetCode4};
-        for code in [*b"US\x1bD", *b"\0USD", *b"U\0SD", [0; 4]] {
-            let op = Operation {
-                source_account: None,
-                body: OperationBody::Payment(PaymentOp {
-                    destination: g_to_muxed(DEST_G),
-                    asset: Asset::CreditAlphanum4(AlphaNum4 {
-                        asset_code: AssetCode4(code),
-                        issuer: g_to_account_id(USDC_ISSUER_G),
-                    }),
-                    amount: 1,
-                }),
-            };
-            let xdr_b64 = to_b64(&build_envelope(SOURCE_G, op, Memo::None));
-            assert!(
-                matches!(
-                    classic_summary(&xdr_b64, ClassicTransactionKind::Payment),
-                    Err(EnvelopeDecodeError::AssetCodeInvalid)
-                ),
-                "{code:?}"
-            );
-        }
-
         let op = native_payment_op(1);
         let memo = Memo::Text(vec![0xff, 0xfe].try_into().unwrap());
         let xdr_b64 = to_b64(&build_envelope(SOURCE_G, op.clone(), memo));

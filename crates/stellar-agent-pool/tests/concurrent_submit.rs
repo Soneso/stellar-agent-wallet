@@ -8,7 +8,7 @@
 //! b) Each submitted tx's `seq_num == channel_account_seq + 1` — proven by
 //!    decoding the `sendTransaction` envelope XDR from the captured request body.
 //! c) The pool is fully free after all K submissions complete.
-//! d) `PoolExhausted` is returned IMMEDIATELY when the pool is full.
+//! d) `PoolExhausted` is returned in the first poll when the pool is full.
 //!
 //! # Mock RPC shape
 //!
@@ -43,6 +43,7 @@
 
 mod common;
 use std::sync::{Arc, Barrier, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use serde_json::json;
@@ -531,10 +532,8 @@ async fn single_submit_mock_rpc_seq_num_correct() {
     );
 }
 
-/// `PoolExhausted` is returned IMMEDIATELY when all K channels are busy.
-///
-/// `submit_pooled` on an exhausted pool must return within a tight
-/// wall-time bound — no blocking, no queuing.
+/// `submit_pooled` returns `PoolExhausted` in its first poll when all K channels
+/// are busy.
 #[tokio::test]
 async fn submit_pooled_pool_exhausted_immediate() {
     let pool = make_pool_k4().await;
@@ -547,9 +546,10 @@ async fn submit_pooled_pool_exhausted_immediate() {
     // Use a loopback URL that would error if any I/O were attempted.
     let client = StellarRpcClient::new("http://127.0.0.1:1").expect("URL parses");
 
-    let result = tokio::time::timeout(Duration::from_millis(20), async {
+    let full = Arc::clone(&pool);
+    let first_poll = crate::common::poll_once(async move {
         submit_pooled(
-            &pool,
+            &full,
             &client,
             &seed,
             TESTNET_PASSPHRASE,
@@ -559,16 +559,13 @@ async fn submit_pooled_pool_exhausted_immediate() {
             |_builder| Ok(()), // no ops — never reaches build_and_sign
         )
         .await
-    })
-    .await
-    .expect(
-        "submit_pooled on exhausted pool must return IMMEDIATELY (within 20 ms); \
-             if it times out, the pool is silently queuing",
-    );
-
+    });
     assert!(
-        matches!(result, Err(PoolError::PoolExhausted { .. })),
-        "must return PoolExhausted when all channels are in-flight, got: {result:?}"
+        matches!(
+            first_poll,
+            Poll::Ready(Err(PoolError::PoolExhausted { .. }))
+        ),
+        "the first poll must refuse, got: {first_poll:?}"
     );
 
     for lease in leases {

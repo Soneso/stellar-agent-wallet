@@ -1,0 +1,2 @@
+- A `[cross_check_thresholds]` entry under a contract address also applies to classic payments of that asset. The wallet previously ignored the entry for them without a message.
+- The MCP schema describes an amount argument as an XLM amount with its unit and at most 7 decimal places. It previously named an argument type that does not exist.

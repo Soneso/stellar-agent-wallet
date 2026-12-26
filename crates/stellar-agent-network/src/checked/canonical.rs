@@ -14,13 +14,13 @@
 use stellar_agent_core::approval::{
     ClassicIntent, IntentAsset, IntentBase, IntentDigest, IntentPayload, MemoFact,
 };
-use stellar_agent_core::envelope_decode::MAX_ENVELOPE_BASE64_LEN;
+use stellar_agent_core::envelope_decode::{MAX_ENVELOPE_BASE64_LEN, strict_asset_code};
 use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
 use stellar_agent_core::sac_payment::SacPaymentError;
 use stellar_xdr::{
-    Asset, ChangeTrustAsset, ClaimableBalanceEntry, ClaimableBalanceId, Memo, MuxedAccount,
-    OperationBody, Preconditions, ReadXdr as _, TransactionEnvelope, TransactionExt,
+    Asset, ChangeTrustAsset, ChangeTrustOp, ClaimableBalanceEntry, ClaimableBalanceId, Memo,
+    MuxedAccount, OperationBody, Preconditions, ReadXdr as _, TransactionEnvelope, TransactionExt,
 };
 
 use super::CheckedPrecondition;
@@ -309,7 +309,7 @@ fn require(holds: bool, part: CanonicalPart) -> Result<(), CanonicalRefusal> {
 
 /// The memo fact of `memo`; `None` for text that is not UTF-8, which no
 /// intent memo encodes.
-fn exact_memo(memo: &Memo) -> Option<MemoFact> {
+pub(crate) fn exact_memo(memo: &Memo) -> Option<MemoFact> {
     match memo {
         Memo::Text(text) => std::str::from_utf8(text.as_slice())
             .ok()
@@ -318,31 +318,34 @@ fn exact_memo(memo: &Memo) -> Option<MemoFact> {
     }
 }
 
-/// Maximum byte length of a `stellar_xdr::AssetCode4` code; codes of length
-/// 1..=4 use `AssetCode4`, and codes of length 5..=12 use
-/// `stellar_xdr::AssetCode12`.
-const ASSET_CODE4_MAX_LEN: usize = 4;
-
-/// A nonempty ASCII alphanumeric asset code with trailing zero padding and
-/// canonical width: 1-4 characters in `AssetCode4` or 5-12 in `AssetCode12`.
-fn exact_issued(code: &[u8], issuer: &stellar_xdr::AccountId, wide: bool) -> Option<IntentAsset> {
-    let length = code
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(code.len());
-    if length == 0
-        || (wide && length <= ASSET_CODE4_MAX_LEN)
-        || !code[..length].iter().all(u8::is_ascii_alphanumeric)
-        || code[length..].iter().any(|byte| *byte != 0)
-    {
-        return None;
-    }
+/// The issued asset of an asset code field and its issuer; `None` for a code
+/// that [`strict_asset_code`] refuses.
+fn exact_issued(code: &[u8], issuer: &stellar_xdr::AccountId) -> Option<IntentAsset> {
     Some(IntentAsset::Issued {
-        code: code[..length]
-            .iter()
-            .map(|byte| char::from(*byte))
-            .collect(),
+        code: strict_asset_code(code).ok()?,
         issuer: account_strkey(issuer),
+    })
+}
+
+/// The trustline intent payload of a `ChangeTrust`; `None` for a line on XLM or
+/// a pool share, or an asset code that [`strict_asset_code`] refuses.
+pub(crate) fn exact_trustline(change: &ChangeTrustOp) -> Option<IntentPayload> {
+    let asset = match &change.line {
+        ChangeTrustAsset::CreditAlphanum4(credit) => {
+            exact_issued(&credit.asset_code.0, &credit.issuer)
+        }
+        ChangeTrustAsset::CreditAlphanum12(credit) => {
+            exact_issued(&credit.asset_code.0, &credit.issuer)
+        }
+        ChangeTrustAsset::Native | ChangeTrustAsset::PoolShare(_) => None,
+    };
+    let Some(IntentAsset::Issued { code, issuer }) = asset else {
+        return None;
+    };
+    Some(IntentPayload::Trustline {
+        issuer,
+        code,
+        limit_stroops: change.limit,
     })
 }
 
@@ -435,8 +438,8 @@ pub(crate) fn require_witnessed_claim(
 pub fn exact_asset(asset: &Asset) -> Option<IntentAsset> {
     match asset {
         Asset::Native => Some(IntentAsset::Native),
-        Asset::CreditAlphanum4(credit) => exact_issued(&credit.asset_code.0, &credit.issuer, false),
-        Asset::CreditAlphanum12(credit) => exact_issued(&credit.asset_code.0, &credit.issuer, true),
+        Asset::CreditAlphanum4(credit) => exact_issued(&credit.asset_code.0, &credit.issuer),
+        Asset::CreditAlphanum12(credit) => exact_issued(&credit.asset_code.0, &credit.issuer),
     }
 }
 
@@ -480,23 +483,7 @@ fn payload(
             }
         }
         (IntentPayload::Trustline { .. }, OperationBody::ChangeTrust(change)) => {
-            let asset = match &change.line {
-                ChangeTrustAsset::CreditAlphanum4(credit) => {
-                    exact_issued(&credit.asset_code.0, &credit.issuer, false)
-                }
-                ChangeTrustAsset::CreditAlphanum12(credit) => {
-                    exact_issued(&credit.asset_code.0, &credit.issuer, true)
-                }
-                ChangeTrustAsset::Native | ChangeTrustAsset::PoolShare(_) => None,
-            };
-            let Some(IntentAsset::Issued { code, issuer }) = asset else {
-                return Err(mismatch(Part::Asset));
-            };
-            IntentPayload::Trustline {
-                issuer,
-                code,
-                limit_stroops: change.limit,
-            }
+            exact_trustline(change).ok_or(mismatch(Part::Asset))?
         }
         (IntentPayload::Claim { .. }, OperationBody::ClaimClaimableBalance(claim)) => {
             let entry = claim_entry
@@ -586,4 +573,4 @@ fn difference(stored: &ClassicIntent, memo: &MemoFact, payload: &IntentPayload) 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

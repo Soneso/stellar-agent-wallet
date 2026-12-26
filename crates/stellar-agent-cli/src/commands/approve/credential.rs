@@ -53,6 +53,7 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{ApprovalFailure, WalletError};
 use stellar_agent_core::policy::PolicyError;
 use stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin;
+use stellar_agent_core::policy::v1::refuse_unmeetable_criteria;
 use stellar_agent_core::profile::ResolvedProfileName;
 
 #[cfg(test)]
@@ -354,7 +355,7 @@ fn refuse_opener(_url: &str) -> io::Result<()> {
 ///
 /// The body passes the unsigned policy checks for `profile_name` and the
 /// profile's passphrase, then bootstrap checks of its `[protections]` or `[mainnet]`
-/// table. No signature, credential or installed policy plays a part.
+/// table, and holds no criterion that no call can meet. No signature, credential or installed policy plays a part.
 fn signed_origin_from(
     path: &Path,
     profile_name: &str,
@@ -373,6 +374,7 @@ fn signed_origin_from(
         profile,
     )
     .map_err(|e| policy_refusal(&e))?;
+    refuse_unmeetable_criteria(&checked.document).map_err(|e| policy_refusal(&e))?;
     let missing = || Envelope::<()>::err_raw(ORIGIN_MISSING.0, ORIGIN_MISSING.1);
     match (checked.origin, checked.pin, checked.table) {
         (Some(origin), Some(pin), Some(table)) => Ok((origin, pin, table)),

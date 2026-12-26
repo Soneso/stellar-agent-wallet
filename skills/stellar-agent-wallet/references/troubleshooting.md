@@ -164,7 +164,7 @@ engine is first-match, default-deny over signed, typed criteria.
 |---|---|---|
 | `policy.deny.<reason>` | A V1 criterion denied the call (`<reason>` is the typed reason: `per_tx_cap_exceeded`, `per_period_cap_exceeded`, `rate_limit_exceeded`, `counterparty_denied`, `minimum_reserve_breached`, `no_matching_rule`). MCP carries the redacted reason. The classic CLI verbs retain the code and render `<verb> operation denied by operator policy`. | Do not retry as-is; the policy forbids this operation. Report the reason to the operator. Only the operator can change policy. |
 | `policy.deny.unsizable_value_effect` | A value rule matched a tool whose value cannot be sized, including the raw signing tools. For a SEP-43 transaction tool it also means: the transaction holds an offer, pool deposit, sponsorship, wallet clawback or unvalued contract call without the tool rule's opt-in; or it merges an account or changes a signer, master weight or threshold, which always refuses. | Size the call through a supported verb, or ask the operator to set `allow_opaque_signing = true` on the matched rule if raw signing is intended. A merge or authority change cannot be signed through these tools. |
-| `sep43.invalid_xdr` (SEP-43 transaction tools) | The envelope is malformed or legacy V0, it already holds 20 signatures, an operation amount is negative, the resource fee exceeds the transaction fee, or a valued transaction has a text memo that is not UTF-8. A wallet-sourced pool share `ChangeTrust` makes a transaction valued, as a credit `ChangeTrust` does. The message names the operation index, kind and field for a negative amount. | Rebuild the transaction. Not retryable with the same bytes. |
+| `sep43.invalid_xdr` (SEP-43 transaction tools) | The envelope is malformed or legacy V0, it already holds 20 signatures, an operation amount is negative, the resource fee exceeds the transaction fee, a payment, claimable balance or trustline that the policy decides has a malformed asset code, a trustline is on XLM, or a valued transaction has a text memo that is not UTF-8. A wallet-sourced pool share `ChangeTrust` makes a transaction valued, as a credit `ChangeTrust` does. The message names the operation index, kind and field for a negative amount. | Rebuild the transaction. Not retryable with the same bytes. |
 | `policy.deny.unlisted_budget_exceeded` | A payment to an unlisted recipient exceeds the `unlisted` budget's per-payment or per-period bound; over MCP the message names the bound, its maximum, and the attempted amount, and the CLI message names no amount. Standard requirements refuse excess. Protected requirements request per-payment approval with `policy.approval_required`. | Do not retry unchanged. A smaller payment fits the per-payment bound; the period bound frees as earlier unlisted payments leave the window. Listing the recipient is an operator policy change. |
 | `policy.deny.total_budget_exhausted` | The payment would exceed a `total_budget` allocation, which never renews; over MCP the message names the maximum and the remaining amount, and the CLI message names no amount. | Do not retry unchanged; time never renews the allocation. Unclaimed authorization holds release on invalidation or a committed expiry sweep; checked failure or non-inclusion can release an attempt's debit. Only the operator can sign a new policy, which starts a new allocation. |
 | `policy.total_epoch_stale` | A total-budget debit was sized under a policy other than the pinned one. | Prepare the payment again. |
@@ -398,7 +398,7 @@ Setup and policy cannot admit excluded signing surfaces.
 | `wallet.clock_error` | The authorization clock cannot provide a valid time. |
 | `network.witness_unavailable`: `cross-check refused: the transaction's {part} does not match the observations the witness compares` | The witness binds another envelope or intent. The message names `source`, `sequence`, `operation`, `memo`, `value`, `envelope`, or `authorization` as `{part}`. The wallet refuses signing and sending. Build the action again. |
 | `validation.protected_secret_env_refused` | A protected profile (mainnet or protected testnet) was given a runtime environment-seed flag (`--secret-env`, `--deployer-secret-env`, `--signer-secret-env`, or `--rule-signer-ed25519-secret-env`). Protected runtime signing reads no seed from the environment; on `pay`, `claim`, and `accounts create`, omit the flag to sign with the enrolled seed in the keyring, or pass `--sign-with-ledger`. The refusal occurs before identity preflight, the write context, any keyring or environment read, or any request. The startup advisory can still read and append to the local audit log. |
-| `wallet.process_hardening_failed` | On Linux the CLI could not mark its process non-dumpable; the command did not run. The message names the `errno`. |
+| `wallet.process_hardening_failed` | On Linux the CLI or the MCP server could not mark its process non-dumpable; the command did not run or the server did not start. The message names the `errno`. The CLI prints an envelope on stdout; the server prints one line on stderr and exits `1`. A sandbox that blocks `prctl` causes it. |
 | `wallet.runtime_unavailable` | The CLI could not start its async runtime; the command did not run. |
 | `sep10.challenge_request_mismatch` | The server's challenge names another account or memo than the wallet requested. Nothing is signed. The identity gate reports it as `identity.sep10_auth_failed`. Report it to the operator of the server. |
 | `sep10.network_passphrase_mismatch` | The server answers for another Stellar network. The identity gate reports it as `identity.sep10_auth_failed`. Check the profile's network and the `home_domain`. |
@@ -475,6 +475,7 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `approval.listener_busy` | The configured socket is occupied; use the running inbox. |
 | `approve.yes_refused_on_mainnet` | On mainnet, `--yes` refuses before store access in either build. |
 | `approve.operator_open_protected_required` | `approve` and `approve serve` take `--open-by-operator` only on a protected profile. On standard testnet, omit the flag. |
+| `accounts.create.generate_requires_json` | `accounts create --generate` with `--output table` refuses before any effect, because only JSON output holds the new secret key. Omit `--output table`. |
 | `accounts.create.generate_refused_on_protected` | Creation on a profile with mainnet protections requires a destination public key. Generated keys are for standard testnet. |
 | `approval.presence_invalid` | The passkey assertion fails verification; start a fresh consent. |
 | `approval.presence_changed` | The pending request or policy differs from the displayed consent; reload it. |
@@ -506,8 +507,8 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `policy.deny.bundle_denied` | Bundle restriction failed. |
 | `policy.deny.quorum_not_satisfied` | Required quorum absent. |
 | `policy.deny.home_domain_not_resolved` | Required home domain unresolved. |
-| `policy.deny.sep10.session_missing` | Required SEP-10 session absent. |
-| `policy.deny.sep45.session_missing` | Required SEP-45 session absent. |
+| `policy.deny.sep10.session_missing` | Required SEP-10 session absent. No command or tool of this wallet supplies a login session. |
+| `policy.deny.sep45.session_missing` | Required SEP-45 session absent. No command or tool of this wallet supplies a login session. |
 | `policy.deny.unlisted_budget_exceeded` | Unlisted-recipient budget exceeded. |
 | `policy.deny.total_budget_exhausted` | Total allocation exhausted. |
 | `policy.deny.memo_binding_mismatch` | Bound memo missing or different. |
@@ -542,7 +543,7 @@ the signed SEP-10 challenge. A payment refusal alone cannot tell you that.
 | Code | Meaning | Agent action |
 |---|---|---|
 | `network.endpoint_network_mismatch` | The endpoint serves a different network than the one declared (an RPC URL and a `chain_id` / network passphrase that disagree). | Do not retry as-is. Report to the operator: the profile's `rpc_url` and its network do not name the same chain. |
-| `network.endpoint_identity_unavailable` | The endpoint's network identity could not be established within the check's deadline, or its `getNetwork` answer did not parse. A transport failure is retried with bounded backoff; an answer that does not parse is not retried. The probe never falls back to the declared network. | Treat the endpoint as unusable and surface it to the operator; do not switch to a different endpoint on your own. |
+| `network.endpoint_identity_unavailable` | The endpoint's network identity could not be established within the check's deadline, or its `getNetwork` answer did not parse. A transport failure is retried with bounded backoff; an answer with broken JSON or wrong fields is not retried. A body that starts with neither `{` nor `[`, such as HTML or an empty body, counts as a transport failure. The probe never falls back to the declared network. | Treat the endpoint as unusable and surface it to the operator; do not switch to a different endpoint on your own. |
 | `network.pre_send_timeout` | A read the submit layer makes before the send, the endpoint identity probe or the signer-set read, did not answer within the 30-second pre-send budget. The message names the read. `--timeout-seconds` and `submit_timeout_seconds` do not change the budget. | No transaction send starts. An exposed signing intent can still retain a receipt, reservation and spent approval. Reconcile any retained submission before retrying. Otherwise check signature expiry before retrying; report a persistent refusal to the operator. Do not switch endpoints on your own. |
 | `network.endpoint_not_ready` | The endpoint reports a status other than healthy, its latest-ledger read failed, or its latest ledger closed more than 60 seconds from the host clock. The message names the reason. Classic MCP prepares and commits, CLI `pay`, `claim`, sponsored `accounts create`, and `trustline`, and both x402 payment tools run this check before operating reads, SEP-10/admission, and signing; protected/mainnet x402 can also return it on an in-budget endpoint failure during the post-sign `getLatestLedger` headroom read (before transmission or exposure). | No classic transaction or payment payload was sent. On protected/mainnet x402, the post-sign headroom check can return this code after local signing (before transmission or exposure, invalidating the unconsumed authorization); on authenticated x402, a post-SEP-10 refusal can occur after the server received the signed challenge. Check its expiration before retrying; if the refusal persists, report the reason to the operator and check the host clock. Do not switch to a different endpoint on your own. |
 | `network.rpc_credential_refused` | RPC credential invalid or rejected. | See below. |
@@ -955,7 +956,7 @@ and `stellar_pay_commit` actions after setup; every other action refuses.
 | `toolset.capability_not_declared` | The toolset's manifest does not declare the capability needed to grant this action. | The toolset cannot perform this action. Report to the operator; do not retry. |
 | `toolset.tool_not_allowed` | The resolved tool is excluded by the toolset's `allowed_tools` narrowing. | The toolset is configured not to use that tool. Report to the operator. |
 | `toolset.not_installed` | The named toolset is not installed. | Verify the toolset name with `stellar_toolset_list`; install via the operator if missing. |
-| `toolset.pin_unverifiable` | The toolset's pin record does not verify under the installation's pin key: it was edited, written under another key, or carries no authentication tag. Nothing it states is trusted. | Not agent-recoverable. Ask the operator to uninstall the toolset and install it again from its signed package. |
+| `toolset.pin_unverifiable` | The toolset's pin record does not verify under the installation's pin key: it was edited, written under another key, or carries no authentication tag. Nothing it states is trusted. | Not agent-recoverable. Ask the operator to uninstall the toolset and install it again from its signed package, or to install it with `--force --allow-downgrade`. |
 | `toolset.content_digest_mismatch` | The toolset's `TOOLSET.md` on disk differs from the digest in its pin record, or cannot be read. Through MCP this refusal is an internal error whose message starts `toolset.enforcement_error: toolset.content_digest_mismatch`. | Not agent-recoverable. Report to the operator, who reinstalls the toolset. |
 | `toolset.gated_missing_envelope` | A toolset sign-payment route was called without `args.envelope_xdr`. | Run `stellar_pay` (simulate) first and pass its `envelope_xdr` into the gated invoke. |
 | `toolset.args_not_object` | `args` was not a JSON object. | Pass `args` as a JSON object. |
@@ -972,10 +973,13 @@ and `stellar_pay_commit` actions after setup; every other action refuses.
 Other startup failures (an unloadable profile, a duplicate tool registration,
 a V1 profile without a keyring backend, a registered backend that refuses the
 enrolled-owner read) also cause the process to exit 1 before serving any
-request. A refused argument or an unusable profile name exits 2. Without a
-keyring backend, a profile that does not select the V1 engine starts, and its
-signing tools refuse at call time. These are operator-side environment problems, not
-agent-recoverable at runtime.
+request. So does `wallet.process_hardening_failed` on Linux, before the server
+reads its arguments. A refused argument or an unusable profile name exits 2.
+Without a keyring backend, a profile that does not select the V1 engine starts.
+Its signing tools refuse at call time, and so do the previews that return a
+commit nonce: `stellar_pay`, `stellar_create_account`, `stellar_trustline`, and
+`stellar_claim` with `nonce.mint_failed`, and `stellar_mpp_charge_prepare`. These
+are operator-side environment problems, not agent-recoverable at runtime.
 
 ## Halted-profile codes
 
@@ -1213,8 +1217,10 @@ form-urlencoded body or a non-string field value.
 MPP codes are closed and redacted. Input/selection failures include
 `mpp.challenge_invalid`, `mpp.challenge_ambiguous`,
 `mpp.challenge_mismatch`, `mpp.challenge_expired`, `mpp.unsupported_method`,
-`mpp.unsupported_intent`, `mpp.unsupported_mode`, `mpp.network_forbidden`, and
-`mpp.input_too_large`. Approval/state/signing failures include
+`mpp.unsupported_intent`, `mpp.unsupported_mode`, `mpp.network_forbidden`,
+`mpp.input_too_large`, and `mpp.input_unreadable`. The last one means that an
+input file or stdin is missing, a link, no regular file, or unreadable: correct
+the path. Approval/state/signing failures include
 `mpp.approval_required`, `mpp.approval_invalid`,
 `mpp.authorization_not_found`, `mpp.authorization_replayed`,
 `mpp.authorization_indeterminate`, `mpp.state_unavailable`,
@@ -1240,18 +1246,24 @@ operator problems that retrying will not clear.
 Two refusals are exceptions, and each has its own
 message: a concurrent update says that the state changed during this update, and
 a held lock says that the MPP state or the approval store is locked. After
-either one refuses a commit, check the status of the authorization first. Over
-MCP the nonce of that commit is spent. Prepare the same challenge again only for
-a live authorization that is not claimed. Reconcile every uncertain or withheld
-outcome without signing again.
-Its call causes (malformed
-identifier, an input file that is not a bounded regular file) mean the call was
-wrong. Correct it and retry. A malformed identifier answers this way on every
-store state, so it never reveals whether a profile has MPP state.
+either one refuses a commit, check the status of the authorization first. For a
+live authorization that is not claimed, repeat the MCP commit with the same
+nonce. A refusal before the commit records its nonce leaves it usable, for
+example while `approve` holds the approval store. If the repeat returns
+`nonce.replayed` or `nonce.expired`, prepare the same challenge again. Reconcile
+every uncertain or withheld outcome without signing again.
+Its call cause is a malformed
+identifier: the call was wrong. Correct it and retry. A malformed identifier
+answers this way on every store state, so it never reveals whether a profile has
+MPP state.
 
 `wallet.clock_error` from an MPP command or tool means the host clock cannot be
-read. The call refuses before it opens the store and changes no MPP state. Ask
-the operator to correct the host clock, then retry.
+read. The call refuses before it opens the store and changes no MPP state.
+`stellar-agent mpp charge authorize` and `stellar_mpp_charge_commit` read the
+clock again before they sign. A refusal there signs nothing and leaves the charge
+and the commit nonce usable. Ask the operator to correct the host clock, then
+retry. If the MCP commit then returns `nonce.expired`, prepare the same challenge
+again.
 
 The MPP verbs that write an audit row before returning (charge commit, record
 receipt, reconcile, prune) answer an audit-log problem under its own `audit.*`

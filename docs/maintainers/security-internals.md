@@ -1019,7 +1019,8 @@ explicit mode selects sign, submit or auth entry. It runs:
    `transaction_effects_for_sources` under the profile's wallet key. A key
    that does not parse counts every source and fee payer as the wallet.
 2. Refuse decoder errors: malformed, legacy, negative-field and unreadable
-   memo errors with `sep43.invalid_xdr`; merges and authority changes with
+   memo errors, a malformed asset code of a valued operation and a trustline
+   on XLM with `sep43.invalid_xdr`; merges and authority changes with
    `policy.deny.unsizable_value_effect`.
 3. Refuse any unvalued effect unless `opaque_signing_opted_in` holds for the
    tool's own descriptor.
@@ -1101,7 +1102,7 @@ returns `submission.record_unavailable` and withholds the signature. Its
 | Payment, path payment (either kind) | `stellar_pay_commit` rule, a wallet payment to itself included; an incoming payment from another source has no effect |
 | Create claimable balance | One `stellar_pay_commit` leg per claimant other than the source and, for another source, the wallet; a wallet-sourced balance with no other claimant takes one leg to the wallet |
 | Create account | `stellar_create_account_commit` rule |
-| Change trust (native or credit asset) | `stellar_trustline_commit` rule; a wallet-sourced pool share line is its own trustline operation without an asset, another source's has no effect |
+| Change trust (credit asset; XLM refuses as malformed) | `stellar_trustline_commit` rule; a wallet-sourced pool share line is its own trustline operation without an asset, another source's has no effect |
 | Claim claimable balance | `stellar_claim_commit` rule |
 | Source-account token `transfer`, `transfer_from`, `approve`, `burn`, `burn_from` | `stellar_pay_commit` rule with the contract address as asset; a zero approval has no effect |
 | Contract call with an unvalued node (mixed tree) | Needs the opt-in; each retained token leg still takes the pay rule |
@@ -1442,9 +1443,9 @@ The domain constant versions the preimage layout, so a tag computed over any oth
 
 ### In-memory replay window and boot_nonce fail-closed
 
-`ReplayWindow` is a `HashMap`-backed single-use tracker with TTL eviction, held per `WalletServer` instance. It is not persisted across process restarts. The fail-closed-on-restart property comes from `boot_nonce`: a 16-byte `OsRng` value initialized once per process and never persisted. A nonce minted before a restart carries the old `boot_nonce` baked into its HMAC tag, so after restart the recomputed tag differs and the nonce is rejected (`HmacMismatch`). An empty post-restart replay map alone would accept a pre-restart nonce on first presentation, so the `boot_nonce` carries the restart check. No persistent counter exists, so no operator setting turns this check off.
+`ReplayWindow` is a `HashMap`-backed single-use tracker, held per `WalletServer` instance. It keeps a consumed nonce for its lifetime and one more day. It is not persisted across process restarts. The fail-closed-on-restart property comes from `boot_nonce`: a 16-byte `OsRng` value initialized once per process and never persisted. A nonce minted before a restart carries the old `boot_nonce` baked into its HMAC tag, so after restart the recomputed tag differs and the nonce is rejected (`HmacMismatch`). An empty post-restart replay map alone would accept a pre-restart nonce on first presentation, so the `boot_nonce` carries the restart check. No persistent counter exists, so no operator setting turns this check off.
 
-A commit call checks the tag and the expiry before it takes the lock of the window, because the check reads the keyring. Under the lock it reads the clock once, checks the expiry again, evicts the expired nonces at that same reading, and records its own. A consumed nonce that another call evicted has expired by then, so it is refused with `nonce.expired`. An unreadable clock refuses with `wallet.clock_error` and records nothing.
+A commit call checks the tag and the expiry before it takes the lock of the window, because the check reads the keyring. Under the lock it reads the clock once, checks the expiry again, evicts the nonces that expired a day or more before that same reading, and records its own. A consumed nonce that another call evicted has expired by then, so it is refused with `nonce.expired`. A consumed nonce that is valid again because the clock stepped back by up to a day is still in the window, so it is refused with `nonce.replayed`. An unreadable clock refuses with `wallet.clock_error` and records nothing. `stellar_mpp_charge_commit` checks the tag and the expiry once more at its entry, before it reads the state of the charge, and makes this call before it claims the charge. Its commit counts from the clock reading of this call.
 
 ### Key residency and rotation
 
@@ -2146,7 +2147,7 @@ envelope they return.
 
 ### Endpoint identity is authoritative
 
-The declaration states which network the caller intends; the probe states which network the endpoint is, and the second decides. Transport failures are retried with bounded exponential backoff under the caller's own deadline, the pre-send budget inside a submission, using the retryability classification of `sendTransaction` with one exception. An answer whose body does not deserialize, such as one without `protocolVersion` or with a value of the wrong type, is not retried. The endpoint answered, and a retry would only spend the deadline on the same answer. A passphrase mismatch is a verdict rather than a transport fault and is not retried. An HTTP 401 or 403 answer is not retried either: the endpoint refused the request's credential, and the same request gets the same answer. `get_health_within` and `fetch_account_signers` share this classification. The probe is fail closed: it never falls back to the declaration.
+The declaration states which network the caller intends; the probe states which network the endpoint is, and the second decides. Transport failures are retried with bounded exponential backoff under the caller's own deadline, the pre-send budget inside a submission, using the retryability classification of `sendTransaction` with two exceptions. An answer whose JSON does not deserialize, such as one without `protocolVersion` or with a value of the wrong type, is not retried. The endpoint answered, and a retry would only spend the deadline on the same answer. A body that starts with neither `{` nor `[`, such as HTML or an empty body, is a transport error in `jsonrpsee` and is sent up to five times. These requests are reads; neither send path retries such an answer to `sendTransaction`. A passphrase mismatch is a verdict rather than a transport fault and is not retried. An HTTP 401 or 403 answer is not retried either: the endpoint refused the request's credential, and the same request gets the same answer. `get_health_within` and `fetch_account_signers` share this classification. The probe is fail closed: it never falls back to the declaration.
 
 The outcomes, in the order the check reaches them:
 
@@ -2235,7 +2236,7 @@ Loading the profile reads no credential; building a client reads it only when th
 - A different URL gets no credential, including CLI overrides and agent-supplied URLs.
   An agent therefore cannot forward a provider key to another endpoint.
 - CLI `balances` always uses a standalone client without credentials.
-  CLI `fees stats` uses the primary provider credential only with `--profile`.
+  CLI `fees stats` uses the primary provider credential only when `--profile` or `STELLAR_AGENT_PROFILE` names a profile.
   Profile-based classic reads, classic CLI and MCP transactions, and x402 primary clients use the primary role's binding.
   MCP fee overrides must pass origin validation and still satisfy exact URL matching before receiving a credential.
   Cross-check witnesses use the oracle role's binding.
@@ -2384,8 +2385,8 @@ Each criterion is a `Box<dyn Criterion>` (`Send + Sync`) with a snake_case kind 
 | `bundle_rate_limit` | Rate limit across a bundle |
 | `quorum_satisfied` | Refuses in shipped CLI and MCP dispatch paths because no quorum view is supplied |
 | `home_domain_resolved` | Counterparty `stellar.toml` resolved/cached (contract counterparties only, see below) |
-| `sep10_session_active` | Refuses in shipped CLI and MCP dispatch paths because no SEP-10 session view is supplied |
-| `sep45_session_active` | Refuses in shipped CLI and MCP dispatch paths because no SEP-45 session view is supplied |
+| `sep10_session_active` | Refuses in shipped CLI and MCP dispatch paths because no SEP-10 session view is supplied; `profile sign-policy`, signed `profile policy add-counterparty`, `profile enable-protections`, `profile policy-check` without `--origin`, and `approve credential enroll --origin-from` refuse a body that holds it |
+| `sep45_session_active` | Refuses in shipped CLI and MCP dispatch paths because no SEP-45 session view is supplied; `profile sign-policy`, signed `profile policy add-counterparty`, `profile enable-protections`, `profile policy-check` without `--origin`, and `approve credential enroll --origin-from` refuse a body that holds it |
 | `total_budget` | Non-renewing allocation of one asset per signed policy, on v2 `allow` rules; its epoch is the policy digest |
 | `balance_floor` | Absolute native floor over an observed account read, v2 only |
 | `memo_binding` | Required memo per bound `G...` destination, v2 only |
@@ -2868,8 +2869,12 @@ stored outcome. Reusing the approval under another `business_id` returns
 signed bytes refuses with `submission.tx_already_submitted`.
 Authorization operations share `stellar_agent_network::clock::now_ms`. Clock failure reports
 `wallet.clock_error`. Every MPP command and tool, `profile reset-mpp-state`
-included, reads that clock once before its first effect. Every MPP check of the
-call uses that time; the MCP dispatch gate and the window store read their own.
+included, reads that clock before its first effect. Every MPP check of the call
+uses that time, except in a charge commit. The commit reads the clock again
+after the key store calls before the claim, and its last approval check, claim
+and signature count from there. The payer key loads after these checks, so a wait
+for that key is not counted. The MCP dispatch gate and the window store read
+their own.
 A witness bound to another envelope or intent reports
 `network.witness_unavailable` with `WitnessUnavailableReason::EnvelopeMismatch { part }`.
 The message contains "cross-check refused: the transaction's {part} does not
@@ -3954,7 +3959,7 @@ The inherited `store_mismatch` label retains the generic authorization-refusal w
 
 ### Injected views fail closed when absent
 
-Several criteria need state the core crate cannot fetch itself (account reserves, identity, counterparty cache, SEP-10/SEP-45 sessions, quorum). The optional views on `EvalContext` are `AccountReservesView`, `AccountIdentityView`, `CounterpartyCacheView`, `Sep10SessionView`, `Sep45SessionView`, and `QuorumView`. They keep core independent of the network and smart-account crates. `stellar-agent-network::policy_view` provides the account adapters used by CLI and MCP handlers, and `network::counterparty` provides the cache snapshot. Shipped dispatch paths populate no session or quorum views, so criteria requiring them refuse. When a configured criterion's required view is `None`, the criterion returns `Err(PolicyError::CriterionEvaluationFailed)` rather than silently passing: `minimum_reserve` with no `account_view`, `sep10_session_active` with no session view, and `home_domain_resolved` with no counterparty cache all fail closed. `minimum_reserve` denies a call whose value it cannot size with `policy.deny.unsizable_value_effect` before it reads the account view. `AccountIdentityView` is deliberately a separate trait with no default methods so a missing `home_domain` cannot become a silent allow.
+Several criteria need state the core crate cannot fetch itself (account reserves, identity, counterparty cache, SEP-10/SEP-45 sessions, quorum). The optional views on `EvalContext` are `AccountReservesView`, `AccountIdentityView`, `CounterpartyCacheView`, `Sep10SessionView`, `Sep45SessionView`, and `QuorumView`. They keep core independent of the network and smart-account crates. `stellar-agent-network::policy_view` provides the account adapters used by CLI and MCP handlers, and `network::counterparty` provides the cache snapshot. Shipped dispatch paths populate no session or quorum views, so criteria requiring them refuse. Because the wallet keeps no login session, `refuse_unmeetable_criteria` refuses the two session criteria in `profile sign-policy`, signed `profile policy add-counterparty`, `profile enable-protections`, `profile policy-check` without `--origin`, and `approve credential enroll --origin-from`. `cli-launch` runs `profile policy-check --origin` on the installed policy, so that form accepts them. The loader still accepts them, so an installed signed policy keeps its other rules and its approval address. When a configured criterion's required view is `None`, the criterion returns `Err(PolicyError::CriterionEvaluationFailed)` rather than silently passing: `minimum_reserve` with no `account_view`, `sep10_session_active` with no session view, and `home_domain_resolved` with no counterparty cache all fail closed. `minimum_reserve` denies a call whose value it cannot size with `policy.deny.unsizable_value_effect` before it reads the account view. `AccountIdentityView` is deliberately a separate trait with no default methods so a missing `home_domain` cannot become a silent allow.
 
 `balance_floor` reads its account through the same `account_view`. An `ObservedAccount`, constructed immediately after a live account read, supplies its ledger and time; a `FloorInput` supplies effective native reservations. Missing or future-dated facts refuse with `account.unread`; an observation older than 120,000 ms refuses with `account.stale`. Native aliases and the network's native asset contract share checked debit and fee arithmetic with `minimum_reserve`. The floor is absolute; protocol reserve plus margin remains an independent criterion.
 

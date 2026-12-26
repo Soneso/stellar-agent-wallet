@@ -3,6 +3,7 @@
 use crate::{
     asset_id::CanonicalAsset,
     error::{NetworkError, WitnessUnavailableReason},
+    policy::v1::asset_equivalence::assets_equivalent,
     profile::{
         ProtectionRequirements,
         caip2::Caip2,
@@ -187,17 +188,7 @@ impl<'a> ThresholdSet<'a> {
     ) -> Option<i128> {
         let profile = self.profile_threshold_for(asset);
         let signed = self.signed.and_then(|table| {
-            table
-                .iter()
-                .filter(|(key, _)| {
-                    crate::policy::v1::asset_equivalence::assets_equivalent(
-                        key,
-                        &asset.to_string(),
-                        self.network_passphrase,
-                    )
-                })
-                .map(|(_, value)| *value)
-                .min()
+            self.equivalent_threshold(table.iter().map(|(key, value)| (key, *value)), asset)
         });
         let composed = match (profile, signed) {
             (Some(profile), Some(signed)) => {
@@ -236,28 +227,29 @@ impl<'a> ThresholdSet<'a> {
         }
     }
 
-    /// Looks up direct identities, classic SAC equivalents, then the native SAC.
+    /// The native threshold for XLM and its SAC, else the table's threshold for
+    /// either name of the asset.
     #[must_use]
     fn profile_threshold_for(&self, asset: &CanonicalAsset) -> Option<i128> {
-        if *asset == CanonicalAsset::Native {
-            return Some(i128::from(self.native_stroops));
+        if self.is_native(asset) {
+            Some(i128::from(self.native_stroops))
+        } else {
+            self.equivalent_threshold(self.table.iter(), asset)
         }
-        if let Some(value) = self.table.get(asset) {
-            return Some(value);
-        }
-        if let CanonicalAsset::Contract(id) = asset {
-            for (key, value) in self.table.iter() {
-                if matches!(key, CanonicalAsset::Classic { .. })
-                    && key.sac_contract_id(self.network_passphrase).as_ref() == Some(id)
-                {
-                    return Some(value);
-                }
-            }
-            if self.is_native(asset) {
-                return Some(i128::from(self.native_stroops));
-            }
-        }
-        None
+    }
+
+    /// The smallest threshold of `entries` whose key names `asset`, directly or
+    /// as its SAC on the set's network.
+    fn equivalent_threshold(
+        &self,
+        entries: impl Iterator<Item = (impl ToString, i128)>,
+        asset: &CanonicalAsset,
+    ) -> Option<i128> {
+        let asset = asset.to_string();
+        entries
+            .filter(|(key, _)| assets_equivalent(&key.to_string(), &asset, self.network_passphrase))
+            .map(|(_, value)| value)
+            .min()
     }
 }
 
@@ -607,41 +599,54 @@ mod tests {
         }
     }
 
+    /// A threshold under either name of a token applies to both names, and a
+    /// key of another token to neither. On mainnet the lower of the signed and
+    /// the unsigned threshold applies.
     #[test]
-    fn requirement_contract_matches_sac_equivalent_classic_key() {
-        let asset = classic();
+    fn a_threshold_applies_to_both_names_of_a_token() {
+        let classic = classic();
         let contract =
-            CanonicalAsset::contract(&asset.sac_contract_id(TESTNET_PASSPHRASE).unwrap()).unwrap();
-        let signed = BTreeMap::from([(asset.to_string(), 300)]);
-        let table = CrossCheckThresholds::new(BTreeMap::from([(asset, 200)])).unwrap();
-        let thresholds = ThresholdSet {
-            signed: Some(&signed),
-            native_stroops: 100,
-            table: &table,
-            network_passphrase: TESTNET_PASSPHRASE,
-        };
-        assert_eq!(
-            thresholds.threshold_for(Caip2::Testnet, &contract),
-            Some(200)
-        );
-        assert_eq!(
-            thresholds.threshold_for(Caip2::Mainnet, &contract),
-            Some(200)
-        );
-        assert_eq!(
-            cross_check_requirement(
-                Caip2::Mainnet,
-                CrossCheckValue::Amount {
-                    asset: &contract,
-                    base_units: 200
-                },
-                &thresholds,
-                true,
-                false
-            )
-            .unwrap(),
-            CrossCheckRequirement::Required
-        );
+            CanonicalAsset::contract(&classic.sac_contract_id(TESTNET_PASSPHRASE).unwrap())
+                .unwrap();
+        let other =
+            CanonicalAsset::contract(&stellar_strkey::Contract([9; 32]).to_string()).unwrap();
+        let signed = BTreeMap::from([(classic.to_string(), 300)]);
+        for key in [&classic, &contract, &other] {
+            let table = CrossCheckThresholds::new(BTreeMap::from([(key.clone(), 200)])).unwrap();
+            let unsigned = ThresholdSet {
+                signed: None,
+                native_stroops: 100,
+                table: &table,
+                network_passphrase: TESTNET_PASSPHRASE,
+            };
+            let both = ThresholdSet {
+                signed: Some(&signed),
+                ..unsigned
+            };
+            for asset in [&classic, &contract] {
+                let (alone, composed) = if *key == other {
+                    (None, 300)
+                } else {
+                    (Some(200), 200)
+                };
+                assert_eq!(unsigned.threshold_for(Caip2::Testnet, asset), alone);
+                assert_eq!(both.threshold_for(Caip2::Mainnet, asset), Some(composed));
+                assert_eq!(
+                    cross_check_requirement(
+                        Caip2::Mainnet,
+                        CrossCheckValue::Amount {
+                            asset,
+                            base_units: composed
+                        },
+                        &both,
+                        true,
+                        false
+                    )
+                    .unwrap(),
+                    CrossCheckRequirement::Required
+                );
+            }
+        }
     }
 
     #[test]

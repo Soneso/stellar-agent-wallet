@@ -26,6 +26,7 @@ use stellar_xdr::{
 };
 
 use crate::server::WalletServer;
+use crate::tools::common::tests::{WallClockSlot, fixture_wall_clock, wall_clock_secs};
 
 pub(crate) const HOME: &str = "anchor.example.com";
 /// The host of the web auth endpoint the identity transport points at.
@@ -66,15 +67,25 @@ pub(crate) fn envelope_payload_hash(envelope: &str, passphrase: &str) -> [u8; 32
     transaction_payload_hash(&v1_envelope(envelope).tx, passphrase)
 }
 
-/// A challenge for `client_key` under `passphrase`, signed by the server key
-/// and by `extra_signatures` further keys with other hints.
-fn challenge_xdr(client_key: [u8; 32], passphrase: &str, extra_signatures: usize) -> String {
+/// The lifetime that SEP-10 recommends for a challenge.
+const CHALLENGE_LIFETIME_SECS: u64 = 900;
+
+/// How long before its fetch a challenge becomes valid. A test can set the
+/// clock back by less than this and still log in.
+pub(crate) const CHALLENGE_VALID_BEFORE_SECS: u64 = 60;
+
+/// A challenge for `client_key` under `passphrase`, dated at `now` in Unix
+/// seconds, that expires after `lifetime_secs`, signed by the server key and by
+/// `extra_signatures` further keys with other hints.
+fn challenge_xdr(
+    client_key: [u8; 32],
+    passphrase: &str,
+    lifetime_secs: u64,
+    extra_signatures: usize,
+    now: u64,
+) -> String {
     use base64::Engine as _;
     let server = server_key();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
     let name = |text: &str| -> String64 {
         StringM::<64>::try_from(text.as_bytes().to_vec())
             .unwrap()
@@ -106,8 +117,8 @@ fn challenge_xdr(client_key: [u8; 32], passphrase: &str, extra_signatures: usize
         fee: 100,
         seq_num: SequenceNumber(0),
         cond: Preconditions::Time(TimeBounds {
-            min_time: TimePoint(now - 60),
-            max_time: TimePoint(now + 900),
+            min_time: TimePoint(now - CHALLENGE_VALID_BEFORE_SECS),
+            max_time: TimePoint(now + lifetime_secs),
         }),
         memo: Memo::None,
         operations,
@@ -152,6 +163,8 @@ pub(crate) struct Sep10Control {
     pub(crate) testnet: AtomicBool,
     /// Challenges name this account instead of the requested one.
     pub(crate) other_account: Mutex<Option<[u8; 32]>>,
+    /// Challenges expire after this time instead of [`CHALLENGE_LIFETIME_SECS`].
+    pub(crate) challenge_lifetime_secs: Mutex<Option<u64>>,
     /// Further decorated signatures beside the server's.
     pub(crate) extra_signatures: AtomicUsize,
     /// The POST answers 400 whatever it carries.
@@ -166,6 +179,8 @@ pub(crate) struct Sep10Control {
     pub(crate) served: Mutex<Vec<Served>>,
     /// The POSTs whose client signature verified.
     pub(crate) verified_posts: AtomicUsize,
+    /// The clock that dates the challenges, which the RPC doubles read too.
+    wall_clock: WallClockSlot,
     /// Every JWT answered.
     pub(crate) tokens: Mutex<Vec<String>>,
 }
@@ -202,7 +217,13 @@ impl wiremock::Respond for ChallengeResponder {
         let envelope = challenge_xdr(
             client,
             passphrase,
+            self.0
+                .challenge_lifetime_secs
+                .lock()
+                .unwrap()
+                .unwrap_or(CHALLENGE_LIFETIME_SECS),
             self.0.extra_signatures.load(Ordering::SeqCst),
+            wall_clock_secs(&self.0.wall_clock),
         );
         self.0.served.lock().unwrap().push(Served {
             account,
@@ -289,7 +310,10 @@ impl Sep10Double {
         use wiremock::Mock;
         use wiremock::matchers::{method, path};
         let server = wiremock::MockServer::start().await;
-        let control = Arc::new(Sep10Control::default());
+        let control = Arc::new(Sep10Control {
+            wall_clock: fixture_wall_clock(),
+            ..Sep10Control::default()
+        });
         Mock::given(method("GET"))
             .and(path("/.well-known/stellar.toml"))
             .respond_with(
@@ -324,6 +348,19 @@ impl Sep10Double {
             .unwrap()
     }
 
+    /// Requests a challenge for `account` and returns its transaction.
+    pub(crate) async fn challenge(&self, account: &str) -> Transaction {
+        let served: serde_json::Value = Self::http()
+            .get(format!("{}?account={account}", self.endpoint()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v1_envelope(served["transaction"].as_str().unwrap()).tx
+    }
+
     /// Points the server's authorized identity gate at this double.
     pub(crate) fn install(&self, server: &mut WalletServer) {
         server.set_x402_identity_transport_for_test(
@@ -356,15 +393,7 @@ async fn a_changed_challenge_is_refused() {
     let client = SigningKey::from_bytes(&[0x42; 32]);
     let account = strkey(client.verifying_key().to_bytes());
     let http = Sep10Double::http();
-    let served: serde_json::Value = http
-        .get(format!("{}?account={account}", double.endpoint()))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let served = v1_envelope(served["transaction"].as_str().unwrap()).tx;
+    let served = double.challenge(&account).await;
     let mut changed = served.clone();
     changed.fee += 1;
     for (posted, signed, status) in [

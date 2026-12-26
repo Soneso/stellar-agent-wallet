@@ -110,7 +110,8 @@ pub(crate) mod pin;
 pub mod signature;
 
 pub use attestation::{ATTESTATION_DOMAIN_TAG, ToolsetAttestation, load_auditor_trust_set};
-pub use error::ToolsetInstallError;
+pub use error::{PIN_RECORD_REMEDY, ToolsetInstallError};
+pub use extract::check_not_symlink_leaf;
 pub use hash::sha256_hex_of;
 pub use lock::{
     InstallationPinKeyLock, TOOLSET_PIN_KEY_LOCK_FILE_NAME, TOOLSETS_LOCK_FILE_NAME, ToolsetsLock,

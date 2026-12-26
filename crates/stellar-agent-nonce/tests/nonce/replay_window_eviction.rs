@@ -1,8 +1,9 @@
-//! Verify that ReplayWindow::evict_expired correctly shrinks the window.
+//! Verify that ReplayWindow::evict_expired keeps a nonce for a day after its
+//! expiry and then drops it.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use stellar_agent_nonce::ReplayWindow;
+use stellar_agent_nonce::{CONSUMED_NONCE_RETENTION_MS, ReplayWindow};
 
 fn make_nonce(tag: u8) -> [u8; 48] {
     let mut n = [0u8; 48];
@@ -24,10 +25,12 @@ fn replay_window_eviction_removes_expired_entries() {
 
     assert_eq!(w.len(), 5);
 
-    // Evict entries with expiry ≤ 3_000.
+    // Expired entries stay for the retention.
     w.evict_expired(3_000);
+    assert_eq!(w.len(), 5);
 
-    // Entries 1, 2, 3 (expiry ≤ 3000) are gone; 4 and 5 remain.
+    // A day later entries 1, 2, 3 (expiry ≤ 3000) are gone; 4 and 5 remain.
+    w.evict_expired(3_000 + CONSUMED_NONCE_RETENTION_MS);
     assert_eq!(
         w.len(),
         2,
@@ -41,7 +44,7 @@ fn replay_window_eviction_of_all_entries() {
     let mut w = ReplayWindow::new();
     w.record_for_test(make_nonce(10), 100).unwrap();
     w.record_for_test(make_nonce(11), 200).unwrap();
-    w.evict_expired(999_999);
+    w.evict_expired(999_999 + CONSUMED_NONCE_RETENTION_MS);
     assert!(w.is_empty());
 }
 
@@ -60,7 +63,7 @@ fn evicted_nonce_can_be_reused() {
     let mut w = ReplayWindow::new();
     let n = make_nonce(42);
     w.record_for_test(n, 100).unwrap();
-    w.evict_expired(200); // evict it
+    w.evict_expired(200 + CONSUMED_NONCE_RETENTION_MS); // evict it
     assert!(w.is_empty());
     // Re-recording should succeed (not Replayed).
     w.record_for_test(n, 9_999_000).unwrap();

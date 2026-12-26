@@ -95,6 +95,7 @@ use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::profile::halt::{
     self, HaltError, HaltMarker, HaltState, validate_halt_reason,
 };
+use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_core::profile::schema::{Profile, canonical_data_root};
 use stellar_agent_network::audit_acquisition;
 use stellar_agent_network::keyring::init_platform_keyring_store;
@@ -406,7 +407,8 @@ fn marker_removal_error(name: &str, error: &HaltError) -> WalletError {
             source_kind,
             message: format!(
                 "{message}; the profile stays halted and the profile_resumed row records this attempt; \
-                 fix the marker file or its directory, then run \"stellar-agent profile resume --profile {name}\" again"
+                 fix the marker file or its directory, then run \"stellar-agent profile resume --profile {}\" again",
+                shell_word(name)
             )
             .into(),
         },
@@ -645,5 +647,20 @@ mod tests {
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(json["halted"], true);
         assert!(json["halted_at"].is_null());
+    }
+
+    #[test]
+    fn a_marker_that_stays_names_a_quoted_resume_command() {
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        let error = marker_removal_error(
+            NAME_TO_QUOTE,
+            &HaltError::Io {
+                path: "marker".into(),
+                source: std::io::ErrorKind::PermissionDenied.into(),
+            },
+        );
+        assert_commands_quote_the_name(&error.to_string());
     }
 }

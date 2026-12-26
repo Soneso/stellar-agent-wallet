@@ -12,6 +12,8 @@
 ///
 /// # Variant groups
 ///
+/// - **Submission** (`ChallengePosted`), which wraps a failure after the signed
+///   challenge was posted.
 /// - **Challenge structure** (`InvalidSequenceNumber`, `InvalidTimeBounds`,
 ///   `ChallengeExpired`, `ChallengeNotYetValid`, `InvalidSourceAccount`,
 ///   `MissingOperations`, `InvalidFirstOperation`, `InvalidNonceLength`,
@@ -53,26 +55,27 @@ pub enum Sep10Error {
         detail: String,
     },
 
-    /// The challenge has expired: the current time is past the max bound.
+    /// The challenge has expired: the checked time is at or past the max bound.
     ///
-    /// SEP-10 challenges use a 15-minute window.
-    #[error("challenge expired: exp {exp_unix} <= now {now_unix}")]
+    /// The server chooses the bound. SEP-10 recommends 15 minutes.
+    #[error("challenge expired: exp {exp_unix} <= now {now_unix}; start the login again")]
     ChallengeExpired {
         /// The `max_time` bound from the challenge's time bounds (Unix seconds).
         exp_unix: u64,
-        /// The current time passed to `parse_and_validate` (Unix seconds).
+        /// The time the bound was checked against (Unix seconds).
         now_unix: u64,
     },
 
-    /// The challenge is not yet valid: the current time is before the min bound.
+    /// The challenge is not yet valid: the checked time is before the min bound.
     ///
-    /// The server's clock may be skewed, or the challenge was generated for the
-    /// future. Rejected fail-closed.
+    /// The server's clock runs ahead of the wallet's, the wallet's clock was set
+    /// back after the fetch, or the challenge was generated for the future.
+    /// Rejected fail-closed.
     #[error("challenge not yet valid: min {min_unix} > now {now_unix}")]
     ChallengeNotYetValid {
         /// The `min_time` bound from the challenge's time bounds (Unix seconds).
         min_unix: u64,
-        /// The current time passed to `parse_and_validate` (Unix seconds).
+        /// The time the bound was checked against (Unix seconds).
         now_unix: u64,
     },
 

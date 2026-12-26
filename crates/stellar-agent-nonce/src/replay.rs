@@ -1,9 +1,10 @@
 //! In-memory replay-window for single-use nonce enforcement.
 //!
 //! The [`ReplayWindow`] tracks 48-byte nonces (salt + HMAC tag) that have been
-//! consumed, with TTL-based eviction.  It is in-memory only; a process restart
-//! wipes it, which is the fail-closed-on-restart property (combined with
-//! the `boot_nonce` HMAC input in [`crate::NonceMint`]).
+//! consumed, and forgets each one a day after its lifetime.  It is in-memory
+//! only; a process restart wipes it, which is the fail-closed-on-restart
+//! property (combined with the `boot_nonce` HMAC input in
+//! [`crate::NonceMint`]).
 //!
 //! Every byte of the 48-byte key is covered by the HMAC tag: the tag is
 //! computed over the salt and the request.  A nonce with a changed byte
@@ -20,10 +21,10 @@
 //! # Memory bound
 //!
 //! Each entry is `48 (full nonce) + 8 (expiry u64) = 56 bytes` plus `HashMap`
-//! overhead (~72 bytes per entry on a 64-bit host).  At a burst rate of
-//! 1 000 nonces/second with a 5-minute TTL the window holds at most 300 000
-//! entries (~38 MiB).  Operators sustaining higher rates should call
-//! [`evict_expired`][ReplayWindow::evict_expired] more frequently.
+//! overhead (~72 bytes per entry on a 64-bit host).  An entry stays for the
+//! nonce's lifetime, at most 5 minutes, and [`CONSUMED_NONCE_RETENTION_MS`]
+//! after it.  At one commit per second the window therefore holds at most
+//! 86 700 entries (~11 MiB).
 //!
 //! ## Full 48-byte key
 //!
@@ -39,16 +40,24 @@ use std::collections::HashMap;
 use crate::error::NonceError;
 use crate::mint::NONCE_LEN;
 
+/// How long the window keeps a consumed nonce after its lifetime: one day.
+///
+/// An expired nonce is valid again on a clock that steps back.  After a step
+/// back by up to this time, a consumed nonce is still in the window or still
+/// expired.  A day covers the clock corrections of a running system, and it
+/// bounds the memory to the commits of about a day.
+pub const CONSUMED_NONCE_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // ReplayWindow
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// In-memory single-use nonce tracker with TTL eviction.
+/// In-memory single-use nonce tracker with time-based eviction.
 ///
 /// Each consumed nonce's full 48-byte value (salt + HMAC tag) is stored with
 /// its expiry timestamp.  The internal record path rejects a nonce that already
-/// exists (replay detected). [`evict_expired`] removes entries whose expiry is
-/// in the past.
+/// exists (replay detected). [`evict_expired`] removes an entry
+/// [`CONSUMED_NONCE_RETENTION_MS`] after its expiry.
 ///
 /// # Fail-closed on process restart
 ///
@@ -175,14 +184,16 @@ impl ReplayWindow {
         self.record(nonce, expiry_unix_ms)
     }
 
-    /// Removes all entries whose expiry is ≤ `now_unix_ms`.
+    /// Removes all entries whose expiry is at least
+    /// [`CONSUMED_NONCE_RETENTION_MS`] before `now_unix_ms`.
     ///
     /// Call this periodically (e.g. before or after each verify) to bound
     /// memory usage.  It is safe to skip eviction if nonce throughput is low.
     ///
     /// The window accepts an evicted nonce again.  A caller therefore refuses
     /// an expired nonce at `now_unix_ms` or later before it records one; see
-    /// [`crate::NonceMint::check_not_expired`].
+    /// [`crate::NonceMint::check_not_expired`].  A clock that then steps back by
+    /// up to the retention cannot revive an evicted nonce.
     ///
     /// # Panics
     ///
@@ -191,7 +202,7 @@ impl ReplayWindow {
     /// # Examples
     ///
     /// ```
-    /// use stellar_agent_nonce::ReplayWindow;
+    /// use stellar_agent_nonce::{CONSUMED_NONCE_RETENTION_MS, ReplayWindow};
     ///
     /// let mut w = ReplayWindow::new();
     /// # #[cfg(feature = "test-helpers")]
@@ -199,11 +210,14 @@ impl ReplayWindow {
     /// w.record_for_test([1u8; 48], 1000).expect("insert");
     /// w.record_for_test([2u8; 48], 5000).expect("insert");
     /// w.evict_expired(2000);
-    /// assert_eq!(w.len(), 1);  // nonce [1u8;48] expired at 1000, now = 2000
+    /// assert_eq!(w.len(), 2);  // [1u8; 48] expired at 1000 and stays for a day
+    /// w.evict_expired(2000 + CONSUMED_NONCE_RETENTION_MS);
+    /// assert_eq!(w.len(), 1);
     /// # }
     /// ```
     pub fn evict_expired(&mut self, now_unix_ms: u64) {
-        self.inner.retain(|_, expiry| *expiry > now_unix_ms);
+        self.inner
+            .retain(|_, expiry| expiry.saturating_add(CONSUMED_NONCE_RETENTION_MS) > now_unix_ms);
     }
 }
 
@@ -278,8 +292,12 @@ mod tests {
         n3[0] = 0xBB;
         w.record(n3, 5000).unwrap();
 
-        w.evict_expired(2000);
-        // expiry 1000 <= 2000 → evicted; expiry 2000 <= 2000 → evicted; expiry 5000 > 2000 → kept.
+        // The day is a number here, so a changed retention fails this test.
+        w.evict_expired(2000 + 86_399_999);
+        // Expiry 1000 lies more than a day back → evicted; 2000 and 5000 → kept.
+        assert_eq!(w.len(), 2);
+        w.evict_expired(2000 + 86_400_000);
+        // Expiry 2000 lies a day back → evicted; 5000 → kept.
         assert_eq!(w.len(), 1);
     }
 

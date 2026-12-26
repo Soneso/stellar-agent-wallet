@@ -327,8 +327,9 @@ fn live_acceptance_entry(explicit: bool) -> Result<(), stellar_agent_core::error
 /// Selects the process role before either role initializes its runtime.
 ///
 /// Both roles harden on the initial thread before spawning any other thread.
-/// The tool role sets non-dumpable and exits on failure; the server role sets
-/// non-dumpable and no-new-privs so every server thread inherits both.
+/// Both set non-dumpable and exit with code 1 when that fails. The server role
+/// also sets no-new-privs, whose failure is a warning, so every server thread
+/// inherits both.
 /// Each role's body then runs on a thread of [`BODY_STACK_SIZE`] bytes.
 fn main() {
     #[allow(unused_mut)]
@@ -351,26 +352,32 @@ fn main() {
     }
     match role::select(&args, cfg!(windows)) {
         role::Role::Server { skip, display_name } => {
-            stellar_agent_mcp::entry::harden_process();
             #[allow(
                 clippy::expect_used,
                 reason = "no thread means no server, as no runtime does in run_server_process"
             )]
-            let code = on_body_thread(move || -> i32 {
-                #[cfg(not(feature = "live-platform-keyring"))]
-                let server_args = std::env::args().skip(skip);
-                #[cfg(feature = "live-platform-keyring")]
-                let server_args = args
-                    .into_iter()
-                    .skip(skip)
-                    .map(|arg| arg.into_string().expect("Unicode argument"));
-                stellar_agent_mcp::entry::run_server_process(display_name, server_args)
-            })
-            .expect("Failed starting the server thread");
+            let code = process_hardening::guarded_start(
+                stellar_agent_mcp::entry::harden_process,
+                |errno| process_hardening::report_server_refusal(&mut std::io::stderr(), errno),
+                || {
+                    on_body_thread(move || -> i32 {
+                        #[cfg(not(feature = "live-platform-keyring"))]
+                        let server_args = std::env::args().skip(skip);
+                        #[cfg(feature = "live-platform-keyring")]
+                        let server_args = args
+                            .into_iter()
+                            .skip(skip)
+                            .map(|arg| arg.into_string().expect("Unicode argument"));
+                        stellar_agent_mcp::entry::run_server_process(display_name, server_args)
+                    })
+                    .expect("Failed starting the server thread")
+                },
+            );
             std::process::exit(code)
         }
         role::Role::Tool => std::process::exit(process_hardening::guarded_start(
             process_hardening::harden_process,
+            process_hardening::report_tool_refusal,
             || {
                 on_body_thread(move || run(args))
                     .unwrap_or_else(|err| render_runtime_unavailable(&err))

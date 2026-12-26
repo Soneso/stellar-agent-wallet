@@ -47,10 +47,7 @@ pub enum DexPinError {
 
     /// The wallet has no code hash for this network, so it cannot check the
     /// router.
-    #[error(
-        "Soroswap router WASM hash pin not yet set for this network \
-         (TBD sentinel — verify on-chain and update pins.rs)"
-    )]
+    #[error("no verified Soroswap router code hash is available for this network")]
     PinNotSet,
 
     /// The network identifier is not a known one.
@@ -353,6 +350,10 @@ mod tests {
         let dummy = StellarRpcClient::new("http://localhost:1").expect("client constructs");
         let result = verify_soroswap_router_wasm("stellar:pubnet", &dummy, None).await;
         assert!(matches!(result, Err(DexPinError::PinNotSet)));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "no verified Soroswap router code hash is available for this network"
+        );
     }
 
     // ── Router executable shapes (mocked getLedgerEntries) ─────────────────

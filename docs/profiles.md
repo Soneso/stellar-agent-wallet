@@ -527,7 +527,7 @@ addresses (`C...`).
 Native aliases, including `native` and `xlm` in any case, are refused.
 CLI `pay`, `claim`, and `accounts create` report the refusal as `profile.load_failed`, and `profile show` as `validation.config_invalid`.
 Use `cross_check_threshold_stroops` for native XLM and its SAC.
-A classic key also covers its Stellar Asset Contract on the profile's network.
+A classic key also covers its Stellar Asset Contract on the profile's network, and a contract key also covers the classic asset.
 Naming both identities for one asset refuses the load.
 Values are non-negative integers or ASCII digit strings within the `i128` range.
 The string form supports values above TOML's integer range.
@@ -753,7 +753,7 @@ A client reads the key from the keyring when it is built for the role's URL from
 A URL that differs by any byte, such as a CLI flag or the `stellar_fee_stats` `rpc_url` input, gets no credential, and no keyring entry is opened.
 A standard testnet environment overlay of the role's URL keeps the credential, because the loader checked the record against the merged URL.
 
-These commands send the primary credential: `pay`, `claim`, `accounts create --sponsor`, `trustline`, `pool init`, `pool list`, `tx status`, `tx receipt clear`, and `fees stats --profile`.
+These commands send the primary credential: `pay`, `claim`, `accounts create --sponsor`, `trustline`, `pool init`, `pool list`, `tx status`, `tx receipt clear`, and `fees stats` when `--profile` or `STELLAR_AGENT_PROFILE` names a profile.
 The MCP classic tools send it too: `stellar_pay`, `stellar_create_account`, `stellar_trustline`, `stellar_claim` and their commits, `stellar_balances`, `stellar_transaction_status`, `stellar_fee_stats`, and the x402 tools.
 The SEP-43 transaction and auth-entry tools send the primary credential on their endpoint probe, signer-set reads, and account reads, and `stellar_sep43_sign_and_submit_transaction` sends it with its submission.
 The cross-check witness sends the oracle credential.
@@ -1224,7 +1224,9 @@ with the enrolled owner's seed in `WALLET_OWNER_SK`.
 clearing that variable. The command adds the signature table. It refuses a
 missing file with `sign_policy.policy_file_unreadable`, a key outside the policy
 schema with `sign_policy.canonicalization_failed`, and a body the engine would
-refuse with `sign_policy.policy_body_invalid`.
+refuse with `sign_policy.policy_body_invalid`. That code also refuses a policy
+with `sep10_session_active` or `sep45_session_active`; remove the criterion, then
+sign again. A policy that is already signed with one still loads.
 
 ### Mainnet policy body
 
@@ -1652,6 +1654,7 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `approval.origin_profile_mismatch` | The profile RP differs from the signed origin's host. |
 | `approval.listener_busy` | The configured socket of a one-shot consent or enrollment listener is occupied; use the running inbox. Persistent serve reports the bind failure as `internal.unexpected_state`. |
 | `approve.yes_refused_on_mainnet` | On mainnet, `--yes` refuses before store access in either build. |
+| `accounts.create.generate_requires_json` | `accounts create --generate` with `--output table` refuses before any effect, because only JSON output holds the new secret key. Omit `--output table`. |
 | `accounts.create.generate_refused_on_protected` | Creation on a profile with mainnet protections requires a destination public key. Generated keys are for standard testnet. |
 
 Policy denials retain their `policy.deny.*` codes, and balance floor denials

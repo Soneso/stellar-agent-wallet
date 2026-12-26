@@ -63,7 +63,7 @@ use stellar_agent_core::wallet::WalletLifecycleError;
 // construction and its inverse cannot drift apart.
 use stellar_agent_core::policy::v1::verified::OwnerKeySource;
 use stellar_agent_core::profile::name::{
-    OWNER_KEY_SERVICE_PREFIX, ProfileNameSource, derive_profile_name_from_owner_key,
+    OWNER_KEY_SERVICE_PREFIX, ProfileNameSource, derive_profile_name_from_owner_key, shell_word,
 };
 use stellar_agent_core::profile::owner_key::{OwnerKeyDecodeError, decode_owner_public_key};
 use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile, default_policy_dir};
@@ -356,8 +356,9 @@ fn resolve_owner_key(
             return Err(format!(
                 "policy.engine is 'v1' but the owner key entry of profile '{profile_name}' is in \
                  the older base64 form, which owner readers refuse; enroll the owner public key \
-                 again with `stellar-agent profile enroll-owner-key --profile {profile_name} \
-                 --force`; {verb} refuses (fail closed)"
+                 again with `stellar-agent profile enroll-owner-key --profile {} \
+                 --force`; {verb} refuses (fail closed)",
+                shell_word(&profile_name)
             ));
         }
         Err(_) => {
@@ -2786,6 +2787,34 @@ decision = "allow"
         let (raw, source) = owner_pubkey_raw("isolated-owner", "pay").unwrap();
         assert_eq!(source, OwnerKeySource::Keyring);
         assert_eq!(raw.as_str(), "keyring-owner");
+    }
+
+    /// The refusal of an older-form entry writes the profile name as one shell
+    /// argument.
+    #[test]
+    #[serial_test::serial]
+    fn the_older_form_refusal_quotes_the_profile_name() {
+        use base64::Engine as _;
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home_guard = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        put_owner_entry(
+            NAME_TO_QUOTE,
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x61; 32]),
+        );
+        let profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+            NAME_TO_QUOTE,
+            "s",
+            "a",
+            "n",
+            "a",
+        )
+        .build();
+        let refusal = resolve_owner_key("pay", &profile).err().unwrap();
+        assert_commands_quote_the_name(&refusal);
     }
 
     /// An older-form entry refuses the build and stays byte-identical.

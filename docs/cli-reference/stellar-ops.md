@@ -3,6 +3,8 @@
 See [Mainnet configurations and scope](../getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions.
 
+`accounts create --generate` with `--output table` refuses first of all, before
+the profile loads, with `accounts.create.generate_requires_json`.
 For `pay`, `claim`, `accounts create`, and `trustline`, reconciled profile
 loading precedes pure structural and build refusals. These precede endpoint
 flags, then disk halt and the loaded profile's protections.
@@ -127,7 +129,7 @@ coordination refusals and the remaining mainnet exclusions.
 
 Several flags recur across the commands on this page with the same meaning. Their full description lives in the [global conventions](index.md#global-conventions) section of the index:
 
-- `--profile <NAME>`: selects the [profile](../concepts.md). Every command on this page that loads a profile resolves it in the order the index documents: the flag, then `STELLAR_AGENT_PROFILE`, then `"default"`. For `accounts create`, `pay`, and `claim` a profile that resolves to no file is synthesized only when no name was given. For these commands, a name you supplied through the flag or the variable is refused if its file does not exist. `accounts deploy-c` resolves its network from the profile and opens its writer only with `--profile`. `fees stats` loads a profile only with `--profile`. Each command's table states its own default.
+- `--profile <NAME>`: selects the [profile](../concepts.md). Every command on this page that loads a profile resolves it in the order the index documents: the flag, then `STELLAR_AGENT_PROFILE`, then `"default"`. For `accounts create`, `pay`, and `claim` a profile that resolves to no file is synthesized only when no name was given. For these commands, a name you supplied through the flag or the variable is refused if its file does not exist. `accounts deploy-c` resolves its network from the profile and opens its writer only with `--profile`. `fees stats` loads a profile only when the flag or the variable names one. Each command's table states its own default.
 - `--network <NETWORK>`: optional assertion of the loaded profile's chain; a mismatch refuses before signing.
 - `--rpc-url <URL>`: optional standard-testnet endpoint override; protected profiles refuse its presence. Without it, the profile endpoint applies. Credentials are refused. An overriding URL gets the keyring credential only when it equals the profile's `rpc_url`.
 - `--output <FORMAT>`: `json` (default) or `table`.
@@ -169,7 +171,7 @@ Creates a new Stellar account in one of two mutually exclusive modes: a sponsore
 - Policy (sponsored mode only): After `--starting-balance`, the new account's public key and `--sponsor` are validated and before signing, the sponsored `CreateAccount` is evaluated against `--profile`'s policy engine. This is the same evaluation the `stellar_create_account` MCP tool runs. When no profile was named and no `default.toml` exists, an in-memory `Noop`-engine testnet profile is synthesized. So sponsored mode works without an authored profile file until an operator opts into `policy.engine = "v1"`. A profile named through `--profile` or `STELLAR_AGENT_PROFILE` whose file does not exist is refused (`profile.load_failed`). A profile file whose owner-key coordinate names a different profile is refused (`profile.name_mismatch`). Friendbot mode is not gated: it debits no wallet-held funds.
 - Network: Default builds enable the `mainnet-write` feature and admit configured mainnet sponsored creation. Builds with `--no-default-features` refuse it with `network.mainnet_write_forbidden`. Both builds admit configured protected testnet sponsorship. Friendbot mode refuses mainnet with `network.friendbot_mainnet_forbidden` and protected testnet with `profile.protected_writes_unavailable`. Friendbot funding is testnet-only. The Friendbot server pays its starting balance to an existing account below it. An HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case, exits `1` with `network.friendbot_account_already_funded`. The latter can follow an earlier creation attempt. Check the account balance before continuing.
 - Account identity: Provide the new account's G-strkey as the positional argument, or pass `--generate` to mint a fresh ed25519 keypair in-process. Exactly one is required.
-- Secret-key discipline: `--generate` returns the new S-strkey only in the `data.secret_key` field of a successful JSON output. It is never emitted in `--output table` and never logged. A run that fails after the send returns no secret, although the account can exist. To exclude that loss, create and save the key first and pass its G-strkey. Capture the secret from the JSON output and store it securely. The command output holds the seed, so do not write it to a log or a shared terminal.
+- Secret-key discipline: `--generate` returns the new S-strkey only in the `data.secret_key` field of a successful JSON output. It is never logged. `--generate` with `--output table` refuses with `accounts.create.generate_requires_json`, because the table does not show the secret. A run that fails after the send returns no secret, although the account can exist. To exclude that loss, create and save the key first and pass its G-strkey. Capture the secret from the JSON output and store it securely. The command output holds the seed, so do not write it to a log or a shared terminal.
 
 Sponsored creation on a protected profile requires an existing destination G-strkey,
 because a retry with `--generate` would name another account.
@@ -190,7 +192,7 @@ Argument groups (enforced by the parser):
 | Flag / arg | Meaning | Required | Default |
 |---|---|---|---|
 | `<NEW_G_STRKEY>` (positional) | G-strkey of the account to create | one of the account group | none |
-| `--generate` | Generate a fresh ed25519 keypair in-process; only successful JSON output returns the S-strkey | one of the account group | `false` |
+| `--generate` | Generate a fresh ed25519 keypair in-process; only successful JSON output returns the S-strkey, so `--output table` is refused | one of the account group | `false` |
 | `--profile <NAME>` | Profile supplying the chain and endpoints for either funding mode | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--sponsor <G_STRKEY>` | Sponsor/source account for the `CreateAccount` op | one of the mode group | none |
 | `--starting-balance <AMOUNT>` | Starting balance with explicit units, e.g. `"5 XLM"` (bare numbers rejected); at least two base reserves (1 XLM) | sponsored mode | none |
@@ -732,13 +734,13 @@ Fee-statistics group. Subcommand: `stats`.
 
 Fetches Stellar RPC fee statistics, the helper behind classic fee selection.
 
-- Signing: Read-only; no signing key access. With `--profile`, the client loads the profile's RPC provider credential from the keyring when one is configured and the URL it reads equals the profile's `rpc_url`.
-- Network: With `--profile`, load the profile and apply the [shared endpoint rules](index.md#rpc-endpoints). On standard testnet `--rpc-url` replaces the profile's endpoint; on protected profiles it refuses with `profile.non_overlayable_field`. Without `--profile`, use `--rpc-url`, else the testnet endpoint. Without a profile, `--rpc-url` must be an HTTPS URL without credentials; an `http` URL refuses with `validation.config_invalid`. An HTTP 401 or 403 answer reports `network.rpc_credential_refused`.
+- Signing: Read-only; no signing key access. With a profile that `--profile` or `STELLAR_AGENT_PROFILE` names, the client loads the profile's RPC provider credential from the keyring when one is configured and the URL it reads equals the profile's `rpc_url`.
+- Network: With a named profile, load the profile and apply the [shared endpoint rules](index.md#rpc-endpoints). On standard testnet `--rpc-url` replaces the profile's endpoint; on protected profiles it refuses with `profile.non_overlayable_field`. When neither names one, use `--rpc-url`, else the testnet endpoint, also when a profile `default` exists. Without a profile, `--rpc-url` must be an HTTPS URL without credentials; an `http` URL refuses with `validation.config_invalid`. An HTTP 401 or 403 answer reports `network.rpc_credential_refused`.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
-| `--profile <NAME>` | Profile whose RPC URL to use | optional | none (falls back to testnet default) |
-| `--rpc-url <URL>` | Endpoint override. Replaces a standard-testnet profile's endpoint and is refused with a protected profile; without `--profile`, an HTTPS URL without credentials | optional | profile endpoint, or testnet without `--profile` |
+| `--profile <NAME>` | Profile whose RPC URL to use | optional | `STELLAR_AGENT_PROFILE`, else none |
+| `--rpc-url <URL>` | Endpoint override. Replaces a standard-testnet profile's endpoint and is refused with a protected profile; without a named profile, an HTTPS URL without credentials | optional | profile endpoint, or testnet without a named profile |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
 
 Fee table output flushes after writing and sanitizes error messages, preserving the ` - ` error separator.
@@ -867,7 +869,8 @@ A receipt records `destination` when all payments share one M address, or for a 
 Differing destinations with at least one M address appear in `destinations`, with each payment's zero-based operation index and complete G or M address.
 Other receipts omit both fields. Authenticated recovery preserves this display provenance, which authorizes no retry or release.
 
-Asks the endpoint what became of `<HASH>`. For an ordinary testnet exposure it records a reported
+Asks the endpoint what became of `<HASH>`. A `--business-id` whose operation exposes no
+transaction hash shows the state that the wallet stored, without a request. For an ordinary testnet exposure it records a reported
 success on the receipt, unless the receipt of an untimed hold already records
 another outcome. The remaining reporting-only rules in this paragraph apply to ordinary testnet; mainnet and protected testnet targets follow the recovery rule below. A reported success
 writes no submitted row. A reported failure

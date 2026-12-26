@@ -473,8 +473,9 @@ async fn origin_from_takes_rp_and_origin_from_the_body() {
 /// Unsigned, credential-free bodies pass beside a conflicting installed
 /// signed policy. A lone origin or pin keeps the minimum refusal and its
 /// pairing requirement. An uppercase host and an unknown key keep the
-/// parse refusal, and an unreadable file keeps the load refusal. A body
-/// without both keys refuses with the origin code. All refuse before the bind.
+/// parse refusal, and an unreadable file keeps the load refusal. A session
+/// criterion refuses as in `profile policy-check`. A body without both keys
+/// refuses with the origin code. All refuse before the bind.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn origin_from_validates_the_body_without_signature_or_credentials() {
@@ -525,6 +526,15 @@ async fn origin_from_validates_the_body_without_signature_or_credentials() {
             format!("unknown_key = 1\n{body}"),
             "policy.policy_file_parse_failed",
             None,
+        ),
+        (
+            body.replacen(
+                "criteria = [",
+                "criteria = [{ kind = \"sep45_session_active\" },",
+                1,
+            ),
+            "policy.policy_file_parse_failed",
+            Some("rule[0].criteria[0]: sep45_session_active can never be met"),
         ),
         (
             without("approval_origin")

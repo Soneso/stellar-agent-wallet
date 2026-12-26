@@ -388,7 +388,16 @@ pub(crate) fn extract_to_new_staging(
 /// check fires at install time on the toolsets root directory, not on a
 /// stored pin record.  A missing `path` passes; one that cannot be examined
 /// is an `Io` error, because it could be a symlink.
-fn check_not_symlink_leaf(path: &Path) -> Result<(), ToolsetInstallError> {
+///
+/// A caller that installs runs this check before [`crate::lock_toolsets`],
+/// which would create its lock file in the target of a linked root. The install
+/// repeats it under the lock.
+///
+/// # Errors
+///
+/// - [`ToolsetInstallError::ToolsetsRootInvalid`]: `path` is a symlink.
+/// - [`ToolsetInstallError::Io`]: `path` cannot be examined.
+pub fn check_not_symlink_leaf(path: &Path) -> Result<(), ToolsetInstallError> {
     let leaf: PathBuf = path.components().collect();
     match std::fs::symlink_metadata(leaf) {
         Ok(meta) if meta.file_type().is_symlink() => {

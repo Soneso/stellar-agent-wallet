@@ -602,7 +602,8 @@ impl NonceMint {
     ///
     /// The replay window MUST be checked and MUST record the nonce on success.
     /// The caller owns the `ReplayWindow` and is responsible for calling
-    /// [`ReplayWindow::evict_expired`] periodically.
+    /// [`ReplayWindow::evict_expired`] periodically, which drops a nonce one day
+    /// after its lifetime.
     ///
     /// # Async
     ///
@@ -710,9 +711,10 @@ impl NonceMint {
     ///
     /// Two requests with one nonce can both pass this method.  The first to
     /// record the nonce wins, and the other fails with `Replayed`.  Time also
-    /// passes: another request can evict the consumed nonce once it expires.
-    /// The second expiry check under the lock refuses the nonce then, so it
-    /// never yields two committed transactions.
+    /// passes: another request can evict the consumed nonce one day after it
+    /// expires.  The second expiry check under the lock refuses the nonce then,
+    /// so only a clock that steps back by more than a day can let one nonce
+    /// yield two committed transactions.
     /// The tag covers the salt, so a copy of a consumed nonce with any byte
     /// changed fails here with `HmacMismatch` and never reaches `record`.
     ///
@@ -1132,6 +1134,7 @@ mod tests {
     fn nonce_base64_round_trip() {
         let n = Nonce::from_raw([42u8; 48]);
         let b64 = n.to_base64();
+        assert_eq!(b64.len(), 64);
         let decoded = Nonce::from_base64(&b64).unwrap();
         assert_eq!(n.to_base64(), decoded.to_base64());
     }

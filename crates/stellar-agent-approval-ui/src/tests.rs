@@ -124,6 +124,7 @@ impl Harness {
             ))),
             ctx: Arc::new(ctx),
             identity: Arc::new(PageIdentity::neutral()),
+            include_expired: false,
         };
         Self {
             _dir: dir,
@@ -682,9 +683,8 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// The pinned digests of [`unaffected_outputs`] from fixed rendering inputs.
-/// Consent page titles and browser messages use neutral protected-consent copy;
-/// the remaining HTML renderings retain their prior byte pins.
+/// The pinned digests of [`unaffected_outputs`] from fixed rendering inputs. A
+/// wanted change of a page text or a page script updates its digest here.
 const BASE_OUTPUTS: &[(&str, &str)] = &[
     (
         "summary",
@@ -716,7 +716,6 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "intent_claim",
-        // Canonical claim labels name ledger-entry facts; other snapshots stay unchanged.
         "868acfa84eb594c21b1ea727285b6ce2a343f884f3a4fe2ec50fe9381f472fcc",
     ),
     (
@@ -725,11 +724,11 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "app.js",
-        "76c70da7342f49b0e207c458706d8b47e70d543919fa157c27b51608bda0a155",
+        "24d1cafd019879000f9def3138ba39f0d8e7e33d51ae3d50f02475fcaef2d46c",
     ),
     (
         "app_shared.js",
-        "0b02c1d4e201513ae32e1a49f348e060f29a881c5c58dca5fe3ae0e6ff26f1a6",
+        "cb266f0ffc37f15349b36f1ca99109511f3ca9ac81b995663816c2f9773cc699",
     ),
     (
         "mainnet-presence.js",
@@ -1848,17 +1847,52 @@ async fn include_expired_query_flag_controls_expired_visibility() {
         nonce.as_str()
     );
 
-    // Same flag on the inbox HTML shell.
-    let inbox_req = Request::builder()
-        .uri("/inbox?include_expired=1")
-        .header(header::HOST, HOST)
-        .header(header::COOKIE, &cookie)
-        .body(Body::empty())
-        .unwrap();
-    let inbox_resp = h.router().oneshot(inbox_req).await.unwrap();
-    let bytes = to_bytes(inbox_resp.into_body(), 256 * 1024).await.unwrap();
-    let html = std::str::from_utf8(&bytes).unwrap();
-    assert!(html.contains(&nonce));
+    // The inbox page follows the last choice in its query, else its own default.
+    let page = async |include_expired: bool, uri: &str| {
+        let mut state = h.state.clone();
+        state.include_expired = include_expired;
+        let request = Request::builder()
+            .uri(uri)
+            .header(header::HOST, HOST)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = build_router(state, BOUND.parse().unwrap())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let bytes = to_bytes(response.into_body(), 256 * 1024).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+    for (default, uri, shown) in [
+        (false, "/inbox", false),
+        (false, "/inbox?include_expired=1", true),
+        (true, "/inbox", true),
+        (true, "/inbox?other=1", true),
+        (true, "/inbox?include_expired=2", true),
+        (true, "/inbox?include_expired=0", false),
+        (true, "/inbox?include_expired=1&include_expired=0", false),
+        (false, "/inbox?include_expired=0&include_expired=1", true),
+        // The poll of the page names its choice, so it needs no default.
+        (true, "/pending.json", false),
+        (false, "/pending.json", false),
+        (
+            false,
+            "/pending.json?include_expired=1&include_expired=0",
+            false,
+        ),
+        (
+            false,
+            "/pending.json?include_expired=0&include_expired=1&include_expired=2",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            page(default, uri).await.contains(&nonce),
+            shown,
+            "{default} {uri}"
+        );
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2343,6 +2377,7 @@ async fn approve_with_unseeded_keyring_returns_unavailable_status() {
         ))),
         ctx: Arc::new(ctx),
         identity: Arc::new(PageIdentity::neutral()),
+        include_expired: false,
     };
     let bound: SocketAddr = BOUND.parse().unwrap();
     let router = build_router(state.clone(), bound);

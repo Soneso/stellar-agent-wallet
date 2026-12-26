@@ -126,9 +126,11 @@ printf '%s' '<lowercase-transaction-hash>' | \
     --authorization-id <authorization-id> --reference-stdin
 ```
 
-State maintenance is explicit and audited. It retains live replay markers and
-all indeterminate records, and removes only expired terminal records after the
-30-day retention window:
+State maintenance is explicit and audited. It closes expired charges, also one
+that a stopped process left in `authorizing` or `delivery_pending`. After that,
+`approve gc` can collect the spent approval of the charge. It retains live replay
+markers and all indeterminate records, and removes only expired terminal records
+after the 30-day retention window:
 
 ```bash
 printf '%s' 'scheduled retention cleanup' | \
@@ -138,9 +140,10 @@ printf '%s' 'scheduled retention cleanup' | \
 `mpp state prune` requires `--profile <NAME>`; it has no environment or
 `default` fallback.
 Select exactly one reason source: `--reason-stdin` or `--reason-file <PATH>`.
-The reason must contain 1 to 4096 bytes. A reason file must be a regular file;
-the command refuses a symlink. An empty or oversize reason, or a reason file
-that is not a regular file, refuses with `mpp.state_unavailable`. For a file-based reason:
+The reason must contain 1 to 4096 bytes. A reason that is empty or holds only
+white space refuses with `validation.empty_input`, and a longer one with
+`mpp.input_too_large`. A reason file must be a regular file. A missing or
+unreadable file, or a symlink, refuses with `mpp.input_unreadable`. For a file-based reason:
 
 ```bash
 stellar-agent mpp state prune --profile default --reason-file reason.txt
@@ -167,6 +170,23 @@ The commit schema deliberately has no amount, asset, recipient, payer, challenge
 or context fields. Terms cannot be replaced between prepare and commit. The
 receipt and transaction hash remain required inputs at their respective tools;
 the durable state retains only their digests.
+
+The commit nonce is valid for 120 seconds, or until the challenge expires if
+that is sooner. A commit before the operator approves returns
+`mpp.approval_invalid` and leaves the nonce usable, so repeat the commit with it
+after the approval. If the approval takes longer than the nonce lives, prepare
+the same challenge again. The answer names the same authorization with a new
+nonce, and the approval stands.
+
+The commit records its nonce directly before it claims the authorization. From
+then on the same nonce returns `nonce.replayed`, or the code of an earlier check
+such as `mpp.authorization_replayed` after a success.
+
+A nonce that expires before the commit records it returns `nonce.expired`, and
+nothing is signed. The nonce never outlives its challenge, so this code comes
+first when both have ended. It means that you prepare again.
+`mpp.challenge_expired` means that the challenge has too little time left for a
+commit, less than 30 seconds. Ask the service for a new challenge.
 
 ## Credential delivery
 
@@ -207,11 +227,15 @@ These are three separate facts:
    of the inner transaction. `failed` speaks about the transaction you named, not
    about the charge. A failed transaction does not use up the nonce of the signed
    entry. The server can settle the same charge with another transaction until
-   the signature expires.
+   the signature expires. Reconcile that transaction too: its settlement
+   replaces the failure. The status then reads `settled` and keeps the failure
+   as `superseded_failure`.
 
 `authorized_withheld` and `indeterminate` are no-fallback states. The former
 means a credential was constructed but a final delivery gate failed; the latter
 means key access or accounting may have begun and safe replay cannot be proven.
+The status also shows them after the expiry of a charge whose commit was
+interrupted.
 In both cases, inspect status and audit records and reconcile any known
 transaction. Never sign again for the same charge.
 
@@ -219,7 +243,7 @@ Profile refusals include `network.mainnet_write_forbidden` and
 `profile.protected_writes_unavailable`. MPP errors include `mpp.challenge_invalid`,
 `mpp.challenge_ambiguous`, `mpp.challenge_mismatch`, `mpp.challenge_expired`,
 `mpp.unsupported_method`, `mpp.unsupported_intent`, `mpp.unsupported_mode`,
-`mpp.input_too_large`, `mpp.approval_required`, `mpp.approval_invalid`,
+`mpp.input_too_large`, `mpp.input_unreadable`, `mpp.approval_required`, `mpp.approval_invalid`,
 `mpp.network_forbidden`, `mpp.authorization_not_found`,
 `mpp.authorization_replayed`, `mpp.authorization_indeterminate`,
 `mpp.state_unavailable`, `mpp.simulation_failed`, `mpp.signing_failed`,
@@ -232,6 +256,10 @@ live, matching attestation at every commit attempt, even if its status is `ready
 A missing, expired, rejected or replaced approval returns `mpp.approval_invalid`.
 The same code covers a transport, authority, target or simulated fee that
 differs from the prepared charge.
+
+A commit spends its approval before it signs. `approve list` then shows the row
+as `spent`, and `approve status` reports the state `consumed`. A rejection that arrives while the
+commit reads the ledger still stops the charge with `mpp.approval_invalid`.
 
 A commit reads the latest ledger before it claims the authorization. If that
 read fails, the commit returns `mpp.simulation_failed`, books no budget and
@@ -260,19 +288,23 @@ operator problems. Retrying will not clear them.
 Two refusals are exceptions, and each has its own
 message: a concurrent update says that the state changed during this update, and
 a held lock says that the MPP state or the approval store is locked. After
-either one refuses a commit, check the status of the authorization first. Over
-MCP the nonce of that commit is spent. Prepare the same challenge again only for
-a live authorization that is not claimed. Reconcile every uncertain or withheld
-outcome without signing again.
-Call causes (a malformed
-identifier, an input file that is not a bounded regular file) mean the call
-was wrong: correct it and retry. A malformed identifier answers this way on
-every store state, including a profile with no MPP state, so the answer never
-reveals whether a profile has one.
+either one refuses a commit, check the status of the authorization first. For a
+live authorization that is not claimed, repeat the MCP commit with the same
+nonce. A refusal before the commit records its nonce leaves it usable, for
+example while `approve` holds the approval store. If the repeat returns
+`nonce.replayed` or `nonce.expired`, prepare the same challenge again. Reconcile
+every uncertain or withheld outcome without signing again.
+The call cause is a malformed
+identifier: the call was wrong, so correct it and retry. A malformed identifier
+answers this way on every store state, including a profile with no MPP state,
+so the answer never reveals whether a profile has one.
 
 `wallet.clock_error` means the host clock cannot be read. Every MPP command and
-tool reads it once, before it opens the store, and the refusal changes no MPP
-state. Correct the host clock and retry.
+tool reads it before it opens the store, and that refusal changes no MPP state.
+`mpp charge authorize` and `stellar_mpp_charge_commit` read it again before they
+sign. A refusal there signs nothing and leaves the charge and the commit nonce
+usable. Correct the host clock and retry. If the MCP commit then returns
+`nonce.expired`, prepare the same challenge again.
 
 Verified version 1 MPP history, which carries no generation, is adopted once on
 open, with an audit row naming the profile and generation. An invalid file or a

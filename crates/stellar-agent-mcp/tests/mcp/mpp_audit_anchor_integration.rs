@@ -5,6 +5,8 @@
 //! running server. It then writes its authorization row through the strict
 //! emission helper and withholds the credential when that write cannot be
 //! made, so a log rolled back under the running server refuses the credential.
+//! It checks its nonce first and records it directly before the sponsored
+//! commit, so an earlier refusal leaves the nonce usable.
 //! A failure in the sponsored commit writes a withheld row naming the side of
 //! the signed re-simulation send.
 
@@ -74,6 +76,9 @@ struct SponsoredSimulateResponder {
     on_signed: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// Answers the signed re-simulation with an RPC error.
     fail_signed: bool,
+    /// Answers `getLatestLedger`, the commit's read before its claim, with
+    /// HTTP 500.
+    fail_ledger_read: bool,
     /// Number of signed re-simulations received.
     signed_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -84,6 +89,7 @@ impl SponsoredSimulateResponder {
             payer,
             on_signed: None,
             fail_signed: false,
+            fail_ledger_read: false,
             signed_requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
@@ -95,6 +101,11 @@ impl SponsoredSimulateResponder {
 
     fn failing_signed(mut self) -> Self {
         self.fail_signed = true;
+        self
+    }
+
+    fn failing_ledger_read(mut self) -> Self {
+        self.fail_ledger_read = true;
         self
     }
 }
@@ -145,6 +156,9 @@ impl Respond for SponsoredSimulateResponder {
                     "cursor": "1000",
                     "ledgers": [],
                 }));
+            }
+            Some("getLatestLedger") if self.fail_ledger_read => {
+                return ResponseTemplate::new(500);
             }
             Some("getLatestLedger") => {
                 return answer(serde_json::json!({
@@ -1045,6 +1059,162 @@ async fn mpp_commit_failure_at_the_send_records_resimulation() {
     );
 }
 
+/// The key store read of a commit at which [`move_clock_at`] moves the clock.
+#[derive(Clone, Copy)]
+enum SlowRead {
+    /// The signer identity, between the first check and the nonce record.
+    SignerIdentity,
+    /// The nonce key, directly before the nonce record.
+    NonceKey,
+}
+
+/// Moves the clock to `end_ms` at `read` of the next commit, as if a person
+/// answered the key store late.
+fn move_clock_at(
+    fixture: &MppFixture,
+    clock: stellar_agent_network::clock::TestClockGuard,
+    read: SlowRead,
+    end_ms: u64,
+) -> keyring_mock::DefaultStoreGuard {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use stellar_agent_test_support::keyring_mock::{ReadHook, hook_reads};
+
+    let clock = std::sync::Arc::new(clock);
+    let identity_clock = std::sync::Arc::clone(&clock);
+    // The first check of the commit reads the nonce key too, so the hook of the
+    // nonce key waits for the read of the identity.
+    let identity_read = std::sync::Arc::new(AtomicBool::new(false));
+    let identity_seen = std::sync::Arc::clone(&identity_read);
+    let identity = stellar_agent_core::profile::schema::signer_identity_entry_ref(
+        &fixture.profile.mcp_signer_default,
+    );
+    let nonce_key = &fixture.profile.mcp_nonce_key_alias;
+    hook_reads(vec![
+        ReadHook::new(
+            &identity.service,
+            &identity.account,
+            std::sync::Arc::new(move || match read {
+                SlowRead::SignerIdentity => identity_clock.set(end_ms),
+                SlowRead::NonceKey => identity_seen.store(true, Ordering::SeqCst),
+            }),
+        ),
+        ReadHook::new(
+            &nonce_key.service,
+            &nonce_key.account,
+            std::sync::Arc::new(move || {
+                if identity_read.load(Ordering::SeqCst) {
+                    clock.set(end_ms);
+                }
+            }),
+        ),
+    ])
+    .expect("read hooks")
+}
+
+/// The time that a charge is prepared again before the end a test moves the
+/// clock to. It is long enough for the checks before that move, and the new
+/// nonce outlives it.
+const PREPARED_BEFORE_END_MS: u64 = 60_000;
+
+/// The commit counts from the time after the policy gate and the key store
+/// calls that precede it. While the nonce is still valid, a challenge that has
+/// less than the smallest lifetime left after a key store call is refused and
+/// nothing is signed.
+#[tokio::test]
+#[serial(clock)]
+#[serial]
+async fn mpp_commit_refuses_a_challenge_that_expires_at_a_key_store_call() {
+    use stellar_agent_mpp::limits::MIN_CHALLENGE_LIFETIME_SECS;
+
+    const NAME: &str = "mpp-slow-key-store";
+    let fixture = mpp_fixture(NAME, [0xab; 32], true, |r, _| r).await;
+    let input = challenge(17);
+    let first = prepare(&fixture.server, NAME, input.clone()).await;
+    let expiry_ms = first["authorization"]["expires_at_unix"]
+        .as_u64()
+        .expect("expiry")
+        * 1_000;
+    let clock =
+        stellar_agent_network::clock::set_now_ms_for_test(expiry_ms - PREPARED_BEFORE_END_MS);
+    let data = prepare(&fixture.server, NAME, input).await;
+    let too_late_ms = expiry_ms - (MIN_CHALLENGE_LIFETIME_SECS.unsigned_abs() - 1) * 1_000;
+    assert!(data["nonce_expires_at_unix_ms"].as_u64() > Some(too_late_ms));
+    let _hooks = move_clock_at(&fixture, clock, SlowRead::SignerIdentity, too_late_ms);
+
+    assert_eq!(
+        commit_refusal(&fixture.server, &data).await,
+        "mpp.challenge_expired"
+    );
+    assert_eq!(
+        fixture
+            .signed_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing signed reached the RPC"
+    );
+}
+
+/// An approval that ends while a key store call of the commit waits is refused
+/// and nothing is signed, also when the nonce and the challenge are still
+/// valid. The nonce check itself reads the key store last.
+#[tokio::test]
+#[serial(clock)]
+#[serial]
+async fn mpp_commit_refuses_an_approval_that_expires_at_a_key_store_call() {
+    // The approval ends five minutes after the preparation. A clock this far
+    // back gives the challenge more than its smallest lifetime after that.
+    const CLOCK_BEHIND_MS: u64 = 40_000;
+
+    for (name, seed, read) in [
+        ("mpp-slow-identity", [0xad; 32], SlowRead::SignerIdentity),
+        ("mpp-slow-nonce-key", [0xae; 32], SlowRead::NonceKey),
+    ] {
+        let mut fixture = mpp_fixture(name, seed, true, |r, _| r).await;
+        let approvals = require_approval(&mut fixture);
+        let input = challenge(22);
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(
+            stellar_agent_network::clock::now_ms().expect("clock") - CLOCK_BEHIND_MS,
+        );
+        let first = prepare(&fixture.server, name, input.clone()).await;
+        cache_audit_writer(&fixture.profile, name);
+        let mut store = stellar_agent_core::approval::PendingApprovalStore::open(
+            approvals.path().join(format!("{name}.toml")),
+        )
+        .expect("approval store");
+        let approval_id = first["authorization"]["approval_id"].as_str().unwrap();
+        let approval_end_ms = store
+            .get(approval_id)
+            .expect("pending entry")
+            .expires_at_unix_ms;
+        approve(&fixture.profile, name, &mut store, approval_id);
+        drop(store);
+
+        clock.set(approval_end_ms - PREPARED_BEFORE_END_MS);
+        let data = prepare(&fixture.server, name, input).await;
+        assert_eq!(data["authorization"], first["authorization"]);
+        assert!(data["nonce_expires_at_unix_ms"].as_u64() > Some(approval_end_ms));
+        let _hooks = move_clock_at(&fixture, clock, read, approval_end_ms);
+
+        assert_eq!(
+            commit_refusal(&fixture.server, &data).await,
+            "mpp.approval_invalid",
+            "{name}"
+        );
+        assert_eq!(
+            stellar_agent_network::clock::now_ms().unwrap(),
+            approval_end_ms,
+            "{name}: the key store call moved the clock"
+        );
+        assert_eq!(
+            fixture
+                .signed_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{name}: nothing signed reached the RPC"
+        );
+    }
+}
+
 /// A failure before the sign call records `pre_signing` with no key access.
 ///
 /// The charge was prepared for one payer and is committed by a server whose
@@ -1193,6 +1363,283 @@ async fn mpp_commit_without_the_attestation_key_names_no_argument() {
     assert!(!message.contains("approval_nonce"), "{message}");
 }
 
+// ── The commit nonce ──────────────────────────────────────────────────────────
+
+/// Makes every charge of `fixture` require an approval and seeds the key that
+/// attests it. The returned directory holds the approval store.
+fn require_approval(fixture: &mut MppFixture) -> tempfile::TempDir {
+    let approvals = tempfile::tempdir().expect("approvals dir");
+    require_approval_in(fixture, approvals.path());
+    approvals
+}
+
+/// Does what [`require_approval`] does, with the approvals in `dir`.
+fn require_approval_in(fixture: &mut MppFixture, dir: &std::path::Path) {
+    fixture.server.set_approval_dir_for_test(dir.to_path_buf());
+    fixture
+        .server
+        .set_policy_engine_for_test(std::sync::Arc::new(
+            crate::common::policy_mock::MockPolicyEngine::require_approval(),
+        ));
+    seed_attestation_key(&fixture.profile);
+}
+
+/// The key that attests the approvals of this file.
+const ATTESTATION_KEY: [u8; 32] = [0x5a; 32];
+
+/// Stores [`ATTESTATION_KEY`] at the profile's attestation coordinate.
+fn seed_attestation_key(profile: &Profile) {
+    keyring_core::Entry::new(
+        &profile.attestation_key_id.service,
+        &profile.attestation_key_id.account,
+    )
+    .expect("Entry::new")
+    .set_password(&URL_SAFE_NO_PAD.encode(ATTESTATION_KEY))
+    .expect("seed attestation key");
+}
+
+/// Opens the keyed audit writer as an earlier keyed call of the server does.
+/// The registry keeps it, and the log is enrolled, so a consent row can be
+/// queued beside it.
+fn cache_audit_writer(profile: &Profile, name: &str) {
+    let access = stellar_agent_network::keyring::keyed_audit_access(
+        profile,
+        name,
+        stellar_agent_core::audit_log::BindingCheck::Enforce,
+    )
+    .expect("access");
+    stellar_agent_core::audit_log::AuditWriterRegistry::get_or_open_keyed(
+        name,
+        &profile.audit_log_path,
+        access,
+    )
+    .expect("writer cached");
+}
+
+/// Approves `approval_id` as `approve --id` does beside the server: it queues
+/// the consent row in the outbox, then persists the attestation.
+fn approve(
+    profile: &Profile,
+    name: &str,
+    store: &mut stellar_agent_core::approval::PendingApprovalStore,
+    approval_id: &str,
+) {
+    use stellar_agent_core::approval::{
+        AttestationBinding, AttestedApprover, ConsentAudit, ConsentAuthorization, Surface,
+        attest_and_persist,
+    };
+    let entry = store.get(approval_id).expect("pending entry").clone();
+    let outbox = stellar_agent_core::audit_log::AuditOutbox::for_log(
+        &profile.audit_log_path,
+        stellar_agent_network::keyring::KeyringTipAnchorStore::shared(
+            &profile.audit_log_hash_chain_key_id,
+            &profile.audit_log_path,
+        ),
+    );
+    attest_and_persist(
+        store,
+        &entry,
+        &ATTESTATION_KEY,
+        &AttestationBinding::new(name, "stellar:testnet"),
+        Surface::Cli,
+        ConsentAudit::Outbox(&outbox),
+        ConsentAuthorization::Standard(&AttestedApprover::Local),
+        |_, _| Err("no grant".to_owned()),
+    )
+    .expect("approve");
+}
+
+/// The preparation has closed the approval store when it reads the nonce key,
+/// so `approve` can work while that read waits for a person.
+#[tokio::test]
+#[serial]
+async fn mpp_prepare_frees_the_approval_store_before_it_reads_the_nonce_key() {
+    use stellar_agent_core::approval::PendingApprovalStore;
+    use stellar_agent_test_support::keyring_mock::{ReadHook, hook_reads};
+
+    const NAME: &str = "mpp-prepare-store-free";
+    let mut fixture = mpp_fixture(NAME, [0xaf; 32], true, |r, _| r).await;
+    let approvals = require_approval(&mut fixture);
+    let store_path = approvals.path().join(format!("{NAME}.toml"));
+    let nonce_key = &fixture.profile.mcp_nonce_key_alias;
+    // One element per read: the approvals in the store, or `None` when it did
+    // not open.
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_in_hook = std::sync::Arc::clone(&seen);
+    let _hooks = hook_reads(vec![ReadHook::new(
+        &nonce_key.service,
+        &nonce_key.account,
+        std::sync::Arc::new(move || {
+            let store = PendingApprovalStore::open(store_path.clone()).ok();
+            seen_in_hook
+                .lock()
+                .unwrap()
+                .push(store.map(|store| store.snapshot(0).len()));
+        }),
+    )])
+    .expect("read hook");
+
+    prepare(&fixture.server, NAME, challenge(23)).await;
+    assert_eq!(*seen.lock().unwrap(), [Some(1)]);
+}
+
+/// The wire code of a refused commit.
+async fn commit_refusal(server: &WalletServer, data: &serde_json::Value) -> String {
+    crate::common::assert_business_envelope(&commit(server, data).await).0
+}
+
+/// A commit before the approval leaves the nonce usable: after the approval
+/// the same nonce signs once, and a further commit is a replay.
+#[tokio::test]
+#[serial]
+async fn mpp_commit_nonce_survives_a_refusal_before_the_approval() {
+    const NAME: &str = "mpp-early-commit";
+    let mut fixture = mpp_fixture(NAME, [0xa9; 32], true, |r, _| r).await;
+    let approvals = require_approval(&mut fixture);
+    let data = prepare(&fixture.server, NAME, challenge(18)).await;
+    assert_eq!(
+        commit_refusal(&fixture.server, &data).await,
+        "mpp.approval_invalid"
+    );
+
+    cache_audit_writer(&fixture.profile, NAME);
+    let mut store = stellar_agent_core::approval::PendingApprovalStore::open(
+        approvals.path().join(format!("{NAME}.toml")),
+    )
+    .expect("approval store");
+    let approval_id = data["authorization"]["approval_id"].as_str().unwrap();
+    approve(&fixture.profile, NAME, &mut store, approval_id);
+    drop(store);
+
+    let result = commit(&fixture.server, &data).await;
+    assert_ne!(result.is_error, Some(true), "{}", result_json(&result));
+    assert_eq!(
+        commit_refusal(&fixture.server, &data).await,
+        "mpp.authorization_replayed"
+    );
+    assert_eq!(
+        fixture
+            .signed_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one nonce gives one signature"
+    );
+}
+
+/// A nonce of another authorization refuses before the state is read, so the
+/// answer does not tell whether the named charge exists.
+#[tokio::test]
+#[serial]
+async fn mpp_commit_with_a_wrong_nonce_hides_an_unknown_authorization() {
+    const NAME: &str = "mpp-wrong-nonce";
+    let fixture = mpp_fixture(NAME, [0xaa; 32], true, |r, _| r).await;
+    let mut data = prepare(&fixture.server, NAME, challenge(19)).await;
+    data["authorization"]["authorization_id"] = URL_SAFE_NO_PAD.encode([0x11; 32]).into();
+    assert_eq!(
+        commit_refusal(&fixture.server, &data).await,
+        "nonce.expired"
+    );
+}
+
+/// Allows every call and moves the authorization clock to `expiry_ms`, as if
+/// the time ran out while the policy was evaluated.
+struct ExpiringPolicyEngine {
+    clock: stellar_agent_network::clock::TestClockGuard,
+    expiry_ms: u64,
+}
+
+impl stellar_agent_core::policy::PolicyEngine for ExpiringPolicyEngine {
+    fn evaluate(
+        &self,
+        _tool: &stellar_agent_core::policy::ToolDescriptor,
+        _args: &serde_json::Value,
+        _profile: &Profile,
+        _account_view: Option<&dyn stellar_agent_core::policy::v1::AccountReservesView>,
+        _identity_view: Option<&dyn stellar_agent_core::policy::v1::AccountIdentityView>,
+        _counterparty_cache: Option<&dyn stellar_agent_core::policy::v1::CounterpartyCacheView>,
+        _sep10_sessions: Option<&dyn stellar_agent_core::policy::v1::Sep10SessionView>,
+        _sep45_sessions: Option<&dyn stellar_agent_core::policy::v1::Sep45SessionView>,
+        _now_ms: u64,
+    ) -> Result<stellar_agent_core::policy::Decision, stellar_agent_core::policy::PolicyError> {
+        self.clock.set(self.expiry_ms);
+        Ok(stellar_agent_core::policy::Decision::Allow)
+    }
+}
+
+/// A nonce that expires while the policy gate waits refuses without a second
+/// read of its key, which could wait for a person, and nothing is signed.
+#[tokio::test]
+#[serial(clock)]
+#[serial]
+async fn mpp_commit_refuses_a_nonce_that_expires_before_its_record() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use stellar_agent_test_support::keyring_mock::{ReadHook, hook_reads};
+
+    const NAME: &str = "mpp-late-expiry";
+    let mut fixture = mpp_fixture(NAME, [0xab; 32], true, |r, _| r).await;
+    let data = prepare(&fixture.server, NAME, challenge(20)).await;
+    let expiry_ms = data["nonce_expires_at_unix_ms"].as_u64().unwrap();
+    fixture
+        .server
+        .set_policy_engine_for_test(std::sync::Arc::new(ExpiringPolicyEngine {
+            clock: stellar_agent_network::clock::set_now_ms_for_test(expiry_ms - 1),
+            expiry_ms,
+        }));
+    let nonce_key = &fixture.profile.mcp_nonce_key_alias;
+    let key_reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted_reads = std::sync::Arc::clone(&key_reads);
+    let _hooks = hook_reads(vec![ReadHook::new(
+        &nonce_key.service,
+        &nonce_key.account,
+        std::sync::Arc::new(move || {
+            counted_reads.fetch_add(1, Ordering::SeqCst);
+        }),
+    )])
+    .expect("read hook");
+    assert_eq!(
+        commit_refusal(&fixture.server, &data).await,
+        "nonce.expired"
+    );
+    assert_eq!(
+        key_reads.load(Ordering::SeqCst),
+        1,
+        "only the first check, before the policy gate, read the nonce key"
+    );
+    assert_eq!(
+        stellar_agent_network::clock::now_ms().unwrap(),
+        expiry_ms,
+        "the policy was evaluated, so the first check passed"
+    );
+    assert_eq!(
+        fixture
+            .signed_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+/// A ledger read that fails before the claim leaves the charge usable but
+/// spends the nonce: the same nonce is a replay, and preparing the same
+/// challenge again returns the same authorization.
+#[tokio::test]
+#[serial]
+async fn mpp_commit_failure_before_the_claim_spends_the_nonce() {
+    const NAME: &str = "mpp-ledger-read";
+    let fixture = mpp_fixture(NAME, [0xac; 32], true, |r, _| r.failing_ledger_read()).await;
+    let input = challenge(21);
+    let data = prepare(&fixture.server, NAME, input.clone()).await;
+    assert_eq!(
+        commit_refusal(&fixture.server, &data).await,
+        "mpp.simulation_failed"
+    );
+    assert_eq!(
+        commit_refusal(&fixture.server, &data).await,
+        "nonce.replayed"
+    );
+    let again = prepare(&fixture.server, NAME, input).await;
+    assert_eq!(again["authorization"], data["authorization"]);
+}
+
 // ── A consent row queued beside the running server ───────────────────────────
 
 /// A consent row `stellar-agent approve` queued while this server held the
@@ -1204,49 +1651,40 @@ async fn mpp_commit_without_the_attestation_key_names_no_argument() {
 /// for the signed re-simulation refuses unless the row is in the log.
 ///
 /// While `approve` holds the approval store, the prepare and the commit name
-/// the lock. That commit spends its nonce and claims nothing, so preparing the
-/// same challenge again returns a nonce for the same approved authorization.
+/// the lock. That commit claims nothing and leaves its nonce usable. Preparing
+/// the same challenge again returns the same approved authorization.
+/// The commit itself holds no store during the signed re-simulation, and has
+/// spent the approval before it.
 #[tokio::test]
 #[serial]
 async fn mpp_commit_drains_a_queued_consent_row_before_the_signed_resimulation() {
-    use stellar_agent_core::approval::{
-        AttestationBinding, ConsentAudit, PendingApprovalStore, Surface, attest_and_persist,
-    };
-    use stellar_agent_core::audit_log::{AuditOutbox, AuditWriterRegistry};
+    use stellar_agent_core::approval::PendingApprovalStore;
 
     const NAME: &str = "mpp-consent-drain";
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_in_handler = std::sync::Arc::clone(&seen);
+    let approvals = tempfile::tempdir().expect("approvals dir");
+    let store_path = approvals.path().join(format!("{NAME}.toml"));
+    let store_in_handler = store_path.clone();
     let mut fixture = mpp_fixture(NAME, [0xa7; 32], true, |r, profile| {
         let path = profile.audit_log_path.clone();
         r.on_signed(std::sync::Arc::new(move || {
-            let log = std::fs::read_to_string(&path).unwrap_or_default();
-            seen_in_handler
-                .lock()
-                .unwrap()
-                .push(log.contains(r#""kind":"approval_attested""#));
+            let log = stellar_agent_test_support::read_or_empty(&path);
+            let store = PendingApprovalStore::open(store_in_handler.clone())
+                .expect("the commit holds no approval store");
+            seen_in_handler.lock().unwrap().push((
+                log.contains(r#""kind":"approval_attested""#),
+                store
+                    .snapshot(0)
+                    .iter()
+                    .map(|view| view.kind_name)
+                    .collect::<Vec<_>>(),
+            ));
         }))
     })
     .await;
-    let approvals = tempfile::tempdir().expect("approvals dir");
-    fixture
-        .server
-        .set_approval_dir_for_test(approvals.path().to_path_buf());
-    fixture
-        .server
-        .set_policy_engine_for_test(std::sync::Arc::new(
-            crate::common::policy_mock::MockPolicyEngine::require_approval(),
-        ));
-    let attestation_key = [0x5a_u8; 32];
-    keyring_core::Entry::new(
-        &fixture.profile.attestation_key_id.service,
-        &fixture.profile.attestation_key_id.account,
-    )
-    .expect("Entry::new")
-    .set_password(&URL_SAFE_NO_PAD.encode(attestation_key))
-    .expect("seed attestation key");
+    require_approval_in(&mut fixture, approvals.path());
 
-    let store_path = approvals.path().join(format!("{NAME}.toml"));
     let input = challenge(16);
     let held = PendingApprovalStore::open(store_path.clone()).expect("approval store");
     let refused = fixture
@@ -1262,51 +1700,17 @@ async fn mpp_commit_drains_a_queued_consent_row_before_the_signed_resimulation()
         .expect("the charge requires approval")
         .to_owned();
 
-    // An earlier keyed call caches the writer in this process.
-    let access = stellar_agent_network::keyring::keyed_audit_access(
-        &fixture.profile,
-        NAME,
-        stellar_agent_core::audit_log::BindingCheck::Enforce,
-    )
-    .expect("access");
-    let _cached =
-        AuditWriterRegistry::get_or_open_keyed(NAME, &fixture.profile.audit_log_path, access)
-            .expect("writer cached");
+    cache_audit_writer(&fixture.profile, NAME);
 
     // `approve --id` beside this server: queue the row, then persist.
     let mut store = PendingApprovalStore::open(store_path).expect("approval store");
-    let entry = store.get(&approval_id).expect("pending entry").clone();
-    let outbox = AuditOutbox::for_log(
-        &fixture.profile.audit_log_path,
-        stellar_agent_network::keyring::KeyringTipAnchorStore::shared(
-            &fixture.profile.audit_log_hash_chain_key_id,
-            &fixture.profile.audit_log_path,
-        ),
-    );
-    attest_and_persist(
-        &mut store,
-        &entry,
-        &attestation_key,
-        &AttestationBinding::new(NAME, "stellar:testnet"),
-        Surface::Cli,
-        ConsentAudit::Outbox(&outbox),
-        stellar_agent_core::approval::ConsentAuthorization::Standard(
-            &stellar_agent_core::approval::AttestedApprover::Local,
-        ),
-        |_, _| Err("no grant".to_owned()),
-    )
-    .expect("approve");
+    approve(&fixture.profile, NAME, &mut store, &approval_id);
     assert_locked(&commit(&fixture.server, &data).await);
     drop(store);
-    let (code, _, _) =
-        crate::common::assert_business_envelope(&commit(&fixture.server, &data).await);
-    assert_eq!(code, "nonce.replayed");
     let again = prepare(&fixture.server, NAME, input).await;
     assert_eq!(again["authorization"], data["authorization"]);
-    let data = again;
     assert!(
-        !std::fs::read_to_string(&fixture.profile.audit_log_path)
-            .unwrap_or_default()
+        !stellar_agent_test_support::read_or_empty(&fixture.profile.audit_log_path)
             .contains(r#""kind":"approval_attested""#),
         "the row is queued, not yet in the log"
     );
@@ -1315,7 +1719,7 @@ async fn mpp_commit_drains_a_queued_consent_row_before_the_signed_resimulation()
     assert_ne!(result.is_error, Some(true), "{}", result_json(&result));
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![true],
+        vec![(true, vec!["Consumed"])],
         "the consent row must be in the log when the signed entry reaches the RPC"
     );
 
@@ -1666,10 +2070,7 @@ async fn profile_chain_x402_accounting_persists_cap() {
 #[tokio::test]
 #[serial]
 async fn split_mpp_approval_prepare_records_commit_request() {
-    use stellar_agent_core::approval::{
-        AttestationBinding, ConsentAudit, PendingApprovalStore, Surface, attest_and_persist,
-    };
-    use stellar_agent_core::audit_log::{AuditOutbox, AuditWriterRegistry};
+    use stellar_agent_core::approval::PendingApprovalStore;
     use stellar_agent_core::policy::v1::criteria::per_period_cap::{PerPeriodCapCriterion, Window};
     use stellar_agent_core::policy::{ApprovalRequest, Decision};
     use stellar_agent_core::{PolicyDocument, PolicyEngineV1, PolicyRule, RuleMatch, ScopeId};
@@ -1779,25 +2180,8 @@ async fn split_mpp_approval_prepare_records_commit_request() {
         "stellar_mpp_charge_prepare",
         Decision::RequireApproval(ApprovalRequest::new("review".into(), 600)),
     );
-    let key = [0x5a; 32];
-    keyring_core::Entry::new(
-        &fixture.profile.attestation_key_id.service,
-        &fixture.profile.attestation_key_id.account,
-    )
-    .unwrap()
-    .set_password(&URL_SAFE_NO_PAD.encode(key))
-    .unwrap();
-    // An earlier keyed call caches the writer in this process, so the row the
-    // last attempt queues waits beside a live keyed writer that enrolled the log.
-    let access = stellar_agent_network::keyring::keyed_audit_access(
-        &fixture.profile,
-        NAME,
-        stellar_agent_core::audit_log::BindingCheck::Enforce,
-    )
-    .expect("access");
-    let _cached =
-        AuditWriterRegistry::get_or_open_keyed(NAME, &fixture.profile.audit_log_path, access)
-            .expect("writer cached");
+    seed_attestation_key(&fixture.profile);
+    cache_audit_writer(&fixture.profile, NAME);
     for attempt in 0..4 {
         fixture.server.set_policy_engine_for_test(if attempt == 0 {
             prepare_review.clone()
@@ -1847,26 +2231,7 @@ async fn split_mpp_approval_prepare_records_commit_request() {
                 )
                 .unwrap();
         } else if attempt == 3 {
-            let outbox = AuditOutbox::for_log(
-                &fixture.profile.audit_log_path,
-                stellar_agent_network::keyring::KeyringTipAnchorStore::shared(
-                    &fixture.profile.audit_log_hash_chain_key_id,
-                    &fixture.profile.audit_log_path,
-                ),
-            );
-            attest_and_persist(
-                &mut store,
-                &entry,
-                &key,
-                &AttestationBinding::new(NAME, "stellar:testnet"),
-                Surface::Cli,
-                ConsentAudit::Outbox(&outbox),
-                stellar_agent_core::approval::ConsentAuthorization::Standard(
-                    &stellar_agent_core::approval::AttestedApprover::Local,
-                ),
-                |_, _| Err("no grant".into()),
-            )
-            .unwrap();
+            approve(&fixture.profile, NAME, &mut store, approval_id);
         }
         drop(store);
         let result = fixture

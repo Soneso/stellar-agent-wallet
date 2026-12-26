@@ -11,6 +11,8 @@
 //! - [`drive_call`] joins the code under test with a driver that moves the
 //!   clock, bounds the whole joined run in real time, and lets the driver
 //!   observe through a [`Probe`] when the call is parked and when it wakes.
+//! - [`drive_held_answers`] drives a call while [`AnswerHolds`] keeps chosen
+//!   answers of an RPC double back until each [`HeldStep`] has moved the clock.
 //! - [`wake_at`] moves the clock onto a bound and proves that the bound, and
 //!   nothing before it, wakes the call.
 //! - [`RpcAnswers`] counts the answers the RPC client has read, the state after
@@ -20,8 +22,9 @@
 // and on joins of blocking tasks that cannot panic.
 #![allow(clippy::expect_used)]
 
+use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
@@ -284,6 +287,132 @@ where
     };
     drop(cancel);
     output
+}
+
+/// Holds the answers of an RPC double until the held clock has moved.
+///
+/// The double calls [`Self::hold`] with the method of every request before it
+/// answers. [`drive_held_answers`] scripts which answers wait and for what.
+/// Clones share one script.
+#[derive(Clone, Debug, Default)]
+pub struct AnswerHolds(Arc<Mutex<VecDeque<HeldAnswer>>>);
+
+/// The answer one step of [`drive_held_answers`] holds.
+#[derive(Debug)]
+struct HeldAnswer {
+    method: &'static str,
+    arrived: Arc<AtomicBool>,
+    /// Ends the hold with a message, or by closing when the drive fails.
+    release: mpsc::Receiver<()>,
+}
+
+impl AnswerHolds {
+    /// Blocks the calling thread until the next step is released, if that step
+    /// names `method`. Any other request passes at once.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while holding the script's mutex.
+    pub fn hold(&self, method: &str) {
+        let next = self
+            .0
+            .lock()
+            .expect("hold mutex poisoned")
+            .pop_front_if(|next| next.method == method);
+        if let Some(next) = next {
+            next.arrived.store(true, Ordering::SeqCst);
+            let _ = next.release.recv();
+        }
+    }
+}
+
+/// One request [`drive_held_answers`] waits for, and what happens before its
+/// answer leaves.
+#[derive(Clone, Copy)]
+pub struct HeldStep<'a> {
+    method: &'static str,
+    time: Duration,
+    action: &'a dyn Fn(),
+}
+
+impl<'a> HeldStep<'a> {
+    /// Moves the held clock by `time` while the answer to `method` waits.
+    #[must_use]
+    pub const fn new(method: &'static str, time: Duration) -> Self {
+        Self {
+            method,
+            time,
+            action: &|| {},
+        }
+    }
+
+    /// Also runs `action` on the driving thread, after the clock has moved. A
+    /// clock that belongs to that thread is moved here.
+    #[must_use]
+    pub const fn then(self, action: &'a dyn Fn()) -> Self {
+        Self { action, ..self }
+    }
+}
+
+/// Runs `call` to completion and returns its output. Each step waits for a
+/// request of its method, moves the held clock by its time, runs its action,
+/// and then releases the answer that `holds` keeps back.
+///
+/// The double must answer on another thread than the caller's, as `wiremock`
+/// does.
+///
+/// # Panics
+///
+/// Panics, naming `label`, when a step's request does not arrive while the call
+/// runs, when the clock moved outside a step, or when the double no longer
+/// waits for the release. Panics also as [`drive_call`] does.
+pub async fn drive_held_answers<C: Future>(
+    label: &str,
+    holds: &AnswerHolds,
+    steps: &[HeldStep<'_>],
+    call: C,
+) -> C::Output {
+    let mut planned = Vec::with_capacity(steps.len());
+    let mut script = VecDeque::with_capacity(steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        let arrived = Arc::new(AtomicBool::new(false));
+        let (release, released) = mpsc::channel();
+        script.push_back(HeldAnswer {
+            method: step.method,
+            arrived: Arc::clone(&arrived),
+            release: released,
+        });
+        let name = format!("{label}: step {} ({})", index + 1, step.method);
+        planned.push((name, step, arrived, release));
+    }
+    *holds.0.lock().expect("hold mutex poisoned") = script;
+    let mut expected = Instant::now();
+    drive_call(call, |probe| async move {
+        for (name, step, arrived, release) in planned {
+            wait_until(&name, || arrived.load(Ordering::SeqCst) || probe.finished()).await;
+            assert!(
+                arrived.load(Ordering::SeqCst),
+                "{name}: the call ended before the request arrived"
+            );
+            assert!(
+                !probe.finished(),
+                "{name}: the call ended with the request unanswered"
+            );
+            assert_eq!(
+                Instant::now(),
+                expected,
+                "{name}: the clock moved outside a step"
+            );
+            tokio::time::advance(step.time).await;
+            expected += step.time;
+            (step.action)();
+            assert!(
+                release.send(()).is_ok(),
+                "{name}: the double no longer waits for the release"
+            );
+        }
+    })
+    .await
 }
 
 /// Moves the held clock onto `at` and checks that the driven call's next wake

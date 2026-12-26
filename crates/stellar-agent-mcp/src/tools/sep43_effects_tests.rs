@@ -1142,6 +1142,43 @@ async fn an_unreadable_text_memo_refuses_a_valued_transaction() {
     assert_eq!(fx.seed_reads(), 0);
 }
 
+/// A malformed asset code and a trustline on XLM refuse the whole transaction
+/// with `sep43.invalid_xdr` and no account read, also beside a valid payment
+/// and under a rule that allows opaque signing.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn an_asset_the_network_refuses_is_invalid_xdr() {
+    let fx = Fixture::new(tools(true)).await;
+    let malformed = OperationBody::Payment(PaymentOp {
+        destination: muxed(A, None),
+        asset: Asset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
+            asset_code: stellar_xdr::AssetCode4([0xff, 0, 0, 0]),
+            issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(OTHER))),
+        }),
+        amount: XLM,
+    });
+    let on_xlm = OperationBody::ChangeTrust(stellar_xdr::ChangeTrustOp {
+        line: stellar_xdr::ChangeTrustAsset::Native,
+        limit: 100 * XLM,
+    });
+    for (body, detail) in [
+        (malformed, "or 5 to 12 in the 12-byte form"),
+        (on_xlm, "ChangeTrust on a non-credit asset"),
+    ] {
+        for bodies in [vec![body.clone()], vec![payment(muxed(A, None), XLM), body]] {
+            let envelope = fx.tx(bodies);
+            for result in [fx.sign(envelope.clone()).await, fx.submit(envelope).await] {
+                let (code, message) = refused(&result);
+                assert_eq!(code, "sep43.invalid_xdr", "{message}");
+                assert!(message.ends_with(detail), "{message}");
+            }
+        }
+    }
+    assert_eq!(fx.requests().await, 0, "no account read");
+    assert_eq!(fx.seed_reads(), 0, "no seed read");
+}
+
 /// A text memo that is not UTF-8 refuses a transaction whose only effect is
 /// a pool share `ChangeTrust` with `sep43.invalid_xdr`, as it refuses a
 /// credit `ChangeTrust`, with no account read.
@@ -3426,6 +3463,17 @@ async fn a_spent_approval_releases_no_second_signature() {
     assert_eq!(
         assert_business_envelope(&missing).0,
         "submission.record_unavailable"
+    );
+    let mut too_long = xdr;
+    too_long.push_str(&" ".repeat(stellar_agent_core::envelope_decode::MAX_ENVELOPE_BASE64_LEN));
+    let unread = fx
+        .server
+        .sep43_spend_approval(&nonce, &too_long)
+        .unwrap_err();
+    assert_eq!(
+        assert_business_envelope(&unread).0,
+        "submission.record_unavailable",
+        "an envelope above the input limit is not decoded"
     );
 }
 

@@ -57,14 +57,15 @@ impl DefiAdapter for DefindexVaultAdapter<'_> {
     /// Describes a call without a request. `args` must be a [`VaultDepositArgs`] or
     /// a [`VaultWithdrawArgs`].
     ///
-    /// The vault and the network in the text come from the pin of `ctx`, not from
-    /// `args`. The preview with roles and strategies comes from
+    /// The vault and the network in the text come from the pin of `ctx`, which must
+    /// name the vault of `args`. The preview with roles and strategies comes from
     /// [`VaultCall::preview`].
     ///
     /// # Errors
     ///
-    /// [`DefiAdapterError::InvalidArguments`] for invalid arguments, and
-    /// [`DefiAdapterError::MainnetWriteForbidden`] for a mainnet target.
+    /// [`DefiAdapterError::InvalidArguments`] for invalid arguments or a pin of
+    /// another vault, and [`DefiAdapterError::MainnetWriteForbidden`] for a mainnet
+    /// target.
     async fn preview(
         &self,
         args: &(dyn Any + Send + Sync),
@@ -88,8 +89,8 @@ impl DefiAdapter for DefindexVaultAdapter<'_> {
     ///
     /// The order of the checks matters:
     ///
-    /// 1. The recorder, the arguments, the submission context and what
-    ///    [`refuse_request`] refuses are checked before any request.
+    /// 1. The recorder, the arguments, the vault of the pin, the submission context
+    ///    and what [`refuse_request`] refuses are checked before any request.
     /// 2. The vault is read again, and its code is compared with the pin before
     ///    any of its values is used.
     /// 3. The assets must be the previewed ones, in the same order.
@@ -135,6 +136,7 @@ impl DefindexVaultAdapter<'_> {
             .map_err(|e| DefiAdapterError::InvalidArguments {
                 reason: format!("deposit args invalid: {e}"),
             })?;
+        refuse_foreign_pin(deposit_args, ctx)?;
         refuse_target(&deposit_args.from_address, ctx)?;
 
         let network = ctx.pin.network.clone();
@@ -163,6 +165,7 @@ impl DefindexVaultAdapter<'_> {
             .map_err(|e| DefiAdapterError::InvalidArguments {
                 reason: format!("withdraw args invalid: {e}"),
             })?;
+        refuse_foreign_pin(withdraw_args, ctx)?;
         refuse_target(&withdraw_args.from_address, ctx)?;
 
         let network = ctx.pin.network.clone();
@@ -209,6 +212,7 @@ impl DefindexVaultAdapter<'_> {
             .map_err(|e| DefiAdapterError::InvalidArguments {
                 reason: format!("{} args invalid at submit: {e}", C::ACTION),
             })?;
+        refuse_foreign_pin(call, ctx)?;
         let (signer, network_passphrase, chain_id, timeout) = extract_submit_ctx(ctx)?;
         refuse_request(call.source_address(), ctx)?;
 
@@ -369,6 +373,20 @@ fn require_recorder<'a>(
                 class: "missing_recorder",
             },
         )
+    })
+}
+
+/// Refuses a contract pin of another vault than the one the call names, because
+/// the preview, the log and the code check name the vault of the pin.
+fn refuse_foreign_pin<C: VaultCall>(
+    call: &C,
+    ctx: &DefiAdapterCtx<'_>,
+) -> Result<(), DefiAdapterError> {
+    if ctx.pin.contract_address == call.vault_address() {
+        return Ok(());
+    }
+    Err(DefiAdapterError::InvalidArguments {
+        reason: "the contract pin names another vault than the call".to_owned(),
     })
 }
 
@@ -557,7 +575,26 @@ pub(crate) mod tests {
             edit(&mut args);
             Box::new(args) as Box<dyn Any + Send + Sync>
         };
-        let cases: [Case; 17] = [
+        const PIN: [&str; 2] =
+            ["invalid adapter arguments: the contract pin names another vault than the call"; 2];
+        const OTHER_VAULT: &str = "CCLV4H7WTLJQ7ATLHBBQV2WW3OINF3FOY5XZ7VPHZO7NH3D2ZS4GFSF6";
+        let cases: [Case; 19] = [
+            // The pin is compared before the source address and the network.
+            (
+                deposit(|args| {
+                    args.vault_address = OTHER_VAULT.to_owned();
+                    args.from_address = G_STRKEY.to_owned();
+                }),
+                Some(MAINNET_PASSPHRASE),
+                "",
+                PIN,
+            ),
+            (
+                withdraw(|args| args.vault_address = OTHER_VAULT.to_owned()),
+                TESTNET,
+                "",
+                PIN,
+            ),
             (deposit(|_| {}), Some(MAINNET_PASSPHRASE), "", MAINNET),
             (withdraw(|_| {}), Some(MAINNET_PASSPHRASE), "", MAINNET),
             (deposit(|_| {}), TESTNET, "/pubnet", MAINNET),

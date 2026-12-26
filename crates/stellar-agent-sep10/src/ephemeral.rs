@@ -7,9 +7,10 @@
 //!    key per call; never reused or persisted).
 //! 2. Fetch and validate the SEP-10 challenge via
 //!    [`Sep10Client::fetch_challenge`].
-//! 3. Sign the challenge: compute the `TransactionSignaturePayload` SHA-256
-//!    hash and produce a `DecoratedSignature` with the ephemeral pub-key hint
-//!    (last 4 bytes of the 32-byte public key).
+//! 3. Check the time bounds of the challenge again, then sign it: compute the
+//!    `TransactionSignaturePayload` SHA-256 hash and produce a
+//!    `DecoratedSignature` with the ephemeral pub-key hint (last 4 bytes of the
+//!    32-byte public key).
 //! 4. Attach the `DecoratedSignature` to the envelope and re-encode to base64.
 //! 5. Submit the signed challenge via
 //!    [`Sep10Client::submit_signed_challenge`] → return `Sep10Session`.
@@ -33,7 +34,9 @@
 use crate::challenge::{
     Challenge, ChallengeEnvelopeDecodeError, decode_v1_challenge_envelope, signature_payload_hash,
 };
-use crate::client::{ChallengeRequest, Sep10Client, web_auth_domain_for_endpoint};
+use crate::client::{
+    ChallengeRequest, Sep10Client, system_time_unix_secs, web_auth_domain_for_endpoint,
+};
 use crate::error::Sep10Error;
 use crate::session::Sep10Session;
 use ed25519_dalek::{Signer, SigningKey};
@@ -41,7 +44,6 @@ use rand_core::OsRng;
 use stellar_agent_core::error::{MAINNET_SIGNING_REFUSAL_DETAIL, NetworkError, WalletError};
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 use stellar_agent_core::protocol_consts::MAX_TRANSACTION_SIGNATURES;
-use stellar_agent_network::CheckedChain;
 #[cfg(any(test, feature = "test-helpers"))]
 use stellar_agent_network::checked::AuthorizationId;
 use stellar_agent_network::checked::MessageDomain;
@@ -52,6 +54,7 @@ use stellar_agent_network::checked::message::{
 use stellar_agent_network::checked::{
     CheckedAuthorizationError, CheckedConsumer, CheckedPrecondition,
 };
+use stellar_agent_network::{CheckedChain, quote_server_text};
 use stellar_xdr::{
     DecoratedSignature, Limits, SignatureHint, TransactionEnvelope, TransactionV1Envelope, WriteXdr,
 };
@@ -143,13 +146,14 @@ fn authorization_error(error: &WalletError) -> Sep10Error {
 ///    SEP-10 validation; server signature verified against
 ///    `expected_server_signing_key`; account and absent memo compared with the
 ///    request).
-/// 6. Sign `TransactionSignaturePayload` SHA-256 with ephemeral key; attach
+/// 6. Check the time bounds of the challenge again.
+/// 7. Sign `TransactionSignaturePayload` SHA-256 with ephemeral key; attach
 ///    `DecoratedSignature` (hint = last 4 bytes of ephemeral pubkey).
-/// 7. Re-encode signed envelope to base64.
-/// 8. POST to server; parse JWT session.
-/// 9. Assert `session.sub` is exactly the ephemeral G-key. This rejects a
-///    server that issues the JWT for a different account or adds a memo.
-/// 10. The ephemeral `SigningKey` drops here, and `ZeroizeOnDrop` zeroes the key.
+/// 8. Re-encode signed envelope to base64.
+/// 9. POST to server; parse JWT session.
+/// 10. Assert `session.sub` is exactly the ephemeral G-key. This rejects a
+///     server that issues the JWT for a different account or adds a memo.
+/// 11. The ephemeral `SigningKey` drops here, and `ZeroizeOnDrop` zeroes the key.
 ///
 /// # Errors
 ///
@@ -159,7 +163,10 @@ fn authorization_error(error: &WalletError) -> Sep10Error {
 ///   and `web_auth_endpoint` has no host.
 /// - Any [`Sep10Error`] from [`Sep10Client::fetch_challenge`] on
 ///   challenge fetch/validation failure.
-/// - [`Sep10Error::HttpError`] on network failure or non-200 HTTP status on GET.
+/// - [`Sep10Error::HttpError`] on network failure or non-200 HTTP status on GET,
+///   or when the system clock cannot be read before the signature.
+/// - [`Sep10Error::ChallengeExpired`] or [`Sep10Error::ChallengeNotYetValid`]
+///   when the challenge left its time bounds after the fetch; nothing is signed.
 /// - [`Sep10Error::XdrDecodeError`] if the challenge XDR cannot be re-decoded
 ///   (should not occur if `fetch_challenge` succeeded).
 /// - [`Sep10Error::ChallengePosted`] around a POST failure, JWT parse failure or
@@ -282,6 +289,18 @@ impl PreparedEphemeralAuth {
             ephemeral_public_key: self.ephemeral_public_key(),
         }
     }
+
+    /// Checks the time bounds of the challenge again at `now_unix`.
+    ///
+    /// A caller checks before it spends an authorization on the challenge. Each
+    /// completion checks again before it signs.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Challenge::check_time`].
+    pub fn check_time(&self, now_unix: u64) -> Result<(), Sep10Error> {
+        self.challenge.check_time(now_unix)
+    }
 }
 
 /// Prepares the authentication of a fresh ephemeral key against the SEP-10
@@ -342,11 +361,13 @@ pub async fn prepare_ephemeral_auth(
 }
 
 /// Signs and submits a prepared challenge on a network that needs no
-/// mainnet authorization.
+/// mainnet authorization. A challenge outside its time bounds refuses before
+/// the signature.
 async fn complete_ephemeral_auth(
     client: &Sep10Client,
     prepared: PreparedEphemeralAuth,
 ) -> Result<Sep10Session, Sep10Error> {
+    prepared.check_time(system_time_unix_secs()?)?;
     let signed_xdr =
         sign_challenge_with_key(&prepared.challenge.envelope_xdr, &prepared.key, client)?;
     submit_and_check_session(
@@ -383,12 +404,13 @@ async fn complete_ephemeral_auth(
 ///    [`check_challenge_against_receipt`]. Both networks must match the
 ///    receipt's chain. The check also covers the consumer, authorization
 ///    lifetime, digest, key, domains, server key and client account.
-/// 5. Sign the recomputed hash once and attach the signature.
-/// 6. Verify the attached signature under the ephemeral public key.
-/// 7. Submit the signed challenge and require the session `sub` to be the
+/// 5. Check the time bounds of the challenge again.
+/// 6. Sign the recomputed hash once and attach the signature.
+/// 7. Verify the attached signature under the ephemeral public key.
+/// 8. Submit the signed challenge and require the session `sub` to be the
 ///    ephemeral account.
 ///
-/// A refusal of steps 1, 4 and 6 logs its precondition under this path and
+/// A refusal of steps 1, 4 and 7 logs its precondition under this path and
 /// returns [`Sep10Error::ProtectedAuthorizationRefused`], which names none.
 ///
 /// # Errors
@@ -396,12 +418,15 @@ async fn complete_ephemeral_auth(
 /// - [`Sep10Error::ProtectedAuthorizationRefused`] when the clock is
 ///   unavailable, the challenge does not match the receipt, or the signature
 ///   does not verify; no signed challenge is submitted.
+/// - [`Sep10Error::ChallengeExpired`] or [`Sep10Error::ChallengeNotYetValid`]
+///   when the challenge is outside its time bounds; nothing is signed, and the
+///   authorization of `receipt` stays consumed.
 /// - [`Sep10Error::MainnetSigningForbidden`] when the authorization check
 ///   reports `FeatureDisabled`, which maps to the signing refusal.
 /// - [`Sep10Error::XdrDecodeError`] when the envelope cannot be decoded, or
 ///   the signature cannot be attached.
-/// - The HTTP, JWT and [`Sep10Error::SessionAccountMismatch`] errors of the
-///   submission.
+/// - [`Sep10Error::ChallengePosted`] around the HTTP, JWT or
+///   [`Sep10Error::SessionAccountMismatch`] error of the submission.
 pub async fn complete_ephemeral_auth_authorized<C: CheckedChain>(
     client: &Sep10Client,
     prepared: PreparedEphemeralAuth,
@@ -432,6 +457,7 @@ pub async fn complete_ephemeral_auth_authorized<C: CheckedChain>(
         client_account: &prepared.challenge.client_account,
     };
     check_challenge_against_receipt(receipt, consumer, &challenge, now_ms).map_err(refuse)?;
+    prepared.check_time(now_ms / 1_000)?;
 
     #[cfg(any(test, feature = "test-helpers"))]
     AUTHORIZED_SIGNINGS.with(|signings| signings.borrow_mut().push(receipt.id()));
@@ -495,7 +521,7 @@ async fn submit_and_check_session(
             return Err(Sep10Error::SessionAccountMismatch {
                 detail: format!(
                     "JWT sub {} does not match ephemeral account {}",
-                    redact(&session.sub),
+                    quote_server_text(&redact(&session.sub)),
                     redact(account_id),
                 ),
             });
@@ -869,12 +895,23 @@ mod tests {
 
     /// A JWT whose `sub` is not exactly the ephemeral account is refused after
     /// the POST: another account, or the account with a memo nobody requested.
+    /// The refusal shows the server's `sub` shortened, with control characters
+    /// escaped.
     #[tokio::test]
     async fn auth_with_ephemeral_key_rejects_another_session_subject() {
         use crate::error::Sep10Error;
-        for deviation in [
-            Deviation::SessionAccount("GCHLHDBOKG2JWMJQBTLSL5XG6NO7ESXI2TAQKZXCXWXB5WI2X6W233PR"),
-            Deviation::SessionMemo(5),
+        for (deviation, shown) in [
+            (
+                Deviation::SessionAccount(
+                    "GCHLHDBOKG2JWMJQBTLSL5XG6NO7ESXI2TAQKZXCXWXB5WI2X6W233PR",
+                ),
+                Some(r#""GCHLH...233PR""#),
+            ),
+            (
+                Deviation::SessionAccount("\u{1b}[2Jaccount accepted\u{1b}[8m"),
+                Some(r#""\u{001b}[2Ja...d\u{001b}[8m""#),
+            ),
+            (Deviation::SessionMemo(5), None),
         ] {
             let double = Sep10Double::start(TESTNET, Some(deviation), 1, 1).await;
             let client = Sep10Client::new_for_unit_test(TESTNET);
@@ -885,6 +922,11 @@ mod tests {
                 "{deviation:?}: {err:?}"
             );
             assert_eq!(err.wire_code(), "sep10.session_account_mismatch");
+            if let Some(shown) = shown {
+                let text = err.to_string();
+                let expected = format!("JWT sub {shown} does not match ephemeral account G");
+                assert!(text.contains(&expected), "{text:?}");
+            }
             double.server.verify().await;
         }
     }
@@ -1379,7 +1421,9 @@ mod tests {
                 _ => (&client, TESTNET, &client, 1),
             };
             let double = Sep10Double::start(passphrase, None, gets, 0).await;
-            let prepared = double.prepare(preparing).await.unwrap();
+            let mut prepared = double.prepare(preparing).await.unwrap();
+            // A refused receipt keeps its own code when the challenge expired too.
+            prepared.challenge.max_time = 1;
             let mut facts = prepared.message_facts();
             let mut consumer = CheckedConsumer::X402Authenticated;
             match case {
@@ -1411,6 +1455,49 @@ mod tests {
             );
             assert_eq!(signatures(), signed, "{case:?}");
             assert!(take_authorized_signings_for_test().is_empty(), "{case:?}");
+            double.server.verify().await;
+        }
+    }
+
+    /// A challenge that expires after its fetch is neither signed nor posted,
+    /// with a receipt and without one.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
+    async fn both_completions_refuse_an_expired_challenge_before_signing() {
+        let (fixture, client) = testnet_completion("sep10-expired").await;
+        for authorized in [false, true] {
+            let double = Sep10Double::start(TESTNET, None, 1, 0).await;
+            let mut prepared = double.prepare(&client).await.unwrap();
+            prepared.challenge.max_time = 1;
+            let signed = signatures();
+            let error = if authorized {
+                let receipt = fixture.produce_message_receipt(&prepared.message_facts());
+                complete_ephemeral_auth_authorized(
+                    &client,
+                    prepared,
+                    CheckedConsumer::X402Authenticated,
+                    &receipt,
+                )
+                .await
+            } else {
+                super::complete_ephemeral_auth(&client, prepared).await
+            }
+            .unwrap_err();
+            let super::Sep10Error::ChallengeExpired {
+                exp_unix: 1,
+                now_unix,
+            } = error
+            else {
+                panic!("{error:?}")
+            };
+            assert_eq!(error.wire_code(), "sep10.challenge_expired");
+            assert_eq!(
+                error.to_string(),
+                format!("challenge expired: exp 1 <= now {now_unix}; start the login again")
+            );
+            assert_eq!(signatures(), signed);
+            assert!(take_authorized_signings_for_test().is_empty());
             double.server.verify().await;
         }
     }

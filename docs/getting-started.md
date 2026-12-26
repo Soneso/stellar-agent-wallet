@@ -234,7 +234,8 @@ stellar-agent --help
 If you hold no account yet, `accounts create` generates one and funds it in a
 single step. `--generate` mints a fresh ed25519 keypair in-process and returns
 both the G-strkey and the secret in the JSON envelope (the secret in
-`data.secret_key`, never in `--output table` and never logged).
+`data.secret_key`, never logged). `--generate` refuses `--output table`,
+because the table does not show the secret.
 `--fund-with-friendbot` funds it from Friendbot (standard testnet only):
 
 ```bash
@@ -366,7 +367,8 @@ error code when available. The `headless-env` backend has no such dependency and
 The CLI refuses a padded or standard-alphabet key with
 `auth.keyring_config_invalid`, and the message names the cause.
 The MCP server logs the cause, then attempts to load the profile's policy.
-A V1 policy needs the keyring owner key and fails startup; a Noop profile can start without a store, but signing tools refuse at call time.
+A V1 policy needs the keyring owner key and fails startup; a Noop profile can start without a store.
+Signing tools and the previews that return a commit nonce, such as `stellar_pay`, then refuse at call time.
 Set these variables in the process environment before running any
 `stellar-agent` or `stellar-agent-mcp` command. The platform keyring remains
 the default when this variable is unset. See [security-internals.md's headless

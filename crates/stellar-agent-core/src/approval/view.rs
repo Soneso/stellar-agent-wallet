@@ -351,12 +351,14 @@ pub enum ApprovalSummaryView {
         /// `kind_name()` of the entry before it was consumed.
         original_kind_name: String,
         /// First-8-last-8 redaction of the value the approval was spent on:
-        /// the transaction hash for a submission, the final-envelope digest
-        /// of an x402 payment, or the proposal digest of a rule proposal.
+        /// the transaction hash for a submission, or the kind-specific digest
+        /// that [`PendingApprovalStore::consume`](super::store::PendingApprovalStore::consume)
+        /// lists.
         tx_hash_redacted: String,
         /// `confirmed` when the transaction reached a ledger, `unknown` while
-        /// its outcome is still to be reconciled. A rule proposal is spent
-        /// before its install starts, so its outcome stays `unknown`.
+        /// its outcome is still to be reconciled. A rule proposal and an MPP
+        /// charge are spent before anything is sent, so their outcome stays
+        /// `unknown`.
         outcome: String,
     },
 }

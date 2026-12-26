@@ -20,6 +20,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use rmcp::model::CallToolResult;
 use sha2::Digest as _;
@@ -35,20 +36,23 @@ use stellar_agent_sep10::ephemeral::{
     PreparedEphemeralAuth, complete_ephemeral_auth_authorized, corrupt_next_signature_for_test,
     prepare_ephemeral_auth, take_authorized_signings_for_test,
 };
+use stellar_agent_test_support::timing::{AnswerHolds, ClockHold, HeldStep, drive_held_answers};
 use stellar_xdr::{Hash, Limits, OperationBody, ReadXdr as _, TransactionEnvelope, Uint256};
 
 use crate::server::{WalletServer, X402AuthenticatedPaymentArgs};
+use crate::tools::common::tests::FrozenInstant;
 use crate::tools::common::tests::mainnet::{
-    Fixture, RpcControl, assert_names_the_transmitted_ledger, authorizations, ledger, mount_rpc,
-    observe, put, refusals, require_approval_rules, routed_fixture_with, stored_approval, wire,
-    x402_authorized_rows,
+    Fixture, RpcControl, assert_names_the_transmitted_ledger, audit_rows, authorizations, ledger,
+    mount_rpc, observe, put, refusals, require_approval_rules, routed_fixture_with,
+    stored_approval, wire, x402_authorized_rows,
 };
 #[cfg(unix)]
 use crate::tools::common::tests::mainnet::{HookGuard, ReadOnlyDir};
 use crate::tools::common::{GatedApprovalKind, verify_attestation_subject_gate, x402_value_leg};
 pub(super) use crate::tools::sep10_double::HOME;
 use crate::tools::sep10_double::{
-    Sep10Double, WEB_AUTH_DOMAIN, envelope_payload_hash, server_key, strkey,
+    CHALLENGE_VALID_BEFORE_SECS, Sep10Double, WEB_AUTH_DOMAIN, envelope_payload_hash, server_key,
+    strkey,
 };
 
 const TOOL: &str = "stellar_x402_authenticated_payment";
@@ -146,6 +150,34 @@ pub(super) async fn call_muxed(
                 .unwrap(),
         )
     }
+}
+
+/// Runs one payment as [`call_muxed`] does while the primary keeps each step's
+/// answer back until the step has moved its clock.
+async fn call_with_held_answers(
+    run: &Run,
+    authenticated: bool,
+    args: X402AuthenticatedPaymentArgs,
+    steps: &[HeldStep<'_>],
+) -> serde_json::Value {
+    let holds = AnswerHolds::default();
+    let hook = holds.clone();
+    run.control.on_request(move |method| hook.hold(method));
+    drive_held_answers(
+        &format!("auth={authenticated}"),
+        &holds,
+        steps,
+        call_muxed(run, authenticated, args),
+    )
+    .await
+}
+
+/// Holds the paused Tokio clock and freezes the wall clock, so the send-by
+/// time of a payment stays as far away as it was when the call started. The
+/// RPC and SEP-10 doubles read the same frozen clock.
+fn still_clocks() -> (ClockHold, FrozenInstant) {
+    let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+    (ClockHold::new(), FrozenInstant::at(now_ms))
 }
 
 fn assert_muxed_envelope(encoded: &str, expected: &stellar_xdr::ScAddress, signed: bool) {
@@ -659,14 +691,6 @@ pub(super) fn signings() -> Vec<serde_json::Value> {
     take_authorized_signings_for_test()
         .into_iter()
         .map(|id| serde_json::to_value(id).unwrap())
-        .collect()
-}
-
-fn audit_rows(f: &Fixture) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(&f.server.security_profile().audit_log_path)
-        .unwrap_or_default()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
         .collect()
 }
 
@@ -1544,6 +1568,35 @@ async fn a_refused_challenge_spends_no_approval() {
     assert_eq!(used_message_record(&run.f)["state"], "used");
 }
 
+/// A challenge that expires between its fetch and the mint writes no record,
+/// so the approval stays unspent and a following call 2 accepts.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn a_challenge_expired_before_the_mint_spends_no_approval() {
+    const LIFETIME_SECS: u64 = 60;
+    let run = Run::new().await;
+    let approval = run.prepare().await;
+    *run.double.control.challenge_lifetime_secs.lock().unwrap() = Some(LIFETIME_SECS);
+    // The fetch reads the wall clock, and the mint reads this one.
+    let clock = stellar_agent_network::clock::set_now_ms_for_test(
+        stellar_agent_core::timefmt::now_unix_ms().unwrap() + 2 * LIFETIME_SECS * 1_000,
+    );
+    let result = run.pay(HOME, &approval).await;
+    drop(clock);
+    assert_eq!(
+        result["error"]["code"], "identity.sep10_auth_failed",
+        "{result}"
+    );
+    assert_eq!(run.double.posts().await, 0);
+    assert!(authorizations(&run.f).is_empty());
+    assert!(signings().is_empty());
+    *run.double.control.challenge_lifetime_secs.lock().unwrap() = None;
+    let accepted = run.pay(HOME, &approval).await;
+    assert_accepted(&run, &approval, &accepted).await;
+}
+
 /// A SEP-10 failure after the Message consume keeps the record used, mints
 /// no intent and releases nothing.
 #[tokio::test]
@@ -2173,8 +2226,10 @@ async fn the_sibling_refuses_a_corrupted_signature() {
 async fn the_identity_gate_refuses_a_future_created_approval() {
     let b = Boundary::new().await;
     let (entry, approval) = b.approval().await;
+    // The challenge stays valid at half of its time before the fetch, so only
+    // the approval is from the future.
     let _clock = stellar_agent_network::clock::set_now_ms_for_test(
-        entry.created_at_unix_ms - 8 * 24 * 60 * 60 * 1000,
+        entry.created_at_unix_ms - CHALLENGE_VALID_BEFORE_SECS * 1_000 / 2,
     );
     let guard =
         b.f.server
@@ -2563,6 +2618,18 @@ fn with_x402_minimum_reserve(raw: &str) -> String {
     doc.to_string()
 }
 
+/// Asserts that no operation record of the ledger `state` holds an attempt.
+fn assert_no_operation_attempt(state: &serde_json::Value) {
+    for record in state["operations"]["records"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let attempts = record["attempts"].as_array().map_or(0, Vec::len);
+        assert_eq!(attempts, 0, "no attempt may be started: {record}");
+    }
+}
+
 fn assert_no_live_effects(f: &Fixture, before_audit_len: usize) {
     assert!(
         authorizations(f).is_empty(),
@@ -2575,18 +2642,13 @@ fn assert_no_live_effects(f: &Fixture, before_audit_len: usize) {
             0,
             "no window-spend entry may be created: {state}"
         );
+        assert_no_operation_attempt(&state);
         if let Some(records) = state["operations"]["records"].as_array() {
             for record in records {
                 assert_eq!(
                     record["state"], "prepared",
                     "only a legitimate prepared operation record may exist: {record}"
                 );
-                let attempts = record
-                    .get("attempts")
-                    .and_then(|value| value.as_array())
-                    .map(Vec::len)
-                    .unwrap_or(0);
-                assert_eq!(attempts, 0, "no attempt may be started: {record}");
             }
         }
     }
@@ -2685,16 +2747,26 @@ async fn x402_mainnet_healthy_stale_primary_counterexample() {
     }
 }
 
-/// Counterexample for Rule 3 on x402: a 1-second submit timeout must not cut
-/// short a 2-second preparation/identity probe inside the 30-second budget on
-/// either public tool; an at/over-budget preparation probe refuses before
-/// signing or state effects.
-#[tokio::test]
+/// How long a slow identity answer takes: longer than the submit timeout of 1
+/// second, shorter than the readiness budget of 30 seconds.
+const PAST_SUBMIT_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// A readiness budget one held answer can exceed.
+const SHORT_READINESS_BUDGET: Duration = Duration::from_millis(200);
+/// How long an identity answer takes that exceeds [`SHORT_READINESS_BUDGET`].
+const PAST_READINESS_BUDGET: Duration = Duration::from_millis(600);
+
+/// A 1-second submit timeout does not cut an identity answer that takes 1.5
+/// seconds inside the 30-second readiness budget, on either public tool. An
+/// identity answer that exceeds the readiness budget refuses before signing or
+/// state effects.
+#[tokio::test(start_paused = true)]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_short_submit_timeout_does_not_cut_preparation_counterexample() {
+    let _hold = ClockHold::new();
     for authenticated in [false, true] {
-        // 1 s submit timeout, 1.5 s identity response inside the 30 s readiness budget: must succeed.
+        // The identity answer outlasts the submit timeout, not the readiness budget.
         let run = Run::with_profile(
             |raw| authenticated_policy(&raw),
             |profile| {
@@ -2702,24 +2774,20 @@ async fn x402_short_submit_timeout_does_not_cut_preparation_counterexample() {
             },
         )
         .await;
-        let control = Arc::clone(&run.control);
-        let delayed_once = Arc::new(AtomicBool::new(false));
-        control.network_delay_ms.store(1_500, Ordering::SeqCst);
-        let c2 = Arc::clone(&control);
-        let d2 = Arc::clone(&delayed_once);
-        control.on_request(move |method| {
-            if method == "getNetwork" && d2.swap(true, Ordering::SeqCst) {
-                c2.network_delay_ms.store(0, Ordering::SeqCst);
-            }
-        });
-        let result = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+        let result = call_with_held_answers(
+            &run,
+            authenticated,
+            run.args(HOME, None),
+            &[HeldStep::new("getNetwork", PAST_SUBMIT_TIMEOUT)],
+        )
+        .await;
         assert_eq!(
             result["ok"], true,
             "auth={authenticated}: 1.5s identity probe under 1s submit_timeout must succeed: {result}"
         );
         assert!(result["data"]["paymentSignature"].is_string());
 
-        // Over-budget preparation probe under shortened readiness budget refuses before signing.
+        // The identity answer outlasts a shortened readiness budget: refused before signing.
         let run_over = Run::with_profile(
             |raw| authenticated_policy(&raw),
             |profile| {
@@ -2728,14 +2796,16 @@ async fn x402_short_submit_timeout_does_not_cut_preparation_counterexample() {
         )
         .await;
         let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
-            std::time::Duration::from_millis(200),
+            SHORT_READINESS_BUDGET,
         );
-        run_over
-            .control
-            .network_delay_ms
-            .store(600, Ordering::SeqCst);
         let before_audit = audit_rows(&run_over.f);
-        let refused = call_muxed(&run_over, authenticated, run_over.args(HOME, None)).await;
+        let refused = call_with_held_answers(
+            &run_over,
+            authenticated,
+            run_over.args(HOME, None),
+            &[HeldStep::new("getNetwork", PAST_READINESS_BUDGET)],
+        )
+        .await;
         assert_eq!(
             refused["ok"], false,
             "auth={authenticated} over budget: {refused}"
@@ -2754,10 +2824,12 @@ async fn x402_short_submit_timeout_does_not_cut_preparation_counterexample() {
 /// budget rather than `submit_timeout`. With a 1-second submit timeout and a
 /// 1.5-second W identity response, the check passes; when the response exceeds
 /// the readiness budget, it refuses before effects.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_w_payee_uses_readiness_budget() {
+    let _hold = ClockHold::new();
     let (payee, _) = muxed_payee(true, 7);
     for authenticated in [false, true] {
         let run = Run::with_profile(
@@ -2784,19 +2856,17 @@ async fn x402_w_payee_uses_readiness_budget() {
         .await;
         run.control.protocol.store(30, Ordering::SeqCst);
         run.oracle_control.protocol.store(30, Ordering::SeqCst);
-        run.control.network_delay_ms.store(1_500, Ordering::SeqCst);
-        let c2 = Arc::clone(&run.control);
-        let first = Arc::new(AtomicBool::new(false));
-        run.control.on_request(move |method| {
-            if method == "getNetwork" && first.swap(true, Ordering::SeqCst) {
-                c2.network_delay_ms.store(0, Ordering::SeqCst);
-            }
-        });
         let mut req = run.f.requirements();
         req.pay_to = payee.clone();
         let mut args = run.args(HOME, None);
         args.payment_required = serde_json::to_string(&req).unwrap();
-        let ok = call_muxed(&run, authenticated, args).await;
+        let ok = call_with_held_answers(
+            &run,
+            authenticated,
+            args,
+            &[HeldStep::new("getNetwork", PAST_SUBMIT_TIMEOUT)],
+        )
+        .await;
         assert_eq!(
             ok["ok"], true,
             "auth={authenticated}: 1.5s W probe under 1s submit_timeout must succeed: {ok}"
@@ -2828,18 +2898,20 @@ async fn x402_w_payee_uses_readiness_budget() {
         run_over.control.protocol.store(30, Ordering::SeqCst);
         run_over.oracle_control.protocol.store(30, Ordering::SeqCst);
         let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
-            std::time::Duration::from_millis(200),
+            SHORT_READINESS_BUDGET,
         );
-        run_over
-            .control
-            .network_delay_ms
-            .store(600, Ordering::SeqCst);
         let mut req = run_over.f.requirements();
         req.pay_to = payee.clone();
         let mut args = run_over.args(HOME, None);
         args.payment_required = serde_json::to_string(&req).unwrap();
         let before = ledger(&run_over.f);
-        let refused = call_muxed(&run_over, authenticated, args).await;
+        let refused = call_with_held_answers(
+            &run_over,
+            authenticated,
+            args,
+            &[HeldStep::new("getNetwork", PAST_READINESS_BUDGET)],
+        )
+        .await;
         assert_eq!(
             refused["ok"], false,
             "auth={authenticated} W over budget: {refused}"
@@ -3098,18 +3170,25 @@ async fn x402_public_pre_send_budget_and_rpc_deadlines() {
 /// Rule 4 x402 matrix: both tools enforce protected ledger headroom (5 ledgers
 /// refuses with Margin, 6 ledgers passes headroom predicate but refuses before
 /// mint at send-by equality with zero authorization/hold, 7 ledgers succeeds),
-/// enforce ledger advance from 7 -> 6 paired with reaching original persisted
-/// send-by after signing, accept 60-second legal close lag, and cap send-by at
-/// authority expiry.
-#[tokio::test]
+/// refuse after signing when 5 ledgers remain and, separately, when the original
+/// persisted send-by is reached, accept 60-second legal close lag, and cap send-by
+/// at authority expiry.
+#[tokio::test(start_paused = true)]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_public_signature_margin_matrix() {
+    /// Seven ledgers of 5 seconds less the 30-second send margin.
+    const SEND_WINDOW_MS: u64 = 5_000;
+    /// Leaves 6 of the ledgers up to 107, the fewest a payment may send with.
+    const LAST_SENDABLE_LEDGER: u32 = 101;
+    /// Leaves 5 of the ledgers up to 107.
+    const TOO_LATE_LEDGER: u32 = 102;
+    let (_hold, clock) = still_clocks();
     for authenticated in [false, true] {
         // 1. 5 ledgers (maxTimeoutSeconds=25) -> Margin refusal before mint/sign.
         // 2. 6 ledgers (maxTimeoutSeconds=30) -> send_by == observed_at -> refuses before mint/sign.
-        // 3. 7 ledgers (maxTimeoutSeconds=35) -> succeeds when wall-clock permits.
+        // 3. 7 ledgers (maxTimeoutSeconds=35) -> succeeds while the clock stands still.
         for (timeout_secs, expect_ok) in [(25_u32, false), (30_u32, false), (35_u32, true)] {
             let run = Run::build(|raw| authenticated_policy(&raw)).await;
             let mut req = run.f.requirements();
@@ -3137,52 +3216,69 @@ async fn x402_public_signature_margin_matrix() {
             }
         }
 
-        // 4. Signed at 7 ledgers (107 - 100 = 7); after signing advance ledger to 101
-        // (leaving 6 ledgers) AND advance clock to original persisted send-by -> refuses
-        // before transmit without extending send-by.
-        {
-            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() + 5_000;
-            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
+        // 4. Signed at 7 ledgers (107 - 100 = 7). The read after signing reports a later
+        // ledger, and the clock moves while it runs. Either the ledger or the persisted
+        // send-by refuses alone, before the transmit gate writes its row.
+        for (post_sign_ledger, elapsed_ms, refusal) in [
+            (
+                LAST_SENDABLE_LEDGER,
+                SEND_WINDOW_MS,
+                stellar_agent_x402::X402Error::Deadline,
+            ),
+            (TOO_LATE_LEDGER, 0, stellar_agent_x402::X402Error::Margin),
+        ] {
+            let case = format!("auth={authenticated} ledger={post_sign_ledger} +{elapsed_ms}ms");
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
             let run = Run::build(|raw| authenticated_policy(&raw)).await;
             let mut req = run.f.requirements();
-            req.max_timeout_seconds = 35; // 7 ledgers -> send_by_ms = base_ms + 5_000
+            req.max_timeout_seconds = 35; // 7 ledgers -> send_by_ms = base_ms + SEND_WINDOW_MS
             let mut args = run.args(HOME, None);
             args.payment_required = serde_json::to_string(&req).unwrap();
-            let control = Arc::clone(&run.control);
-            let latest_reads = Arc::new(AtomicUsize::new(0));
-            let reads_hook = Arc::clone(&latest_reads);
-            let clock_hook = Arc::downgrade(&clock);
-            run.control.on_request(move |method| {
-                if method == "getLatestLedger" {
-                    let n = reads_hook.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n == 2 {
-                        // Post-sign headroom read: advance ledger 100 -> 101 (6 remaining)
-                        // and move clock to the persisted send_by_ms (base_ms + 5_000).
-                        control.latest_ledger_override.store(101, Ordering::SeqCst);
-                        if let Some(c) = clock_hook.upgrade() {
-                            c.set(base_ms + 5_000);
-                        }
-                    }
-                }
-            });
-            let result = call_muxed(&run, authenticated, args).await;
-            assert_eq!(
-                result["ok"], false,
-                "auth={authenticated} 7->6 + send_by reached must refuse: {result}"
-            );
+            let result = call_with_held_answers(
+                &run,
+                authenticated,
+                args,
+                &[
+                    // The first read precedes the mint, the second follows the signature.
+                    HeldStep::new("getLatestLedger", Duration::ZERO),
+                    HeldStep::new("getLatestLedger", Duration::ZERO).then(&|| {
+                        run.control
+                            .latest_ledger_override
+                            .store(post_sign_ledger, Ordering::SeqCst);
+                        clock.set(base_ms + elapsed_ms);
+                    }),
+                ],
+            )
+            .await;
+            assert_eq!(result["ok"], false, "{case} must refuse: {result}");
             assert_eq!(
                 result["error"]["code"], "network.protected_authorization_refused",
-                "auth={authenticated} 7->6 + send_by reached: {result}"
+                "{case}: {result}"
+            );
+            assert!(
+                result["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&refusal.to_string()),
+                "{case}: expected {refusal:?}, got {result}"
+            );
+            assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1, "{case}: signed");
+            assert!(
+                x402_authorized_rows(&run.f).is_empty(),
+                "{case}: refused before the transmit gate"
             );
             assert_eq!(
                 run.control.count("simulateTransaction"),
                 1,
-                "auth={authenticated}: refused before signed re-simulation"
+                "{case}: refused before signed re-simulation"
             );
             let soroban = records(&run.f, "soroban");
-            assert_eq!(soroban.len(), 1);
-            assert_eq!(soroban[0]["state"], "claimed");
-            assert_eq!(soroban[0]["native_release"]["class"], "proved_unspent");
+            assert_eq!(soroban.len(), 1, "{case}");
+            assert_eq!(soroban[0]["state"], "claimed", "{case}");
+            assert_eq!(
+                soroban[0]["native_release"]["class"], "proved_unspent",
+                "{case}"
+            );
         }
 
         // 5. 60-second legal close lag passes readiness and signs.
@@ -3198,8 +3294,7 @@ async fn x402_public_signature_margin_matrix() {
 
         // 6. Authority cap shortens persisted attempt send_by_ms below ledger-derived bound.
         {
-            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() + 5_000;
-            let _clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
             let run = Run::build(|raw| {
                 authenticated_policy(&raw).replace(
                     "authorization_ttl_seconds = 60",
@@ -3241,11 +3336,12 @@ async fn x402_public_signature_margin_matrix() {
 /// which trails both. Each refused window leaves 6 ledgers after that floor,
 /// so the pre-mint check refuses before the seed is read. A window one
 /// ledger longer signs, with the post-sign read still trailing.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_lagging_headroom_read_counts_from_the_simulation_and_readiness_ledgers() {
+    let _clocks = still_clocks();
     for authenticated in [false, true] {
         // (readiness, read, maxTimeoutSeconds, signs)
         for (readiness, read, timeout_secs, signs) in [
@@ -3309,11 +3405,12 @@ async fn a_lagging_headroom_read_counts_from_the_simulation_and_readiness_ledger
 /// 100, the later readiness reads `later`, and every `getLatestLedger` read
 /// `read`. A window of 10 leaves 6 ledgers after 104, so the pre-mint check
 /// refuses before the seed is read; a window of 11 signs.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn a_lagging_headroom_read_counts_from_the_entry_readiness_ledger() {
+    let _clocks = still_clocks();
     for authenticated in [false, true] {
         // (entry, later, read, maxTimeoutSeconds, signs)
         for (entry, later, read, timeout_secs, signs) in [
@@ -3381,11 +3478,12 @@ async fn a_lagging_headroom_read_counts_from_the_entry_readiness_ledger() {
 /// leaves only 5 ledgers after 107 and refuses with `Margin`
 /// (`network.protected_authorization_refused`) before mint or signing; a
 /// 70-second timeout (`expiration = 114`, 7 ledgers) signs.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn pre_sep10_readiness_ledger_refuses_margin_when_later_reads_lag() {
+    let _clocks = still_clocks();
     for (timeout_secs, signs) in [(60_u32, false), (70_u32, true)] {
         let case = format!("pre_sep10=107 later=100 timeout={timeout_secs}s");
         let run = Run::build(|raw| authenticated_policy(&raw)).await;
@@ -3789,25 +3887,43 @@ async fn x402_one_primary_client_per_payment() {
 ///    zero live holds/attempts/signatures after storage reopen.
 /// 3. Cleanup error handling: if invalidation fails (read-only store dir),
 ///    invalidation returns an explicit error instead of falsely reporting empty.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
     use stellar_agent_network::policy_state::PersistedWindowStore;
 
+    /// The preparation budget the ledger read before the mint exceeds.
+    const READ_BUDGET: Duration = Duration::from_millis(250);
+    /// How long the ledger read takes that exceeds [`READ_BUDGET`].
+    const PAST_READ_BUDGET: Duration = Duration::from_millis(350);
+    /// The preparation budget that ends inside the resolver.
+    const RESOLVER_BUDGET: Duration = Duration::from_millis(350);
+    /// The simulation leaves the resolver part of [`RESOLVER_BUDGET`]. The
+    /// readiness read inside the resolver then exceeds the rest, although it
+    /// alone fits the budget.
+    const RESOLVER_STEPS: [HeldStep<'static>; 3] = [
+        HeldStep::new("simulateTransaction", Duration::from_millis(180)),
+        HeldStep::new("getLatestLedger", Duration::ZERO),
+        HeldStep::new("getHealth", Duration::from_millis(260)),
+    ];
+    let _hold = ClockHold::new();
+
     for authenticated in [false, true] {
         // 1. Budget expires during pre-mint getLatestLedger (before resolver entry):
         // zero soroban authorization minted, zero signing, Deadline wire code.
         {
             let run = Run::build(|raw| authenticated_policy(&raw)).await;
-            let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
-                std::time::Duration::from_millis(250),
-            );
-            run.control
-                .latest_ledger_delay_ms
-                .store(350, Ordering::SeqCst);
-            let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            let _budget =
+                stellar_agent_network::operational::set_readiness_budget_for_test(READ_BUDGET);
+            let res = call_with_held_answers(
+                &run,
+                authenticated,
+                run.args(HOME, None),
+                &[HeldStep::new("getLatestLedger", PAST_READ_BUDGET)],
+            )
+            .await;
             assert_eq!(res["ok"], false, "auth={authenticated} pre-resolver: {res}");
             assert_eq!(
                 res["error"]["code"], "network.protected_authorization_refused",
@@ -3821,31 +3937,18 @@ async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
             assert_eq!(run.control.count("simulateTransaction"), 1);
         }
 
-        // 2. Resolver entered in time (sim takes 180ms of 350ms budget), then
-        // resolver's internal floor-read/identity takes 260ms (total 440ms > 350ms,
-        // scaled analogue of 15s sim + 25s floor-read > 30s): resolver runs to
-        // completion without cancellation, mints authorization, and the post-return
-        // guard immediately invalidates it unconsumed before before_sign or signing.
+        // 2. The resolver is entered inside the budget and its readiness read ends
+        // past it (180 ms + 260 ms > 350 ms). The resolver runs to completion without
+        // cancellation and mints the authorization. The guard after its return
+        // invalidates it unconsumed before `before_sign` or signing.
         {
             let run = Run::build(|raw| with_x402_balance_floor(&raw)).await;
             super::common::tests::mainnet::cover_native_history(&run.f);
-            let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
-                std::time::Duration::from_millis(350),
-            );
-            let control = Arc::clone(&run.control);
-            let latest_seen = Arc::new(AtomicUsize::new(0));
-            let seen_hook = Arc::clone(&latest_seen);
-            run.control.simulate_delay_ms.store(180, Ordering::SeqCst);
-            run.control.on_request(move |method| {
-                if method == "getLatestLedger" && seen_hook.fetch_add(1, Ordering::SeqCst) == 0 {
-                    // Arm delay on `getHealth` right after pre-mint `getLatestLedger`
-                    // completes so resolver enters strictly inside the 350ms budget,
-                    // its bounded `getNetwork` succeeds, and its internal `FloorSource::read`
-                    // `operational_check` finishes past the cumulative 350ms budget.
-                    control.health_delay_ms.store(260, Ordering::SeqCst);
-                }
-            });
-            let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            let _budget =
+                stellar_agent_network::operational::set_readiness_budget_for_test(RESOLVER_BUDGET);
+            let res =
+                call_with_held_answers(&run, authenticated, run.args(HOME, None), &RESOLVER_STEPS)
+                    .await;
             assert_eq!(
                 res["ok"], false,
                 "auth={authenticated} post-resolver: {res}"
@@ -3885,7 +3988,7 @@ async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
                 soroban[0]["invalidation"], "sign_refused",
                 "auth={authenticated}: invalidated before signing: {soroban:?}"
             );
-            // Reopen storage and verify zero live window holds or attempts.
+            // Reopen storage and verify zero live window holds, spend or attempts.
             let reopened = PersistedWindowStore::for_profile("operator");
             assert!(
                 reopened
@@ -3895,6 +3998,7 @@ async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
             );
             let state = ledger(&run.f).unwrap();
             assert_eq!(state["entries"].as_array().map(Vec::len).unwrap_or(0), 0);
+            assert_no_operation_attempt(&state);
         }
     }
 
@@ -3908,18 +4012,8 @@ async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
     {
         let run = Run::build(|raw| with_x402_balance_floor(&raw)).await;
         super::common::tests::mainnet::cover_native_history(&run.f);
-        let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
-            std::time::Duration::from_millis(350),
-        );
-        let control = Arc::clone(&run.control);
-        let latest_seen = Arc::new(AtomicUsize::new(0));
-        let seen_hook = Arc::clone(&latest_seen);
-        run.control.simulate_delay_ms.store(180, Ordering::SeqCst);
-        run.control.on_request(move |method| {
-            if method == "getLatestLedger" && seen_hook.fetch_add(1, Ordering::SeqCst) == 0 {
-                control.health_delay_ms.store(260, Ordering::SeqCst);
-            }
-        });
+        let _budget =
+            stellar_agent_network::operational::set_readiness_budget_for_test(RESOLVER_BUDGET);
         let state_path = run.f.server.window_store.path().to_path_buf();
         let window_dir = state_path.parent().unwrap().to_path_buf();
         let ro_guard: super::common::tests::mainnet::HookGuard =
@@ -3950,7 +4044,7 @@ async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
                 }
             }),
         );
-        let res = call_muxed(&run, false, run.args(HOME, None)).await;
+        let res = call_with_held_answers(&run, false, run.args(HOME, None), &RESOLVER_STEPS).await;
         drop(_key_hook);
         assert_eq!(res["ok"], false, "cleanup failure case: {res}");
         assert_eq!(

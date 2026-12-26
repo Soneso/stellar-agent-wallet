@@ -1463,8 +1463,8 @@ impl PaymentSession<'_> {
     ///
     /// # Errors
     /// Refuses contract calls other than one verified payment of the request's
-    /// asset, unreadable accounts, stale window state, policy denials and failed
-    /// witnesses.
+    /// asset, a payment whose asset code the network refuses, unreadable
+    /// accounts, stale window state, policy denials and failed witnesses.
     pub async fn supplied(
         &self,
         loaded: &LoadedPolicyEngine,
@@ -1503,6 +1503,14 @@ impl PaymentSession<'_> {
                     None => decode_pay_envelope(xdr, None)
                         .map_err(|refusal| PaymentError::Wallet(refusal.into()))?,
                 };
+                // The gate reads a decode error as an opaque envelope, which a
+                // policy may allow. No policy allows an asset the network refuses.
+                if let Err(EnvelopeDecodeError::AssetCodeInvalid) = decoded {
+                    return Err(WalletError::from(ValidationError::AssetInvalid {
+                        field: "asset".into(),
+                    })
+                    .into());
+                }
                 decoded.map(|p| {
                     (
                         p.source,

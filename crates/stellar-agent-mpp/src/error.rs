@@ -1,6 +1,5 @@
 //! Stable, redacted MPP errors.
 
-use stellar_agent_core::approval::ApprovalError;
 use thiserror::Error;
 
 /// Stable MPP error code used by CLI and MCP adapters.
@@ -8,6 +7,8 @@ use thiserror::Error;
 pub enum MppErrorCode {
     /// An input exceeded a named bound.
     InputTooLarge,
+    /// An input file or stream could not be read.
+    InputUnreadable,
     /// A challenge was malformed.
     ChallengeInvalid,
     /// More than one supported challenge remained after selection.
@@ -59,6 +60,7 @@ impl MppErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::InputTooLarge => "mpp.input_too_large",
+            Self::InputUnreadable => "mpp.input_unreadable",
             Self::ChallengeInvalid => "mpp.challenge_invalid",
             Self::ChallengeAmbiguous => "mpp.challenge_ambiguous",
             Self::ChallengeExpired => "mpp.challenge_expired",
@@ -130,6 +132,25 @@ impl MppError {
         envelope.after_signed_request(self.request.as_ref())
     }
 
+    /// The refusal of an input that is longer than its limit.
+    #[must_use]
+    pub const fn input_too_large() -> Self {
+        Self::new(
+            MppErrorCode::InputTooLarge,
+            "MPP input exceeds the size limit",
+        )
+    }
+
+    /// The refusal of an input file or stream that cannot be read. It names no
+    /// path.
+    #[must_use]
+    pub const fn input_unreadable() -> Self {
+        Self::new(
+            MppErrorCode::InputUnreadable,
+            "MPP input is missing, a link, no regular file, or unreadable",
+        )
+    }
+
     /// The uniform refusal for an identifier the profile holds no
     /// authorization for.
     ///
@@ -169,16 +190,6 @@ impl MppError {
         )
     }
 
-    /// The refusal for `error` from opening the approval store:
-    /// [`Self::state_locked`] for a held lock, and `fallback` otherwise.
-    #[must_use]
-    pub fn approval_store_refusal(error: &ApprovalError, fallback: Self) -> Self {
-        match error {
-            ApprovalError::WriterLocked => Self::state_locked(),
-            _ => fallback,
-        }
-    }
-
     /// The refusal when MPP charge is invoked on a network other than Stellar
     /// testnet.
     #[must_use]
@@ -208,13 +219,6 @@ impl MppError {
     }
 }
 
-pub(crate) const fn input_too_large() -> MppError {
-    MppError::new(
-        MppErrorCode::InputTooLarge,
-        "MPP input exceeds a named limit",
-    )
-}
-
 pub(crate) const fn replay_error() -> MppError {
     MppError::new(
         MppErrorCode::AuthorizationReplayed,
@@ -230,6 +234,7 @@ mod tests {
     fn every_error_code_has_a_stable_wire_name() {
         let cases = [
             (MppErrorCode::InputTooLarge, "mpp.input_too_large"),
+            (MppErrorCode::InputUnreadable, "mpp.input_unreadable"),
             (MppErrorCode::ChallengeInvalid, "mpp.challenge_invalid"),
             (MppErrorCode::ChallengeAmbiguous, "mpp.challenge_ambiguous"),
             (MppErrorCode::ChallengeExpired, "mpp.challenge_expired"),
@@ -296,6 +301,16 @@ mod tests {
     #[test]
     fn shared_error_constructors_carry_their_wire_codes_and_messages() {
         let cases = [
+            (
+                MppError::input_too_large(),
+                "mpp.input_too_large",
+                "MPP input exceeds the size limit",
+            ),
+            (
+                MppError::input_unreadable(),
+                "mpp.input_unreadable",
+                "MPP input is missing, a link, no regular file, or unreadable",
+            ),
             (
                 MppError::state_unavailable(),
                 "mpp.state_unavailable",

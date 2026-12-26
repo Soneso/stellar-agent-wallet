@@ -157,6 +157,7 @@ export function browser({
   Object.assign(context, globals);
   vm.createContext(context);
   return {
+    document,
     documentElement: document.documentElement,
     byId,
     stored,

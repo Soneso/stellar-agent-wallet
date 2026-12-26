@@ -60,7 +60,9 @@
 //! `SigningKey::from_bytes` builds the key from it. The output envelope
 //! carries the G-strkey (public) in `data.account_id` and the S-strkey
 //! (secret) in `data.secret_key`. The S-strkey is NEVER emitted in table-mode
-//! output or in any `tracing` event.
+//! output or in any `tracing` event, so `--generate` with `--output table`
+//! refuses with `accounts.create.generate_requires_json` before the profile is
+//! loaded.
 //!
 //! ## Mutual exclusivity
 //!
@@ -79,13 +81,14 @@
 //!
 //! # Operator policy evaluation (sponsored mode only)
 //!
-//! The profile is resolved first. Sponsored mode then validates
-//! `--starting-balance`, `--sponsor` and the new account's public key before
-//! the keyring and any network request. A protected profile then refuses the
-//! `Noop` engine; a standard profile initialises the platform keyring store
-//! under either engine. The sponsored `CreateAccount` is then evaluated against the operator-signed `PolicyEngineV1` (V1 profiles)
-//! or the permissive `NoopPolicyEngine` (`Noop` profiles), mirroring the
-//! `stellar_create_account` MCP tool's dispatch gate. When NO profile was
+//! After the `--generate` output check the profile is resolved. Sponsored mode
+//! then validates `--starting-balance`, `--sponsor` and the new account's public
+//! key before the keyring and any network request. A protected profile then
+//! refuses the `Noop` engine; a standard profile initialises the platform keyring
+//! store under either engine. The sponsored `CreateAccount` is then evaluated
+//! against the operator-signed `PolicyEngineV1` (V1 profiles) or the permissive
+//! `NoopPolicyEngine` (`Noop` profiles), mirroring the `stellar_create_account`
+//! MCP tool's dispatch gate. When NO profile was
 //! named and no persisted `default.toml` file exists, an in-memory
 //! `Noop`-engine testnet profile is synthesized (tagged
 //! [`crate::common::profile_access::ProfileOrigin::Synthesized`]) so
@@ -327,7 +330,7 @@ pub struct CreateArgs {
     new_account: Option<String>,
 
     /// Make a new key; standard testnet only. Its secret key appears only once, in the JSON
-    /// output: store it. With `--output table` the secret key is lost.
+    /// output: store it. `--output table` is refused.
     #[arg(long, group = "account_group")]
     generate: bool,
 
@@ -426,6 +429,16 @@ where
     LoadProfile: Fn(&str) -> Result<Profile, stellar_agent_core::profile::loader::ProfileLoadError>,
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
+    if args.generate && args.output == OutputFormat::Table {
+        print_error(
+            &Envelope::<()>::err_raw(
+                "accounts.create.generate_requires_json",
+                "the secret key of the new account is printed only as JSON; omit --output table",
+            ),
+            args.output,
+        );
+        return 1;
+    }
     let resolved = resolve_profile_name(args.profile.as_deref());
     let (profile, origin) = match load_profile_or_synthesize_testnet_with(&resolved, load_profile) {
         Ok(loaded) => loaded,
@@ -1874,6 +1887,43 @@ pub(crate) mod tests {
             rpc_url: Some(crate::common::network::TESTNET_RPC_URL.to_owned()),
             fee: None,
             business_id: None,
+        }
+    }
+
+    /// `--generate` with table output would lose the secret key, so both modes
+    /// refuse it before the profile, the key store and any request.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn generate_with_table_output_refuses_before_any_effect() {
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        for friendbot in [false, true] {
+            let mut args = minimal_sponsored_args();
+            args.new_account = None;
+            args.generate = true;
+            args.output = OutputFormat::Table;
+            args.rpc_url = Some(fixture.rpc.https_uri());
+            args.friendbot_url = fixture.rpc.https_uri();
+            if friendbot {
+                args.sponsor = None;
+                args.starting_balance = None;
+                args.fund_with_friendbot = true;
+            }
+            crate::common::render::take_rendered_raw_for_test();
+            let exit = run_with_dependencies(
+                &args,
+                |_| panic!("the profile is not loaded"),
+                || panic!("the key store is not opened"),
+            )
+            .await;
+            assert_eq!(exit, 1);
+            assert_eq!(
+                crate::common::render::take_rendered_raw_for_test(),
+                [
+                    "Error: accounts.create.generate_requires_json — the secret key of the new \
+                     account is printed only as JSON; omit --output table"
+                ]
+            );
+            assert_eq!(fixture.rpc.accepted().unwrap(), 0);
         }
     }
 

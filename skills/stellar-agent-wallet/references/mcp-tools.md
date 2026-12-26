@@ -131,7 +131,7 @@ approval attestations) see `./approvals-and-audit.md` and `./security.md`.
 - A mainnet profile or a protected testnet profile that `STELLAR_AGENT_PROFILE`
   or the name `default` selects exits with
   `profile.protected_requires_explicit_profile`. The message names the selection
-  source and `stellar-agent-mcp --profile <name>`, and leaves out the requested
+  source and `stellar-agent-mcp --profile NAME`, and leaves out the requested
   name, which may be a value typed into the wrong place.
 
 At startup, an invalid V1 owner signature prompts policy review and re-signing, while a policy body error, such as an unknown key, gets no signing hint.
@@ -1563,6 +1563,10 @@ Prepare returns `authorization`, `nonce`, and `nonce_expires_at_unix_ms`.
 Pass prepare's `nonce_expires_at_unix_ms` as commit's `expires_at_unix_ms`.
 Pass `authorization.authorization_id` and `nonce` unchanged.
 
+A commit before the operator approves returns `mpp.approval_invalid` and leaves
+the nonce usable. Repeat the commit with it after the approval. Once the nonce
+expires, prepare the same challenge again; the approval stands.
+
 Commit is one-shot. After any ambiguous or lost result, use status and
 reconciliation; never call commit again or create a fallback payment. The
 trusted host, not the wallet, delivers the credential to the exact bound request
@@ -1767,8 +1771,10 @@ The server exposes three MCP resources; none contains a secret.
   endpoint as scheme, host, and port, network passphrase, `mcp_disabled`,
   `halted` and `halted_at` from the halt marker, and the cross-check threshold
   in stroops).
-- `mcp-resource://accounts/<G>`: public account directory for the enrolled
-  accounts across all configured profiles.
+- `mcp-resource://accounts/<G>`: public account directory entry for the enrolled
+  signer account of the served profile. An M address of that account reads too.
+  Any other account returns `resource_not_found`, and a profile without an
+  enrolled signer lists none.
 
 ## Retained smart-account charges
 

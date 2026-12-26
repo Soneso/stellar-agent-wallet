@@ -3,6 +3,8 @@
 See [Mainnet configurations and scope](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions.
 
+`accounts create --generate` with `--output table` refuses before the profile loads
+with `accounts.create.generate_requires_json`.
 The four classic CLI writes reconcile the profile, check structural/build
 refusal, validate endpoint flags, then check disk halt and the loaded protections.
 Mainnet staged pay/claim refuses in both builds. Protected testnet staged pay and claim refuse
@@ -116,7 +118,7 @@ These recur with the same meaning across groups:
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--profile <NAME>` | Selects the per-environment TOML profile (binds CAIP-2 chain, RPC, keyring entry references, thresholds, policy engine). Holds no keys; an endpoint URL can still embed a credential. | resolves `--profile` → `STELLAR_AGENT_PROFILE` → `"default"` on every command that loads a profile (`fees stats` loads only with `--profile`; `accounts deploy-c` opens its writer only with that flag) |
+| `--profile <NAME>` | Selects the per-environment TOML profile (binds CAIP-2 chain, RPC, keyring entry references, thresholds, policy engine). Holds no keys; an endpoint URL can still embed a credential. | resolves `--profile` → `STELLAR_AGENT_PROFILE` → `"default"` on every command that loads a profile (`fees stats` loads one only when the flag or the variable names it; `accounts deploy-c` opens its writer only with the flag) |
 | `--network <NETWORK>` | Optional assertion; must match the profile chain | profile chain |
 | `--rpc-url <URL>` | Standard-testnet override; refused on protected profiles; credentials refused; gets the keyring credential only when it equals the profile's `rpc_url` | profile endpoint |
 | `--secondary-rpc-url <URL>` | Standard-testnet override; refused on protected profiles; credentials refused; sends no keyring credential | profile secondary |
@@ -278,7 +280,7 @@ At the mainnet signature stage, the message also says:
 
 ### Submit-layer network binding
 
-The submit layer does not take the declared network on trust. Before sending, it asks the endpoint which network it serves and which protocol it runs, on the client that sends. That answer is authoritative. `pay`, `claim`, sponsored `accounts create`, `trustline`, and `pool init` ask the same question earlier, on that same client, before the first read whose answer they sign or gate on. That read is the fee, the sequence, the claim entry, a policy view, or the reservation reconcile. Ordinary submission refuses a mainnet endpoint with `network.mainnet_write_forbidden`. Authorized submission verifies its bound context. One reporting a different network than declared is refused with `network.endpoint_network_mismatch`. One whose identity cannot be established is refused with `network.endpoint_identity_unavailable`, and a submit-layer read that does not answer within the 30-second pre-send budget with `network.pre_send_timeout`. A signed simulation may already have reached the endpoint. One that answers the identity request with HTTP 401 or 403 is refused with `network.rpc_credential_refused`. The check is retried with bounded backoff inside the pre-send budget and never falls back to the declaration. An answer that does not parse, and a 401 or 403 answer, is not retried. After the identity check the same verbs except `pool init` check that the endpoint reports a healthy status and that its latest ledger closed within 60 seconds of the host clock, and refuse with `network.endpoint_not_ready` (or `wallet.clock_error` on clock failure) otherwise. The check runs before the first account read, and on mainnet all four verbs re-check readiness after operator consent immediately before authorization minting. Mainnet `pay`, `claim`, and sponsored `accounts create` also repeat it with a fresh deadline after reservation reconciliation, policy reload, and operation start. The source account read shares that fresh deadline. On testnet and mainnet, a matched floor on these four verbs adds a readiness check and observed source read under a separate readiness deadline. The mainnet summary of a canonical record renders the stored intent and has no ledger line. The summary of an envelope record names the ledger of the last check before the build.
+The submit layer does not take the declared network on trust. Before sending, it asks the endpoint which network it serves and which protocol it runs, on the client that sends. That answer is authoritative. `pay`, `claim`, sponsored `accounts create`, `trustline`, and `pool init` ask the same question earlier, on that same client, before the first read whose answer they sign or gate on. That read is the fee, the sequence, the claim entry, a policy view, or the reservation reconcile. Ordinary submission refuses a mainnet endpoint with `network.mainnet_write_forbidden`. Authorized submission verifies its bound context. One reporting a different network than declared is refused with `network.endpoint_network_mismatch`. One whose identity cannot be established is refused with `network.endpoint_identity_unavailable`, and a submit-layer read that does not answer within the 30-second pre-send budget with `network.pre_send_timeout`. A signed simulation may already have reached the endpoint. One that answers the identity request with HTTP 401 or 403 is refused with `network.rpc_credential_refused`. The check is retried with bounded backoff inside the pre-send budget and never falls back to the declaration. An answer with broken JSON or wrong fields, and a 401 or 403 answer, is not retried. A body that starts with neither `{` nor `[`, such as HTML or an empty body, is retried like a transport failure. After the identity check the same verbs except `pool init` check that the endpoint reports a healthy status and that its latest ledger closed within 60 seconds of the host clock, and refuse with `network.endpoint_not_ready` (or `wallet.clock_error` on clock failure) otherwise. The check runs before the first account read, and on mainnet all four verbs re-check readiness after operator consent immediately before authorization minting. Mainnet `pay`, `claim`, and sponsored `accounts create` also repeat it with a fresh deadline after reservation reconciliation, policy reload, and operation start. The source account read shares that fresh deadline. On testnet and mainnet, a matched floor on these four verbs adds a readiness check and observed source read under a separate readiness deadline. The mainnet summary of a canonical record renders the stored intent and has no ledger line. The summary of an envelope record names the ledger of the last check before the build.
 
 An endpoint refusal precedes every refusal that follows a read: a missing account or claim entry, a policy denial, the audit pre-flight, and the fee checks of the full pipelines. `pool init` runs its audit pre-flight before the check. The full payment pipeline validates the asset and amount before endpoint identity and reservation reconciliation. A sponsored creation also validates both accounts there; on standard testnet it reads the sponsor before the reconcile. Fee validation follows reconciliation. A `claim` or `trustline` refused at the early check carries no preview. Each check gets a budget of its own: the 30-second pre-send budget on `pay`, `claim`, `accounts create`, and `trustline`, and `--timeout-seconds` on `pool init`. `--build-only` checks before its reads. `--sign-only` checks before the account reads of an envelope it decodes, and makes no request for an envelope it cannot decode.
 
@@ -301,7 +303,7 @@ Argument groups (parser-enforced): mode (exactly one) `--sponsor` xor `--fund-wi
 | Flag / arg | Meaning | Default |
 |---|---|---|
 | `<NEW_G_STRKEY>` (positional) | G-strkey of the account to create | none |
-| `--generate` | Mint a fresh ed25519 keypair in-process; only successful JSON output returns the S-strkey (`data.secret_key`, never in `table`, never logged) | `false` |
+| `--generate` | Mint a fresh ed25519 keypair in-process; only successful JSON output returns the S-strkey (`data.secret_key`, never logged); `--output table` refuses with `accounts.create.generate_requires_json` | `false` |
 | `--sponsor <G_STRKEY>` | Sponsor/source for `CreateAccount` | none |
 | `--starting-balance <AMOUNT>` | Starting balance with units, e.g. `"5 XLM"` (sponsored mode); at least two base reserves (1 XLM) | none |
 | `--secret-env <VAR>` | Env-var name holding sponsor S-strkey; refused on protected profiles | none |
@@ -682,12 +684,12 @@ Fee-statistics group. Subcommand: `stats`.
 
 ### `fees stats [flags]`
 
-Fetches RPC fee statistics for classic fee selection. Read-only; no mainnet gate. With `--profile`, the profile loads first and the shared endpoint rules apply: on standard testnet `--rpc-url` replaces the profile's endpoint, and protected profiles refuse it with `profile.non_overlayable_field`. The profile's primary credential goes only to a URL equal to its `rpc_url`. Without `--profile`, use `--rpc-url`, else the testnet endpoint, with no credential. That `--rpc-url` must be an HTTPS URL without credentials; an `http` URL refuses with `validation.config_invalid`. An HTTP 401 or 403 answer reports `network.rpc_credential_refused`.
+Fetches RPC fee statistics for classic fee selection. Read-only; no mainnet gate. When `--profile` or `STELLAR_AGENT_PROFILE` names a profile, it loads first and the shared endpoint rules apply: on standard testnet `--rpc-url` replaces the profile's endpoint, and protected profiles refuse it with `profile.non_overlayable_field`. The profile's primary credential goes only to a URL equal to its `rpc_url`. When neither names one, use `--rpc-url`, else the testnet endpoint, with no credential. That `--rpc-url` must be an HTTPS URL without credentials; an `http` URL refuses with `validation.config_invalid`. An HTTP 401 or 403 answer reports `network.rpc_credential_refused`.
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--profile <NAME>` | Profile whose RPC URL to use | none |
-| `--rpc-url <URL>` | Endpoint override. Replaces a standard-testnet profile's endpoint and is refused with a protected profile; without `--profile`, an HTTPS URL without credentials | profile endpoint, or testnet without `--profile` |
+| `--profile <NAME>` | Profile whose RPC URL to use | `STELLAR_AGENT_PROFILE`, else none |
+| `--rpc-url <URL>` | Endpoint override. Replaces a standard-testnet profile's endpoint and is refused with a protected profile; without a named profile, an HTTPS URL without credentials | profile endpoint, or testnet without a named profile |
 | `--output` | shared | `json` |
 
 Table output flushes after writing and sanitizes error messages; failed JSON or table writes and flushes exit `1` without panicking.
@@ -1049,6 +1051,8 @@ A present `[protections]` or `[mainnet]` table receives bootstrap validation: or
 Stdout carries one JSON envelope. Valid input exits 0 and returns `valid: true`, `signed_origin`, and `contract_transfer_fee_cap`.
 With `--origin`, valid input declaring an origin exits 3, signed or unsigned.
 Invalid input exits 65 with its policy code. Profile access and input errors exit 1.
+Without `--origin`, input with `sep10_session_active` or `sep45_session_active` exits 65: the wallet keeps no login session. Remove the criterion the message names.
+`--origin` only reports where approvals happen and accepts both criteria, because a policy that is already signed with one still loads.
 A version 2 body may omit `sequence`. The check then validates the body with `sequence = 1`.
 A `[protections]` or `[mainnet]` table on a standard testnet profile exits 65 with `policy.protections_table_on_standard`.
 
@@ -1347,6 +1351,7 @@ Exits `1` on refusal:
 - `network.protected_keyring_backend_unsupported`: `STELLAR_AGENT_KEYRING_BACKEND` is set to any value.
 - `profile.enable_protections_precondition`: a precondition or effect failed. The message names the failed check with its accepted form or cause, or carries the underlying error text.
 - `profile.enable_protections_nonce_exists`: rerun with `--rotate` to replace the nonce.
+- `sign_policy.policy_body_invalid`: the policy holds `sep10_session_active` or `sep45_session_active`, and nothing is written. Remove the criterion. Without a stored nonce, sign the policy, rerun, and sign the policy once more. With a stored nonce, rerun with `--rotate`, then sign the policy.
 - `policy.pin_absent`: the installation holds a nonce but no pin; see the recovery above.
 - `policy.pin_unusable`: the pin cannot be read or is malformed, and nothing is written.
 - Strict audit errors retain their own codes.
@@ -1375,6 +1380,9 @@ mainnet profile accepts an absent `chain` or `chain = "stellar:mainnet"`.
 Signing checks this rule before reading the owner seed and refuses a mismatch
 with `policy.protections_chain_mismatch`.
 Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain.
+A policy with `sep10_session_active` or `sep45_session_active` refuses with
+`sign_policy.policy_body_invalid`: the wallet keeps no login session. Remove the
+criterion the message names, then sign again.
 A refusal names the policy file and
 leaves it unwritten. Pin and lock errors retain their `policy.*` codes. With a pin
 present, signing refuses `policy.owner_rotation_required` and
@@ -1686,7 +1694,7 @@ Unreadable authenticated state refuses with `submission.record_unavailable`.
 
 State-changing. Collects expired pending, attested and rejected payloads without evidence and reports `evicted_count`. When `gc` is present, `--id` is ignored. Collecting zero is a success. `--profile <NAME>` selects the store.
 
-`--include-consumed` also collects consumed payloads before expiry. Every consumed tombstone requires independent durable evidence: a receipt marked submitted and approval-consumed, a protected nonce marker, authenticated durable Consumed state, or an MPP authorization that is Authorized, AuthorizedWithheld, ReceiptObserved or Settled. On standard testnet, the protected time floor at or past the expiry of a consumed x402 payment, rule, payment or trustline approval is also evidence. This shortcut requires authenticated absence of retained protected origin and no protected entry evidence. Expired pending, attested and rejected payloads are collected without evidence. `evicted_count` counts each removed payload once.
+`--include-consumed` also collects consumed payloads before expiry. Every consumed tombstone requires independent durable evidence: a receipt marked submitted and approval-consumed, a protected nonce marker, authenticated durable Consumed state, or an MPP authorization that is Authorized, ReceiptObserved or in a terminal state (Settled, Failed, Refused, ExpiredUnresolved, AuthorizedWithheld or Indeterminate). On standard testnet, the protected time floor at or past the expiry of a consumed x402 payment, rule, payment or trustline approval is also evidence. This shortcut requires authenticated absence of retained protected origin and no protected entry evidence. Expired pending, attested and rejected payloads are collected without evidence. `evicted_count` counts each removed payload once.
 
 ```bash
 stellar-agent approve gc --profile default
@@ -1711,6 +1719,8 @@ when any are listed. No keyring access, no network calls.
 
 For a consumed x402 approval, the tombstone's `tx_hash` holds the payment digest. It is not a chain transaction hash. Protected payments hash the final envelope's base64 text. Standard testnet hashes the signed authorization entries' XDR vector. JSON reports it redacted in `summary.tx_hash_redacted`. Its table row reads `spent (X402Payment), payment digest <redacted digest>, outcome <outcome>`.
 
+For a consumed MPP approval, `tx_hash` holds the charge digest: the SHA-256 that the approval's attestation covers. It is not a transaction hash either. The commit writes it before it signs, so the outcome is `unknown`. Whether the charge is paid is in `mpp authorization status`. Its table row reads `spent (MppChargeSimulated), charge digest <redacted digest>, outcome unknown`.
+
 `attested` is `true` only for a request entry that holds unspent consent, and a `Consumed` entry reports `false`. To see that an approval was attested, read `approve status`, whose `state` is `attested` while the consent is unspent, or the `approval_attested` audit row.
 
 ```bash
@@ -1734,8 +1744,8 @@ Shutdown prints one JSON envelope in operator-open mode.
 | `--port <PORT>` | TCP port to bind on `127.0.0.1`, and on `[::1]` too for a protected profile; `0` picks an OS-assigned port | `0` |
 | `--no-open` | Print the bootstrap URL instead of opening a browser, on standard testnet. A protected local inbox refuses it | `false` |
 | `--notify <on\|off>` | Best-effort OS toast notification when the queue grows | `on` |
-| `--bell` | Emit a terminal bell alongside each queue-growth notice | `false` |
-| `--include-expired` | Load the inbox with expired entries shown by default | `false` |
+| `--bell` | Ring the terminal bell with each `approvals pending: N` notice on stderr. No effect with `--remote` | `false` |
+| `--include-expired` | Show expired approvals on the page too. No effect with `--remote` | `false` |
 
 On start the server mints a single-use bootstrap token. A standard-testnet inbox prints `http://127.0.0.1:<port>/bootstrap/<token>`. A protected inbox binds both `127.0.0.1` and `[::1]` on the port and serves `http://localhost:<port>/bootstrap/<token>`. Default protected mode prints only a startup notice and the port. `--open-by-operator` prints the URL once on stderr. Opening it exchanges the token for a session cookie and an origin-scoped session proof that the page keeps in the tab, then shows the inbox. Mutating requests require the session cookie, an origin-scoped session proof, and a CSRF value. Another loopback service the browser visits can receive the cookie and read what it authorizes, but cannot approve or reject without the proof. The inbox session expires after 15 minutes without operator activity or 8 hours after bootstrap. Background polling does not extend it. Restart `approve serve` to establish a new session. The browser opens through a private redirect file that only the current user can read, so the launcher never receives the bootstrap URL. On standard testnet, `--no-open` skips the launch, and if the browser does not open, use the printed URL. Default protected mode refuses `--no-open` and a browser-launch failure with `approval.presence_browser_required`. Until its first use or until the server stops, the printed URL grants an inbox session to whoever opens it, so keep it out of shared logs. Must run as the same OS user as the wallet's MCP server process: the attestation binds that user's id.
 
@@ -2029,7 +2039,7 @@ Reconciles and clears the submission records the value verbs write. The shared s
 
 ### `tx status [<HASH>] [flags]`
 
-Asks the endpoint what became of `<HASH>`. For an ordinary testnet exposure it records a reported success on the wallet's record of it. This is the way out of `submission.tx_timeout`.
+Asks the endpoint what became of `<HASH>`. A `--business-id` whose operation exposes no transaction hash shows the state that the wallet stored, without a request. For an ordinary testnet exposure it records a reported success on the wallet's record of it. This is the way out of `submission.tx_timeout`.
 
 The classic envelopes the wallet builds on standard testnet carry no time bound. A standard-testnet submission whose policy produced window entries therefore keeps a hold without an accounting horizon, open after a reported success. `tx status` then answers `chain_status: SUCCESS` with `record.reservation_open: true`. Close the hold with `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge --acknowledge-unbounded`. A submission that reserved no spending answers `record.reservation_open: false`.
 

@@ -10,7 +10,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     STELLAR_METHOD,
-    error::{MppError, MppErrorCode, input_too_large},
+    error::{MppError, MppErrorCode},
     json::{canonical_json, parse_strict_json},
     limits::{MAX_ENCODED_RECEIPT_BYTES, MAX_FIELD_BYTES, MAX_LONG_FIELD_BYTES, MAX_RECEIPT_BYTES},
 };
@@ -141,7 +141,7 @@ pub fn parse_receipt(input: &ReceiptInput) -> Result<PaymentReceipt, MppError> {
                 .decode(value)
                 .map_err(|_error| receipt_error())?;
             if decoded.len() > MAX_RECEIPT_BYTES {
-                return Err(input_too_large());
+                return Err(MppError::input_too_large());
             }
             parse_strict_json(&decoded).map_err(|_error| receipt_error())?
         }
@@ -151,7 +151,7 @@ pub fn parse_receipt(input: &ReceiptInput) -> Result<PaymentReceipt, MppError> {
                 .len()
                 > MAX_RECEIPT_BYTES
             {
-                return Err(input_too_large());
+                return Err(MppError::input_too_large());
             }
             receipt.clone()
         }

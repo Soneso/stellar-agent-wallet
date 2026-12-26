@@ -22,7 +22,7 @@ use stellar_agent_network::keyring::{init_platform_keyring_store, load_or_mint_s
 use stellar_agent_toolsets_install::{
     AUDITOR_TRUST_SET_FILE_NAME, InstallOptions, MAX_ATTESTATION_BYTES,
     PUBLISHER_TRUST_SET_FILE_NAME, PinKey, TOOLSET_PIN_KEY_LOCK_FILE_NAME, ToolsetAttestation,
-    install_toolset_from_path, lock_installation_pin_key, lock_toolsets,
+    check_not_symlink_leaf, install_toolset_from_path, lock_installation_pin_key, lock_toolsets,
 };
 use stellar_agent_toolsets_runtime::resolve_toolsets_root;
 
@@ -199,6 +199,9 @@ fn run_inner(args: &ToolsetInstallArgs) -> Result<InstallResult, Box<dyn std::er
 
     // Lock order: the toolsets-root lock first, then the installation pin-key
     // lock. The latter serializes the read-or-mint across every toolsets root.
+    // The lock creates a file in the toolsets root, so a linked root refuses
+    // before it.
+    check_not_symlink_leaf(&toolsets_root)?;
     let lock = lock_toolsets(&toolsets_root)?;
     let data_root = canonical_data_root()?;
     std::fs::create_dir_all(&data_root)?;
@@ -919,6 +922,27 @@ mod tests {
             error,
             "cannot read attestation file: the path must name a regular file"
         );
+    }
+
+    /// The install refuses a linked toolsets folder before it takes the lock,
+    /// which would create a file in the target of the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_toolsets_folder_is_refused_before_the_lock() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("toolsets")).unwrap();
+        let args = ToolsetInstallArgs {
+            attestation_file: None,
+            ..args_with_attestation(dir.path(), PathBuf::new())
+        };
+        assert_eq!(
+            run_inner(&args).err().unwrap().to_string(),
+            "toolsets root invalid: the toolsets root must be a real directory; \
+             correct --toolsets-dir"
+        );
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
     }
 
     #[test]

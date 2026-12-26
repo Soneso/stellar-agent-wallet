@@ -29,7 +29,8 @@
 //! moved directory cannot hide the pin. Before signing, it runs the
 //! loader's body checks for the engine's profile name and refuses a body the
 //! loader would refuse (`sign_policy.policy_body_invalid`, with the loader's
-//! detail). Both builds apply the minimum to a protected version 2 body with
+//! detail). A criterion that no call can meet refuses with the same code.
+//! Both builds apply the minimum to a protected version 2 body with
 //! either table, then check the profile-dependent `[protections]` or `[mainnet]`
 //! table fields and signed `chain` rule. A protected testnet profile requires
 //! the table with `chain = "stellar:testnet"` (refusing absence or any other
@@ -123,7 +124,9 @@ use stellar_agent_core::policy::v1::signature::{digest, sign};
 use stellar_agent_core::policy::v1::verified::{
     OwnerKeySource, PolicyLoad, PublishError, publish_signed_policy,
 };
-use stellar_agent_core::policy::v1::{validate_policy_keys, validate_unsigned_policy};
+use stellar_agent_core::policy::v1::{
+    refuse_unmeetable_criteria, validate_policy_keys, validate_unsigned_policy,
+};
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile, default_policy_dir};
@@ -479,6 +482,10 @@ fn publish(load: &PolicyLoad<'_>, rendered: &str) -> Result<(), (&'static str, S
         })
 }
 
+/// The code of a policy body that cannot be signed, and of a signed text that
+/// does not match the body its preview showed.
+pub(super) const POLICY_BODY_INVALID: &str = "sign_policy.policy_body_invalid";
+
 /// The recovery a failed `sign-policy` replacement names: the same command,
 /// with the same seeds.
 const SIGN_POLICY_RECOVERY: &str =
@@ -557,15 +564,43 @@ pub(super) struct PreparedPolicy {
     pub(super) warnings: Vec<String>,
 }
 
+/// Refuses the policy `body` of the file at `policy_path` when it holds a
+/// criterion that no call can meet. The message ends with `next_step`, what the
+/// owner does after removing the criterion.
+///
+/// The loader accepts such a body, so the message does not name the loader.
+/// Callers run this before they write anything.
+pub(super) fn refuse_unmeetable_policy(
+    body: &toml_edit::DocumentMut,
+    policy_path: &std::path::Path,
+    next_step: &str,
+) -> Result<(), (&'static str, String)> {
+    use stellar_agent_core::policy::PolicyError;
+    refuse_unmeetable_criteria(body).map_err(|error| {
+        let detail = match error {
+            PolicyError::PolicyFileParseFailed { detail } => detail,
+            other => other.to_string(),
+        };
+        (
+            POLICY_BODY_INVALID,
+            format!(
+                "policy file {} cannot be signed: {detail}, then {next_step}. No file was written.",
+                policy_path.display()
+            ),
+        )
+    })
+}
+
 /// Checks the policy text at `policy_path` in the order the loader applies
 /// them and assigns a v2 sequence, so every refusal happens before the owner
 /// seed is read.
 ///
 /// The checks run in this order: a key outside the policy schema, the
 /// installation's pin, the v2 sequence, and canonicalization. The loader's
-/// body checks for the engine's profile `name` follow, then the minimum
-/// protected policy in both builds when required, then the profile-dependent
-/// `[protections]` or `[mainnet]` fields and signed `chain` rule. A protected
+/// body checks for the engine's profile `name` follow, then the refusal of a
+/// criterion that no call can meet, then the minimum protected policy in both
+/// builds when required, then the profile-dependent `[protections]` or
+/// `[mainnet]` fields and signed `chain` rule. A protected
 /// testnet profile requires the table with `chain = "stellar:testnet"`, a
 /// mainnet profile accepts an absent `chain` or `chain = "stellar:mainnet"`,
 /// and a standard testnet profile refuses the table under either name. Nonce
@@ -587,7 +622,8 @@ pub(super) struct PreparedPolicy {
 ///   with `sign_policy.canonicalization_failed`.
 /// - A key outside the schema, or both `[protections]` and `[mainnet]` in one
 ///   file, refuses with `sign_policy.canonicalization_failed`.
-/// - A body the loader refuses refuses with `sign_policy.policy_body_invalid`.
+/// - A body the loader refuses, or one with a criterion that no call can meet,
+///   refuses with `sign_policy.policy_body_invalid`.
 /// - An exhausted sequence refuses with `sign_policy.sequence_exhausted`.
 /// - The minimum and the protections-table fields (including
 ///   `policy.protections_chain_mismatch` and `policy.protections_table_on_standard`)
@@ -621,7 +657,7 @@ pub(super) fn prepare_policy(
     };
     let body_invalid = |detail: &dyn std::fmt::Display| {
         (
-            "sign_policy.policy_body_invalid",
+            POLICY_BODY_INVALID,
             format!(
                 "the V1 policy loader refuses the body of policy file {path} ({detail}); correct \
                  the policy, then sign again. No file was written."
@@ -702,6 +738,7 @@ pub(super) fn prepare_policy(
     canonical_bytes(&prepared_raw).map_err(not_canonical)?;
     validate_unsigned_policy(&prepared_raw, name, &profile.network_passphrase)
         .map_err(|e| body_invalid(&e))?;
+    refuse_unmeetable_policy(&body, policy_path, "sign again")?;
     if protected_minimum::required(&body, profile) {
         protected_minimum::validate(&body, profile, name).map_err(|e| {
             (
@@ -2850,44 +2887,59 @@ pub(super) mod tests {
         assert_eq!(after, body, "a refused file must be left byte-identical");
     }
 
-    /// A body the loader refuses, but that canonicalises, is refused with
-    /// `sign_policy.policy_body_invalid` carrying the loader's detail, and the
-    /// file is left byte-identical: an approval `ttl_secs` out of range, and a
-    /// scope for another profile.
+    /// A body that canonicalises but cannot be signed is refused with
+    /// `sign_policy.policy_body_invalid`, and the file is left byte-identical.
+    /// An approval `ttl_secs` out of range and a scope for another profile
+    /// carry the loader's detail. A criterion that no call can meet, which the
+    /// loader accepts, has its own text.
     #[tokio::test]
     #[serial]
-    async fn body_the_loader_refuses_is_refused_and_the_file_is_unchanged() {
+    async fn a_body_that_cannot_be_signed_is_refused_and_the_file_is_unchanged() {
         let out_of_range_ttl = format!(
             "{}\n[[rules]]\nmatch = {{ tool = \"*\", chain = \"*\" }}\ncriteria = []\n\
              decision = \"require_approval\"\nttl_secs = 0\n",
             policy_body(PROFILE_NAME)
         );
         let other_scope = policy_body("another-profile");
-        for (body, detail) in [
+        let session = policy_body(PROFILE_NAME).replace(
+            "criteria = []",
+            "criteria = [{ kind = \"sep10_session_active\" }]",
+        );
+        let loader_refusal = |detail: &str| {
+            format!(
+                "the V1 policy loader refuses the body of policy file <path> (policy file parse \
+                 failed: {detail}); correct the policy, then sign again. No file was written."
+            )
+        };
+        for (body, message) in [
             (
                 out_of_range_ttl.as_str(),
-                "rule[1] `ttl_secs` must be between 1 and 604800",
+                loader_refusal("rule[1] `ttl_secs` must be between 1 and 604800"),
             ),
             (
                 other_scope.as_str(),
-                "policy scope does not match the selected profile",
+                loader_refusal("policy scope does not match the selected profile"),
+            ),
+            (
+                session.as_str(),
+                "policy file <path> cannot be signed: rule[0].criteria[0]: sep10_session_active \
+                 can never be met, because this wallet keeps no login session; remove the \
+                 criterion, then sign again. No file was written."
+                    .to_owned(),
             ),
         ] {
             canonical_bytes(body).expect("the body must canonicalise");
             let (code, envelope, after, _pk, dir) = sign_file_holding("BODYINVALID", body).await;
-            assert_eq!(code, 1, "{detail}: {envelope}");
+            assert_eq!(code, 1, "{envelope}");
             assert_eq!(
                 envelope["error"]["code"], "sign_policy.policy_body_invalid",
                 "{envelope}"
             );
+            let path = dir.path().join("policy.toml");
             assert_eq!(
                 envelope["error"]["message"],
-                format!(
-                    "the V1 policy loader refuses the body of policy file {} (policy file parse \
-                     failed: {detail}); correct the policy, then sign again. No file was written.",
-                    dir.path().join("policy.toml").display()
-                ),
-                "the refusal must name the file and carry the loader's detail"
+                message.replace("<path>", &path.display().to_string()),
+                "the refusal must name the file and the cause"
             );
             assert_eq!(after, body, "a refused file must be left byte-identical");
         }

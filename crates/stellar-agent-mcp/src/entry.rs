@@ -19,8 +19,10 @@
 //! On Linux the server role calls [`harden_process`](crate::entry::harden_process) on the initial thread
 //! before spawning any other thread, setting `PR_SET_DUMPABLE 0` and
 //! `PR_SET_NO_NEW_PRIVS 1` via raw `libc::prctl` so every thread of the
-//! process inherits both.  Details and the macOS / Windows operator discipline
-//! are documented in `docs/mcp.md#launching-the-server`.
+//! process inherits both.  The server does not start when the first call
+//! fails; a failure of the second is a warning.  Details and the macOS /
+//! Windows operator discipline are documented in
+//! `docs/mcp.md#launching-the-server`.
 //!
 //! # Transport safety
 //!
@@ -47,7 +49,7 @@ use crate::transport;
 use stellar_agent_core::observability;
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::name::{
-    PROFILE_ENV_VAR, ProfileNameSource, ResolvedProfileName, resolve_profile_name,
+    PROFILE_ENV_VAR, ProfileNameSource, ResolvedProfileName, resolve_profile_name, shell_word,
     validate_path_component_ascii_safe,
 };
 use stellar_agent_network::keyring::init_platform_keyring_store;
@@ -99,6 +101,11 @@ pub fn set_process_flag(flag: ProcessFlag) -> Result<(), i32> {
 /// initial thread before any other thread exists so every thread of the server
 /// process inherits both flags.
 ///
+/// A dumpable server would let another process of the same user read a seed
+/// while it signs, so the caller must not start the server on an error. A
+/// failed `PR_SET_NO_NEW_PRIVS` is a warning on stderr: its absence lets no
+/// other process read this one.
+///
 /// Both flags are compatible with the supported Linux keyring backends (GNOME
 /// Keyring / Secret Service and KWallet run as user-space D-Bus IPC and do not
 /// require setuid escalation).  Future Linux backend additions that require
@@ -106,20 +113,23 @@ pub fn set_process_flag(flag: ProcessFlag) -> Result<(), i32> {
 ///
 /// macOS / Windows: operator discipline described in
 /// `docs/mcp.md#launching-the-server`.
+///
+/// # Errors
+///
+/// The `errno` of a failed `PR_SET_DUMPABLE`, or `0` when the platform
+/// reported none. Nothing is printed for it; the caller reports the refusal.
 #[cfg(target_os = "linux")]
-pub fn harden_process() {
+pub fn harden_process() -> Result<(), i32> {
     stellar_agent_core::test_trace::record("hardening");
-    if let Err(errno) = set_process_flag(ProcessFlag::NonDumpable) {
+    harden_with(set_process_flag)
+}
+
+/// Sets both flags of [`harden_process`] through `set_flag`.
+#[cfg(target_os = "linux")]
+fn harden_with(set_flag: impl Fn(ProcessFlag) -> Result<(), i32>) -> Result<(), i32> {
+    set_flag(ProcessFlag::NonDumpable)?;
+    if let Err(errno) = set_flag(ProcessFlag::NoNewPrivileges) {
         // Subscriber not yet installed; eprintln is the pre-subscriber path.
-        #[allow(clippy::print_stderr, reason = "pre-subscriber startup warning")]
-        {
-            eprintln!(
-                "stellar-agent-mcp: PR_SET_DUMPABLE failed (errno {errno}); \
-                 ptrace-hardening not active"
-            );
-        }
-    }
-    if let Err(errno) = set_process_flag(ProcessFlag::NoNewPrivileges) {
         #[allow(clippy::print_stderr, reason = "pre-subscriber startup warning")]
         {
             eprintln!(
@@ -128,19 +138,25 @@ pub fn harden_process() {
             );
         }
     }
+    Ok(())
 }
 
 /// Linux-only process-isolation hardening for the MCP server role.
 ///
 /// No-op on macOS and Windows; operator discipline is documented in
 /// `docs/mcp.md#launching-the-server`.
+///
+/// # Errors
+///
+/// None on this target.
 #[cfg(not(target_os = "linux"))]
-pub fn harden_process() {
+pub fn harden_process() -> Result<(), i32> {
     stellar_agent_core::test_trace::record("hardening");
     // macOS / Windows: operator discipline documented in
     // docs/mcp.md#launching-the-server.  Neither platform provides a
     // direct equivalent of PR_SET_DUMPABLE; relying on the keyring backend's
     // per-app entitlement model and operator policy.
+    Ok(())
 }
 
 /// Exit code for an unusable invocation: an argument that cannot be parsed, or
@@ -725,20 +741,21 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
     // makes THIS server refuse to start until the V1 ceremony completes
     // (owner key, signed policy); an operator who
     // wants the server up immediately initialises with `--engine noop`.  This
-    // is the intended behaviour: the fallback profile enables
-    // `stellar_balances` and `stellar_create_account` (simulate step, which
-    // does NOT touch the signer keyring) without requiring a prior setup step.
+    // is the intended behaviour: the fallback profile serves reads such as
+    // `stellar_balances` without a prior setup step. A preview that returns a
+    // commit nonce, such as `stellar_create_account`, refuses
+    // `nonce.mint_failed`, because the fallback has no nonce key.
     let (profile, origin) = match transport::load_selected_profile(&resolved_profile) {
         Ok(loaded) => loaded,
         Err(loader::ProfileLoadError::ProtectedRequiresExplicitProfile { named_by, .. }) => {
             let err = loader::ProfileLoadError::ProtectedRequiresExplicitProfile {
-                name: "<name>".to_owned(),
+                name: "NAME".to_owned(),
                 named_by,
             };
             tracing::error!(
                 profile_source = resolved_profile.source.as_str(),
                 code = err.to_validation_error().code(),
-                "stellar-agent-mcp: {err}; run `stellar-agent-mcp --profile <name>`"
+                "stellar-agent-mcp: {err}; run `stellar-agent-mcp --profile NAME`"
             );
             std::process::exit(1);
         }
@@ -831,22 +848,29 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
     // can resolve it later. It must run before any keyring access.
     //
     // A missing backend (for example a headless host with no D-Bus secret
-    // service) is not fatal: the server still starts and serves its read-only
-    // and simulate surface. The default-profile fallback uses the Noop policy
-    // engine, which accepts the absence of a registered store. When a store
-    // exists, owner and policy-pin reads still propagate its errors. Signing tools fail closed with a
-    // keyring error at call time, and a profile that selects the v1 policy
-    // engine fails to start because building it requires the owner key from the
-    // keyring. No key material is exposed and no gate is bypassed by degrading
-    // here, so a read-only deployment does not require a keyring backend.
+    // service) is not fatal by itself: the Noop engine accepts it, and the
+    // server serves the tools that need no stored key, such as
+    // `stellar_balances` without an RPC credential. Signing tools fail closed
+    // with a keyring error at call time. The previews that return a commit
+    // nonce fail too: `stellar_pay`, `stellar_create_account`,
+    // `stellar_trustline` and `stellar_claim` with `nonce.mint_failed`, and
+    // `stellar_mpp_charge_prepare` without its state key. A profile that
+    // selects the v1 policy engine does not start, because building the engine
+    // reads the owner key.
+    //
+    // With a registered store, the build also refuses for every engine when
+    // the owner key cannot be read or decoded, when a policy-state key exists
+    // without an owner key, and when an enrolled owner has not signed
+    // `engine = "noop"` for a Noop profile.
     stellar_agent_core::test_trace::record("startup:configuration-admitted");
     let keyring_result = init_platform_keyring_store();
     if let Err(err) = keyring_result {
         tracing::warn!(
             error = %err,
-            "stellar-agent-mcp: platform keyring store unavailable; read-only and \
-             simulate tools remain available, but signing tools will be refused \
-             until a keyring backend is configured"
+            "stellar-agent-mcp: platform keyring store unavailable; tools that need no \
+             stored key remain available. Signing tools and the previews that return a \
+             commit nonce are refused, and a profile with the v1 policy engine does not \
+             start, until a keyring backend is configured"
         );
     }
 
@@ -928,10 +952,12 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
 ///
 /// The V1 engine is what `stellar-agent profile init` writes by default, and
 /// bringing it up is a ceremony: the owner key must be enrolled, then the policy
-/// file signed, before the server will start. The owner-key step gets its
-/// command here. The loader refuses a policy file without a `[signature]` table
-/// with a message that names `stellar-agent profile sign-policy` with the profile.
-/// A policy file that fails any other check gets no hint.
+/// file signed, before the server will start. [`build_failure_next_step`] names
+/// the step for a missing keyring backend, an owner key that is absent or
+/// unusable, a policy file that cannot be read, and an owner signature that does
+/// not verify. The loader refuses a policy file without a `[signature]` table
+/// with a message that names `stellar-agent profile sign-policy` with the
+/// profile. A policy file that fails any other check gets no hint.
 /// Variants that carry their own refusal text, such as a policy-window store
 /// that fails its integrity check, are logged as they are.
 fn report_build_failure(err: &stellar_agent_core::policy::BuildRegistryError, profile_name: &str) {
@@ -950,8 +976,9 @@ fn report_build_failure(err: &stellar_agent_core::policy::BuildRegistryError, pr
     }
 }
 
-/// Returns the command that clears a server-construction failure, or `None`
-/// for a failure whose own message is the guidance.
+/// Returns the step that clears a server-construction failure, or `None` for a
+/// failure whose own message is the guidance. A command in it writes the profile
+/// name as one shell argument.
 ///
 /// A V1 policy file that is read but fails a body check, such as an unknown
 /// key, gets no hint: re-signing does not clear it, and the error names the key's
@@ -962,11 +989,12 @@ fn build_failure_next_step(
 ) -> Option<String> {
     use stellar_agent_core::policy::BuildRegistryError as E;
     use stellar_agent_core::policy::PolicyError;
+    let word = shell_word(profile_name);
     match err {
         E::OwnerKeyAbsent { .. } => Some(format!(
             "enrol the policy owner key with `stellar-agent profile enroll-owner-key \
-             --profile {profile_name}`, then sign the policy file with \
-             `stellar-agent profile sign-policy --profile {profile_name}`; to run \
+             --profile {word}`, then sign the policy file with \
+             `stellar-agent profile sign-policy --profile {word}`; to run \
              without rules, create a profile under another name with \
              `stellar-agent profile init --profile <new-name> --engine noop`"
         )),
@@ -981,25 +1009,26 @@ fn build_failure_next_step(
                 .to_owned(),
         ),
         E::OwnerKeyOlderForm { profile } => Some(format!(
-            "re-enrol the owner public key with `stellar-agent profile enroll-owner-key --profile {profile} --force`"
+            "re-enrol the owner public key with `stellar-agent profile enroll-owner-key --profile {} --force`",
+            shell_word(profile)
         )),
         E::OwnerKeyDecodeFailed { .. } => Some(format!(
             "the stored owner key is not a usable ed25519 public key; re-enrol it with \
-             `stellar-agent profile enroll-owner-key --profile {profile_name} --force`"
+             `stellar-agent profile enroll-owner-key --profile {word} --force`"
         )),
         E::PolicyFileLoadFailed {
             source: PolicyError::PolicyFileLoadFailed { .. },
             ..
         } => Some(format!(
             "the V1 policy file could not be read; create it if it is missing, then sign it with \
-             `stellar-agent profile sign-policy --profile {profile_name}`"
+             `stellar-agent profile sign-policy --profile {word}`"
         )),
         E::PolicyFileLoadFailed {
             source: PolicyError::OwnerSignatureInvalid { .. },
             ..
         } => Some(format!(
             "review the V1 policy file and re-sign it with `stellar-agent profile \
-             sign-policy --profile {profile_name}`"
+             sign-policy --profile {word}`"
         )),
         _ => None,
     }
@@ -1016,6 +1045,30 @@ mod tests {
             profile: "alice".to_owned(),
             source,
         }
+    }
+
+    /// A process that stays dumpable is refused with the `errno`, before the
+    /// second flag is asked for. A missing no-new-privileges flag is not a
+    /// refusal.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_failed_non_dumpable_flag_refuses() {
+        use super::{ProcessFlag, harden_with};
+
+        assert_eq!(
+            harden_with(|flag| match flag {
+                ProcessFlag::NonDumpable => Err(1),
+                ProcessFlag::NoNewPrivileges => unreachable!("the refusal comes first"),
+            }),
+            Err(1)
+        );
+        assert_eq!(
+            harden_with(|flag| match flag {
+                ProcessFlag::NonDumpable => Ok(()),
+                ProcessFlag::NoNewPrivileges => Err(2),
+            }),
+            Ok(())
+        );
     }
 
     /// A missing owner key points at the enrollment and the signature. The way
@@ -1084,6 +1137,36 @@ mod tests {
                  then sign it with `stellar-agent profile sign-policy --profile alice`"
             )
         );
+    }
+
+    /// Every hint that prints a command writes the profile name as one shell
+    /// argument.
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn printed_commands_quote_the_profile_name() {
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        let profile = || NAME_TO_QUOTE.to_owned();
+        let detail = || "detail".to_owned();
+        for err in [
+            BuildRegistryError::OwnerKeyAbsent {
+                profile: profile(),
+                detail: detail(),
+            },
+            BuildRegistryError::OwnerKeyOlderForm { profile: profile() },
+            BuildRegistryError::OwnerKeyDecodeFailed {
+                profile: profile(),
+                detail: detail(),
+            },
+            policy_load_failure(PolicyError::PolicyFileLoadFailed { detail: detail() }),
+            policy_load_failure(PolicyError::OwnerSignatureInvalid {
+                profile: profile(),
+                rules_with_signed_optional_keys: Vec::new(),
+            }),
+        ] {
+            assert_commands_quote_the_name(&build_failure_next_step(&err, NAME_TO_QUOTE).unwrap());
+        }
     }
 
     /// Parses a borrowed token list the way `std::env::args().skip(1)` yields

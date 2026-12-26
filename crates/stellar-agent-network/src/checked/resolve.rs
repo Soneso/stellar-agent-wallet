@@ -3843,6 +3843,12 @@ mod tests {
         use stellar_agent_test_support::{EchoIdResponder, signed_envelope::get_network_result};
         use wiremock::matchers::{body_partial_json, method};
         use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        /// The case waits for this whole deadline, so it is short.
+        const EXPIRING_DEADLINE: Duration = Duration::from_millis(20);
+        /// The probe repeats a refused connection until its deadline or its last
+        /// attempt, so a longer deadline only adds waiting.
+        const REFUSED_CONNECTION_DEADLINE: Duration = Duration::from_secs(2);
         let f = ResolverFixture::new();
         let server = MockServer::start().await;
         // A pooled mock server keeps listening after it is dropped, so the
@@ -3901,7 +3907,11 @@ mod tests {
         let before = f.wire();
         let authority = f.approval_authority(&approval);
         let mut req = request(&f, &context, &client, &authority);
-        req.probe_deadline = Duration::from_millis(20);
+        req.probe_deadline = match case {
+            "timeout" => EXPIRING_DEADLINE,
+            "transport" => REFUSED_CONNECTION_DEADLINE,
+            _ => crate::PRE_SEND_BUDGET,
+        };
         assert_refused(resolve_tx_sign(req).await, expected, &f, &before);
     }
     macro_rules! endpoint_case {

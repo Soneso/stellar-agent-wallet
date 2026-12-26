@@ -112,8 +112,8 @@ enum ApproveSubcommand {
     /// `--remote` makes the page reachable from other devices, over TLS and with a passkey. A
     /// session there ends after 30 minutes, also when you use it. The profile needs a
     /// `[remote_approval]` section with `enabled = true`, and a protected profile also needs an
-    /// approval address in its signed rules. `--port`, `--no-open`, `--notify` and `--bell`
-    /// have no effect then.
+    /// approval address in its signed rules. `--port`, `--no-open`, `--notify`, `--bell` and
+    /// `--include-expired` have no effect then.
     Serve(serve::ServeArgs),
 
     /// Manage passkeys for the remote approval page of a standard testnet profile.

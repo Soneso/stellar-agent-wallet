@@ -1,0 +1,3 @@
+- On Linux the MCP server refuses to start when it cannot make its process non-dumpable. It exits `1` with `wallet.process_hardening_failed` on stderr. It previously printed a warning and started, so another process of the same user could read a seed while the server signed. A sandbox that blocks `prctl` now stops the server, also for `--help`.
+- The MCP server lists and reads only the account of the profile it serves. It previously showed the accounts of all profiles, each with the network of the served profile, so a mainnet account could appear as a testnet account.
+- `stellar_pay` and `stellar_pay_commit` shorten the destination address in `validation.memo_required`.

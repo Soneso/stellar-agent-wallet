@@ -513,6 +513,29 @@ test("background polling never sends activity; trusted interaction does, once a 
   assert.equal(page.fetches.length, 602);
 });
 
+for (const [includeExpired, rows, status] of [
+  [false, 1, "1 request is waiting for your decision. 2 expired and not shown."],
+  [true, 3, "1 request is waiting for your decision. 2 expired."],
+]) {
+  test(`the inbox counts no expired request as waiting; expired ones listed: ${includeExpired}`, () => {
+    const view = (expired) => ({ approval_nonce: "N", expired, expires_at_unix_ms: 2_000_000, summary: { kind: "payment" } });
+    const page = browser({
+      islands: { "pending-data": {
+        pending: includeExpired ? [view(false), view(true), view(true)] : [view(false)],
+        expired_count: 2, include_expired: includeExpired,
+      } },
+      elements: ["inbox", "status", "empty-state"],
+    });
+    page.run("./app_shared.js");
+    page.run("./app.js");
+    assert.equal(page.byId.inbox.children.length, rows);
+    assert.equal(page.byId.status.textContent, status);
+    assert.match(page.document.title, /^\(1\) /);
+    page.intervals[0].callback();
+    assert.equal(page.fetches[0].url, `/pending.json?include_expired=${includeExpired ? 1 : 0}`);
+  });
+}
+
 test("the activity throttle spans page loads in the same tab", () => {
   const storage = { [INBOX_PROOF_KEY]: PROOF };
   const first = detailPage(storage);

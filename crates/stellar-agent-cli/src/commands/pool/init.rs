@@ -32,6 +32,7 @@ use stellar_agent_core::profile::schema::{
 };
 use stellar_agent_core::profile::{
     loader,
+    name::shell_word,
     receipt::{ReceiptStatus, ReceiptStore},
 };
 use stellar_agent_network::NetworkContext;
@@ -322,11 +323,20 @@ impl SubmissionRecorder for InitRecorder<'_> {
     }
 }
 
+/// The command that completes a pending initialization of the pool of `name`.
+pub(super) fn resume_command(name: &str) -> String {
+    format!(
+        "stellar-agent pool init --resume --profile {}",
+        shell_word(name)
+    )
+}
+
+/// The JSON result of a pending initialization of the pool of `name`.
 fn pending_data(name: &str, pending: &PoolInitialization) -> serde_json::Value {
     serde_json::json!({
         "initialised": false, "pending": true,
         "tx_hash": pending.submission.as_ref().map(|submission| &submission.tx_hash),
-        "resume_with": format!("stellar-agent pool init --resume --profile {name}")
+        "resume_with": resume_command(name)
     })
 }
 
@@ -362,24 +372,22 @@ where
     }
 }
 
+/// The error envelope of a failed run. It names [`resume_command`] in the details
+/// while the stored profile holds a pending initialization, and in the message
+/// when a signed request left the wallet.
 fn init_error_envelope(args: &PoolInitArgs, error: &WalletError) -> Envelope<()> {
     let resolved = resolve_profile_name(args.profile.as_deref());
     let mut envelope = match load_profile_reconciled(&resolved) {
         Ok(profile) if profile.pool_initialization.is_some() => Envelope::<()>::err_with_details(
             error,
-            serde_json::json!({
-                "resume_with": format!(
-                    "stellar-agent pool init --resume --profile {}", resolved.name,
-                ),
-            }),
+            serde_json::json!({ "resume_with": resume_command(&resolved.name) }),
         ),
         _ => Envelope::<()>::err(error),
     };
     if let (WalletError::AfterSignedRequest(..), Some(detail)) = (error, &mut envelope.error) {
-        detail.message.push_str(&format!(
-            " Run `stellar-agent pool init --resume --profile {}`.",
-            resolved.name
-        ));
+        detail
+            .message
+            .push_str(&format!(" Run `{}`.", resume_command(&resolved.name)));
     }
     envelope
 }
@@ -452,7 +460,8 @@ async fn initialize(
 ) -> Result<serde_json::Value, WalletError> {
     if profile.pool_initialization.is_some() && !args.resume {
         return Err(unavailable(format!(
-            "pool initialization is pending; run 'stellar-agent pool init --resume --profile {name}'; --force cannot replace its seed"
+            "pool initialization is pending; run `{}`; --force cannot replace its seed",
+            resume_command(name)
         )));
     }
     if args.resume && profile.pool_initialization.is_none() {
@@ -730,6 +739,8 @@ fn precheck_init_fee(count: usize, profile: &Profile, name: &str) -> Result<(), 
     Ok(())
 }
 
+/// Maps a pool error to a wallet error. When `resume` holds a profile name, every
+/// message except the one of a fee overflow names [`resume_command`].
 fn map_init_error(error: PoolError, resume: Option<&str>) -> WalletError {
     match error {
         // Nothing was built, signed, or sent: the operator lowers the fee.
@@ -739,7 +750,7 @@ fn map_init_error(error: PoolError, resume: Option<&str>) -> WalletError {
         other => WalletError::Internal(InternalError::UnexpectedState {
             detail: match resume {
                 Some(name) => {
-                    format!("{other}; run 'stellar-agent pool init --resume --profile {name}'")
+                    format!("{other}; run `{}`", resume_command(name))
                 }
                 None => other.to_string(),
             },
@@ -1062,6 +1073,92 @@ mod tests {
     use super::*;
     use serial_test::serial;
     use stellar_agent_core::profile::schema::Profile;
+
+    /// Every message about a pending pool, its status included, writes the
+    /// profile name as one shell argument.
+    #[tokio::test]
+    #[serial]
+    async fn printed_commands_quote_the_profile_name() {
+        use stellar_agent_core::profile::{receipt::ReceiptStatus, schema::PoolInitSubmission};
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        let mut profile = Profile::builder_testnet_named(NAME_TO_QUOTE, "s", "a", "n", "a").build();
+        let envelope_hash = "e".repeat(64);
+        let tx_hash = "a".repeat(64);
+        let receipts = ReceiptStore::open(NAME_TO_QUOTE).unwrap();
+        receipts
+            .try_begin(&envelope_hash, &tx_hash, "source", 1, 0, 1)
+            .unwrap();
+        receipts
+            .finalize(
+                &envelope_hash,
+                ReceiptStatus::Failed {
+                    code: "submission.failed".to_owned(),
+                },
+                None,
+            )
+            .unwrap();
+        let pending = super::super::output_tests::pending(Some(PoolInitSubmission {
+            envelope_hash,
+            tx_hash,
+            sequence: 1,
+            send_started: true,
+        }));
+        let mut texts = vec![pending_data(NAME_TO_QUOTE, &pending)["resume_with"].clone()];
+        profile.pool_initialization = Some(pending);
+        loader::save_new_to_dir(
+            NAME_TO_QUOTE,
+            &profile,
+            &fixture.sandbox.path().join("profiles"),
+        )
+        .unwrap();
+
+        let mut args = pool_init_args(Some(1), false);
+        args.profile = Some(NAME_TO_QUOTE.to_owned());
+        assert_eq!(run_with_dependencies(&args, || Ok(())).await, 1);
+        let refusal = &crate::common::render::take_rendered_for_test()[0]["error"];
+        texts.push(refusal["message"].clone());
+        texts.push(refusal["details"]["resume_with"].clone());
+
+        let failure = || PoolError::InitFailed {
+            detail: "refused".to_owned(),
+        };
+        let after_send = WalletError::AfterSignedRequest(
+            Box::new(map_init_error(failure(), None)),
+            stellar_agent_core::error::SignedRequest {
+                ledger: None,
+                envelope_hash: None,
+            },
+        );
+        texts.push(
+            init_error_envelope(&args, &after_send)
+                .error
+                .unwrap()
+                .message
+                .into(),
+        );
+        texts.push(
+            map_init_error(failure(), Some(NAME_TO_QUOTE))
+                .to_string()
+                .into(),
+        );
+
+        let mut out = Vec::new();
+        let status = super::super::status::PoolStatusArgs {
+            profile: Some(NAME_TO_QUOTE.to_owned()),
+            output: OutputFormat::Json,
+        };
+        assert_eq!(super::super::status::run_to(&status, &mut out).await, 0);
+        let status = &crate::common::render::single_json_document(&out)["data"]["pending"];
+        texts.push(status["resume_with"].clone());
+        texts.push(status["clear_with"].clone());
+        for text in &texts {
+            assert_commands_quote_the_name(text.as_str().unwrap());
+        }
+    }
 
     #[test]
     #[serial]

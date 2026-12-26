@@ -1,6 +1,6 @@
 //! Sponsored Stellar charge preparation and authorization construction.
 
-use std::fmt;
+use std::{fmt, time::Instant};
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -339,56 +339,68 @@ pub async fn commit_sponsored(
     rpc: &(dyn SponsoredRpc + Send + Sync),
 ) -> Result<CredentialOutput, MppError> {
     require_testnet(network_passphrase)?;
-    let (latest_ledger, remaining_secs) =
-        latest_ledger_for_commit(&prepared, now_unix, rpc).await?;
-    commit_sponsored_staged(
-        prepared,
-        latest_ledger,
-        remaining_secs,
-        network_passphrase,
-        signer,
-        rpc,
-    )
-    .await
-    .map(|(credential, _)| credential)
-    .map_err(|(error, _stage)| error)
+    let read = latest_ledger_for_commit(&prepared, now_unix, rpc).await?;
+    commit_sponsored_staged(prepared, read, network_passphrase, signer, rpc)
+        .await
+        .map(|(credential, _)| credential)
+        .map_err(|(error, _stage)| error)
+}
+
+/// The ledger read of one commit. The claim and the signature count from the
+/// time after it, so a slow answer never extends the signature.
+pub(crate) struct LedgerRead {
+    /// The latest ledger that the endpoint reported.
+    latest_ledger: u32,
+    /// The time after the read (Unix seconds): the caller's time plus the whole
+    /// seconds that the read took.
+    pub(crate) finished_unix: i64,
+    /// The seconds from `finished_unix` until the challenge expires, at most
+    /// [`MAX_CHALLENGE_LIFETIME_SECS`]. Without this limit, a clock set back
+    /// after the preparation would let the signature outlive every challenge the
+    /// wallet accepts.
+    remaining_secs: i64,
 }
 
 /// Reads the ledger from which the signature of `prepared` counts its
-/// lifetime, and returns it with the seconds that remain until the challenge
-/// expires. A challenge that is too close to its expiry refuses without a
-/// request.
-///
-/// The seconds are at most [`MAX_CHALLENGE_LIFETIME_SECS`]. A clock that was
-/// set back after the preparation shows more, and the signature would outlive
-/// every challenge the wallet accepts.
+/// lifetime. A challenge that is too close to its expiry at `now_unix` refuses
+/// without a request, and one that becomes so during the read refuses after it.
 ///
 /// # Errors
 ///
 /// Returns `mpp.challenge_expired` when less than
-/// [`MIN_CHALLENGE_LIFETIME_SECS`] remain, `mpp.state_unavailable` when the
-/// remaining time is out of range, and the error of
-/// [`SponsoredRpc::latest_ledger`].
+/// [`MIN_CHALLENGE_LIFETIME_SECS`] remain, `mpp.state_unavailable` when a time
+/// is out of range, and the error of [`SponsoredRpc::latest_ledger`].
 pub(crate) async fn latest_ledger_for_commit(
     prepared: &PreparedSponsoredCharge,
     now_unix: i64,
     rpc: &(dyn SponsoredRpc + Send + Sync),
-) -> Result<(u32, i64), MppError> {
-    let remaining = prepared
-        .selected
-        .effective_expires_at()
-        .checked_sub(now_unix)
+) -> Result<LedgerRead, MppError> {
+    let remaining_at = |unix: i64| {
+        let remaining = prepared
+            .selected
+            .effective_expires_at()
+            .checked_sub(unix)
+            .ok_or_else(MppError::state_unavailable)?;
+        if remaining < MIN_CHALLENGE_LIFETIME_SECS {
+            return Err(MppError::new(
+                MppErrorCode::ChallengeExpired,
+                "challenge is expired or too close to expiry",
+            ));
+        }
+        Ok(remaining)
+    };
+    remaining_at(now_unix)?;
+    let began = Instant::now();
+    let latest_ledger = rpc.latest_ledger().await?;
+    let finished_unix = i64::try_from(began.elapsed().as_secs())
+        .ok()
+        .and_then(|elapsed| now_unix.checked_add(elapsed))
         .ok_or_else(MppError::state_unavailable)?;
-    if remaining < MIN_CHALLENGE_LIFETIME_SECS {
-        return Err(MppError::new(
-            MppErrorCode::ChallengeExpired,
-            "challenge is expired or too close to expiry",
-        ));
-    }
-    Ok((
-        rpc.latest_ledger().await?,
-        remaining.min(MAX_CHALLENGE_LIFETIME_SECS),
-    ))
+    Ok(LedgerRead {
+        latest_ledger,
+        finished_unix,
+        remaining_secs: remaining_at(finished_unix)?.min(MAX_CHALLENGE_LIFETIME_SECS),
+    })
 }
 
 /// Which side of the signed re-simulation send a [`commit_sponsored`] error
@@ -434,14 +446,12 @@ fn at(stage: CommitStage) -> impl FnOnce(MppError) -> (MppError, CommitStage) {
 /// [`commit_sponsored`] after its ledger read, returning each error with the
 /// [`CommitStage`] it arose in.
 ///
-/// `latest_ledger` and `remaining_secs` come from
-/// [`latest_ledger_for_commit`]. The signature counts its lifetime from this
-/// ledger, or from the ledger of the preparation when that one is later,
-/// because an endpoint can lag behind its own earlier answer.
+/// `read` comes from [`latest_ledger_for_commit`]. The signature counts its
+/// lifetime from this ledger, or from the ledger of the preparation when that
+/// one is later, because an endpoint can lag behind its own earlier answer.
 pub(crate) async fn commit_sponsored_staged(
     mut prepared: PreparedSponsoredCharge,
-    latest_ledger: u32,
-    remaining_secs: i64,
+    read: LedgerRead,
     network_passphrase: &str,
     signer: &(dyn Signer + Send + Sync),
     rpc: &(dyn SponsoredRpc + Send + Sync),
@@ -457,9 +467,11 @@ pub(crate) async fn commit_sponsored_staged(
     if signer_key.to_string().as_str() != prepared.payer {
         return Err((MppError::signing_failed(), PreSigning));
     }
-    let expiration_ledger =
-        compute_expiration_ledger(prepared.latest_ledger.max(latest_ledger), remaining_secs)
-            .map_err(at(PreSigning))?;
+    let expiration_ledger = compute_expiration_ledger(
+        prepared.latest_ledger.max(read.latest_ledger),
+        read.remaining_secs,
+    )
+    .map_err(at(PreSigning))?;
     let nonce = match &mut prepared.auth_entry.credentials {
         SorobanCredentials::Address(credentials) => {
             credentials.signature_expiration_ledger = expiration_ledger;
@@ -1367,8 +1379,11 @@ pub(crate) mod tests {
             rpc.edited = edited(2);
             let (error, stage) = commit_sponsored_staged(
                 prepared,
-                PREPARED_LEDGER,
-                MAX_CHALLENGE_LIFETIME_SECS,
+                LedgerRead {
+                    latest_ledger: PREPARED_LEDGER,
+                    finished_unix: now,
+                    remaining_secs: MAX_CHALLENGE_LIFETIME_SECS,
+                },
                 TESTNET_PASSPHRASE,
                 &signer,
                 &rpc,

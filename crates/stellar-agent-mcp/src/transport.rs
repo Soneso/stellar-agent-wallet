@@ -565,7 +565,7 @@ pub fn build_server(
 ///
 /// # Errors
 ///
-/// Returns [`BuildRegistryError::PolicyDirResolutionFailed`] when the profile
+/// Returns [`BuildRegistryError::ProfileDirResolutionFailed`] when the profile
 /// directory cannot be resolved, and otherwise the [`BuildRegistryError`]
 /// produced by [`WalletServer::new_with_selection`].
 pub fn build_selected_server(
@@ -574,7 +574,7 @@ pub fn build_selected_server(
     binding: stellar_agent_core::audit_log::BindingCheck,
 ) -> Result<WalletServer, BuildRegistryError> {
     let profile_dir = stellar_agent_core::profile::schema::default_profile_dir()
-        .map_err(|_| BuildRegistryError::PolicyDirResolutionFailed)?;
+        .map_err(|_| BuildRegistryError::ProfileDirResolutionFailed)?;
     Ok(
         WalletServer::new_with_selection(profile, source, &profile_dir)?
             .with_audit_binding_check(binding),
@@ -1520,9 +1520,10 @@ mod tests {
     )]
 
     use super::{
-        ProfileStateLayout, STARTUP_STATE_LAYOUT, mcp_disabled_refusal,
-        profile_name_mismatch_refusal,
+        BuildRegistryError, ProfileStateLayout, STARTUP_STATE_LAYOUT, build_selected_server,
+        mcp_disabled_refusal, profile_name_mismatch_refusal,
     };
+    use stellar_agent_core::profile::name::ProfileNameSource;
     use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile};
 
     fn testnet_profile() -> Profile {
@@ -1561,6 +1562,34 @@ mod tests {
         assert_eq!(
             mcp_disabled_refusal(&profile),
             Some("mcp.disabled_per_profile")
+        );
+    }
+
+    /// A profile directory that cannot be resolved is named as such, not as the
+    /// policy directory.
+    #[test]
+    #[serial_test::serial]
+    fn unresolved_profile_directory_is_named() {
+        #[allow(clippy::unwrap_used, reason = "fixture sandbox setup must succeed")]
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let profile = testnet_profile();
+        std::fs::remove_file(
+            storage_sandbox
+                .path()
+                .join(stellar_agent_test_support::sandbox::MARKER),
+        )
+        .expect("remove the sandbox marker");
+        let error = build_selected_server(
+            profile,
+            ProfileNameSource::Default,
+            stellar_agent_core::audit_log::BindingCheck::CheckOnly,
+        )
+        .err();
+        assert!(
+            matches!(error, Some(BuildRegistryError::ProfileDirResolutionFailed)),
+            "{error:?}"
         );
     }
 

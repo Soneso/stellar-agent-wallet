@@ -92,6 +92,7 @@ use stellar_agent_core::error::{
 };
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::profile::loader;
+use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::keyring::{
     AUDIT_KEY_FIELD, KeyringTipAnchorStore, check_audit_binding, init_platform_keyring_store,
@@ -223,7 +224,8 @@ fn anchor_not_current(profile_name: &str, e: &WriterError) -> RotateRefusal {
 fn key_not_rotated(profile_name: &str) -> String {
     format!(
         "the audit key was not rotated: retry `stellar-agent profile rotate-audit-key \
-         {profile_name}`"
+         {}`",
+        shell_word(profile_name)
     )
 }
 
@@ -249,9 +251,10 @@ fn unusable_stored_key(error: WalletError, profile_name: &str) -> WalletError {
     let remedy = format!(
         "investigate; if the stored audit key is corrupt, restore it from a copy of its keyring \
          entry: a log under entry tags takes rows only under its own key, and \
-         `stellar-agent profile rotate-audit-key {profile_name}` mints a key only for a log \
+         `stellar-agent profile rotate-audit-key {}` mints a key only for a log \
          without entry tags, once the entry is removed; without a copy, \
-         {LOST_AUDIT_KEY_RUNBOOK}"
+         {LOST_AUDIT_KEY_RUNBOOK}",
+        shell_word(profile_name)
     );
     match error {
         WalletError::Internal(InternalError::UnexpectedState { detail }) => {
@@ -2563,5 +2566,19 @@ mod tests {
             },
         )
         .await;
+    }
+
+    /// The recovery of an owed anchor write and the refusal of an unusable key
+    /// write the profile name as one shell argument.
+    #[test]
+    fn printed_commands_quote_the_profile_name() {
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        assert_commands_quote_the_name(&key_not_rotated(NAME_TO_QUOTE));
+        let unreadable = WalletError::Auth(AuthError::KeyringPlatformError {
+            detail: "locked".to_owned(),
+        });
+        assert_commands_quote_the_name(&unusable_stored_key(unreadable, NAME_TO_QUOTE).to_string());
     }
 }

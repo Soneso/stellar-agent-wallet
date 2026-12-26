@@ -13,29 +13,35 @@
 //! It requires exposure consent, prints the signed origin, and uses no browser opener.
 //! Redundant `--no-open` is accepted for signed-origin remote serving.
 //!
-//! On start the server mints a single-use bootstrap token and prints the
-//! bootstrap URL: `http://127.0.0.1:<port>/bootstrap/<token>` for a standard
-//! profile, `http://localhost:<port>/bootstrap/<token>` for a protected one.
+//! On start the server mints a single-use bootstrap token. The bootstrap URL is
+//! `http://127.0.0.1:<port>/bootstrap/<token>` for a standard profile and
+//! `http://localhost:<port>/bootstrap/<token>` for a protected one.
 //! A protected inbox binds `127.0.0.1` and `[::1]` on the port before it
 //! creates the token, because a browser may reach either address for
 //! `localhost`, and does not start when either cannot be held. Opening the
-//! URL exchanges the
-//! token for an `HttpOnly` session cookie and a session proof the page keeps
-//! in the tab, then shows the inbox; every other route requires the cookie,
-//! and approve and reject also require the proof. The session ends after 15
-//! minutes without operator activity or 8 hours after the exchange; restart
-//! the command for a new one. The server runs until Ctrl-C.
+//! URL exchanges the token for an `HttpOnly` session cookie and a session proof
+//! the page keeps in the tab, then shows the inbox; every other route requires
+//! the cookie, and approve and reject also require the proof. The session ends
+//! after 15 minutes without operator activity or 8 hours after the exchange;
+//! restart the command for a new one. The server runs until Ctrl-C.
 //!
-//! Unless `--no-open` is passed, the browser is opened through a private
-//! redirect file (see `crate::common::private_open`): the launcher receives
-//! only the file's URL, never the bootstrap URL. The file stays until the
-//! server stops. If the browser cannot be opened, the printed URL is the
-//! handoff.
+//! The browser is opened through a private redirect file (see
+//! `crate::common::private_open`): the launcher receives only the file's URL,
+//! never the bootstrap URL. The file stays until the server stops. A standard
+//! profile always prints the URL, which is the handoff under `--no-open` or
+//! when the browser cannot be opened. A protected profile prints the URL only
+//! under `--open-by-operator`, which opens no browser; without that option it
+//! prints the port, and a browser that cannot be opened stops the start.
+//!
+//! While a local server runs, the command prints `approvals pending: N` on
+//! stderr when more approvals wait than before, with the terminal bell under
+//! `--bell`. `--include-expired` makes the page list expired approvals too.
 //!
 //! # Security notes
 //!
-//! - Loopback-only bind; never reachable off-host. For a remote host, forward
-//!   the port over SSH (`ssh -L`) rather than binding a public interface.
+//! - Local serving binds loopback only and is never reachable off-host. For a
+//!   remote host, forward the port over SSH (`ssh -L`) or use `--remote`, which
+//!   serves other devices over TLS after a separate consent flag.
 //! - The attestation key is read from the platform keyring only inside the
 //!   decision seam; it never passes through the HTTP layer.
 //! - The server must run as the same OS user as the wallet's MCP server
@@ -44,8 +50,9 @@
 //!
 //! # Exit codes
 //!
-//! - `0`: clean shutdown after Ctrl-C.
-//! - `1`: failure to start (profile not found, keyring init, port in use).
+//! - `0`: shutdown after Ctrl-C.
+//! - `1`: failure to start (profile not found, keyring init, port in use), or a
+//!   protected local inbox that does not stop cleanly.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -105,12 +112,11 @@ pub(super) struct ServeArgs {
     #[arg(long = "notify", value_enum, default_value_t = NotifyMode::On, value_name = "MODE")]
     notify: NotifyMode,
 
-    /// Ring the terminal bell when more approvals wait than before. No effect on a protected
-    /// profile.
+    /// Ring the terminal bell when more approvals wait than before. No effect with `--remote`.
     #[arg(long = "bell")]
     bell: bool,
 
-    /// No effect: the page leaves out expired approvals.
+    /// Show expired approvals on the page too. No effect with `--remote`.
     #[arg(long = "include-expired")]
     include_expired: bool,
 
@@ -126,7 +132,8 @@ pub(super) struct ServeArgs {
 /// Runs `stellar-agent approve serve`.
 ///
 /// Returns `1` on any failure to start; once the server is running it awaits
-/// Ctrl-C and returns `0` on clean shutdown.
+/// Ctrl-C and returns `0`, or `1` when a protected local inbox does not stop
+/// cleanly.
 ///
 /// # Panics
 ///
@@ -240,8 +247,9 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), args.port);
     let notify_enabled = matches!(args.notify, NotifyMode::On);
-    let config =
-        ServeConfig::new(bind_addr, context, tx, notify_enabled).with_page_identity(page_identity);
+    let config = ServeConfig::new(bind_addr, context, tx, notify_enabled)
+        .with_page_identity(page_identity)
+        .with_include_expired(args.include_expired);
 
     let handle = match start_serve(config).await {
         Ok(h) => h,
@@ -253,22 +261,9 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
 
     let bootstrap_url = handle.bootstrap_url();
     let port = handle.local_addr().port();
-    let port_was_explicit = args.port != 0;
 
-    if protected {
-        return serve_protected(
-            handle,
-            &bootstrap_url,
-            port,
-            args.open_by_operator.into(),
-            private_open::browser_opener,
-            tokio::signal::ctrl_c(),
-        )
-        .await;
-    }
-    print_startup(&bootstrap_url, port, port_was_explicit);
-
-    // CLI-side notice printer: reads the watcher's count-increase events.
+    // CLI-side notice printer of both local servers: reads the watcher's
+    // count-increase events until the server stops.
     let bell = args.bell;
     let notice_task = tokio::spawn(async move {
         while let Some(count) = rx.recv().await {
@@ -276,20 +271,34 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
         }
     });
 
-    // Open the browser only on a host with a display, and only when the URL is
-    // not being handed to another process for a headless/tunnelled session.
-    let open_browser = !args.no_open && crate::common::display_available();
-    serve_until_shutdown(
-        handle,
-        &bootstrap_url,
-        open_browser,
-        private_open::browser_opener,
-        tokio::signal::ctrl_c(),
-    )
-    .await;
+    let code = if protected {
+        serve_protected(
+            handle,
+            &bootstrap_url,
+            port,
+            args.open_by_operator.into(),
+            private_open::browser_opener,
+            tokio::signal::ctrl_c(),
+        )
+        .await
+    } else {
+        print_startup(&bootstrap_url, port, args.port != 0);
+        // Open the browser only on a host with a display, and only when the URL is
+        // not being handed to another process for a headless/tunnelled session.
+        let open_browser = !args.no_open && crate::common::display_available();
+        serve_until_shutdown(
+            handle,
+            &bootstrap_url,
+            open_browser,
+            private_open::browser_opener,
+            tokio::signal::ctrl_c(),
+        )
+        .await;
+        0
+    };
 
     notice_task.abort();
-    0
+    code
 }
 
 /// Installs the profile's durable approval records on the one context that
@@ -326,6 +335,12 @@ fn protected_browser_refusal(
     }
 }
 
+/// Runs the started inbox server of a protected profile until `interrupt`
+/// resolves (Ctrl-C), and returns the exit code.
+///
+/// [`OpenMode::Operator`] prints the bootstrap URL and one JSON envelope at the
+/// end. The other mode opens the browser through `opener`; a failed open stops
+/// the server with `approval.presence_browser_required`.
 async fn serve_protected(
     handle: ServeHandle,
     url: &str,
@@ -600,7 +615,8 @@ fn print_startup(bootstrap_url: &str, port: u16, port_was_explicit: bool) {
     }
 }
 
-/// Prints a content-free pending-count notice to stderr, optionally with a bell.
+/// Prints the count of waiting approvals, and nothing about them, to stderr,
+/// with the terminal bell before it when `bell` is set.
 fn print_pending_notice(count: usize, bell: bool) {
     #[allow(
         clippy::print_stderr,
@@ -798,7 +814,7 @@ pub(crate) mod tests {
             stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(
                 fixture.name(),
             );
-        let entry = fixture.payment(600_000);
+        let entry = fixture.payment(WAITING_TTL_MS);
         let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
         store
             .insert(
@@ -1175,6 +1191,138 @@ pub(crate) mod tests {
             return;
         }
         operator_inbox().await;
+    }
+
+    /// The command on a protected profile prints the notice of the approval
+    /// that waits, with the bell under `--bell`, and its page shows the expired
+    /// approval under `--include-expired` only.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_serve_applies_the_bell_and_the_expired_choice() {
+        use std::io::BufRead as _;
+
+        use crate::common::test_support::{CHILD, ChildGuard, child_command};
+        use stellar_agent_approval_ui::operator_enroll::test_support::request;
+        const NAME: &str = "protected_serve_applies_the_bell_and_the_expired_choice";
+        const OPTIONS: &str = "SERVE_TEST_OPTIONS";
+        const EXPIRED: &str = "expired approval: ";
+        const ADDRESS: &str = "Open this URL in your browser: ";
+        const NOTICE: &str = "approvals pending: ";
+        // The notice follows the first tick of the watcher, half a second after
+        // the start; the rest is room for a loaded machine.
+        const LINE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+        if std::env::var(CHILD).as_deref() == Ok(NAME) {
+            let options = std::env::var(OPTIONS).unwrap();
+            serve_one_waiting_and_one_expired(EXPIRED, &options).await;
+            return;
+        }
+        for (options, notice, shown) in [
+            ("", "approvals pending: 1", false),
+            (
+                "--bell --include-expired",
+                "\u{7}approvals pending: 1",
+                true,
+            ),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let directory = temporary.path().to_str().unwrap();
+            let mut child = ChildGuard(
+                child_command(
+                    NAME,
+                    &[
+                        (OPTIONS, options),
+                        ("TMPDIR", directory),
+                        ("TMP", directory),
+                    ],
+                )
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+            );
+            let stderr = std::io::BufReader::new(child.0.stderr.take().unwrap());
+            let (sender, lines) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                stderr
+                    .lines()
+                    .map_while(Result::ok)
+                    .try_for_each(|line| sender.send(line))
+            });
+            // The address and the notice can come in either order.
+            let mut seen: Vec<String> = Vec::new();
+            while ![ADDRESS, NOTICE]
+                .iter()
+                .all(|part| seen.iter().any(|line| line.contains(part)))
+            {
+                match lines.recv_timeout(LINE_DEADLINE) {
+                    Ok(line) => seen.push(line),
+                    Err(end) => panic!("{options:?}: a line is missing, {end}: {seen:?}"),
+                }
+            }
+            let noticed = seen.iter().find(|line| line.contains(NOTICE)).unwrap();
+            assert_eq!(noticed, notice, "{options:?}");
+            let after = |prefix: &str| {
+                seen.iter()
+                    .find_map(|line| line.strip_prefix(prefix))
+                    .unwrap()
+            };
+            let bootstrap = url::Url::parse(after(ADDRESS)).unwrap();
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, bootstrap.port().unwrap()));
+            let session = request(address, "GET", bootstrap.path(), &[], None)
+                .await
+                .unwrap();
+            let cookie = session.set_cookie.unwrap();
+            let cookie = cookie.split(';').next().unwrap();
+            let page = request(address, "GET", "/inbox", &[("cookie", cookie)], None)
+                .await
+                .unwrap();
+            assert_eq!(page.status, 200);
+            assert_eq!(page.body.contains(after(EXPIRED)), shown, "{options:?}");
+        }
+    }
+
+    /// The lifetime of an approval that still waits when a test reads it, well
+    /// above the time a test takes.
+    const WAITING_TTL_MS: u64 = 10 * 60 * 1_000;
+
+    /// The shortest lifetime: the approval has expired when the inbox shows it.
+    const EXPIRED_TTL_MS: u64 = 1;
+
+    /// Runs the command on a protected profile whose store holds one approval
+    /// that waits and one that expired, whose nonce goes to stderr behind
+    /// `label`. The caller ends the process.
+    async fn serve_one_waiting_and_one_expired(label: &str, options: &str) {
+        use stellar_agent_core::approval::{
+            PendingApprovalStore, protected_fixtures::ProtectedConsentFixture,
+        };
+        let fixture = ProtectedConsentFixture::on_chain(
+            "serve-notice",
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        let key = &fixture.profile().audit_log_hash_chain_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
+            .unwrap();
+        let expired = fixture.payment(EXPIRED_TTL_MS);
+        let mut store = PendingApprovalStore::open(fixture.store_path()).unwrap();
+        for entry in [fixture.payment(WAITING_TTL_MS), expired.clone()] {
+            store
+                .insert(entry, stellar_agent_core::timefmt::now_unix_ms().unwrap())
+                .unwrap();
+        }
+        drop(store);
+        #[allow(
+            clippy::print_stderr,
+            reason = "the parent reads the nonce from stderr"
+        )]
+        {
+            eprintln!("{label}{}", expired.approval_nonce);
+        }
+        let arguments = ["prog", "--profile", fixture.name(), "--open-by-operator"];
+        let args = Wrap::try_parse_from(arguments.into_iter().chain(options.split_whitespace()))
+            .unwrap()
+            .args;
+        run(args).await;
     }
 
     #[tokio::test]

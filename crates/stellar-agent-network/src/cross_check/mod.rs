@@ -553,6 +553,17 @@ struct WitnessTiming {
     retry_backoff: Duration,
 }
 
+/// The production attempt budget of 15 seconds without a pause between
+/// attempts. A test that does not hold the clock has these 15 seconds of real
+/// time for each attempt.
+#[cfg(test)]
+fn timing_without_backoff() -> WitnessTiming {
+    WitnessTiming {
+        attempt_budget: WITNESS_ATTEMPT_BUDGET,
+        retry_backoff: Duration::ZERO,
+    }
+}
+
 fn unavailable(reason: Reason) -> WalletError {
     NetworkError::WitnessUnavailable { reason }.into()
 }
@@ -1263,10 +1274,7 @@ mod tests {
                     expiration_ledger: 110,
                     resource_fee_ceiling: 1000,
                 },
-                WitnessTiming {
-                    attempt_budget: WITNESS_ATTEMPT_BUDGET,
-                    retry_backoff: Duration::ZERO,
-                },
+                timing_without_backoff(),
             )
             .await;
         (

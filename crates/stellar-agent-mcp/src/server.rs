@@ -51,8 +51,8 @@
 //!
 //! # MCP resources
 //!
-//! - `mcp-resource://accounts/<G>` - public-key directory for enrolled
-//!   G-strkey accounts.
+//! - `mcp-resource://accounts/<G>` - public account directory entry of the
+//!   served profile's enrolled signer. An M address of that account reads too.
 //! - `mcp-resource://profiles/<name>` - non-secret profile metadata.
 
 use std::{
@@ -348,43 +348,13 @@ fn account_resource_invalid_account_id() -> rmcp::ErrorData {
     rmcp::ErrorData::invalid_params("invalid_account_resource_id", None)
 }
 
+/// The enrolled signer account of `profile`, or `None` while its signer entry
+/// names no G account.
 fn profile_enrolled_account_id(profile: &Profile) -> Option<&str> {
     let account = profile.mcp_signer_default.account.as_str();
     stellar_strkey::ed25519::PublicKey::from_string(account)
         .is_ok()
         .then_some(account)
-}
-
-fn enrolled_account_ids_from_profiles<'a, I>(profiles: I) -> Vec<String>
-where
-    I: IntoIterator<Item = &'a Profile>,
-{
-    let mut account_ids = profiles
-        .into_iter()
-        .filter_map(profile_enrolled_account_id)
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    account_ids.sort();
-    account_ids.dedup();
-    account_ids
-}
-
-fn enrolled_account_ids(active_profile: &Profile) -> Vec<String> {
-    let mut account_ids = enrolled_account_ids_from_profiles([active_profile]);
-
-    if let Ok(profile_names) = loader::list_profiles() {
-        for name in profile_names {
-            if let Ok(profile) = loader::load(&name, None)
-                && let Some(account_id) = profile_enrolled_account_id(&profile)
-            {
-                account_ids.push(account_id.to_owned());
-            }
-        }
-    }
-
-    account_ids.sort();
-    account_ids.dedup();
-    account_ids
 }
 
 fn account_resource_for_id(account_id: &str) -> Resource {
@@ -891,6 +861,9 @@ impl WalletServer {
     /// Constructs the `NonceMint` from the profile (non-failing; defers keyring
     /// load to mint/verify time) and an empty `ReplayWindow`.
     ///
+    /// Build one server per profile in a process: a second one has an empty
+    /// replay window and accepts a nonce that the first one recorded.
+    ///
     /// The policy engine is selected by `build_policy_engine` per
     /// `profile.policy.engine`: `Noop` →
     /// [`stellar_agent_core::policy::NoopPolicyEngine`]; `V1` →
@@ -899,9 +872,9 @@ impl WalletServer {
     /// Newly-minted profiles default to `V1`.
     ///
     /// `init_platform_keyring_store` MUST be called before `WalletServer::new`
-    /// when the server is used in production; see `entry::serve` for the correct
-    /// startup order.  Tests call `stellar_agent_test_support::keyring_mock::install`
-    /// instead.
+    /// when the server is used in production; see `entry::run_server_process`
+    /// for the correct startup order.  Tests call
+    /// `stellar_agent_test_support::keyring_mock::install` instead.
     ///
     /// # Errors
     ///
@@ -1870,11 +1843,7 @@ impl ServerHandler for WalletServer {
                 .iter()
                 .map(|name| profile_resource_for_name(name)),
         );
-        resources.extend(
-            enrolled_account_ids(&self.profile)
-                .iter()
-                .map(|account_id| account_resource_for_id(account_id)),
-        );
+        resources.extend(profile_enrolled_account_id(&self.profile).map(account_resource_for_id));
 
         Ok(ListResourcesResult::with_all_items(resources))
     }
@@ -1917,11 +1886,8 @@ impl ServerHandler for WalletServer {
             }
             uri if uri.starts_with(ACCOUNT_RESOURCE_PREFIX) => {
                 let account_id = account_resource_id_from_uri(uri)?;
-                let base = account_resource_base(account_id);
-                if !enrolled_account_ids(&self.profile)
-                    .iter()
-                    .any(|enrolled| base.as_deref() == Some(enrolled.as_str()))
-                {
+                let enrolled = profile_enrolled_account_id(&self.profile);
+                if enrolled.is_none() || account_resource_base(account_id).as_deref() != enrolled {
                     return Err(resource_not_found());
                 }
 
@@ -5413,8 +5379,10 @@ reason = "operator review"
         assert_eq!(uri, format!("mcp-resource://accounts/{ACCOUNT_G}"));
         assert_eq!(account_resource_id_from_uri(&uri).unwrap(), ACCOUNT_G);
 
-        let resources = enrolled_account_ids_from_profiles([&test_account_profile()]);
-        assert_eq!(resources, [ACCOUNT_G]);
+        assert_eq!(
+            profile_enrolled_account_id(&test_account_profile()),
+            Some(ACCOUNT_G)
+        );
         let resource = account_resource_for_id(ACCOUNT_G);
         assert_eq!(resource.uri, uri);
         assert_eq!(
@@ -5471,8 +5439,8 @@ reason = "operator review"
         }
         // Enrollment stays a plain G signing account.
         assert_eq!(
-            enrolled_account_ids_from_profiles([&test_account_profile()]),
-            [ACCOUNT_G]
+            profile_enrolled_account_id(&test_account_profile()),
+            Some(ACCOUNT_G)
         );
     }
 

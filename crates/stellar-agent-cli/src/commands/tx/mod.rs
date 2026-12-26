@@ -29,11 +29,13 @@ pub(crate) struct TxArgs {
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 enum TxSubcommand {
-    /// Look up on the chain what became of a transaction.
+    /// Show what became of a transaction.
     ///
     /// Use it when a payment ended with an unknown outcome. Give the transaction hash, the
-    /// `--business-id` of the payment, or both. The wallet can update its own record with what
-    /// it finds; it never sends the transaction again.
+    /// `--business-id` of the payment, or both. The wallet looks up a transaction hash on the
+    /// chain. For a business ID without a known transaction hash it shows the state that it
+    /// stored. The wallet can update its own record with what it finds; it never sends the
+    /// transaction again.
     ///
     /// Exit code 0 means that the lookup worked, also when the transaction failed or was not
     /// found: read the result for the outcome.

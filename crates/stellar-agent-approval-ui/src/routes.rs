@@ -74,12 +74,23 @@ pub(crate) fn build_router() -> Router<ServeState> {
 // Query
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Returns `true` iff the raw query string carries `include_expired=1`.
-fn include_expired_flag(raw_query: Option<&str>) -> bool {
-    let Some(q) = raw_query else {
-        return false;
-    };
-    q.split('&').any(|pair| pair == "include_expired=1")
+/// The query pair that lists expired entries. `web/app.js` sends it.
+const INCLUDE_EXPIRED: &str = "include_expired=1";
+/// The query pair that leaves expired entries out. `web/app.js` sends it.
+const EXCLUDE_EXPIRED: &str = "include_expired=0";
+
+/// Whether the inbox page or its poll lists expired entries: the last
+/// [`INCLUDE_EXPIRED`] or [`EXCLUDE_EXPIRED`] of the raw query, else `default`.
+fn inbox_includes_expired(raw_query: Option<&str>, default: bool) -> bool {
+    raw_query
+        .into_iter()
+        .flat_map(|q| q.rsplit('&'))
+        .find_map(|pair| match pair {
+            INCLUDE_EXPIRED => Some(true),
+            EXCLUDE_EXPIRED => Some(false),
+            _ => None,
+        })
+        .unwrap_or(default)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -277,7 +288,7 @@ async fn inbox_get(
     };
     let activity_csrf = crate::auth::compute_csrf(&session.csrf_key, SESSION_ACTIVITY_NONCE);
 
-    let include_expired = include_expired_flag(raw_query.as_deref());
+    let include_expired = inbox_includes_expired(raw_query.as_deref(), state.include_expired);
     match take_snapshot(&state.ctx.store_path, include_expired) {
         SnapshotResult::Ok {
             pending,
@@ -312,7 +323,7 @@ async fn pending_json(
     if let Err(resp) = require_session(&state.auth, &headers) {
         return resp;
     }
-    let include_expired = include_expired_flag(raw_query.as_deref());
+    let include_expired = inbox_includes_expired(raw_query.as_deref(), false);
     match take_snapshot(&state.ctx.store_path, include_expired) {
         SnapshotResult::Ok {
             pending,

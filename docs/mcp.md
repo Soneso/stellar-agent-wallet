@@ -138,7 +138,7 @@ Enrollment and installation enablement work in both builds.
 
 Implicit selection of a protected profile exits with `profile.protected_requires_explicit_profile`.
 The message names the selection source and the recovery command:
-`stellar-agent-mcp --profile <name>`.
+`stellar-agent-mcp --profile NAME`.
 The message leaves out the requested name, which may be a value typed into the
 wrong place; the CLI message for this refusal names the profile. The server's
 refusal of a named profile without a file leaves the name out too.
@@ -156,13 +156,18 @@ Unset the refused `STELLAR_AGENT_*` variable named in the message, remove the ke
 
 The server resolves one `NetworkContext` at construction for tool network reads.
 Profile resources keep their loader behavior: a profile under a refused overlay
-reads as `profile_resource_unloadable`. Account enumeration skips that profile.
+reads as `profile_resource_unloadable`. The account resource names the signer of
+the served profile only.
 
 On startup the process, in order:
 
 1. Applies process-isolation hardening on Linux (`PR_SET_DUMPABLE 0`,
    `PR_SET_NO_NEW_PRIVS 1`) on the initial thread before spawning any other
-   thread, so every thread of the server process carries both. On macOS and
+   thread, so every thread of the server process carries both. When it cannot
+   make the process non-dumpable, the server does not start, not even for
+   `--help`. It exits 1 with one `wallet.process_hardening_failed` line on
+   stderr that names the `errno`. A sandbox that blocks `prctl` causes this
+   refusal. A failed `PR_SET_NO_NEW_PRIVS` is a warning. On macOS and
    Windows it relies on the platform keyring's per-application access model
    and operator policy instead.
 2. Parses the command line, resolves the profile name (`--profile`, then
@@ -213,7 +218,10 @@ identity record before the signing key.
 The other SEP-43 sign tools report `sep43.wallet_unlock_failed`, and
 `stellar_mpp_charge_commit` reports `mpp.signing_failed`.
 A host with no registered keyring backend starts unless the profile selects the
-V1 engine, and its signing tools refuse at call time.
+V1 engine. Tools that need no stored key work, such as `stellar_balances` without
+an RPC credential. Signing tools refuse at call time. The previews `stellar_pay`,
+`stellar_create_account`, `stellar_trustline`, and `stellar_claim` return
+`nonce.mint_failed`, and `stellar_mpp_charge_prepare` refuses without its state key.
 Launch it from an interactive desktop session (including Remote Desktop), or
 run it inside a container / Linux VM where the platform keyring backend has
 no such restriction. Alternatively, set
@@ -426,7 +434,8 @@ List the tools and the resources, and read one resource:
 
 `resources/list` returns `mcp-resource://usage.md`, one
 `mcp-resource://profiles/<name>` entry per profile file, and one
-`mcp-resource://accounts/<G-strkey>` entry per enrolled signer account.
+`mcp-resource://accounts/<G-strkey>` entry for the enrolled signer account of the
+served profile, if it has one.
 
 Then send these five tool requests, one per line and one at a time:
 
@@ -560,8 +569,10 @@ The server exposes three MCP resources. None contains a secret.
   host, and effective port match the profile's endpoint. The call reads that
   authority-only URL. It gets the primary credential only when that URL equals
   the profile's `rpc_url` byte for byte. Omit `rpc_url` to read the context's selected endpoint.
-- `mcp-resource://accounts/<G>`: public account directory for the enrolled
-  accounts across all configured profiles.
+- `mcp-resource://accounts/<G>`: public account directory entry for the enrolled
+  signer account of the served profile. An M address of that account reads too.
+  Any other account returns `resource_not_found`, and a profile without an
+  enrolled signer lists none.
 
 ## How gating applies to every tool call
 
@@ -859,8 +870,10 @@ submission, an earlier signed send-by deadline ends that budget first
 with `network.protected_authorization_refused`. One that answers
 the identity request with HTTP 401 or 403 is refused with
 `network.rpc_credential_refused`. The probe is retried with bounded exponential
-backoff inside the pre-send budget and never falls back to the declaration; an
-answer that does not parse, and a 401 or 403 answer, is not retried.
+backoff inside the pre-send budget and never falls back to the declaration. An
+answer with broken JSON or wrong fields, and a 401 or 403 answer, is not retried.
+A body that starts with neither `{` nor `[`, such as HTML or an empty body, is
+retried like a transport failure.
 In builds without `mainnet-write`, the four classic prepares, their commits, and
 both x402 payment tools refuse mainnet at entry with
 `network.mainnet_write_forbidden`, before any endpoint request.
@@ -1682,8 +1695,10 @@ account is a G-strkey.
 - An account merge and a signer, master weight or threshold change refuse with
   `policy.deny.unsizable_value_effect` under every rule.
 - A malformed or legacy envelope, a negative operation amount, a resource fee
-  above the total fee, and a text memo that is not UTF-8 on a valued
-  transaction refuse with `sep43.invalid_xdr`. A wallet-sourced pool share
+  above the total fee, a malformed asset code in a payment, claimable
+  balance or trustline that the policy decides, a trustline on XLM, and a text
+  memo that is not UTF-8 on a valued transaction refuse with
+  `sep43.invalid_xdr`. A wallet-sourced pool share
   `ChangeTrust` makes a transaction valued, as a credit `ChangeTrust` does, so
   that memo refuses both.
 - A fee the wallet account pays passes the classic per-operation cap, rounded
@@ -2242,10 +2257,11 @@ Tool results are returned as MCP tool-call content; read-only tools return JSON
 shaped like their CLI counterparts. The server runs until the MCP client closes
 the connection. An unloadable profile or a duplicate tool registration makes
 the process exit 1 before serving any request. A missing keyring backend
-alone is not fatal: the server starts, and signing tools fail closed at call
-time. A profile that selects the V1 engine still fails to start without one,
-because building the engine reads the owner key. A registered backend that
-refuses the enrolled-owner read stops the start for every engine with exit 1,
+alone is not fatal: the server starts, and signing tools and the previews that
+return a commit nonce fail closed at call time. A profile that selects the V1
+engine still fails to start without one, because building the engine reads the
+owner key. A registered backend that refuses the enrolled-owner read stops the
+start for every engine with exit 1,
 for example Credential Manager outside an interactive session with
 `auth.keyring_interactive_session_required`.
 

@@ -97,4 +97,32 @@ mod tests {
             run_inner(&args).expect_err("uninstalling an absent package must fail");
         assert_eq!(code, "toolsets.uninstall_failed");
     }
+
+    /// An uninstall accepts a linked toolsets folder, which an install refuses.
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_works_through_a_linked_toolsets_folder() {
+        const PACKAGE: &str = "linked-toolset";
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("target");
+        let linked = tmp.path().join("toolsets");
+        stellar_agent_toolsets_install::write_toolset_for_test(
+            &target,
+            PACKAGE,
+            &[],
+            &[],
+            "2026-06-02T00:00:00Z",
+            "00000000000000000000000000000001",
+            &stellar_agent_toolsets_install::PinKey::from_bytes(zeroize::Zeroizing::new([7; 32])),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+        let args = ToolsetUninstallArgs {
+            package: PACKAGE.to_owned(),
+            toolsets_dir: Some(linked),
+        };
+
+        assert_eq!(run_inner(&args).unwrap().package, PACKAGE);
+        assert!(!target.join(PACKAGE).exists());
+    }
 }
