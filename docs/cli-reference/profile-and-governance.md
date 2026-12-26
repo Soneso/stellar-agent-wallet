@@ -1391,9 +1391,9 @@ The command loads the profile first, like `profile halt`. On a halted profile it
 2. It appends the `profile_resumed` row through the audit writer or the outbox. A row that cannot be appended refuses with its audit code and leaves the marker in place.
 3. It removes the marker. A removal failure refuses with `io.halt_marker`; the marker stays, the profile stays halted, and the message tells the operator to fix the file and run `profile resume` again.
 
-The marker is removed only after the row is written or queued in the audit outbox, and no agent action passes the halt check while the row is pending. A row queued in the outbox is reported as `queued`, and a dropped tail of queued rows that carry no reference, such as halt and resume, is not detected before delivery; see [audit-log recovery](../maintainers/audit-log-recovery.md). A `profile_resumed` row records that the command ran; the marker file decides the state. Exit code `1` means the profile is still halted. A removal failure in step 3, or an append in step 2 that reports an error after its row landed, leaves a `profile_resumed` row on a profile that stays halted. A running MCP server serves its next call normally; it needs no restart.
+The marker is removed only after the row is written or queued in the audit outbox, and no agent action passes the halt check while the row is pending. A row queued in the outbox is reported as `queued`, and a dropped tail of queued rows that carry no reference, such as halt and resume, is not detected before delivery; see [audit-log recovery](../maintainers/audit-log-recovery.md). A `profile_resumed` row records that the command ran; the marker file decides the state. Exit code `1` means that the resume was refused, which leaves an existing marker in place, or that its output could not be written. In the second case stderr holds `writing the command output failed`, which does not say whether the marker was removed; `profile show` reports `halted`. Running `profile resume` again is safe: it removes a marker that is still there, and without one it only records another row. A removal failure in step 3, or an append in step 2 that reports an error after its row landed, leaves a `profile_resumed` row on a profile that stays halted. A running MCP server serves its next call normally; it needs no restart.
 
-Resuming a profile that is not halted exits `0` with `halted: false` and `was_halted: false`. Its row is written when the audit writer is available and reported as `not_written` otherwise.
+Resuming a profile that is not halted reports `halted: false` and `was_halted: false`, and exits `0` when the output is written. Its row is written when the audit writer is available and reported as `not_written` otherwise.
 
 ```json
 {"ok":true,"data":{"profile":"default","halted":false,"was_halted":true,"audit_row":"written"},"request_id":"..."}
@@ -1715,7 +1715,7 @@ Local actions require the session, per-entry CSRF, session proof and matching en
 Signed-origin actions also require a fresh assertion from a current-policy passkey.
 
 The result contains state, expiry, both window deadlines, consent time, revoked time and closed time.
-JSON uses the standard envelope; `--output table` prints escaped fields on separate lines.
+JSON uses the standard envelope; `--output table` prints escaped fields on separate lines and a refusal as the [error line](index.md#output-format).
 Unknown nonces return `approval.not_found` and exit 1. Other failures retain their mapped code.
 Success exits 0. A pending record can be revoked after its waiting expiry or operation closure. Consent requires a nonterminal linked operation and no approval closure marker.
 A consumed record is revoked inside its window whatever the state of its operation.
@@ -2229,7 +2229,7 @@ Profile and ownership pre-checks carry their own codes.
 
 - `<LOG_PATH>` (positional, required): path to the audit log file. By default this is `${XDG_DATA_HOME:-$HOME/.local/share}/stellar-agent/audit/<profile>.jsonl` on Linux, `~/Library/Application Support/Soneso.stellar-agent/audit/<profile>.jsonl` on macOS, and `%LOCALAPPDATA%\Soneso\stellar-agent\data\audit\<profile>.jsonl` on Windows.
 - `--profile <NAME>`: the profile whose chain-root HMAC key verifies the sidecars. Optional; when omitted, only the hash chain is verified. The profile's audit binding is read and never written: a changed or unparseable binding exits `1` with `audit.log_binding_changed`.
-- `--output <FORMAT>`: output format. `json` is the default and only stable format.
+- `--output <FORMAT>`: `json` (default), or `table` for [one line per field](index.md#output-format).
 
 On Unix, the command refuses to verify a log whose parent directory is owned by a different user, since such a directory would let its owner substitute log files or sidecars. That refusal exits `1` with `internal.invariant_violated`, and the message starts with `audit.path_owner_mismatch:` and names both user ids. It runs before any other check. It exits `0` when the chain is intact and `1` on any integrity violation (a broken chain, a rotation gap, an HMAC mismatch, a missing sidecar, an invalid entry tag, an unparseable line, a tip-anchor mismatch, or a missing tip anchor), a path-contract failure, or an I/O error.
 

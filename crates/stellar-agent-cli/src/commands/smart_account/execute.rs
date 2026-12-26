@@ -833,7 +833,7 @@ fn emit_error(err: &WalletError, output: OutputFormat, request_id: &str) -> i32 
     match output {
         OutputFormat::Table => {
             if let Some(e) = &envelope.error {
-                print_table_error(&e.code, " — ", &sanitize_for_table(&e.message));
+                print_table_error(&e.code, &sanitize_for_table(&e.message));
             }
         }
         _ => render_json(&envelope),

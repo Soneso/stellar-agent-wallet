@@ -43,7 +43,7 @@ const HEADLESS_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
 /// Writes a valid `noop`-engine testnet profile fixture into `<home>/profiles`
 /// and returns the path of the written TOML.
-fn write_profile(home: &Path, name: &str) -> std::path::PathBuf {
+pub(super) fn write_profile(home: &Path, name: &str) -> std::path::PathBuf {
     let signer = KeyringEntryRef::default_signer(name);
     let nonce = KeyringEntryRef::default_nonce(name);
     let profile = Profile::builder_testnet_named(

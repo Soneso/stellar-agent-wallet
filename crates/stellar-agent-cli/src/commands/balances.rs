@@ -133,18 +133,10 @@ fn print_error(error: &WalletError, format: OutputFormat) -> i32 {
 fn print_error_to(out: &mut dyn std::io::Write, error: &WalletError, format: OutputFormat) -> i32 {
     match format {
         OutputFormat::Table => {
-            exit_code_after_output(print_error_table(out, error.code(), &error.message()), 1)
+            exit_code_after_output(write_table_error(out, error.code(), &error.message()), 1)
         }
         _ => write_envelope(out, &Envelope::err(error), 1),
     }
-}
-
-fn print_error_table(
-    out: &mut dyn std::io::Write,
-    code: &str,
-    message: &str,
-) -> std::io::Result<()> {
-    write_table_error(out, code, message, " — ")
 }
 
 #[cfg(test)]
@@ -321,7 +313,7 @@ mod tests {
             }
         }
         assert_eq!(
-            print_error_table(&mut FlushFail, "test.code", "message")
+            write_table_error(&mut FlushFail, "test.code", "message")
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::BrokenPipe
@@ -333,9 +325,9 @@ mod tests {
     }
 
     #[test]
-    fn print_error_table_sanitizes_control_characters() {
+    fn write_table_error_sanitizes_control_characters() {
         let mut out = Vec::new();
-        print_error_table(&mut out, "test.code", "raw\u{1b}[31m\nmessage").unwrap();
+        write_table_error(&mut out, "test.code", "raw\u{1b}[31m\nmessage").unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "Error: test.code — raw[31mmessage\n"

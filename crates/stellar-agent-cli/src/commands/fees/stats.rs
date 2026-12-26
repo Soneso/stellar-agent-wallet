@@ -47,6 +47,9 @@ pub(super) async fn run(args: &FeesStatsArgs) -> i32 {
     }
 }
 
+/// Resolves the endpoint to read: that of the named profile under the shared
+/// endpoint rules, else `--rpc-url` or the testnet default without a
+/// credential.
 fn resolve_rpc_url(args: &FeesStatsArgs) -> Result<ReadEndpoint<'static>, WalletError> {
     if let Some(name) = &args.profile {
         let profile = load_profile_reconciled(&ResolvedProfileName::from_flag(name))
@@ -113,15 +116,7 @@ fn print_error(err: &WalletError, format: OutputFormat) -> i32 {
 }
 
 fn print_error_table_to(out: &mut dyn std::io::Write, code: &str, message: &str) -> i32 {
-    exit_code_after_output(print_error_table(out, code, message), 1)
-}
-
-fn print_error_table(
-    out: &mut dyn std::io::Write,
-    code: &str,
-    message: &str,
-) -> std::io::Result<()> {
-    write_table_error(out, code, message, " - ")
+    exit_code_after_output(write_table_error(out, code, message), 1)
 }
 
 #[cfg(test)]
@@ -493,7 +488,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
-            "Error: test.code - raw[31mmessage\n"
+            "Error: test.code — raw[31mmessage\n"
         );
     }
 
@@ -553,7 +548,7 @@ mod tests {
         }
 
         assert_eq!(
-            print_error_table(&mut WriteFail, code, message)
+            write_table_error(&mut WriteFail, code, message)
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::BrokenPipe
@@ -562,7 +557,7 @@ mod tests {
 
         let mut flush_fail = FlushFail { written: 0 };
         assert_eq!(
-            print_error_table(&mut flush_fail, code, message)
+            write_table_error(&mut flush_fail, code, message)
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::BrokenPipe

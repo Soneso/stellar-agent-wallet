@@ -133,7 +133,8 @@ use crate::common::profile_access::{
 };
 use crate::common::protected_write::mainnet_write_build_refusal;
 use crate::common::render::{
-    WithPreview, exit_code_after_output, sanitize_for_table, with_preview_detail, write_envelope,
+    TABLE_ERROR_SEPARATOR, WithPreview, exit_code_after_output, sanitize_for_table,
+    with_preview_detail, write_envelope,
 };
 use crate::common::{ResolvedProfileName, resolve_profile_name};
 use clap::{ArgGroup, Args};
@@ -701,7 +702,10 @@ fn render_claim_table(
         Err(envelope) => {
             if let Some(err) = &envelope.error {
                 let safe_msg = sanitize_for_table(&err.message);
-                lines.push(format!("Error: {} — {}", err.code, safe_msg));
+                lines.push(format!(
+                    "Error: {}{TABLE_ERROR_SEPARATOR}{safe_msg}",
+                    err.code
+                ));
             }
         }
     }
@@ -1698,7 +1702,7 @@ pub(crate) mod tests {
     /// gate's owner-key read (`load_policy_engine`), on both gated
     /// stages (`--build-only` here). Both dependencies are injected, so no
     /// OS keychain or on-disk profile is touched and no process-global
-    /// keyring store is registered — hence this test needs no `#[serial]`.
+    /// keyring store is registered, hence this test needs no `#[serial]`.
     /// The injected initialiser returns an error so the run bails at that
     /// step, before `build_unsigned_envelope` (and its RPC calls) ever runs,
     /// proving the initialisation happens ahead of any network build.
@@ -1830,7 +1834,7 @@ pub(crate) mod tests {
     // `--sign-only` run.
 
     /// A synthesized profile must tolerate a platform keyring-init failure
-    /// and return `Ok` — not refuse — matching the zero-config quickstart's
+    /// and return `Ok`, not refuse, matching the zero-config quickstart's
     /// fail-open posture. The tolerance is origin-scoped, not unconditional:
     /// making it fatal for every origin would break `claim --secret-env ...`
     /// with no profile file on any host without a platform keyring (e.g. a
@@ -2030,7 +2034,7 @@ pub(crate) mod tests {
         // `stellar_claim` derives a non-debit Claim leg (never sized by
         // per_tx_cap), so this rule's presence alone proves the
         // `NotApplicable` vs `Deny(UnsizableValueEffect)` split rather than a
-        // cap comparison — the decodable-envelope test asserts Allow, the
+        // cap comparison: the decodable-envelope test asserts Allow, the
         // unclassifiable-envelope tests assert the opaque posture.
         let rule = PolicyRule {
             r#match: RuleMatch {

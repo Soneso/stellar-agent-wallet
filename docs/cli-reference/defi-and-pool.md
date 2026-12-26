@@ -205,7 +205,7 @@ no cap. The result has no `cross_check` field.
 
 List every pool channel with its BIP-44 index, public G-strkey, and live on-chain sequence number (fetched per channel). Read-only. Requires an initialized pool; otherwise it refuses with `error.code` `internal.unexpected_state` and the message `pool.not_initialised:`. A channel whose sequence fetch fails omits the `sequence_number` field for that channel (no value emitted) rather than failing the whole command.
 
-The output includes a note; see the `in_flight` caveat under `pool status` below.
+The output includes a note that the sequence numbers were read from the network.
 
 With `--output table`, the command prints a header and one line per channel, then the pool size and the note. A sequence number that could not be read prints as `-`.
 

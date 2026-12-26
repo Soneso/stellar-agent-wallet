@@ -1,64 +1,55 @@
 //! `stellar-agent friendbot` subcommand.
 //!
 //! Funds a testnet or futurenet account via the Stellar Friendbot HTTP
-//! endpoint. Mainnet is rejected structurally at command-dispatch time
-//! (before any HTTP call is made), returning
-//! `WalletError::Network(NetworkError::FriendbotMainnetForbidden)`.
-//!
-//! Friendbot funding is scoped to testnet / futurenet; it structurally refuses
-//! mainnet.
+//! endpoint, then checks through the RPC endpoint that the account exists.
+//! Mainnet is refused with [`NetworkError::FriendbotMainnetForbidden`] before
+//! any HTTP client exists.
 //!
 //! # Output
 //!
 //! With `--output json` (default): the JSON envelope wrapping a
 //! [`FriendbotResult`].
-//! With `--output table`: a single redacted line:
-//! `"Funded <G…> via <url>; tx_hash <first8>…<last8>"`.
+//! With `--output table`: the line
+//! `Funded <G...> via <url>; tx_hash <first8>...<last8>`, or the shared error
+//! line.
 //!
 //! # Exit codes
 //!
 //! - 0 on success.
 //! - 1 on any [`WalletError`]; the envelope's `error.code` is the diagnostic.
-//!
-//! # Security note: mainnet rejection
-//!
-//! The [`FriendbotNetwork::Mainnet`] variant exists in the type system so that
-//! the structural rejection is an explicit, testable code path rather than
-//! silently unreachable dead code. The rejection fires in [`run`] BEFORE any
-//! `reqwest` client is constructed or any HTTP request is issued.
+//! - 1 when the output cannot be written.
 
 use std::str::FromStr;
 
 use clap::Args;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{NetworkError, WalletError};
-use stellar_agent_core::profile::caip2::{Caip2, TESTNET_PASSPHRASE};
+use stellar_agent_core::error::{NetworkError, ValidationError, WalletError};
+use stellar_agent_core::profile::caip2::{Caip2, FUTURENET_PASSPHRASE, TESTNET_PASSPHRASE};
 use stellar_agent_network::{
     FriendbotResult, default_friendbot_url, fund_with_friendbot,
     fund_with_friendbot_unchecked_development,
 };
 
 use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
-use crate::common::render::print_table_error;
-
-/// Stellar Futurenet network passphrase.
-const FUTURENET_PASSPHRASE: &str = "Test SDF Future Network ; October 2022";
+use crate::common::render::{escape_for_terminal, print_error, print_success};
 
 /// Default RPC URL used to verify Futurenet Friendbot funding landed.
 ///
-/// The verification RPC must observe the SAME network the funding targets: a
-/// testnet RPC can never see a Futurenet account, so a network-mismatched
-/// default would report every successful Futurenet funding as
-/// `network.friendbot_funding_not_confirmed`. The default is therefore
-/// derived from `--network`; an explicit `--rpc-url` always wins.
+/// A testnet endpoint never sees a Futurenet account, so each network has its
+/// own default.
 const FUTURENET_RPC_URL: &str = "https://rpc-futurenet.stellar.org";
+
+/// Default Friendbot URL for Futurenet, the service SDF runs for that network.
+///
+/// It is here because [`default_friendbot_url`] is keyed by [`Caip2`], which
+/// has no Futurenet. The host is in the allow-list of
+/// [`fund_with_friendbot`].
+const FUTURENET_FRIENDBOT_URL: &str = "https://friendbot-futurenet.stellar.org";
 
 /// Network selector for the `friendbot` subcommand.
 ///
-/// `Mainnet` exists in the type system so the structural rejection in [`run`]
-/// is an explicit, testable code path. Passing `--network mainnet` on the
-/// command line is accepted by the parser; rejection fires at the `run`
-/// boundary before any HTTP request is constructed.
+/// The parser accepts `mainnet`, so that the refusal carries its own code
+/// instead of a usage error.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FriendbotNetwork {
@@ -66,9 +57,7 @@ enum FriendbotNetwork {
     Testnet,
     /// Stellar Futurenet (next-protocol preview network).
     Futurenet,
-    /// Stellar mainnet. **Structurally rejected at `run` time**: no HTTP call
-    /// is ever issued for this variant. Kept as a first-class variant so the
-    /// rejection is a concrete code path with test coverage.
+    /// Stellar mainnet, which [`funding_target`] refuses.
     Mainnet,
 }
 
@@ -113,25 +102,25 @@ pub(crate) struct FriendbotArgs {
 
     /// Override the Friendbot endpoint URL.
     ///
-    /// When omitted, resolves to the SDF testnet Friendbot URL at runtime.
-    /// Supply an explicit URL when targeting Futurenet or a private network,
-    /// or when pointing the integration test at a wiremock server.
+    /// When omitted, the default follows `--network`:
+    /// `https://friendbot.stellar.org` for testnet and
+    /// `https://friendbot-futurenet.stellar.org` for futurenet. The URL does
+    /// not change where the funded account is verified; `--rpc-url` does.
     ///
-    /// By default the supplied URL is validated against the allow-list
-    /// (`friendbot.stellar.org`, `friendbot-futurenet.stellar.org`).  Use
-    /// `--friendbot-url-unchecked` to bypass this check for development or
-    /// test use (escape hatch — use with care).
+    /// The URL must be on the allow-list (`friendbot.stellar.org`,
+    /// `friendbot-futurenet.stellar.org`). `--friendbot-url-unchecked`
+    /// bypasses this check for development and test use.
     #[arg(long, value_name = "URL")]
     friendbot_url: Option<String>,
 
     /// Bypass the Friendbot URL allow-list check (escape hatch).
     ///
-    /// When set, `--friendbot-url` is used without host validation.  This
-    /// flag exists for development and integration-test use (e.g. pointing at
-    /// a wiremock server on `http://127.0.0.1:PORT`).
+    /// When set, `--friendbot-url` is used without host validation. This flag
+    /// exists for development and test use, such as a local server on
+    /// `http://127.0.0.1:PORT`.
     ///
-    /// **This flag is intentionally absent from the MCP tool** — the MCP
-    /// `stellar_friendbot` tool validates every URL unconditionally.
+    /// The MCP tool `stellar_friendbot` has no such flag and validates every
+    /// URL.
     #[arg(long, default_value_t = false)]
     friendbot_url_unchecked: bool,
 
@@ -139,7 +128,7 @@ pub(crate) struct FriendbotArgs {
     ///
     /// After a successful Friendbot HTTP response, the command polls this RPC
     /// endpoint until the funded account is queryable before reporting
-    /// success — see [`stellar_agent_network::fund_with_friendbot`].
+    /// success.
     ///
     /// When omitted, the default is derived from `--network` (the SDF testnet
     /// or Futurenet RPC endpoint) so the verification always queries the
@@ -157,6 +146,62 @@ pub(crate) struct FriendbotArgs {
     output: OutputFormat,
 }
 
+/// Where one run asks for funds and where it verifies them.
+#[derive(Debug, PartialEq, Eq)]
+struct FundingTarget<'a> {
+    /// Passphrase of the network selected by `--network`.
+    network_passphrase: &'static str,
+    /// Friendbot endpoint that receives the account.
+    friendbot_url: &'a str,
+    /// RPC endpoint polled for the funded account.
+    rpc_url: &'a str,
+}
+
+/// Resolves the funding target of `args`.
+///
+/// Both endpoints default to those of `--network`, so an account is looked for
+/// on the network that funds it. `--friendbot-url` and `--rpc-url` each
+/// replace their own default.
+///
+/// # Errors
+///
+/// Refuses mainnet with [`NetworkError::FriendbotMainnetForbidden`], before
+/// any HTTP client exists, and a network without a default Friendbot unless
+/// `--friendbot-url` names one.
+fn funding_target(args: &FriendbotArgs) -> Result<FundingTarget<'_>, WalletError> {
+    let (network_passphrase, default_rpc_url, default_friendbot_url) = match args.network {
+        FriendbotNetwork::Testnet => (
+            TESTNET_PASSPHRASE,
+            TESTNET_RPC_URL,
+            default_friendbot_url(Caip2::Testnet),
+        ),
+        FriendbotNetwork::Futurenet => (
+            FUTURENET_PASSPHRASE,
+            FUTURENET_RPC_URL,
+            Some(FUTURENET_FRIENDBOT_URL),
+        ),
+        FriendbotNetwork::Mainnet => {
+            return Err(WalletError::Network(
+                NetworkError::FriendbotMainnetForbidden,
+            ));
+        }
+    };
+    Ok(FundingTarget {
+        network_passphrase,
+        friendbot_url: args
+            .friendbot_url
+            .as_deref()
+            .or(default_friendbot_url)
+            .ok_or_else(|| {
+                WalletError::Validation(ValidationError::ConfigInvalid {
+                    component: "--friendbot-url",
+                    reason: "the network has no default Friendbot; pass --friendbot-url".to_owned(),
+                })
+            })?,
+        rpc_url: args.rpc_url.as_deref().unwrap_or(default_rpc_url),
+    })
+}
+
 /// Runs the `friendbot` subcommand.
 ///
 /// Rejects `--network mainnet` structurally before any HTTP call is made.
@@ -166,37 +211,18 @@ pub(crate) struct FriendbotArgs {
 /// `args.output`.
 ///
 /// Returns an exit code: `0` on success, `1` on any error.
-///
-/// # Panics
-///
-/// Only if UUID generation or `serde_json` serialization panics
-/// (effectively never in practice).
 pub(crate) async fn run(args: &FriendbotArgs) -> i32 {
-    let (network_passphrase, default_rpc_url) = match args.network {
-        FriendbotNetwork::Testnet => (TESTNET_PASSPHRASE, TESTNET_RPC_URL),
-        FriendbotNetwork::Futurenet => (FUTURENET_PASSPHRASE, FUTURENET_RPC_URL),
-        // Structural mainnet rejection, before any reqwest::Client is
-        // constructed or any network request is issued.
-        FriendbotNetwork::Mainnet => {
-            print_error(
-                &WalletError::Network(NetworkError::FriendbotMainnetForbidden),
-                args.output,
-            );
+    let FundingTarget {
+        network_passphrase,
+        friendbot_url,
+        rpc_url,
+    } = match funding_target(args) {
+        Ok(target) => target,
+        Err(err) => {
+            print_error(&Envelope::err(&err), args.output);
             return 1;
         }
     };
-
-    // The testnet default always exists; `default_friendbot_url` returns an
-    // `Option` because other chains have none.
-    let friendbot_url = args.friendbot_url.clone().unwrap_or_else(|| {
-        default_friendbot_url(Caip2::Testnet)
-            .unwrap_or_default()
-            .to_owned()
-    });
-
-    // Explicit --rpc-url wins; otherwise the default follows --network so the
-    // verification always queries the network the funding targeted.
-    let rpc_url = args.rpc_url.as_deref().unwrap_or(default_rpc_url);
 
     let funding = if args.friendbot_url_unchecked {
         // Warn immediately when the allow-list is bypassed. The warning fires
@@ -207,71 +233,34 @@ pub(crate) async fn run(args: &FriendbotArgs) -> i32 {
              proceed only in development/test environments"
         );
         fund_with_friendbot_unchecked_development(
-            &friendbot_url,
+            friendbot_url,
             &args.account,
             network_passphrase,
             rpc_url,
         )
         .await
     } else {
-        fund_with_friendbot(&friendbot_url, &args.account, network_passphrase, rpc_url).await
+        fund_with_friendbot(friendbot_url, &args.account, network_passphrase, rpc_url).await
     };
 
     match funding {
-        Ok(result) => {
-            print_success(result, args.output);
-            0
-        }
+        Ok(result) => print_success(&mut std::io::stdout(), result, args.output, render_table),
         Err(err) => {
-            print_error(&err, args.output);
+            print_error(&Envelope::err(&err), args.output);
             1
         }
     }
 }
 
-/// Writes the funding result to stdout in the requested format.
-///
-/// The table line shows the transaction hash as first-8-last-8.
-fn print_success(result: FriendbotResult, format: OutputFormat) {
-    match format {
-        OutputFormat::Table => {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            {
-                println!(
-                    "Funded {} via {}; tx_hash {}",
-                    result.account_id,
-                    result.friendbot_url_used,
-                    stellar_agent_network::redact_tx_hash(&result.tx_hash)
-                );
-            }
-        }
-        // `OutputFormat` is `#[non_exhaustive]`; every other format is JSON.
-        _ => print_json(&Envelope::ok(result)),
-    }
-}
-
-/// Writes `err` to stdout in the requested format.
-fn print_error(err: &WalletError, format: OutputFormat) {
-    match format {
-        OutputFormat::Table => print_table_error(err.code(), " — ", &err.message()),
-        // `OutputFormat` is `#[non_exhaustive]`; every other format is JSON.
-        _ => print_json(&Envelope::<()>::err(err)),
-    }
-}
-
-/// Writes `envelope` as one line of compact JSON to stdout, or reports a
-/// serialization failure on stderr.
-fn print_json<T: serde::Serialize>(envelope: &Envelope<T>) {
-    match envelope.to_json_compact() {
-        #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-        Ok(json) => println!("{json}"),
-        Err(e) => {
-            #[allow(clippy::print_stderr, reason = "fatal serialization failure")]
-            {
-                eprintln!("stellar-agent: JSON serialisation failed: {e}");
-            }
-        }
-    }
+/// Renders the funding result as one line, with the transaction hash as
+/// first-8-last-8.
+fn render_table(result: &FriendbotResult) -> std::io::Result<String> {
+    Ok(format!(
+        "Funded {} via {}; tx_hash {}",
+        result.account_id,
+        escape_for_terminal(&result.friendbot_url_used),
+        stellar_agent_network::redact_tx_hash(&result.tx_hash)
+    ))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -289,29 +278,17 @@ mod tests {
     use super::*;
     use stellar_agent_test_support::rejected_value::{assert_refusal_text, capture_refusal};
 
-    /// Mainnet structural rejection fires at the `run` boundary.
-    ///
-    /// Asserts that passing `--network mainnet` returns exit code 1 with error
-    /// code `network.friendbot_mainnet_forbidden` before any HTTP request.
-    /// No wiremock server is started; if any HTTP call were made against the
-    /// default Friendbot URL, the test would either fail (network unavailable
-    /// in CI) or produce a side effect on a live endpoint.
+    /// `--network mainnet` refuses with `network.friendbot_mainnet_forbidden`.
+    /// A request to either URL below would be refused by the closed port and
+    /// report `network.rpc_unreachable`.
     #[tokio::test]
     async fn mainnet_rejected_at_run_boundary_no_http_issued() {
         let args = FriendbotArgs {
             account: "GABC1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890ABCDEFGH".to_owned(),
             network: FriendbotNetwork::Mainnet,
-            // Intentionally use a localhost URL that would cause a
-            // connection-refused error IF any HTTP call were made — the test
-            // asserts exit code 1 from the mainnet check, not from a network
-            // error, so these are distinguishable in principle. The mainnet
-            // rejection must fire before the URL is even evaluated.
             friendbot_url: Some("http://127.0.0.1:1".to_owned()),
-            // Use unchecked so the URL allow-list doesn't fire before the
-            // mainnet check (ordering: mainnet check fires first, but the
-            // URL validation would also reject http://127.0.0.1:1).
+            // The allow-list would refuse the URL without this flag.
             friendbot_url_unchecked: true,
-            // Non-routable: the mainnet check must fire before this is ever used.
             rpc_url: Some("http://127.0.0.1:1".to_owned()),
             output: OutputFormat::Json,
         };
@@ -319,6 +296,12 @@ mod tests {
         let exit_code = run(&args).await;
 
         assert_eq!(exit_code, 1, "mainnet must return exit code 1");
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(
+            rendered[0]["error"]["code"],
+            "network.friendbot_mainnet_forbidden"
+        );
     }
 
     /// URL allow-list validation: a non-allow-listed URL exits 1 with zero
@@ -388,6 +371,70 @@ mod tests {
         );
         mock.verify().await;
         assert_eq!(mock.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// The network selects both default endpoints, and each flag replaces its
+    /// own default alone.
+    #[test]
+    fn the_network_selects_both_endpoints_and_each_flag_replaces_its_own() {
+        use clap::Parser as _;
+        const FUTURENET: &str = "Test SDF Future Network ; October 2022";
+        const FRIENDBOT: &str = "https://friendbot.example";
+        const RPC: &str = "https://rpc.example";
+        let futurenet = ["--network", "futurenet"].as_slice();
+        let futurenet_friendbot = "https://friendbot-futurenet.stellar.org";
+        let futurenet_rpc = "https://rpc-futurenet.stellar.org";
+        for (network, flags, passphrase, friendbot_url, rpc_url) in [
+            (
+                futurenet,
+                [].as_slice(),
+                FUTURENET,
+                futurenet_friendbot,
+                futurenet_rpc,
+            ),
+            (
+                futurenet,
+                &["--friendbot-url", FRIENDBOT],
+                FUTURENET,
+                FRIENDBOT,
+                futurenet_rpc,
+            ),
+            (
+                futurenet,
+                &["--rpc-url", RPC],
+                FUTURENET,
+                futurenet_friendbot,
+                RPC,
+            ),
+            (
+                &[],
+                &[],
+                "Test SDF Network ; September 2015",
+                "https://friendbot.stellar.org",
+                "https://soroban-testnet.stellar.org",
+            ),
+        ] {
+            let argv = [
+                &["stellar-agent", "friendbot", "--account", "G"],
+                network,
+                flags,
+            ]
+            .concat();
+            let crate::Commands::Friendbot(args) =
+                crate::Cli::try_parse_from(&argv).unwrap().command
+            else {
+                unreachable!("friendbot arguments")
+            };
+            assert_eq!(
+                funding_target(&args).unwrap(),
+                FundingTarget {
+                    network_passphrase: passphrase,
+                    friendbot_url,
+                    rpc_url
+                },
+                "{argv:?}"
+            );
+        }
     }
 
     /// FriendbotNetwork FromStr round-trips for every variant.

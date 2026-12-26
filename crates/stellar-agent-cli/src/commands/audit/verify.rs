@@ -50,11 +50,16 @@
 //!
 //! With `--output json` (the default): a JSON envelope wrapping
 //! `AuditVerifyResult`.
+//! With `--output table`: one `name: value` line per field of
+//! `AuditVerifyResult`, or the shared error line. A nested field prints as
+//! `anchor.status`, a list element as `per_file.0.path`, and null or an empty
+//! list as `-`.
 //!
 //! # Exit codes
 //!
 //! - 0 on success (chain intact).
-//! - 1 on any integrity violation or I/O error.
+//! - 1 on any integrity violation or I/O error, and when the output cannot be
+//!   written.
 
 use std::path::PathBuf;
 
@@ -84,6 +89,8 @@ use stellar_agent_network::keyring::{
 };
 use zeroize::Zeroizing;
 
+use crate::common::render::{print_error, print_success, render_field_lines};
+
 #[cfg(unix)]
 use stellar_agent_core::audit_log::outbox::effective_parent;
 
@@ -106,7 +113,8 @@ pub(super) struct VerifyArgs {
     #[arg(long, value_name = "NAME")]
     pub(super) profile: Option<String>,
 
-    /// Output format: `json` (the default).
+    /// Output format: `json` (default) or `table`, one `name: value` line per
+    /// field.
     #[arg(
         long,
         default_value_t = OutputFormat::DEFAULT,
@@ -115,15 +123,14 @@ pub(super) struct VerifyArgs {
     output: OutputFormat,
 }
 
-/// The JSON payload returned by `audit verify` on success.
-///
-/// Serialised inside a standard [`Envelope`] envelope.
+/// The payload of `audit verify` on success: `data` of the JSON envelope, and
+/// the fields of the table.
 ///
 /// # HMAC verification status
 ///
-/// `hmac_verified` reflects the verifier result.  This CLI currently supplies
-/// an HMAC key only when `--profile <name>` is supplied.  Without `--profile`,
-/// the field is `false` and the hash chain is still fully verified.
+/// `hmac_verified` reflects the verifier result.  The command has an HMAC key
+/// only with `--profile <name>`.  Without it, the field is `false` and the hash
+/// chain is still fully verified.
 ///
 /// # Tip anchor
 ///
@@ -226,9 +233,10 @@ impl AuditAnchorStatus {
 
 /// Runs the `audit verify` subcommand.
 ///
-/// Verifies the hash chain of the audit log at `args.log_path`.  On success
-/// emits a JSON envelope with [`AuditVerifyResult`] and exits 0.  On failure
-/// emits an error envelope and exits 1.
+/// Verifies the hash chain of the audit log at `args.log_path`. On success it
+/// prints the [`AuditVerifyResult`] in the selected format and returns 0. On
+/// failure it prints the error and returns 1. Output that cannot be written
+/// also gives exit code 1.
 ///
 /// # Panics
 ///
@@ -237,29 +245,29 @@ pub(super) async fn run(args: &VerifyArgs) -> i32 {
     // On Unix, verify that the supplied path's parent directory is owned by
     // the invoking user.  A directory owned by another user could be used to
     // substitute log files or sidecars.
-    // On Windows the ownership check is skipped: NTFS ACLs provide equivalent
-    // protection.
+    // Windows has no owner UID to compare, so the check does not run there.
     #[cfg(unix)]
     if let Err(e) = check_parent_owner(&args.log_path) {
         let wallet_err = stellar_agent_core::WalletError::Internal(
             stellar_agent_core::error::InternalError::InvariantViolated { detail: e },
         );
-        let envelope = Envelope::<()>::err(&wallet_err);
-        emit_envelope(&envelope);
+        print_error(&Envelope::err(&wallet_err), args.output);
         return 1;
     }
 
     match verify_to_result(args) {
-        Ok(result) => {
-            emit_envelope(&Envelope::ok(result));
-            0
-        }
+        Ok(result) => print_success(
+            &mut std::io::stdout(),
+            result,
+            args.output,
+            render_field_lines,
+        ),
         Err(VerifyFailure::Wallet(e)) => {
-            emit_envelope(&Envelope::<()>::err(&e));
+            print_error(&Envelope::err(&e), args.output);
             1
         }
         Err(VerifyFailure::Raw { code, message }) => {
-            emit_envelope(&Envelope::<()>::err_raw(code, message));
+            print_error(&Envelope::err_raw(code, message), args.output);
             1
         }
     }
@@ -608,9 +616,6 @@ fn load_audit_hmac_key(
 /// a different UID: such a directory could be used to substitute log files or
 /// sidecars.
 ///
-/// On Windows this function is not compiled (NTFS ACLs are used instead; see
-/// the `#[cfg(unix)]` call site in [`run`]).
-///
 /// # Errors
 ///
 /// Returns a human-readable error string when:
@@ -670,20 +675,6 @@ fn verify_failure(err: &VerifyError) -> VerifyFailure {
             code: err.wire_code(),
             message: err.to_string(),
         },
-    }
-}
-
-/// Writes the envelope to stdout as compact JSON, whatever `--output` says.
-fn emit_envelope<T: Serialize>(envelope: &Envelope<T>) {
-    #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-    match envelope.to_json_compact() {
-        Ok(json) => println!("{json}"),
-        Err(e) => {
-            #[allow(clippy::print_stderr, reason = "fatal serialisation failure")]
-            {
-                eprintln!("stellar-agent: JSON serialisation failed: {e}");
-            }
-        }
     }
 }
 

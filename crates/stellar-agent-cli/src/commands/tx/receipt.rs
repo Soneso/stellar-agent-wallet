@@ -229,10 +229,17 @@
 //! exit. A replaced-file refusal during acquisition marks it for eviction.
 //! A later acquisition drops it once callers release it.
 //!
+//! # Output
+//!
+//! With `--output json` (the default): a JSON envelope wrapping `ClearData`.
+//! With `--output table`: one `name: value` line per field of `ClearData`, or
+//! the shared error line.
+//!
 //! # Exit codes
 //!
 //! - 0 on success.
-//! - 1 without `--acknowledge`, on every refusal above, and on any failure.
+//! - 1 without `--acknowledge`, on every refusal above, and on any failure,
+//!   also when a completed clear cannot be printed.
 //!
 //! # Where each refusal comes from
 //!
@@ -257,6 +264,7 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 use stellar_agent_core::audit_log::AuditEntry;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
+use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_core::profile::receipt::{
     ReceiptStatus, ReceiptStore, ReleaseEvidence, SubmissionReceipt,
 };
@@ -266,9 +274,10 @@ use stellar_agent_network::policy_state::{
     PersistedWindowStore, ReconcileReport, ReportedAnswer, SubmissionHold, TransitionEvidence,
 };
 
+use crate::commands::submission_record::RECONCILE_VERB;
 use crate::common::profile_access::load_profile_or_synthesize_testnet;
-use crate::common::render::render_json;
-use crate::common::resolve_profile_name;
+use crate::common::render::{print_error, print_success, render_field_lines};
+use crate::common::{ResolvedProfileName, resolve_profile_name};
 
 /// Arguments for the `tx receipt` subcommand group.
 #[derive(Debug, Args)]
@@ -320,8 +329,9 @@ pub(crate) struct ClearArgs {
     #[arg(long)]
     pub(crate) acknowledge_unbounded: bool,
 
-    /// Output format.
-    #[arg(long, value_parser = OutputFormat::parse, default_value = "json")]
+    /// Output format: `json` (default) or `table`, one `name: value` line per
+    /// field.
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
     pub(crate) output: OutputFormat,
 }
 
@@ -334,7 +344,7 @@ impl ReceiptArgs {
     }
 }
 
-/// Success payload for the `tx receipt clear` envelope.
+/// Success payload of `tx receipt clear`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 struct ClearData {
@@ -403,10 +413,13 @@ pub(crate) async fn run(args: &ReceiptArgs) -> i32 {
 
 async fn run_clear(args: &ClearArgs) -> i32 {
     if !stellar_agent_network::submission_flow::is_tx_hash(&args.envelope_hash) {
-        render_json(&Envelope::<()>::err_raw(
-            "validation.address_invalid",
-            "ENVELOPE_HASH must be 64 lowercase hex characters",
-        ));
+        print_error(
+            &Envelope::err_raw(
+                "validation.address_invalid",
+                "ENVELOPE_HASH must be 64 lowercase hex characters",
+            ),
+            args.output,
+        );
         return 1;
     }
 
@@ -417,32 +430,35 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved) {
         Ok(p) => p,
         Err(e) => {
-            render_json(&Envelope::<()>::err_raw(e.code(), e.message()));
+            print_error(&Envelope::err_raw(e.code(), e.message()), args.output);
             return 1;
         }
     };
 
     if let Err(e) = stellar_agent_network::keyring::init_platform_keyring_store() {
-        render_json(&Envelope::<()>::err(&e));
+        print_error(&Envelope::err(&e), args.output);
         return 1;
     }
 
     let window = PersistedWindowStore::for_profile(&resolved.name);
     let scope = stellar_agent_network::policy_state::ChainScope::for_chain(profile.chain_id);
     if let Err(error) = window.require_chain_scope(&profile, &scope) {
-        render_json(&Envelope::<()>::err_raw(
-            error.submission_code(),
-            error.to_string(),
-        ));
+        print_error(
+            &Envelope::err_raw(error.submission_code(), error.to_string()),
+            args.output,
+        );
         return 1;
     }
     let receipts = match ReceiptStore::open(&resolved.name) {
         Ok(store) => store,
         Err(e) => {
-            render_json(&Envelope::<()>::err_raw(
-                "submission.record_unavailable",
-                format!("the submission receipt store could not be opened: {e}"),
-            ));
+            print_error(
+                &Envelope::err_raw(
+                    "submission.record_unavailable",
+                    format!("the submission receipt store could not be opened: {e}"),
+                ),
+                args.output,
+            );
             return 1;
         }
     };
@@ -450,14 +466,17 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     let existing = match receipts.get(&args.envelope_hash) {
         Ok(record) => record,
         Err(e) => {
-            render_json(&Envelope::<()>::err_raw(
-                "submission.record_unavailable",
-                format!("the submission receipt store could not be read: {e}"),
-            ));
+            print_error(
+                &Envelope::err_raw(
+                    "submission.record_unavailable",
+                    format!("the submission receipt store could not be read: {e}"),
+                ),
+                args.output,
+            );
             return 1;
         }
     };
-    let held = match open_reservation(&window, &profile, &args.envelope_hash) {
+    let held = match open_reservation(&window, &profile, &args.envelope_hash, args.output) {
         Ok(held) => held,
         Err(code) => return code,
     };
@@ -466,10 +485,13 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         (Some(record), None) => ClearTarget::ReceiptOnly(record),
         (None, Some(reservation)) => ClearTarget::HoldOnly(reservation),
         (None, None) => {
-            render_json(&Envelope::<()>::err_raw(
-                "submission.record_unavailable",
-                "no receipt or authenticated reservation exists for this envelope hash",
-            ));
+            print_error(
+                &Envelope::err_raw(
+                    "submission.record_unavailable",
+                    "no receipt or authenticated reservation exists for this envelope hash",
+                ),
+                args.output,
+            );
             return 1;
         }
     };
@@ -480,10 +502,10 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         window
             .recorded_transaction(&profile, &args.envelope_hash)
             .map_err(|error| {
-                render_json(&Envelope::<()>::err_raw(
-                    error.submission_code(),
-                    error.to_string(),
-                ));
+                print_error(
+                    &Envelope::err_raw(error.submission_code(), error.to_string()),
+                    args.output,
+                );
                 1
             })
     };
@@ -502,10 +524,13 @@ async fn run_clear(args: &ClearArgs) -> i32 {
                     || reservation.sequence <= 0
                     || reservation.submission_ledger == 0)
             {
-                render_json(&Envelope::<()>::err_raw(
-                    "submission.record_unavailable",
-                    "the reservation has no complete submission identity",
-                ));
+                print_error(
+                    &Envelope::err_raw(
+                        "submission.record_unavailable",
+                        "the reservation has no complete submission identity",
+                    ),
+                    args.output,
+                );
                 return 1;
             }
             (reservation.tx_hash.clone(), Some(reservation.max_time))
@@ -515,7 +540,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     if let Some(record) = target.receipt()
         && let Err(refusal) = check_receipt_transaction(record, &tx_hash)
     {
-        render_json(&refusal);
+        print_error(&refusal, args.output);
         return 1;
     }
 
@@ -528,7 +553,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     let op_clear = match pending_operation_clear(&window, &profile, &tx_hash, &args.envelope_hash) {
         Ok(clear) => clear,
         Err(envelope) => {
-            render_json(&envelope);
+            print_error(&envelope, args.output);
             return 1;
         }
     };
@@ -552,7 +577,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             if selection.ambiguous {
                 return resolve_ambiguous_exposure(
                     args,
-                    &resolved.name,
+                    &resolved,
                     &profile,
                     origin,
                     &window,
@@ -565,10 +590,13 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             selection.requirements
         }
         Err(error) => {
-            render_json(&Envelope::<()>::err_raw(
-                error.submission_code(),
-                format!("the spending-window file could not be read: {error}"),
-            ));
+            print_error(
+                &Envelope::err_raw(
+                    error.submission_code(),
+                    format!("the spending-window file could not be read: {error}"),
+                ),
+                args.output,
+            );
             return 1;
         }
     };
@@ -595,7 +623,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             Err(refusal) => Some(refusal),
         };
         if let Some(refusal) = refusal {
-            render_json(&refusal);
+            print_error(&refusal, args.output);
             return 1;
         }
     }
@@ -605,8 +633,8 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         && matches!(record.status, ReceiptStatus::ClearedByOperator)
         && let Some(clear) = op_clear
     {
-        if let Err(envelope) = check_operation_clear(op_context(clear)) {
-            render_json(&envelope);
+        if let Err(envelope) = check_operation_clear(&resolved, op_context(clear)) {
+            print_error(&envelope, args.output);
             return 1;
         }
         let writer = match stellar_agent_network::audit_acquisition::for_origin(
@@ -616,7 +644,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         ) {
             Ok(w) => w,
             Err(e) => {
-                render_json(&Envelope::<()>::err(&e));
+                print_error(&Envelope::err(&e), args.output);
                 return 1;
             }
         };
@@ -653,9 +681,9 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         )
     {
         if let Some(clear) = op_clear
-            && let Err(envelope) = check_operation_clear(op_context(clear))
+            && let Err(envelope) = check_operation_clear(&resolved, op_context(clear))
         {
-            render_json(&envelope);
+            print_error(&envelope, args.output);
             return 1;
         }
         let writer = match stellar_agent_network::audit_acquisition::for_origin(
@@ -665,13 +693,13 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         ) {
             Ok(w) => w,
             Err(e) => {
-                render_json(&Envelope::<()>::err(&e));
+                print_error(&Envelope::err(&e), args.output);
                 return 1;
             }
         };
         if let Some(code) = finish_recorded_unbounded_clear(
             args,
-            &resolved.name,
+            &resolved,
             writer.as_ref(),
             &receipts,
             record,
@@ -706,7 +734,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
                 ),
             )
         };
-        render_json(&envelope);
+        print_error(&envelope, args.output);
         return 1;
     }
 
@@ -722,7 +750,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     let oracle_deadline = match checked_deadline(profile.submit_timeout()) {
         Ok(deadline) => deadline,
         Err(refusal) => {
-            render_json(&refusal);
+            print_error(&refusal, args.output);
             return 1;
         }
     };
@@ -730,7 +758,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     let client = match context.primary_client() {
         Ok(c) => c,
         Err(e) => {
-            render_json(&Envelope::<()>::err(&e));
+            print_error(&Envelope::err(&e), args.output);
             return 1;
         }
     };
@@ -741,7 +769,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         match context.oracle_client(&profile) {
             Ok(oracle) => oracle,
             Err(e) => {
-                render_json(&Envelope::<()>::err(&e));
+                print_error(&Envelope::err(&e), args.output);
                 return 1;
             }
         }
@@ -751,13 +779,16 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     let chain = match client.get_transaction_status(&tx_hash).await {
         Ok(s) => s,
         Err(e) => {
-            render_json(&Envelope::<()>::err_raw(
-                "submission.not_clearable",
-                format!(
-                    "the endpoint could not say what became of this transaction, so the \
+            print_error(
+                &Envelope::err_raw(
+                    "submission.not_clearable",
+                    format!(
+                        "the endpoint could not say what became of this transaction, so the \
                      submission cannot be cleared: {e}"
+                    ),
                 ),
-            ));
+                args.output,
+            );
             return 1;
         }
     };
@@ -773,11 +804,15 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         OracleVeto::SuccessAndFailure
     };
     if veto.refuses(&chain.status) {
-        render_json(&settled_by_reconciliation(
-            "the endpoint",
-            &chain.status.to_lowercase(),
-            &tx_hash,
-        ));
+        print_error(
+            &settled_by_reconciliation(
+                "the endpoint",
+                &chain.status.to_lowercase(),
+                &resolved,
+                &tx_hash,
+            ),
+            args.output,
+        );
         return 1;
     }
 
@@ -786,10 +821,19 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     // request for a protected exposure.
     let checked_oracle = match &oracle {
         Some(oracle) => {
-            match oracle_precheck(oracle, requirements, &tx_hash, oracle_deadline, veto).await {
+            match oracle_precheck(
+                oracle,
+                requirements,
+                &resolved,
+                &tx_hash,
+                oracle_deadline,
+                veto,
+            )
+            .await
+            {
                 Ok(checked) => Some(checked),
                 Err(refusal) => {
-                    render_json(&refusal);
+                    print_error(&refusal, args.output);
                     return 1;
                 }
             }
@@ -804,10 +848,13 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         let floor = match client.get_health().await {
             Ok(health) => health.oldest_ledger,
             Err(e) => {
-                render_json(&Envelope::<()>::err_raw(
-                    "submission.not_clearable",
-                    format!("the retention floor could not be checked: {e}"),
-                ));
+                print_error(
+                    &Envelope::err_raw(
+                        "submission.not_clearable",
+                        format!("the retention floor could not be checked: {e}"),
+                    ),
+                    args.output,
+                );
                 return 1;
             }
         };
@@ -818,10 +865,13 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         if chain.status != "NOT_FOUND"
             || !submission_ledger.is_some_and(|ledger| ledger > 0 && ledger < floor)
         {
-            render_json(&Envelope::<()>::err_raw(
-                "submission.not_clearable",
-                "orphan recovery requires NOT_FOUND and a submission ledger below retention",
-            ));
+            print_error(
+                &Envelope::err_raw(
+                    "submission.not_clearable",
+                    "orphan recovery requires NOT_FOUND and a submission ledger below retention",
+                ),
+                args.output,
+            );
             return 1;
         }
     }
@@ -829,10 +879,10 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     let now_ms = match stellar_agent_core::timefmt::now_unix_ms() {
         Ok(v) => v,
         Err(e) => {
-            render_json(&Envelope::<()>::err_raw(
-                "wallet.clock_error",
-                e.to_string(),
-            ));
+            print_error(
+                &Envelope::err_raw("wallet.clock_error", e.to_string()),
+                args.output,
+            );
             return 1;
         }
     };
@@ -841,29 +891,36 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         let releases = match window.operator_clear_releases(&profile, &args.envelope_hash) {
             Ok(releases) => releases,
             Err(error) => {
-                render_json(&Envelope::<()>::err_raw(
-                    error.submission_code(),
-                    format!("the spending-window file could not be read: {error}"),
-                ));
+                print_error(
+                    &Envelope::err_raw(
+                        error.submission_code(),
+                        format!("the spending-window file could not be read: {error}"),
+                    ),
+                    args.output,
+                );
                 return 1;
             }
         };
-        render_json(&acknowledgement_required(
-            existing.as_ref(),
-            held.as_ref(),
-            &tx_hash,
-            now_ms,
-            protected,
-            recorded_max_time,
-            releases,
-        ));
+        print_error(
+            &acknowledgement_required(
+                existing.as_ref(),
+                held.as_ref(),
+                &resolved,
+                &tx_hash,
+                now_ms,
+                protected,
+                recorded_max_time,
+                releases,
+            ),
+            args.output,
+        );
         return 1;
     }
 
     if let Some(clear) = op_clear
-        && let Err(envelope) = check_operation_clear(op_context(clear))
+        && let Err(envelope) = check_operation_clear(&resolved, op_context(clear))
     {
-        render_json(&envelope);
+        print_error(&envelope, args.output);
         return 1;
     }
 
@@ -879,7 +936,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     ) {
         Ok(w) => w,
         Err(e) => {
-            render_json(&Envelope::<()>::err(&e));
+            print_error(&Envelope::err(&e), args.output);
             return 1;
         }
     };
@@ -888,7 +945,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         && let Some(record) = &existing
         && let Some(code) = finish_recorded_unbounded_clear(
             args,
-            &resolved.name,
+            &resolved,
             audit_writer.as_ref(),
             &receipts,
             record,
@@ -915,23 +972,30 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         ) {
             Ok(record) if clearable(&record.status, Some(held)) => {}
             Ok(_) => {
-                render_json(&Envelope::<()>::err_raw(
-                    "submission.not_clearable",
-                    "the receipt acquired a settled outcome during recovery",
-                ));
+                print_error(
+                    &Envelope::err_raw(
+                        "submission.not_clearable",
+                        "the receipt acquired a settled outcome during recovery",
+                    ),
+                    args.output,
+                );
                 return 1;
             }
             Err(e) => {
-                render_json(&Envelope::<()>::err_raw(
-                    "submission.record_unavailable",
-                    format!("the recovered receipt could not be written: {e}"),
-                ));
+                print_error(
+                    &Envelope::err_raw(
+                        "submission.record_unavailable",
+                        format!("the recovered receipt could not be written: {e}"),
+                    ),
+                    args.output,
+                );
                 return 1;
             }
         }
     }
 
-    // Reconcile with the legacy pass `tx status` runs, applying accounting expiry before considering any chain request.
+    // Reconcile with the legacy pass `tx status` runs, which applies accounting
+    // expiry before it considers any chain request.
     // For a mainnet exposure and a testnet one the exposure classification
     // keeps, the pass sends no chain request and keeps unexpired reservations
     // pending.
@@ -949,31 +1013,40 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     {
         Ok(report) => report,
         Err(e) => {
-            render_json(&Envelope::<()>::err_raw(
-                e.submission_code(),
-                format!("the submission could not be reconciled: {e}"),
-            ));
+            print_error(
+                &Envelope::err_raw(
+                    e.submission_code(),
+                    format!("the submission could not be reconciled: {e}"),
+                ),
+                args.output,
+            );
             return 1;
         }
     };
     let receipt = match receipts.get(&args.envelope_hash) {
         Ok(Some(record)) => record,
         Ok(None) => {
-            render_json(&Envelope::<()>::err_raw(
-                "submission.record_unavailable",
-                "the submission receipt is missing after reconciliation",
-            ));
+            print_error(
+                &Envelope::err_raw(
+                    "submission.record_unavailable",
+                    "the submission receipt is missing after reconciliation",
+                ),
+                args.output,
+            );
             return 1;
         }
         Err(e) => {
-            render_json(&Envelope::<()>::err_raw(
-                "submission.record_unavailable",
-                format!("the submission receipt store could not be read: {e}"),
-            ));
+            print_error(
+                &Envelope::err_raw(
+                    "submission.record_unavailable",
+                    format!("the submission receipt store could not be read: {e}"),
+                ),
+                args.output,
+            );
             return 1;
         }
     };
-    let held_now = match open_reservation(&window, &profile, &args.envelope_hash) {
+    let held_now = match open_reservation(&window, &profile, &args.envelope_hash, args.output) {
         Ok(held) => held,
         Err(code) => return code,
     };
@@ -982,14 +1055,18 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     if recorded_max_time.is_none() {
         match recorded_transaction() {
             Ok(Some(tx)) => {
-                render_json(&Envelope::<()>::err_raw(
-                    "submission.still_pending",
-                    format!(
-                        "transaction {} was recorded while the clear ran. Run \
-                         'stellar-agent tx status' before clearing it again",
-                        stellar_agent_network::redact_tx_hash(&tx.tx_hash),
+                print_error(
+                    &Envelope::err_raw(
+                        "submission.still_pending",
+                        format!(
+                            "transaction {} was recorded while the clear ran. Run \
+                         `{}` before clearing it again",
+                            stellar_agent_network::redact_tx_hash(&tx.tx_hash),
+                            status_command(&resolved, &tx.tx_hash),
+                        ),
                     ),
-                ));
+                    args.output,
+                );
                 return 1;
             }
             Ok(None) => {}
@@ -999,7 +1076,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     // The receipt can change while the endpoints answer. Bind this read
     // to the transaction selected before the first request.
     if let Err(refusal) = check_receipt_transaction(&receipt, &tx_hash) {
-        render_json(&refusal);
+        print_error(&refusal, args.output);
         return 1;
     }
     // The accounting decision comes from the verified window state, never
@@ -1007,15 +1084,19 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     let verified_decision = match window.accounting_expiry_for(&profile, &args.envelope_hash) {
         Ok(decision) => decision,
         Err(error) => {
-            render_json(&Envelope::<()>::err_raw(
-                error.submission_code(),
-                format!("the spending-window file could not be read: {error}"),
-            ));
+            print_error(
+                &Envelope::err_raw(
+                    error.submission_code(),
+                    format!("the spending-window file could not be read: {error}"),
+                ),
+                args.output,
+            );
             return 1;
         }
     };
 
     let (evidence, exposure) = match clear_decision(
+        &resolved,
         &receipt,
         &report,
         held_now.as_ref(),
@@ -1030,7 +1111,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             unbounded_exposure,
         } => (evidence, unbounded_exposure),
         ClearDecision::Refuse(envelope) => {
-            render_json(&envelope);
+            print_error(&envelope, args.output);
             return 1;
         }
     };
@@ -1085,10 +1166,10 @@ fn commit_operator_clear(
         ) {
             Ok(decision) => Some(decision),
             Err(error) => {
-                render_json(&Envelope::<()>::err_raw(
-                    error.submission_code(),
-                    error.to_string(),
-                ));
+                print_error(
+                    &Envelope::err_raw(error.submission_code(), error.to_string()),
+                    args.output,
+                );
                 return 1;
             }
         }
@@ -1127,18 +1208,22 @@ fn commit_operator_clear(
     ) {
         Ok(data) => data,
         Err(envelope) => {
-            render_json(&envelope);
+            print_error(&envelope, args.output);
             return 1;
         }
     };
     if let Some(ctx) = op_clear
         && let Err(envelope) = apply_operation_clear(profile_name, audit_writer, ctx)
     {
-        render_json(&envelope);
+        print_error(&envelope, args.output);
         return 1;
     }
-    render_json(&Envelope::ok(data));
-    0
+    print_success(
+        &mut std::io::stdout(),
+        data,
+        args.output,
+        render_field_lines,
+    )
 }
 
 /// Records the clear, applies its checked accounting transition, and marks
@@ -1275,7 +1360,7 @@ fn record_and_mark_clear_with(
 /// completes cancellation after it; transition failures remain retryable.
 fn finish_recorded_unbounded_clear(
     args: &ClearArgs,
-    profile_name: &str,
+    resolved: &ResolvedProfileName,
     audit_writer: Option<
         &std::sync::Arc<std::sync::Mutex<stellar_agent_core::audit_log::AuditWriter>>,
     >,
@@ -1285,33 +1370,36 @@ fn finish_recorded_unbounded_clear(
     op_clear: Option<OperationClearContext<'_>>,
 ) -> Option<i32> {
     let writer = audit_writer?;
-    let released = match unbounded_clear_recorded(profile_name, writer, &args.envelope_hash) {
+    let released = match unbounded_clear_recorded(&resolved.name, writer, &args.envelope_hash) {
         Ok(Some(released)) => released,
         Ok(None) => return None,
         Err(envelope) => {
-            render_json(&envelope);
+            print_error(&envelope, args.output);
             return Some(1);
         }
     };
     if !args.acknowledge_unbounded {
-        render_json(&Envelope::<()>::err_raw(
-            "submission.unbounded_exposure",
-            format!(
-                "the clear of untimed transaction {} is recorded and applied to its window \
+        print_error(
+            &Envelope::err_raw(
+                "submission.unbounded_exposure",
+                format!(
+                    "the clear of untimed transaction {} is recorded and applied to its window \
                  entries; pass --acknowledge --acknowledge-unbounded to finish marking its receipt",
-                stellar_agent_network::redact_tx_hash(&record.tx_hash),
+                    stellar_agent_network::redact_tx_hash(&record.tx_hash),
+                ),
             ),
-        ));
+            args.output,
+        );
         return Some(1);
     }
     if let Some(ctx) = op_clear
-        && let Err(envelope) = check_operation_clear(ctx)
+        && let Err(envelope) = check_operation_clear(resolved, ctx)
     {
-        render_json(&envelope);
+        print_error(&envelope, args.output);
         return Some(1);
     }
     let data = match record_and_mark_clear_with(
-        profile_name,
+        &resolved.name,
         Some(writer),
         receipts,
         record,
@@ -1324,27 +1412,36 @@ fn finish_recorded_unbounded_clear(
     ) {
         Ok(data) => data,
         Err(envelope) => {
-            render_json(&envelope);
+            print_error(&envelope, args.output);
             return Some(1);
         }
     };
     if let Some(ctx) = op_clear
-        && let Err(envelope) = apply_operation_clear(profile_name, Some(writer), ctx)
+        && let Err(envelope) = apply_operation_clear(&resolved.name, Some(writer), ctx)
     {
-        render_json(&envelope);
+        print_error(&envelope, args.output);
         return Some(1);
     }
-    render_json(&Envelope::ok(data));
-    Some(0)
+    Some(print_success(
+        &mut std::io::stdout(),
+        data,
+        args.output,
+        render_field_lines,
+    ))
 }
 
-fn ambiguous_origin_refusal() -> i32 {
-    render_json(&Envelope::<()>::err_raw(
-        "submission.not_clearable",
-        "no retained operation links this submission, and its profile or spending window shows \
+/// Prints the refusal of a clear whose exposure opened under unknown
+/// protection, and returns exit code 1.
+fn ambiguous_origin_refusal(output: OutputFormat) -> i32 {
+    print_error(
+        &Envelope::err_raw(
+            "submission.not_clearable",
+            "no retained operation links this submission, and its profile or spending window shows \
          protection, so the protection it opened under is unknown and it is not cleared by an \
          operator",
-    ));
+        ),
+        output,
+    );
     1
 }
 
@@ -1365,7 +1462,7 @@ fn ambiguous_origin_refusal() -> i32 {
 )]
 fn resolve_ambiguous_exposure(
     args: &ClearArgs,
-    profile_name: &str,
+    resolved: &ResolvedProfileName,
     profile: &stellar_agent_core::profile::schema::Profile,
     origin: stellar_agent_core::profile::loader::ProfileOrigin,
     window: &PersistedWindowStore,
@@ -1375,33 +1472,26 @@ fn resolve_ambiguous_exposure(
     op_clear: Option<OperationClearContext<'_>>,
 ) -> i32 {
     if !args.acknowledge || !profile.audit_log_path.exists() {
-        return ambiguous_origin_refusal();
+        return ambiguous_origin_refusal(args.output);
     }
     if let Some(ctx) = op_clear
-        && let Err(envelope) = check_operation_clear(ctx)
+        && let Err(envelope) = check_operation_clear(resolved, ctx)
     {
-        render_json(&envelope);
+        print_error(&envelope, args.output);
         return 1;
     }
     let writer =
-        match stellar_agent_network::audit_acquisition::for_origin(profile, profile_name, origin) {
+        match stellar_agent_network::audit_acquisition::for_origin(profile, &resolved.name, origin)
+        {
             Ok(Some(writer)) => writer,
-            Ok(None) => return ambiguous_origin_refusal(),
+            Ok(None) => return ambiguous_origin_refusal(args.output),
             Err(e) => {
-                render_json(&Envelope::<()>::err(&e));
+                print_error(&Envelope::err(&e), args.output);
                 return 1;
             }
         };
     resolve_ambiguous_with_writer(
-        args,
-        profile_name,
-        profile,
-        &writer,
-        window,
-        receipts,
-        existing,
-        held,
-        op_clear,
+        args, resolved, profile, &writer, window, receipts, existing, held, op_clear,
     )
 }
 
@@ -1413,7 +1503,7 @@ fn resolve_ambiguous_exposure(
 )]
 fn resolve_ambiguous_with_writer(
     args: &ClearArgs,
-    profile_name: &str,
+    resolved: &ResolvedProfileName,
     profile: &stellar_agent_core::profile::schema::Profile,
     writer: &std::sync::Arc<std::sync::Mutex<stellar_agent_core::audit_log::AuditWriter>>,
     window: &PersistedWindowStore,
@@ -1422,11 +1512,11 @@ fn resolve_ambiguous_with_writer(
     held: Option<&stellar_agent_network::policy_state::SubmissionHold>,
     op_clear: Option<OperationClearContext<'_>>,
 ) -> i32 {
-    match clear_row_recorded(profile_name, writer, &args.envelope_hash) {
+    match clear_row_recorded(&resolved.name, writer, &args.envelope_hash) {
         Ok(true) => {}
-        Ok(false) => return ambiguous_origin_refusal(),
+        Ok(false) => return ambiguous_origin_refusal(args.output),
         Err(envelope) => {
-            render_json(&envelope);
+            print_error(&envelope, args.output);
             return 1;
         }
     }
@@ -1435,18 +1525,18 @@ fn resolve_ambiguous_with_writer(
     {
         if let Some(ctx) = op_clear
             && let Some(code) =
-                finish_recorded_operation_clear(args, profile_name, Some(writer), record, ctx)
+                finish_recorded_operation_clear(args, &resolved.name, Some(writer), record, ctx)
         {
             return code;
         }
-        render_json(&already_cleared_refusal(&record.status));
+        print_error(&already_cleared_refusal(&record.status), args.output);
         return 1;
     }
     if held.is_none()
         && let Some(record) = existing
         && let Some(code) = finish_recorded_unbounded_clear(
             args,
-            profile_name,
+            resolved,
             Some(writer),
             receipts,
             record,
@@ -1457,29 +1547,35 @@ fn resolve_ambiguous_with_writer(
         return code;
     }
     let unbounded_released =
-        match unbounded_clear_recorded(profile_name, writer, &args.envelope_hash) {
+        match unbounded_clear_recorded(&resolved.name, writer, &args.envelope_hash) {
             Ok(recorded) => recorded,
             Err(envelope) => {
-                render_json(&envelope);
+                print_error(&envelope, args.output);
                 return 1;
             }
         };
     let Some(record) = existing else {
-        render_json(&Envelope::<()>::err_raw(
-            "submission.record_unavailable",
-            "the submission receipt is missing for this recorded clear",
-        ));
+        print_error(
+            &Envelope::err_raw(
+                "submission.record_unavailable",
+                "the submission receipt is missing for this recorded clear",
+            ),
+            args.output,
+        );
         return 1;
     };
     if unbounded_released.is_some() && !args.acknowledge_unbounded {
-        render_json(&Envelope::<()>::err_raw(
-            "submission.unbounded_exposure",
-            format!(
-                "the clear of untimed transaction {} is recorded; pass \
+        print_error(
+            &Envelope::err_raw(
+                "submission.unbounded_exposure",
+                format!(
+                    "the clear of untimed transaction {} is recorded; pass \
                  --acknowledge --acknowledge-unbounded to finish it",
-                stellar_agent_network::redact_tx_hash(&record.tx_hash),
+                    stellar_agent_network::redact_tx_hash(&record.tx_hash),
+                ),
             ),
-        ));
+            args.output,
+        );
         return 1;
     }
     let mark = if unbounded_released.is_some() {
@@ -1489,7 +1585,7 @@ fn resolve_ambiguous_with_writer(
     };
     commit_operator_clear(
         args,
-        profile_name,
+        &resolved.name,
         profile,
         Some(writer),
         window,
@@ -1578,7 +1674,8 @@ fn pending_operation_clear(
         }))
 }
 
-/// Maps an operation clear error to the command refusal envelope, reporting state refusals as `submission.record_unavailable`.
+/// Maps an operation clear error to the refusal envelope, reporting state
+/// refusals as `submission.record_unavailable`.
 fn operation_clear_error(
     error: &stellar_agent_network::policy_state::WindowStoreError,
 ) -> Envelope<()> {
@@ -1592,12 +1689,15 @@ fn operation_clear_error(
 
 /// Checks, without writing, that any time bound of the attempt has passed and that the transition
 /// of the target operation to `Cancelled` would be accepted.
-fn check_operation_clear(ctx: OperationClearContext<'_>) -> Result<(), Envelope<()>> {
+fn check_operation_clear(
+    resolved: &ResolvedProfileName,
+    ctx: OperationClearContext<'_>,
+) -> Result<(), Envelope<()>> {
     if let Some(max_time) = NonZeroU64::new(ctx.clear.max_time) {
         let now_ms = stellar_agent_core::timefmt::now_unix_ms()
             .map_err(|error| crate::commands::policy_engine::clock_refusal(&error))?;
         if bound_is_open(max_time, now_ms) {
-            return Err(open_bound_refusal(ctx.tx_hash, max_time));
+            return Err(open_bound_refusal(resolved, ctx.tx_hash, max_time));
         }
     }
     OperationStatus::new(ctx.window, ctx.profile)
@@ -1640,7 +1740,10 @@ fn apply_operation_clear(
         .map_err(|error| operation_clear_error(&error))
 }
 
-/// Finishes cancelling a `SentOutcomeUnknown` operation whose receipt clear row and mark already committed.
+/// Finishes cancelling a `SentOutcomeUnknown` operation whose receipt clear
+/// row and mark already committed, and returns the exit code; `None` without a
+/// writer or a clear row in its history.
+///
 /// Cancellation permanently ends the business operation. Its authenticated unknown exposure
 /// remains eligible for checked status recovery, and clear alone never releases its pair.
 fn finish_recorded_operation_clear(
@@ -1657,34 +1760,41 @@ fn finish_recorded_operation_clear(
         Ok(true) => {}
         Ok(false) => return None,
         Err(envelope) => {
-            render_json(&envelope);
+            print_error(&envelope, args.output);
             return Some(1);
         }
     }
     if ClearForm::for_max_time(op_clear.clear.max_time) == ClearForm::Untimed
         && !args.acknowledge_unbounded
     {
-        render_json(&Envelope::<()>::err_raw(
-            "submission.unbounded_exposure",
-            format!(
-                "the clear of untimed transaction {} is recorded; pass \
+        print_error(
+            &Envelope::err_raw(
+                "submission.unbounded_exposure",
+                format!(
+                    "the clear of untimed transaction {} is recorded; pass \
                  --acknowledge --acknowledge-unbounded to finish cancelling its operation",
-                stellar_agent_network::redact_tx_hash(&record.tx_hash),
+                    stellar_agent_network::redact_tx_hash(&record.tx_hash),
+                ),
             ),
-        ));
+            args.output,
+        );
         return Some(1);
     }
     if let Err(envelope) = apply_operation_clear(profile_name, Some(writer), op_clear) {
-        render_json(&envelope);
+        print_error(&envelope, args.output);
         return Some(1);
     }
-    render_json(&Envelope::ok(ClearData::from_receipt(
-        record,
-        stellar_agent_network::redact_tx_hash(&record.tx_hash),
-        record.status.label().to_owned(),
-        false,
-    )));
-    Some(0)
+    Some(print_success(
+        &mut std::io::stdout(),
+        ClearData::from_receipt(
+            record,
+            stellar_agent_network::redact_tx_hash(&record.tx_hash),
+            record.status.label().to_owned(),
+            false,
+        ),
+        args.output,
+        render_field_lines,
+    ))
 }
 
 /// Locks `audit_writer` and maps mutex poisoning to the audit open refusal envelope.
@@ -1699,7 +1809,8 @@ fn lock_audit_writer<'a>(
     })
 }
 
-/// Runs a verified audit-history lookup under `audit_writer`'s lock and passes the guard and result to `after`.
+/// Runs a verified audit-history lookup under the lock of `audit_writer` and
+/// passes the guard and the result to `after`.
 fn with_guarded_clear_history<T, R>(
     profile_name: &str,
     audit_writer: &std::sync::Arc<std::sync::Mutex<stellar_agent_core::audit_log::AuditWriter>>,
@@ -1775,24 +1886,30 @@ fn unbounded_clear_recorded(
 }
 
 /// Reads the reservation the window file holds pending for `envelope_hash`,
-/// or renders the read failure and returns the exit code.
+/// or prints the read failure in `output` and returns the exit code.
 fn open_reservation(
     window: &PersistedWindowStore,
     profile: &stellar_agent_core::profile::schema::Profile,
     envelope_hash: &str,
+    output: OutputFormat,
 ) -> Result<Option<stellar_agent_network::policy_state::SubmissionHold>, i32> {
     match window.pending_reservations(profile) {
         Ok(open) => Ok(open.into_iter().find(|r| r.id == envelope_hash)),
         Err(e) => {
-            render_json(&Envelope::<()>::err_raw(
-                e.submission_code(),
-                format!("the spending-window file could not be read: {e}"),
-            ));
+            print_error(
+                &Envelope::err_raw(
+                    e.submission_code(),
+                    format!("the spending-window file could not be read: {e}"),
+                ),
+                output,
+            );
             Err(1)
         }
     }
 }
 
+/// Refuses a receipt that names another transaction than `tx_hash`, the one
+/// the window records for its envelope.
 fn check_receipt_transaction(
     receipt: &SubmissionReceipt,
     tx_hash: &str,
@@ -1909,6 +2026,9 @@ fn unbounded_exposure(
         })
 }
 
+/// The time bound of a sent submission while it is open at `now_ms`; `None`
+/// for an unsent or untimed one and after the bound.
+///
 /// A recorded exposure counts as sent even if the receipt lacks the mark.
 fn open_bound(
     receipt: &SubmissionReceipt,
@@ -1921,19 +2041,43 @@ fn open_bound(
         .filter(|&max_time| bound_is_open(max_time, now_ms))
 }
 
+/// Whether a transaction with the bound `max_time`, in Unix seconds, can still
+/// apply at `now_ms`. The bound itself is included.
 fn bound_is_open(max_time: NonZeroU64, now_ms: u64) -> bool {
     now_ms / 1_000 <= max_time.get()
 }
 
-fn open_bound_refusal(tx_hash: &str, max_time: NonZeroU64) -> Envelope<()> {
+/// The command that reconciles `tx_hash` under the `resolved` profile.
+///
+/// A name from the option or the environment variable is always written,
+/// because the variable can change. Without an explicit name the command has
+/// no `--profile`: `tx status` then resolves the same profile, also when no
+/// file stores it, whereas a named profile needs a file. The name is quoted
+/// for a POSIX shell, so a message puts the command between backticks.
+fn status_command(resolved: &ResolvedProfileName, tx_hash: &str) -> String {
+    let command = format!("{RECONCILE_VERB} {tx_hash}");
+    if resolved.source.is_explicit() {
+        format!("{command} --profile {}", shell_word(&resolved.name))
+    } else {
+        command
+    }
+}
+
+/// The refusal for a transaction whose time bound is open.
+fn open_bound_refusal(
+    resolved: &ResolvedProfileName,
+    tx_hash: &str,
+    max_time: NonZeroU64,
+) -> Envelope<()> {
     Envelope::<()>::err_raw(
         "submission.still_pending",
         format!(
             "transaction {} can still apply: its time bound (maxTime {}) has not passed on \
-             this host's clock; wait for the bound to pass and run 'stellar-agent tx status' \
-             on it. Accounting remains charged through each affected spending window",
+             this host's clock; wait for the bound to pass and run `{}`. \
+             Accounting remains charged through each affected spending window",
             stellar_agent_network::redact_tx_hash(tx_hash),
             max_time,
+            status_command(resolved, tx_hash),
         ),
     )
 }
@@ -1999,6 +2143,7 @@ fn already_cleared_refusal(status: &ReceiptStatus) -> Envelope<()> {
     reason = "the decision reads the receipt, its reconciliation, and the authenticated records"
 )]
 fn clear_decision(
+    resolved: &ResolvedProfileName,
     receipt: &SubmissionReceipt,
     report: &ReconcileReport,
     held_now: Option<&SubmissionHold>,
@@ -2019,6 +2164,7 @@ fn clear_decision(
                 settled_by_reconciliation(
                     "reconciliation",
                     receipt.status.label(),
+                    resolved,
                     &receipt.tx_hash,
                 )
             },
@@ -2029,7 +2175,8 @@ fn clear_decision(
             "submission.record_unavailable",
             format!(
                 "the reconciled outcome of this submission could not be recorded on its receipt: \
-                 {error}; run `stellar-agent tx status` on it again"
+                 {error}; run `{}` again",
+                status_command(resolved, &receipt.tx_hash)
             ),
         ));
     }
@@ -2057,8 +2204,11 @@ fn clear_decision(
     {
         return ClearDecision::Refuse(Envelope::<()>::err_raw(
             "submission.record_unavailable",
-            "the submission receipt disagrees with its reconciliation; \
-             run `stellar-agent tx status` on it again",
+            format!(
+                "the submission receipt disagrees with its reconciliation; \
+                 run `{}` again",
+                status_command(resolved, &receipt.tx_hash)
+            ),
         ));
     }
     // An authenticated accounting expiry ended the hold. The clear row
@@ -2097,7 +2247,7 @@ fn clear_decision(
         };
     }
     if let Some(max_time) = open_bound(receipt, recorded_max_time, now_ms) {
-        return ClearDecision::Refuse(open_bound_refusal(&receipt.tx_hash, max_time));
+        return ClearDecision::Refuse(open_bound_refusal(resolved, &receipt.tx_hash, max_time));
     }
     // The outcome is unknown and nothing more can establish it: the
     // operator's acknowledgement decides.
@@ -2150,6 +2300,7 @@ impl OracleVeto {
 async fn oracle_precheck<'o>(
     oracle: &'o stellar_agent_network::StellarRpcClient,
     requirements: stellar_agent_core::profile::ProtectionRequirements,
+    resolved: &ResolvedProfileName,
     tx_hash: &str,
     deadline: tokio::time::Instant,
     veto: OracleVeto,
@@ -2222,6 +2373,7 @@ async fn oracle_precheck<'o>(
         return Err(settled_by_reconciliation(
             "the oracle",
             &answer.status.to_lowercase(),
+            resolved,
             tx_hash,
         ));
     }
@@ -2231,13 +2383,18 @@ async fn oracle_precheck<'o>(
 /// The refusal for a submission the chain answered for, as `source` (the
 /// endpoint, the oracle, or the reconciliation that recorded the answer)
 /// reported it.
-fn settled_by_reconciliation(source: &str, answer: &str, tx_hash: &str) -> Envelope<()> {
+fn settled_by_reconciliation(
+    source: &str,
+    answer: &str,
+    resolved: &ResolvedProfileName,
+    tx_hash: &str,
+) -> Envelope<()> {
     Envelope::<()>::err_raw(
         "submission.not_clearable",
         format!(
             "{source} reports this transaction as {answer}, so the submission is not the \
-             operator's to clear; run 'stellar-agent tx status {}'",
-            stellar_agent_network::redact_tx_hash(tx_hash),
+             operator's to clear; run `{}`",
+            status_command(resolved, tx_hash)
         ),
     )
 }
@@ -2254,9 +2411,14 @@ fn settled_by_reconciliation(source: &str, answer: &str, tx_hash: &str) -> Envel
 /// bookkeeping or total-budget rows alone, leaves retained charges: the
 /// linked bookkeeping carries no charge, and the signed intent's charges and
 /// total-budget debits remain.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the next step reads the receipt, the hold, and the authenticated records"
+)]
 fn acknowledgement_required(
     existing: Option<&SubmissionReceipt>,
     held: Option<&stellar_agent_network::policy_state::SubmissionHold>,
+    resolved: &ResolvedProfileName,
     tx_hash: &str,
     now_ms: u64,
     protected: bool,
@@ -2289,7 +2451,8 @@ fn acknowledgement_required(
         match pending_bound {
             Some(max_time) => format!(
                 "its time bound (maxTime {max_time}) is still open, so it can still apply: wait \
-                 for the bound to pass, or run 'stellar-agent tx status {redacted}'"
+                 for the bound to pass, or run `{}`",
+                status_command(resolved, tx_hash)
             ),
             None => "pass --acknowledge to record the decision to clear it; clearing establishes \
                      no chain outcome, and the clear reconciles the submission first"
@@ -2310,12 +2473,59 @@ mod tests {
     #![allow(clippy::expect_used, reason = "test-only assertions")]
 
     use serial_test::serial;
+    use stellar_agent_core::profile::ProfileNameSource;
     use stellar_agent_core::profile::schema::Profile;
     use stellar_agent_network::keyring::{KeyringAuditBindingStore, rotate_keyring_secret_32};
     use stellar_agent_test_support::keyring_mock;
 
     use super::*;
     use crate::common::profile_access::ProfileOrigin;
+
+    /// The profile name that a command without an explicit name resolves to.
+    /// The option and the variable can name it too.
+    const DEFAULT_PROFILE: &str = "default";
+
+    /// The profile of a command that names none.
+    fn unnamed_profile() -> ResolvedProfileName {
+        ResolvedProfileName {
+            name: DEFAULT_PROFILE.to_owned(),
+            source: ProfileNameSource::Default,
+        }
+    }
+
+    /// The endpoint of the mainnet profiles of the operation clear helpers,
+    /// which send no request.
+    const RPC_URL: &str = "https://rpc.example";
+
+    /// The keyring services of those profiles. The helpers never sign.
+    const SIGNER_SERVICE: &str = "signer-svc";
+    const NONCE_SERVICE: &str = "nonce-svc";
+
+    /// The spending-window file of an operation clear test in its directory.
+    const WINDOW_FILE: &str = "ops.window";
+
+    /// The redacted transaction hash of [`submitted_receipt_in`]. It is written
+    /// out, so that a defect in the redactor fails the tests that expect it.
+    const SUBMITTED_TX_HASH_REDACTED: &str = "9c9c9c9c...9c9c9c9c";
+
+    /// The host clock of the clear decisions under test, 200 seconds after the
+    /// epoch: later than a bound of 100 and earlier than one of 300.
+    const NOW_MS: u64 = 200_000;
+
+    /// Asserts that a clear delivered only its result: `table` as written, or
+    /// an envelope with `data`.
+    fn assert_rendered_clear(output: OutputFormat, table: &str, data: &serde_json::Value) {
+        let rendered = crate::common::render::take_rendered_raw_for_test();
+        assert_eq!(rendered.len(), 1, "{rendered:?}");
+        if output == OutputFormat::Table {
+            assert_eq!(rendered[0], table);
+        } else {
+            let envelope: serde_json::Value =
+                serde_json::from_str(&rendered[0]).expect("a JSON envelope");
+            assert_eq!(envelope["ok"], true, "{envelope}");
+            assert_eq!(envelope["data"], *data);
+        }
+    }
 
     #[test]
     fn receipt_views_show_every_destination() {
@@ -2744,7 +2954,7 @@ mod tests {
             AuditEntry::new_submission_receipt_cleared(
                 "tx receipt clear",
                 "stellar:testnet",
-                "9c9c9c9c...9c9c9c9c",
+                SUBMITTED_TX_HASH_REDACTED,
                 "pending",
                 false,
                 false,
@@ -2917,7 +3127,17 @@ mod tests {
             (&failed_other, &committed, Some(decision_id.as_str())),
         ];
         for (receipt, report, verified) in cases {
-            let decision = clear_decision(receipt, report, None, verified, 0, false, None, false);
+            let decision = clear_decision(
+                &unnamed_profile(),
+                receipt,
+                report,
+                None,
+                verified,
+                0,
+                false,
+                None,
+                false,
+            );
             let (code, message) = refusal_of(decision).expect("the clear is refused");
             assert_eq!(code, "submission.record_unavailable", "{message}");
             if let Some(error) = &report.receipt_write_error {
@@ -2926,6 +3146,7 @@ mod tests {
         }
         assert!(matches!(
             clear_decision(
+                &unnamed_profile(),
                 &projected,
                 &committed,
                 None,
@@ -2949,6 +3170,7 @@ mod tests {
             assert!(
                 matches!(
                     clear_decision(
+                        &unnamed_profile(),
                         &failed_projected,
                         report,
                         None,
@@ -3026,6 +3248,7 @@ mod tests {
                         _ => (ReconcileReport::default(), None),
                     };
                     let refused = clear_decision(
+                        &unnamed_profile(),
                         &receipt,
                         &report,
                         Some(&held),
@@ -3056,6 +3279,7 @@ mod tests {
                     assert!(message.contains("--acknowledge --acknowledge-unbounded"));
                     assert!(message.contains("sequence 7"));
                     let decision = clear_decision(
+                        &unnamed_profile(),
                         &receipt,
                         &report,
                         Some(&held),
@@ -3083,6 +3307,7 @@ mod tests {
                     };
                     assert_eq!(
                         refusal_of(clear_decision(
+                            &unnamed_profile(),
                             &receipt,
                             &store_failed,
                             Some(&held),
@@ -3101,6 +3326,7 @@ mod tests {
                         changed_answer(&receipt, ReceiptStatus::Reorged, ReportedAnswer::Success);
                     assert_eq!(
                         refusal_of(clear_decision(
+                            &unnamed_profile(),
                             &receipt,
                             &elsewhere,
                             Some(&held),
@@ -3118,6 +3344,7 @@ mod tests {
                     let hint = acknowledgement_required(
                         Some(&receipt),
                         Some(&held),
+                        &unnamed_profile(),
                         &receipt.tx_hash,
                         0,
                         mainnet,
@@ -3139,6 +3366,7 @@ mod tests {
             let orphan_hint = acknowledgement_required(
                 None,
                 Some(&held),
+                &unnamed_profile(),
                 &receipt.tx_hash,
                 0,
                 mainnet,
@@ -3157,6 +3385,7 @@ mod tests {
             let linked_message = acknowledgement_required(
                 None,
                 Some(&held),
+                &unnamed_profile(),
                 &receipt.tx_hash,
                 0,
                 mainnet,
@@ -3178,6 +3407,7 @@ mod tests {
         }
         assert_eq!(
             refusal_of(clear_decision(
+                &unnamed_profile(),
                 &receipt,
                 &ReconcileReport::default(),
                 None,
@@ -3193,6 +3423,7 @@ mod tests {
         );
         assert!(matches!(
             clear_decision(
+                &unnamed_profile(),
                 &receipt,
                 &ReconcileReport::default(),
                 None,
@@ -3217,11 +3448,12 @@ mod tests {
         receipt.submitted = false;
         let report = ReconcileReport::default();
         let refusal = clear_decision(
+            &unnamed_profile(),
             &receipt,
             &report,
             Some(&held),
             None,
-            200_000,
+            NOW_MS,
             true,
             None,
             false,
@@ -3231,11 +3463,12 @@ mod tests {
             "submission.unbounded_exposure"
         );
         let decision = clear_decision(
+            &unnamed_profile(),
             &receipt,
             &report,
             Some(&held),
             None,
-            200_000,
+            NOW_MS,
             true,
             None,
             true,
@@ -3252,7 +3485,15 @@ mod tests {
         receipt.submitted = true;
         let recorded = Some(300);
         let decision = clear_decision(
-            &receipt, &report, None, None, 200_000, true, recorded, false,
+            &unnamed_profile(),
+            &receipt,
+            &report,
+            None,
+            None,
+            NOW_MS,
+            true,
+            recorded,
+            false,
         );
         assert_eq!(
             refusal_of(decision).expect("recorded bound is open").0,
@@ -3261,8 +3502,9 @@ mod tests {
         let hint = acknowledgement_required(
             Some(&receipt),
             None,
+            &unnamed_profile(),
             &receipt.tx_hash,
-            200_000,
+            NOW_MS,
             true,
             recorded,
             false,
@@ -3302,6 +3544,137 @@ mod tests {
         }
     }
 
+    /// The profile and the transaction hash of the `tx status` command that
+    /// `message` names, read back through the parser of the binary.
+    fn named_status_target(message: &str) -> (Option<String>, Option<String>) {
+        use clap::Parser as _;
+        let command = message
+            .split('`')
+            .find(|part| part.starts_with("stellar-agent "))
+            .expect("the message names a command");
+        let crate::Commands::Tx(args) = crate::Cli::try_parse_from(command.split(' '))
+            .expect("the named command parses")
+            .command
+        else {
+            unreachable!("a tx command: {message}")
+        };
+        let super::super::TxSubcommand::Status(status) = args.subcommand else {
+            unreachable!("tx status: {message}")
+        };
+        (status.profile, status.tx_hash)
+    }
+
+    /// Each refusal that sends the operator to `tx status` names the command
+    /// with the full transaction hash, which is the only form it accepts. The
+    /// command carries a profile that the option or the variable named, also
+    /// `default`, and no `--profile` without one.
+    #[test]
+    fn refusals_name_a_status_command_with_the_profile_and_the_full_hash() {
+        /// A name that only the option or the variable can supply.
+        const NAMED_PROFILE: &str = "treasury";
+
+        let receipt = submitted_receipt(300);
+        let tx_hash = &receipt.tx_hash;
+        let decide =
+            |profile: &ResolvedProfileName, report: &ReconcileReport, decision: Option<&str>| {
+                match clear_decision(
+                    profile, &receipt, report, None, decision, NOW_MS, false, None, false,
+                ) {
+                    ClearDecision::Refuse(refusal) => refusal,
+                    ClearDecision::Clear { .. } => unreachable!("the clear is refused"),
+                }
+            };
+        let unwritten = ReconcileReport {
+            receipt_write_error: Some("the receipt store is locked".to_owned()),
+            ..ReconcileReport::default()
+        };
+        for (name, source, named) in [
+            (NAMED_PROFILE, ProfileNameSource::Flag, Some(NAMED_PROFILE)),
+            (NAMED_PROFILE, ProfileNameSource::Env, Some(NAMED_PROFILE)),
+            (
+                DEFAULT_PROFILE,
+                ProfileNameSource::Flag,
+                Some(DEFAULT_PROFILE),
+            ),
+            (
+                DEFAULT_PROFILE,
+                ProfileNameSource::Env,
+                Some(DEFAULT_PROFILE),
+            ),
+            (DEFAULT_PROFILE, ProfileNameSource::Default, None),
+        ] {
+            let profile = ResolvedProfileName {
+                name: name.to_owned(),
+                source,
+            };
+            for (refusal, code) in [
+                (
+                    settled_by_reconciliation("the endpoint", "success", &profile, tx_hash),
+                    "submission.not_clearable",
+                ),
+                (
+                    open_bound_refusal(&profile, tx_hash, NonZeroU64::new(300).expect("bound")),
+                    "submission.still_pending",
+                ),
+                (
+                    acknowledgement_required(
+                        Some(&receipt),
+                        None,
+                        &profile,
+                        tx_hash,
+                        NOW_MS,
+                        false,
+                        None,
+                        false,
+                    ),
+                    "submission.acknowledgement_required",
+                ),
+                (
+                    decide(&profile, &unwritten, None),
+                    "submission.record_unavailable",
+                ),
+                (
+                    decide(&profile, &ReconcileReport::default(), Some("unprojected")),
+                    "submission.record_unavailable",
+                ),
+            ] {
+                let error = refusal.error.expect("error");
+                assert_eq!(error.code, code);
+                assert_eq!(
+                    named_status_target(&error.message),
+                    (named.map(str::to_owned), Some(tx_hash.clone())),
+                    "{}",
+                    error.message
+                );
+            }
+        }
+    }
+
+    /// A profile name that the shell would split or expand is quoted in the
+    /// named command.
+    #[test]
+    fn a_refusal_quotes_the_profile_name_for_the_shell() {
+        for (profile_name, command) in [
+            (
+                "team west",
+                "`stellar-agent tx status 8d8d --profile 'team west'`",
+            ),
+            (
+                "o'brien",
+                r"`stellar-agent tx status 8d8d --profile 'o'\''brien'`",
+            ),
+        ] {
+            let refusal = settled_by_reconciliation(
+                "the endpoint",
+                "success",
+                &ResolvedProfileName::from_flag(profile_name),
+                "8d8d",
+            );
+            let message = refusal.error.expect("error").message;
+            assert!(message.ends_with(&format!("; run {command}")), "{message}");
+        }
+    }
+
     /// The code and message of a refusal, or `None` for a clear.
     fn refusal_of(decision: ClearDecision) -> Option<(String, String)> {
         match decision {
@@ -3324,7 +3697,6 @@ mod tests {
 
         // A bound that passed before `NOW_MS`, so the hold's bound decides
         // nothing here.
-        const NOW_MS: u64 = 200_000;
         let mut receipt = submitted_receipt(100);
         receipt.status = ReceiptStatus::Ambiguous;
         receipt.release_code = Some(ReleaseEvidence::SequenceConsumed);
@@ -3347,6 +3719,7 @@ mod tests {
         ] {
             receipt.release_code = Some(code);
             let decision = clear_decision(
+                &unnamed_profile(),
                 &receipt,
                 &ReconcileReport::default(),
                 hold,
@@ -3373,6 +3746,7 @@ mod tests {
         };
         for report in [&released_now, &ReconcileReport::default()] {
             let decision = clear_decision(
+                &unnamed_profile(),
                 &receipt,
                 report,
                 None,
@@ -3398,6 +3772,7 @@ mod tests {
 
         // A copied identifier proves nothing without the verified record.
         let decision = clear_decision(
+            &unnamed_profile(),
             &receipt,
             &ReconcileReport::default(),
             None,
@@ -3429,6 +3804,7 @@ mod tests {
             ..ReconcileReport::default()
         };
         let decision = clear_decision(
+            &unnamed_profile(),
             &receipt,
             &unreachable,
             Some(&held),
@@ -3565,6 +3941,7 @@ mod tests {
                     oracle_precheck(
                         &oracle,
                         requirements,
+                        &unnamed_profile(),
                         &tx_hash,
                         oracle_deadline(),
                         OracleVeto::Nothing
@@ -3584,8 +3961,15 @@ mod tests {
             ] {
                 let (_server, oracle) = oracle_reporting(passphrase, status).await;
 
-                let checked =
-                    oracle_precheck(&oracle, requirements, &tx_hash, oracle_deadline(), veto).await;
+                let checked = oracle_precheck(
+                    &oracle,
+                    requirements,
+                    &unnamed_profile(),
+                    &tx_hash,
+                    oracle_deadline(),
+                    veto,
+                )
+                .await;
 
                 assert_eq!(checked.is_err(), refused, "{veto:?} {status}");
                 if refused {
@@ -3612,6 +3996,7 @@ mod tests {
                 oracle_precheck(
                     &unreachable,
                     requirements,
+                    &unnamed_profile(),
                     &tx_hash,
                     tokio::time::Instant::now() + std::time::Duration::from_secs(1),
                     OracleVeto::Nothing,
@@ -3661,6 +4046,7 @@ mod tests {
             oracle_precheck(
                 &oracle,
                 protected_chains()[0].0,
+                &unnamed_profile(),
                 &"af".repeat(32),
                 tokio::time::Instant::now() + DEADLINE,
                 OracleVeto::SuccessAndFailure,
@@ -3708,6 +4094,7 @@ mod tests {
                 oracle_precheck(
                     &oracle,
                     requirements,
+                    &unnamed_profile(),
                     &tx_hash,
                     oracle_deadline(),
                     OracleVeto::Nothing,
@@ -3758,6 +4145,7 @@ mod tests {
         let checked = oracle_precheck(
             &oracle,
             protected_chains()[0].0,
+            &unnamed_profile(),
             &tx_hash,
             tokio::time::Instant::now() + DEADLINE,
             OracleVeto::SuccessAndFailure,
@@ -3795,6 +4183,7 @@ mod tests {
             ("untimed", Some(&untimed_hold)),
         ] {
             let decision = clear_decision(
+                &unnamed_profile(),
                 &cleared,
                 &ReconcileReport::default(),
                 held,
@@ -3816,6 +4205,7 @@ mod tests {
         let mut succeeded = submitted_receipt(1_700_000_000);
         succeeded.status = ReceiptStatus::Success;
         let decision = clear_decision(
+            &unnamed_profile(),
             &succeeded,
             &ReconcileReport::default(),
             Some(&bounded_hold),
@@ -4033,14 +4423,14 @@ mod tests {
         let name = "op-no-mw";
         let mainnet = Profile::builder_mainnet_named(
             name,
-            "https://rpc.example",
-            "signer-svc",
+            RPC_URL,
+            SIGNER_SERVICE,
             name,
-            "nonce-svc",
+            NONCE_SERVICE,
             name,
         )
         .build();
-        let window = PersistedWindowStore::at_path(dir.path().join("ops.window"));
+        let window = PersistedWindowStore::at_path(dir.path().join(WINDOW_FILE));
         assert_eq!(
             pending_operation_clear(&window, &mainnet, &"cc".repeat(32), &"cd".repeat(32))
                 .expect("absent"),
@@ -4510,16 +4900,25 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         keyring_mock::install().expect("mock keyring");
-        for (name, status) in [
-            ("linked-resume-success", ReceiptStatus::Success),
-            ("linked-resume-reorged", ReceiptStatus::Reorged),
+        for (status, label) in [
+            (ReceiptStatus::Success, "success"),
+            (ReceiptStatus::Reorged, "reorged"),
         ] {
-            linked_untimed_clear_resumes_after_pruning(name, &status);
+            for output in [OutputFormat::Table, OutputFormat::Json] {
+                let name = format!("linked-resume-{label}-{output}");
+                linked_untimed_clear_resumes_after_pruning(&name, &status, label, output);
+            }
         }
     }
 
-    /// One receipt status of [`a_linked_untimed_clear_resumes_on_its_row_after_pruning`].
-    fn linked_untimed_clear_resumes_after_pruning(name: &str, status: &ReceiptStatus) {
+    /// One receipt status, printed as `label`, and one output format of
+    /// [`a_linked_untimed_clear_resumes_on_its_row_after_pruning`].
+    fn linked_untimed_clear_resumes_after_pruning(
+        name: &str,
+        status: &ReceiptStatus,
+        label: &str,
+        output: OutputFormat,
+    ) {
         let dir = tempfile::tempdir().expect("dir");
         let mut profile = Profile::builder_testnet_named(name, "s", name, "n", name).build();
         profile.audit_log_path = dir.path().join("audit").join("log.jsonl");
@@ -4584,7 +4983,7 @@ mod tests {
             profile: Some(name.to_owned()),
             acknowledge: true,
             acknowledge_unbounded,
-            output: OutputFormat::Json,
+            output,
         };
         let append_row = |envelope_hash: &str, unbounded: bool| {
             let mut guard = writer.lock().expect("lock");
@@ -4608,7 +5007,7 @@ mod tests {
         let finish = |args: &ClearArgs| {
             finish_recorded_unbounded_clear(
                 args,
-                name,
+                &ResolvedProfileName::from_flag(name),
                 Some(&writer),
                 &receipts,
                 &record,
@@ -4670,13 +5069,20 @@ mod tests {
         // The unbounded row resumes the mark, which needs the second
         // acknowledgement and reports the row's value.
         append_row(&hold.id, true);
-        crate::common::render::take_rendered_for_test();
+        crate::common::render::take_rendered_raw_for_test();
         assert_eq!(finish(&args(false)), Some(1));
-        let rendered = crate::common::render::take_rendered_for_test();
-        assert_eq!(
-            rendered[0]["error"]["code"],
-            "submission.unbounded_exposure"
-        );
+        let rendered = crate::common::render::take_rendered_raw_for_test();
+        assert_eq!(rendered.len(), 1, "{rendered:?}");
+        if output == OutputFormat::Table {
+            assert!(
+                rendered[0].starts_with("Error: submission.unbounded_exposure — "),
+                "{rendered:?}"
+            );
+        } else {
+            let refusal: serde_json::Value =
+                serde_json::from_str(&rendered[0]).expect("a JSON envelope");
+            assert_eq!(refusal["error"]["code"], "submission.unbounded_exposure");
+        }
         assert_eq!(
             receipts
                 .get(&hold.id)
@@ -4686,8 +5092,20 @@ mod tests {
             *status
         );
         assert_eq!(finish(&args(true)), Some(0));
-        let rendered = crate::common::render::take_rendered_for_test();
-        assert_eq!(rendered[0]["data"]["reservation_released"], false);
+        assert_rendered_clear(
+            output,
+            &format!(
+                "cleared_from: {label}\nenvelope_hash: {}\nreservation_released: false\n\
+                 tx_hash_redacted: 7ea93b48...c3aa9ebc",
+                hold.id
+            ),
+            &serde_json::json!({
+                "cleared_from": label,
+                "envelope_hash": hold.id,
+                "reservation_released": false,
+                "tx_hash_redacted": "7ea93b48...c3aa9ebc",
+            }),
+        );
         assert_eq!(
             receipts
                 .get(&hold.id)
@@ -5425,7 +5843,7 @@ mod tests {
                 acknowledge_unbounded: true,
                 output: OutputFormat::Json,
             },
-            &history_fail.name,
+            &ResolvedProfileName::from_flag(&history_fail.name),
             &history_fail.profile,
             &writer,
             &history_fail.window(),
@@ -5698,6 +6116,7 @@ mod tests {
         let checked = oracle_precheck(
             &testnet_oracle,
             selection.requirements,
+            &unnamed_profile(),
             &linked.tx_hash,
             oracle_deadline(),
             OracleVeto::SuccessAndFailure,
@@ -5712,6 +6131,7 @@ mod tests {
                 oracle_precheck(
                     &oracle,
                     selection.requirements,
+                    &unnamed_profile(),
                     &linked.tx_hash,
                     oracle_deadline(),
                     OracleVeto::Nothing,
@@ -5746,6 +6166,7 @@ mod tests {
             oracle_precheck(
                 &oracle,
                 selection.requirements,
+                &unnamed_profile(),
                 &linked.tx_hash,
                 oracle_deadline(),
                 OracleVeto::Nothing,
@@ -5787,6 +6208,7 @@ mod tests {
         let checked = oracle_precheck(
             &mainnet_oracle,
             protected_chains()[0].0,
+            &unnamed_profile(),
             &linked.tx_hash,
             oracle_deadline(),
             OracleVeto::SuccessAndFailure,
@@ -6486,10 +6908,10 @@ mod tests {
             let name = "op-unit-lookup";
             let mut mainnet = Profile::builder_mainnet_named(
                 name,
-                "https://rpc.example",
-                "signer-svc",
+                RPC_URL,
+                SIGNER_SERVICE,
                 name,
-                "nonce-svc",
+                NONCE_SERVICE,
                 name,
             )
             .build();
@@ -6498,7 +6920,7 @@ mod tests {
             rotate_keyring_secret_32(&coord.service, &coord.account).expect("audit key");
             let writer = crate::commands::value_audit::require_value_audit_writer(&mainnet, name)
                 .expect("w");
-            let window = PersistedWindowStore::at_path(dir.path().join("ops.window"));
+            let window = PersistedWindowStore::at_path(dir.path().join(WINDOW_FILE));
 
             assert_eq!(
                 pending_operation_clear(&window, &mainnet, "not-a-hex-hash", &"cd".repeat(32))
@@ -6588,58 +7010,158 @@ mod tests {
             );
         }
 
-        /// Operation clear helpers map state refusals to `submission.record_unavailable`, preserve `audit.append_failed`, and cover resume paths.
+        /// A mainnet profile with one untimed operation in `SentOutcomeUnknown`
+        /// and its stored receipt, which a clear has marked, in a wallet home of
+        /// its own.
+        struct UnitOperationClear {
+            // Dropped in this order: the home is restored before its directory
+            // is removed.
+            _home: stellar_agent_test_support::StellarAgentHomeGuard,
+            sandbox: stellar_agent_test_support::sandbox::StateSandbox,
+            name: String,
+            profile: Profile,
+            writer: std::sync::Arc<std::sync::Mutex<stellar_agent_core::audit_log::AuditWriter>>,
+            window: PersistedWindowStore,
+            operation_id: OperationId,
+            receipts: ReceiptStore,
+            record: SubmissionReceipt,
+        }
+
+        impl UnitOperationClear {
+            const BUSINESS_ID: &str = "op-helper";
+            /// A made-up digest that differs from the transaction hash.
+            const ENVELOPE_SHA256: [u8; 32] = [0x31; 32];
+
+            /// Seeds the state in a new sandbox. The audit writer of a profile
+            /// name stays open for the whole process, so each `name` serves once.
+            fn new(name: String) -> Self {
+                let sandbox =
+                    stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
+                let home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+                keyring_mock::install().expect("mock keyring");
+                let dir = sandbox.path();
+                let mut profile = Profile::builder_mainnet_named(
+                    &name,
+                    RPC_URL,
+                    SIGNER_SERVICE,
+                    &name,
+                    NONCE_SERVICE,
+                    &name,
+                )
+                .build();
+                profile.audit_log_path = dir.join("audit").join("log.jsonl");
+                let coord = &profile.audit_log_hash_chain_key_id;
+                rotate_keyring_secret_32(&coord.service, &coord.account).expect("audit key");
+                let writer =
+                    crate::commands::value_audit::require_value_audit_writer(&profile, &name)
+                        .expect("open the audit writer of the fixture profile");
+                let window = PersistedWindowStore::at_path(dir.join(WINDOW_FILE));
+                let (receipts, submitted) = submitted_receipt_in(
+                    &dir.join("receipts"),
+                    &name,
+                    &stellar_agent_core::hex::encode(&Self::ENVELOPE_SHA256),
+                );
+                let record = receipts
+                    .clear_unbounded_by_operator(&submitted.envelope_hash)
+                    .expect("mark cleared");
+                let operation_id = seed_unit_operation(
+                    &window,
+                    &profile,
+                    &writer,
+                    Self::BUSINESS_ID,
+                    stellar_agent_core::hex::decode_hex32(&record.tx_hash).expect("tx hash"),
+                    Self::ENVELOPE_SHA256,
+                    record.sequence,
+                    record.max_time,
+                );
+                Self {
+                    _home: home,
+                    sandbox,
+                    name,
+                    profile,
+                    writer,
+                    window,
+                    operation_id,
+                    receipts,
+                    record,
+                }
+            }
+
+            fn context(&self) -> OperationClearContext<'_> {
+                OperationClearContext {
+                    window: &self.window,
+                    profile: &self.profile,
+                    tx_hash: &self.record.tx_hash,
+                    clear: OperationClear {
+                        operation_id: self.operation_id,
+                        attempt_index: 1,
+                        max_time: self.record.max_time,
+                    },
+                }
+            }
+
+            /// The arguments that finish the recorded clear, with both
+            /// acknowledgements.
+            fn args(&self, output: OutputFormat) -> ClearArgs {
+                ClearArgs {
+                    envelope_hash: self.record.envelope_hash.clone(),
+                    profile: Some(self.name.clone()),
+                    acknowledge: true,
+                    acknowledge_unbounded: true,
+                    output,
+                }
+            }
+
+            /// Appends the clear row that a resume requires.
+            fn record_clear_row(&self) {
+                let mut guard = self.writer.lock().expect("lock");
+                stellar_agent_network::audit_acquisition::append_strict(
+                    &mut guard,
+                    &self.name,
+                    AuditEntry::new_submission_receipt_cleared(
+                        "tx receipt clear",
+                        stellar_agent_core::approval::presence::MAINNET_CHAIN_ID,
+                        stellar_agent_network::redact_tx_hash(&self.record.tx_hash),
+                        "pending",
+                        true,
+                        true,
+                        None,
+                        Some(self.record.envelope_hash.clone()),
+                        "req-recorded-clear",
+                    ),
+                )
+                .expect("append clear row");
+            }
+
+            fn state(&self) -> OperationState {
+                OperationStatus::new(&self.window, &self.profile)
+                    .view(
+                        &stellar_agent_network::policy_state::BusinessId::parse(Self::BUSINESS_ID)
+                            .expect("id"),
+                    )
+                    .expect("view")
+                    .expect("present")
+                    .state
+            }
+        }
+
+        /// Operation clear helpers map state refusals to
+        /// `submission.record_unavailable`, preserve `audit.append_failed`, and
+        /// leave the operation pending.
         #[test]
         #[serial]
-        fn operation_clear_helpers_cover_error_and_resume_branches() {
-            let storage_sandbox =
-                stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
-            let _storage_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            keyring_mock::install().expect("mock keyring");
-            let dir = tempfile::tempdir().expect("dir");
-            let name = "op-unit-helpers";
-            let mut mainnet = Profile::builder_mainnet_named(
+        fn operation_clear_helpers_cover_error_branches() {
+            let fixture = UnitOperationClear::new("op-unit-helpers".to_owned());
+            let UnitOperationClear {
                 name,
-                "https://rpc.example",
-                "signer-svc",
-                name,
-                "nonce-svc",
-                name,
-            )
-            .build();
-            mainnet.audit_log_path = dir.path().join("audit").join("log.jsonl");
-            let coord = &mainnet.audit_log_hash_chain_key_id;
-            rotate_keyring_secret_32(&coord.service, &coord.account).expect("audit key");
-            let writer = crate::commands::value_audit::require_value_audit_writer(&mainnet, name)
-                .expect("w");
-            let window = PersistedWindowStore::at_path(dir.path().join("ops.window"));
-
-            let env_hex = "31".repeat(32);
-            let op_id = seed_unit_operation(
-                &window,
-                &mainnet,
-                &writer,
-                "op-helper",
-                [0x41; 32],
-                [0x31; 32],
-                7,
-                0,
-            );
-            let (receipts, mut record) =
-                submitted_receipt_in(&dir.path().join("receipts"), name, &env_hex);
-            record.tx_hash = "41".repeat(32);
-            record.status = ReceiptStatus::ClearedByOperator;
-            let ctx = OperationClearContext {
-                window: &window,
-                profile: &mainnet,
-                tx_hash: &record.tx_hash,
-                clear: OperationClear {
-                    operation_id: op_id,
-                    attempt_index: 1,
-                    max_time: 0,
-                },
-            };
+                writer,
+                receipts,
+                record,
+                ..
+            } = &fixture;
+            let dir = fixture.sandbox.path();
+            let env_hex = record.envelope_hash.clone();
+            let ctx = fixture.context();
 
             // Missing writer refuses apply_operation_clear.
             let missing_writer = apply_operation_clear(name, None, ctx).expect_err("needs writer");
@@ -6657,39 +7179,27 @@ mod tests {
                 ..ctx
             };
             let stale_err =
-                apply_operation_clear(name, Some(&writer), stale_ctx).expect_err("stale");
+                apply_operation_clear(name, Some(writer), stale_ctx).expect_err("stale");
             assert_eq!(
                 stale_err.error.expect("error").code,
                 "submission.record_unavailable"
             );
 
-            let args_unbounded = ClearArgs {
-                envelope_hash: env_hex.clone(),
-                profile: Some(name.to_owned()),
-                acknowledge: true,
-                acknowledge_unbounded: true,
-                output: OutputFormat::Json,
-            };
+            let args_unbounded = fixture.args(OutputFormat::Json);
             let args_plain = ClearArgs {
                 acknowledge_unbounded: false,
-                ..ClearArgs {
-                    envelope_hash: env_hex.clone(),
-                    profile: Some(name.to_owned()),
-                    acknowledge: true,
-                    acknowledge_unbounded: false,
-                    output: OutputFormat::Json,
-                }
+                ..fixture.args(OutputFormat::Json)
             };
 
             // No writer returns None.
             assert_eq!(
-                finish_recorded_operation_clear(&args_unbounded, name, None, &record, ctx),
+                finish_recorded_operation_clear(&args_unbounded, name, None, record, ctx),
                 None
             );
 
             // No clear row in audit log returns None.
             assert_eq!(
-                finish_recorded_operation_clear(&args_unbounded, name, Some(&writer), &record, ctx),
+                finish_recorded_operation_clear(&args_unbounded, name, Some(writer), record, ctx),
                 None
             );
 
@@ -6697,14 +7207,14 @@ mod tests {
             let broken_name = "op-unit-broken-history";
             let mut broken_profile = Profile::builder_mainnet_named(
                 broken_name,
-                "https://rpc.example",
-                "signer-svc",
+                RPC_URL,
+                SIGNER_SERVICE,
                 broken_name,
-                "nonce-svc",
+                NONCE_SERVICE,
                 broken_name,
             )
             .build();
-            broken_profile.audit_log_path = dir.path().join("broken-audit").join("log.jsonl");
+            broken_profile.audit_log_path = dir.join("broken-audit").join("log.jsonl");
             let broken_coord = &broken_profile.audit_log_hash_chain_key_id;
             rotate_keyring_secret_32(&broken_coord.service, &broken_coord.account)
                 .expect("broken audit key");
@@ -6723,7 +7233,7 @@ mod tests {
                     &args_unbounded,
                     broken_name,
                     Some(&broken_writer),
-                    &record,
+                    record,
                     ctx
                 ),
                 Some(1)
@@ -6742,10 +7252,10 @@ mod tests {
             assert_eq!(
                 finish_recorded_unbounded_clear(
                     &args_unbounded,
-                    broken_name,
+                    &ResolvedProfileName::from_flag(broken_name),
                     Some(&broken_writer),
-                    &receipts,
-                    &record,
+                    receipts,
+                    record,
                     "stellar:mainnet",
                     None,
                 ),
@@ -6755,31 +7265,12 @@ mod tests {
             let rendered = crate::common::render::take_rendered_for_test();
             assert_eq!(rendered[0]["error"]["code"], "audit.chain_broken");
 
-            // Record a genuine clear row.
-            {
-                let mut guard = writer.lock().expect("lock");
-                stellar_agent_network::audit_acquisition::append_strict(
-                    &mut guard,
-                    name,
-                    AuditEntry::new_submission_receipt_cleared(
-                        "tx receipt clear",
-                        "stellar:mainnet",
-                        stellar_agent_network::redact_tx_hash(&record.tx_hash),
-                        "pending",
-                        true,
-                        true,
-                        None,
-                        Some(env_hex.clone()),
-                        "req-recorded-clear",
-                    ),
-                )
-                .expect("append clear row");
-            }
+            fixture.record_clear_row();
 
             // Untimed without --acknowledge-unbounded refuses.
             crate::common::render::take_rendered_for_test();
             assert_eq!(
-                finish_recorded_operation_clear(&args_plain, name, Some(&writer), &record, ctx),
+                finish_recorded_operation_clear(&args_plain, name, Some(writer), record, ctx),
                 Some(1)
             );
             let rendered = crate::common::render::take_rendered_for_test();
@@ -6803,8 +7294,8 @@ mod tests {
                 finish_recorded_operation_clear(
                     &args_unbounded,
                     name,
-                    Some(&writer),
-                    &record,
+                    Some(writer),
+                    record,
                     stale_ctx
                 ),
                 Some(1)
@@ -6824,9 +7315,9 @@ mod tests {
             assert_eq!(
                 finish_recorded_unbounded_clear(
                     &args_unbounded,
-                    name,
-                    Some(&writer),
-                    &receipts,
+                    &ResolvedProfileName::from_flag(name),
+                    Some(writer),
+                    receipts,
                     &success_record,
                     "stellar:mainnet",
                     Some(stale_ctx),
@@ -6851,14 +7342,14 @@ mod tests {
             let append_fail_name = "op-unit-append-fail";
             let mut append_fail_profile = Profile::builder_mainnet_named(
                 append_fail_name,
-                "https://rpc.example",
-                "signer-svc",
+                RPC_URL,
+                SIGNER_SERVICE,
                 append_fail_name,
-                "nonce-svc",
+                NONCE_SERVICE,
                 append_fail_name,
             )
             .build();
-            append_fail_profile.audit_log_path = dir.path().join("append-fail").join("log.jsonl");
+            append_fail_profile.audit_log_path = dir.join("append-fail").join("log.jsonl");
             let append_fail_coord = &append_fail_profile.audit_log_hash_chain_key_id;
             rotate_keyring_secret_32(&append_fail_coord.service, &append_fail_coord.account)
                 .expect("append fail audit key");
@@ -6867,8 +7358,7 @@ mod tests {
                 append_fail_name,
             )
             .expect("append fail writer");
-            let append_fail_window =
-                PersistedWindowStore::at_path(dir.path().join("append-fail.win"));
+            let append_fail_window = PersistedWindowStore::at_path(dir.join("append-fail.win"));
             let append_fail_op = seed_unit_operation(
                 &append_fail_window,
                 &append_fail_profile,
@@ -6911,35 +7401,51 @@ mod tests {
                 OperationState::SentOutcomeUnknown
             );
 
-            // Valid resume completes transition to Cancelled.
+            assert_eq!(fixture.state(), OperationState::SentOutcomeUnknown);
+        }
+
+        /// A recorded operation clear resumes to `Cancelled` and prints its
+        /// result in each format.
+        #[test]
+        #[serial]
+        fn a_recorded_operation_clear_resumes_in_each_format() {
             let dest = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-            record.destinations =
-                stellar_agent_core::profile::receipt::PaymentDestinations::Single(dest.to_owned());
-            crate::common::render::take_rendered_for_test();
-            assert_eq!(
-                finish_recorded_operation_clear(&args_unbounded, name, Some(&writer), &record, ctx),
-                Some(0)
-            );
-            let rendered = crate::common::render::take_rendered_for_test();
-            assert_eq!(rendered[0]["data"]["envelope_hash"], env_hex);
-            assert_eq!(
-                rendered[0]["data"]["tx_hash_redacted"],
-                stellar_agent_network::redact_tx_hash(&record.tx_hash)
-            );
-            assert_eq!(rendered[0]["data"]["cleared_from"], "cleared_by_operator");
-            assert_eq!(rendered[0]["data"]["reservation_released"], false);
-            assert_eq!(rendered[0]["data"]["destination"], dest);
-            assert_eq!(
-                OperationStatus::new(&window, &mainnet)
-                    .view(
-                        &stellar_agent_network::policy_state::BusinessId::parse("op-helper")
-                            .expect("id")
-                    )
-                    .expect("view")
-                    .expect("present")
-                    .state,
-                OperationState::Cancelled
-            );
+            for output in [OutputFormat::Table, OutputFormat::Json] {
+                let mut fixture = UnitOperationClear::new(format!("op-unit-resume-{output}"));
+                fixture.record.destinations =
+                    stellar_agent_core::profile::receipt::PaymentDestinations::Single(
+                        dest.to_owned(),
+                    );
+                fixture.record_clear_row();
+                let env_hex = &fixture.record.envelope_hash;
+                crate::common::render::take_rendered_raw_for_test();
+                assert_eq!(
+                    finish_recorded_operation_clear(
+                        &fixture.args(output),
+                        &fixture.name,
+                        Some(&fixture.writer),
+                        &fixture.record,
+                        fixture.context(),
+                    ),
+                    Some(0)
+                );
+                assert_rendered_clear(
+                    output,
+                    &format!(
+                        "cleared_from: cleared_by_operator\ndestination: {dest}\n\
+                         envelope_hash: {env_hex}\nreservation_released: false\n\
+                         tx_hash_redacted: {SUBMITTED_TX_HASH_REDACTED}"
+                    ),
+                    &serde_json::json!({
+                        "cleared_from": "cleared_by_operator",
+                        "destination": dest,
+                        "envelope_hash": env_hex,
+                        "reservation_released": false,
+                        "tx_hash_redacted": SUBMITTED_TX_HASH_REDACTED,
+                    }),
+                );
+                assert_eq!(fixture.state(), OperationState::Cancelled);
+            }
         }
 
         const ENVELOPE_HASH: &str =
@@ -8076,6 +8582,7 @@ mod tests {
             let now_ms = stellar_agent_core::timefmt::now_unix_ms().expect("clock");
 
             let refusal = refusal_of(clear_decision(
+                &unnamed_profile(),
                 &receipt,
                 report,
                 held.as_ref(),
@@ -8293,7 +8800,10 @@ mod tests {
             assert_eq!(error, "submission.still_pending");
             assert!(message.contains(&stellar_agent_network::redact_tx_hash(TX_HASH)));
             assert!(message.contains("recorded while the clear ran"));
-            assert!(message.contains("stellar-agent tx status"));
+            assert_eq!(
+                named_status_target(message),
+                (Some(fixture.name.to_owned()), Some(TX_HASH.to_owned()))
+            );
             assert_eq!(receipt_status(&fixture), ReceiptStatus::Pending);
             let business_id = stellar_agent_network::policy_state::BusinessId::parse(fixture.name)
                 .expect("business id");

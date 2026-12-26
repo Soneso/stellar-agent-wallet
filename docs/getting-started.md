@@ -22,10 +22,8 @@ reads secret keys from a named environment variable, not from the command line.
 
 - `stellar:testnet` is the default network.
   `accounts create --fund-with-friendbot` funds testnet accounts.
-  `stellar-agent friendbot --account GABC...WXYZ --network futurenet --friendbot-url
-  https://friendbot-futurenet.stellar.org` funds a futurenet account.
-  The explicit URL is needed because the default Friendbot URL is the
-  testnet one for every `--network`. Friendbot funding on mainnet is refused.
+  `stellar-agent friendbot --account GABC...WXYZ --network futurenet`
+  funds a futurenet account. Friendbot funding on mainnet is refused.
 - `stellar:mainnet` is accepted for read-only commands. Select it with a
   mainnet profile (`--profile <NAME>`), or with `--rpc-url` for `balances`
   (which has no `--network` flag). `--network` asserts the profile's chain
@@ -264,7 +262,8 @@ Flags:
 - `--account <G_STRKEY>`: the account to fund (required).
 - `--network <NETWORK>`: `testnet` (default) or `futurenet`. The command
   rejects `mainnet` at dispatch.
-- `--friendbot-url <URL>`: override the Friendbot endpoint; the URL is validated
+- `--friendbot-url <URL>`: override the Friendbot endpoint, which follows
+  `--network` by default; the URL is validated
   against an allow-list unless `--friendbot-url-unchecked` is set.
 - `--output <FORMAT>`: `json` (default) or `table`.
 

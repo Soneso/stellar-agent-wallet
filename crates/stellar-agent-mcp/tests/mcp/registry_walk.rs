@@ -263,13 +263,7 @@ fn balance_fee_composition_keeps_output_boundaries() {
         "CLI fees print_error_table_to",
         include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
         "fn print_error_table_to(",
-        &["exit_code_after_output(", "print_error_table("],
-    );
-    assert_calls_in_order(
-        "CLI fees print_error_table",
-        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
-        "fn print_error_table(",
-        &["write_table_error("],
+        &["exit_code_after_output(", "write_table_error("],
     );
     assert_calls_in_order(
         "CLI write_table_error",
@@ -281,6 +275,12 @@ fn balance_fee_composition_keeps_output_boundaries() {
         "CLI write_table_error_line",
         include_str!("../../../stellar-agent-cli/src/common/render.rs"),
         "fn write_table_error_line(",
+        &["write_line("],
+    );
+    assert_calls_in_order(
+        "CLI write_line",
+        include_str!("../../../stellar-agent-cli/src/common/render.rs"),
+        "fn write_line(",
         &["writeln!(", "out.flush()"],
     );
     assert_calls_in_order(
@@ -827,8 +827,6 @@ fn registry_contains_forty_five_tools() {
 /// `check_duplicate_registrations()`. This test calls that same helper with
 /// synthetic inputs that mirror what the inventory iterator would yield with a
 /// duplicate.
-/// The `check-mcp-tool-registry-generated.sh` script provides a complementary
-/// fast-fail static check by grepping for duplicate `name = "..."` literals.
 #[test]
 fn duplicate_registration_fails_closed() {
     // Two distinct registrations — must succeed.

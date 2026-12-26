@@ -3,7 +3,7 @@
 //! Provides:
 //! - `pool init --size N [--profile P]`: build and submit the CAP-33
 //!   sponsored-reserve sandwich for N channels.
-//! - `pool list [--profile P]`: list channels with cached sequence + status.
+//! - `pool list [--profile P]`: list channels with their on-chain sequence.
 //! - `pool status [--profile P]`: utilisation: free/in-flight/total.
 //!
 //! JSON output by default. `pool list` and `pool status` also print tables.
@@ -17,12 +17,13 @@ mod status;
 use std::io::Write;
 
 use clap::{Args, Subcommand};
-use serde::Serialize;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{InternalError, WalletError};
 use stellar_agent_pool::PoolError;
 
-use crate::common::render::{escape_for_terminal, exit_code_after_output, write_envelope};
+use crate::common::render::{
+    escape_for_terminal, exit_code_after_output, write_envelope, write_table_error_line,
+};
 
 /// `stellar-agent pool ...` command group.
 #[derive(Debug, Args)]
@@ -48,11 +49,11 @@ enum PoolSubcommand {
     /// (`ChannelPool::MAX_SIZE`).
     Init(init::PoolInitArgs),
 
-    /// List all channels in the pool with cached sequence numbers and status.
+    /// List all channels in the pool with their on-chain sequence numbers.
     ///
     /// Reads the pool configuration from the profile and displays each
-    /// channel's public key, BIP-44 index, cached sequence, and in-flight
-    /// status.
+    /// channel's BIP-44 index, public key, and the sequence number the
+    /// profile's RPC endpoint reports.
     List(list::PoolListArgs),
 
     /// Display pool utilisation (free / in-flight / total).
@@ -75,40 +76,21 @@ pub(crate) async fn run(args: &PoolArgs) -> i32 {
     }
 }
 
+/// Wraps a pool failure as `internal.unexpected_state` with its text.
 fn pool_err_to_wallet_err(error: &PoolError) -> WalletError {
     WalletError::Internal(InternalError::UnexpectedState {
         detail: error.to_string(),
     })
 }
 
-/// Writes `data` in the selected format and returns the exit code.
-fn print_success<T: Serialize>(
-    out: &mut dyn Write,
-    data: T,
-    format: OutputFormat,
-    render_table: fn(&T) -> String,
-) -> i32 {
-    match format {
-        OutputFormat::Table => exit_code_after_output(
-            writeln!(out, "{}", render_table(&data)).and_then(|()| out.flush()),
-            0,
-        ),
-        // `OutputFormat` is `#[non_exhaustive]`; other variants fall back to JSON.
-        _ => write_envelope(out, &Envelope::ok(data), 0),
-    }
-}
-
 /// Writes an error envelope in the selected format and returns exit code 1.
+///
+/// The table line shows control characters of the message as escapes, unlike
+/// [`crate::common::render::print_error`], which removes them.
 fn print_error(out: &mut dyn Write, envelope: &Envelope<()>, format: OutputFormat) -> i32 {
     match (format, &envelope.error) {
         (OutputFormat::Table, Some(err)) => exit_code_after_output(
-            writeln!(
-                out,
-                "Error: {} — {}",
-                err.code,
-                escape_for_terminal(&err.message)
-            )
-            .and_then(|()| out.flush()),
+            write_table_error_line(out, &err.code, &escape_for_terminal(&err.message)),
             1,
         ),
         _ => write_envelope(out, envelope, 1),

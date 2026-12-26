@@ -129,10 +129,17 @@
 //! refusal during acquisition marks it for eviction; a later acquisition
 //! drops it once callers release it.
 //!
+//! # Output
+//!
+//! With `--output json` (the default): a JSON envelope wrapping `StatusData`.
+//! With `--output table`: one `name: value` line per field of `StatusData`, or
+//! the shared error line.
+//!
 //! # Exit codes
 //!
 //! - 0 when the lookup completes, whatever the chain reported.
-//! - 1 when the profile, the record, or the endpoint could not be reached.
+//! - 1 on a refused selector, when the profile, the record, or the endpoint
+//!   could not be reached, and when the output cannot be written.
 
 use clap::Args;
 use serde::Serialize;
@@ -147,7 +154,7 @@ use stellar_agent_network::submission_flow::{
 };
 
 use crate::common::profile_access::load_profile_or_synthesize_testnet;
-use crate::common::render::render_json;
+use crate::common::render::{print_error, print_success, render_field_lines};
 use crate::common::resolve_profile_name;
 
 /// Arguments for the `tx status` subcommand.
@@ -171,8 +178,9 @@ pub(crate) struct StatusArgs {
     #[arg(long, value_name = "NAME")]
     pub(crate) profile: Option<String>,
 
-    /// Output format.
-    #[arg(long, value_parser = OutputFormat::parse, default_value = "json")]
+    /// Output format: `json` (default) or `table`, one `name: value` line per
+    /// field.
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
     pub output: OutputFormat,
 
     /// Start one new bounded recovery run for this hash's stopped mainnet or
@@ -200,7 +208,7 @@ struct ReservationView {
     operator_required: bool,
 }
 
-/// Success payload for the `tx status` envelope.
+/// Success payload of `tx status`.
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 struct StatusData {
@@ -242,17 +250,20 @@ pub(crate) async fn run(args: &StatusArgs) -> i32 {
         .as_deref()
         .is_some_and(|hash| !is_tx_hash(hash))
     {
-        render_json(&Envelope::<()>::err_raw(
-            "validation.address_invalid",
-            "HASH must be 64 lowercase hex characters",
-        ));
+        print_error(
+            &Envelope::err_raw(
+                "validation.address_invalid",
+                "HASH must be 64 lowercase hex characters",
+            ),
+            args.output,
+        );
         return 1;
     }
     let selectors =
         match StatusSelectors::parse(args.tx_hash.as_deref(), args.business_id.as_deref()) {
             Ok(selectors) => selectors,
             Err(e) => {
-                render_json(&Envelope::<()>::err(&e));
+                print_error(&Envelope::err(&e), args.output);
                 return 1;
             }
         };
@@ -266,12 +277,12 @@ pub(crate) async fn run(args: &StatusArgs) -> i32 {
     let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved) {
         Ok(p) => p,
         Err(e) => {
-            render_json(&Envelope::<()>::err_raw(e.code(), e.message()));
+            print_error(&Envelope::err_raw(e.code(), e.message()), args.output);
             return 1;
         }
     };
     if let Err(e) = stellar_agent_network::keyring::init_platform_keyring_store() {
-        render_json(&Envelope::<()>::err(&e));
+        print_error(&Envelope::err(&e), args.output);
         return 1;
     }
 
@@ -282,7 +293,7 @@ pub(crate) async fn run(args: &StatusArgs) -> i32 {
     let target = match submission_flow::select_status(&profile, &window, &selectors) {
         Ok(target) => target,
         Err(error) => {
-            render_json(&status_error_envelope(error));
+            print_error(&status_error_envelope(error), args.output);
             return 1;
         }
     };
@@ -291,7 +302,7 @@ pub(crate) async fn run(args: &StatusArgs) -> i32 {
             let settle = match settlement_readiness(&resolved, &profile, &window, &target) {
                 Ok(settle) => settle,
                 Err(refusal) => {
-                    render_json(&refusal);
+                    print_error(&refusal, args.output);
                     return 1;
                 }
             };
@@ -313,16 +324,18 @@ pub(crate) async fn run(args: &StatusArgs) -> i32 {
         None => StatusData::default(),
     };
     match submission_flow::operation_projection(&profile, &window, &target) {
-        Ok(operation) => {
-            render_json(&Envelope::ok(StatusData {
+        Ok(operation) => print_success(
+            &mut std::io::stdout(),
+            StatusData {
                 business_id: selectors.business_id,
                 operation,
                 ..data
-            }));
-            0
-        }
+            },
+            args.output,
+            render_field_lines,
+        ),
         Err(error) => {
-            render_json(&status_error_envelope(error));
+            print_error(&status_error_envelope(error), args.output);
             1
         }
     }
@@ -365,7 +378,7 @@ fn settlement_readiness(
     .map(|record| record.is_some())
 }
 
-/// Reconciles `tx_hash` into its hash view, or renders the refusal and
+/// Reconciles `tx_hash` into its hash view, or prints the refusal and
 /// returns its exit code. Without `settle` the lookup runs no
 /// reconciliation, recovery stage, or release.
 async fn hash_status(
@@ -384,11 +397,12 @@ async fn hash_status(
             // An unreadable window file refuses before a client failure, as
             // the window is read first.
             if let Err(error) = window.pending_reservations(profile) {
-                render_json(&status_error_envelope(StatusFailure::WindowUnreadable(
-                    error,
-                )));
+                print_error(
+                    &status_error_envelope(StatusFailure::WindowUnreadable(error)),
+                    args.output,
+                );
             } else {
-                render_json(&Envelope::<()>::err(&e));
+                print_error(&Envelope::err(&e), args.output);
             }
             return Err(1);
         }
@@ -416,12 +430,14 @@ async fn hash_status(
         submission_flow::transaction_status_unsettled(request, approval_dir, writer).await
     }
     .map_err(|error| {
-        render_json(&status_error_envelope(error));
+        print_error(&status_error_envelope(error), args.output);
         1
     })?;
     Ok(status_data(tx_hash, outcome))
 }
 
+/// Builds the hash part of the payload; [`run`] adds the business id and the
+/// operation.
 fn status_data(tx_hash: &str, outcome: submission_flow::StatusOutcome) -> StatusData {
     StatusData {
         tx_hash: Some(tx_hash.to_owned()),
@@ -440,6 +456,7 @@ fn status_data(tx_hash: &str, outcome: submission_flow::StatusOutcome) -> Status
     }
 }
 
+/// Projects a receipt into the `record` object.
 fn record_view(receipt: &SubmissionReceipt, reservation_open: bool) -> RecordView {
     RecordView {
         projection: ReceiptStatusProjection::from_receipt(receipt, reservation_open),
@@ -449,6 +466,7 @@ fn record_view(receipt: &SubmissionReceipt, reservation_open: bool) -> RecordVie
     }
 }
 
+/// One receipt destination of each shape, shared with the receipt tests.
 #[cfg(test)]
 pub(super) fn destination_shapes() -> Vec<stellar_agent_core::profile::receipt::PaymentDestinations>
 {
@@ -477,6 +495,8 @@ pub(super) fn destination_shapes() -> Vec<stellar_agent_core::profile::receipt::
     ]
 }
 
+/// The refusal envelope of a failed lookup, with the wire code and message the
+/// submission flow assigns.
 fn status_error_envelope(error: StatusFailure) -> Envelope<()> {
     let (code, message) = error.to_wire_error(
         |e| e.to_string(),

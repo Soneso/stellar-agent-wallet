@@ -843,8 +843,13 @@ first and removes the marker only after the row is written to the log or
 queued in the audit outbox. A row queued in the outbox is reported as
 `queued`, and a dropped tail of queued rows that carry no reference, such as
 halt and resume, is not detected before delivery. A `profile_resumed` row records that the
-command ran; the marker file decides the state. Exit code `1` means the profile
-is still halted. Two failures leave a `profile_resumed` row on a profile that
+command ran; the marker file decides the state. Exit code `1` means that the
+resume was refused, which leaves an existing marker in place, or that its
+output could not be written. In the second case stderr holds `writing the
+command output failed`, which does not say whether the marker was removed;
+`profile show` reports `halted`. Running `profile resume` again is safe: it
+removes a marker that is still there, and without one it only records another
+row. Two failures leave a `profile_resumed` row on a profile that
 stays halted: a marker that cannot be removed after the row, and an append that
 reports an error after its row landed. Run `profile resume` again once the
 cause is fixed.

@@ -16,12 +16,13 @@ use stellar_xdr::{LedgerKey, Limits, ReadXdr};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer};
 
-const ACCOUNT: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
+pub(super) const ACCOUNT: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
 const CREDIT: &str = "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 const OTHER_CREDIT: &str = "EURC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 const ABSENT_CREDIT: &str = "ABST:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 
-async fn endpoint() -> MockServer {
+/// An endpoint that answers every RPC with the ledger entry of [`ACCOUNT`].
+pub(super) async fn endpoint() -> MockServer {
     endpoint_with_credits(false).await
 }
 
@@ -370,14 +371,13 @@ pub(super) fn readerless_pipe() -> std::io::PipeWriter {
 async fn balances_json_broken_pipe_exits_one() {
     let home = StateSandbox::new().unwrap();
     let server = endpoint().await;
-    let child = command(&home)
-        .args(["balances", "--account", ACCOUNT, "--rpc-url", &server.uri()])
-        .stdout(readerless_pipe())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    super::output_failure_exit_code::assert_output_failure(command(&home).args([
+        "balances",
+        "--account",
+        ACCOUNT,
+        "--rpc-url",
+        &server.uri(),
+    ]));
     assert_eq!(keys(&server).await.len(), 1);
 }
 

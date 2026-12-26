@@ -91,7 +91,15 @@ require distinct checked evidence. Sequence release alone grants no retry or bud
 
 ### Output format
 
-`--output <FORMAT>` accepts `json` (the default) or `table`. The `table` form is offered on some commands and deferred on others; where deferred, `json` is emitted regardless. A few commands do not accept `--output` at all (noted on their pages).
+`--output <FORMAT>` accepts `json` (the default) or `table`. Some commands print JSON for both values, and some do not accept `--output`; their pages say so.
+
+With `table`, a refusal prints as one line, `Error: <code> — <message>`. These refusals stay JSON in both formats:
+
+- every refusal of `pool init`, `profile init` and the `smart-account` commands other than `execute`;
+- a `smart-account execute` submission whose outcome is unknown;
+- a usage error of the option parser.
+
+`audit verify`, `tx status` and `tx receipt clear` print a result as one `name: value` line per field of `data`. A dot joins nested names, list elements count from 0 as in `per_file.0.path`, and null or an empty list prints as `-`. Control characters in a value print as visible escapes.
 
 ### Signer source
 
