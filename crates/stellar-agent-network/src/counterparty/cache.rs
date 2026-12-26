@@ -819,21 +819,22 @@ fn load_or_mint_hmac_key(
     Ok(key)
 }
 
-/// Creates the cache directory and its parents.
+/// Creates the cache directory and its parents, and restricts the directory to
+/// its owner on Unix.
 ///
-/// With `harden` set, it also restricts the directory to its owner on Unix as
-/// best effort, and passes a failed mode change to `harden`.
+/// A failed mode change goes to `log_harden_error` and does not stop the
+/// caller: the HMAC tags protect the files whatever the mode.
 ///
 /// # Errors
 ///
 /// The [`std::io::Error`] of a directory that cannot be created.
 pub fn create_cache_dir(
     cache_dir: &Path,
-    harden: Option<fn(&std::io::Error)>,
+    log_harden_error: fn(&std::io::Error),
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(cache_dir)?;
     #[cfg(unix)]
-    if let Some(log_harden_error) = harden {
+    {
         use std::os::unix::fs::PermissionsExt as _;
         if let Err(error) =
             std::fs::set_permissions(cache_dir, std::fs::Permissions::from_mode(CACHE_DIR_MODE))
@@ -842,7 +843,7 @@ pub fn create_cache_dir(
         }
     }
     #[cfg(not(unix))]
-    let _ = harden;
+    let _ = log_harden_error;
     Ok(())
 }
 
@@ -876,7 +877,7 @@ pub fn rotate_cache_key(
     owner_key::refuse_reserved_key_coordinate(key_ref, COUNTERPARTY_KEY_FIELD)?;
     create_cache_dir(
         cache_dir,
-        Some(|error| tracing::debug!(%error, "failed to restrict the cache directory")),
+        |error| tracing::debug!(%error, "failed to restrict the cache directory"),
     )
     .map_err(|error| CounterpartyError::Io { kind: error.kind() })?;
     let _lock = CacheLock::acquire(&cache_dir.join(LOCK_FILE_NAME))?;

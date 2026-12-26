@@ -2497,9 +2497,10 @@ fn extend_view(
     Ok(())
 }
 
-/// Test-only seams that run once inside the next settlement lookup on this
-/// thread, both under the index lock: one before the lookup opens the active
-/// file, one after it validated the opened file and before any answer.
+/// Test-only seams that run once on this thread. Two run inside the next
+/// settlement lookup, both under the index lock: one before the lookup opens
+/// the active file, one after it validated the opened file and before any
+/// answer. The third runs inside the next tip report.
 #[cfg(test)]
 pub(super) mod lookup_hook {
     use std::cell::RefCell;
@@ -2509,6 +2510,7 @@ pub(super) mod lookup_hook {
     thread_local! {
         static BEFORE_OPEN: Hook = const { RefCell::new(None) };
         static AFTER_VALIDATION: Hook = const { RefCell::new(None) };
+        static AFTER_TIP_LEN: Hook = const { RefCell::new(None) };
     }
 
     /// Runs `hook` before the next lookup on this thread opens the active
@@ -2523,6 +2525,13 @@ pub(super) mod lookup_hook {
         AFTER_VALIDATION.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
 
+    /// Runs `hook` after the next
+    /// [`current_tip`](super::super::writer::current_tip) on this
+    /// thread took the length of the log and before it replays the rows.
+    pub(crate) fn set_after_tip_len(hook: impl FnOnce() + 'static) {
+        AFTER_TIP_LEN.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
     pub(crate) fn run_before_open() {
         if let Some(hook) = BEFORE_OPEN.with(|slot| slot.borrow_mut().take()) {
             hook();
@@ -2531,6 +2540,12 @@ pub(super) mod lookup_hook {
 
     pub(crate) fn run_after_validation() {
         if let Some(hook) = AFTER_VALIDATION.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    pub(crate) fn run_after_tip_len() {
+        if let Some(hook) = AFTER_TIP_LEN.with(|slot| slot.borrow_mut().take()) {
             hook();
         }
     }

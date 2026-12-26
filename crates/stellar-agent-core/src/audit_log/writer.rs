@@ -158,6 +158,7 @@ use super::{
     },
     verify::{EntryTagWalk, TagRowClass, shows_anchoring},
 };
+use crate::approval::ApprovalError;
 use crate::file_lock::FileIdentity;
 use crate::regular_file::FileAccess;
 use crate::timefmt::current_iso8601_utc;
@@ -627,14 +628,15 @@ impl PartialRotationArchive {
     }
 }
 
-/// Counts of permissions removed before acknowledging an outbox loss.
+/// Counts of the permissions an outbox-loss acknowledgement removes, taken
+/// before the acknowledgement row is written.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RevokedCounts {
     /// Unexpired approval inbox entries that hold an attestation or a
-    /// recorded passkey assertion and are neither consumed nor rejected,
-    /// removed from the inbox. No durable approval record changes.
+    /// recorded passkey assertion and are neither consumed nor rejected. The
+    /// inbox loses them; no durable approval record changes.
     pub approvals: usize,
-    /// Toolset grants removed.
+    /// Toolset grants in the grant store.
     pub grants: usize,
 }
 
@@ -909,8 +911,8 @@ enum TipAnchorOpenMode {
     /// Reconcile the anchor for an operator key rotation that re-signs roots.
     RotateKey,
     /// Skip the check so a refused file can be opened for repair. Only
-    /// [`AuditWriter::open_for_reanchor`] uses this; the caller must follow it
-    /// with [`AuditWriter::reanchor`].
+    /// [`AuditWriter::open_for_reanchor`] uses this; the caller follows it with
+    /// [`AuditWriter::reanchor_acknowledging`], unless it refuses first.
     Repair,
 }
 
@@ -1298,9 +1300,10 @@ impl AuditWriter {
     /// Opens the audit log for anchor repair, skipping the tip-anchor check so
     /// a refused file can be inspected and re-anchored.
     ///
-    /// The only caller is the `audit reanchor` verb, which follows this with
-    /// [`AuditWriter::reanchor`]. Opening this way does not by itself change the
-    /// anchor.
+    /// The only caller is the `audit reanchor` verb, which opens once the
+    /// acknowledgement flags it can judge without a writer are given, and
+    /// follows this with [`AuditWriter::reanchor_acknowledging`]. Opening this
+    /// way does not by itself change the anchor.
     ///
     /// # Errors
     ///
@@ -1452,10 +1455,7 @@ impl AuditWriter {
         binding: BindingHistory,
         anchor_mode: TipAnchorOpenMode,
     ) -> Result<Self, WriterError> {
-        let parent = super::outbox::effective_parent(&path)?;
-        utf8_log_file_name(&path).map_err(|detail| WriterError::PathContract {
-            detail: detail.to_owned(),
-        })?;
+        let parent = checked_log_parent(&path)?;
 
         // Create parent directories with restricted permissions on Unix so
         // rotation siblings are not listable by other local users.
@@ -1555,8 +1555,8 @@ impl AuditWriter {
         // on any anomaly.
         // No auto-recovery: silent recovery could mask a tamper attempt.
         let pruned_sidecars = detect_partial_rotation(&path, &file, hmac_key.as_deref())?;
-        // An open for repair also serves the reporting form of `audit reanchor`,
-        // which changes nothing.
+        // An open for repair leaves them: the repair can still refuse, for an
+        // unacknowledged tail for example, and a refusal writes nothing.
         if anchor_mode != TipAnchorOpenMode::Repair {
             for sidecar in &pruned_sidecars {
                 remove_pruned_sidecar(&path, sidecar);
@@ -2779,20 +2779,26 @@ impl AuditWriter {
         Ok(Some(loss))
     }
 
-    /// Records a loss of committed outbox rows, then appends the committed
-    /// prefix when it is intact, and discards every other line, all under the
-    /// outbox lock.
+    /// Records a loss of committed outbox rows, runs `revoke`, then appends the
+    /// committed prefix when it is intact, and discards every other line, all
+    /// under the outbox lock.
     ///
     /// Only a writer from [`AuditWriter::open_for_outbox_acknowledgement`]
     /// acknowledges, because only that open checks the tip anchor and defers
-    /// the drain the loss refuses. The caller first removes the decided
-    /// approvals from the profile's approval inbox and revokes its toolset
-    /// grants, and passes their counts in `revoked`. It writes no `revoked`
-    /// state to a durable approval record.
+    /// the drain the loss refuses. The caller counts the decided approvals in
+    /// the profile's approval inbox and its toolset grants in `revoked`, and
+    /// `revoke` removes them. It writes no `revoked` state to a durable
+    /// approval record.
+    ///
+    /// The row precedes the removal, and the removal precedes the reset of the
+    /// commitment. A stop between two of these steps leaves the loss in place,
+    /// so a rerun records another row with the permissions still present and
+    /// removes them. The rows of both runs can count one permission twice and
+    /// never omit one.
     ///
     /// An intact committed prefix is parsed as operator rows before the
     /// `audit_outbox_loss_acknowledged` row is appended, so an unusable line
-    /// in it refuses with nothing written. After the row, those entries are
+    /// in it refuses with nothing written. After the removal, those entries are
     /// appended in queue order, the commitment is reset to zero, and the
     /// outbox is truncated, which discards the lines past the prefix, or
     /// every line when the prefix is not intact. A refusal after the row
@@ -2829,12 +2835,15 @@ impl AuditWriter {
     /// - [`WriterError::OutboxUnusable`] / [`WriterError::OutboxRowKindRefused`]
     ///   when a line of the intact committed prefix is not an operator row.
     ///   Nothing is written.
+    /// - [`WriterError::RevocationFailed`] when `revoke` fails. The row is
+    ///   written, and the commitment and the outbox stay as they are.
     /// - Every error of the appends, and [`WriterError::Io`] when the outbox
     ///   cannot be truncated.
     pub fn acknowledge_outbox_loss(
         &mut self,
         reason: &str,
         revoked: RevokedCounts,
+        revoke: impl FnOnce() -> Result<(), ApprovalError>,
     ) -> Result<OutboxLossReport, WriterError> {
         if !self.acknowledge_outbox {
             return Err(WriterError::Io(io::Error::new(
@@ -2886,6 +2895,7 @@ impl AuditWriter {
             batch.path(),
             super::outbox::test_seam::Stop::Acknowledged,
         )?;
+        revoke().map_err(WriterError::RevocationFailed)?;
         let drained = if let Some(selection) = selection {
             if active_loss.is_some() {
                 self.deliver_owner_plan(batch, selection.plan, store.as_ref(), true)?
@@ -3952,17 +3962,16 @@ impl AuditWriter {
     /// Returns the anchor currently held in the store, without comparing it
     /// against the file.
     ///
-    /// Used by the repair verb to report what it is about to replace. A value
-    /// that is present but does not parse is reported as
-    /// [`StoredTipAnchor::Unusable`] rather than failing, so the repair can
-    /// replace it; every other caller goes through
-    /// [`TipAnchorStore::load_anchor`] and refuses on it.
+    /// The repair reads the anchor it replaces through this. A value that is
+    /// present but does not parse is reported as [`StoredTipAnchor::Unusable`]
+    /// rather than failing, so the repair can replace it; a caller of
+    /// [`TipAnchorStore::load_anchor`] refuses on it.
     ///
     /// # Errors
     ///
     /// - [`WriterError::TipAnchorUnavailable`] when no anchor store is attached.
     /// - [`WriterError::TipAnchorStore`] when the backend is unavailable.
-    pub fn stored_tip_anchor(&self) -> Result<StoredTipAnchor, WriterError> {
+    fn stored_tip_anchor(&self) -> Result<StoredTipAnchor, WriterError> {
         let store = self
             .tip_anchor
             .as_ref()
@@ -3971,31 +3980,6 @@ impl AuditWriter {
         // failed read is the store's error, never an unusable value.
         let raw = store.load_raw().map_err(WriterError::TipAnchorStore)?;
         Ok(StoredTipAnchor::from_raw(raw.as_deref()))
-    }
-
-    /// Replays the active file and returns the anchor that describes its
-    /// current tip, WITHOUT storing it.
-    ///
-    /// Used by the repair verb to report what it would write before the
-    /// operator acknowledges it. `None` when the file has no entries, so there
-    /// is nothing to anchor.
-    ///
-    /// # Errors
-    ///
-    /// [`WriterError::Io`] / [`WriterError::Serialise`] /
-    /// [`WriterError::ChainBrokenAtOpen`] when the file cannot be replayed.
-    pub fn current_tip_anchor(&self) -> Result<Option<TipAnchor>, WriterError> {
-        let scan = self.replay_active_file()?;
-        if scan.entry_count == 0 {
-            return Ok(None);
-        }
-        // The repair first writes the newline an unterminated last row lacks.
-        let end_offset = scan.terminated_end_offset();
-        Ok(Some(TipAnchor::new(
-            scan.entry_count,
-            scan.last_hash,
-            end_offset,
-        )))
     }
 
     /// Returns the hash the active file's FIRST entry must chain from.
@@ -5663,6 +5647,21 @@ pub(super) fn utf8_log_file_name(log_path: &Path) -> Result<&str, &'static str> 
         .ok_or(NO_UTF8_FILE_NAME_DETAIL)
 }
 
+/// Returns the directory of the log at `log_path`, once the path meets the
+/// contract every open of a log requires.
+///
+/// # Errors
+///
+/// [`WriterError::PathContract`] for a root or empty path, and for a path
+/// without a UTF-8 file name.
+fn checked_log_parent(log_path: &Path) -> Result<&Path, WriterError> {
+    let parent = super::outbox::effective_parent(log_path)?;
+    utf8_log_file_name(log_path).map_err(|detail| WriterError::PathContract {
+        detail: detail.to_owned(),
+    })?;
+    Ok(parent)
+}
+
 /// Returns the path beside `log_path` with `suffix` appended to the file name
 /// as an [`std::ffi::OsString`].
 ///
@@ -6278,6 +6277,82 @@ fn refuse_taken_rotation_target(target: &Path, archive_name: &str) -> Result<(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(WriterError::Io(e)),
     }
+}
+
+/// What the active log holds now, as [`current_tip`] reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CurrentTip {
+    /// The anchor that describes the last complete row, or `None` for a log
+    /// that is missing or holds no complete row.
+    pub anchor: Option<TipAnchor>,
+    /// Byte offset at which an unfinished last row starts, or `None` when the
+    /// log ends on a complete line. `anchor` does not cover that row, and the
+    /// repair refuses a log that ends in one.
+    pub unfinished_row: Option<u64>,
+}
+
+/// Replays the active log at `log_path` and returns its current tip.
+///
+/// Reads only: it takes no lock, creates no file, and needs no audit key, so
+/// `audit reanchor` can report the proposed anchor beside a running writer.
+/// The chain linkage is verified and entry tags are not, because their check
+/// needs the key.
+///
+/// That writer can append during the read, so the replay covers only the bytes
+/// the log had when it was opened. A row those bytes end inside is reported and
+/// not replayed. One read cannot tell a row that a writer still appends from a
+/// torn one.
+///
+/// # Errors
+///
+/// - [`WriterError::PathContract`] for a root or empty path, and for a path
+///   without a UTF-8 file name.
+/// - [`WriterError::IntegrityViolation`] when `log_path` is a link or no
+///   regular file, or cannot be opened.
+/// - [`WriterError::Io`] when the log cannot be read.
+/// - [`WriterError::RotationBridgeUnusable`] and the other errors of the
+///   writer's open when the archives give no usable start of the chain.
+/// - [`WriterError::EntryParse`] and [`WriterError::ChainBrokenAtOpen`] when
+///   the log's own chain does not verify.
+pub fn current_tip(log_path: &Path) -> Result<CurrentTip, WriterError> {
+    checked_log_parent(log_path)?;
+    // A missing log has no tip, whatever its archives look like.
+    let file = match super::verify::open_regular_file(log_path, FileAccess::Read) {
+        Ok(file) => file,
+        Err(super::verify::VerifyError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(CurrentTip::default());
+        }
+        Err(e) => return Err(WriterError::IntegrityViolation(e)),
+    };
+    let len = file.metadata()?.len();
+    let unfinished_row = unfinished_row_start(&file, len)?;
+    #[cfg(test)]
+    super::reader::lookup_hook::run_after_tip_len();
+    let seed = initial_chain_seed(log_path)?;
+    let mut rows = &file;
+    rows.seek(SeekFrom::Start(0))?;
+    let complete_rows = rows.take(unfinished_row.unwrap_or(len));
+    let scan = scan_entry_reader(complete_rows, 0, &seed.hash, None, None)?;
+    // The repair first writes the newline an unterminated last row lacks.
+    let end_offset = scan.terminated_end_offset();
+    Ok(CurrentTip {
+        anchor: (scan.entry_count > 0)
+            .then(|| TipAnchor::new(scan.entry_count, scan.last_hash, end_offset)),
+        unfinished_row,
+    })
+}
+
+/// Where the row starts that the first `len` bytes of `file` end inside, or
+/// `None` when they end on a complete line.
+///
+/// A last line that is blank or JSON is complete, also without its newline, as
+/// [`detect_partial_last_entry`] decides it.
+fn unfinished_row_start(file: &File, len: u64) -> io::Result<Option<u64>> {
+    let last = read_back_to_newline(file, len)?;
+    let complete =
+        is_blank_line(&last) || serde_json::from_slice::<serde_json::Value>(&last).is_ok();
+    Ok((!complete).then(|| len - last.len() as u64))
 }
 
 /// The first entry of a replayed range and where its JSON starts.
@@ -7169,13 +7244,19 @@ fn read_line_ending_at(file: &File, end_offset: u64) -> io::Result<Option<Vec<u8
     if end_offset == 0 || len < end_offset {
         return Ok(None);
     }
-    let mut scan_end = if byte_before(file, end_offset)? == b'\n' {
+    let line_end = if byte_before(file, end_offset)? == b'\n' {
         end_offset - 1
     } else if len == end_offset {
         end_offset
     } else {
         return Ok(None);
     };
+    read_back_to_newline(file, line_end).map(Some)
+}
+
+/// Reads the bytes between the last newline before `scan_end`, or the start of
+/// the file, and `scan_end`, in 4 KiB windows.
+fn read_back_to_newline(file: &File, mut scan_end: u64) -> io::Result<Vec<u8>> {
     let mut cursor = file;
     let mut line: Vec<u8> = Vec::new();
     while scan_end > 0 {
@@ -7199,7 +7280,7 @@ fn read_line_ending_at(file: &File, end_offset: u64) -> io::Result<Option<Vec<u8
         }
         scan_end = chunk_start;
     }
-    Ok(Some(line))
+    Ok(line)
 }
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -7632,6 +7713,14 @@ pub enum WriterError {
     )]
     OutboxLossNotFound,
 
+    /// The removal of the approvals and grants an outbox-loss acknowledgement
+    /// revokes failed after its row was written.
+    ///
+    /// The outbox and its commitment stay as they are, so the loss still holds
+    /// and a rerun of the acknowledgement completes the removal.
+    #[error("approval revocation failed: {0}")]
+    RevocationFailed(#[source] ApprovalError),
+
     /// A complete line of the audit outbox holds a row other than an operator
     /// row.
     ///
@@ -7762,6 +7851,7 @@ pub fn audit_log_unusable_detail(e: &WriterError) -> Option<String> {
         | WriterError::OutboxFull { .. }
         | WriterError::OutboxRowTooLarge { .. }
         | WriterError::OutboxLossNotFound
+        | WriterError::RevocationFailed(_)
         | WriterError::OutboxRowKindRefused { .. }
         | WriterError::KeyedLogNeedsKey { .. }
         | WriterError::AuditKeyReplaced
@@ -9964,7 +10054,7 @@ mod tests {
         )
         .unwrap();
         acknowledgement
-            .acknowledge_outbox_loss("queue inspection", RevokedCounts::default())
+            .acknowledge_outbox_loss("queue inspection", RevokedCounts::default(), || Ok(()))
             .unwrap();
         drop(acknowledgement);
         finish_prior_key_recovery(&path, &store);
@@ -14848,11 +14938,11 @@ mod tests {
             Arc::clone(&store) as Arc<dyn TipAnchorStore>,
         )
         .expect("repair must open a rotated log");
-        let proposed = writer
-            .current_tip_anchor()
-            .expect("the repair verb reports the tip before the acknowledgement");
+        let proposed =
+            current_tip(&path).expect("the repair verb reports the tip before the acknowledgement");
         assert_eq!(
             proposed
+                .anchor
                 .expect("a post-rotation file with entries has a tip")
                 .entry_count,
             2
@@ -17417,7 +17507,7 @@ mod tests {
         )
         .unwrap();
         let report = writer
-            .acknowledge_outbox_loss("inspection", RevokedCounts::default())
+            .acknowledge_outbox_loss("inspection", RevokedCounts::default(), || Ok(()))
             .unwrap();
         assert_eq!((report.drained, report.discarded), (1, 1));
         assert_eq!((report.expected_rows, report.found_rows), (1, 2));
@@ -17838,6 +17928,111 @@ mod tests {
         assert_appends_after_a_terminated_row(writer, &path, Some(&store), None, 2);
     }
 
+    /// The report of a missing log reads no archive and creates nothing, and a
+    /// path that breaks the contract or names no regular file refuses.
+    #[test]
+    fn the_current_tip_of_a_missing_or_irregular_log() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("missing").join("audit.jsonl");
+        assert_eq!(current_tip(&missing).unwrap(), CurrentTip::default());
+        assert!(!missing.parent().unwrap().exists());
+
+        // An archive that gives no usable seed refuses only a present log.
+        let path = dir.path().join("audit.jsonl");
+        fs::write(dir.path().join("audit.jsonl.20260101T000000"), "{}\n").unwrap();
+        assert_eq!(current_tip(&path).unwrap(), CurrentTip::default());
+        fs::write(&path, b"").unwrap();
+        assert!(matches!(
+            current_tip(&path),
+            Err(WriterError::RotationBridgeUnusable { .. })
+        ));
+
+        assert!(matches!(
+            current_tip(Path::new("/")),
+            Err(WriterError::PathContract { .. })
+        ));
+        let refused = |result: Result<CurrentTip, WriterError>| {
+            assert!(
+                matches!(
+                    result,
+                    Err(WriterError::IntegrityViolation(
+                        super::super::verify::VerifyError::NonRegularFileLogPath
+                    ))
+                ),
+                "{result:?}"
+            );
+        };
+        let directory = dir.path().join("directory");
+        fs::create_dir(&directory).unwrap();
+        refused(current_tip(&directory));
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("fifo");
+            let opened = fifo.clone();
+            refused(stellar_agent_test_support::fifo::read_planted_fifo(
+                &fifo,
+                move || current_tip(&opened),
+            ));
+        }
+    }
+
+    /// The report covers the log as long as it was when it was opened. A row
+    /// that length cuts off is named and not counted, whether its writer
+    /// finishes it or not; a complete row counts with the newline it still
+    /// lacks, and a blank rest is no row. A terminated line that is no row
+    /// refuses.
+    #[test]
+    fn the_current_tip_covers_the_length_the_log_had_when_it_was_opened() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut writer = open_no_key(path.clone());
+        for _ in 0..4 {
+            writer.write_entry(make_entry()).unwrap();
+        }
+        drop(writer);
+        let full = fs::read(&path).unwrap();
+        truncate_to_entries(&path, 2);
+        let two_rows = tip_of(&path);
+        let two_len = usize::try_from(two_rows.end_offset).unwrap();
+
+        let inside_third_row = two_len + 20;
+        let tip = |unfinished_row| CurrentTip {
+            anchor: Some(two_rows.clone()),
+            unfinished_row,
+        };
+        let cut_off = tip(Some(two_rows.end_offset));
+
+        for (label, opened_len, expected) in [
+            ("rows only", two_len, tip(None)),
+            ("half a row", inside_third_row, cut_off.clone()),
+            ("a row without its newline", two_len - 1, tip(None)),
+        ] {
+            fs::write(&path, &full[..opened_len]).unwrap();
+            let (grown, bytes) = (path.clone(), full.clone());
+            super::super::reader::lookup_hook::set_after_tip_len(move || {
+                fs::write(&grown, &bytes).unwrap();
+            });
+            assert_eq!(current_tip(&path).unwrap(), expected, "{label}");
+            assert_eq!(fs::read(&path).unwrap(), full, "{label}: the log grew");
+        }
+
+        fs::write(&path, &full[..inside_third_row]).unwrap();
+        assert_eq!(current_tip(&path).unwrap(), cut_off);
+
+        let mut blank_rest = full[..two_len].to_vec();
+        blank_rest.extend_from_slice(b"  ");
+        fs::write(&path, blank_rest).unwrap();
+        assert_eq!(current_tip(&path).unwrap(), tip(None));
+
+        let mut foreign = full[..two_len].to_vec();
+        foreign.extend_from_slice(b"no row\n");
+        fs::write(&path, foreign).unwrap();
+        assert!(matches!(
+            current_tip(&path),
+            Err(WriterError::EntryParse { .. })
+        ));
+    }
+
     /// The repair terminates the row and reports the anchor it then writes; the
     /// reporting form names that same anchor and leaves the file unchanged.
     #[test]
@@ -17863,9 +18058,7 @@ mod tests {
             )
             .unwrap()
         };
-        let report = open_repair();
-        assert_eq!(report.current_tip_anchor().unwrap(), Some(terminated));
-        drop(report);
+        assert_eq!(current_tip(&path).unwrap().anchor, Some(terminated));
         assert_eq!(fs::read(&path).unwrap(), cut, "the report writes nothing");
         assert_eq!(store.peek(), anchor);
 

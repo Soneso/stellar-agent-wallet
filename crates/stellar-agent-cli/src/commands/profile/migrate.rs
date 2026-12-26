@@ -3,8 +3,8 @@
 //! Reads the named profile, applies any pending schema migrations atomically
 //! (temp-file + rename), and prints the outcome as a JSON envelope.
 //!
-//! If the profile is already at the current version, the command succeeds
-//! without modifying the file.
+//! If the profile is already at a supported version (2 or 3), the command
+//! succeeds without modifying the file.
 //!
 //! # Atomicity
 //!
@@ -18,10 +18,10 @@
 //!
 //! # Output
 //!
-//! On no-op (already current):
+//! On no-op (already at a supported version):
 //!
 //! ```json
-//! {"ok":true,"data":{"status":"no_op","version":1},"request_id":"..."}
+//! {"ok":true,"data":{"status":"no_op","version":2},"request_id":"..."}
 //! ```
 //!
 //! On successful migration:
@@ -43,9 +43,11 @@
 //! reports `validation.profile_not_found`, and a mainnet file without
 //! `rpc_url` reports `validation.mainnet_rpc_url_required`. An endpoint URL
 //! that breaks the endpoint rule, or any other unreadable file, reports
-//! `validation.config_invalid`. While another command holds the profile lock,
-//! the migration reports `profile.busy`. The profile stays unchanged on a
-//! refusal.
+//! `validation.config_invalid`, and an unfinished deletion of the profile
+//! reports `profile.deletion_pending`. While another command holds the profile
+//! lock, the migration reports `profile.busy`. A version without a migration
+//! path and any other failed save report `internal.unexpected_state`. The
+//! profile stays unchanged on a refusal.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
@@ -80,11 +82,10 @@ impl MigrateArgs {
 /// JSON payload returned by the migrate command on success.
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-#[non_exhaustive]
 enum MigrateResult {
-    /// The profile was already at the current version; no file was written.
+    /// The profile was already at a supported version; no file was written.
     NoOp {
-        /// The current (already-latest) version.
+        /// The profile's version, 2 or 3.
         version: u32,
     },
     /// The profile was migrated from `from_version` to `to_version`.
@@ -132,12 +133,6 @@ pub(super) fn run(args: &MigrateArgs) -> i32 {
                 to_version,
                 path: path.display().to_string(),
             }));
-            0
-        }
-        // `#[non_exhaustive]` on MigrateOutcome requires a wildcard arm.
-        // No other variants exist currently; this is a forward-compat guard.
-        Ok(_) => {
-            render::render_json(&Envelope::ok(MigrateResult::NoOp { version: 1 }));
             0
         }
         Err(error) => {

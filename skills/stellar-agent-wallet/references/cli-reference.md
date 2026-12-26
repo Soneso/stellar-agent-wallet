@@ -711,8 +711,8 @@ Manages the per-profile cache of `stellar.toml` bindings backing the counterpart
 | `list` | `counterparty list [--profile NAME] [--json]` | Lists only live cached bindings (home domain, fetched/expiry timestamps). `--json` is a no-op; JSON is the only shape. Does not change the cache. Refuses a `counterparty_cache_key_id` that names a policy pin (`validation.policy_pin_coordinate`), an owner key (`validation.key_matches_owner_public_key`) or the installation's service (`validation.installation_key_coordinate`), and so do `refresh` and `warm-up`. |
 | `refresh` | `counterparty refresh <HOME_DOMAIN> [--profile NAME]` | Force-fetches `https://<domain>/.well-known/stellar.toml`, HMAC-protects, writes atomically. The home domain must be lowercase LDH ASCII, 1 to 255 bytes, with labels of 1 to 63 bytes. IDN and homoglyph domains are rejected. |
 | `evict` | `counterparty evict <HOME_DOMAIN> [--profile NAME]` | Deletes one cached binding; exits `0` even if already absent. |
-| `warm-up` | `counterparty warm-up [--profile NAME]` | Refreshes domain candidates from allowlist criteria containing `HOME_DOMAIN`. Skips strkeys and `CODE:ISSUER` values; exits `1` if any remaining candidate fails. |
-| `rotate-hmac-key` | `counterparty rotate-hmac-key [--profile NAME]` | Rotates the per-profile cache HMAC key; existing files then fail verification and need refresh. Refuses with `counterparty.writer_locked` during a refresh and keeps the key; retry after it. |
+| `warm-up` | `counterparty warm-up [--profile NAME]` | Refreshes domain candidates from allowlist criteria containing `HOME_DOMAIN`. Skips strkeys and `CODE:ISSUER` values; exits `1` if any remaining candidate fails or the policy file cannot be read. A missing policy file means no domains. |
+| `rotate-hmac-key` | `counterparty rotate-hmac-key [--profile NAME]` | Rotates the per-profile cache HMAC key and writes a `keyring_key_written` audit row; existing files then fail verification and need refresh. Refuses with `counterparty.writer_locked` during a refresh and keeps the key; retry after it. |
 
 A `HOME_DOMAIN` binding is evidence for one hour from its fetch. An entry
 whose fetch time lies more than five minutes in the future counts as expired.
@@ -856,7 +856,7 @@ Mainnet and protected testnet require `--protected`; standard testnet refuses th
 Stop every MCP server and command using the profile first; deletion cannot stop a running server.
 Keep a signer backup if you need the seed again.
 Deletion searches only the active keyring backend, which the preview and `backend` in the result name; copies in another store stay.
-`removed` lists a keyring entry only when that backend held it. `not_found` names an owned, enrolled signer that it did not hold.
+`removed` lists a keyring entry only when that backend held it, and a file only when it was there. `not_found` names an owned, enrolled signer that it did not hold.
 Before the prompt, the preview warns about such a signer.
 If its key is in the headless store, cancel and set the profile's usual keyring variables; if it is in the platform keyring, cancel and unset `STELLAR_AGENT_KEYRING_BACKEND`.
 A resumed deletion stays with the recorded backend; an interrupted run may already have removed the signer key.
@@ -1240,7 +1240,11 @@ Every enablement or rotation also inserts root
 values, including zero. Before its first write, the
 ceremony writes the spending preview to stderr as one JSON line, with
 `authority_status = "requires_signature"`. It summarizes the body
-`profile sign-policy` signs from the written file. An unwritable preview refuses with
+`profile sign-policy` signs from the written file. `window_state` beside it is
+`recorded` when spending history exists and `no_history` otherwise; the result
+repeats both. Window state that does not verify refuses before the preview,
+mostly with `policy.window_state_unverifiable`. A pin whose lock file is missing
+refuses there with `policy.pin_absent`. An unwritable preview refuses with
 `profile.spending_preview_unwritable` and writes nothing. Later refusals carry
 the preview at `error.details.preview`.
 The `next` list checks the profile and policy read before the rewrite fills
@@ -1982,10 +1986,12 @@ Stop the process holding the profile's writer and inspect the queued rows first.
 `--reason` is required, non-empty, and recorded with the audit string bound.
 
 The command checks the tip anchor, checks that the loss holds and, when the committed prefix is intact, that every committed row parses and is an operator row.
+It records `audit_outbox_loss_acknowledged` with the number of approvals and grants it removes next.
 It then removes from the approval inbox every unexpired entry that holds an attestation or a recorded passkey assertion and is neither consumed nor rejected, and revokes every toolset grant.
+A run that stops before the removal is complete leaves the loss in place: a rerun records it again with what is still present, then completes the removal.
 It writes no `revoked` state to a durable mainnet approval record.
 A mainnet consent whose queued audit row was lost still cannot authorize: before a signing key loads, the commit requires the row's exact Delivered evidence and refuses with `approval.consent_undelivered`.
-It records `audit_outbox_loss_acknowledged`, appends the committed prefix when it is intact and nothing otherwise, resets the commitment, and empties the outbox, discarding every other line.
+It appends the committed prefix when it is intact and nothing otherwise, resets the commitment, and empties the outbox, discarding every other line.
 Under owner state, it appends the authenticated prefix, stores the owner item, and publishes the next generation line.
 A watch-only loss leaves the active queue unchanged.
 Approve affected actions again to record fresh consent.

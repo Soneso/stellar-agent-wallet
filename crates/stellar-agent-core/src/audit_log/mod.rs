@@ -224,7 +224,7 @@ pub use verify::{
     stored_anchor_disagrees_with_walk, verify_entry_tags, verify_log,
 };
 pub use writer::{
-    AuditWriter, AuditWriterRegistry, OutboxLossReport, ReanchorAcknowledgement, ReanchorReport,
-    RevokedCounts, StoredTipAnchor, VerifiedTipFacts, WriterError, audit_log_unusable_detail,
-    audit_writer_refusal,
+    AuditWriter, AuditWriterRegistry, CurrentTip, OutboxLossReport, ReanchorAcknowledgement,
+    ReanchorReport, RevokedCounts, StoredTipAnchor, VerifiedTipFacts, WriterError,
+    audit_log_unusable_detail, audit_writer_refusal, current_tip,
 };

@@ -130,8 +130,9 @@ fn cache_commands_refuse_a_keyring_store_that_cannot_open() {
     }
 }
 
-/// Both rotation commands refuse while a refresh holds the cache lock and keep
-/// the key. Without the lock each of them replaces it.
+/// Both rotation commands refuse while a refresh holds the cache lock, keep the
+/// key and write no key row. Without the lock each of them replaces it and
+/// writes one.
 #[test]
 #[serial_test::serial]
 fn both_rotation_commands_refuse_during_a_refresh() {
@@ -147,6 +148,7 @@ fn both_rotation_commands_refuse_during_a_refresh() {
         )
         .unwrap()
     };
+    let key_rows = || home.audit_rows(name, "keyring_key_written").len();
     let rotations = [
         ["profile", "rotate-counterparty-key", "--profile", name],
         ["counterparty", "rotate-hmac-key", "--profile", name],
@@ -156,6 +158,7 @@ fn both_rotation_commands_refuse_during_a_refresh() {
     let lock_path = default_counterparty_cache_dir(name).unwrap().join(".lock");
     for rotation in rotations {
         let before = key();
+        let rows_before = key_rows();
         let lock = CacheLock::acquire(&lock_path).unwrap();
         let output = home.command(&rotation).output().unwrap();
         drop(lock);
@@ -163,8 +166,10 @@ fn both_rotation_commands_refuse_during_a_refresh() {
         assert_eq!(output.status.code(), Some(1), "{envelope}");
         assert_eq!(envelope["error"]["code"], "counterparty.writer_locked");
         assert!(*key() == *before, "{rotation:?} keeps the key");
+        assert_eq!(key_rows(), rows_before, "{rotation:?} writes no row");
         home.run_ok(&rotation, &[]);
         assert!(*key() != *before, "{rotation:?} replaces the key");
+        assert_eq!(key_rows(), rows_before + 1, "{rotation:?} writes one row");
     }
 }
 

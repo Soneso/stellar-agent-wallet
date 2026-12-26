@@ -3000,8 +3000,8 @@ impl AuditEntry {
 
     /// Constructs a `KeyringKeyWritten` audit entry.
     ///
-    /// Emitted after a key-writing profile command successfully writes
-    /// long-lived key material to the platform keyring. Records only WHICH key
+    /// Emitted after a command that writes a key of a profile stored
+    /// long-lived key material in the platform keyring. Records only WHICH key
     /// slot was written (`key_purpose`), its keyring coordinates, and, for the
     /// two enroll commands, the redacted public address; NEVER any key value.
     /// Key writes are not policy-gated, so `policy_decision` is `Allow` (the

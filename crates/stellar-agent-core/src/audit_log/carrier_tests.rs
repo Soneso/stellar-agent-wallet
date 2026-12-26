@@ -846,7 +846,7 @@ fn owner_stage_refreshes_a_changed_successor_item() {
     drop(binding);
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let loss = writer
-        .acknowledge_outbox_loss("retired holder", Default::default())
+        .acknowledge_outbox_loss("retired holder", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((loss.expected_rows, loss.found_rows), (1, 0));
     drop(writer);
@@ -901,7 +901,7 @@ fn legacy_stage_refreshes_a_changed_successor_commitment() {
     );
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let loss = writer
-        .acknowledge_outbox_loss("retained holder delivery", Default::default())
+        .acknowledge_outbox_loss("retained holder delivery", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!(
         (loss.expected_rows, loss.found_rows, loss.drained),
@@ -1078,7 +1078,7 @@ fn owner_loss_keeps_only_its_authenticated_prefix() {
             "header excluded and closed prefix counted"
         );
         let report = writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .unwrap();
         assert_eq!(
             (report.drained, report.discarded),
@@ -1121,7 +1121,7 @@ fn owner_loss_without_selected_rows_requires_the_anchor() {
     let mut writer = acknowledge_open(&path, &store).unwrap();
     test_seam::arm_stop(&outbox_path(&path), Stop::AnchorChecked);
     assert!(matches!(
-        writer.acknowledge_outbox_loss("inspection", Default::default()),
+        writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(())),
         Err(WriterError::Io(_))
     ));
     assert_eq!(owner_value(&store, 1), owner);
@@ -1146,7 +1146,7 @@ fn owner_loss_discards_a_broken_closed_prefix() {
     test_seam::arm_stop(&outbox_path(&path), Stop::OwnerStored);
     assert!(
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .is_err()
     );
     assert_eq!(
@@ -1165,7 +1165,7 @@ fn owner_loss_discards_a_broken_closed_prefix() {
     ));
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.drained, report.discarded), (0, 3));
     assert_eq!(owner_value(&store, 1), owner);
@@ -1198,7 +1198,7 @@ fn owner_loss_recovers_every_acknowledgement_boundary() {
         test_seam::arm_stop(&outbox_path(&path), stop);
         assert!(
             matches!(
-                writer.acknowledge_outbox_loss("inspection", Default::default()),
+                writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(())),
                 Err(WriterError::Io(_))
             ),
             "{stop:?}"
@@ -1239,7 +1239,7 @@ fn owner_loss_recovers_every_acknowledgement_boundary() {
             assert!(AuditWriter::open(path.clone(), Some(access(&store))).is_err());
             let mut writer = acknowledge_open(&path, &store).unwrap();
             let report = writer
-                .acknowledge_outbox_loss("inspection", Default::default())
+                .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
                 .unwrap();
             assert_eq!(report.drained, usize::from(!stored), "{stop:?}");
         }
@@ -1270,7 +1270,7 @@ fn owner_loss_of_a_rewrite_only_finds_none_after_the_reset() {
     test_seam::arm_stop(&outbox_path(&path), Stop::LegacyZeroed);
     assert!(
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .is_err()
     );
     assert_eq!(owner_value(&store, 1), owner);
@@ -1296,7 +1296,7 @@ fn owner_loss_after_the_owner_store_meets_the_first_failing_line() {
     test_seam::arm_stop(&outbox_path(&path), Stop::OwnerStored);
     assert!(
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .is_err()
     );
     let owner = owner_value(&store, 1);
@@ -1311,7 +1311,7 @@ fn owner_loss_after_the_owner_store_meets_the_first_failing_line() {
     ));
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.drained, report.discarded), (0, 2));
     assert_eq!(
@@ -1338,7 +1338,7 @@ fn owner_loss_of_an_unidentified_header_advances_the_generation() {
     test_seam::arm_stop(&outbox_path(&path), Stop::OwnerStored);
     assert!(
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .is_err()
     );
     assert_eq!(
@@ -1350,7 +1350,7 @@ fn owner_loss_of_an_unidentified_header_advances_the_generation() {
     drop(writer);
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!(
         (
@@ -1397,7 +1397,8 @@ fn owner_loss_of_a_missing_or_foreign_header_advances_the_generation() {
             if interrupted {
                 test_seam::arm_stop(&outbox_path(&path), Stop::OwnerStored);
             }
-            let result = writer.acknowledge_outbox_loss("inspection", Default::default());
+            let result =
+                writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(()));
             if interrupted {
                 assert!(matches!(result, Err(WriterError::Io(_))));
                 assert_eq!(fs::read(outbox_path(&path)).unwrap(), bytes);
@@ -1441,7 +1442,7 @@ fn owner_loss_never_records_discarded_digests() {
     fs::write(outbox_path(&path), forged).unwrap();
     let mut writer = acknowledge_open(&path, &store).unwrap();
     writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     let value = owner_json(&store, 1);
     let recent = value["recent"].as_array().unwrap();
@@ -1474,7 +1475,7 @@ fn owner_loss_resets_the_watch_after_publication() {
     test_seam::arm_stop(&outbox_path(&path), Stop::ReplacementSynced);
     assert!(
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .is_err()
     );
     assert_eq!(
@@ -1485,7 +1486,7 @@ fn owner_loss_resets_the_watch_after_publication() {
     drop(writer);
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.drained, report.discarded), (0, 1));
     let mut expected = before;
@@ -1498,7 +1499,7 @@ fn owner_loss_resets_the_watch_after_publication() {
     let state = store.load_outbox_state(2).unwrap();
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("watch only", Default::default())
+        .acknowledge_outbox_loss("watch only", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!(
         (
@@ -1528,7 +1529,7 @@ fn recovery_publication_refuses_a_changed_carrier_generation() {
         changed.store_carrier_record(&record).unwrap();
     });
     assert!(matches!(
-        writer.acknowledge_outbox_loss("inspection", Default::default()),
+        writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(())),
         Err(WriterError::CarrierGenerationChanged {
             held: 1,
             current: 2
@@ -1706,7 +1707,7 @@ pub(super) fn owner_diagnostic_failures() -> Vec<(WriterError, String)> {
     });
     cases.push((
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .unwrap_err(),
         WriterError::CarrierGenerationChanged {
             held: 1,
@@ -1929,7 +1930,7 @@ fn loss_acknowledgement_appends_the_tagged_prefix() {
         "prefix validation refuses before revocation"
     );
     assert!(matches!(
-        writer.acknowledge_outbox_loss("inspection", Default::default()),
+        writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(())),
         Err(WriterError::OutboxUnusable {
             line: 1,
             column: 1,
@@ -1943,7 +1944,7 @@ fn loss_acknowledgement_appends_the_tagged_prefix() {
     let loss = writer.outbox_loss().unwrap().unwrap();
     assert_eq!((loss.expected_rows, loss.found_rows), (1, 2));
     let report = writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.drained, report.discarded), (1, 1));
     assert_eq!(request_ids(&path).last().unwrap(), "prefix");
@@ -2400,7 +2401,7 @@ fn acknowledging_a_retired_write_preserves_carrier_identities() {
     let before = store.load_carrier_record().unwrap().unwrap();
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("queue inspection", RevokedCounts::default())
+        .acknowledge_outbox_loss("queue inspection", RevokedCounts::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.expected_rows, report.found_rows), (1, 0));
     drop(writer);
@@ -2445,7 +2446,7 @@ fn a_retired_write_is_acknowledged_without_clearing_an_owned_queue() {
     let loss = writer.outbox_loss().unwrap().unwrap();
     assert_eq!((loss.expected_rows, loss.found_rows), (1, 0));
     let report = writer
-        .acknowledge_outbox_loss("queue inspection", RevokedCounts::default())
+        .acknowledge_outbox_loss("queue inspection", RevokedCounts::default(), || Ok(()))
         .unwrap();
     assert_eq!(
         (
@@ -2717,7 +2718,7 @@ fn assert_interrupted_legacy_holder_delivery(
             (ids.len() as u64, 0)
         );
         let loss = writer
-            .acknowledge_outbox_loss("retained holder delivery", Default::default())
+            .acknowledge_outbox_loss("retained holder delivery", Default::default(), || Ok(()))
             .unwrap();
         assert_eq!(
             (loss.expected_rows, loss.found_rows, loss.drained),
@@ -2829,7 +2830,7 @@ fn a_retained_batch_clearing_during_an_interrupted_binding_is_reported_as_a_loss
 
     let mut acknowledgement = acknowledge_open(&path, &store).unwrap();
     let loss = acknowledgement
-        .acknowledge_outbox_loss("retired holder", RevokedCounts::default())
+        .acknowledge_outbox_loss("retired holder", RevokedCounts::default(), || Ok(()))
         .unwrap();
     drop(acknowledgement);
     let mut writer = AuditWriter::open(path.clone(), Some(access(&store))).unwrap();
@@ -2896,7 +2897,7 @@ fn v2_owner_transports_preserve_the_evidence_root() {
     corrupt_middle(&path, 2);
     let mut acknowledging = acknowledge_open(&path, &store).unwrap();
     let report = acknowledging
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.drained, report.discarded), (1, 1));
     assert_eq!(owner_json(&store, 1)["e"], root);

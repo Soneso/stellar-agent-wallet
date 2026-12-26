@@ -1,7 +1,10 @@
-//! Shared audit emission for profile key-writing commands.
+//! Shared audit emission for the commands that write a key of a profile, and
+//! the loader of the profile's audit key.
 //!
-//! Each profile command that writes long-lived key material to the platform
-//! keyring records a `KeyringKeyWritten` row after the write succeeds. Emission
+//! Each `profile` command that writes long-lived key material to the platform
+//! keyring, and `counterparty rotate-hmac-key`, records a `KeyringKeyWritten`
+//! row after the write succeeds. A written signer identity record is a
+//! `SignerIdentityEnrolled` row. Emission
 //! is non-fatal: the key write has already committed, so a row-write failure
 //! logs a warning and never changes the command's outcome or exit code. The row
 //! records only WHICH key slot was written, its keyring coordinates, and, for
@@ -15,7 +18,7 @@ use zeroize::Zeroizing;
 use stellar_agent_core::audit_log::{
     AuditEntry, AuditWriter, BindingCheck, KeyPurpose, audit_writer_refusal,
 };
-use stellar_agent_core::error::WalletError;
+use stellar_agent_core::error::{AuthError, KeyringMissingCause, WalletError};
 use stellar_agent_core::observability::RedactedStrkey;
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile};
 
@@ -165,13 +168,14 @@ pub(super) fn emit_keyring_key_written_with_writer(
 /// Loads and decodes the profile's audit-log chain-root HMAC key from the
 /// platform keyring.
 ///
-/// Thin profile adapter over [`stellar_agent_network::keyring::load_hmac_key_32`],
-/// the single source for chain-root HMAC key loading (using the same
-/// keyring-coordinate discipline and secret-safe error mapping as
-/// [`stellar_agent_network::keyring::keyed_audit_access`]). Its callers are
-/// `profile rotate-audit-key`, which reads the freshly rotated key back to
-/// re-sign the per-file chain-root sidecars, `pool init`, `audit verify`,
-/// `audit reanchor`, and `audit acknowledge-outbox-loss`.
+/// For a command that needs the key itself, to sign or to check the log. It
+/// adds the refusals a profile's key needs to
+/// [`stellar_agent_network::keyring::load_hmac_key_32`], with the secret-safe
+/// error mapping of [`stellar_agent_network::keyring::keyed_audit_access`].
+///
+/// The caller initializes the platform keyring store first. A key that is not
+/// stored yet is an error here; [`absent_key_as_none`] turns that error into
+/// `None` for a caller that can go on without the key.
 ///
 /// A coordinate that names a policy pin, an owner key or the installation's
 /// key is refused before the read, and a key equal to the owner public key of
@@ -205,6 +209,29 @@ pub(in crate::commands) fn load_audit_hmac_key(
     Ok(key)
 }
 
+/// Turns the read failure that means no key is stored yet into `None`; every
+/// other failure stays an error.
+///
+/// Only [`KeyringMissingCause::MissingEntry`] means that. A read that finds no
+/// credential store carries the same `auth.keyring_not_found` code with
+/// another cause, and an audit command that took it for a missing key would
+/// open the log unkeyed.
+///
+/// # Errors
+///
+/// `read`'s own error, unchanged.
+pub(in crate::commands) fn absent_key_as_none<T>(
+    read: Result<T, WalletError>,
+) -> Result<Option<T>, WalletError> {
+    match read {
+        Ok(key) => Ok(Some(key)),
+        Err(WalletError::Auth(AuthError::KeyringNotFound {
+            cause: KeyringMissingCause::MissingEntry,
+        })) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -223,11 +250,8 @@ mod tests {
 
     /// A key-write row advances the tip anchor.
     ///
-    /// This surface opens its writer KEYED, so its rows are ones `audit verify`
-    /// covers — and, before the keyed open was made to carry the anchor store,
-    /// ones the anchor never counted. Removing such a row left the file back at
-    /// the anchored tip and every later check read Current, so the removal was
-    /// undetectable.
+    /// The anchor counts the row, so a log cut back to before it no longer
+    /// matches the anchor and the removal is detected.
     #[test]
     #[serial]
     fn a_key_write_row_advances_the_tip_anchor() {
@@ -284,8 +308,7 @@ mod tests {
     /// `emit_keyring_key_written` writes exactly one `keyring_key_written` row
     /// through the real acquisition path (keyring loader → writer registry →
     /// append), recording the key purpose and keyring coordinates and NO public
-    /// address for an HMAC-key rotation. Guards the #34 emission plumbing shared
-    /// by the key-writing profile commands in push CI.
+    /// address for an HMAC-key rotation.
     #[test]
     #[serial]
     fn emit_keyring_key_written_writes_a_key_written_row() {
@@ -396,6 +419,32 @@ mod tests {
             ),
             "the refusal comes before any read"
         );
+    }
+
+    /// Only a store without the entry means that no key exists yet. A read
+    /// that finds no store carries the same code and stays an error.
+    #[test]
+    #[serial]
+    fn absent_key_as_none_keeps_a_missing_store_an_error() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().expect("mock keyring store");
+        let profile = Profile::builder_testnet_named("absent-key", "s", "a", "n", "a").build();
+        let read = || absent_key_as_none(load_audit_hmac_key(&profile, "absent-key"));
+        assert!(read().expect("a missing entry is no error").is_none());
+
+        let key = &profile.audit_log_hash_chain_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(&key.service, &key.account)
+            .expect("seed audit key");
+        keyring_mock::inject_error(
+            &key.service,
+            &key.account,
+            keyring_core::Error::NoDefaultStore,
+        )
+        .expect("inject");
+        let error = read().expect_err("a missing store is an error");
+        assert_eq!(error.code(), "auth.keyring_not_found");
     }
 
     #[test]

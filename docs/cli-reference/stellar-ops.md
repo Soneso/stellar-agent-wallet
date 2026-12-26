@@ -821,7 +821,7 @@ stellar-agent counterparty evict circle.com --profile alice
 
 ### `stellar-agent counterparty warm-up [flags]`
 
-Refreshes domain names from policy allowlist entries marked `HOME_DOMAIN` and prints a per-domain summary. Stellar strkeys and values containing `:` are skipped. Other malformed domain values fail refresh. A keyring that cannot open is refused with its `auth.*` code before any fetch. If any refresh fails, the command exits `1` and prints `ok:false` with `data`. The `error` then holds the code of the first failed domain and the count of failed domains. Each candidate uses the refresh operation described above.
+Refreshes domain names from policy allowlist entries marked `HOME_DOMAIN` and prints a per-domain summary. Stellar strkeys and values containing `:` are skipped. Other malformed domain values fail refresh. A profile without a policy file has no domains and exits `0`. A policy file or folder that cannot be read refuses with `internal.unexpected_state` and the kind of the failure. A keyring that cannot open is refused with its `auth.*` code before any fetch. If any refresh fails, the command exits `1` and prints `ok:false` with `data`. The `error` then holds the code of the first failed domain and the count of failed domains. Each candidate uses the refresh operation described above.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
@@ -843,7 +843,7 @@ for each domain more often than hourly.
 ### `stellar-agent counterparty rotate-hmac-key [flags]`
 
 Rotates the key selected by `counterparty_cache_key_id`, the profile's keyring service and account reference for cache authentication.
-`stellar-agent profile rotate-counterparty-key <NAME>` writes the same entry (see [profile and governance](profile-and-governance.md)). A different key invalidates existing tags, so listing skips those files. Refresh affected domains with `counterparty refresh <domain>`; `counterparty warm-up` covers the policy candidates described above.
+`stellar-agent profile rotate-counterparty-key <NAME>` writes the same entry (see [profile and governance](profile-and-governance.md)). A different key invalidates existing tags, so listing skips those files. Refresh affected domains with `counterparty refresh <domain>`; `counterparty warm-up` covers the policy candidates described above. The command writes a `keyring_key_written` audit row when the audit key exists and the audit writer is free; otherwise it keeps the new key and logs a warning.
 
 Both commands create the cache directory if it is missing and hold the cache lock while they replace the key. During a refresh they refuse with `counterparty.writer_locked` and keep the key; retry after the refresh. They refuse the reserved places that `counterparty list` refuses, with the same codes.
 

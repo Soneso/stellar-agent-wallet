@@ -152,7 +152,9 @@ fn extract_home_domain_allowlist_from_policy_toml(body: &str) -> Result<Vec<Stri
 /// Runs `stellar-agent counterparty warm-up [--profile <name>]`.
 ///
 /// Returns `0` when all discovered domains refresh successfully, `1` when
-/// profile loading, policy parsing, resolver construction, or any refresh fails.
+/// profile loading, policy reading or parsing, resolver construction, or any
+/// refresh fails. A profile without a policy file has no domains and returns
+/// `0`.
 pub(super) async fn run(args: &WarmUpArgs) -> i32 {
     // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
@@ -181,31 +183,29 @@ pub(super) async fn run(args: &WarmUpArgs) -> i32 {
         }
     };
     let policy_path = policy_dir.join(format!("{profile_name}.toml"));
-    let domains = if policy_path.exists() {
-        match std::fs::read_to_string(&policy_path)
-            .map_err(|e| {
-                WalletError::Internal(InternalError::UnexpectedState {
-                    detail: format!("could not read policy file: {}", e.kind()),
-                })
-            })
-            .and_then(|body| extract_home_domain_allowlist_from_policy_toml(&body))
-        {
-            Ok(domains) => domains,
-            Err(e) => {
-                render::render_json(&Envelope::err(&e));
-                return 1;
-            }
+    // Only a missing file means no domains. Any other failure leaves the
+    // domains unknown, and an `ok` would let their bindings expire unnoticed.
+    let domains = match std::fs::read_to_string(&policy_path) {
+        Ok(body) => extract_home_domain_allowlist_from_policy_toml(&body),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(WalletError::Internal(InternalError::UnexpectedState {
+            detail: format!("could not read policy file: {}", e.kind()),
+        })),
+    };
+    let domains = match domains {
+        Ok(domains) => domains,
+        Err(e) => {
+            render::render_json(&Envelope::err(&e));
+            return 1;
         }
-    } else {
-        Vec::new()
     };
 
-    // The hook logs under this module's target, as the base event did.
+    // The hooks log under this module's target.
     let resolver = match super::prepare_resolver(
         &profile_name,
         &profile,
         |e| tracing::debug!(error = %e, "failed to create counterparty cache directory"),
-        None,
+        |e| tracing::debug!(error = %e, "failed to restrict the mode of the cache directory"),
     ) {
         Ok(r) => r,
         Err(envelope) => {

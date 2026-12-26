@@ -127,8 +127,10 @@ pub enum MigrateError {
 }
 
 /// Result of a migration attempt.
+///
+/// Callers match every variant without a wildcard arm, so a new outcome fails
+/// their build instead of being reported as another one.
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum MigrateOutcome {
     /// The profile is already at a supported schema version (2 or 3); the file
     /// was not touched.

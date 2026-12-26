@@ -2166,15 +2166,17 @@ pub enum ValidationError {
     /// explicitly that the current tip is the one to trust.
     ///
     /// Both anchors are reported as `<entry count>:<end offset>` coordinates;
-    /// `current` is `none` when the log has never been anchored.
+    /// `current` is `none` when the log has never been anchored. When the log
+    /// ends in an unfinished row, the acknowledged run refuses it, so the
+    /// message names that row and how to remove it instead of the flag.
     ///
     /// # Wire code
     ///
     /// `"validation.acknowledgement_required"`.
     #[error(
         "profile '{profile}' audit log would be re-anchored from {current} to {proposed} \
-         (entries:bytes); this accepts the current log as authoritative and cannot be undone — \
-         re-run with --acknowledge-rollback once you have established why the log changed"
+         (entries:bytes); {next_step}",
+        next_step = reanchor_next_step(*unfinished_row)
     )]
     AuditReanchorNotAcknowledged {
         /// The profile whose audit log would be re-anchored.
@@ -2183,6 +2185,9 @@ pub enum ValidationError {
         current: String,
         /// Coordinates the anchor would move to.
         proposed: String,
+        /// Byte offset at which an unfinished last row of the log starts, or
+        /// `None` when the log ends on a complete line.
+        unfinished_row: Option<u64>,
     },
 
     /// `audit reanchor` found entries past the last entry with a valid entry
@@ -2783,6 +2788,29 @@ fn explicit_fee_above_cap_text(argument: &str) -> String {
          classic_max_fee_per_op_stroops; lower {argument} or raise \
          classic_max_fee_per_op_stroops."
     )
+}
+
+/// What the operator does after the re-anchor report, given the byte offset of
+/// an unfinished last row.
+///
+/// The offset counts only once no process appends: a running one can complete
+/// the row and leave another unfinished. A log cut before that row can agree
+/// with its anchor, and then needs no re-anchor.
+fn reanchor_next_step(unfinished_row: Option<u64>) -> String {
+    match unfinished_row {
+        None => "this accepts the current log as authoritative and cannot be undone — \
+                 re-run with --acknowledge-rollback once you have established why the log changed"
+            .to_owned(),
+        Some(offset) => format!(
+            "the last row, which starts at byte {offset}, is not complete, and \
+             --acknowledge-rollback refuses such a log — stop the processes that use this log and \
+             run this command again, because a running one can still be writing the row. If the \
+             row is still reported, cut the file at the byte that run names, as \
+             docs/maintainers/audit-log-recovery.md section 2.3 describes, then run \
+             `audit verify --profile` on the log; --acknowledge-rollback is needed only if that \
+             refuses the log"
+        ),
+    }
 }
 
 fn fee_above_cap_text(per_op: DerivedFee, cap: u32, fee_source: &FeeSource) -> String {
@@ -5380,6 +5408,7 @@ mod tests {
                     profile: "default".to_owned(),
                     current: "12:3400".to_owned(),
                     proposed: "9:2600".to_owned(),
+                    unfinished_row: None,
                 },
                 "validation.acknowledgement_required",
             ),

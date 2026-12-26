@@ -76,7 +76,7 @@ pub(super) async fn run(args: &RefreshArgs) -> i32 {
     };
 
     // ── Step 2: prepare the cache directory and construct the resolver.
-    // The hooks log under this module's target, as the base events did.
+    // The hooks log under this module's target.
     let resolver = match super::prepare_resolver(
         &profile_name,
         &profile,
@@ -86,9 +86,7 @@ pub(super) async fn run(args: &RefreshArgs) -> i32 {
                 "failed to create counterparty cache directory"
             );
         },
-        Some(|e| {
-            tracing::debug!(error = %e, "failed to set 0o700 mode on cache directory");
-        }),
+        |e| tracing::debug!(error = %e, "failed to restrict the mode of the cache directory"),
     ) {
         Ok(r) => r,
         Err(envelope) => {

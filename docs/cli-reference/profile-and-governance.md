@@ -33,7 +33,7 @@ To recover from `profile.non_overlayable_field`, remove the variable or overlay 
 
 The `profile` group creates, lists, shows, migrates, and deletes profiles. It also enrolls and rotates the keyring-backed keys a profile names, signs and checks policies, enables protections, resets window and MPP state, and halts and resumes a profile's agent actions. A profile is a per-environment TOML config (schema version 2 for standard testnet and mainnet, or version 3 for protected testnet) binding a CAIP-2 chain id, a protection level, an RPC endpoint, keyring entry references, thresholds, and the active policy engine. Wallet secrets are stored in the keyring, and profiles reference their entries. An endpoint URL can still embed a credential.
 
-The nine key-writing commands (`init`, `enroll-signer`, `enroll-owner-key`, `enroll-rpc-credential`, and the five key-rotation subcommands) each write a `keyring_key_written` audit row recording the key purpose and, where applicable, the redacted public address, when the profile's audit key exists. Without the audit key the command keeps the key it wrote, logs a warning, and writes no row. `enroll-signer` also writes a `signer_identity_enrolled` row, with the record's keyring coordinate, the redacted public address, and the role, after it writes the signer identity record; `enroll-signer --repair-identity` writes that row alone. `bind-signer` writes it with tool `profile_bind_signer` when the owner signs a binding. `reset-window-state` writes the `keyring_key_written` row when the reset mints the window-state key on first use. `init` writes one `keyring_key_written` row for each key it creates: the audit, commit-nonce, and attestation keys. When it enrolls the signer, it writes the two rows of `enroll-signer`. All its rows carry the tool name `profile_init`.
+The ten key-writing commands (`init`, `enroll-signer`, `enroll-owner-key`, `enroll-rpc-credential`, the five key-rotation subcommands, and `counterparty rotate-hmac-key`) each write a `keyring_key_written` audit row recording the key purpose and, where applicable, the redacted public address, when the profile's audit key exists. Without the audit key the command keeps the key it wrote, logs a warning, and writes no row. `enroll-signer` also writes a `signer_identity_enrolled` row, with the record's keyring coordinate, the redacted public address, and the role, after it writes the signer identity record; `enroll-signer --repair-identity` writes that row alone. `bind-signer` writes it with tool `profile_bind_signer` when the owner signs a binding. `reset-window-state` writes the `keyring_key_written` row when the reset mints the window-state key on first use. `init` writes one `keyring_key_written` row for each key it creates: the audit, commit-nonce, and attestation keys. When it enrolls the signer, it writes the two rows of `enroll-signer`. All its rows carry the tool name `profile_init`.
 
 `profile list` lists all profile names and takes no profile selector. `profile delete <NAME>` requires its positional name and accepts no `--profile`. Every other `profile` subcommand accepts `--profile <NAME>`. `enable-protections` (visible alias `enable-mainnet`) requires an explicit nondefault protected profile. `bind-signer`, `policy-check`, `policy add-counterparty`, and `apply-fragment` require `--profile <NAME>`. For `init`, `enroll-signer`, `enroll-owner-key`, `enroll-rpc-credential`, and `sign-policy` it is the only form and resolves in the order the index documents: the flag, then `STELLAR_AGENT_PROFILE`, then `"default"`. For `show`, `migrate`, the `rotate-*` subcommands, `reset-window-state`, `reset-mpp-state`, `halt`, and `resume`, supply exactly one positional `<NAME>` or `--profile <NAME>`. These commands require an explicit selection. `reset-mpp-state` requires `--acknowledge`; `profile delete` requires typed-name confirmation and `--protected` for protected profiles.
 
@@ -120,7 +120,7 @@ Later writes remain possible; stop every user of the profile first.
 The JSON data contains `profile`, `backend`, `removed`, `not_found`, `kept_as_shared`, `left_external`, `unlocatable`, and `still_present`.
 `backend` labels the searched keyring backend: `platform`, `headless-env`, or `headless-dpapi`.
 A refused run reports `unrecognized` when `STELLAR_AGENT_KEYRING_BACKEND` names no known backend.
-`removed` lists a keyring entry only when that backend held it and deletion removed it.
+`removed` lists a keyring entry only when that backend held it and deletion removed it, and a file, lock, or directory only when it was there and deletion removed it. That includes a profile lock that the deletion itself created.
 `not_found` lists the enrolled signer's entry when the profile owns it and that backend did not hold it.
 A resumed run also lists a signer there that the interrupted run removed.
 Other absent entries are not reported.
@@ -874,12 +874,24 @@ The `profile sign-policy` hint appears whenever `policy_needs_signature` is
 Before its first write, the ceremony writes the spending preview to stderr
 as one JSON line. It holds `phase = "before_write"` and the
 `spending_summary` of the rebound policy, with
-`authority_status = "requires_signature"`; the summary is `null` when no
-signed policy was read. It summarizes the body `profile sign-policy` signs
-from the written file, with the sequence signing assigns. A preview that cannot be written refuses with
+`authority_status = "requires_signature"`. It summarizes the body
+`profile sign-policy` signs from the written file, with the sequence signing
+assigns. A policy pin or a signed installed policy gives that sequence, so a
+second `--rotate` before signing also shows a summary. Without both, the
+summary is `null` and the pin step refuses. A pin whose lock file is missing
+cannot be read: the command refuses with `policy.pin_absent` before the preview
+and writes nothing.
+
+`window_state` in the preview is `recorded` when spending history exists for
+the profile and `no_history` otherwise. The command reads that state without a
+lock and does not rewrite it. It refuses before the preview, and writes nothing,
+when the window state is altered, unreadable, or without its key or file. The
+code is the one `--check` reports, mostly `policy.window_state_unverifiable`.
+
+A preview that cannot be written refuses with
 `profile.spending_preview_unwritable`, and nothing is written. Every later
 refusal carries the preview at `error.details.preview`, and the result
-repeats the summary as `spending_summary`.
+repeats `spending_summary` and `window_state`.
 
 After the spending preview, the ceremony takes the policy authoring guard and rechecks the file, nonce presence, and preview pin.
 A changed body refuses with `profile.enable_protections_precondition` and `policy_file: changed during enablement`.
@@ -2311,9 +2323,9 @@ In every row, an unauthenticated tail also requires `--acknowledge-unauthenticat
 
 The first row covers both anchor refusals: an anchor that disagrees with the log (`audit.tip_anchor_mismatch`), and an absent anchor on a log that shows it was anchored before (`audit.tip_anchor_missing`). In the binding-changed rows, an absent anchor disagrees when a chain-root sidecar or the row evidence of the missing-anchor rule shows prior anchoring. Without evidence it agrees.
 
-A flag the matrix does not require is ignored. The binding is checked before the repair writer opens, and the anchor's disagreement is decided again under the writer's lock. A missing flag changes nothing and exits `1` with `validation.acknowledgement_required`, naming the flag. Without `--acknowledge-rollback` on an equal or absent binding the command reports the anchor in force and the anchor it would write, both as `<entry count>:<byte offset>`, changes nothing, and exits `1` with `validation.acknowledgement_required`. Moving the anchor forgives whatever made the log disagree with it, and the command cannot tell a restored backup from tampering. That judgment is the operator's, and the operator makes it before the anchor moves.
+A flag the matrix does not require is ignored. The binding and the flags are checked before the repair writer opens. For a changed binding, the anchor's disagreement is decided again under the writer's lock. A missing flag changes nothing and exits `1` with `validation.acknowledgement_required`, naming the flag. Without `--acknowledge-rollback` on an equal or absent binding the command reports the anchor in force and the anchor it would write, both as `<entry count>:<byte offset>`, changes nothing, and exits `1` with `validation.acknowledgement_required`. This report takes no lock and needs no audit key, so it also answers beside a running server. It covers the log as long as it was when the command opened it. It names a last row that is not complete by its byte offset, because `--acknowledge-rollback` refuses such a log. The message then gives the steps that remove the row; see [Truncated last entry](../maintainers/audit-log-recovery.md#23-truncated-last-entry). Moving the anchor forgives whatever made the log disagree with it, and the command cannot tell a restored backup from tampering. That judgment is the operator's, and the operator makes it before the anchor moves.
 
-After the operator investigates, reanchor accepts an intact prefix with the required flags. It replays the whole log first and refuses a broken chain. It writes the current tip as the anchor, bumps the current path's re-anchor counter held in the keyring once, and appends the rows, each carrying that count. `rollback_acknowledged` names the superseded anchor. `binding_changed` names the anchor of the log path the previous binding named, or none when the record was unreadable. The rows are permanent: the log carries its own record that a rollback or a binding change was accepted. The new binding is stored last, so a run that stops earlier leaves the refusal in place, and an absent binding is recorded after a rollback repair. The envelope lists the conditions acknowledged and how the recorded binding compared.
+After the operator investigates, reanchor accepts an intact prefix with the required flags. It replays the whole log first and refuses a broken chain. It repairs a log unkeyed only when no audit key is stored; a key that cannot be read or used refuses with the code of that read. It writes the current tip as the anchor, bumps the current path's re-anchor counter held in the keyring once, and appends the rows, each carrying that count. `rollback_acknowledged` names the superseded anchor. `binding_changed` names the anchor of the log path the previous binding named, or none when the record was unreadable. The rows are permanent: the log carries its own record that a rollback or a binding change was accepted. The new binding is stored last, so a run that stops earlier leaves the refusal in place, and an absent binding is recorded after a rollback repair. The envelope lists the conditions acknowledged and how the recorded binding compared.
 
 Queued consent, rejection, halt, and resume rows follow the repair rows and are counted in `outbox_drained`. A drain refusal leaves the repair in force and exits `0`. It omits `outbox_drained`, since every queued row stays queued, and lists the refusal under `warnings`: `audit.outbox_unusable`, `audit.outbox_busy`, `audit.outbox_rows_missing`, or the condition an append refused on, such as `audit.io_error`.
 
@@ -2338,10 +2350,12 @@ Stop the process holding the profile's writer and inspect the queued rows first.
 `--reason` is required, non-empty, and recorded with the audit string bound.
 
 The command checks the tip anchor, checks that the loss holds and, when the committed prefix is intact, that every committed row parses and is an operator row.
+It records `audit_outbox_loss_acknowledged` with the number of approvals and grants it removes next.
 It then removes from the approval inbox every unexpired entry that holds an attestation or a recorded passkey assertion and is neither consumed nor rejected, and revokes every toolset grant.
+A run that stops before the removal is complete leaves the loss in place: a rerun records it again with what is still present, then completes the removal.
 It writes no `revoked` state to a durable mainnet approval record.
 A mainnet consent whose queued audit row was lost still cannot authorize: before a signing key loads, the commit requires the row's exact Delivered evidence and refuses with `approval.consent_undelivered`.
-It records `audit_outbox_loss_acknowledged`, appends the committed prefix when it is intact and nothing otherwise, resets the commitment, and empties the outbox, discarding every other line.
+It appends the committed prefix when it is intact and nothing otherwise, resets the commitment, and empties the outbox, discarding every other line.
 Under owner state, it appends the authenticated prefix, stores the owner item, and publishes the next generation line.
 A loss of the retired generation alone leaves the active queue unchanged.
 Approve affected actions again to record fresh consent.

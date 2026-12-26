@@ -20,6 +20,7 @@
 
 use keyring_core::Entry as KeyringEntry;
 use stellar_agent_core::{
+    audit_log::KeyPurpose,
     envelope::Envelope,
     error::WalletError,
     profile::{
@@ -34,8 +35,10 @@ use stellar_agent_network::counterparty::cache::{
 use stellar_agent_network::keyring::{
     KeyringOperation, map_keyring_operation_error, rotate_keyring_secret_32,
 };
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use super::audit_emit::emit_keyring_key_written;
 use crate::commands::counterparty::{counterparty_cache_dir, to_counterparty_envelope};
 use crate::common::profile_access::{
     ProfileAccessError, profile_access_envelope, reconcile_loaded_profile,
@@ -213,7 +216,11 @@ pub(in crate::commands) fn prepare_key_rotation(
 }
 
 /// Shared counterparty cache HMAC rotation core for `profile
-/// rotate-counterparty-key` and `counterparty rotate-hmac-key`.
+/// rotate-counterparty-key` and `counterparty rotate-hmac-key`: replaces the
+/// key and writes its `keyring_key_written` row, which names `tool`.
+///
+/// The row is best effort, as [`emit_keyring_key_written`] documents: without
+/// an available audit writer the rotation stands and a warning is logged.
 ///
 /// The new key is written by [`rotate_cache_key`], under the lock that a refresh
 /// holds. `log_profile_access` runs on a refused profile and
@@ -222,17 +229,18 @@ pub(in crate::commands) fn prepare_key_rotation(
 ///
 /// # Errors
 ///
-/// The envelope of the refusal. Every refusal keeps the stored key:
-/// `counterparty.writer_locked` while a refresh runs, `counterparty.io` when the
-/// cache directory cannot be used, and the keyring's own code for a failed key
-/// write.
+/// The envelope of the refusal: `counterparty.writer_locked` while a refresh
+/// runs, `counterparty.io` when the cache directory cannot be used, and the
+/// keyring's own code for a failed key write. Every refusal keeps the stored key
+/// and writes no row.
 pub(in crate::commands) fn rotate_counterparty_cache_key(
+    tool: &str,
     resolved: &ResolvedProfileName,
     load_profile: impl FnOnce(&str) -> Result<Profile, loader::ProfileLoadError>,
     init_keyring: impl FnOnce() -> Result<(), WalletError>,
     log_profile_access: impl FnOnce(&ProfileAccessError),
     log_rotation_error: impl FnOnce(&CacheKeyRotationError),
-) -> Result<Profile, Envelope<()>> {
+) -> Result<(), Envelope<()>> {
     let profile = prepare_key_rotation(
         resolved,
         load_profile,
@@ -248,7 +256,16 @@ pub(in crate::commands) fn rotate_counterparty_cache_key(
             CacheKeyRotationError::Cache(e) => to_counterparty_envelope(&e),
             CacheKeyRotationError::Key(e) => Envelope::err(&e),
         })?;
-    Ok(profile)
+    emit_keyring_key_written(
+        &profile,
+        &resolved.name,
+        tool,
+        KeyPurpose::CounterpartyCacheHmac,
+        &profile.counterparty_cache_key_id,
+        None,
+        &Uuid::new_v4().to_string(),
+    );
+    Ok(())
 }
 
 /// Logs a shared HMAC-like key rotation failure under this module's tracing

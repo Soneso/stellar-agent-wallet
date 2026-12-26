@@ -40,7 +40,7 @@ stellar-agent audit reanchor --profile <name> --acknowledge-rollback
 
 When the profile's audit binding has also changed, the verb needs `--acknowledge-binding-change` as well; see section 4. For an unauthenticated tail it also needs `--acknowledge-unauthenticated-tail`: it appends `audit_entries_quarantined { quarantined_count }` directly after those entries, then its `audit_tip_anchored` rows, and reports `quarantined_rows`. Without the flag it exits 1 with `validation.acknowledgement_required` and writes nothing. A tail that ends on a rotation handoff without a valid tag refuses with `internal.unexpected_state`, whose detail begins `audit.reanchor_failed` and names that line; remove the line, then rerun the repair.
 
-The reporting form prints the anchor in force and the anchor it would write, both as `<entry count>:<byte offset>`, and exits 1. A stored anchor that cannot be parsed at all is reported as `unusable (<field count> colon-separated fields, <n> bytes)` rather than echoed. This includes a corrupted value and a value in another format. The acknowledging form replaces it. Every other verb refuses on such a value: reading it as "nothing is anchored" would turn a corrupted anchor into a silently disarmed guard. The reporting form writes no row and no anchor; at an absent path it creates the empty log (section 11). The acknowledging form replays the whole log first (a log whose own chain is broken is refused here, not blessed). It writes the current tip as the anchor, increments a monotonic per-path re-anchor counter in the keyring, and appends an `audit_tip_anchored` row naming the superseded anchor. That row is permanent: the log carries its own record that a rollback was accepted, including how far back it went.
+The reporting form reads the log as long as it was when opened. It names a last row that is not complete by its byte offset, because the acknowledging form refuses such a log, and it names the steps of section 2.3. It prints the anchor in force and the anchor it would write, both as `<entry count>:<byte offset>`, and exits 1. A stored anchor that cannot be parsed at all is reported as `unusable (<field count> colon-separated fields, <n> bytes)` rather than echoed. This includes a corrupted value and a value in another format. The acknowledging form replaces it. Every other verb refuses on such a value: reading it as "nothing is anchored" would turn a corrupted anchor into a silently disarmed guard. The reporting form only reads: it takes no lock, needs no audit key, and creates nothing at an absent path, so it also answers beside a running server. The acknowledging form replays the whole log first (a log whose own chain is broken is refused here, not blessed). It writes the current tip as the anchor, increments a monotonic per-path re-anchor counter in the keyring, and appends an `audit_tip_anchored` row naming the superseded anchor. That row is permanent: the log carries its own record that a rollback was accepted, including how far back it went.
 
 **Growth underneath a live writer** refuses with the reason "the log is longer than the writer's last append". The writer stays latched after that refusal. Stop the process, preserve a copy of the log, and inspect the added bytes. They can be the writer's own: a write that failed after its row reached the file leaves that row in the log, and the next append refuses it as growth. The anchor then names the row that was refused, not the one in the log, so the two counts can be equal while the last entries differ. An intact row of the writer stays in the log. Restore the last known intact prefix only after establishing which bytes are foreign or torn. Verify the repaired chain, then use the reporting and acknowledging `audit reanchor` forms above if the owed-row anchor requires repair. A chain that does not verify needs its bytes repaired first, because re-anchoring cannot fix a splice, unless `audit verify` reports only `rotation_handoff_in_active_file` and that handoff is the intact last line of the log: `audit reanchor` then finishes the rotation. An intact tail ahead of the anchor at open remains acceptable, including a tail left by an anchor-write outage.
 
@@ -130,7 +130,14 @@ The active log's last line is not parseable JSON: the process died mid-append, b
 
 A complete last row that lacks only its newline is not torn. The writer adds the newline before it appends, once its checks accept the file. A file that ends before its anchored offset still refuses as a tip-anchor mismatch (section 1), also when only the newline is missing.
 
-Recovery: the entries before it are intact. Truncate the file to the end of the last complete line, then reopen. `stellar-agent audit verify <log-path>` confirms the result. Expect a tip-anchor mismatch on the next acquisition if the truncation removed a row the anchor had already counted; section 1 applies.
+Recovery: the entries before it are intact.
+
+1. Stop every process that uses this log. A running one can still be writing the row.
+2. Run `stellar-agent audit reanchor --profile <name>` without another option. It names the byte offset at which an incomplete last row starts, and changes nothing. If it names none, the row was completed and nothing has to be cut.
+3. Keep a copy of the file, then truncate it to that number of bytes, which is the end of the last complete line.
+4. Run `stellar-agent audit verify --profile <name> <log-path>`. When it accepts the log, the anchor agrees and no re-anchor is needed.
+
+Expect a tip-anchor mismatch in step 4 if the truncation removed a row the anchor had already counted; section 1 applies.
 
 A row with whitespace before or after its JSON refuses with `audit.parse_error` in the writer and in `audit verify`. The writer never writes one; a text editor that ends lines with `\r\n` does. Recovery: restore the file from a copy with its original bytes, then reopen.
 
@@ -325,7 +332,7 @@ Only operator rows (`approval_attested`, `approval_attested_remote`, `approval_r
 - before each row of its own;
 - when the MCP server exits on client EOF, on SIGINT or SIGTERM on Unix, or on Ctrl-C, Ctrl-Break, or console close on Windows, for cached keyed writers except those marked for eviction.
 
-A command that consumes an approval acquires the writer after it reads the approval and before it loads a signing key. A queued consent row is therefore in the log before the key is touched, unless the drain defers its batch; a protected consumption then refuses. `audit reanchor` drains after its repair rows. The repair writer never drains when it opens, and its reporting form never drains.
+A command that consumes an approval acquires the writer after it reads the approval and before it loads a signing key. A queued consent row is therefore in the log before the key is touched, unless the drain defers its batch; a protected consumption then refuses. `audit reanchor` drains after its repair rows. The repair writer never drains when it opens, and the reporting form opens no writer.
 
 **Legacy state only.** **Delivery.** A crash between commitment reset and truncation leaves zero state and complete lines whose rows end the log.
 The next drain recognizes that batch, truncates the outbox, and appends nothing.
@@ -401,11 +408,12 @@ stellar-agent audit acknowledge-outbox-loss --profile default --reason "Queue in
 
 The command checks the log's tip anchor and takes its writer and drain locks.
 It checks that the loss holds. When the committed prefix is intact, every committed line must parse and be an operator row.
+It appends `audit_outbox_loss_acknowledged` with the number of approvals and grants it removes next.
 It then removes from the approval inbox every unexpired entry that holds an attestation or a recorded passkey assertion and is neither consumed nor rejected, and revokes every toolset grant.
 It writes no `revoked` state to a durable mainnet approval record.
 A mainnet consent whose queued row was lost still cannot authorize: the commit requires the row's exact Delivered evidence and refuses with `approval.consent_undelivered`.
 Undecided requests remain.
-It appends `audit_outbox_loss_acknowledged`, appends the committed prefix when it is intact and nothing otherwise, stores zero state, and truncates the outbox, discarding every other line.
+It then appends the committed prefix when it is intact and nothing otherwise, stores zero state, and truncates the outbox, discarding every other line.
 The operator approves affected actions again, creating new consent rows.
 
 The result reports `profile`, `expected_rows`, `found_rows`, `drained`, `discarded`, `revoked_approvals`, and `revoked_grants`. `discarded` counts the complete lines the truncation dropped without appending them.
@@ -415,7 +423,7 @@ No divergence refuses with `audit.outbox_loss_not_found` and writes no acknowled
 An intact committed line that does not parse, or that is not an operator row, refuses with `audit.outbox_unusable` before anything is revoked or written.
 Follow section 8.1 for that line, then rerun the acknowledgement.
 An append refusal after the acknowledgement row leaves the queue and commitment in place; a rerun records the loss again.
-A crash after revocation leaves the loss in place; rerunning revokes any remaining permissions.
+A crash or a failed removal after the acknowledgement row leaves the loss in place too. The rerun counts and removes what is still present, so the rows together can count an item twice, never too few.
 `audit verify` reports each acknowledgement as an `outbox_loss_acknowledged` warning without changing the chain verdict.
 
 **Retired-watch refusal.** A detail that names a retired audit outbox generation reports a change to the watched state of the generation the last carrier binding retired (section 8.4).
@@ -893,7 +901,7 @@ record; keep it with the incident record.
 
 1. Restore the trusted key from a copy of that keyring entry, such as a keychain backup, to the entry the profile's `audit_log_hash_chain_key_id` names. The log, its anchor, and its entry tags then verify as before, and `audit verify --profile <name> <log-path>` confirms it.
 2. Without a copy, the existing log stays evidence that only its hash chain checks. Stop the processes that use the profile, then move every file of the log out of the audit directory with the incident record: the active file, its rotated files, their `.root_hmac` sidecars, `<log>.pruned` and its sidecar, and `<log>.outbox`. `stellar-agent audit verify <saved-log>` without `--profile` still walks the moved chain.
-3. Remove the corrupt keyring entry with the platform keyring tool, such as Keychain Access on macOS, Seahorse on Linux, or Credential Manager on Windows.
+3. Remove the corrupt keyring entry with the platform keyring tool, such as Keychain Access on macOS, Seahorse on Linux, or Credential Manager on Windows. While it is there, `audit reanchor --acknowledge-rollback` refuses with the code of the key read.
 4. Run `stellar-agent audit reanchor --profile <name> --acknowledge-rollback`. The stored anchor still names the moved log, so the new, empty log is refused with `audit.tip_anchor_mismatch` until this re-anchor acknowledges it. When the keyring still commits queued operator rows of the moved outbox, the repair stands and the envelope's `warnings` list `audit.outbox_rows_missing`; acknowledge that loss as in section 8.3 before the next step. That acknowledgement also applies under owner state (section 8.6).
 5. Run `stellar-agent profile rotate-audit-key <name>` to mint a new key. Its first keyed acquisition puts entry tags in force on the new log.
 
@@ -946,17 +954,16 @@ A broken or shortened history needs the recovery below.
 4. Run the repair against the now empty path:
 
 ```
-stellar-agent audit reanchor --profile <name>               # creates the empty log, writes no row, exits 1
+stellar-agent audit reanchor --profile <name>               # writes nothing, exits 1
 stellar-agent audit reanchor --profile <name> --acknowledge-rollback
 ```
 
-The reporting form creates the empty log at the path, writes no row and no
-anchor, and prints the anchor in force and `none` as the anchor it would
-write. The acknowledging form appends the log's first row, a
-`rollback_acknowledged` row naming the superseded anchor, anchors it, bumps the
-re-anchor counter, and drains the audit outbox; it creates the log as well when
-the reporting form did not run. `audit verify <log-path>` then verifies the new
-log from the zero seed. The moved files keep the earlier history.
+The reporting form creates nothing at the path and prints the anchor in force
+and `none` as the anchor it would write. The acknowledging form creates the log
+and appends its first row, a `rollback_acknowledged` row naming the superseded
+anchor. It anchors that row, bumps the re-anchor counter, and drains the audit
+outbox. `audit verify <log-path>` then verifies the new log from the zero seed.
+The moved files keep the earlier history.
 
 The prune and `audit verify` pick the start of the retained history by one
 rule: the zero seed without a marker, and otherwise the seed the marker records

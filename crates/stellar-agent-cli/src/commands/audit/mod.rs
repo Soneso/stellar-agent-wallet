@@ -6,9 +6,9 @@
 //!   integrity from the oldest rotated file to the current active file.
 //! - [`reanchor`]: move the log's keyring-held tip anchor to its current tip
 //!   after an operator-acknowledged rollback or audit binding change.
-//! - `acknowledge-outbox-loss`: remove the profile's decided approvals from
-//!   its approval inbox and revoke its toolset grants, then record the loss
-//!   of queued operator rows.
+//! - `acknowledge-outbox-loss`: record the loss of queued operator rows, then
+//!   remove the profile's decided approvals from its approval inbox and revoke
+//!   its toolset grants.
 //! - `bind-carriers`: record the identities of the audit lock files and start
 //!   a new outbox generation, with every wallet process stopped.
 //!
@@ -26,6 +26,8 @@ mod verify;
 use clap::{Args, Subcommand};
 use stellar_agent_core::audit_log::{TipAnchorStoreError, WriterError};
 use stellar_agent_core::error::{InternalError, ValidationError, WalletError};
+
+use crate::commands::approve::approval_store_open_error;
 
 /// Loads the profile named by an audit verb's `--profile`, reconciled, and
 /// maps the failure into the CLI envelope model. A refusal is logged at debug
@@ -89,6 +91,9 @@ fn starts_with_audit_wire_code(text: &str) -> bool {
 /// - A tip-anchor store error that carries a classified keyring
 ///   [`AuthError`](stellar_agent_core::error::AuthError) reports that `auth.*`
 ///   code, through [`tip_anchor_keyring_refusal`].
+///
+/// - A failed removal of approvals or grants reports the `approval.*` code of
+///   [`approval_store_open_error`], as a failed open of their stores does.
 ///
 /// Everything else carries `fallback_code`, unless its own text already starts
 /// with an `audit.*` code. `fallback_code` is the caller's own label for "this
@@ -159,6 +164,7 @@ pub(super) fn audit_writer_error(
         WriterError::KeyedLogNeedsKey { .. } | WriterError::OutboxEvidenceUnusable { .. } => {
             stellar_agent_core::audit_log::audit_writer_refusal(profile_name, e)
         }
+        WriterError::RevocationFailed(error) => approval_store_open_error(error),
         // A keyring refusal in the tip-anchor store reports its `auth.*` code.
         // Any other store error, such as a corrupt stored value, keeps its
         // `audit.tip_anchor_unavailable` detail.

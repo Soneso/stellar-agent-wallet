@@ -1178,7 +1178,7 @@ again; there is no idempotency key or stored signature.
 
 ### Key-write emission sites
 
-Each profile command that writes long-lived key material to the keyring records a `keyring_key_written` row after the write succeeds, naming the key slot (`key_purpose`) and the keyring coordinates. The signer and owner-key enroll commands additionally record a redacted (first-5-last-5) public address; the RPC credential enrollment and the HMAC-key rotations record none. The row NEVER carries a key value, seed, base64 material, or any derived secret.
+Each `profile` command that writes long-lived key material to the keyring, and `counterparty rotate-hmac-key`, records a `keyring_key_written` row after the write succeeds, naming the key slot (`key_purpose`) and the keyring coordinates. The signer and owner-key enroll commands additionally record a redacted (first-5-last-5) public address; the RPC credential enrollment and the HMAC-key rotations record none. The row NEVER carries a key value, seed, base64 material, or any derived secret.
 
 | Command | `key_purpose` | Public address |
 | --- | --- | --- |
@@ -1190,6 +1190,7 @@ Each profile command that writes long-lived key material to the keyring records 
 | `profile rotate-nonce-key` | `nonce_hmac` | none |
 | `profile rotate-attestation-key` | `attestation_hmac` | none |
 | `profile rotate-counterparty-key` | `counterparty_cache_hmac` | none |
+| `counterparty rotate-hmac-key` | `counterparty_cache_hmac` | none |
 | `profile rotate-audit-key` | `audit_hash_chain_hmac` | none |
 | `profile rotate-policy-state-key` | `policy_window_state_hmac` | none |
 

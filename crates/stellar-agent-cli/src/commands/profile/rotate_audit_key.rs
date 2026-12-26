@@ -87,9 +87,7 @@ use stellar_agent_core::audit_log::{
     resign_chain_root_sidecars, verify::VerifyError, verify_entry_tags,
 };
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{
-    AuthError, InternalError, KeyringMissingCause, ValidationError, WalletError,
-};
+use stellar_agent_core::error::{AuthError, InternalError, ValidationError, WalletError};
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::name::shell_word;
@@ -106,7 +104,9 @@ use crate::common::profile_access::{
 };
 use crate::common::render;
 
-use super::audit_emit::{emit_keyring_key_written_with_writer, load_audit_hmac_key};
+use super::audit_emit::{
+    absent_key_as_none, emit_keyring_key_written_with_writer, load_audit_hmac_key,
+};
 use super::key_ops::{RotationPreludeError, prepare_key_rotation, rotate_hmac_like_key};
 use super::profile_target;
 
@@ -134,14 +134,8 @@ pub(super) fn existing_audit_key(
     profile: &Profile,
     profile_name: &str,
 ) -> Result<Option<Zeroizing<[u8; 32]>>, WalletError> {
-    match load_audit_hmac_key(profile, profile_name) {
-        Ok(key) => Ok(Some(key)),
-        // An absent entry is the only cause that means no key exists yet.
-        Err(WalletError::Auth(AuthError::KeyringNotFound {
-            cause: KeyringMissingCause::MissingEntry,
-        })) => Ok(None),
-        Err(error) => Err(unusable_stored_key(error, profile_name)),
-    }
+    absent_key_as_none(load_audit_hmac_key(profile, profile_name))
+        .map_err(|error| unusable_stored_key(error, profile_name))
 }
 
 /// Opens the profile's audit writer under `hmac_key`, the chain-root key

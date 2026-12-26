@@ -11,6 +11,7 @@
 //! is kept under the retired name the result reports. An interrupted run
 //! leaves a staged generation that refuses every other open with
 //! `audit.carrier_binding_incomplete`, and a rerun finishes it.
+use crate::commands::profile::audit_emit::absent_key_as_none;
 use crate::common::help;
 use crate::common::{profile_access::load_profile_reconciled, render};
 use clap::Args;
@@ -18,7 +19,7 @@ use serde::Serialize;
 use stellar_agent_core::{
     audit_log::{AuditWriter, BindingCheck, CarrierBindingReport},
     envelope::Envelope,
-    error::{AuthError, WalletError},
+    error::WalletError,
     profile::{ResolvedProfileName, schema::Profile},
 };
 use stellar_agent_network::keyring::{
@@ -66,20 +67,20 @@ pub(super) async fn run(args: &BindCarriersArgs) -> i32 {
 
 /// Binds the carriers of `profile`'s log. A profile without an audit key yet
 /// binds through the unkeyed open, so minting the first key later needs no
-/// second binding.
+/// second binding. Every other failure to read the key refuses.
 fn bind_profile(profile: &Profile, name: &str) -> Result<CarrierBindingReport, WalletError> {
-    let opened = match keyed_audit_access(profile, name, BindingCheck::CheckOnly) {
-        Ok(access) => AuditWriter::open_for_carrier_binding(profile.audit_log_path.clone(), access),
-        Err(WalletError::Auth(AuthError::KeyringNotFound { .. })) => {
-            AuditWriter::open_for_carrier_binding_unkeyed(
-                profile.audit_log_path.clone(),
-                KeyringTipAnchorStore::shared(
-                    &profile.audit_log_hash_chain_key_id,
-                    &profile.audit_log_path,
-                ),
-            )
+    let access = absent_key_as_none(keyed_audit_access(profile, name, BindingCheck::CheckOnly))?;
+    let opened = match access {
+        Some(access) => {
+            AuditWriter::open_for_carrier_binding(profile.audit_log_path.clone(), access)
         }
-        Err(error) => return Err(error),
+        None => AuditWriter::open_for_carrier_binding_unkeyed(
+            profile.audit_log_path.clone(),
+            KeyringTipAnchorStore::shared(
+                &profile.audit_log_hash_chain_key_id,
+                &profile.audit_log_path,
+            ),
+        ),
     };
     let mut writer = opened
         .map_err(|error| super::audit_writer_error(&error, "audit.carrier_binding_failed", name))?;
@@ -101,6 +102,7 @@ mod tests {
         AuditEntry, KeyedAuditAccess, OutboxState, TipAnchorStore, WriterError, outbox_path,
         tip_anchor::InMemoryTipAnchorStore,
     };
+    use stellar_agent_core::error::AuthError;
     use zeroize::Zeroizing;
 
     fn access(store: &Arc<InMemoryTipAnchorStore>) -> KeyedAuditAccess {

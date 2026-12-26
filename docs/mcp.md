@@ -1159,8 +1159,8 @@ drains the audit outbox. A queue without owner state commits its count and
 chain head in the platform keyring. A missing, changed, or reordered committed
 row refuses acquisition with `audit.outbox_rows_missing`, before a signing key
 loads. The operator investigates and runs `audit acknowledge-outbox-loss`, which
-removes decided, unexpired approvals from the approval inbox and revokes toolset
-grants before recording the loss. A queue under owner state authenticates each
+records the loss, then removes decided, unexpired approvals from the approval
+inbox and revokes toolset grants. A queue under owner state authenticates each
 row by its tag and commits delivered batches. A dropped tail of queued rows that
 carry no reference, such as halt and resume rows, is not detected before
 delivery. A protected commit whose queued consent row was not delivered refuses

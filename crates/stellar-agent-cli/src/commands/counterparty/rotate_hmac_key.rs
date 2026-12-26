@@ -1,9 +1,14 @@
 //! `stellar-agent counterparty rotate-hmac-key [--profile <name>]`: rotate the
 //! per-profile counterparty cache HMAC key.
 //!
-//! After rotation, existing cache files will fail HMAC verification and should
-//! be refreshed with `stellar-agent counterparty warm-up` or targeted
-//! `stellar-agent counterparty refresh <home-domain>` calls.
+//! After rotation, existing cache files fail HMAC verification.
+//! `stellar-agent counterparty refresh <home-domain>` rewrites the file of one
+//! domain, and `stellar-agent counterparty warm-up` those of the `HOME_DOMAIN`
+//! entries in the policy's `counterparty_allowlist` criteria.
+//!
+//! `profile rotate-counterparty-key` rotates the same key through the same
+//! function. Each command writes a `keyring_key_written` audit row under its
+//! own tool name.
 
 use clap::Args;
 use serde::Serialize;
@@ -55,11 +60,11 @@ pub(super) async fn run(args: &RotateHmacKeyArgs) -> i32 {
 }
 
 /// Testable core of [`run`] with the profile loader and the platform-keyring
-/// initialiser injected.
+/// initializer injected.
 ///
 /// Production callers use [`run`], which supplies the real profile loader and
 /// [`init_platform_keyring_store`]. Tests substitute an in-memory profile and
-/// a spy initialiser over a mock keyring store.
+/// a spy initializer over a mock keyring store.
 async fn run_with_dependencies<LoadProfile, InitKeyring>(
     args: &RotateHmacKeyArgs,
     load_profile: LoadProfile,
@@ -74,6 +79,7 @@ where
     let profile_name = resolved_profile.name.clone();
 
     if let Err(envelope) = rotate_counterparty_cache_key(
+        "counterparty_rotate_hmac_key",
         &resolved_profile,
         load_profile,
         init_keyring,
@@ -184,7 +190,8 @@ mod tests {
     }
 
     /// Rotating a profile's counterparty HMAC key replaces the stored keyring
-    /// value with a fresh 32-byte key and exits 0.
+    /// value with a fresh 32-byte key, writes one audit row under this
+    /// command's tool name, and exits 0.
     #[tokio::test]
     #[serial]
     async fn rotation_replaces_the_stored_key_value() {
@@ -197,7 +204,14 @@ mod tests {
         stellar_agent_test_support::keyring_mock::install().unwrap();
 
         let name = "counterparty-rotate-success";
-        let profile = Profile::builder_testnet_named(name, "s", "a", "n", "a").build();
+        let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a").build();
+        profile.audit_log_path = storage_sandbox.path().join("audit.jsonl");
+        let audit_key = &profile.audit_log_hash_chain_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(
+            &audit_key.service,
+            &audit_key.account,
+        )
+        .unwrap();
         let coord = profile.counterparty_cache_key_id.clone();
         let prior_key = URL_SAFE_NO_PAD.encode([0x11_u8; 32]);
         keyring_core::Entry::new(&coord.service, &coord.account)
@@ -208,8 +222,12 @@ mod tests {
         let args = RotateHmacKeyArgs {
             profile: Some(name.to_owned()),
         };
-        let code = run_with_dependencies(&args, move |_name| Ok(profile), || Ok(())).await;
+        let code = run_with_dependencies(&args, |_name| Ok(profile.clone()), || Ok(())).await;
         assert_eq!(code, 0);
+        let rows = crate::test_rpc::audit_rows(&profile, "keyring_key_written");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["tool"], "counterparty_rotate_hmac_key");
+        assert_eq!(rows[0]["key_purpose"], "counterparty_cache_hmac");
 
         let stored = keyring_core::Entry::new(&coord.service, &coord.account)
             .unwrap()

@@ -7463,7 +7463,7 @@ mod tests {
         let mut writer = open_acknowledging(&path, &store);
         let before = fs::read(&path).unwrap();
         assert!(matches!(
-            writer.acknowledge_outbox_loss("inspection", Default::default()),
+            writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(())),
             Err(WriterError::OutboxLossNotFound)
         ));
         assert_eq!(fs::read(&path).unwrap(), before);
@@ -7483,6 +7483,7 @@ mod tests {
                     approvals: 3,
                     grants: 4,
                 },
+                || Ok(()),
             )
             .unwrap();
         assert_eq!(
@@ -7508,6 +7509,50 @@ mod tests {
         assert!(outbox_bytes(&path).is_empty());
         drop(writer);
         let _writer = open_draining(&path, &store);
+    }
+
+    /// The revocation runs after the row and before the commitment resets, so
+    /// a failing one leaves the loss, and the rerun completes it.
+    #[test]
+    fn a_failing_revocation_keeps_the_commitment_after_the_row() {
+        let (_dir, path, store, writer) = committed_pair();
+        remove_first_line(&outbox_path(&path));
+        drop(writer);
+        let outbox = outbox_bytes(&path);
+        let state = store.load_outbox_state(1).unwrap();
+        let revoked = crate::audit_log::RevokedCounts {
+            approvals: 1,
+            grants: 1,
+        };
+
+        let mut writer = open_acknowledging(&path, &store);
+        let error = writer
+            .acknowledge_outbox_loss("inspection", revoked, || {
+                assert_eq!(log_rows(&path).len(), 1, "the row precedes the removal");
+                assert_eq!(store.load_outbox_state(1).unwrap(), state);
+                Err(crate::approval::ApprovalError::NotFound)
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, WriterError::RevocationFailed(_)),
+            "{error:?}"
+        );
+        assert_eq!(
+            crate::audit_log::audit_log_unusable_detail(&error).as_deref(),
+            Some("approval revocation failed: approval entry not found")
+        );
+        assert_eq!(outbox_bytes(&path), outbox);
+        assert_eq!(store.load_outbox_state(1).unwrap(), state);
+        drop(writer);
+
+        open_acknowledging(&path, &store)
+            .acknowledge_outbox_loss("inspection", revoked, || Ok(()))
+            .unwrap();
+        assert_eq!(log_rows(&path).len(), 2, "the rerun records the loss again");
+        assert_eq!(
+            store.load_outbox_state(1).unwrap(),
+            Some(OutboxState::default())
+        );
     }
 
     /// A committed last line that lost its newline is not a torn tail to
@@ -7628,7 +7673,7 @@ mod tests {
             Err(WriterError::OutboxUnusable { line: 3, .. })
         ));
         assert!(matches!(
-            writer.acknowledge_outbox_loss("inspection", Default::default()),
+            writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(())),
             Err(WriterError::OutboxUnusable { line: 3, .. })
         ));
         assert_eq!(fs::read(&path).unwrap(), log, "no acknowledgement row");
@@ -7648,7 +7693,7 @@ mod tests {
         let refuses = |writer: &mut AuditWriter| {
             let log = fs::read(&path).unwrap();
             let err = writer
-                .acknowledge_outbox_loss("inspection", Default::default())
+                .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
                 .unwrap_err();
             assert!(
                 matches!(&err, WriterError::Io(e) if e.kind() == io::ErrorKind::InvalidInput),
@@ -8249,7 +8294,7 @@ mod tests {
         )
         .unwrap();
         let report = acknowledgement
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .unwrap();
         assert_eq!(
             (
@@ -8470,7 +8515,7 @@ mod tests {
         let owner = store.load_outbox_owner_state(2).unwrap();
         let mut stored = open(NEXT_KEY).unwrap();
         stored
-            .acknowledge_outbox_loss("retired loss", Default::default())
+            .acknowledge_outbox_loss("retired loss", Default::default(), || Ok(()))
             .unwrap();
         drop(stored);
         assert_eq!(outbox_bytes(&path), queue, "the active queue stays");
@@ -10856,7 +10901,7 @@ mod tests {
         .unwrap();
         assert!(writer.outbox_loss().unwrap().is_some());
         let report = writer
-            .acknowledge_outbox_loss("verified revocation", Default::default())
+            .acknowledge_outbox_loss("verified revocation", Default::default(), || Ok(()))
             .unwrap();
         assert_eq!((report.drained, report.discarded), (1, 1));
         let evidence = evidence_snapshot(&writer);
@@ -13282,7 +13327,7 @@ mod tests {
             store.outbox_item_writes(),
         );
         let result = writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .unwrap();
         assert_eq!(result.drained, 0);
         assert_eq!(
