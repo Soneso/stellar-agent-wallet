@@ -27,7 +27,9 @@
 #     and two NSS databases holding only the trusted authority; cargo alone
 #     receives the directory, with HOME unchanged, and the remote crate
 #     builds with mainnet-write under MAINNET_WRITE=on; a failed setup
-#     returns 3 before cargo; any other suite prepares nothing.
+#     returns 3 before cargo, as does an attempt log that cannot be
+#     created; the attempt removes its directory when it ends; any other
+#     suite prepares nothing.
 # (l) is_listed finds the first and the last entry of a list of several
 #     thousand, and neither a part of an entry nor an absent one.
 set -uo pipefail
@@ -655,6 +657,28 @@ test -f "$STELLAR_AGENT_HOME/.stellar-agent-test-sandbox"
         assert result.returncode == 0 and not result.stderr, result
         assert result.stdout.splitlines() == [str(root), str(root / 'target/tmp/test-sandboxes'), str(root / 'target/tmp/browser-trust')]
     print('ok legacy storage and browser trust roots are available before preparation')
+    # The touch stub writes nothing, so a home that was not created leaves no marker elsewhere.
+    script = '''. "$1"
+storage_root=$2 failing=$3
+mkdir() { [ "$failing" != mkdir ] && command mkdir "$@"; }
+mktemp() { [ "$failing" != mktemp ] && command mktemp "$@"; }
+touch() { [ "$failing" != touch ]; }
+prepare_legacy_home
+printf '%s\\n' "$?" "${STELLAR_AGENT_HOME-unset}" ${TEMP_PATHS[@]+"${TEMP_PATHS[@]}"}
+'''
+    env = {key: value for key, value in os.environ.items() if key != 'STELLAR_AGENT_HOME'}
+    with tempfile.TemporaryDirectory() as temporary:
+        storage = f'{temporary}/test-sandboxes'
+        for failing in ('mkdir', 'mktemp', 'touch'):
+            result = subprocess.run(['bash', '-uc', script, 'roots', str(driver), storage, failing],
+                                    env={**env, 'STELLAR_AGENT_TEST_KEYRING': 'platform'}, text=True, capture_output=True)
+            status, home, *created = result.stdout.splitlines()
+            assert (status, home, len(created)) == ('3', 'unset', int(failing == 'touch')), (failing, result)
+            named = {'mkdir': storage, 'mktemp': f'a directory below {storage}',
+                     'touch': f'{"".join(created)}/.stellar-agent-test-sandbox'}[failing]
+            assert result.stderr == f'error: cannot create {named}\n', (failing, result)
+            assert not os.path.isdir(storage) or not os.listdir(storage), (failing, 'a created home remains')
+    print('ok a legacy home that cannot be created stops the preparation with status 3')
 if "platform-selection" in selected:
     script = root / '.github/scripts/run-testnet-attempt.sh'
     for state in ('off', 'on'):
@@ -772,7 +796,7 @@ LAST_SKIPS=99
 ATTEMPT_STATUSES=""
 record_attempt fixture feature fixture
 status=$?
-printf 'seconds:%s skips:%s\\n' "$LAST_SECONDS" "$LAST_SKIPS"
+printf 'status:%s seconds:%s skips:%s\\n' "$LAST_STATUS" "$LAST_SECONDS" "$LAST_SKIPS"
 exit "$status"
 """
         def run(extra):
@@ -801,7 +825,7 @@ exit "$status"
         assert (directory / "fixture.attempt-3.log").read_text() == "fixture-log\n"
         assert (directory / "fixture.attempt-3.status").read_text() == "0\n"
         assert (directory / "fixture.attempt-3.metrics").read_text() == "7 2\n"
-        assert result.stdout == "fixture-log\nseconds:7 skips:2\n", "recording preserves duration and skips"
+        assert result.stdout == "fixture-log\nstatus:0 seconds:7 skips:2\n", "recording preserves duration and skips"
         (directory / "fixture.attempt-4.metrics").write_text("retained-metrics")
         result = run({"TESTNET_ATTEMPT_DIR": str(directory)})
         assert result.returncode == 0 and (directory / "fixture.attempt-5.status").read_text() == "0\n"
@@ -810,7 +834,7 @@ exit "$status"
         blocker.write_text("retain")
         result = run({"TESTNET_ATTEMPT_DIR": str(blocker)})
         assert result.returncode == 3 and "fixture-log" not in result.stdout
-        assert result.stdout == "seconds:0 skips:0\n", "failed record setup resets the duration and skips"
+        assert result.stdout == "status:3 seconds:0 skips:0\n", "failed record setup resets the duration and skips"
         assert f"attempt directory setup failed: {blocker}" in result.stderr
         race = base / "race"
         collision = script.replace('ATTEMPT_STATUSES=""', """
@@ -839,9 +863,39 @@ ATTEMPT_STATUSES=""
             finally:
                 tail, errors = child.communicate("stream-ack\n", timeout=5)
             assert child.returncode == 0, errors
-            assert tail == "stream-ack\nseconds:7 skips:2\n"
+            assert tail == "stream-ack\nstatus:0 seconds:7 skips:2\n"
         assert (base / "stream/fixture.attempt-1.log").read_text() == "stream-ready\nstream-ack\n"
-        # Exercise main as well: setup failures are share failures with their own notes.
+        # The parts of a record that can be missing. The attempts whose status is
+        # 1 would be repeated if they counted.
+        cut_record = ("attempt ended before it recorded its status and measurements: "
+                      "{record}.status or {record}.metrics")
+        unrecorded = [
+            ("ended", "run_suite() { exit 1; }\n", cut_record),
+            ("cut-status", """run_suite() {
+  printf() { if [ "$1" = '%s\\n' ]; then builtin printf %s "$2"; else builtin printf "$@"; fi; }
+  return 1
+}
+""", cut_record),
+            ("cut-metrics", """run_suite() {
+  printf() { if [ "$1" = '%s %s\\n' ]; then builtin printf '%s %s' "$2" "$3"; else builtin printf "$@"; fi; }
+  LAST_SECONDS=7; LAST_SKIPS=2; return 1
+}
+""", cut_record),
+            ("no-skips", "run_suite() { LAST_SKIPS=; return 1; }\n", cut_record),
+            ("lost-payment", """run_suite() { echo ' field=payment_sent '; return 1; }
+tee() { grep -v payment_sent; return 1; }
+""", "attempt log could not be written: {record}.log"),
+        ]
+        for label, setup, message in unrecorded:
+            directory = base / f"direct-{label}"
+            message = message.format(record=directory / "fixture.attempt-1")
+            result = subprocess.run(
+                ["bash"], input=script.replace("record_attempt fixture", setup + "record_attempt fixture"),
+                cwd=base, env={**os.environ, "TESTNET_ATTEMPT_DIR": str(directory)},
+                capture_output=True, text=True)
+            assert result.returncode == 3 and message in result.stderr, (label, result)
+            assert result.stdout == "status:3 seconds:0 skips:0\n", (label, result)
+        # Exercise main as well: record failures are share failures with their own notes.
         main_script = f'. "{driver}"\n' + """
 SUITES=("stellar-agent-cli testnet-acceptance claim_testnet_acceptance")
 FILTER=''
@@ -857,18 +911,24 @@ main
             *[(suffix, 'set() { printf competing > "$TESTNET_ATTEMPT_DIR/claim_testnet_acceptance.attempt-1.'
                + suffix + '"; builtin set "$@"; }\n', base / suffix, "attempt record reservation failed:")
               for suffix in ("log", "status", "metrics")],
+            *[(label, setup, base / label,
+               message.format(record=base / label / "claim_testnet_acceptance.attempt-1"))
+              for label, setup, message in unrecorded],
         ]:
             summary = base / f"summary-{label}"
             result = subprocess.run(["bash"], input=main_script.replace("main\n", setup + "main\n"),
                                     cwd=base, text=True, capture_output=True,
                                     env={**os.environ, "TESTNET_ATTEMPT_DIR": str(directory),
-                                         "GITHUB_STEP_SUMMARY": str(summary), "MAINNET_WRITE": "off"})
+                                         "GITHUB_STEP_SUMMARY": str(summary), "MAINNET_WRITE": "off",
+                                         "RETRY_COOLDOWN": "0"})
             assert result.returncode == 1, result
+            assert not list(directory.glob("*.attempt-2.*")), "record failures cannot trigger a retry"
             assert "unexpected-suite" not in result.stdout
             assert message in result.stderr and message in result.stdout, result
             assert f"| stellar-agent-cli/claim_testnet_acceptance | FAIL ({message}" in summary.read_text()
-            assert ", ," not in summary.read_text(), "setup failure has no empty attempt note"
-            if label != "mkdir":
+            assert ", 0 s) | 0 |" in summary.read_text(), summary.read_text()
+            assert ", ," not in summary.read_text(), "record failure has no empty attempt note"
+            if label in ("log", "status", "metrics"):
                 assert (directory / f"claim_testnet_acceptance.attempt-1.{label}").read_text() == "competing"
         browser = main_script.replace(
             'stellar-agent-cli testnet-acceptance claim_testnet_acceptance',
@@ -2024,6 +2084,9 @@ mkdir -p "$ROOT/target/tmp"
 STUB=$(mktemp -d "$ROOT/target/tmp/test-run-testnet-acceptance.XXXXXX")
 trap 'cleanup_temporary_paths; rm -rf -- "$STUB"' EXIT
 export TESTNET_ATTEMPT_DIR="$STUB/attempts"
+# A suite log of a direct run_suite call goes with the stub directory: no
+# attempt ends there to remove it.
+export TMPDIR="$STUB"
 cat > "$STUB/cargo" <<'STUB_EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$(dirname "$0")/args"
@@ -2192,7 +2255,7 @@ for mode in build zero retry browser fail pass partial no-row binary-fail; do
     || fail '(f) isolated build precedes attempts with the exact off features'
   sleeps=$(tr '\n' ',' < "$STUB/sleeps")
   case "$mode" in
-    build) want_rc=1; want_calls=3; want_sleeps='30,'; note='build or target error' ;;
+    build) want_rc=1; want_calls=3; want_sleeps='30,'; note='setup, build, or target error' ;;
     zero) want_rc=1; want_calls=3; want_sleeps='30,'; note='vacuous: zero tests executed' ;;
     retry|partial|no-row) want_rc=1; want_calls=4; want_sleeps='60,30,'; note='attempt 1: 1, attempt 2: 0' ;;
     browser) want_rc=1; want_calls=4; want_sleeps='60,90,'; note='attempt 1: 1, attempt 2: 1, attempt 3: 0' ;;
@@ -2236,7 +2299,7 @@ for target in sorted({p.name.split('.attempt-')[0] for p in statuses}):
     if values[0] == 0:
         assert 'pass (1 skip marker(s),' in row, row
     else:
-        note = {2: 'vacuous: zero tests executed', 3: 'build or target error'}.get(values[0])
+        note = {2: 'vacuous: zero tests executed', 3: 'setup, build, or target error'}.get(values[0])
         assert 'FAIL (' in row and (note is None or note in row), row
         assert ', '.join(f'attempt {i}: {value}' for i, value in enumerate(values, 1)) in row, row
 if mode in ('partial', 'no-row'):
@@ -2693,6 +2756,57 @@ if [ "$rc" -eq 3 ] && [ ! -s "$STUB/args" ] && [ -s "$STUB/certutil-args" ]; the
 else
   fail "(k) failed trust setup: exit $rc, cargo calls '$(cat "$STUB/args")'"
 fi
+# A trust directory that cannot be created stops the suite before the trust
+# setup, and an attempt log that cannot be created stops it before cargo.
+# shellcheck disable=SC2031,SC2154 # The sourced driver sets trust_root.
+for entry in "stellar-agent-approval-remote operator-enroll-browser-acceptance presence_browser_acceptance|\
+error: cannot create a directory below $trust_root
+error: the browser trust setup for stellar-agent-approval-remote/presence_browser_acceptance failed; the suite does not run" \
+  "stellar-agent-cli testnet-acceptance claim_testnet_acceptance|\
+error: cannot create the log of stellar-agent-cli/claim_testnet_acceptance below ${TMPDIR:-/tmp}; the suite does not run"; do
+  read -r crate feature target <<< "${entry%%|*}"
+  want=${entry#*|}
+  : > "$STUB/args"
+  # shellcheck disable=SC2317,SC2329 # The sourced driver's run_suite calls these stubs.
+  output=$(
+    mktemp() { return 1; }
+    prepare_browser_trust() { echo "unexpected trust setup"; }
+    MAINNET_WRITE=off PATH="$STUB:$PATH" run_suite "$crate" "$feature" "$target" 2>&1
+  )
+  rc=$?
+  if [ "$rc" -eq 3 ] && [ "$output" = "$want" ] && [ ! -s "$STUB/args" ]; then
+    pass "(k) $target without its temporary path returns 3 before any cargo call"
+  else
+    fail "(k) $target without its temporary path: exit $rc, output '$output', cargo calls '$(cat "$STUB/args")'"
+  fi
+done
+# An attempt removes its trust directory when it ends, also when its log
+# cannot be created. The wallet home stays for the next suite.
+for want in 0 3; do
+  : > "$STUB/certutil-args"
+  problems=$(
+    trust_root="$STUB/attempt-trust"
+    storage_root="$STUB/attempt-home"
+    prepare_legacy_home 2>&1 || echo "no wallet home prepared;"
+    # Only the log is a file; the directories are created with -d.
+    # shellcheck disable=SC2317,SC2329 # The sourced driver's run_suite calls this stub.
+    mktemp() { if [ "$want" -eq 3 ] && [ "$1" != -d ]; then return 1; fi; command mktemp "$@"; }
+    MAINNET_WRITE=off PATH="$STUB:$PATH" record_attempt stellar-agent-approval-remote \
+      operator-enroll-browser-acceptance presence_browser_acceptance > /dev/null 2>&1
+    rc=$?
+    [ "$rc" -eq "$want" ] || echo "exit $rc;"
+    [ -s "$STUB/certutil-args" ] || echo "no trust setup;"
+    remains=$(ls -A "$trust_root") || echo "no trust root;"
+    [ -z "$remains" ] || echo "$remains remains;"
+    # shellcheck disable=SC2031 # prepare_legacy_home exports it in this subshell.
+    [ -f "${STELLAR_AGENT_HOME:-}/.stellar-agent-test-sandbox" ] || echo "the wallet home is gone;"
+  )
+  if [ -z "$problems" ]; then
+    pass "(k) an attempt with status $want removes its trust directory and keeps the wallet home"
+  else
+    fail "(k) an attempt with status $want: $problems"
+  fi
+done
 # Another suite never prepares trust and never sees the variable.
 : > "$STUB/args"; : > "$STUB/env"; : > "$STUB/certutil-args"
 (MAINNET_WRITE=off PATH="$STUB:$PATH" run_suite stellar-agent-cli testnet-acceptance claim_testnet_acceptance \

@@ -21,7 +21,8 @@
 # Resumable: re-running after a partial failure uploads only what is missing
 # and checks the checksum of everything already published.
 # Rate-limit aware: crates.io throttles publishes; on HTTP 429 the loop
-# sleeps past the refill window and retries the same crate.
+# sleeps past the refill window and retries the same crate, at most
+# RETRY_WAIT_LIMIT times.
 #
 # Usage: publish-crates.sh --check
 #        publish-crates.sh --sums <SHA256SUMS>
@@ -61,6 +62,19 @@ CRATES_IO_API="https://crates.io/api/v1/crates"
 USER_AGENT="stellar-agent-wallet (https://github.com/Soneso/stellar-agent-wallet)"
 VERIFY_INTERVAL=30
 VERIFY_TIMEOUT=600
+# The registry admits one new crate every ten minutes; 20 seconds of margin
+# put the retry past the refill.
+RATE_LIMIT_WAIT=620
+# Seconds for the registry index to serve a dependency from an earlier tier.
+INDEX_WAIT=60
+# A crate waits at most this many times for the rate limit or the index, so a
+# failure that repeats ends the run.
+RETRY_WAIT_LIMIT=6
+# Seconds between attempts while crates.io or the network is unavailable.
+NETWORK_RETRY_WAIT=120
+# A crate waits at most this many times for the network, so an outage that
+# lasts ends the run.
+NETWORK_RETRY_LIMIT=8
 
 if ! METADATA=$(cargo metadata --no-deps --format-version 1); then
   echo "cargo metadata failed" >&2
@@ -248,19 +262,23 @@ publish_one() {
       verify_published "$name" "$version" "$expected" existing
       return $?
     fi
-    if grep -qiE "429|rate limit|too many" "$log"; then
-      echo "RATE-LIMITED $name (attempt $attempt), sleeping 620s"
-      sleep 620
-      continue
-    fi
-    if grep -qiE "no matching package named|failed to select a version" "$log" && [ "$attempt" -le 6 ]; then
-      echo "INDEX-WAIT $name (attempt $attempt), sleeping 60s"
-      sleep 60
-      continue
-    fi
-    if grep -qiE "503|service unavailable|connection|timed out|spurious network" "$log" && [ "$attempt" -le 8 ]; then
-      echo "NET-RETRY $name (attempt $attempt), sleeping 120s"
-      sleep 120
+    # The first matching branch decides: a crate whose waits are used up
+    # fails, also when its log matches a later branch.
+    if grep -qiE "status 429|too many requests|rate limit" "$log"; then
+      if [ "$attempt" -le "$RETRY_WAIT_LIMIT" ]; then
+        echo "RATE-LIMITED $name (attempt $attempt), sleeping ${RATE_LIMIT_WAIT}s"
+        sleep "$RATE_LIMIT_WAIT"
+        continue
+      fi
+    elif grep -qiE "no matching package named|failed to select a version" "$log"; then
+      if [ "$attempt" -le "$RETRY_WAIT_LIMIT" ]; then
+        echo "INDEX-WAIT $name (attempt $attempt), sleeping ${INDEX_WAIT}s"
+        sleep "$INDEX_WAIT"
+        continue
+      fi
+    elif grep -qiE "503|service unavailable|connection|timed out|spurious network" "$log" && [ "$attempt" -le "$NETWORK_RETRY_LIMIT" ]; then
+      echo "NET-RETRY $name (attempt $attempt), sleeping ${NETWORK_RETRY_WAIT}s"
+      sleep "$NETWORK_RETRY_WAIT"
       continue
     fi
     echo "FAIL $name rc=$rc (attempt $attempt)"

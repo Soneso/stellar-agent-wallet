@@ -340,6 +340,7 @@ observe_keyring_denial() {
 observe_access_lists() {
   local items count
   begin access-lists
+  require_provisioned || return 0
   dump_access_lists
   items=$(wallet_items "$DUMP")
   count=$(printf '%s' "$items" | grep -c '^keychain: ' || true)
@@ -358,7 +359,8 @@ observe_access_lists() {
 }
 
 # designated-requirement: codesign -d -r- succeeds for both installed
-# names with equal requirement text.
+# names and reports a designated requirement, with equal text. An ad hoc
+# signature has its requirement on a line that starts with "# ".
 observe_designated_requirement() {
   local file output rc first="" result=ok
   begin designated-requirement
@@ -371,17 +373,19 @@ observe_designated_requirement() {
     note "requirement: $output"
     if [ "$rc" -ne 0 ]; then
       result=failed
+    elif ! grep -qE '^(# )?designated =>' <<<"$output"; then
+      result=missing
     elif [ -z "$first" ]; then
       first=$output
     elif [ "$output" != "$first" ]; then
       result=failed
     fi
   done
-  if [ "$result" = ok ] && [ -n "$first" ]; then
-    assess ok
-  else
-    assess failed "codesign failed or the two requirements differ"
-  fi
+  case "$result" in
+    ok) assess ok ;;
+    missing) assess failed "codesign reported no designated requirement" ;;
+    failed) assess failed "codesign failed or the two requirements differ" ;;
+  esac
 }
 
 # signed-upgrade: a guided bootstrap rerun with newly signed binaries

@@ -519,20 +519,21 @@ and removes only terminal markers older than 30 days.
 
 ## balances
 
-`balances [flags]`: reads native XLM balance and trustlines via RPC `getLedgerEntries`. Read-only; no mainnet gate. `--account` is required; omitting it exits `1` with `validation.usage_error`. In each `balances` entry, `asset.asset_type` is `native`, `credit_alphanum4`, or `credit_alphanum12`. Credit assets carry `asset.code` and `asset.issuer`; native XLM omits both. Codes of 1 to 4 characters use `credit_alphanum4`; codes of 5 to 12 characters use `credit_alphanum12`.
+`balances [flags]`: reads native XLM balance and trustlines via RPC `getLedgerEntries`. Read-only; no mainnet gate. It reads no signing key; with a profile it can read the key of the endpoint. `--account` is required; omitting it exits `1` with `validation.usage_error`. In each `balances` entry, `asset.asset_type` is `native`, `credit_alphanum4`, or `credit_alphanum12`. Credit assets carry `asset.code` and `asset.issuer`; native XLM omits both. Codes of 1 to 4 characters use `credit_alphanum4`; codes of 5 to 12 characters use `credit_alphanum12`.
 
 | Flag | Meaning | Default |
 |---|---|---|
 | `--account <G_OR_M_STRKEY>` (required) | G base account to read; JSON echoes the full canonical G/M address | none |
 | `--asset <CODE:ISSUER>` | At most 100 raw entries, including repeats and case-insensitive native/XLM aliases; absent credit trustlines are omitted | none |
-| `--rpc-url <URL>` | Stellar RPC endpoint. The command reads no profile and queries the URL the flag gives; a URL with embedded credentials is refused | `https://soroban-testnet.stellar.org` |
+| `--profile <NAME>` | Profile whose endpoint is read; a mainnet or protected testnet profile needs this flag | `STELLAR_AGENT_PROFILE`, else none |
+| `--rpc-url <URL>` | Stellar RPC endpoint in place of the profile's; a mainnet or protected testnet profile refuses it, and a URL with embedded credentials is refused | profile endpoint, else `https://soroban-testnet.stellar.org` |
 | `--output <FORMAT>` | `json` or `table` | `json` |
 
 Native aliases use the account entry's balance; they never request native trustlines. Account reads accept each requested ledger key at most once. Native trustlines, substituted accounts or assets, and unrequested, duplicate, or conflicting entries return `network.rpc_response_malformed`.
-After argument parsing, account validation precedes the raw count limit, asset parsing, client construction, and fetching.
+After argument parsing and the profile selection, account validation precedes the raw count limit, asset parsing, client construction, and fetching.
 Invalid accounts return `validation.address_invalid` naming `--account`; excess entries return `validation.config_invalid` naming `--asset`, the count, and 100.
 Table output flushes after writing and sanitizes error messages. JSON escapes format characters without changing parsed values; a failed JSON or table write or flush exits `1`.
-HTTP balance endpoints remain accepted. The separate startup advisory can consult the environment or default profile.
+`--rpc-url` accepts HTTP. A named profile that cannot be loaded is an error. Without a name the read uses no profile and sends no credential; the separate startup advisory can consult the default profile.
 
 ```bash
 stellar-agent balances --account GABC...WXYZ \
@@ -722,7 +723,7 @@ the `HOME_DOMAIN` kind needs `counterparty warm-up` on a schedule shorter than
 one hour. Warm-up refreshes only the domains named in `counterparty_allowlist`
 criteria that contain `HOME_DOMAIN`. A policy that uses `home_domain_resolved`
 keeps each domain it relies on live with a scheduled
-`stellar-agent counterparty refresh <domain>` per domain.
+`stellar-agent counterparty refresh <domain> --profile <name>` per domain.
 
 `--profile` resolves `--profile` → `STELLAR_AGENT_PROFILE` → `default` for this group.
 
@@ -840,9 +841,9 @@ require `--profile <NAME>`, without a default.
 | `init` | `profile init --profile default --network testnet` | Writes a profile, creates the audit, nonce, and attestation keys, and enrolls the signer from a hidden prompt or `--secret-env <VAR>`. On protected V1 it also writes the policy draft of a spending preset after a stderr preview; see below. |
 | `list` | `profile list` | Read-only. Returns known profile names sorted as a JSON array. Takes no profile selector. An unreadable directory exits `1` with `validation.config_invalid`. |
 | `show <NAME>` | `profile show default` | Read-only. URL fields (`rpc_url`, `secondary_rpc_url`, `oracle_provider_url`) show scheme, host, and port only. Resolved config (including effective `protections`); keyring refs appear as opaque `{service, account}`, secrets never read. Exits `1` with `validation.profile_not_found` when the profile does not exist. A mainnet file without `rpc_url` exits with `validation.mainnet_rpc_url_required`. An invalid provider attestation exits with `validation.provider_attestation_invalid`; correct the named field in the profile file. An endpoint URL that breaks the endpoint rule, an unsupported schema version, or another unreadable file exits with `validation.config_invalid`. Also reports `halted`, `halted_at`, and `halt_reason`; an unreadable halt marker shows `halted: true` and `halt_marker_error`. |
-| `migrate <NAME>` | `profile migrate default` | State-changing (atomic temp+rename). No-op if already schema version 2 or 3 (`status:"no_op"`); else `status:"migrated"` with `from_version`/`to_version`/`path`. A refused migration exits `1`, writes nothing, and leaves the v1 file unchanged. A missing profile file: `validation.profile_not_found`. A v1 mainnet file without `rpc_url`: `validation.mainnet_rpc_url_required`, because mainnet has no default endpoint; add `rpc_url` to the v1 file and run the command again. An endpoint URL that breaks the endpoint rule, or a file that cannot be read: `validation.config_invalid`. The same code refuses a version other than 1, 2, or 3, and a v1 file with a key that version 1 does not have; the message counts the unknown keys, never shows them, and lists the known ones. A failed save: `io.profile_save`. Another command is changing the file: `profile.busy`; run the command again. |
-| `enroll-signer` | `profile enroll-signer --profile default --secret-env WALLET_SK` | State-changing (keyring, and the profile TOML when the account is still a placeholder). Imports the operator's `S...` ed25519 seed from the named env var and stores it verbatim at the profile's `mcp_signer_default` coordinate (the signer every MCP fund-movement tool and keyring-signing CLI verb resolves). Classification uses the raw on-disk value: the literal placeholder `"default"` is pinned to the derived G-strkey before the keyring write; a pinned G-strkey mismatch refuses; any other value refuses as malformed (`enroll_signer.account_malformed`). The pin changes only that value and keeps comments and order. It refuses with `profile.signer_already_pinned` when the file names another address, and with `profile.busy` while another command changes the file. After a refused keyring write, a re-run with the same seed completes the enrollment. `--secret-env <VAR>` (the variable name; required unless `--repair-identity`, which it conflicts with), `--profile <NAME>` (resolves `--profile` → `STELLAR_AGENT_PROFILE` → `default`), `--expected-address <G_STRKEY>`, `--force`, `--repair-identity` (writes only the identity record; conflicts with `--force`). |
-| `enroll-rpc-credential` | `profile enroll-rpc-credential --profile default --role primary --header X-API-Key` | State-changing (keyring, and the profile TOML when the record names no reference). Stores an RPC provider key at the keyring entry the role's provider record names, or at the default `stellar-agent-rpc-<profile>` / `<role>`, and adds `credential` and `placement` to a record without them. Reads the key from a hidden prompt, or from standard input with `--stdin`; the key is never printed. The role's URL and record must exist; the loader's credential checks run on the record before anything is written. `--role <primary\|secondary\|oracle>` (required), `--header <NAME>` \| `--query <NAME>` \| `--path` (required when the record names no placement), `--stdin`, `--force`. Refusals: `enroll_rpc_credential.record_missing`, `.placement_required`, `.placement_mismatch`, `.entry_exists`, `.terminal_required`, `.input_unreadable`, `validation.provider_attestation_invalid`, `network.rpc_credential_refused`, `profile.busy` (another command is changing the file; run the command again). See [Provider credentials](profiles-and-keys.md#provider-credentials). |
+| `migrate <NAME>` | `profile migrate default` | State-changing (atomic temp+rename). No-op if already schema version 2 or 3 (`status:"no_op"`); else `status:"migrated"` with `from_version`/`to_version`/`path`. A refused migration exits `1`. Every refusal except `io.profile_save` writes nothing and leaves the v1 file unchanged. A missing profile file: `validation.profile_not_found`. A v1 mainnet file without `rpc_url`: `validation.mainnet_rpc_url_required`, because mainnet has no default endpoint; add `rpc_url` to the v1 file and run the command again. An endpoint URL that breaks the endpoint rule, or a file that cannot be read: `validation.config_invalid`. The same code refuses a version other than 1, 2, or 3, and a v1 file with a key that version 1 does not have; the message counts the unknown keys, never shows them, and lists the known ones. A failed save: `io.profile_save`; the new file can already be in place. Another command is changing the file: `profile.busy`; run the command again. |
+| `enroll-signer` | `profile enroll-signer --profile default --secret-env WALLET_SK` | State-changing (keyring, and the profile TOML when the account is still a placeholder). Imports the operator's `S...` ed25519 seed from the named env var and stores it verbatim at the profile's `mcp_signer_default` coordinate (the signer every MCP fund-movement tool and keyring-signing CLI verb resolves). Classification uses the raw on-disk value: the literal placeholder `"default"` is pinned to the derived G-strkey before the keyring write; a pinned G-strkey mismatch refuses; any other value refuses as malformed (`enroll_signer.account_malformed`). The pin changes only that value and keeps comments and order. It refuses with `profile.signer_already_pinned` when the file names another address, with `profile.busy` while another command changes the file, and with `io.profile_save` when the file cannot be saved. After a refused keyring write, a re-run with the same seed completes the enrollment. `--secret-env <VAR>` (the variable name; required unless `--repair-identity`, which it conflicts with), `--profile <NAME>` (resolves `--profile` → `STELLAR_AGENT_PROFILE` → `default`), `--expected-address <G_STRKEY>`, `--force`, `--repair-identity` (writes only the identity record; conflicts with `--force`). |
+| `enroll-rpc-credential` | `profile enroll-rpc-credential --profile default --role primary --header X-API-Key` | State-changing (keyring, and the profile TOML when the record names no reference). Stores an RPC provider key at the keyring entry the role's provider record names, or at the default `stellar-agent-rpc-<profile>` / `<role>`, and adds `credential` and `placement` to a record without them. Reads the key from a hidden prompt, or from standard input with `--stdin`; the key is never printed. The role's URL and record must exist; the loader's credential checks run on the record before anything is written. `--role <primary\|secondary\|oracle>` (required), `--header <NAME>` \| `--query <NAME>` \| `--path` (required when the record names no placement), `--stdin`, `--force`. Refusals: `enroll_rpc_credential.record_missing`, `.placement_required`, `.placement_mismatch`, `.entry_exists`, `.terminal_required`, `.input_unreadable`, `validation.provider_attestation_invalid`, `network.rpc_credential_refused`, `profile.busy` (another command is changing the file; run the command again), `validation.config_invalid` (the record changed while the command ran), `io.profile_save` (the file cannot be saved). See [Provider credentials](profiles-and-keys.md#provider-credentials). |
 | `enroll-owner-key` | `profile enroll-owner-key --profile default --secret-env WALLET_OWNER_SK` | State-changing (keyring). Derives the owner ed25519 public key from an operator `S...` seed and stores it at `policy_owner_key_id` (the key the V1 engine verifies against) as its G-strkey, a form no 32-byte symmetric-key loader accepts. Owner readers refuse a base64 owner entry; enroll the owner public key again to store its G-strkey form. The seed is never stored. `--expected-address`, `--force`. When an enablement nonce or a policy pin exists at the profile's window-state entry, or an enablement nonce exists at its default entry, whatever chain the profile file names, a key other than the pinned owner requires an installed policy carrying a valid previous-owner rotation statement; re-enrolling the pinned owner's key needs none. |
 | `halt <NAME>` | `profile halt default --reason "agent sent unexpected payments"` | State-changing (writes the halt marker and one audit row). Operator-only. See [Profile halt and resume](#profile-halt-and-resume). |
 | `resume <NAME>` | `profile resume default` | State-changing (writes one audit row and removes the halt marker). Operator-only. |
@@ -981,9 +982,10 @@ unwritable preview (`profile.spending_preview_unwritable`), and the policy
 file (`profile.policy_already_exists`, `profile.preset_write_failed`). These
 write nothing, except that a policy file is kept when the profile write fails.
 Refusals after the preview carry it at `error.details.preview`. A failed
-profile write exits `1` with an internal error, or with `profile.busy` while
-another command holds the lock of the profile file. The refusals of the key writes
-and of the enrollment follow, under the codes of the rotate commands and
+profile write, or an unknown profile directory, exits `1` with
+`io.profile_save`; the profile file can already be in place, and a second run of
+the same command continues. It exits with `profile.busy` while another command
+holds the lock of the profile file. The refusals of the key writes and of the enrollment follow, under the codes of the rotate commands and
 `enroll-signer`. An existing nonce or attestation key that cannot be used refuses
 with a `nonce.*` or `approval.*` code. Each message says what exists and what to
 run next, unless the refusal names its own remedy or the same command would meet
@@ -1056,7 +1058,7 @@ It verifies no signature, reads no policy pin or keyring entry, and writes nothi
 A present `[protections]` or `[mainnet]` table receives bootstrap validation: origin and pin must appear together.
 Stdout carries one JSON envelope. Valid input exits 0 and returns `valid: true`, `signed_origin`, and `contract_transfer_fee_cap`.
 With `--origin`, valid input declaring an origin exits 3, signed or unsigned.
-Invalid input exits 65 with its policy code. Profile access and input errors exit 1.
+Invalid input exits 65 with its policy code and a message that names what is wrong in the file. Profile access and input errors exit 1.
 Without `--origin`, input with `sep10_session_active` or `sep45_session_active` exits 65: the wallet keeps no login session. Remove the criterion the message names.
 `--origin` only reports where approvals happen and accepts both criteria, because a policy that is already signed with one still loads.
 A version 2 body may omit `sequence`. The check then validates the body with `sequence = 1`.
@@ -1168,6 +1170,7 @@ Success exits 0 with one JSON envelope. The last stderr line is
 Refusal exits 65 with one stderr line `refused: <code>` and an error envelope.
 Loader refusals retain their validation codes. Protected keys use
 `profile.fragment_key_refused`. Profile access and I/O failures exit 1.
+An I/O failure is `profile.fragment_io_failed`, and its message names the cause.
 So does `profile.busy`, while another command changes the profile file; run the command again.
 
 ### `profile enable-mainnet`
@@ -1237,7 +1240,10 @@ A full binding writes `classic_max_fee_per_op_stroops = 10000` when the
 policy states none, and keeps an authored one.
 Every enablement or rotation also inserts root
 `contract_transfer_max_fee_stroops = 1000000` when absent and preserves explicit
-values, including zero. Before its first write, the
+values, including zero.
+Every enablement or rotation also adds `"<asset>" = "1"` to `cross_check_thresholds` for each asset
+other than XLM that a payment rule allows without an entry, and the result lists these assets in `cross_check_thresholds_added`.
+Before its first write, the
 ceremony writes the spending preview to stderr as one JSON line, with
 `authority_status = "requires_signature"`. It summarizes the body
 `profile sign-policy` signs from the written file. `window_state` beside it is
@@ -1248,9 +1254,9 @@ refuses there with `policy.pin_absent`. An unwritable preview refuses with
 `profile.spending_preview_unwritable` and writes nothing. Later refusals carry
 the preview at `error.details.preview`.
 The `next` list checks the profile and policy read before the rewrite fills
-defaults. It lists fee-cap, optional authorization TTL, optional cross-check
-threshold, and approval-credential hints only while their settings are missing
-or invalid. An empty threshold table also gets its hint.
+defaults. It lists fee-cap, optional authorization TTL, cross-check threshold,
+and approval-credential hints only while their settings are missing or invalid.
+An empty threshold table also gets its hint, unless the rewrite added an entry.
 The `profile sign-policy` hint appears whenever `policy_needs_signature` is
 `true`.
 
@@ -1288,7 +1294,8 @@ reports `profile chain and endpoint unreadable` with the path and cause.
 
 On a bound policy (one whose `[protections]` or `[mainnet]` table carries
 `profile`, `endpoint_host`, and `oracle_host`), `--rotate` replaces the nonce
-and changes only the policy's nonce digest. On any other policy, `--rotate`
+and changes only the policy's nonce digest, apart from a missing contract fee
+cap or cross-check threshold, which it adds. On any other policy, `--rotate`
 binds in full, as the first run does. The old nonce is gone; sign the updated
 policy before using its binding. This recovers a run that stored the nonce but
 could not rewrite the policy. For a mainnet profile in a build without

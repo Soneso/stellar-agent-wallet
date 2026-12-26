@@ -4971,6 +4971,38 @@ mod tests {
 
         let counter = KeyringEntryRef::default_counterparty_key("prof");
         assert_eq!(counter.service, "stellar-agent-counterparty-prof");
+
+        // A changed name loses the key of an installed wallet.
+        for (entry, service, account) in [
+            (
+                KeyringEntryRef::default_signer("alice"),
+                "stellar-agent-signer-alice",
+                "default",
+            ),
+            (
+                KeyringEntryRef::default_nonce("alice"),
+                "stellar-agent-nonce-alice",
+                "default",
+            ),
+            (
+                KeyringEntryRef::default_mpp_state_key("alice"),
+                "stellar-agent-mpp-state-alice",
+                "default",
+            ),
+            (
+                KeyringEntryRef::default_audit_binding("alice"),
+                "stellar-agent-auditbinding-alice",
+                "default",
+            ),
+            (
+                KeyringEntryRef::toolset_pin_key(),
+                "stellar-agent-toolsets",
+                "pin-key",
+            ),
+        ] {
+            assert_eq!(entry.service, service);
+            assert_eq!(entry.account, account, "{service}");
+        }
     }
 
     /// With `STELLAR_AGENT_HOME` set, `default_profile_dir` and

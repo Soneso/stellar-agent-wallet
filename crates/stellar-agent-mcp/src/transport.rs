@@ -1613,7 +1613,7 @@ mod tests {
             "refusal must name the offending field: {message}"
         );
         assert!(
-            message.contains("profile init --profile <name>"),
+            message.contains("profile init --profile NAME"),
             "refusal must name the recovery command: {message}"
         );
         assert!(

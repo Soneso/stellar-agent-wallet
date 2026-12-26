@@ -81,7 +81,10 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::profile::name::shell_word;
+use crate::profile::name::{
+    ENROLL_SIGNER_OPTIONS, REPAIR_SIGNER_OPTIONS, bind_signer_command, enroll_signer_command,
+    shell_word,
+};
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Top-level error enum
@@ -103,7 +106,8 @@ pub enum IoSource {
     AuditWriterSetup,
     /// Halt marker write or removal by `profile halt` and `profile resume`.
     HaltMarker,
-    /// Profile file save by `profile migrate`.
+    /// Save of a profile file, by every command that reports it with
+    /// [`ProfileSaveError::to_wallet_error`](crate::profile::loader::ProfileSaveError::to_wallet_error).
     ProfileSave,
 }
 
@@ -1639,7 +1643,7 @@ pub enum ValidationError {
     ///
     /// `"validation.profile_already_exists"`.
     #[error(
-        "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `stellar-agent profile enroll-signer --profile <NAME> --secret-env <VAR>`, otherwise choose a different --profile name, or check the file before you remove it"
+        "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `stellar-agent profile enroll-signer --profile NAME --secret-env SIGNER_SEED`, otherwise choose a different --profile name, or check the file before you remove it"
     )]
     ProfileAlreadyExists,
 
@@ -1666,13 +1670,13 @@ pub enum ValidationError {
     ///
     /// Wire code: `profile.signer_already_pinned`.
     #[error(
-        "the profile already names another signer; see its address with `stellar-agent profile show <NAME>`"
+        "the profile already names another signer; see its address with `stellar-agent profile show NAME`"
     )]
     ProfileSignerAlreadyPinned,
 
     /// The network flag must assert the loaded profile's chain.
     #[error(
-        "`--network {flag}` does not match profile `{profile}` on `{chain}`. Remove the flag, or select a profile on that chain with `--profile <name>`."
+        "`--network {flag}` does not match profile `{profile}` on `{chain}`. Remove the flag, or select a profile on that chain with `--profile NAME`."
     )]
     NetworkFlagMismatch {
         /// The supplied network flag.
@@ -2181,7 +2185,7 @@ pub enum ValidationError {
     #[error(
         "profile '{profile}' audit log would be re-anchored from {current} to {proposed} \
          (entries:bytes); {next_step}",
-        next_step = reanchor_next_step(*unfinished_row)
+        next_step = reanchor_next_step(profile, *unfinished_row)
     )]
     AuditReanchorNotAcknowledged {
         /// The profile whose audit log would be re-anchored.
@@ -2853,13 +2857,14 @@ fn explicit_fee_above_cap_text(argument: &str, cap: u32, bound: FeeBound) -> Str
     )
 }
 
-/// What the operator does after the re-anchor report, given the byte offset of
-/// an unfinished last row.
+/// What the operator does after the re-anchor report for `profile`, given the
+/// byte offset of an unfinished last row.
 ///
 /// The offset counts only once no process appends: a running one can complete
 /// the row and leave another unfinished. A log cut before that row can agree
-/// with its anchor, and then needs no re-anchor.
-fn reanchor_next_step(unfinished_row: Option<u64>) -> String {
+/// with its anchor, and then needs no re-anchor. The error does not carry the
+/// path of the log, so `LOG_PATH` stands for it, as in `audit verify --help`.
+fn reanchor_next_step(profile: &str, unfinished_row: Option<u64>) -> String {
     match unfinished_row {
         None => "this accepts the current log as authoritative and cannot be undone — \
                  re-run with --acknowledge-rollback once you have established why the log changed"
@@ -2870,8 +2875,10 @@ fn reanchor_next_step(unfinished_row: Option<u64>) -> String {
              run this command again, because a running one can still be writing the row. If the \
              row is still reported, cut the file at the byte that run names, as \
              docs/maintainers/audit-log-recovery.md section 2.3 describes, then run \
-             `audit verify --profile` on the log; --acknowledge-rollback is needed only if that \
-             refuses the log"
+             `stellar-agent audit verify --profile {} LOG_PATH`, where LOG_PATH is the \
+             `audit_log_path` of the profile; --acknowledge-rollback is needed only if that \
+             refuses the log",
+            shell_word(profile)
         ),
     }
 }
@@ -3184,6 +3191,12 @@ pub fn signed_retry(ledger: Option<u32>) -> String {
 /// `Display` of [`NetworkError::RpcCredentialRejected`] names the endpoint.
 pub const RPC_CREDENTIAL_REFUSED: &str = "the RPC endpoint refused the credential; check the \
      credential the profile configures for this endpoint";
+
+/// The command that stores an RPC credential anew. The errors that print it
+/// know no profile, so `NAME` and `ROLE` stand for the values. `--force`
+/// replaces a stored credential and changes nothing when none is stored.
+const ENROLL_RPC_CREDENTIAL_COMMAND: &str =
+    "stellar-agent profile enroll-rpc-credential --profile NAME --role ROLE --force";
 
 /// The transaction of an envelope that carries no signatures, for
 /// [`NetworkError::EnvelopeUnsigned`].
@@ -3553,7 +3566,8 @@ pub enum NetworkError {
     #[error(
         "the RPC credential in keyring entry '{entry}' {reason}; store the provider's key, \
          at most 1024 bytes, without control characters and not `.` or `..` in a path, with \
-         `stellar-agent profile enroll-rpc-credential`"
+         `{command}`",
+        command = ENROLL_RPC_CREDENTIAL_COMMAND
     )]
     RpcCredentialInvalid {
         /// The keyring entry as `service/account`.
@@ -3569,8 +3583,8 @@ pub enum NetworkError {
     /// No field holds any part of the value or the URL.
     #[error(
         "the RPC credential {reason}, so it cannot be sent; correct the stored value with \
-         `stellar-agent profile enroll-rpc-credential`, or the placement or the endpoint \
-         URL in the profile file"
+         `{command}`, or the placement or the endpoint URL in the profile file",
+        command = ENROLL_RPC_CREDENTIAL_COMMAND
     )]
     RpcCredentialUnusable {
         /// The defect that prevents sending the credential.
@@ -3627,8 +3641,10 @@ pub enum WitnessUnavailableReason {
     /// may use the profile threshold table.
     #[error(
         "cross-check unavailable: no cross-check threshold applies to asset '{asset}'; for \
-         a protected profile add it to cross_check_thresholds in the signed policy, \
-         for any other to the [cross_check_thresholds] table of the profile file"
+         a protected profile add \"{asset}\" = \"{}\" under cross_check_thresholds in the \
+         [protections] or [mainnet] table of the policy and sign the policy again; \
+         for any other profile add it to the [cross_check_thresholds] table of the profile file",
+        crate::cross_check::SMALLEST_TOKEN_THRESHOLD
     )]
     NoThresholdForAsset {
         /// Canonical asset without a threshold.
@@ -3971,9 +3987,9 @@ pub enum AuthError {
 
     /// The protected profile has no valid enrolled signer pin.
     #[error("{}", if *reason == "malformed" {
-        format!("profile `{profile}` has a malformed `mcp_signer_default.account`; correct the profile file, then run `stellar-agent profile enroll-signer --profile {}`", shell_word(profile))
+        format!("profile `{profile}` has a malformed `mcp_signer_default.account`; correct the profile file, then run `{}`", enroll_signer_command(profile, ENROLL_SIGNER_OPTIONS))
     } else {
-        format!("profile `{profile}` has no enrolled signer identity; run `stellar-agent profile enroll-signer --profile {}` first", shell_word(profile))
+        format!("profile `{profile}` has no enrolled signer identity; run `{}` first", enroll_signer_command(profile, ENROLL_SIGNER_OPTIONS))
     })]
     EnrolledSignerUnpinned {
         /// The selected profile name.
@@ -4098,14 +4114,14 @@ fn format_enrolled_identity_unusable(
         "missing" | "malformed" | "unsupported_version" | "malformed_key" | "unsupported_role" => {
             format!(
                 "the enrolled signer identity of profile `{profile}` cannot be used ({reason}); \
-                 run `stellar-agent profile enroll-signer --profile {} --repair-identity`",
-                shell_word(profile)
+                 run `{}`",
+                enroll_signer_command(profile, REPAIR_SIGNER_OPTIONS)
             )
         }
         "unbound" | "owner_mismatch" | "binding_signature_invalid" => format!(
             "the enrolled signer identity of profile `{profile}` cannot be used ({reason}); \
-             run `stellar-agent profile bind-signer --profile {} --owner-secret-env <VAR>`",
-            shell_word(profile)
+             run `{}`",
+            bind_signer_command(profile)
         ),
         _ => {
             format!("the enrolled signer identity of profile `{profile}` cannot be used ({reason})")
@@ -5954,8 +5970,10 @@ mod tests {
             .to_string(),
             format!(
                 "cross-check unavailable: no cross-check threshold applies to asset '{asset}'; \
-                 for a protected profile add it to cross_check_thresholds in the signed policy, \
-                 for any other to the [cross_check_thresholds] table of the profile file"
+                 for a protected profile add \"{asset}\" = \"1\" under cross_check_thresholds in \
+                 the [protections] or [mainnet] table of the policy and sign the policy again; \
+                 for any other profile add it to the [cross_check_thresholds] table of the \
+                 profile file"
             )
         );
     }
@@ -6162,7 +6180,7 @@ mod tests {
                     "the RPC credential in keyring entry 'stellar-agent-rpc-p/oracle' {text}; \
                      store the provider's key, at most 1024 bytes, without control characters \
                      and not `.` or `..` in a path, with `stellar-agent profile \
-                     enroll-rpc-credential`"
+                     enroll-rpc-credential --profile NAME --role ROLE --force`"
                 )
             );
         }
@@ -6181,7 +6199,8 @@ mod tests {
                 NetworkError::RpcCredentialUnusable { reason }.to_string(),
                 format!(
                     "the RPC credential {text}, so it cannot be sent; correct the stored value \
-                     with `stellar-agent profile enroll-rpc-credential`, or the placement or \
+                     with `stellar-agent profile enroll-rpc-credential --profile NAME --role \
+                     ROLE --force`, or the placement or \
                      the endpoint URL in the profile file"
                 )
             );
@@ -6333,6 +6352,29 @@ mod tests {
     }
 
     #[test]
+    fn enrolled_signer_unpinned_prints_the_command_with_its_required_option() {
+        for (reason, message) in [
+            (
+                "malformed",
+                "profile `ops` has a malformed `mcp_signer_default.account`; correct the profile \
+                 file, then run `stellar-agent profile enroll-signer --profile ops --secret-env \
+                 SIGNER_SEED`",
+            ),
+            (
+                "placeholder",
+                "profile `ops` has no enrolled signer identity; run `stellar-agent profile \
+                 enroll-signer --profile ops --secret-env SIGNER_SEED` first",
+            ),
+        ] {
+            let error = AuthError::EnrolledSignerUnpinned {
+                profile: "ops".to_owned(),
+                reason,
+            };
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[test]
     fn enrolled_identity_unusable_formats_repair_identity_reasons() {
         for reason in [
             "missing",
@@ -6372,7 +6414,7 @@ mod tests {
             assert!(!msg.contains("unavailable"), "{msg}");
             assert!(
                 msg.contains(
-                    "stellar-agent profile bind-signer --profile ops --owner-secret-env <VAR>"
+                    "stellar-agent profile bind-signer --profile ops --owner-secret-env OWNER_SEED"
                 ),
                 "{msg}"
             );
@@ -8266,6 +8308,12 @@ mod tests {
                 ValidationError::AuditTipAnchorMissing {
                     profile: profile(),
                     evidence: "an anchor".to_owned(),
+                },
+                ValidationError::AuditReanchorNotAcknowledged {
+                    profile: profile(),
+                    current: "1:10".to_owned(),
+                    proposed: "2:20".to_owned(),
+                    unfinished_row: Some(20),
                 },
                 ValidationError::AuditUnauthenticatedTailNotAcknowledged {
                     profile: profile(),

@@ -63,16 +63,35 @@ absolutize_path() {
   esac
 }
 
+# The paths that the current shell removes when it ends.
+TEMP_PATHS=()
+cleanup_temporary_paths() {
+  if [ "${#TEMP_PATHS[@]}" -gt 0 ]; then
+    run_aux rm -rf -- "${TEMP_PATHS[@]}"
+  fi
+}
+
+# Reports $1 as the RECORD_ERROR of an attempt without a usable record. The
+# LAST_* values are numbers, because the callers calculate with them, and
+# status 3 is never retried: an attempt without a record can have paid.
+refuse_record() {
+  RECORD_ERROR="$1"
+  LAST_STATUS=3
+  LAST_SECONDS=0
+  LAST_SKIPS=0
+  echo "error: $RECORD_ERROR" >&2
+  return "$LAST_STATUS"
+}
+
 record_attempt() {
-  local crate="$1" feature="$2" target="$3" number=1 log status metrics rc
+  local crate="$1" feature="$2" target="$3" number=1 log status metrics rc logged
   local directory="${TESTNET_ATTEMPT_DIR:-$REPO_ROOT/target/tmp/testnet-attempts}"
   LAST_SECONDS=0
   LAST_SKIPS=0
   RECORD_ERROR=""
   if ! run_aux mkdir -p "$directory"; then
-    RECORD_ERROR="attempt directory setup failed: $directory"
-    echo "error: $RECORD_ERROR" >&2
-    return 3
+    refuse_record "attempt directory setup failed: $directory"
+    return
   fi
   while [ -e "$directory/$target.attempt-$number.log" ] || [ -e "$directory/$target.attempt-$number.status" ] || [ -e "$directory/$target.attempt-$number.metrics" ]; do
     number=$((number + 1))
@@ -82,20 +101,34 @@ record_attempt() {
   metrics="$directory/$target.attempt-$number.metrics"
   # Noclobber also refuses a collision with another writer.
   if ! (set -C; : > "$log" && : > "$status" && : > "$metrics"); then
-    RECORD_ERROR="attempt record reservation failed: $log, $status or $metrics"
-    echo "error: $RECORD_ERROR" >&2
-    return 3
+    refuse_record "attempt record reservation failed: $log, $status or $metrics"
+    return
   fi
   # The pipeline streams output; the sidecar carries its subshell's measurements.
-  # Explicit, because Bash 3.2 skips the callbacks' EXIT trap at the end of a group.
+  # An explicit subshell, because Bash 3.2 skips an EXIT trap at the end of a
+  # { } group. The attempt removes its own temporary paths; those of the caller stay.
   (
+    TEMP_PATHS=()
+    trap cleanup_temporary_paths EXIT
+    trap 'exit 1' HUP INT TERM
     rc=0
     run_suite "$crate" "$feature" "$target" || rc=$?
     printf '%s\n' "$rc" >> "$status"
     printf '%s %s\n' "$LAST_SECONDS" "$LAST_SKIPS" >> "$metrics"
   ) 2>&1 | run_aux tee "$log"
-  read -r LAST_STATUS < "$status"
-  read -r LAST_SECONDS LAST_SKIPS < "$metrics"
+  logged=${PIPESTATUS[1]}
+  # A log with a gap can lack the line that says that a payment was sent.
+  if [ "$logged" -ne 0 ]; then
+    refuse_record "attempt log could not be written: $log"
+    return
+  fi
+  # A signal or a full disk can leave these files empty or cut. `read` fails on
+  # a line without its newline.
+  if ! read -r LAST_STATUS < "$status" || ! read -r LAST_SECONDS LAST_SKIPS < "$metrics" \
+    || ! [[ "$LAST_STATUS $LAST_SECONDS $LAST_SKIPS" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]]; then
+    refuse_record "attempt ended before it recorded its status and measurements: $status or $metrics"
+    return
+  fi
   ATTEMPT_STATUSES="${ATTEMPT_STATUSES:+$ATTEMPT_STATUSES, }attempt $number: $LAST_STATUS"
   return "$LAST_STATUS"
 }

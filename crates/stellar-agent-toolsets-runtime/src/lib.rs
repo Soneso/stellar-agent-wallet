@@ -513,13 +513,17 @@ pub struct GatedInvokeParams<'a> {
     /// The profile's effective protection requirements, from its loaded
     /// identity. A resolved grant carries them into its lease.
     pub requirements: ProtectionRequirements,
-    /// Canonical G-strkey or M-strkey destination from the AUTHORITATIVE
-    /// envelope decode (never from toolset-supplied args). An M-strkey keeps
-    /// its mux ID, and grants match it exactly.
+    /// Canonical G-strkey, M-strkey, or C-strkey destination from the
+    /// AUTHORITATIVE envelope decode (never from toolset-supplied args). An
+    /// M-strkey keeps its mux ID: a G grant covers it, and an M grant covers
+    /// only that exact address. For rule creation, the smart account of the
+    /// stored proposal.
     pub authoritative_destination: &'a str,
     /// Full `"code:issuer"` or `"XLM"` asset from the AUTHORITATIVE envelope.
+    /// For rule creation, [`matrix::SIGN_RULE_CREATE_ASSET_SENTINEL`].
     pub authoritative_asset: &'a str,
-    /// Payment amount in stroops from the AUTHORITATIVE envelope.
+    /// Payment amount in stroops from the AUTHORITATIVE envelope. For rule
+    /// creation, [`matrix::SIGN_RULE_CREATE_AMOUNT_SENTINEL`].
     pub authoritative_amount_stroops: i64,
     /// Current time in Unix milliseconds (for TTL checks).
     pub now_unix_ms: u64,
@@ -554,19 +558,21 @@ impl std::fmt::Debug for GatedInvokeParams<'_> {
 /// Returned by [`resolve_toolset_gated`].
 #[derive(Debug)]
 pub enum GatedResolveOutcome {
-    /// The gated tool name (`"stellar_pay_commit"`) was resolved and a current
-    /// grant was found. The caller composes the payment policies and retains
-    /// a rechecked grant lease through nonce verification and submission.
+    /// The gated tool name was resolved and a current grant was found. A
+    /// payment caller composes the payment policies and retains a rechecked
+    /// grant lease through nonce verification and submission. A rule caller
+    /// requires the approval of the proposal.
     Resolved {
-        /// The static tool name constant (`"stellar_pay_commit"`).
+        /// The static tool name constant, `"stellar_pay_commit"` or
+        /// `"stellar_rule_create_commit"`.
         tool_name: &'static str,
         /// The grant that matched, with the installation and invocation it
         /// was verified for.
         grant: Box<VerifiedToolsetGrant>,
     },
-    /// The first-invoke gate fired: no current grant exists or the parameters
-    /// are novel. A `ToolsetFirstInvokeGate` pending approval was queued;
-    /// `approval_nonce` is the nonce the caller returns to the agent.
+    /// The first-invoke gate fired on a standard profile: no current grant
+    /// matches the invocation. A `ToolsetFirstInvokeGate` pending approval was
+    /// queued; `approval_nonce` is the nonce the caller returns to the agent.
     FirstInvokeApprovalRequired {
         /// Nonce of the queued `ToolsetFirstInvokeGate` pending approval.
         approval_nonce: String,
@@ -575,6 +581,11 @@ pub enum GatedResolveOutcome {
         /// Capability token (e.g. `"sign-payment"`).
         capability: String,
     },
+    /// The first-invoke gate fired on a protected profile: no current grant
+    /// matches the invocation. An approval on such a profile takes a passkey,
+    /// and a `ToolsetFirstInvokeGate` request has no passkey path, so no
+    /// pending approval was queued.
+    FirstInvokeUnavailable,
 }
 
 /// The invocation a grant was verified for. The resolved tool and capability
@@ -952,7 +963,8 @@ fn grant_store_open_error(error: ApprovalError) -> ToolsetRuntimeError {
     }
 }
 
-/// The GATED resolver for toolset-routed `sign-payment` invocations.
+/// The GATED resolver for toolset-routed `sign-payment` and
+/// `sign-rule-create` invocations.
 ///
 /// This is a **DISTINCT entry point** from [`resolve_toolset_and_check`]; it is
 /// NOT a `route_to_matrix_tool` arm. It implements the full enforcement ordering:
@@ -961,8 +973,10 @@ fn grant_store_open_error(error: ApprovalError) -> ToolsetRuntimeError {
 ///    the action maps to a gated constant; the tool is in `allowed_tools`.
 /// 2. **First-invoke gate**: check the grant store for a verified, current grant
 ///    from the current installation.
-///    If none → queue `ToolsetFirstInvokeGate` approval, return
-///    [`GatedResolveOutcome::FirstInvokeApprovalRequired`], REFUSE.
+///    If none on a standard profile → queue `ToolsetFirstInvokeGate` approval,
+///    return [`GatedResolveOutcome::FirstInvokeApprovalRequired`], REFUSE.
+///    If none on a protected profile → queue nothing, return
+///    [`GatedResolveOutcome::FirstInvokeUnavailable`], REFUSE.
 /// 3. On grant match → return [`GatedResolveOutcome::Resolved`] with the
 ///    [`VerifiedToolsetGrant`]. Payment callers compose policy and acquire a
 ///    matching lease before consuming the nonce or signing. Rule callers require
@@ -973,7 +987,8 @@ fn grant_store_open_error(error: ApprovalError) -> ToolsetRuntimeError {
 /// Steps 1 and 2 hold the shared root lock, creating it when absent.
 /// Rule-creation lookup takes an existing grant lock shared; an absent lock
 /// means no grant. Other actions create and take the grant lock exclusively.
-/// Acquisition never waits. Both locks release before queuing first-invoke approval.
+/// Acquisition never waits. Both locks release before the first-invoke gate
+/// refuses or queues an approval.
 ///
 /// # Security
 ///
@@ -998,18 +1013,22 @@ fn grant_store_open_error(error: ApprovalError) -> ToolsetRuntimeError {
 /// - [`ToolsetRuntimeError::ContentDigestMismatch`]: the on-disk `TOOLSET.md`
 ///   differs from the digest in the pin, or cannot be read.
 /// - [`ToolsetRuntimeError::UnknownToolsetAction`]: action not in the gated matrix.
-/// - [`ToolsetRuntimeError::CapabilityNotDeclared`]: `sign-payment` not declared.
+/// - [`ToolsetRuntimeError::CapabilityNotDeclared`]: the capability that
+///   grants the action is not declared.
 /// - [`ToolsetRuntimeError::ToolNotAllowed`]: tool excluded by `allowed_tools`.
+/// - [`ToolsetRuntimeError::InvalidAuthoritativeAmount`]: the amount is not positive.
 /// - [`ToolsetRuntimeError::CoordinationBusy`]: an install, uninstall, or grant
 ///   writer holds the root or grant lock, or a grant lease holds the grant lock.
 /// - [`ToolsetRuntimeError::GrantStoreError`]: I/O error accessing the grant store.
-/// - [`ToolsetRuntimeError::Io`]: I/O error accessing the pending-approval store.
+/// - [`ToolsetRuntimeError::Io`]: I/O error accessing the root lock, the pin
+///   record, or the pending-approval store.
 ///
 /// # Returns
 ///
-/// Returns `Ok(GatedResolveOutcome::FirstInvokeApprovalRequired { .. })` when
-/// the gate fires (NOT an `Err`), so the caller can cleanly distinguish
-/// "gate fired, queue approval" from "hard error".
+/// Returns `Ok` with [`GatedResolveOutcome::FirstInvokeApprovalRequired`] or
+/// [`GatedResolveOutcome::FirstInvokeUnavailable`] when the gate fires (NOT an
+/// `Err`), so the caller can cleanly distinguish a missing grant from a hard
+/// error.
 #[allow(clippy::too_many_lines)]
 pub fn resolve_toolset_gated(
     params: &GatedInvokeParams<'_>,
@@ -1097,10 +1116,20 @@ pub fn resolve_toolset_gated(
         return Ok(GatedResolveOutcome::Resolved { tool_name, grant });
     }
 
-    // ── No current grant: queue the first-invoke gate approval ───────────────
+    // ── No current grant: refuse, or queue the first-invoke gate approval ────
     // Both locks release first, so a grant writer is never held up behind
     // the pending-approval store.
     drop(root_lock);
+    // An approval on a protected profile takes a passkey, and this kind of
+    // request has no passkey path. A queued one could never be approved.
+    if params.requirements.is_protected() {
+        tracing::debug!(
+            toolset = %toolset_name,
+            capability = %capability_str,
+            "first-invoke gate: no current grant on a protected profile; refusing"
+        );
+        return Ok(GatedResolveOutcome::FirstInvokeUnavailable);
+    }
     #[cfg(test)]
     tests::before_first_invoke_queue();
 
@@ -1195,7 +1224,8 @@ type GrantStorePathOverride = Option<std::path::PathBuf>;
 /// Records a confirmed first-invoke grant after the operator approves a
 /// `ToolsetFirstInvokeGate` pending approval.
 ///
-/// Called by the CLI `approve` handler after verifying the attestation.
+/// Called by the CLI `approve` handler and the approval inbox when they record
+/// the consent.
 /// The grant is persisted to the grant store with the supplied attestation key.
 /// `grant_id` is the nonce of the approved request, so a repeated approval of
 /// one request replaces its grant.
@@ -2905,55 +2935,40 @@ attestation_version = 3
         );
     }
 
-    // ── Gated resolver: no grant → FirstInvokeApprovalRequired ───────────────
+    // ── Gated resolver: no grant → queued approval or refusal ────────────────
 
+    /// Without a grant a standard profile queues one approval. A protected
+    /// profile refuses and leaves the approval store unopened.
     #[test]
     #[cfg(feature = "test-helpers")]
     fn gated_resolver_no_grant_queues_first_invoke_gate() {
-        let toolsets_dir = tempfile::TempDir::new().unwrap();
-        let approval_dir = tempfile::TempDir::new().unwrap();
-        let grant_dir = tempfile::TempDir::new().unwrap();
-
-        write_sign_payment_pin(toolsets_dir.path(), "pay-toolset");
-
-        let params = GatedInvokeParams {
-            toolset_name: "pay-toolset",
-            action: "stellar_pay_commit",
-            toolsets_root: toolsets_dir.path(),
-            profile_name: "test",
-            attestation_key: &[0u8; 32],
-            attestation_binding: &stellar_agent_core::approval::AttestationBinding::new(
-                "test",
-                "stellar:testnet",
-            ),
-            requirements: testnet_requirements(),
-            authoritative_destination: "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL",
-            authoritative_asset: "XLM",
-            authoritative_amount_stroops: 10_000_000,
-            now_unix_ms: 1_000_000,
-            process_uid: "uid-test",
-            pin_key: Some(test_pin_key()),
-            approval_dir_override: Some(approval_dir.path().to_path_buf()),
-            grant_store_path_override: Some(grant_dir.path().join("grants.json")),
-        };
-
-        let outcome = resolve_toolset_gated(&params).unwrap();
-        match outcome {
-            GatedResolveOutcome::FirstInvokeApprovalRequired {
-                approval_nonce,
-                toolset_name,
-                capability,
-            } => {
+        for (chain, setting, requirements) in scopes() {
+            let fixture = GatedGrantFixture::for_scope(chain, setting);
+            let outcome = resolve_toolset_gated(&fixture.params()).unwrap();
+            if requirements.is_protected() {
                 assert!(
-                    !approval_nonce.is_empty(),
-                    "approval_nonce must be non-empty"
+                    matches!(outcome, GatedResolveOutcome::FirstInvokeUnavailable),
+                    "{chain:?} {setting:?}: {outcome:?}"
                 );
-                assert_eq!(toolset_name, "pay-toolset");
-                assert_eq!(capability, "sign-payment");
+                assert!(!fixture.dir.path().join("approvals").exists());
+                continue;
             }
-            GatedResolveOutcome::Resolved { .. } => {
-                panic!("expected FirstInvokeApprovalRequired, got Resolved");
+            match outcome {
+                GatedResolveOutcome::FirstInvokeApprovalRequired {
+                    approval_nonce,
+                    toolset_name,
+                    capability,
+                } => {
+                    assert!(
+                        !approval_nonce.is_empty(),
+                        "approval_nonce must be non-empty"
+                    );
+                    assert_eq!(toolset_name, "pay-toolset");
+                    assert_eq!(capability, "sign-payment");
+                }
+                other => panic!("expected FirstInvokeApprovalRequired: {other:?}"),
             }
+            assert_eq!(fixture.approval_count(), 1);
         }
     }
 
@@ -3031,9 +3046,7 @@ attestation_version = 3
                 );
                 assert_eq!(grant.pin.install_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
             }
-            GatedResolveOutcome::FirstInvokeApprovalRequired { .. } => {
-                panic!("expected Resolved, got FirstInvokeApprovalRequired");
-            }
+            other => panic!("expected Resolved: {other:?}"),
         }
     }
 
@@ -3115,9 +3128,7 @@ attestation_version = 3
                 assert_eq!(toolset_name, "rule-toolset");
                 assert_eq!(capability, "sign-rule-create");
             }
-            GatedResolveOutcome::Resolved { .. } => {
-                panic!("expected FirstInvokeApprovalRequired, got Resolved");
-            }
+            other => panic!("expected FirstInvokeApprovalRequired: {other:?}"),
         }
     }
 
@@ -3188,9 +3199,7 @@ attestation_version = 3
                 assert_eq!(grant.grant.destination(), smart_account);
                 assert_eq!(grant.grant.asset, SIGN_RULE_CREATE_ASSET_SENTINEL);
             }
-            GatedResolveOutcome::FirstInvokeApprovalRequired { .. } => {
-                panic!("expected Resolved, got FirstInvokeApprovalRequired");
-            }
+            other => panic!("expected Resolved: {other:?}"),
         }
     }
 
@@ -3410,9 +3419,7 @@ attestation_version = 3
             GatedResolveOutcome::FirstInvokeApprovalRequired { approval_nonce, .. } => {
                 approval_nonce
             }
-            GatedResolveOutcome::Resolved { .. } => {
-                panic!("expected FirstInvokeApprovalRequired, got Resolved");
-            }
+            other => panic!("expected FirstInvokeApprovalRequired: {other:?}"),
         };
 
         // Read the persisted pending from the approval store and verify its
@@ -3523,7 +3530,7 @@ attestation_version = 3
                     "re-prompt must carry a non-empty approval_nonce"
                 );
             }
-            GatedResolveOutcome::Resolved { .. } => unreachable!(),
+            other => panic!("expected FirstInvokeApprovalRequired: {other:?}"),
         }
     }
 

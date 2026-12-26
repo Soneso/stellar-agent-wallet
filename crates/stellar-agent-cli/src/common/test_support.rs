@@ -65,6 +65,18 @@ pub(crate) fn tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, TreeEntry
     result
 }
 
+/// Puts a directory at the place of the lock file of the profile `name` in
+/// `profiles`. The checks before the first write pass, and every write of the
+/// profile file fails.
+pub(crate) fn obstruct_profile_write(profiles: &std::path::Path, name: &str) {
+    let lock = stellar_agent_core::profile::loader::profile_lock_path(profiles, name);
+    // An earlier save leaves its lock file.
+    if lock.is_file() {
+        std::fs::remove_file(&lock).unwrap();
+    }
+    std::fs::create_dir_all(lock).unwrap();
+}
+
 /// Captures the real output streams of one unit-test process.
 pub(crate) fn capture(name: &str) -> Option<(String, String)> {
     capture_with_env(name, &[])
@@ -144,6 +156,31 @@ impl Drop for EnvGuard {
             }
         }
     }
+}
+
+/// Stores the profile `name` with the endpoint `https://{name}.example/` and
+/// keyring entries of its own, so several mainnet profiles load side by side.
+pub(crate) fn save_profile(
+    home: &std::path::Path,
+    name: &str,
+    mainnet: bool,
+    protected: bool,
+) -> stellar_agent_core::profile::schema::Profile {
+    use stellar_agent_core::profile::{ProtectionSetting, loader, schema::Profile};
+    let url = format!("https://{name}.example/");
+    let signer = format!("stellar-agent-signer-{name}");
+    let nonce = format!("stellar-agent-nonce-{name}");
+    let mut builder = if mainnet {
+        Profile::builder_mainnet_named(name, &url, &signer, "default", &nonce, "default")
+    } else {
+        Profile::builder_testnet_named(name, &signer, "default", &nonce, "default").rpc_url(&url)
+    };
+    if protected {
+        builder = builder.protections(ProtectionSetting::MainnetEquivalent);
+    }
+    let profile = builder.with_noop_engine().build();
+    loader::save_to_dir(name, &profile, &home.join("profiles")).unwrap();
+    profile
 }
 
 #[test]

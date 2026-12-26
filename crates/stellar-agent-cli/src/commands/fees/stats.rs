@@ -8,22 +8,17 @@ use stellar_agent_network::{
 };
 
 use crate::common::help;
-use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
-use crate::common::profile_access::load_profile_reconciled;
+use crate::common::network::{EndpointUrlFlag, read_endpoint};
 use crate::common::render::{exit_code_after_output, render_json, write_table_error};
-use crate::common::resolve_profile_name;
 use crate::render::table::render_fee_stats_table;
 
 /// Arguments for `stellar-agent fees stats`.
 #[derive(Debug, Args)]
 pub(super) struct FeesStatsArgs {
-    /// Profile whose endpoint is asked, else the one that `STELLAR_AGENT_PROFILE` names. Without
-    /// a name no profile is read.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_OF_READ)]
     pub(super) profile: Option<String>,
 
-    /// RPC endpoint to ask. With a profile it replaces the profile's; standard testnet only.
-    #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
+    #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag, help = help::RPC_URL_OF_READ)]
     rpc_url: Option<String>,
 
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
@@ -48,32 +43,14 @@ pub(super) async fn run(args: &FeesStatsArgs) -> i32 {
     }
 }
 
-/// Resolves the endpoint to read: that of the profile that `--profile` or
-/// `STELLAR_AGENT_PROFILE` names under the shared endpoint rules, else
-/// `--rpc-url` or the testnet default without a credential.
+/// Selects the endpoint with [`read_endpoint`] and requires HTTPS for one that
+/// comes from no profile.
 fn resolve_rpc_url(args: &FeesStatsArgs) -> Result<ReadEndpoint<'static>, WalletError> {
-    let resolved = resolve_profile_name(args.profile.as_deref());
-    if resolved.source.is_explicit() {
-        let profile = load_profile_reconciled(&resolved).map_err(|e| e.to_wallet_error())?;
-        let context = crate::common::network::network_context_for_command(
-            &profile,
-            &resolved.name,
-            crate::common::network::EndpointFlags {
-                network: None,
-                rpc_url: args.rpc_url.as_deref(),
-                secondary_rpc_url: None,
-            },
-        )?;
-        return Ok(ReadEndpoint::Context(context));
+    let endpoint = read_endpoint(args.profile.as_deref(), args.rpc_url.as_deref())?;
+    if let ReadEndpoint::Standalone(url) = &endpoint {
+        validate_rpc_url_for_cli(url)?;
     }
-    let url = match args.rpc_url.as_deref() {
-        Some(url) => {
-            validate_rpc_url_for_cli(url)?;
-            url.to_owned()
-        }
-        None => TESTNET_RPC_URL.to_owned(),
-    };
-    Ok(ReadEndpoint::Standalone(url))
+    Ok(endpoint)
 }
 
 /// Refuses an `--rpc-url` without a profile that breaks the HTTPS-without-
@@ -126,92 +103,31 @@ mod tests {
 
     use super::*;
 
-    /// Stores the profile `name` with the endpoint `https://{name}.example/`.
-    fn save_profile(home: &std::path::Path, name: &str, mainnet: bool) {
-        use stellar_agent_core::profile::{loader, schema::Profile};
-        let url = format!("https://{name}.example/");
-        let builder = if mainnet {
-            Profile::builder_mainnet_named(name, &url, "s", "a", "n", "a")
-        } else {
-            Profile::builder_testnet_named(name, "s", "a", "n", "a").rpc_url(&url)
-        };
-        let profile = builder.with_noop_engine().build();
-        loader::save_to_dir(name, &profile, &home.join("profiles")).unwrap();
-    }
-
-    /// `STELLAR_AGENT_PROFILE` selects a stored standard testnet profile when
-    /// `--profile` is absent, and never a mainnet or missing one.
+    /// Without a profile name the HTTPS check passes the testnet default and an
+    /// HTTPS `--rpc-url`, and both stay endpoints without a credential.
     #[test]
     #[serial_test::serial]
-    fn the_environment_variable_selects_the_profile_after_the_flag() {
-        use crate::common::test_support::EnvGuard;
-        use stellar_agent_core::profile::name::PROFILE_ENV_VAR;
-        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-        for (name, mainnet) in [("env", false), ("flag", false), ("main", true)] {
-            save_profile(home.path(), name, mainnet);
-        }
-        let endpoint = |variable: &str, flag: Option<&str>| {
-            let _variable = EnvGuard::set(PROFILE_ENV_VAR.to_owned(), variable);
-            resolve_rpc_url(&FeesStatsArgs {
-                profile: flag.map(str::to_owned),
-                rpc_url: None,
+    fn without_a_profile_name_https_endpoints_pass_unchanged() {
+        use crate::common::network::TESTNET_RPC_URL;
+        let _variable = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
+        for (rpc_url, expected) in [
+            (None, TESTNET_RPC_URL),
+            (
+                Some("https://custom-rpc.example"),
+                "https://custom-rpc.example",
+            ),
+        ] {
+            let endpoint = resolve_rpc_url(&FeesStatsArgs {
+                profile: None,
+                rpc_url: rpc_url.map(str::to_owned),
                 output: OutputFormat::DEFAULT,
             })
-            .map(|endpoint| match endpoint {
-                ReadEndpoint::Context(context) => context.rpc_url,
-                _ => "standalone".to_owned(),
-            })
-            .map_err(|e| e.code().to_owned())
-        };
-        assert_eq!(endpoint("env", None), Ok("https://env.example/".to_owned()));
-        assert_eq!(
-            endpoint("env", Some("flag")),
-            Ok("https://flag.example/".to_owned())
-        );
-        for (name, code) in [
-            ("main", "profile.protected_requires_explicit_profile"),
-            ("absent", "validation.profile_not_found"),
-        ] {
-            assert_eq!(endpoint(name, None), Err(code.to_owned()), "{name}");
+            .unwrap();
+            assert!(
+                matches!(endpoint, ReadEndpoint::Standalone(url) if url == expected),
+                "{expected}"
+            );
         }
-    }
-
-    /// Without a profile name the endpoint is the bare URL variant, the one
-    /// whose client is built without a credential: no profile is loaded and
-    /// no keyring entry is read, with or without `--rpc-url`, also when a
-    /// profile `default` is stored.
-    #[test]
-    #[serial_test::serial]
-    fn fees_stats_without_a_profile_sends_no_credential() {
-        let _variable = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
-        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-        save_profile(home.path(), "default", false);
-        let default = FeesStatsArgs {
-            profile: None,
-            rpc_url: None,
-            output: OutputFormat::DEFAULT,
-        };
-        assert!(
-            matches!(
-                resolve_rpc_url(&default).unwrap(),
-                ReadEndpoint::Standalone(url) if url == TESTNET_RPC_URL
-            ),
-            "the testnet default without a profile"
-        );
-        let flag = FeesStatsArgs {
-            profile: None,
-            rpc_url: Some("https://custom-rpc.example".to_owned()),
-            output: OutputFormat::DEFAULT,
-        };
-        assert!(
-            matches!(
-                resolve_rpc_url(&flag).unwrap(),
-                ReadEndpoint::Standalone(url) if url == "https://custom-rpc.example"
-            ),
-            "any HTTPS flag URL without credentials works without a profile"
-        );
     }
 
     /// A rejected `--rpc-url` without a profile name names the failed rule and
@@ -253,60 +169,12 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn profile_reads_keep_protections_and_routes() {
-        use stellar_agent_core::profile::{ProtectionSetting, loader, schema::Profile};
+        use crate::common::test_support::save_profile;
         use stellar_agent_test_support::xdr_fixtures::EchoIdResponder;
         use wiremock::{Mock, MockServer, matchers::method};
 
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-        let url = "https://fees.example/primary";
-        for (name, mainnet, protected) in [
-            ("standard", false, false),
-            ("protected", false, true),
-            ("mainnet-default", true, false),
-            ("mainnet-protected", true, true),
-        ] {
-            let mut builder = if mainnet {
-                Profile::builder_mainnet_named(
-                    name,
-                    url,
-                    &format!("stellar-agent-signer-{name}"),
-                    "default",
-                    &format!("stellar-agent-nonce-{name}"),
-                    "default",
-                )
-            } else {
-                Profile::builder_testnet_named(
-                    name,
-                    &format!("stellar-agent-signer-{name}"),
-                    "default",
-                    &format!("stellar-agent-nonce-{name}"),
-                    "default",
-                )
-                .rpc_url(url)
-            };
-            if protected {
-                builder = builder.protections(ProtectionSetting::MainnetEquivalent);
-            }
-            let profile = builder.with_noop_engine().build();
-            loader::save_to_dir(name, &profile, &home.path().join("profiles")).unwrap();
-            let mut args = FeesStatsArgs {
-                profile: Some(name.into()),
-                rpc_url: Some(url.into()),
-                output: OutputFormat::Json,
-            };
-            if protected || mainnet {
-                assert_eq!(
-                    resolve_rpc_url(&args).err().unwrap().code(),
-                    "profile.non_overlayable_field"
-                );
-            }
-            args.rpc_url = None;
-            assert!(
-                matches!(resolve_rpc_url(&args).unwrap(), ReadEndpoint::Context(context)
-                if context.rpc_url == url && context.chain_id == profile.chain_id)
-            );
-        }
 
         let server = MockServer::start().await;
         let fees = serde_json::json!({
@@ -321,14 +189,17 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let _routes =
-            crate::common::protected_write::set_test_routes(&[("fees.example", &server.uri())]);
-        for name in [
-            "standard",
-            "protected",
-            "mainnet-default",
-            "mainnet-protected",
+        for (name, mainnet, protected) in [
+            ("standard", false, false),
+            ("protected", false, true),
+            ("mainnet-default", true, false),
+            ("mainnet-protected", true, true),
         ] {
+            save_profile(home.path(), name, mainnet, protected);
+            let _routes = crate::common::protected_write::set_test_routes(&[(
+                &format!("{name}.example"),
+                &server.uri(),
+            )]);
             let args = FeesStatsArgs {
                 profile: Some(name.into()),
                 rpc_url: None,

@@ -234,7 +234,7 @@ The flag parser refuses a malformed `--rpc-url`, or one that carries credentials
 15. `profile.spending_preview_unwritable` if the preview cannot be written to stderr.
 16. `profile.policy_already_exists` if the policy file holds other content, and `profile.preset_write_failed` if it cannot be written.
 
-Each exits `1`. Refusals 1 to 15 write nothing, and refusal 16 writes no profile. A failed profile write (I/O error, unwritable directory) exits `1` with an internal error, after the policy file is written. `profile.busy` at that point means that another command holds the lock of the profile file; run the command again.
+Each exits `1`. Refusals 1 to 15 write nothing, and refusal 16 writes no profile. Before these checks, `init` refuses with `io.profile_save` when no profile directory can be determined. A failed profile write (I/O error, unwritable directory) exits `1` with `io.profile_save`, after the policy file is written. The message names the kind of the I/O error. The profile file can already be in place; the same command continues from there. `profile.busy` at that point means that another command holds the lock of the profile file; run the command again.
 
 A key write or an enrollment that fails afterwards keeps the codes of `rotate-audit-key`, `rotate-nonce-key`, `rotate-attestation-key`, and `enroll-signer`. An existing nonce or attestation key that cannot be used refuses with a `nonce.*` or `approval.*` code. The message says what exists and what to run next, unless the refusal names its own remedy or the same command would meet it again.
 
@@ -295,13 +295,13 @@ spending state or establish a network for its history. State with no authenticat
 network history refuses; editing the profile or receipt does not migrate it.
 No verb recovers such state; create a profile under a new name.
 
-A refused migration exits `1`, writes nothing, and leaves the v1 file unchanged:
+A refused migration exits `1`. Every refusal except `io.profile_save` writes nothing and leaves the v1 file unchanged:
 
 - `validation.profile_not_found` if the profile file does not exist.
 - `validation.mainnet_rpc_url_required` for a v1 mainnet file without `rpc_url`, because mainnet has no default endpoint. Add `rpc_url` to the v1 file and run the command again.
 - `validation.config_invalid` for an endpoint URL that breaks the endpoint rule (see [Loader source order](../profiles.md#loader-source-order)), or for a file that cannot be read.
 - `validation.config_invalid` for a schema version other than 1, 2, or 3, and for a v1 file with a key that version 1 does not have. The message names the table and the number of unknown keys, then the keys version 1 has there. It never shows an unknown key. Correct or remove the key and run the command again.
-- `io.profile_save` if the new file cannot be written or no profile directory can be determined. The message names the kind of the I/O error.
+- `io.profile_save` if the new file cannot be saved or no profile directory can be determined. The message names the kind of the I/O error. The new file can already be in place; run the command again after the cause is fixed.
 - `profile.busy` while another command changes the profile file. Run the command again.
 
 ### `profile enroll-signer`
@@ -341,7 +341,7 @@ both builds and grants no runtime write authority.
 - `--force`: replace an already-enrolled entry (refused without it when one exists).
 - `--repair-identity`: write only the signer identity record of an existing enrollment; see below. Excludes `--secret-env` and `--force`.
 
-The coordinate's `account` field is the signer identity: `signer_from_keyring` verifies the loaded seed derives to it, so `account` must equal the seed's public address. Enrollment classifies the field from its raw on-disk value (environment overlays never influence what gets persisted) and resolves three cases. A profile without an enrolled signer holds the literal placeholder `"default"`. Enrollment pins the derived address into `account` before it writes the keyring entry. The pin changes only that value; comments, order, and line endings of the file stay. If another command pinned a different address in the meantime, enrollment refuses with `profile.signer_already_pinned`. While another command changes the file, it refuses with `profile.busy`. Once `account` holds a G-strkey, enrollment refuses on a mismatch and prints the address to set `account` to. The profile TOML is left untouched. Any other value (a mistyped or truncated pin) is refused with `enroll_signer.account_malformed` rather than replaced. Every refusal, including an unset secret variable, leaves the file unmodified. A refused keyring write after the pin leaves `[mcp_signer_default].account` set to the new address and no seed stored. Once the keyring is reachable, run the command again with the same seed to complete the enrollment; another seed refuses on the mismatch. On success the data object reports the derived `public_address`, the `keyring_service`/`keyring_account` written, `replaced` (with `previous_address` when an entry was replaced), and `account_populated` (`true` when the placeholder was just pinned):
+The coordinate's `account` field is the signer identity: `signer_from_keyring` verifies the loaded seed derives to it, so `account` must equal the seed's public address. Enrollment classifies the field from its raw on-disk value (environment overlays never influence what gets persisted) and resolves three cases. A profile without an enrolled signer holds the literal placeholder `"default"`. Enrollment pins the derived address into `account` before it writes the keyring entry. The pin changes only that value; comments, order, and line endings of the file stay. If another command pinned a different address in the meantime, enrollment refuses with `profile.signer_already_pinned`. While another command changes the file, it refuses with `profile.busy`. A file that cannot be saved refuses with `io.profile_save`; the pin can already be in place, and a re-run with the same seed continues. Once `account` holds a G-strkey, enrollment refuses on a mismatch and prints the address to set `account` to. The profile TOML is left untouched. Any other value (a mistyped or truncated pin) is refused with `enroll_signer.account_malformed` rather than replaced. Every other refusal before the keyring write, including an unset secret variable, leaves the file unmodified. A refused keyring write after the pin leaves `[mcp_signer_default].account` set to the new address and no seed stored. Once the keyring is reachable, run the command again with the same seed to complete the enrollment; another seed refuses on the mismatch. On success the data object reports the derived `public_address`, the `keyring_service`/`keyring_account` written, `replaced` (with `previous_address` when an entry was replaced), and `account_populated` (`true` when the placeholder was just pinned):
 
 ```json
 {"ok":true,"data":{"profile":"default","enrolled":true,"public_address":"G...","keyring_service":"stellar-agent-signer-default","keyring_account":"G...","replaced":false,"account_populated":true,"identity_keyring_account":"enrolled-identity"},"request_id":"..."}
@@ -454,7 +454,7 @@ The role's endpoint URL and its provider record must already be in the profile f
 {"ok":true,"data":{"profile":"default","role":"primary","keyring_service":"stellar-agent-rpc-default","keyring_account":"primary","placement":{"kind":"header","name":"X-API-Key"},"replaced":false,"record_patched":true},"request_id":"..."}
 ```
 
-Exits `1` on refusal. Every refusal before the keyring write leaves the file and the keyring unchanged:
+Exits `1` on refusal. Every refusal before the keyring write leaves the keyring unchanged, and every one except `io.profile_save` leaves the file unchanged:
 
 - `enroll_rpc_credential.record_missing`: the role has no endpoint URL or no provider record.
 - `enroll_rpc_credential.placement_required`: neither the record nor a flag names a placement.
@@ -464,6 +464,8 @@ Exits `1` on refusal. Every refusal before the keyring write leaves the file and
 - `enroll_rpc_credential.terminal_required`: standard input is not a terminal and `--stdin` is absent.
 - `enroll_rpc_credential.input_unreadable`: the input could not be read, or the standard input is not UTF-8 text.
 - `profile.busy`: another command is changing the profile file. Run the command again.
+- `validation.config_invalid`: the record was removed, or gained a credential or a placement, while the command ran. The message names the record.
+- `io.profile_save`: the profile file cannot be saved. The message names the kind of the I/O error. The record can already hold the reference; a re-run continues.
 - `network.rpc_credential_refused`: the key is empty, longer than 1024 bytes, or holds a control character.
   A path placement also refuses `.` and `..`, which a URL path drops.
 - A keyring error: the platform keyring is unavailable or refused the write.
@@ -716,7 +718,7 @@ It verifies no signature, reads no policy pin or keyring entry, and writes nothi
 A present `[protections]` or `[mainnet]` table receives bootstrap validation: origin and pin must appear together.
 Stdout carries one JSON envelope. Valid input exits 0 and returns `valid: true`, `signed_origin`, and `contract_transfer_fee_cap`.
 With `--origin`, valid input declaring an origin exits 3, signed or unsigned.
-Invalid input exits 65 with its policy code. Profile access and input errors exit 1.
+Invalid input exits 65 with its policy code and a message that names what is wrong in the file. Profile access and input errors exit 1.
 Without `--origin`, input with `sep10_session_active` or `sep45_session_active` exits 65: the wallet keeps no login session. Remove the criterion the message names.
 `--origin` only reports where approvals happen and accepts both criteria, because a policy that is already signed with one still loads.
 A version 2 body may omit `sequence`. The check then validates the body with `sequence = 1`.
@@ -800,6 +802,7 @@ Success exits 0 with one JSON envelope. The last stderr line is
 Refusal exits 65 with one stderr line `refused: <code>` and an error envelope.
 Loader refusals retain their validation codes. Protected keys use
 `profile.fragment_key_refused`. Profile access and I/O failures exit 1.
+An I/O failure is `profile.fragment_io_failed`, and its message names the cause.
 So does `profile.busy`, while another command changes the profile file; run the command again.
 
 ### `profile enable-mainnet`
@@ -867,10 +870,12 @@ A full binding writes `classic_max_fee_per_op_stroops = 10000` into
 Every enablement or rotation also inserts root
 `contract_transfer_max_fee_stroops = 1000000` when absent and preserves explicit
 values, including zero. Review both fee bounds before signing.
+Every enablement or rotation also adds `"<asset>" = "1"` to `cross_check_thresholds` for each asset
+other than XLM that a payment rule allows without an entry, and the result lists these assets in `cross_check_thresholds_added`.
 The `next` list checks the profile and policy read before the rewrite fills
-defaults. It lists fee-cap, optional authorization TTL, optional cross-check
-threshold, and approval-credential hints only while their settings are missing
-or invalid. An empty threshold table also gets its hint.
+defaults. It lists fee-cap, optional authorization TTL, cross-check threshold,
+and approval-credential hints only while their settings are missing or invalid.
+An empty threshold table also gets its hint, unless the rewrite added an entry.
 The `profile sign-policy` hint appears whenever `policy_needs_signature` is
 `true`.
 
@@ -962,7 +967,8 @@ reports `profile chain and endpoint unreadable` with the path and cause.
 
 On a bound policy (one whose `[protections]` or `[mainnet]` table carries
 `profile`, `endpoint_host`, and `oracle_host`), `--rotate` replaces the nonce
-and changes only the policy's nonce digest. On any other policy, `--rotate`
+and changes only the policy's nonce digest, apart from a missing contract fee
+cap or cross-check threshold, which it adds. On any other policy, `--rotate`
 binds in full, as the first run does. The old nonce is gone; sign the updated
 policy before using its binding. This recovers a run that stored the nonce but
 could not rewrite the policy. For a mainnet profile in a build without

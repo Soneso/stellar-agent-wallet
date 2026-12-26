@@ -208,7 +208,7 @@ fn a_failed_save_reports_the_profile_save_code() {
     assert_eq!(error_code(&stdout), "io.profile_save", "{stdout}");
     assert_eq!(
         error_message(&stdout),
-        "io (profile save): permission denied"
+        "io (profile save): migration failed to save the profile: permission denied"
     );
     assert_eq!(std::fs::read(&path).expect("file reads"), before);
 }
@@ -226,7 +226,7 @@ fn a_missing_state_folder_reports_the_profile_save_code() {
     assert_eq!(error_code(&stdout), "io.profile_save", "{stdout}");
     assert_eq!(
         error_message(&stdout),
-        "io (profile save): could not determine the profile directory"
+        "io (profile save): migration failed to save the profile: could not determine the profile directory"
     );
     assert_eq!(std::fs::read(&path).expect("file reads"), before);
 }

@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unittest.mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -1943,7 +1944,26 @@ def case_event_range_unchanged(m, tmp):
     assert (code, output.splitlines()) == (0, []), f'event-range-unchanged: {output}'
 
 
+@unit('grep-answers')
+def case_grep_answers(m, tmp):
+    """Only a completed search is an answer; a pattern that git refuses raises its error text."""
+    fixture = Fixture(m, tmp)
+    # Another pattern type of the user accepts '[', and another locale translates the error text.
+    fixture.git('config', 'grep.patternType', 'basic')
+    with inside(fixture.root), unittest.mock.patch.dict(os.environ, LC_ALL='C'):
+        for tree in (m.Tree(), m.Tree('HEAD')):
+            assert tree.grep('no_such_name') == [], 'grep-answers no match'
+            try:
+                found = tree.grep('[')
+            except ValueError as error:
+                assert 'fatal: ' in str(error), f'grep-answers text: {error}'
+            else:
+                raise AssertionError(f'grep-answers refused pattern: {found}')
+
+
 MUTATIONS = {
+    'grep-answers': ('grep-answers', 'answers=(0, 1))', 'answers=range(256))', 'grep-answers refused pattern:'),
+    'grep-no-match': ('grep-answers', 'answers=(0, 1))', 'answers=(0,))', 'git grep'),
     'moved-covered': ('moved-delivery', "        covered.add(row['to'])", '        pass', 'moved-delivery:'),
     'landed-multiline-order': ('landed-multiline', 'return set(value) if L(value) else set()',
                               'return value if L(value) else []', 'landed-multiline pull request:'),

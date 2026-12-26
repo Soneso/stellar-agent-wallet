@@ -270,7 +270,6 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 use stellar_agent_core::audit_log::AuditEntry;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_core::profile::receipt::{
     ReceiptStatus, ReceiptStore, ReleaseEvidence, SubmissionReceipt,
 };
@@ -281,7 +280,7 @@ use stellar_agent_network::policy_state::{
 };
 use stellar_agent_network::submit::checked_timeout_deadline;
 
-use crate::commands::submission_record::RECONCILE_VERB;
+use crate::commands::submission_record::status_command;
 use crate::common::help;
 use crate::common::network::SUBMIT_TIMEOUT_FIELD;
 use crate::common::profile_access::load_profile_or_synthesize_testnet;
@@ -2091,22 +2090,6 @@ fn ended_by_accounting_expiry(
 /// apply at `now_ms`. The bound itself is included.
 fn bound_is_open(max_time: NonZeroU64, now_ms: u64) -> bool {
     now_ms / 1_000 <= max_time.get()
-}
-
-/// The command that reconciles `tx_hash` under the `resolved` profile.
-///
-/// A name from the option or the environment variable is always written,
-/// because the variable can change. Without an explicit name the command has
-/// no `--profile`: `tx status` then resolves the same profile, also when no
-/// file stores it, whereas a named profile needs a file. The name is quoted
-/// for a POSIX shell, so a message puts the command between backticks.
-fn status_command(resolved: &ResolvedProfileName, tx_hash: &str) -> String {
-    let command = format!("{RECONCILE_VERB} {tx_hash}");
-    if resolved.source.is_explicit() {
-        format!("{command} --profile {}", shell_word(&resolved.name))
-    } else {
-        command
-    }
 }
 
 /// The refusal for a transaction whose time bound is open.

@@ -142,11 +142,7 @@ fn balances_use_one_read_composition() {
         "CLI balances",
         include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
         "pub(crate) async fn run(",
-        &[
-            "read_balances(",
-            "ReadEndpoint::Standalone(",
-            "Asset::parse(",
-        ],
+        &["read_endpoint(", "read_balances(", "Asset::parse("],
     );
     assert_calls_in_order(
         "MCP balances",
@@ -187,6 +183,12 @@ fn fees_use_one_read_composition() {
         &["resolve_rpc_url(", "read_fee_statistics("],
     );
     assert_calls_in_order(
+        "CLI fees endpoint",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "fn resolve_rpc_url(",
+        &["read_endpoint(", "validate_rpc_url_for_cli("],
+    );
+    assert_calls_in_order(
         "MCP fees",
         include_str!("../../src/tools/fee_stats.rs"),
         "async fn stellar_fee_stats(",
@@ -213,10 +215,11 @@ fn balance_fee_composition_keeps_output_boundaries() {
         include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
         "pub(crate) async fn run(",
         &[
+            "read_endpoint(",
+            "print_error(",
             "read_balances(",
             "print_success(",
             "BalanceReadCompositionError::Validation(",
-            "print_error(",
             "BalanceReadCompositionError::Asset(",
             "BalanceReadCompositionError::Client(",
             "into_wallet_error(\"--rpc-url\")",

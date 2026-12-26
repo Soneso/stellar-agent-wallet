@@ -1526,8 +1526,8 @@ Each child uses a marked `StateSandbox` through `cli_child::cli_command`.
 
 A first failed attempt keeps the suite and share failed. Ordinary test
 failures get one diagnostic retry after 60 seconds; browser suites can get
-a third attempt after 90 seconds. A build error, zero-test pass, or record setup
-failure gets no retry. A browser attempt gets none either when its log holds
+a third attempt after 90 seconds. A build error, zero-test pass, record setup
+failure, or attempt that ends before it records its status gets no retry. A browser attempt gets none either when its log holds
 `field=payment_sent`: the `pay` child left a submitted receipt, its end is
 unconfirmed, or a payment, settlement or replay check failed.
 An attempt that ends without that
@@ -1537,7 +1537,8 @@ Each attempt retains `<suite>.attempt-<n>.log` and
 `<suite>.attempt-<n>.status` under the repository's `target/tmp/testnet-attempts/`.
 Output streams live to the job log. A `.metrics` sidecar retains elapsed seconds
 and the skip count across the logging pipeline. A directory or record reservation
-failure fails the share with its own note in the summary.
+failure, and an attempt that ends before it records its status, fail the share with
+their own note in the summary.
 `TESTNET_ATTEMPT_DIR` overrides that directory. Existing records are never
 replaced or deleted; another invocation continues the numbering.
 Sourcing the driver preserves the caller's working directory.

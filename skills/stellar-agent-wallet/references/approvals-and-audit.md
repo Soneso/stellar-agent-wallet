@@ -456,7 +456,7 @@ the `HOME_DOMAIN` kind needs `counterparty warm-up` on a schedule shorter than
 one hour. Warm-up refreshes only the domains named in `counterparty_allowlist`
 criteria that contain `HOME_DOMAIN`. A policy that uses `home_domain_resolved`
 keeps each domain it relies on live with a scheduled
-`stellar-agent counterparty refresh <domain>` per domain.
+`stellar-agent counterparty refresh <domain> --profile <name>` per domain.
 
 At the MCP boundary, account, strkey, and contract-id fields inside a deny
 reason are redacted to first-five-last-five before crossing the wire. The tool
@@ -760,7 +760,7 @@ the `approval_nonce` from the simulate/build response, wait for the operator to
 approve, then repeat the call with that nonce. Three surfaces exist for the operator side of that handshake:
 
 - CLI, one at a time: `stellar-agent approve --id <NONCE> --profile <name>` (see the command reference), or
-  `stellar-agent approve list` to enumerate every pending entry first
+  `stellar-agent approve list --profile <name>` to enumerate every pending entry first
   (read-only; `--include-expired` also shows expired ones).
 - Loopback web inbox: `stellar-agent approve serve` binds a local HTTP
   server and opens a browser to the pending-approval queue, so the operator
@@ -810,8 +810,10 @@ binding differs from a local approval.
 Toolset-routed payments use two distinct controls, and only one is suppressible.
 
 - The first-invoke gate fires the first time a toolset uses a signing-adjacent
-  capability with no matching grant. It queues a one-time `ToolsetFirstInvokeGate`
-  entry. Once the operator approves it, a time-boxed toolset grant is persisted
+  capability with no matching grant. On standard testnet it queues a one-time
+  `ToolsetFirstInvokeGate` entry. On a protected profile it refuses a payment with
+  `toolset.first_invoke_unavailable` and queues nothing. Once the operator approves an
+  entry, a time-boxed toolset grant is persisted
   (default TTL 30 days). Later invocations match the grant by toolset,
   installation, package version and digest, capability, destination, asset,
   amount range, and expiry. The grant suppresses only

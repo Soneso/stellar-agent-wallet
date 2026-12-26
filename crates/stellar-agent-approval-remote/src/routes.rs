@@ -835,7 +835,12 @@ async fn enroll_page_get(State(state): State<RemoteServeState>) -> Response {
         )
             .into_response();
     }
-    Html(render_enroll_page(&state.rp_id, &state.identity)).into_response()
+    Html(render_enroll_page(
+        &state.rp_id,
+        state.authority.profile_name(),
+        &state.identity,
+    ))
+    .into_response()
 }
 
 async fn enroll_js_get() -> Response {
@@ -3947,7 +3952,15 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let fx = fixture("enroll-reachable");
+            let mut fx = fixture("enroll-reachable");
+            fx.state.authority = Arc::new(
+                stellar_agent_core::approval::RemoteApprovalAuthority::from_paths(
+                    r#"it's "a" <b>"#.to_owned(),
+                    fx.profile_dir(),
+                    fx.state.operator_credentials.path().to_path_buf(),
+                )
+                .unwrap(),
+            );
             let router = build_router(fx.state.ctx.decision.clone().unwrap());
 
             let resp = router
@@ -3970,6 +3983,11 @@ mod tests {
             let html = html_body(resp).await;
             assert!(html.contains(RP_ID));
             assert!(html.contains(r#"id="enroll-btn""#));
+            // `signed-login.test.mjs` runs `enroll.js` on this word.
+            assert!(
+                html.contains(r#""profile_word":"'it'\\''s \"a\" \u003cb\u003e'""#),
+                "{html}"
+            );
         });
     }
 

@@ -55,6 +55,7 @@ use stellar_agent_core::policy::PolicyError;
 use stellar_agent_core::policy::v1::approval_origin::ApprovalOrigin;
 use stellar_agent_core::policy::v1::refuse_unmeetable_criteria;
 use stellar_agent_core::profile::ResolvedProfileName;
+use stellar_agent_core::profile::name::sign_policy_command;
 
 #[cfg(test)]
 use super::operator::enroll_trace;
@@ -71,13 +72,14 @@ use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals
 use crate::common::{display_available, validate_path_component_ascii_safe};
 
 /// Guidance names the authored table, or both accepted spellings for first enrollment.
-fn policy_note(table: Option<&str>) -> String {
+fn policy_note(profile: &str, table: Option<&str>) -> String {
     let target = table.map_or_else(
         || "[protections].approval_credentials (legacy [mainnet].approval_credentials is also accepted)".to_owned(),
         |table| format!("[{table}].approval_credentials"),
     );
     format!(
-        "Add this approval credential to {target} in the policy file, review the key, then run profile sign-policy. Enrollment alone grants no approval authority."
+        "Add this approval credential to {target} in the policy file, review the key, then run `{}`. Enrollment alone grants no approval authority.",
+        sign_policy_command(profile)
     )
 }
 
@@ -518,7 +520,7 @@ fn report(end: EnrollmentEnd, profile: &str, rp_id: &str, table: Option<&str>) -
                 credential_fingerprint: credential.fingerprint(),
                 policy_entry_toml: credential.policy_entry_toml(),
             }));
-            print_note(&policy_note(table));
+            print_note(&policy_note(profile, table));
             0
         }
         EnrollmentEnd::BrowserRequired => {
@@ -992,10 +994,11 @@ pub(crate) mod tests {
         out
     }
 
-    /// The loopback command output keeps its base bytes: both startup
-    /// notices, the operator URL line, the prompt, the export envelope and
-    /// note, and every refusal envelope. Only the port, the bootstrap token
-    /// and request IDs are normalized.
+    /// The loopback command output keeps its bytes: both startup notices, the
+    /// operator URL line, the prompt, the export envelope and note, and every
+    /// refusal envelope. The port, the bootstrap token and request IDs are
+    /// normalized, and the blank lines and test runner lines of stdout are
+    /// left out.
     #[tokio::test]
     #[serial_test::serial]
     async fn loopback_enrollment_cli_transcript_keeps_base_bytes() {
@@ -1025,17 +1028,22 @@ pub(crate) mod tests {
             stderr = stderr
                 .replace(token, "{token}")
                 .replace(&format!("localhost:{port}"), "localhost:{port}");
-            let note = policy_note(None);
-            assert!(stderr.contains(&note), "{stderr}");
-            // Assert table guidance separately from the remaining transcript bytes.
-            stderr = stderr.replace(&note, "Add this approval credential to mainnet.approval_credentials in the policy file, review the key, then run profile sign-policy. Enrollment alone grants no approval authority.");
+            assert!(
+                stderr.contains(
+                    "Add this approval credential to [protections].approval_credentials (legacy \
+                     [mainnet].approval_credentials is also accepted) in the policy file, review \
+                     the key, then run `stellar-agent profile sign-policy --profile main \
+                     --secret-env OWNER_SEED`. Enrollment alone grants no approval authority."
+                ),
+                "{stderr}"
+            );
             let transcript = format!(
                 "{}\n--- stderr\n{stderr}",
                 without_request_ids(&stdout.join("\n"))
             );
             assert_eq!(
                 hex::encode(Sha256::digest(transcript.as_bytes())),
-                "9096f24f9a0b147ce49f7dc5d67d348a4cc7c5e02c8969b4bca265e2f78ee2e1",
+                "1235118410e88e4fbc17f14899a4f5d6d484adda2c944b29fb2924d231c36abc",
                 "transcript:\n{transcript}"
             );
             return;

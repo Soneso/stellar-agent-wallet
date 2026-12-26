@@ -1435,16 +1435,21 @@ case_shell_check_script() {
     "shellcheck-changed=shellcheck -s bash .github/scripts/check-gate-tool-versions.sh"
 }
 
-# The testnet acceptance driver selects its self-test, and shellcheck reads it.
-# A workflow runs it and it runs cargo, so the feature discipline gates
-# read it too.
+# The testnet acceptance driver and the three runners that its self-test reads
+# or runs select that self-test, and shellcheck reads them.
+# The path pattern of preflight.sh for .github/scripts/ selects the feature
+# discipline, consolidation, and serial order gates.
 case_testnet_driver_script() {
+  local script
   start_case
-  edit .github/scripts/run-testnet-acceptance.sh
-  expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
-    feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations \
-    self-test:test-run-testnet-acceptance.sh \
-    "shellcheck-changed=shellcheck -s bash .github/scripts/run-testnet-acceptance.sh"
+  for script in run-testnet-acceptance.sh run-testnet-attempt.sh run-oracle-outcome.sh run-provider-preflight.sh; do
+    edit ".github/scripts/$script"
+    expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
+      feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations \
+      self-test:test-run-testnet-acceptance.sh \
+      "shellcheck-changed=shellcheck -s bash .github/scripts/$script"
+    git checkout -q -- ".github/scripts/$script"
+  done
 }
 
 # The payment evidence checker selects the testnet acceptance driver's self-test.
@@ -2331,9 +2336,9 @@ case_invariants_helper() {
 # release.yml and release-rehearsal.yml name build.sh and sodium.sh;
 # notarize-smoke.yml names copy-alias.sh, all under .github/scripts/release/.
 # The computed input set of the invariants gate holds these scripts, and a
-# change to one selects the check and its self-test. A change to
-# sodium.sh, check-host.sh or verify-signatures.sh also selects the release
-# checks, which hold their stub-tool tests.
+# change to one selects the check and its self-test. A change to sodium.sh,
+# check-host.sh, copy-alias.sh or verify-signatures.sh also selects the
+# release checks, which hold their stub-tool tests.
 case_release_build_scripts() {
   local script
   start_case
@@ -2353,16 +2358,12 @@ case_release_build_scripts() {
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
     self-test:test-release-checks.sh "shellcheck-changed=shellcheck -s bash .github/scripts/release/sodium.sh"
   git checkout -q -- .github/scripts/release/sodium.sh
-  for script in check-host.sh verify-signatures.sh; do
+  for script in check-host.sh copy-alias.sh verify-signatures.sh; do
     edit ".github/scripts/release/$script"
     expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
       self-test:test-release-checks.sh "shellcheck-changed=shellcheck -s bash .github/scripts/release/$script"
     git checkout -q -- ".github/scripts/release/$script"
   done
-  edit .github/scripts/release/copy-alias.sh
-  expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
-    "shellcheck-changed=shellcheck -s bash .github/scripts/release/copy-alias.sh"
-  git checkout -q -- .github/scripts/release/copy-alias.sh
   edit .github/scripts/test-publish-release-evidence.py
   expect_list "${ALWAYS[@]}" workflow-invariants self-test:test-check-workflow-invariants.py \
     self-test:test-publish-release-evidence.py
@@ -2676,16 +2677,24 @@ case_missing_next_upstream_hint() {
 }
 
 case_malformed_manifest() {
-  local rc=0
+  local rc flags
   start_case
   printf '[\n' >crates/stellar-agent-sep5/Cargo.toml
   edit crates/stellar-agent-sep5/src/lib.rs
   assert_changed crates/stellar-agent-sep5/Cargo.toml
-  "$REAL_BASH" "$SCRIPT_REL" --list --base main >"$CASE_DIR.out" 2>"$CASE_DIR.err" || rc=$?
-  if [ "$rc" -ne 2 ] || ! grep -qF crates/stellar-agent-sep5/Cargo.toml "$CASE_DIR.err" || [ -s "$CASE_DIR.out" ]; then
-    cat "$CASE_DIR.out" "$CASE_DIR.err" >&2
-    fail "a malformed manifest exited $rc"
-  fi
+  # The quick list does not reach the package planning, which reads the
+  # manifests too.
+  for flags in "--list --base main" "--quick --list"; do
+    rc=0
+    # shellcheck disable=SC2086 # The flags split on spaces by design.
+    "$REAL_BASH" "$SCRIPT_REL" $flags >"$CASE_DIR.out" 2>"$CASE_DIR.err" || rc=$?
+    if [ "$rc" -ne 2 ] || [ -s "$CASE_DIR.out" ] ||
+      ! grep -qF crates/stellar-agent-sep5/Cargo.toml "$CASE_DIR.err" ||
+      ! grep -qxF "preflight: cannot read workspace manifests" "$CASE_DIR.err"; then
+      cat "$CASE_DIR.out" "$CASE_DIR.err" >&2
+      fail "a malformed manifest with $flags exited $rc"
+    fi
+  done
 }
 
 # Runs preflight.sh --list --base main with the flags $2... and writes the

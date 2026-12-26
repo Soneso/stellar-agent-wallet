@@ -456,12 +456,13 @@ pub enum ApprovalKind {
     /// Toolset first-invoke gate: awaiting out-of-band operator approval for a
     /// toolset's first use of a signing-adjacent capability.
     ///
-    /// Queued by the gated resolver when a toolset invokes a `sign-payment`
-    /// action and no current, matching grant exists.  After the operator
-    /// approves via `stellar-agent approve --id <nonce> --profile <name>`, a `ToolsetGrant` is
-    /// persisted and the toolset may proceed to the `stellar_pay` build step,
-    /// after which the per-action `PaymentSimulated` approval fires
-    /// unconditionally.
+    /// Queued by the gated resolver on a standard profile when a toolset invokes
+    /// a `sign-payment` or `sign-rule-create` action and no current, matching
+    /// grant exists.  A protected profile queues none, because this kind has no
+    /// passkey approval.  After the operator approves via
+    /// `stellar-agent approve --id <nonce> --profile <name>`, a `ToolsetGrant` is
+    /// persisted and the toolset repeats the call.  The grant replaces neither the
+    /// payment approval that a policy requires nor the approval of a rule proposal.
     ///
     /// # Attestation digest
     ///

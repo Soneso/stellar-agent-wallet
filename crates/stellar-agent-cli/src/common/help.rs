@@ -17,6 +17,10 @@ pub(crate) const PROFILE_OR_TESTNET: &str = "Profile to use. Default: `STELLAR_A
 pub(crate) const PROFILE_REQUIRED: &str =
     "Profile to use; required. `STELLAR_AGENT_PROFILE` is not read";
 
+/// For reads that ask an endpoint through `read_endpoint`.
+pub(crate) const PROFILE_OF_READ: &str = "Profile whose endpoint is asked, else the one that \
+     `STELLAR_AGENT_PROFILE` names. Without a name the command asks `--rpc-url`, else public testnet";
+
 /// The positional half of the `profile_target` argument group.
 pub(crate) const PROFILE_NAME: &str = "Name of the profile; required here or as `--profile`";
 
@@ -30,6 +34,10 @@ pub(crate) const NETWORK: &str =
 
 pub(crate) const RPC_URL: &str = "RPC endpoint in place of the profile's; standard testnet only. It must not \
      contain a user name or password";
+
+/// For reads that ask an endpoint through `read_endpoint`.
+pub(crate) const RPC_URL_OF_READ: &str =
+    "RPC endpoint to ask. With a profile it replaces the profile's; standard testnet only";
 
 pub(crate) const SECONDARY_RPC_URL: &str =
     "Second RPC endpoint, on another host than the first. Default: the profile's";

@@ -1672,7 +1672,7 @@ fn owner_public_key_matches(key: &[u8], owner: &OwnerKeyContext) -> Result<bool,
 const fn rollback_error() -> MppError {
     MppError::new(
         MppErrorCode::StateUnavailable,
-        "MPP authorization state is rolled back; recover with stellar-agent profile reset-mpp-state <NAME> --acknowledge --reason <REASON>",
+        "MPP authorization state is rolled back; recover with stellar-agent profile reset-mpp-state NAME --acknowledge --reason REASON",
     )
 }
 
@@ -1686,7 +1686,7 @@ const fn concurrent_update_error() -> MppError {
 const fn anchor_error() -> MppError {
     MppError::new(
         MppErrorCode::StateUnavailable,
-        "MPP authorization state generation anchor is missing or invalid; only a discarding reset recovers it: move any state file out of the MPP state directory, then run stellar-agent profile reset-mpp-state <NAME> --acknowledge --reason <REASON>",
+        "MPP authorization state generation anchor is missing or invalid; only a discarding reset recovers it: move any state file out of the MPP state directory, then run stellar-agent profile reset-mpp-state NAME --acknowledge --reason REASON",
     )
 }
 
@@ -1694,7 +1694,7 @@ const fn anchor_error() -> MppError {
 const fn carry_anchor_error() -> MppError {
     MppError::new(
         MppErrorCode::StateUnavailable,
-        "MPP authorization state generation anchor is missing or invalid, so reset cannot carry the authenticated state file; only a discarding reset recovers it: move the state file out of the MPP state directory, then rerun stellar-agent profile reset-mpp-state <NAME> --acknowledge --reason <REASON>",
+        "MPP authorization state generation anchor is missing or invalid, so reset cannot carry the authenticated state file; only a discarding reset recovers it: move the state file out of the MPP state directory, then rerun stellar-agent profile reset-mpp-state NAME --acknowledge --reason REASON",
     )
 }
 

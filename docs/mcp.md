@@ -625,7 +625,7 @@ for build configuration, admitted operations, and exclusions. Per tool on
 - `stellar_toolset_invoke` admits only exact `stellar_pay` and
   `stellar_pay_commit` actions on enabled mainnet profiles. Its signed outer
   rule meets payment minimums and composes with the routed payment policy.
-  Other mainnet actions remain excluded. On testnet the outer gate evaluates
+  Other mainnet actions remain excluded. On standard testnet the outer gate evaluates
   the payment action's effects provisionally before routing, and the routed
   preparation or envelope commit evaluates the same outer rule strictly.
 

@@ -253,7 +253,7 @@ approval when policy requires approval for either the simulate tool or its paire
 commit tool. It returns an `approval` block with `approval_nonce`, `profile`, and
 `chain_id`. A toolset-routed payment also requires operator approval at commit
 when the routed payment rule or the outer toolset rule requires approval, or
-when no matching first-invoke grant exists. The
+on standard testnet when no matching first-invoke grant exists. The
 handshake:
 
 1. The operator consents out-of-band with `stellar-agent approve --id

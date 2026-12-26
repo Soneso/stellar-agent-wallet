@@ -840,6 +840,17 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::expect_used,
+        reason = "test-only; panic on unexpected serialisation failure"
+    )]
+    fn compact_json_escapes_a_newline_in_the_data() {
+        let env = Envelope::ok_with_request_id("first\nsecond", "newline-id".to_owned());
+        let json = env.to_json_compact().expect("serialisation must succeed");
+        assert!(!json.contains('\n'), "got: {json}");
+    }
+
+    #[test]
     fn to_json_compact_serde_failure_returns_serialisation_failed() -> Result<(), String> {
         use std::collections::BTreeMap;
         use std::error::Error as _;

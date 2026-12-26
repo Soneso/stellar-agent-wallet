@@ -25,7 +25,6 @@ const PROTECTED_REQUIRED: (&str, &str) = (
     "approve.operator_open_protected_required",
     "Operator-open requires a protected profile.",
 );
-const INVALID_BODY: &str = "The policy body fails unsigned validation.";
 
 /// Arguments for `profile policy-check`.
 #[derive(Debug, Args)]
@@ -43,7 +42,8 @@ pub(crate) struct PolicyCheckArgs {
 enum Classification {
     LocalOnly,
     SignedOrigin,
-    Invalid(&'static str),
+    /// The code and the text of the validation error.
+    Invalid(&'static str, String),
 }
 
 /// The validated bootstrap table, parsed document, and paired origin and certificate pin.
@@ -111,7 +111,7 @@ fn classify(body: &str, name: &str, profile: &Profile) -> Classification {
             origin: Some(_), ..
         }) => Classification::SignedOrigin,
         Ok(_) => Classification::LocalOnly,
-        Err(error) => Classification::Invalid(error.wire_code()),
+        Err(error) => Classification::Invalid(error.wire_code(), error.to_string()),
     }
 }
 
@@ -130,23 +130,23 @@ pub(crate) fn has_signed_origin(name: &str, profile: &Profile) -> bool {
 }
 
 fn report(body: &str, args: &PolicyCheckArgs, profile: &Profile) -> i32 {
-    match validate_bootstrap_policy(body, &args.profile, profile) {
+    let checked = validate_bootstrap_policy(body, &args.profile, profile).and_then(|validated| {
+        // `--origin` only answers where approvals happen. `scripts/deploy/cli-launch`
+        // asks this of the installed policy, which still loads with such a criterion.
+        if !args.origin {
+            refuse_unmeetable_criteria(&validated.document)?;
+        }
+        Ok(validated)
+    });
+    match checked {
         Err(error) => {
-            render_json(&Envelope::<()>::err_raw(error.wire_code(), INVALID_BODY));
+            render_json(&Envelope::<()>::err_raw(
+                error.wire_code(),
+                error.to_string(),
+            ));
             super::INVALID_INPUT_EXIT_CODE
         }
         Ok(validated) => {
-            // `--origin` only answers where approvals happen. `scripts/deploy/cli-launch`
-            // asks this of the installed policy, which still loads with such a criterion.
-            if !args.origin
-                && let Err(error) = refuse_unmeetable_criteria(&validated.document)
-            {
-                render_json(&Envelope::<()>::err_raw(
-                    error.wire_code(),
-                    error.to_string(),
-                ));
-                return super::INVALID_INPUT_EXIT_CODE;
-            }
             let signed_origin = validated.origin.is_some();
             let contract_transfer_fee_cap = contract_transfer_fee_report(
                 &validated.document,
@@ -208,7 +208,7 @@ pub(in crate::commands) fn guard_consent_operator_open(
                 stellar_agent_core::ApprovalFailure::OriginSignedRemote,
             )))
         }
-        Classification::Invalid(code) => Err(Envelope::err_raw(code, INVALID_BODY)),
+        Classification::Invalid(code, text) => Err(Envelope::err_raw(code, text)),
     }
 }
 
@@ -227,6 +227,7 @@ pub(crate) mod tests {
     use stellar_agent_core::approval::protected_fixtures::{
         ProtectedConsentFixture, SIGNED_CERT_SPKI_SHA256, SIGNED_ORIGIN, policy_body_with_origin,
     };
+    use stellar_agent_test_support::rejected_value::{CREDENTIAL_MARKER, assert_no_marker_in_text};
 
     fn body(origin: bool) -> String {
         let body = policy_body_with_origin(
@@ -456,7 +457,7 @@ pub(crate) mod tests {
                 } else {
                     assert!(matches!(
                         classify(&text, "main", &profile),
-                        Classification::Invalid(_)
+                        Classification::Invalid(..)
                     ));
                 }
             }
@@ -553,13 +554,119 @@ pub(crate) mod tests {
         ],
     ];
 
-    async fn assert_guard(body: &str, code: &str, fixture: &ProtectedConsentFixture) {
+    /// The text of the refusal of a protections table on a standard testnet profile.
+    const TABLE_ON_STANDARD: &str = "policy.protections_table_on_standard: a standard testnet \
+         profile takes no [protections] or [mainnet] table; remove the table from the policy";
+
+    /// Mainnet bodies that are valid apart from one fault, each with a planted
+    /// credential, and the code and text that refuse them.
+    fn faulty_bodies() -> Vec<(String, &'static str, &'static str)> {
+        const PARSE: &str = "policy.policy_file_parse_failed";
+        let mut base: toml_edit::DocumentMut = body(true).parse().unwrap();
+        base["mainnet"]["profile"] = toml_edit::value(CREDENTIAL_MARKER);
+        let base = base.to_string();
+        let swap = |from: &str, to: &str| {
+            assert!(base.contains(from), "{from}");
+            base.replacen(from, to, 1)
+        };
+        vec![
+            (
+                format!("secret = {CREDENTIAL_MARKER} here\n{base}"),
+                PARSE,
+                "policy file parse failed: not valid TOML: line 1, column 10",
+            ),
+            (
+                swap(
+                    "ttl_secs = 3600",
+                    &format!("{CREDENTIAL_MARKER} = \"{CREDENTIAL_MARKER}\""),
+                ),
+                PARSE,
+                "policy file parse failed: rule[0]: unknown key; a rule accepts match, criteria, \
+                 decision, reason, ttl_secs, allow_opaque_signing",
+            ),
+            (
+                swap("profile:main", &format!("profile:{CREDENTIAL_MARKER}")),
+                PARSE,
+                "policy file parse failed: policy scope does not match the selected profile",
+            ),
+            (
+                swap(
+                    "window = \"1d\"",
+                    &format!("window = \"{CREDENTIAL_MARKER}\""),
+                ),
+                PARSE,
+                "policy file parse failed: rule[0].criteria[3]: `window` is not accepted; valid \
+                 values: 1m, 5m, 1h, 1d, 1w",
+            ),
+            (
+                swap(
+                    "[mainnet]\n",
+                    &format!("[mainnet]\nchain = \"{CREDENTIAL_MARKER}\"\n"),
+                ),
+                "policy.protections_chain_mismatch",
+                "policy.protections_chain_mismatch: the protections table must carry chain = \
+                 \"stellar:mainnet\"",
+            ),
+            (
+                swap(
+                    &format!(
+                        "approval_cert_spki_sha256 = \"{}\"\n",
+                        stellar_agent_core::hex::encode(&SIGNED_CERT_SPKI_SHA256)
+                    ),
+                    "",
+                ),
+                "policy.protected_minimum_unmet",
+                "policy.protected_minimum_unmet: \
+                 requirement=approval.origin_without_cert_pin, rule=None",
+            ),
+        ]
+    }
+
+    /// The refusal of a faulty body names the fault and repeats no value of
+    /// the file, with and without `--origin`.
+    #[test]
+    #[serial_test::serial]
+    fn a_faulty_body_is_refused_with_its_cause() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let mainnet = Profile::builder_mainnet_named(
+            "main",
+            "https://rpc.example.invalid",
+            "s",
+            "a",
+            "n",
+            "b",
+        )
+        .build();
+        for (text, code, message) in faulty_bodies() {
+            for origin in [false, true] {
+                take_rendered_for_test();
+                let args = PolicyCheckArgs {
+                    profile: "main".into(),
+                    origin,
+                };
+                assert_eq!(report(&text, &args, &mainnet), 65, "{code}");
+                let envelope = take_rendered_for_test().remove(0);
+                assert_no_marker_in_text(&envelope.to_string(), CREDENTIAL_MARKER);
+                assert_eq!(envelope["error"]["code"], code);
+                assert_eq!(envelope["error"]["message"], message);
+            }
+        }
+    }
+
+    async fn assert_guard(
+        body: &str,
+        (code, message): (&str, &str),
+        fixture: &ProtectedConsentFixture,
+    ) {
         std::fs::write(fixture.policy_path(), body).unwrap();
         let before = tree(fixture.home());
         for args in MODES {
             let (exit, envelope) = native(args).await;
             assert_eq!(exit, 1);
+            assert_no_marker_in_text(&envelope.to_string(), CREDENTIAL_MARKER);
             assert_eq!(envelope["error"]["code"], code, "{args:?}: {envelope}");
+            assert_eq!(envelope["error"]["message"], message, "{args:?}");
             assert_eq!(
                 tree(fixture.home()),
                 before,
@@ -588,8 +695,12 @@ pub(crate) mod tests {
             &SIGNED_CERT_SPKI_SHA256,
         );
         let signed = std::fs::read_to_string(fixture.policy_path()).unwrap();
-        assert_guard(&body(true), "approval.origin_signed_remote", &fixture).await;
-        assert_guard(&signed, "approval.origin_signed_remote", &fixture).await;
+        let refusal = (
+            "approval.origin_signed_remote",
+            "The owner-signed policy serves protected consent at its approval origin; approve there.",
+        );
+        assert_guard(&body(true), refusal, &fixture).await;
+        assert_guard(&signed, refusal, &fixture).await;
     }
 
     #[tokio::test]
@@ -597,7 +708,9 @@ pub(crate) mod tests {
     async fn native_guard_refuses_an_invalid_installed_body() {
         let _tty = crate::common::tty::tests::test_tty(true, true);
         let fixture = ProtectedConsentFixture::new("main");
-        assert_guard("[", "policy.policy_file_parse_failed", &fixture).await;
+        for (text, code, message) in faulty_bodies() {
+            assert_guard(&text, (code, message), &fixture).await;
+        }
     }
 
     #[tokio::test]
@@ -765,12 +878,17 @@ pub(crate) mod tests {
              [[rules]]\nmatch = { tool = \"stellar_balances\", chain = \"*\" }\n\
              criteria = []\ndecision = \"allow\"\n\n[mainnet]\n\
              classic_max_fee_per_op_stroops = 10000\n";
-        let origin_mainnet_table = body(true);
+        let mut origin_mainnet_table: toml_edit::DocumentMut = body(true).parse().unwrap();
+        origin_mainnet_table["mainnet"]["profile"] = toml_edit::value(CREDENTIAL_MARKER);
+        let origin_mainnet_table = origin_mainnet_table.to_string();
 
         for text in [plain_mainnet_table, origin_mainnet_table.as_str()] {
             assert_eq!(
                 classify(text, "main", &testnet),
-                Classification::Invalid("policy.protections_table_on_standard")
+                Classification::Invalid(
+                    "policy.protections_table_on_standard",
+                    TABLE_ON_STANDARD.to_owned()
+                )
             );
             for origin in [false, true] {
                 take_rendered_for_test();
@@ -790,6 +908,7 @@ pub(crate) mod tests {
                     rendered[0]["error"]["code"], "policy.protections_table_on_standard",
                     "origin={origin}: {rendered:?}"
                 );
+                assert_eq!(rendered[0]["error"]["message"], TABLE_ON_STANDARD);
             }
         }
 
@@ -839,12 +958,15 @@ pub(crate) mod tests {
         );
         assert_eq!(
             classify(&alias, "main", &standard),
-            Classification::Invalid("policy.protections_table_on_standard")
+            Classification::Invalid(
+                "policy.protections_table_on_standard",
+                TABLE_ON_STANDARD.to_owned()
+            )
         );
-        assert_eq!(
+        assert!(matches!(
             classify(&alias, "main", &protected),
-            Classification::Invalid("policy.protections_chain_mismatch")
-        );
+            Classification::Invalid("policy.protections_chain_mismatch", _)
+        ));
         alias_doc["protections"]["chain"] = toml_edit::value("stellar:testnet");
         assert_eq!(
             classify(&alias_doc.to_string(), "main", &protected),
@@ -854,9 +976,9 @@ pub(crate) mod tests {
         let mut both_doc: toml_edit::DocumentMut = origin_no_seq.parse().unwrap();
         let copy = both_doc.get("mainnet").unwrap().clone();
         both_doc.insert("protections", copy);
-        assert_eq!(
+        assert!(matches!(
             classify(&both_doc.to_string(), "main", &mainnet),
-            Classification::Invalid("policy.policy_file_parse_failed")
-        );
+            Classification::Invalid("policy.policy_file_parse_failed", _)
+        ));
     }
 }

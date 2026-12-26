@@ -290,17 +290,19 @@ account_home() {
 }
 
 # R7: refuses an existing account with another home, with UID 0, or in an
-# admin group.
+# admin group, and one whose home, UID, or groups cannot be read.
 verify_account() {
-  local home group
+  local home uid groups group
   home=$(account_home) || refuse 65 "the user database has no home for $ACCOUNT"
   if [ "$home" != "$HOME_DIR" ]; then
     refuse 65 "the existing account $ACCOUNT has another home"
   fi
-  if [ "$(id -u "$ACCOUNT")" = 0 ]; then
+  uid=$(id -u "$ACCOUNT") || refuse 65 "cannot read the UID of $ACCOUNT"
+  if [ "$uid" = 0 ]; then
     refuse 65 "the existing account $ACCOUNT has UID 0"
   fi
-  for group in $(id -Gn "$ACCOUNT"); do
+  groups=$(id -Gn "$ACCOUNT") || refuse 65 "cannot read the groups of $ACCOUNT"
+  for group in $groups; do
     case " $ADMIN_GROUPS " in
       *" $group "*) refuse 65 "the existing account $ACCOUNT belongs to the admin group $group" ;;
     esac

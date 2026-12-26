@@ -27,11 +27,6 @@ stellar-agent-network = { workspace = true }
 # single definition, for the refusal of mainnet message signing.
 stellar-agent-core = { workspace = true }
 
-[features]
-# Exposes test-helper constructors to integration tests that cannot use
-# cfg(test) directly.
-test-helpers = []
-
 [dev-dependencies]
 stellar-agent-network = { workspace = true, features = ["test-helpers"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }

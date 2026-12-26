@@ -11,6 +11,7 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
 use stellar_agent_core::policy::v1::{ValueClass, ValueEffects};
 use stellar_agent_core::policy::{DenyReason, ToolValueKind};
+use stellar_agent_core::profile::name::{ResolvedProfileName, shell_word};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::protected::decision::ProtectedProvenance;
 use stellar_agent_core::sac_payment::VerifiedSacPayment;
@@ -174,6 +175,22 @@ impl DefiOperation<'_> {
 /// The verb this binary names as the way to reconcile a submission whose
 /// outcome is not known.
 pub(crate) const RECONCILE_VERB: &str = "stellar-agent tx status";
+
+/// The command that reconciles `tx_hash` under the `resolved` profile.
+///
+/// A name from the option or the environment variable is always written,
+/// because the variable can change. Without an explicit name the command has
+/// no `--profile`: `tx status` then resolves the same profile, also when no
+/// file stores it, whereas a named profile needs a file. The name is quoted
+/// for a POSIX shell, so a message puts the command between backticks.
+pub(crate) fn status_command(resolved: &ResolvedProfileName, tx_hash: &str) -> String {
+    let command = format!("{RECONCILE_VERB} {tx_hash}");
+    if resolved.source.is_explicit() {
+        format!("{command} --profile {}", shell_word(&resolved.name))
+    } else {
+        command
+    }
+}
 
 /// Builds the recorder for one submission.
 ///

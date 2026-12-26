@@ -63,7 +63,8 @@ use stellar_agent_core::wallet::WalletLifecycleError;
 // construction and its inverse cannot drift apart.
 use stellar_agent_core::policy::v1::verified::OwnerKeySource;
 use stellar_agent_core::profile::name::{
-    OWNER_KEY_SERVICE_PREFIX, ProfileNameSource, derive_profile_name_from_owner_key, shell_word,
+    OWNER_KEY_SERVICE_PREFIX, ProfileNameSource, derive_profile_name_from_owner_key,
+    enroll_owner_key_command, shell_word, sign_policy_command,
 };
 use stellar_agent_core::profile::owner_key::{OwnerKeyDecodeError, decode_owner_public_key};
 use stellar_agent_core::profile::schema::{PolicyEngineKind, Profile, default_policy_dir};
@@ -357,9 +358,8 @@ fn resolve_owner_key(
             return Err(format!(
                 "policy.engine is 'v1' but the owner key entry of profile '{profile_name}' is in \
                  the older base64 form, which owner readers refuse; enroll the owner public key \
-                 again with `stellar-agent profile enroll-owner-key --profile {} \
-                 --force`; {verb} refuses (fail closed)",
-                shell_word(&profile_name)
+                 again with `{} --force`; {verb} refuses (fail closed)",
+                enroll_owner_key_command(&profile_name)
             ));
         }
         Err(_) => {
@@ -458,7 +458,7 @@ pub(crate) fn load_protected_policy_engine<C: CheckedChain>(
             profile_dir,
         }),
     )?;
-    protected_policy_from(built, verb)
+    protected_policy_from(built, verb, context.profile_name())
 }
 
 /// Rebuilds the engine of `enabled` over the window state as it stands now,
@@ -644,6 +644,7 @@ pub(super) fn settlement_enablement(
 fn protected_policy_from(
     built: BuiltPolicyEngine,
     verb: &str,
+    profile_name: &str,
 ) -> Result<ProtectedPolicy, Envelope<()>> {
     built
         .verified
@@ -661,9 +662,11 @@ fn protected_policy_from(
                 "network.mainnet_write_forbidden",
                 format!(
                     "{verb} on mainnet requires a signed policy with a [protections] or \
-                     [mainnet] table; run profile enable-mainnet (a first enablement needs a \
-                     signed version 2 policy, an existing one needs --rotate), complete the \
-                     [mainnet] table that it adds, then run profile sign-policy"
+                     [mainnet] table; run `stellar-agent profile enable-mainnet --profile {}` (a \
+                     first enablement needs a signed version 2 policy, an existing one needs \
+                     --rotate), complete the [mainnet] table that it adds, then run `{}`",
+                    shell_word(profile_name),
+                    sign_policy_command(profile_name)
                 ),
             )
         })
@@ -2843,7 +2846,8 @@ decision = "allow"
         assert!(error.to_string().contains("older base64 form"), "{error}");
         assert!(
             error.to_string().contains(
-                "stellar-agent profile enroll-owner-key --profile engine-rewrite --force"
+                "stellar-agent profile enroll-owner-key --profile engine-rewrite \
+                 --secret-env OWNER_SEED --force"
             ),
             "{error}"
         );
@@ -2887,7 +2891,7 @@ decision = "allow"
         assert!(
             error
                 .to_string()
-                .contains("enroll-owner-key --profile engine-file --force"),
+                .contains("enroll-owner-key --profile engine-file --secret-env OWNER_SEED --force"),
             "{error}"
         );
         assert!(
@@ -4138,7 +4142,7 @@ decision = "allow"
             ),
             ("init.rs", include_str!("profile/init.rs")),
         ] {
-            let production = source.split("\nmod tests {").next().unwrap();
+            let production = source.split("mod tests {").next().unwrap();
             assert!(
                 !production.contains("summarize("),
                 "{file} must use profile requirements"

@@ -59,6 +59,7 @@ use stellar_agent_core::approval::view::format_trustline_limit;
 use stellar_agent_core::approval::{ApprovalSummaryView, PendingApprovalView};
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::WalletError;
+use stellar_agent_core::profile::name::shell_word;
 
 use super::common::{approval_now_unix_ms, open_profile_store, store_profile_name};
 use crate::common::help;
@@ -149,13 +150,18 @@ pub(super) async fn run(args: ListArgs) -> i32 {
     );
 
     let data = ListData {
-        profile: super::common::saved_profile_name(profile_name),
+        profile: super::common::saved_profile_name(profile_name.clone()),
         pending,
         resolved,
         expired_count,
     };
     print_success(&mut std::io::stdout(), data, args.output, |data| {
-        Ok(render_table(data, now_ms, args.include_expired))
+        Ok(render_table(
+            data,
+            &profile_name,
+            now_ms,
+            args.include_expired,
+        ))
     })
 }
 
@@ -165,7 +171,10 @@ pub(super) async fn run(args: ListArgs) -> i32 {
 
 /// Renders the pending rows, the resolved section, and the note about hidden
 /// expired entries.
-fn render_table(data: &ListData, now_ms: u64, include_expired: bool) -> String {
+///
+/// `store_name` names the store that was read. The command in the note needs
+/// it also when no saved profile has that name and `data.profile` is absent.
+fn render_table(data: &ListData, store_name: &str, now_ms: u64, include_expired: bool) -> String {
     let mut lines = Vec::new();
     if data.pending.is_empty() {
         match &data.profile {
@@ -186,9 +195,10 @@ fn render_table(data: &ListData, now_ms: u64, include_expired: bool) -> String {
     }
     if !include_expired && data.expired_count > 0 {
         lines.push(format!(
-            "({} expired entr{} not shown; run `approve gc` to clear)",
+            "({} expired entr{} not shown; run `stellar-agent approve gc --profile {}` to clear)",
             data.expired_count,
-            if data.expired_count == 1 { "y" } else { "ies" }
+            if data.expired_count == 1 { "y" } else { "ies" },
+            shell_word(store_name)
         ));
     }
     lines.join("\n")
@@ -708,7 +718,7 @@ mod tests {
         for (include_expired, expected) in [
             (
                 false,
-                "No pending approvals.\n(2 expired entries not shown; run `approve gc` to clear)"
+                "No pending approvals.\n(2 expired entries not shown; run `stellar-agent approve gc --profile __stellar_agent_approve_test_list_table` to clear)"
                     .to_owned(),
             ),
             (
@@ -762,6 +772,7 @@ mod tests {
                 resolved: vec![],
                 expired_count: 0,
             },
+            "default",
             now_ms,
             false,
         );
@@ -774,6 +785,7 @@ mod tests {
                 resolved: vec![consumed_view.clone(), rejected_view],
                 expired_count: 0,
             },
+            "default",
             now_ms,
             false,
         );
@@ -795,6 +807,7 @@ mod tests {
                 resolved: vec![consumed_view],
                 expired_count: 1,
             },
+            "default",
             now_ms,
             false,
         );
@@ -804,7 +817,7 @@ mod tests {
         );
         assert!(resolved_only.contains("\n\nResolved\n"), "{resolved_only}");
         assert!(
-            resolved_only.contains("(1 expired entry not shown; run `approve gc` to clear)"),
+            resolved_only.contains("(1 expired entry not shown; run `stellar-agent approve gc --profile default` to clear)"),
             "{resolved_only}"
         );
 
@@ -815,6 +828,7 @@ mod tests {
                 resolved: vec![],
                 expired_count: 2,
             },
+            stellar_agent_test_support::command_text::NAME_TO_QUOTE,
             now_ms,
             false,
         );
@@ -823,7 +837,9 @@ mod tests {
             "{unsaved_plural}"
         );
         assert!(
-            unsaved_plural.contains("(2 expired entries not shown; run `approve gc` to clear)"),
+            unsaved_plural.contains(
+                r"(2 expired entries not shown; run `stellar-agent approve gc --profile 'it'\''s mine'` to clear)"
+            ),
             "{unsaved_plural}"
         );
     }
@@ -961,6 +977,7 @@ mod tests {
                 ],
                 expired_count: 3,
             },
+            "default",
             NOW_MS,
             true,
         );
@@ -989,12 +1006,12 @@ mod tests {
             (
                 false,
                 1,
-                "No pending approvals for profile 'default'.\n(1 expired entry not shown; run `approve gc` to clear)",
+                "No pending approvals for profile 'default'.\n(1 expired entry not shown; run `stellar-agent approve gc --profile default` to clear)",
             ),
             (
                 false,
                 3,
-                "No pending approvals for profile 'default'.\n(3 expired entries not shown; run `approve gc` to clear)",
+                "No pending approvals for profile 'default'.\n(3 expired entries not shown; run `stellar-agent approve gc --profile default` to clear)",
             ),
             (true, 0, "No pending approvals for profile 'default'."),
             (true, 1, "No pending approvals for profile 'default'."),
@@ -1007,6 +1024,7 @@ mod tests {
                     resolved: vec![],
                     expired_count,
                 },
+                "default",
                 NOW_MS,
                 include_expired,
             );

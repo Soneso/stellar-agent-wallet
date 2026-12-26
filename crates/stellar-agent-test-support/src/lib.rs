@@ -310,6 +310,14 @@ mod tests {
 
     use super::ACCEPTANCE_PROVIDERS_ENV;
 
+    /// Runs `failing` and returns the formatted message of its panic.
+    pub(crate) fn panic_message(failing: impl FnOnce()) -> String {
+        *std::panic::catch_unwind(std::panic::AssertUnwindSafe(failing))
+            .unwrap_err()
+            .downcast::<String>()
+            .unwrap()
+    }
+
     const CHILD: &str = "STELLAR_AGENT_SECONDARY_URL_CHILD";
     const SENTINEL: &str = "manifest-private-sentinel";
 

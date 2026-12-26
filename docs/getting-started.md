@@ -25,9 +25,9 @@ reads secret keys from a named environment variable, not from the command line.
   `stellar-agent friendbot --account GABC...WXYZ --network futurenet`
   funds a futurenet account. Friendbot funding on mainnet is refused.
 - `stellar:mainnet` is accepted for read-only commands. Select it with a
-  mainnet profile (`--profile <NAME>`), or with `--rpc-url` for `balances`
-  (which has no `--network` flag). `--network` asserts the profile's chain
-  and never selects one.
+  mainnet profile (`--profile <NAME>`). `balances` without a profile also
+  reads a mainnet endpoint given with `--rpc-url`. `--network` asserts the
+  profile's chain and never selects one.
   See [Mainnet configurations and scope](#mainnet-configurations-and-scope)
   for signing and write admission. `tx` signs nothing.
   `pool init` is the only `pool` command that signs.
@@ -420,10 +420,9 @@ Profiles live in the OS-conventional directory, one TOML file per profile name:
 | macOS    | `~/Library/Application Support/Soneso.stellar-agent/profiles/<name>.toml` |
 | Windows  | `%LOCALAPPDATA%\Soneso\stellar-agent\data\profiles\<name>.toml` |
 
-The default profile name is `default`. The `balances` command takes an
-explicit `--account` and `--rpc-url` (defaulting to the testnet RPC), and
-`pay` reads its endpoint from the profile, so both work without authoring a
-profile file. When no profile is *named* and no `default.toml` exists,
+The default profile name is `default`. The `balances` command reads the
+testnet RPC when neither `--profile`, `STELLAR_AGENT_PROFILE` nor `--rpc-url`
+is given, so it works without authoring a profile file. When no profile is *named* and no `default.toml` exists,
 `stellar-agent-mcp` startup and commands such as `pay`, `claim`, and
 `accounts create` use an in-memory testnet profile. `profile show` never uses
 that fallback: it reads the profile file, so it exits `1` on a clean install.
@@ -805,20 +804,26 @@ to.
 ## Check a balance
 
 `balances` shows the XLM balance and the trustline balances of an account. It
-is read-only; it makes no key access and does not sign. It queries the Stellar
-RPC endpoint (not Horizon).
+is read-only: it signs nothing and reads no signing key. With a profile it can
+read the key of the endpoint. It queries the Stellar RPC endpoint (not Horizon).
 
 ```bash
 stellar-agent balances --account GABC...WXYZ
 ```
 
-`balances` keeps its testnet endpoint default. Transaction commands instead read endpoints from their resolved profile.
+Without a profile name, `balances` reads public testnet. To read the network of a profile, name it:
+
+```bash
+stellar-agent balances --account GABC...WXYZ --profile <NAME>
+```
 
 Flags:
 
 - `--account <G_OR_M_STRKEY>`: the account to query (required). M addresses read their G base; JSON echoes the full canonical address.
-- `--rpc-url <URL>`: Stellar RPC endpoint; defaults to
-  `https://soroban-testnet.stellar.org`.
+- `--profile <NAME>`: the profile whose endpoint is read; defaults to
+  `STELLAR_AGENT_PROFILE`, else no profile. A protected profile needs the flag.
+- `--rpc-url <URL>`: Stellar RPC endpoint; defaults to that of the profile, else
+  `https://soroban-testnet.stellar.org`. A protected profile refuses it.
 - `--asset <CODE:ISSUER>`: a trustline asset to query alongside XLM;
   repeat up to 100 raw entries, including duplicates and case-insensitive `native`/`XLM` aliases.
   Native aliases use the account entry's balance. The output omits credit assets the account does not trust.
@@ -983,7 +988,8 @@ instead names the missing prerequisite.
 Report an authorization refusal to the operator. The operator reads the failed
 check in the `precondition` field of the warn-level log entry
 `protected authorization refused`. For missing enablement, sign a v2 policy,
-run `profile enable-mainnet`, complete the policy, then run `profile sign-policy`.
+run `profile enable-mainnet`, which adds the missing cross-check thresholds,
+complete the policy, then run `profile sign-policy`.
 Then restart the MCP server. CLI entry checks can refuse missing engine,
 verified policy, or enablement before the resolver runs.
 

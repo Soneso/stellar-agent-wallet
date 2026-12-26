@@ -289,10 +289,12 @@ On an enabled mainnet profile it admits only exact `stellar_pay` and
 capabilities route through the gated path: `sign-payment` reaches
 `stellar_pay_commit`, and `sign-rule-create` reaches `stellar_rule_create_commit`
 (agent-proposed context rules). Each is guarded by a first-invoke gate. The
-first use with no matching grant returns `toolset.first_invoke_approval_required`
-with a nonce for the operator to approve. A `sign-payment` commit also needs a
-per-action approval when the routed payment rule or the outer toolset rule
-requires approval. To drive a payment, invoke `action: "stellar_pay"`
+first use with no matching grant on standard testnet returns the JSON-RPC error
+`toolset.first_invoke_approval_required` with a nonce for the operator to approve.
+On a profile with mainnet protections a payment without a grant answers the business
+code `toolset.first_invoke_unavailable`, and nothing is queued.
+A `sign-payment` commit also needs a per-action approval when the routed payment
+rule or the outer toolset rule requires approval. To drive a payment, invoke `action: "stellar_pay"`
 to build the envelope, then `action: "stellar_pay_commit"`. Its `args` carry the
 same `chain_id`, `source`, `destination`, `asset`, and amount as the build. They
 also carry the `envelope_xdr`, `nonce`, and `expires_at_unix_ms` that the build

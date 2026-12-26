@@ -1231,7 +1231,8 @@ async fn toolset_outer_change_preserves_execution_boundaries() {
 /// A context binds the exact invocation it was resolved for: a G grant
 /// covers the G, M0, and M`u64::MAX` spellings as distinct leases, and a
 /// context resolved for one spelling refuses another's envelope with
-/// `toolset.grant_invocation_mismatch` before its nonce is consumed.
+/// `toolset.grant_invocation_mismatch` before its nonce is consumed. The
+/// outcome of a protected profile without a grant builds no context.
 #[tokio::test]
 #[serial]
 async fn context_binds_the_exact_resolved_invocation() {
@@ -1250,6 +1251,14 @@ async fn context_binds_the_exact_resolved_invocation() {
     assert_eq!(
         code(&refused),
         "toolset.grant_invocation_mismatch",
+        "{refused}"
+    );
+    let refused = h
+        .commit_with(&args, GatedResolveOutcome::FirstInvokeUnavailable)
+        .await;
+    assert_eq!(
+        code(&refused),
+        "toolset.first_invoke_unavailable",
         "{refused}"
     );
     assert_eq!(h.sends().await, 0);

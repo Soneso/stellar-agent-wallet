@@ -22,7 +22,10 @@
 //! 6. Read the value and apply the value rules.
 //! 7. Add the reference and the placement to the record when it had none.
 //!    This precedes the keyring write: when the write fails, a rerun finds
-//!    the reference and retries the write.
+//!    the reference and retries the write. A record that was removed, or
+//!    gained a credential or a placement, since step 2 refuses with
+//!    `validation.config_invalid`, and a file that cannot be saved with
+//!    `io.profile_save`.
 //! 8. Write the keyring entry.
 //! 9. Record a `keyring_key_written` audit row, best effort.
 //!
@@ -62,7 +65,7 @@ use zeroize::Zeroizing;
 
 use stellar_agent_core::audit_log::KeyPurpose;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{InternalError, NetworkError, WalletError};
+use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_core::profile::loader::{self, ProfileLoadError, ProfileSaveError};
 use stellar_agent_core::profile::schema::{
     KeyringEntryRef, MAX_RPC_CREDENTIAL_BYTES, Profile, ProviderRole, RpcCredentialDefect,
@@ -360,17 +363,10 @@ where
 
     // 7. The record gains the reference before the keyring write.
     if record_patched && let Err(e) = patch_record(&name, role, &entry, &placement) {
-        let error = e.to_validation_error().map_or_else(
-            || {
-                WalletError::Internal(InternalError::UnexpectedState {
-                    detail: format!(
-                        "failed to add the credential reference to [{}] of profile '{name}': {e}",
-                        role.record_field()
-                    ),
-                })
-            },
-            WalletError::Validation,
-        );
+        let error = e.to_wallet_error(&format!(
+            "failed to add the credential reference to [{}] of profile '{name}'",
+            role.record_field()
+        ));
         return render::write_envelope(out, &Envelope::<()>::err(&error), 1);
     }
 
@@ -506,6 +502,7 @@ mod tests {
     use stellar_agent_test_support::keyring_mock;
 
     use super::*;
+    use crate::common::test_support::obstruct_profile_write;
 
     const NAME: &str = "p";
     const SENTINEL: &str = "SENTINEL-k3y value";
@@ -602,53 +599,92 @@ mod tests {
             .map(|value| value.as_str().to_owned())
     }
 
-    type Refusal = fn() -> ProfileSaveError;
+    type Patch = fn(
+        &str,
+        ProviderRole,
+        &KeyringEntryRef,
+        &RpcCredentialPlacement,
+    ) -> Result<PathBuf, ProfileSaveError>;
 
     #[test]
     #[serial]
     fn a_refused_credential_patch_keeps_its_code() {
-        fn deletion_pending() -> ProfileSaveError {
-            ProfileSaveError::DeletionPending(ProfileLoadError::DeletionPending {
-                record: "p.delete.json".into(),
-            })
-        }
-        let refusals: [(Refusal, &str); 2] = [
-            (deletion_pending, "profile.deletion_pending"),
-            (|| ProfileSaveError::Busy, "profile.busy"),
+        // The third column is the message, where the save error decides it.
+        let patches: [(Patch, &str, Option<&str>); 4] = [
+            (
+                |_, _, _, _| {
+                    Err(ProfileSaveError::DeletionPending(
+                        ProfileLoadError::DeletionPending {
+                            record: "p.delete.json".into(),
+                        },
+                    ))
+                },
+                "profile.deletion_pending",
+                None,
+            ),
+            (
+                |_, _, _, _| Err(ProfileSaveError::Busy),
+                "profile.busy",
+                None,
+            ),
+            (
+                |_, _, _, _| {
+                    Err(ProfileSaveError::ProviderRecordRefused {
+                        field: "providers.primary",
+                        problem: "already names a credential or a placement; run the command again",
+                    })
+                },
+                "validation.config_invalid",
+                Some(
+                    "configuration invalid for 'profile': [providers.primary] already names a \
+                     credential or a placement; run the command again",
+                ),
+            ),
+            (
+                |name, role, entry, placement| {
+                    obstruct_profile_write(&loader::default_profile_dir().unwrap(), name);
+                    loader::set_provider_credential(name, role, entry, placement)
+                },
+                "io.profile_save",
+                Some(
+                    "io (profile save): failed to add the credential reference to \
+                     [providers.primary] of profile 'p': the lock file `<name>.profile.lock` of the \
+                     profile cannot be used: invalid input parameter",
+                ),
+            ),
         ];
-        for (refusal, code) in refusals {
-            assert_credential_patch_refusal(refusal, code);
+        for (patch, code, message) in patches {
+            assert_credential_patch_refusal(patch, code, message);
         }
     }
 
-    fn assert_credential_patch_refusal(refusal: Refusal, code: &str) {
+    fn assert_credential_patch_refusal(patch: Patch, code: &str, message: Option<&str>) {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         keyring_mock::install().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        save_profile(dir.path(), "https://rpc.example", |_| {});
+        let dir = loader::default_profile_dir().unwrap();
+        save_profile(&dir, "https://rpc.example", |_| {});
         let mutations = keyring_mock::record_mutations().unwrap();
         let mut out = Vec::new();
         let status = run_with_dependencies(
             &args(RoleArg::Primary, Some(header("X-API-Key"))),
-            |name| loader::load_from_dir(name, dir.path(), None),
+            |name| loader::load_from_dir(name, &dir, None),
             |name, profile, role, entry, placement| {
                 loader::check_provider_credential_for_write_in_dir(
-                    name,
-                    dir.path(),
-                    profile,
-                    role,
-                    entry,
-                    placement,
+                    name, &dir, profile, role, entry, placement,
                 )
             },
-            |_, _, _, _| Err(refusal()),
+            patch,
             || Ok(()),
             ValueSource::Stdin(&mut Cursor::new(b"fixture")),
             &mut out,
         );
         assert_eq!(status, 1);
-        assert_eq!(error_code(&String::from_utf8(out).unwrap()), code);
+        let refusal = render::single_json_document(&out);
+        assert_eq!(refusal["error"]["code"], code);
+        if let Some(message) = message {
+            assert_eq!(refusal["error"]["message"], message);
+        }
         assert!(mutations.mutations().is_empty());
     }
 

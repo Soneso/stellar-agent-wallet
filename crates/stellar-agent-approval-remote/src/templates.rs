@@ -9,6 +9,7 @@
 
 use stellar_agent_approval_ui::html_escape;
 use stellar_agent_core::approval::PendingApprovalView;
+use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_loopback_http::brand::{BRAND_STYLE, PageIdentity, TRUST_LINE_SELF_HOSTED};
 use stellar_agent_loopback_http::escape::json_data_island;
 
@@ -98,12 +99,23 @@ pub(crate) fn render_login_page(
 /// a registrable suffix of it (WebAuthn Level 2 §5.1.3).
 /// This listener is stricter: it answers only at its configured host and port, and that host is `rp_id`.
 /// A page at `127.0.0.1` cannot create this credential.
+///
+/// The data island carries `profile_name` as a shell word, for the command that the script shows.
+/// Every visitor of the page can read it. It grants nothing. Without `--profile` the command
+/// takes the profile in `STELLAR_AGENT_PROFILE`, else `default`, and the passkey would go there.
 #[must_use]
-pub(crate) fn render_enroll_page(rp_id: &str, identity: &PageIdentity) -> String {
+pub(crate) fn render_enroll_page(
+    rp_id: &str,
+    profile_name: &str,
+    identity: &PageIdentity,
+) -> String {
     let rp_id_escaped = html_escape(rp_id);
     let title = identity.page_title("Enroll a passkey");
     let card_header = identity.card_header_html();
-    let data_island = json_data_island(&serde_json::json!({ "rp_id": rp_id }));
+    let data_island = json_data_island(&serde_json::json!({
+        "rp_id": rp_id,
+        "profile_word": shell_word(profile_name),
+    }));
 
     format!(
         r#"<!DOCTYPE html>
@@ -384,7 +396,7 @@ mod tests {
 
     #[test]
     fn enroll_page_has_rp_id_and_enroll_js() {
-        let html = render_enroll_page("wallet.internal", &neutral());
+        let html = render_enroll_page("wallet.internal", "default", &neutral());
         assert!(html.contains("wallet.internal"));
         assert!(html.contains(r#""rp_id":"wallet.internal""#));
         assert!(html.contains(r#"src="/static/enroll.js""#));
@@ -394,7 +406,7 @@ mod tests {
 
     #[test]
     fn enroll_page_escapes_rp_id_in_html_and_neutralises_it_in_json_island() {
-        let html = render_enroll_page("<script>x</script>", &neutral());
+        let html = render_enroll_page("<script>x</script>", "default", &neutral());
         // The visible <code>{rp_id}</code> text must be HTML-escaped.
         assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"));
         // The JSON data island independently neutralises `<` and `>` via
@@ -757,7 +769,10 @@ mod tests {
                 "login",
                 render_login_page("wallet.internal", identity, LoginMode::Testnet),
             ),
-            ("enroll", render_enroll_page("wallet.internal", identity)),
+            (
+                "enroll",
+                render_enroll_page("wallet.internal", "default", identity),
+            ),
             (
                 "message",
                 render_message_page("Too many requests", "Wait and retry.", identity),
@@ -968,7 +983,7 @@ mod tests {
     fn card_pages_claim_self_hosting_and_never_loopback() {
         for html in [
             render_login_page("wallet.internal", &neutral(), LoginMode::Testnet),
-            render_enroll_page("wallet.internal", &neutral()),
+            render_enroll_page("wallet.internal", "default", &neutral()),
             render_message_page("Too many requests", "Wait and retry.", &neutral()),
             render_not_found_page(&neutral()),
         ] {

@@ -149,7 +149,7 @@ fn draft_output_failure_exits_1() {
     ));
     assert!(
         stderr.contains(&format!(
-            "Next: stellar-agent profile sign-policy --profile {NAME} --secret-env <VAR>"
+            "Next: stellar-agent profile sign-policy --profile {NAME} --secret-env OWNER_SEED"
         )),
         "{stderr}"
     );

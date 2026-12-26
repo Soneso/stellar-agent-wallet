@@ -816,8 +816,9 @@ mod tests {
             "stop the processes that use this log and run this command again",
             "cut the file at the byte that run names",
             "docs/maintainers/audit-log-recovery.md section 2.3",
-            "then run `audit verify --profile` on the log; --acknowledge-rollback is needed only \
-             if that refuses the log",
+            "then run `stellar-agent audit verify --profile reanchor-report-unfinished LOG_PATH`, \
+             where LOG_PATH is the `audit_log_path` of the profile; --acknowledge-rollback is \
+             needed only if that refuses the log",
         ] {
             assert!(unfinished.contains(step), "{step}: {unfinished}");
         }

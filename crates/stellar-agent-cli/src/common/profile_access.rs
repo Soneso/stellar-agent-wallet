@@ -1281,7 +1281,7 @@ mod tests {
             "the CLI must not ship the MCP's state-layout claim: {message}"
         );
         assert!(
-            message.contains("profile init --profile <name>"),
+            message.contains("profile init --profile NAME"),
             "the recovery text is shared by both surfaces: {message}"
         );
     }

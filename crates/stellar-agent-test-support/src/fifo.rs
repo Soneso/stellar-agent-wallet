@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::fs::OpenOptions;
+use std::io;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::sync::mpsc::{RecvTimeoutError, channel};
@@ -43,14 +44,22 @@ pub fn make_fifo(path: &Path) {
 ///
 /// When the open fails for another reason.
 pub fn release_fifo(path: &Path) {
+    if let Err(e) = try_release_fifo(path) {
+        panic!("releasing the FIFO at {} failed: {e}", path.display());
+    }
+}
+
+/// Does the work of [`release_fifo`] and returns the failure of the open, for
+/// a caller that has a failure of its own to report.
+fn try_release_fifo(path: &Path) -> io::Result<()> {
     match OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
     {
-        Ok(writer) => drop(writer),
-        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {}
-        Err(e) => panic!("releasing the FIFO at {} failed: {e}", path.display()),
+        Ok(_writer) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -80,11 +89,20 @@ pub fn run_without_waiting<T: Send + 'static>(
     path: &Path,
     call: impl FnOnce() -> T + Send + 'static,
 ) -> T {
+    run_within(READ_LIMIT, path, call)
+}
+
+/// Does the work of [`run_without_waiting`] with `limit` as the time for `call`.
+fn run_within<T: Send + 'static>(
+    limit: Duration,
+    path: &Path,
+    call: impl FnOnce() -> T + Send + 'static,
+) -> T {
     let (done, returned) = channel();
     let caller = std::thread::spawn(move || {
         let _ = done.send(call());
     });
-    match returned.recv_timeout(READ_LIMIT) {
+    match returned.recv_timeout(limit) {
         Ok(result) => {
             caller.join().unwrap();
             result
@@ -95,8 +113,49 @@ pub fn run_without_waiting<T: Send + 'static>(
             Ok(()) => panic!("the call ended without reporting"),
         },
         Err(RecvTimeoutError::Timeout) => {
-            release_fifo(path);
-            panic!("the call waited on the FIFO at {}", path.display());
+            let release_failure = try_release_fifo(path)
+                .err()
+                .map(|e| format!("; releasing it failed: {e}"))
+                .unwrap_or_default();
+            panic!(
+                "the call waited on the FIFO at {}{release_failure}",
+                path.display()
+            );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::panic_message;
+
+    /// The message of a call that is still running when its limit ends.
+    fn time_limit_message(path: &Path) -> String {
+        let (release, released) = channel::<()>();
+        let message = panic_message(|| {
+            run_within(Duration::ZERO, path, move || {
+                let _ = released.recv();
+            });
+        });
+        drop(release);
+        message
+    }
+
+    #[test]
+    fn a_failed_release_is_added_to_the_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fifo");
+        let waited = format!("the call waited on the FIFO at {}", path.display());
+
+        make_fifo(&path);
+        assert_eq!(time_limit_message(&path), waited);
+
+        std::fs::remove_file(&path).unwrap();
+        let cause = io::Error::from_raw_os_error(libc::ENOENT);
+        assert_eq!(
+            time_limit_message(&path),
+            format!("{waited}; releasing it failed: {cause}")
+        );
     }
 }

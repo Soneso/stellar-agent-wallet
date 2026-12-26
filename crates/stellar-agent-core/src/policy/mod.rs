@@ -1339,7 +1339,10 @@ pub enum PolicyError {
         selection: &'static str,
     },
     /// A protections table appeared in the policy of a profile with standard protections.
-    #[error("policy.protections_table_on_standard")]
+    #[error(
+        "policy.protections_table_on_standard: a standard testnet profile takes no [protections] \
+         or [mainnet] table; remove the table from the policy"
+    )]
     ProtectionsTableOnStandard,
     /// The protections table is absent on a protected non-mainnet profile, or
     /// its `chain` key disagrees with the profile's chain.
@@ -1446,7 +1449,7 @@ pub enum PolicyError {
     /// policy and re-sign it with `stellar-agent profile sign-policy`.
     #[error(
         "owner signature invalid for profile {profile}{}",
-        signed_optional_keys_remedy(.rules_with_signed_optional_keys)
+        signed_optional_keys_remedy(.profile, .rules_with_signed_optional_keys)
     )]
     OwnerSignatureInvalid {
         /// The profile name whose owner key was used for verification.
@@ -1510,7 +1513,7 @@ pub enum PolicyError {
 ///
 /// Presence of the keys does not tell a stale signature from a tampered body,
 /// so the remedy asks for review before re-signing and never names a cause.
-fn signed_optional_keys_remedy(rules: &[usize]) -> String {
+fn signed_optional_keys_remedy(profile: &str, rules: &[usize]) -> String {
     let Some((last, rest)) = rules.split_last() else {
         return String::new();
     };
@@ -1524,8 +1527,8 @@ fn signed_optional_keys_remedy(rules: &[usize]) -> String {
     };
     format!(
         "; {subject} `reason`, `ttl_secs` or `allow_opaque_signing`, which the policy \
-         signature covers; review the policy and re-sign it with \
-         `stellar-agent profile sign-policy`"
+         signature covers; review the policy and re-sign it with `{}`",
+        crate::profile::name::sign_policy_command(profile)
     )
 }
 
@@ -2392,26 +2395,32 @@ mod tests {
     fn owner_signature_invalid_message_lists_the_rule_indexes() {
         let message = |rules: Vec<usize>| {
             PolicyError::OwnerSignatureInvalid {
-                profile: "alice".to_owned(),
+                profile: stellar_agent_test_support::command_text::NAME_TO_QUOTE.to_owned(),
                 rules_with_signed_optional_keys: rules,
             }
             .to_string()
         };
         let remedy = "`reason`, `ttl_secs` or `allow_opaque_signing`, which the policy \
                       signature covers; review the policy and re-sign it with \
-                      `stellar-agent profile sign-policy`";
-        assert_eq!(message(vec![]), "owner signature invalid for profile alice");
+                      `stellar-agent profile sign-policy --profile 'it'\\''s mine' \
+                      --secret-env OWNER_SEED`";
+        assert_eq!(
+            message(vec![]),
+            "owner signature invalid for profile it's mine"
+        );
         assert_eq!(
             message(vec![3]),
-            format!("owner signature invalid for profile alice; rule 3 carries {remedy}")
+            format!("owner signature invalid for profile it's mine; rule 3 carries {remedy}")
         );
         assert_eq!(
             message(vec![0, 2]),
-            format!("owner signature invalid for profile alice; rules 0 and 2 carry {remedy}")
+            format!("owner signature invalid for profile it's mine; rules 0 and 2 carry {remedy}")
         );
         assert_eq!(
             message(vec![1, 4, 7]),
-            format!("owner signature invalid for profile alice; rules 1, 4, and 7 carry {remedy}")
+            format!(
+                "owner signature invalid for profile it's mine; rules 1, 4, and 7 carry {remedy}"
+            )
         );
     }
 
@@ -2683,6 +2692,20 @@ mod tests {
             round_tripped.v, v,
             "an i128 value beyond i64::MAX must round-trip exactly, with no saturating clamp"
         );
+    }
+
+    #[test]
+    fn unlisted_bound_labels_are_stable() {
+        assert_eq!(UnlistedBound::PerTx.as_str(), "per_tx");
+        assert_eq!(
+            serde_json::to_string(&UnlistedBound::PerPeriod).unwrap(),
+            r#""per_period""#
+        );
+    }
+
+    #[test]
+    fn tool_value_kind_defaults_to_read_only() {
+        assert_eq!(ToolValueKind::default(), ToolValueKind::ReadOnly);
     }
 
     /// Every policy `DenyReason` variant's full wire code is its `code()`

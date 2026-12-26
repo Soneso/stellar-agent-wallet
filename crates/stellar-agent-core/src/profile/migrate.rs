@@ -9,9 +9,10 @@
 //!
 //! The file is written as every save of a profile is; see
 //! [`crate::profile::loader::save`] for the guarantee and its limit on
-//! networked filesystems and Windows. A failed migration leaves the original
+//! networked filesystems and Windows. A refused migration leaves the original
 //! file in place, because the rename comes after the migration function
-//! completes.
+//! completes. After a failed save the file can be the old or the new one: the
+//! flush of the directory follows the rename.
 //!
 //! # Unknown keys
 //!
@@ -211,8 +212,9 @@ const CURRENT_VERSION: u32 = STANDARD_SCHEMA_VERSION;
 /// [`MigrateOutcome::NoOp`] without touching the file.
 ///
 /// On success, the original file is atomically replaced with the migrated
-/// content (temp-file + rename).  A failure during migration leaves the
-/// original file in place.
+/// content (temp-file + rename).  Every refusal before the save leaves the
+/// original file in place.  A failed save can come after the replacement,
+/// when the flush of the directory fails.
 ///
 /// # Errors
 ///

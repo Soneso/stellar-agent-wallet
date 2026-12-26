@@ -70,6 +70,63 @@ pub fn shell_word(word: &str) -> String {
     }
 }
 
+/// The command that signs the rules of `profile_name`.
+///
+/// `OWNER_SEED` stands for the environment variable with the owner's secret
+/// key, which only the user knows. It has no angle brackets, because a shell
+/// reads `<VAR>` as a redirection.
+#[must_use]
+pub fn sign_policy_command(profile_name: &str) -> String {
+    format!(
+        "stellar-agent profile sign-policy --profile {} --secret-env OWNER_SEED",
+        shell_word(profile_name)
+    )
+}
+
+/// The command that enrolls the owner key of `profile_name`. A caller adds
+/// `--force` where an enrolled key is replaced.
+///
+/// `OWNER_SEED` stands as in [`sign_policy_command`].
+#[must_use]
+pub fn enroll_owner_key_command(profile_name: &str) -> String {
+    format!(
+        "stellar-agent profile enroll-owner-key --profile {} --secret-env OWNER_SEED",
+        shell_word(profile_name)
+    )
+}
+
+/// The command that binds the signer of `profile_name` to its owner.
+///
+/// `OWNER_SEED` stands as in [`sign_policy_command`].
+#[must_use]
+pub fn bind_signer_command(profile_name: &str) -> String {
+    format!(
+        "stellar-agent profile bind-signer --profile {} --owner-secret-env OWNER_SEED",
+        shell_word(profile_name)
+    )
+}
+
+/// The options of [`enroll_signer_command`] that enroll a key.
+///
+/// `SIGNER_SEED` stands for the environment variable with the signer's secret
+/// key, as `OWNER_SEED` does in [`sign_policy_command`] for the owner's.
+pub const ENROLL_SIGNER_OPTIONS: &str = "--secret-env SIGNER_SEED";
+
+/// The option of [`enroll_signer_command`] that writes the identity record of
+/// the stored key.
+pub const REPAIR_SIGNER_OPTIONS: &str = "--repair-identity";
+
+/// The `enroll-signer` command for `profile_name` with `options`, which are
+/// [`ENROLL_SIGNER_OPTIONS`] or [`REPAIR_SIGNER_OPTIONS`]. A caller adds
+/// `--force` where an enrolled key is replaced.
+#[must_use]
+pub fn enroll_signer_command(profile_name: &str, options: &str) -> String {
+    format!(
+        "stellar-agent profile enroll-signer --profile {} {options}",
+        shell_word(profile_name)
+    )
+}
+
 /// Where a resolved profile name came from.
 ///
 /// Returned as part of [`ResolvedProfileName`]. `Flag` and `Env` both mean the
@@ -554,9 +611,9 @@ impl ProfileNameMismatch {
     pub fn message(&self, layout: ProfileStateLayout) -> String {
         format!(
             "{self}; {}. A profile file renamed or copied from another profile must \
-             be re-created with `stellar-agent profile init --profile <name>`, or its \
-             policy_owner_key_id.service corrected to '{OWNER_KEY_SERVICE_PREFIX}<name>', \
-             where <name> is the selected profile name",
+             be re-created with `stellar-agent profile init --profile NAME`, or its \
+             policy_owner_key_id.service corrected to '{OWNER_KEY_SERVICE_PREFIX}NAME', \
+             where NAME is the selected profile name",
             layout.consequence_clause()
         )
     }
@@ -629,7 +686,7 @@ impl std::fmt::Display for ProfileNameMismatch {
 /// assert!(
 ///     refusal
 ///         .message(ProfileStateLayout::DerivedThroughout)
-///         .contains("profile init --profile <name>")
+///         .contains("profile init --profile NAME")
 /// );
 /// # }
 /// ```
@@ -1202,12 +1259,12 @@ mod tests {
                 "refusal must name the offending field: {message}"
             );
             assert!(
-                message.contains("profile init --profile <name>"),
+                message.contains("profile init --profile NAME"),
                 "refusal must name the recovery command: {message}"
             );
             assert!(
                 message.contains(
-                    "policy_owner_key_id.service corrected to 'stellar-agent-owner-<name>'"
+                    "policy_owner_key_id.service corrected to 'stellar-agent-owner-NAME'"
                 ),
                 "refusal must name the field-edit recovery path: {message}"
             );

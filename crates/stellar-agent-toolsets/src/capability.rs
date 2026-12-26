@@ -77,18 +77,17 @@ pub enum Capability {
     /// Declaring `sign-payment` in a toolset manifest confers NOTHING at parse
     /// time or install time, unlike the ungated capabilities above, which
     /// immediately grant their matrix tool at dispatch.  This capability is
-    /// INERT until the wallet's first-invoke gate queues an out-of-band user
-    /// approval and, after the operator approves, converts it into a runtime
-    /// grant stored in the grant store.
+    /// INERT until the grant store holds a runtime grant.
     ///
     /// The first-invoke gate fires on every invocation where no current,
     /// matching grant exists (first call, expired grant, novel destination /
-    /// asset / amount-bucket).
+    /// asset / amount-bucket).  On standard testnet it queues an out-of-band
+    /// approval, which the operator converts into a grant.  On a profile with
+    /// mainnet protections it refuses and queues nothing.
     ///
-    /// Even with a current grant, the per-action payment approval fires
-    /// unconditionally for every toolset-routed payment.  `sign-payment` NEVER
-    /// replaces per-action approval; it is an additive first-invoke consent
-    /// layered before it.
+    /// A grant NEVER replaces the per-action payment approval.  That approval
+    /// is required when the routed payment policy or the outer toolset policy
+    /// requires it.
     SignPayment,
 
     /// Read the agent's own context rules (spending-limit budgets, expiry,
@@ -116,8 +115,7 @@ pub enum Capability {
     /// attestation fires unconditionally for every toolset-routed
     /// `stellar_rule_create_commit` call. `sign-rule-create` NEVER replaces
     /// that per-action approval; it is an additive first-invoke consent
-    /// layered before it (the same relationship `sign-payment` has to the
-    /// per-action `PaymentSimulated` approval).
+    /// layered before it.
     SignRuleCreate,
 }
 
@@ -408,11 +406,11 @@ fn match_capability_token(token: &str) -> Result<Capability, ToolsetFormatError>
         "suggest-destination" => Ok(Capability::SuggestDestination),
         "observe-event" => Ok(Capability::ObserveEvent),
         // sign-payment is declarable but INERT at parse/install time.
-        // The first-invoke gate is the sole admission control for this code path.
+        // Only the gated resolver admits it, behind the first-invoke gate.
         SIGN_PAYMENT_TOKEN => Ok(Capability::SignPayment),
         "read-rules" => Ok(Capability::ReadRules),
         // sign-rule-create is declarable but INERT at parse/install time.
-        // The first-invoke gate is the sole admission control for this code path.
+        // Only the gated resolver admits it, behind the first-invoke gate.
         SIGN_RULE_CREATE_TOKEN => Ok(Capability::SignRuleCreate),
         _ => Err(ToolsetFormatError::UnknownCapability),
     }

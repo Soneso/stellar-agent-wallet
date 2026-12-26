@@ -85,7 +85,7 @@ use crate::policy::v1::criteria::{
 use crate::policy::v1::schema::validate_policy_keys;
 use crate::policy::v1::signature::{digest, verify};
 use crate::policy::{Decision, DenyReason, PolicyError};
-use crate::profile::name::shell_word;
+use crate::profile::name::sign_policy_command;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Version range constants (downgrade-replay prevention)
@@ -531,8 +531,8 @@ pub fn load_signed_policy_text(
         .ok_or_else(|| PolicyError::PolicyFileParseFailed {
             detail: format!(
                 "policy file has no `[signature]` table; sign it with \
-                 `stellar-agent profile sign-policy --profile {}`",
-                shell_word(profile_name)
+                 `{}`",
+                sign_policy_command(profile_name)
             ),
         })?;
     let (owner_id, sig_hex) = extract_signature_fields(sig_item)?;
@@ -2301,7 +2301,7 @@ mod tests {
         assert_parse_failure(
             load_signed_policy(&path, "alice", &pk, TESTNET_PASSPHRASE),
             "policy file has no `[signature]` table; sign it with \
-             `stellar-agent profile sign-policy --profile alice`",
+             `stellar-agent profile sign-policy --profile alice --secret-env OWNER_SEED`",
         );
     }
 
@@ -4426,7 +4426,8 @@ decision = "deny"
                 err.to_string(),
                 "owner signature invalid for profile alice; rules 0 and 2 carry `reason`, \
                  `ttl_secs` or `allow_opaque_signing`, which the policy signature covers; \
-                 review the policy and re-sign it with `stellar-agent profile sign-policy`",
+                 review the policy and re-sign it with `stellar-agent profile sign-policy \
+                 --profile alice --secret-env OWNER_SEED`",
                 "{key}"
             );
 

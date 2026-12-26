@@ -1,0 +1,4 @@
+- `profile init`, `profile enroll-signer`, and `profile enroll-rpc-credential` report a profile file that cannot be saved as `io.profile_save` with the kind of the error, as `profile migrate` does, instead of `internal.unexpected_state`.
+- `pool init` reports a pool state that cannot be saved to the profile file as `io.profile_save` with the kind of the error, instead of `submission.record_unavailable` with a text that can hold the path of a temporary file. The message names the command that resumes the creation only while one is stored.
+- The message of `profile.fragment_io_failed` names the cause.
+- Breaking: `stellar_agent_core::profile::loader::ProfileFragmentError::Save` replaces `ProfileFragmentError::Io`, and `From<std::io::Error>` is gone. The new variant holds the `ProfileSaveError` as its source.

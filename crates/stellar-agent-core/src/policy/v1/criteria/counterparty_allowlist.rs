@@ -176,6 +176,7 @@ use crate::policy::v1::value::{
     value_class_for_inner,
 };
 use crate::policy::{ApprovalRequest, Decision, DenyReason, PolicyError, UnlistedBound};
+use crate::profile::name::shell_word;
 
 #[cfg(test)]
 thread_local! {
@@ -1278,7 +1279,8 @@ impl CounterpartyAllowlistCriterion {
         if !cache.has_resolved(&resolved_lower) {
             return Check::Unverifiable(deny(format!(
                 "{resolved_lower}: not verified (no live entry in the counterparty cache; \
-                 run `stellar-agent counterparty refresh {resolved_lower}`)"
+                 run `stellar-agent counterparty refresh {resolved_lower} --profile {}`)",
+                shell_word(ctx.profile_name)
             )));
         }
 
@@ -2995,8 +2997,9 @@ mod tests {
             vec!["circle.com".to_owned()],
         );
         let args = json!({ "destination": G_ALLOWED });
-        let ctx =
+        let mut ctx =
             make_ctx_with_identity_and_cache(&tool, &profile, &args, &store, &identity, &cache);
+        ctx.profile_name = stellar_agent_test_support::command_text::NAME_TO_QUOTE;
         let result = criterion.evaluate(&ctx).unwrap();
         match result {
             Some(DenyReason::CounterpartyDenied {
@@ -3007,7 +3010,8 @@ mod tests {
                 assert_eq!(
                     value,
                     "circle.com: not verified (no live entry in the counterparty cache; \
-                     run `stellar-agent counterparty refresh circle.com`)"
+                     run `stellar-agent counterparty refresh circle.com --profile \
+                     'it'\\''s mine'`)"
                 );
             }
             other => panic!("a domain without a live cache entry must deny; got {other:?}"),

@@ -288,9 +288,11 @@ resolver, never the ungated path. The gated resolver enforces, in order:
    before any grant lookup.
 
 If no current matching grant exists (first call, expired grant, or a novel
-destination / asset / amount bucket), the gate queues a one-time
-`ToolsetFirstInvokeGate` pending approval and refuses, returning an approval
-nonce. The operator approves out of band with
+destination / asset / amount bucket), the gate refuses. On a profile with mainnet
+protections it queues nothing and answers the business code
+`toolset.first_invoke_unavailable`, because nobody can approve a grant there. On
+standard testnet it queues a one-time `ToolsetFirstInvokeGate` pending approval
+and returns an approval nonce. The operator approves out of band with
 `stellar-agent approve --id <nonce> --profile <name>`, which records a time-boxed grant. The
 agent then re-invokes. A `sign-payment` grant for a G account covers that account
 and its M addresses. A grant for an M address covers only that address.
@@ -415,7 +417,8 @@ carry the `envelope_xdr` produced by a prior `stellar_pay` simulate call, and it
 `asset` with `amount` or `amount_in_stroops`. The destination, asset, and amount
 are decoded authoritatively from that envelope.
 If the first-invoke gate fires, the call returns
-`toolset.first_invoke_approval_required` with the approval nonce; once a grant
+`toolset.first_invoke_approval_required` with the approval nonce on standard
+testnet, and `toolset.first_invoke_unavailable` on a protected profile; once a grant
 exists, the composed payment policies determine whether consent is required. A
 payment commit without `approval_nonce` that needs it answers
 `policy.approval_required` and carries the approval in `error.details.approval`,
@@ -554,7 +557,8 @@ stellar-agent toolsets uninstall balance-reporter
 | `toolset.unknown_action` | Action does not resolve through the matrix (includes any signing tool named directly other than the two gated tools). |
 | `toolset.capability_not_declared` | Resolved tool's capability is not in the toolset's declared set. |
 | `toolset.tool_not_allowed` | Resolved tool is excluded by the toolset's `allowed_tools` narrowing. |
-| `toolset.first_invoke_approval_required` | Gated payment or rule-create commit has no current matching grant; returns an approval nonce for `stellar-agent approve --id <nonce> --profile <name>`. |
+| `toolset.first_invoke_approval_required` | On standard testnet, a gated payment or rule-create commit has no current matching grant; returns an approval nonce for `stellar-agent approve --id <nonce> --profile <name>`. |
+| `toolset.first_invoke_unavailable` | On a profile with mainnet protections, a gated payment has no current matching grant. Nothing was signed or queued, and nobody can approve a grant there. |
 | `toolset.coordination_busy` | An install, uninstall, or grant writer holds a lock. Retry once that write ends. |
 | `toolset.binding_mismatch` | The grant's attestation binding names another profile, or another chain than the profile's protection requirements. Refused before any lock, store, or clock read. At resolution, MCP returns it inside a `toolset.enforcement_error:` internal error; at the commit's recheck, as a business code. |
 | `toolset.grant_invocation_mismatch` | The invocation or the protection requirements differ from the ones the grant was verified for. Invoke again to resolve under the current ones. |

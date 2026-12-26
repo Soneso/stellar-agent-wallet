@@ -11,6 +11,7 @@ use super::common::tests::mainnet::{
     Fixture, RpcControl, Tool, authorizations, classic_policy, mount_rpc, wire,
 };
 use super::common::tests::{FrozenInstant, install_wall_clock};
+use super::common::{FIRST_INVOKE_UNAVAILABLE_TEXT, assert_business_envelope};
 use super::toolsets::StellarToolsetInvokeArgs;
 use serde_json::Value;
 use std::sync::Arc;
@@ -4777,7 +4778,7 @@ async fn exact_muxed_mainnet_grant_preserves_its_id() {
             args["destination"] = wrong.into();
             let prepared = run.prepare_route(&args, first).await;
             assert_eq!(prepared["ok"], true, "{prepared}");
-            let error = run
+            let refused = run
                 .f
                 .server
                 .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
@@ -4787,18 +4788,11 @@ async fn exact_muxed_mainnet_grant_preserves_its_id() {
                     args: run.commit_args(args, &prepared),
                 })
                 .await
-                .expect_err("a different M ID requires its own first-invoke consent");
-            assert!(
-                error
-                    .message
-                    .starts_with("toolset.first_invoke_approval_required"),
-                "{error}"
-            );
-            let pending = run.pending();
-            assert_eq!(pending.len(), 1);
-            assert!(
-                matches!(&pending[0].kind, stellar_agent_core::approval::ApprovalKind::ToolsetFirstInvokeGate { destination, .. } if destination == wrong)
-            );
+                .unwrap();
+            let (code, message, _) = assert_business_envelope(&refused);
+            assert_eq!(code, "toolset.first_invoke_unavailable", "{message}");
+            assert_eq!(message, FIRST_INVOKE_UNAVAILABLE_TEXT);
+            assert!(run.pending().is_empty());
             assert!(run.control.sent().is_empty());
             assert!(authorizations(&run.f).is_empty());
             let mut args = Tool::Pay.prepare_args(&run.f);
@@ -6590,16 +6584,24 @@ async fn public_grant_schema_and_legacy_lifecycle_preserve_other_payments() {
             );
             assert!(store.is_empty());
         } else {
-            let error = outcome.expect_err("an unusable grant cannot authorize payment");
-            assert!(
-                error.message.starts_with(if case == "missing required" {
-                    "toolset.enforcement_error: toolset.grant_store_error:"
-                } else {
-                    "toolset.first_invoke_approval_required:"
-                }),
-                "{case}: {}",
-                error.message
-            );
+            if case == "missing required" {
+                let error = outcome.expect_err("an unreadable grant store is an internal error");
+                assert!(
+                    error
+                        .message
+                        .starts_with("toolset.enforcement_error: toolset.grant_store_error:"),
+                    "{case}: {}",
+                    error.message
+                );
+            } else {
+                let (code, message, _) = assert_business_envelope(&outcome.unwrap());
+                assert_eq!(
+                    code, "toolset.first_invoke_unavailable",
+                    "{case}: {message}"
+                );
+                assert_eq!(message, FIRST_INVOKE_UNAVAILABLE_TEXT, "{case}");
+            }
+            assert!(run.pending().is_empty(), "{case}");
             assert_eq!(run.f.nonce_reads.load(Ordering::SeqCst), nonce_reads);
             assert!(run.control.sent().is_empty());
             assert!(authorizations(&run.f).is_empty());
@@ -7566,14 +7568,20 @@ async fn public_retry_after_a_lost_first_entry_completes() {
 
 /// The canonical toolset continuation keeps its authority and readiness
 /// barriers before any signing-key read, send or mint: a revoked grant, an
-/// unready endpoint, and a consumed continuation presented again.
+/// unready endpoint, and a consumed continuation presented again. After the
+/// revoked grant, the direct commit sends the toolset's preparation once.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn canonical_toolset_continuation_preserves_authority_and_readiness_barriers() {
-    for case in ["revoked_grant", "unready", "consumed"] {
-        let run = Run::new("allow", "allow", &["propose-transaction", "sign-payment"]).await;
+    for (case, routed) in [
+        ("revoked_grant", "allow"),
+        ("revoked_grant", "require_approval"),
+        ("unready", "allow"),
+        ("consumed", "allow"),
+    ] {
+        let run = Run::new("allow", routed, &["propose-transaction", "sign-payment"]).await;
         let args = Tool::Pay.prepare_args(&run.f);
         let prepared = run.prepare_route(&args, true).await;
         assert_eq!(prepared["ok"], true, "{case}: {prepared}");
@@ -7600,6 +7608,14 @@ async fn canonical_toolset_continuation_preserves_authority_and_readiness_barrie
         let seeds = run.f.seed_reads.load(Ordering::SeqCst);
         let sent = run.control.sent().len();
         let minted = authorizations(&run.f).len();
+        let pending_nonces = || {
+            run.pending()
+                .into_iter()
+                .map(|entry| entry.approval_nonce)
+                .collect::<Vec<_>>()
+        };
+        let waiting = pending_nonces();
+        assert_eq!(waiting.len(), usize::from(routed == "require_approval"));
         let raw = run
             .f
             .server
@@ -7607,19 +7623,19 @@ async fn canonical_toolset_continuation_preserves_authority_and_readiness_barrie
                 toolset: TOOLSET.to_owned(),
                 action: "stellar_pay_commit".to_owned(),
                 chain_id: Some("stellar:mainnet".to_owned()),
-                args: commit,
+                args: commit.clone(),
             })
             .await;
         match case {
-            // A revoked grant requires the first-invoke approval again.
+            // Without its grant the toolset cannot pay, and nothing is queued.
             "revoked_grant" => {
-                let error = raw.unwrap_err();
-                assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-                assert!(
-                    error
-                        .message
-                        .starts_with("toolset.first_invoke_approval_required"),
-                    "{error:?}"
+                let (code, message, _) = assert_business_envelope(&raw.unwrap());
+                assert_eq!(code, "toolset.first_invoke_unavailable", "{message}");
+                assert_eq!(message, FIRST_INVOKE_UNAVAILABLE_TEXT);
+                assert_eq!(
+                    pending_nonces(),
+                    waiting,
+                    "the approval of the preparation stays, and none is added"
                 );
             }
             "unready" => {
@@ -7647,6 +7663,12 @@ async fn canonical_toolset_continuation_preserves_authority_and_readiness_barrie
         );
         assert_eq!(run.control.sent().len(), sent, "{case}: nothing sent");
         assert_eq!(authorizations(&run.f).len(), minted, "{case}: no mint");
+        if (case, routed) == ("revoked_grant", "allow") {
+            // The refused call left the toolset's preparation usable.
+            let paid = run.commit_route(commit, false).await;
+            assert_eq!(paid["ok"], true, "{paid}");
+            assert_eq!(run.control.sent().len(), 1, "one send");
+        }
     }
 }
 

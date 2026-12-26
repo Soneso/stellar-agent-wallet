@@ -1950,6 +1950,14 @@ pub(crate) fn assert_business_envelope(
     (code, message, text)
 }
 
+/// Test-only: the expected text of `toolset.first_invoke_unavailable`, written
+/// out here so that a change of the production text fails the tests.
+#[cfg(test)]
+pub(crate) const FIRST_INVOKE_UNAVAILABLE_TEXT: &str = "A toolset cannot get permission to pay on \
+    a profile with mainnet protections. Nothing was signed. Ask the owner whether to send this \
+    payment with stellar_pay_commit. That call follows the payment rules of the wallet, without \
+    the limits set for the toolset.";
+
 /// Test-only: a policy engine that allows every call.
 ///
 /// A refusal placed ahead of the policy gate holds whatever the engine

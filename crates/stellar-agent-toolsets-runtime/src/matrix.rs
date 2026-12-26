@@ -7,9 +7,10 @@
 //!
 //! The GATED matrix ([`GATED_MATRIX_ENTRIES`]) is a SEPARATE tier for
 //! signing-adjacent capabilities. It routes `SignPayment → stellar_pay_commit`
-//! ONLY through the first-invoke gate. `stellar_pay_commit` STAYS in
-//! `SIGNING_DENYLIST`; `resolve_action` does NOT resolve `sign-payment`; the
-//! ungated `ALL_MATRIX_ENTRIES` invariant tests iterate the ungated tier only.
+//! and `SignRuleCreate → stellar_rule_create_commit` ONLY through the
+//! first-invoke gate. Both tools STAY in `SIGNING_DENYLIST`; `resolve_action`
+//! resolves neither capability; the ungated `ALL_MATRIX_ENTRIES` invariant tests
+//! iterate the ungated tier only.
 //!
 //! ## Security invariants
 //!
@@ -27,9 +28,8 @@
 //!    INTENTIONAL and is the load-bearing invariant proving the ungated path is
 //!    blocked. The gated tier is NOT in `ALL_MATRIX_ENTRIES`.
 //! 6. The gated tool is reachable ONLY via (four-part check AND a current
-//!    first-invoke grant); the end-to-end gate is verified by the MCP
-//!    server's integration suite once that crate is added (full tool inventory
-//!    required at link time).
+//!    first-invoke grant); the MCP server's integration suite verifies the
+//!    end-to-end gate, because it links the full tool inventory.
 //! 7. `SignPayment` grant ∩ {sep43/sep53 bare-sign tools} = ∅.
 //! 8. The gated tool exists in the static `inventory` registry.
 //! 9. `{flattened GATED_MATRIX_ENTRIES tools} ⊆ SIGNING_DENYLIST` (structural
@@ -176,7 +176,8 @@ pub const ALL_MATRIX_ENTRIES: &[(&str, Capability)] = &flatten_ungated_grants();
 // signing-adjacent capabilities that are:
 //   (a) NOT in `ALL_MATRIX_ENTRIES` (the ungated matrix),
 //   (b) NOT reachable via `resolve_action`,
-//   (c) reachable ONLY through the first-invoke gate + per-action approval.
+//   (c) reachable ONLY through the first-invoke gate. Payment approval follows
+//       the composed policies; rule creation requires per-proposal approval.
 //
 // `stellar_pay_commit` STAYS in `SIGNING_DENYLIST`; this is load-bearing.
 // The test `gated_matrix_entries_subset_of_signing_denylist` asserts

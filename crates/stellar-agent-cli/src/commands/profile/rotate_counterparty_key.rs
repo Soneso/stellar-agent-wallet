@@ -48,7 +48,7 @@ use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::schema::Profile;
-use stellar_agent_core::profile::{ResolvedProfileName, loader};
+use stellar_agent_core::profile::{ResolvedProfileName, loader, name::shell_word};
 use stellar_agent_network::keyring::init_platform_keyring_store;
 
 use crate::common::help;
@@ -134,9 +134,10 @@ where
     // stellar.toml because the stored HMAC tags were computed under the
     // old key.
     tracing::info!(
-        "after rotation, run `stellar-agent counterparty refresh <home-domain>` \
+        "after rotation, run `stellar-agent counterparty refresh HOME_DOMAIN --profile {}` \
          for each home domain you previously cached, OR delete the cache directory \
-         at <canonical_data_root>/counterparty/<profile>/"
+         at <canonical_data_root>/counterparty/<profile>/",
+        shell_word(&resolved.name)
     );
     render::render_json(&Envelope::ok(RotateCounterpartyKeyData {
         profile: args.profile_name().to_owned(),
@@ -281,7 +282,8 @@ mod tests {
         assert_eq!(code, 1);
     }
 
-    /// The rotation writes one audit row under this command's tool name.
+    /// The rotation writes one audit row under this command's tool name, and
+    /// its log names the command that fetches a file again for this profile.
     #[test]
     #[serial]
     fn rotation_writes_one_key_row() {
@@ -303,8 +305,18 @@ mod tests {
             name: Some(name.to_owned()),
             profile: None,
         };
-        let code = run_with_dependencies(&args, |_name| Ok(profile.clone()), || Ok(()));
+        let mut code = 1;
+        let logs = stellar_agent_test_support::log_capture::with_captured_logs(|| {
+            code = run_with_dependencies(&args, |_name| Ok(profile.clone()), || Ok(()));
+        });
         assert_eq!(code, 0);
+        assert!(
+            logs.contains(
+                "run `stellar-agent counterparty refresh HOME_DOMAIN --profile \
+                 rotate-counterparty-row` for each"
+            ),
+            "{logs}"
+        );
         let rows = crate::test_rpc::audit_rows(&profile, "keyring_key_written");
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["tool"], "profile_rotate_counterparty_key");

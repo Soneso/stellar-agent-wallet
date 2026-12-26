@@ -345,6 +345,10 @@ impl WalletServer {
     /// - `toolset.unknown_action`: action not in the capability→tool matrix.
     /// - `toolset.capability_not_declared`: granting capability not declared.
     /// - `toolset.tool_not_allowed`: tool excluded by `allowed_tools` narrowing.
+    /// - `toolset.first_invoke_approval_required`: a signing action without a
+    ///   current grant on standard testnet; an approval was queued.
+    /// - `toolset.first_invoke_unavailable`: a payment commit without a current
+    ///   grant on a protected profile; nothing was queued.
     /// - Plus any error from the routed tool (operator policy, chain mismatch, etc.).
     #[mcp_tool_item(
         name = "stellar_toolset_invoke",
@@ -360,6 +364,8 @@ impl WalletServer {
             stellar_pay and stellar_pay_commit are eligible, and both require a build with \
             mainnet-write. toolset.first_invoke_approval_required: the owner has not yet allowed \
             this toolset to sign; repeat the same call once they say that it is allowed. \
+            toolset.first_invoke_unavailable: the owner cannot allow it on this profile; ask them \
+            as the message says. \
             policy.approval_required with error.details.approval: the payment itself waits for its \
             own approval; repeat after it with its approval_nonce in args. Without \
             error.details.approval report the refusal to the owner. stellar_pay_commit always \
@@ -626,6 +632,18 @@ fn grant_lease_error_result(
     }
 }
 
+/// The refusal of a payment without a grant on a protected profile, where the
+/// owner cannot give one. The direct payment it names leaves out the rule for
+/// `stellar_toolset_invoke`, so the text sends the agent to the owner first.
+fn first_invoke_unavailable_result() -> CallToolResult {
+    super::common::business_error_result(
+        "toolset.first_invoke_unavailable",
+        "A toolset cannot get permission to pay on a profile with mainnet protections. Nothing \
+         was signed. Ask the owner whether to send this payment with stellar_pay_commit. That \
+         call follows the payment rules of the wallet, without the limits set for the toolset.",
+    )
+}
+
 /// Payment fields shared by preparation and sign-payment routes.
 /// Both routes use the payment parser before deriving or signing an amount.
 #[derive(serde::Deserialize)]
@@ -783,7 +801,7 @@ impl WalletServer {
     ///
     /// Returns `policy.approval_required` when the key is absent, unreadable or
     /// refused; without the key no grant is honored. The text names no
-    /// `approval_nonce`, because a grant is approved without one.
+    /// `approval_nonce`, because this refusal queues no approval.
     fn load_gated_attestation_key<'a>(
         &'a self,
         profile_name: &'a str,
@@ -829,8 +847,10 @@ impl WalletServer {
     /// 4. First-invoke gate check (via `resolve_toolset_gated`).
     /// 5. On `GatedResolveOutcome::Resolved`, move the verified grant and outer
     ///    outcome to the shared payment handler for policy composition.
-    /// 6. On `GatedResolveOutcome::FirstInvokeApprovalRequired` → return
-    ///    `FirstInvokeApprovalRequired` typed error with `approval_nonce`.
+    /// 6. On `GatedResolveOutcome::FirstInvokeApprovalRequired` → return a
+    ///    JSON-RPC error with `approval_nonce` in its data.
+    /// 7. On `GatedResolveOutcome::FirstInvokeUnavailable`, the outcome of a
+    ///    protected profile → return a business refusal.
     ///
     /// # Authoritative params
     ///
@@ -845,16 +865,18 @@ impl WalletServer {
     /// # Pre-canonicalisation guard placement
     ///
     /// The `validate_toolset_tool_args` guard runs ONLY on the `Resolved` branch
-    /// (inside `route_to_gated_commit`).  The `FirstInvokeApprovalRequired`
-    /// branch returns an error without reaching `from_value`, so no guard is
-    /// needed there; a dangerous-key payload is harmless until it reaches the
-    /// deserialisation boundary.  The asset and amount validation that precedes
-    /// both branches deserializes a map holding only the `asset`, `amount`, and
+    /// (inside `route_to_gated_commit`).  Both first-invoke refusals return
+    /// without reaching `from_value`, so no guard is needed there; a
+    /// dangerous-key payload is harmless until it reaches the deserialisation
+    /// boundary.  The asset and amount validation that precedes every branch
+    /// deserializes a map holding only the `asset`, `amount`, and
     /// `amount_in_stroops` entries, never the caller's full args map.
     ///
     /// # Errors
     ///
     /// - `toolset.first_invoke_approval_required`: gate fired, approval queued.
+    /// - `toolset.first_invoke_unavailable`: gate fired on a protected profile,
+    ///   nothing queued.
     /// - All `stellar_pay_commit` errors (policy, nonce, chain, etc.).
     #[allow(clippy::too_many_lines)]
     async fn route_to_gated_resolver(
@@ -901,8 +923,8 @@ impl WalletServer {
 
         // ── Validate the caller's asset and amount ────────────────────────────
         //
-        // Both gate outcomes below can persist an approval (the first-invoke
-        // entry here, the per-action entry on the commit route), so the asset
+        // Both gates below can persist an approval (the first-invoke entry on
+        // standard testnet, the per-action entry on the commit route), so the asset
         // and amount refuse before the envelope decode and before either gate
         // runs. Only the three payment fields are copied out of the args map;
         // the dangerous-key guard still runs on the full map before it is
@@ -1021,6 +1043,14 @@ impl WalletServer {
         }
     }
 
+    /// Resolves one gated invocation and maps every outcome but
+    /// `GatedResolveOutcome::Resolved` to its answer.
+    ///
+    /// `FirstInvokeApprovalRequired` and the capability refusals answer JSON-RPC
+    /// errors. `FirstInvokeUnavailable`, a busy lock, and an unavailable
+    /// attestation key answer business refusals. The protection requirements
+    /// come from the loaded profile, so no argument of the call selects the
+    /// first-invoke outcome.
     #[allow(
         clippy::too_many_arguments,
         reason = "authoritative grant dimensions and invocation context"
@@ -1112,6 +1142,9 @@ impl WalletServer {
                     Some(payload),
                 ))
             }
+            Ok(GatedResolveOutcome::FirstInvokeUnavailable) => {
+                Ok(GatedResolution::Refusal(first_invoke_unavailable_result()))
+            }
             Ok(GatedResolveOutcome::Resolved { tool_name, grant }) => {
                 Ok(GatedResolution::Resolved { tool_name, grant })
             }
@@ -1150,10 +1183,10 @@ impl WalletServer {
         // ── Pre-canonicalisation argument validation (gated path) ─────────────
         //
         // This guard runs only on the GatedResolveOutcome::Resolved branch (i.e.
-        // only when the first-invoke gate passed and a current grant exists).  The
-        // FirstInvokeApprovalRequired branch returns an error before reaching
-        // from_value, so no guard is needed there; a dangerous-key payload is
-        // harmless until it reaches the deserialisation boundary.
+        // only when the first-invoke gate passed and a current grant exists).  Both
+        // first-invoke refusals return before reaching from_value, so no guard is
+        // needed there; a dangerous-key payload is harmless until it reaches the
+        // deserialisation boundary.
         //
         // MUTATION-BEFORE-GUARD INVARIANT:
         // All mutation of tool_args has completed above (optional envelope_xdr
@@ -2825,20 +2858,29 @@ impl WalletServer {
     /// # Errors
     ///
     /// A `FirstInvokeApprovalRequired` outcome refuses with
-    /// `toolset.first_invoke_approval_required`; an outer gate refusal
+    /// `toolset.first_invoke_approval_required`, a `FirstInvokeUnavailable`
+    /// outcome with `toolset.first_invoke_unavailable`; an outer gate refusal
     /// answers with its own error.
     pub(super) async fn toolset_payment_context(
         &self,
         invoke: &StellarToolsetInvokeArgs,
         resolved: GatedResolveOutcome,
     ) -> Result<super::pay::ToolsetPaymentContext, super::common::ToolError> {
-        let GatedResolveOutcome::Resolved { grant, .. } = resolved else {
-            return Err(super::common::ToolError::Business(
-                crate::tools::common::business_error_result(
-                    "toolset.first_invoke_approval_required",
-                    "the invocation has no verified grant",
-                ),
-            ));
+        let grant = match resolved {
+            GatedResolveOutcome::Resolved { grant, .. } => grant,
+            GatedResolveOutcome::FirstInvokeApprovalRequired { .. } => {
+                return Err(super::common::ToolError::Business(
+                    crate::tools::common::business_error_result(
+                        "toolset.first_invoke_approval_required",
+                        "the invocation has no verified grant",
+                    ),
+                ));
+            }
+            GatedResolveOutcome::FirstInvokeUnavailable => {
+                return Err(super::common::ToolError::Business(
+                    first_invoke_unavailable_result(),
+                ));
+            }
         };
         let outer = if self.protected() {
             None

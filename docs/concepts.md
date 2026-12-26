@@ -50,7 +50,7 @@ A handful of commands need neither model directly. `profile`, `credentials`, `ap
 | Command group | Account model | What you need first |
 |---|---|---|
 | `pay`, `trustline`, `claim`, `pool` | Classic | A funded classic keyring key (`friendbot` funds one on testnet). |
-| `balances`, `fees` | Classic | No signing key; both read public network state. Profile-bound fee reads can use configured RPC provider credentials. |
+| `balances`, `fees` | Classic | No signing key; both read public network state. With a profile, both can use its configured RPC provider credentials. |
 | `mpp` | Classic | A testnet profile with an enrolled keyring signer for `mpp charge authorize`. The other `mpp` verbs record or reconcile the charge state the profile stores. |
 | `tx` | Classic | No signing key. `tx status` reconciles a submitted transaction against the network, and `tx receipt clear` closes a submission record. |
 | `friendbot` | Classic | The G-address to fund on testnet or Futurenet; no key. |
@@ -625,7 +625,7 @@ The CLI and both inboxes render consistent proposals in full, including account-
 
 Toolset-routed payments use two distinct controls, and only one of them is suppressible.
 
-- The **first-invoke gate** fires the first time a toolset uses a signing-adjacent capability with no matching grant. It queues a one-time `ToolsetFirstInvokeGate` entry. Once the operator approves it, a time-boxed toolset grant is persisted (default TTL 30 days) and matched on later invocations by the toolset, its installation, package version and digest, capability, destination, asset, and an amount range, plus its TTL.
+- The **first-invoke gate** fires the first time a toolset uses a signing-adjacent capability with no matching grant. On standard testnet it queues a one-time `ToolsetFirstInvokeGate` entry. On a protected profile it refuses a payment with `toolset.first_invoke_unavailable` and queues nothing. Once the operator approves an entry, a time-boxed toolset grant is persisted (default TTL 30 days) and matched on later invocations by the toolset, its installation, package version and digest, capability, destination, asset, and an amount range, plus its TTL.
 - The grant suppresses **only** the first-invoke re-prompt. It does not stand in for payment approval.
 
 A matching grant requires a version 3 HMAC that verifies under the profile's attestation key and profile/chain binding. It must be unexpired, with a lifetime of at most 30 days, and issued no later than the current time and at or after the second following the current installation. An invalid install time honors no grant. Consent issued in the install second re-prompts once. A forged or edited grant suppresses nothing.

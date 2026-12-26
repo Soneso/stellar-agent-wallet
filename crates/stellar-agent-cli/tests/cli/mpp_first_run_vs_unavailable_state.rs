@@ -742,7 +742,11 @@ fn mpp_reset_requires_acknowledgement_and_audits_recovery() {
     assert_eq!(audit_log(home.path()), before_audit);
     assert!(!state_path(home.path()).exists());
     let rollback = run_cli(home.path(), &status_args(), None);
-    assert!(rollback.message_field().contains("profile reset-mpp-state"));
+    assert!(
+        rollback
+            .message_field()
+            .contains("profile reset-mpp-state NAME --acknowledge --reason REASON")
+    );
     let reason = format!("recovery {}", seed_marker());
     let reset = run_cli(
         home.path(),

@@ -610,11 +610,12 @@ unset WALLET_SK
 
 Reads the native XLM balance and trustlines for an account via the Stellar RPC `getLedgerEntries`.
 
-- Signing: Read-only; no signing or key access.
-- Network: No mainnet gate; the command queries whatever `--rpc-url` points at.
+- Signing: Read-only; it signs nothing and reads no signing key. With a profile it can read the [key of the endpoint](../profiles.md#provider-credentials).
+- Network: No mainnet gate. The command reads the endpoint of the profile that `--profile` or `STELLAR_AGENT_PROFILE` names. When neither names one, it reads `--rpc-url`, else public testnet, without a credential.
+- Protected profile: only `--profile` selects one; the variable alone refuses with `profile.protected_requires_explicit_profile`. It refuses every `--rpc-url` with `profile.non_overlayable_field`.
 - Account: `--account` is required. When omitted, the command exits `1` with `validation.usage_error`.
 - G and M addresses read the G base account; JSON `account_id` retains the full canonical input, including a muxed ID of zero.
-- After argument parsing, validation checks the account, raw asset count, and asset grammar before client construction or fetching.
+- After argument parsing and the profile selection, validation checks the account, raw asset count, and asset grammar before client construction or fetching.
 - An invalid account returns `validation.address_invalid` naming `--account`, without echoing the rejected input.
 - At most 100 raw `--asset` entries are accepted. Duplicates and case-insensitive `native`/`XLM` aliases count before filtering.
 - A longer list returns `validation.config_invalid` naming `--asset`, the supplied count, and the limit.
@@ -626,13 +627,14 @@ Reads the native XLM balance and trustlines for an account via the Stellar RPC `
 |---|---|---|---|
 | `--account <G_OR_M_STRKEY>` | Account to query | yes | none |
 | `--asset <CODE:ISSUER>` | Credit asset or native/XLM alias; at most 100 raw entries | optional | none |
-| `--rpc-url <URL>` | Stellar RPC endpoint | optional | `https://soroban-testnet.stellar.org` |
+| `--profile <NAME>` | Profile whose endpoint is read | optional | `STELLAR_AGENT_PROFILE`, else none |
+| `--rpc-url <URL>` | Stellar RPC endpoint; replaces the endpoint of a standard testnet profile | optional | profile endpoint, else `https://soroban-testnet.stellar.org` |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
 
 Balance table output flushes after writing, sanitizes error messages, and retains the existing error code.
 JSON escapes format characters without changing parsed values; failed JSON or table writes and flushes exit `1`.
-The balance command accepts HTTP and rejects embedded URL credentials.
-It loads no profile; the separate CLI startup advisory can consult the environment or default profile.
+`--rpc-url` accepts HTTP and rejects embedded URL credentials.
+A named profile that cannot be loaded is an error. Without a name the read uses no profile, but the separate CLI startup advisory can consult the default profile.
 
 Example: read XLM plus a USDC trustline:
 
@@ -837,7 +839,7 @@ five minutes ahead of the host clock. Policy evaluation uses the cache entries t
 
 Schedule `counterparty warm-up` more often than hourly for policies relying
 on `HOME_DOMAIN` allowlist entries. For domains used only by
-`home_domain_resolved`, schedule `stellar-agent counterparty refresh <domain>`
+`home_domain_resolved`, schedule `stellar-agent counterparty refresh <domain> --profile <name>`
 for each domain more often than hourly.
 
 ### `stellar-agent counterparty rotate-hmac-key [flags]`

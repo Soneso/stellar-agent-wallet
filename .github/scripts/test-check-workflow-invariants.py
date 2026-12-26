@@ -699,9 +699,9 @@ def live_text(relative, pattern, purpose):
     return matches[0].group(0)
 
 
-def job_block(name):
-    """Returns the block of a ci.yml job that another job follows."""
-    return live_text(CI, re.compile(r"^  " + name + r":\n.*?(?=^  [a-z])", re.M | re.S), f"{name} job")
+def job_block(name, workflow=CI):
+    """Returns the block of a workflow job that another job follows."""
+    return live_text(workflow, re.compile(r"^  " + name + r":\n.*?(?=^  [a-z])", re.M | re.S), f"{name} job")
 
 
 # The pinned revision of the download action changes with every bump, so this
@@ -805,13 +805,7 @@ def wasm_save_events(events):
     return [(WASM, SAVE_GUARD, SAVE_GUARD.replace(WASM_SAVE_EVENTS, events), 2)]
 BUILD_TOOLCHAIN = "          toolchain: ${{ env.RELEASE_TOOLCHAIN }}\n          targets: ${{ matrix.target }}\n"
 RELEASE_LAST_LINE = "            release-provenance/*.intoto.jsonl\n"
-BUILD_PYTHON = (
-    "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0\n"
-    "        with:\n"
-    '          python-version: "3.13"\n'
-    "\n"
-    "      # On MSVC"
-)
+RELEASE_BUILD_BLOCK = job_block("build", RELEASE)
 WASM_REBUILD_JOB = "  rebuild:\n    name: rebuild\n"
 WASM_REBUILD_IF = "    needs: [check, stellar-cli-25, stellar-cli-28]\n    if: needs.check.outputs.rebuild == 'true'\n"
 WASM_DOWNLOAD_25 = "          name: vendored-wasm-stellar-cli-25\n          path: ${{ runner.temp }}/stellar-cli-artifacts\n"
@@ -1086,7 +1080,7 @@ CASES = [
          + RELEASE_BUILD_STEP, 1)]),
     ("release setup action with a cache input", "release-cache",
      "release.yml:build: release-cache: passes a cache input to actions/setup-python", [
-        (RELEASE, BUILD_PYTHON, BUILD_PYTHON.replace('"3.13"\n', '"3.13"\n          cache: pip\n'), 1)]),
+        (RELEASE, RELEASE_BUILD_BLOCK, RELEASE_BUILD_BLOCK.replace('"3.13"\n', '"3.13"\n          cache: pip\n'), 1)]),
     ("rehearsal setup action with a cache input", "release-cache",
      "release-rehearsal.yml:build: release-cache: passes a cache input to actions/setup-python", [
         (REHEARSAL, '          python-version: "3.13"\n', '          python-version: "3.13"\n          cache: pip\n', 1)]),
@@ -5187,8 +5181,7 @@ for source, target in zip(WINDOWS_LANES, WINDOWS_LANES[1:] + WINDOWS_LANES[:1]):
         (CI, WINDOWS_LANE_BLOCKS[target], WINDOWS_LANE_BLOCKS[target] + build, 1)]))
 # The single-job layout: the second and third jobs' steps run in windows-storage.
 WINDOWS_SINGLE_JOB = [
-    (CI, WINDOWS_LANE_BLOCKS[lane], WINDOWS_LANE_BLOCKS[lane][WINDOWS_LANE_BLOCKS[lane].index(
-        WINDOWS_FIRST_BUILDS[lane] if lane == "windows-libraries" else "      # 5. MCP shutdown"):], 1)
+    (CI, WINDOWS_LANE_BLOCKS[lane], WINDOWS_LANE_BLOCKS[lane][WINDOWS_LANE_BLOCKS[lane].index(WINDOWS_FIRST_BUILDS[lane]):], 1)
     for lane in WINDOWS_LANES[1:]]
 CASES.extend([
     ("windows three lanes", "windows-three-lanes", "expected ['windows-console', 'windows-libraries', 'windows-storage']",
@@ -5253,7 +5246,7 @@ COVERAGE_PREFIX_LINE = "          prefix-key: coverage\n"
 for part, block in COVERAGE_PART_BLOCKS.items():
     command = COVERAGE_COMMANDS[part]
     measure_step = re.search(r"^      - name: Measure [^\n]+\n        run: [^\n]+\n", block, re.M)[0]
-    disk_step = re.search(r"^      # Records the disk headroom.*?(?=^      # The run attempt)", block, re.M | re.S)[0]
+    disk_step = re.search(r"^      - name: Report disk use after measurement\n.*?(?=^      - uses: actions/upload-artifact@)", block, re.M | re.S)[0]
     cache_step = re.search(r"^      - uses: Swatinem/rust-cache@.*?(?=^      - )", block, re.M | re.S)[0]
     for defect, changed, rule, fragment in (
             ("nextest missing", block.replace(COVERAGE_NEXTEST_INSTALL, ""),

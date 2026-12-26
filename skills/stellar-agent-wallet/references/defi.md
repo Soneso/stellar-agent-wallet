@@ -327,7 +327,9 @@ The lock file stays on disk.
 Size and existing-pool refusals use `internal.unexpected_state`, with the pool
 reason (such as `pool.size_out_of_range:` or `pool.already_initialised:`) in
 `error.message`. Recovery-checkpoint failures use
-`submission.record_unavailable`. A checkpoint that the profile file refuses
+`submission.record_unavailable`. A pool state that cannot be saved to the profile
+file reports `io.profile_save`; the message names the kind of the I/O error.
+A checkpoint that the profile file refuses
 keeps the code of that refusal: `profile.busy` while another command changes the
 file, `profile.deletion_pending`, or the load code of the file. Keyring and
 network failures retain their typed codes. If a pool master key already exists for the profile, `pool init` refuses
