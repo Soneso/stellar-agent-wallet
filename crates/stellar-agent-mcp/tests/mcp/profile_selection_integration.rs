@@ -615,7 +615,11 @@ fn environment_variable_never_selects_a_mainnet_profile() {
     );
     assert!(stderr.contains("STELLAR_AGENT_PROFILE"), "{stderr}");
     assert!(
-        stderr.contains("stellar-agent-mcp --profile <name>"),
+        stderr.contains("loads only with `--profile NAME`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("stellar-agent-mcp --profile NAME"),
         "{stderr}"
     );
 }
@@ -652,7 +656,7 @@ fn a_mainnet_default_profile_needs_the_flag() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("stellar-agent-mcp --profile <name>"),
+        stderr.contains("stellar-agent-mcp --profile NAME"),
         "{stderr}"
     );
     let mut session = ChildDriver::spawn(home.command(&["--profile", "default"]));
@@ -688,7 +692,7 @@ fn environment_variable_never_selects_a_protected_testnet_profile() {
     );
     assert!(stderr.contains("STELLAR_AGENT_PROFILE"), "{stderr}");
     assert!(
-        stderr.contains("stellar-agent-mcp --profile <name>"),
+        stderr.contains("stellar-agent-mcp --profile NAME"),
         "{stderr}"
     );
 }
@@ -703,7 +707,7 @@ fn a_protected_testnet_default_profile_needs_the_flag() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("stellar-agent-mcp --profile <name>"),
+        stderr.contains("stellar-agent-mcp --profile NAME"),
         "{stderr}"
     );
     let mut session = ChildDriver::spawn(home.command(&["--profile", "default"]));
@@ -973,6 +977,6 @@ fn profile_selection_mainnet_env_refusal_omits_the_requested_name() {
     let stderr = assert_refused_with(&run_with_initialize(command), 1);
     assert!(stderr.contains("profile.protected_requires_explicit_profile"));
     assert!(stderr.contains("STELLAR_AGENT_PROFILE"));
-    assert!(stderr.contains("stellar-agent-mcp --profile <name>"));
+    assert!(stderr.contains("stellar-agent-mcp --profile NAME"));
     assert!(!stderr.contains("CREDMARKER7"));
 }

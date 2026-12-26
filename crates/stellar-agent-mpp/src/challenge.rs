@@ -12,7 +12,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::{
     CHARGE_INTENT, STELLAR_METHOD, TESTNET_NETWORK,
     context::{HttpRequestContext, McpRequestContext, RequestContext, is_token_byte},
-    error::{MppError, MppErrorCode, input_too_large},
+    error::{MppError, MppErrorCode},
     json::{canonical_json, parse_strict_json},
     limits::{
         MAX_CHALLENGE_BYTES, MAX_CHALLENGE_LIFETIME_SECS, MAX_CHALLENGES, MAX_FIELD_BYTES,
@@ -332,11 +332,13 @@ fn parse_http_candidates(
     let mut candidates = Vec::new();
     for field in fields {
         if field.len() > MAX_HEADER_BYTES {
-            return Err(input_too_large());
+            return Err(MppError::input_too_large());
         }
-        total = total.checked_add(field.len()).ok_or_else(input_too_large)?;
+        total = total
+            .checked_add(field.len())
+            .ok_or_else(MppError::input_too_large)?;
         if total > MAX_CHALLENGE_BYTES {
-            return Err(input_too_large());
+            return Err(MppError::input_too_large());
         }
         for params in parse_payment_header(field)? {
             let request_encoded = params.get("request").ok_or_else(invalid_challenge)?;
@@ -347,7 +349,7 @@ fn parse_http_candidates(
                 .decode(request_encoded)
                 .map_err(|_error| invalid_challenge())?;
             if request_bytes.len() > MAX_REQUEST_BYTES {
-                return Err(input_too_large());
+                return Err(MppError::input_too_large());
             }
             let request_value = parse_strict_json(&request_bytes)?;
             if canonical_json(&request_value)? != request_bytes {
@@ -365,7 +367,7 @@ fn parse_http_candidates(
         }
     }
     if candidates.len() > MAX_CHALLENGES {
-        return Err(input_too_large());
+        return Err(MppError::input_too_large());
     }
     Ok(candidates)
 }
@@ -382,9 +384,9 @@ fn parse_mcp_candidates(
             let canonical = canonical_json(challenge)?;
             total = total
                 .checked_add(canonical.len())
-                .ok_or_else(input_too_large)?;
+                .ok_or_else(MppError::input_too_large)?;
             if total > MAX_CHALLENGE_BYTES {
-                return Err(input_too_large());
+                return Err(MppError::input_too_large());
             }
             let object = challenge.as_object().ok_or_else(invalid_challenge)?;
             let request_value = object
@@ -395,7 +397,7 @@ fn parse_mcp_candidates(
             // The native transport has no header-size ceiling, so the decoded
             // request bound is enforced here directly.
             if canonical_json(&request_value)?.len() > MAX_REQUEST_BYTES {
-                return Err(input_too_large());
+                return Err(MppError::input_too_large());
             }
             Ok(Candidate {
                 echo: ChallengeEcho(challenge.clone()),
@@ -411,7 +413,7 @@ fn validate_challenge_count(count: usize) -> Result<(), MppError> {
         return Err(invalid_challenge());
     }
     if count > MAX_CHALLENGES {
-        return Err(input_too_large());
+        return Err(MppError::input_too_large());
     }
     Ok(())
 }
@@ -564,7 +566,7 @@ fn validate_required_challenge_fields(object: &Map<String, Value>) -> Result<(),
             continue;
         }
         if canonical_json(value)?.len() > MAX_LONG_FIELD_BYTES {
-            return Err(input_too_large());
+            return Err(MppError::input_too_large());
         }
     }
     Ok(())
@@ -753,7 +755,7 @@ fn validate_short_field(value: &str) -> Result<(), MppError> {
 
 fn validate_long_field(value: &str) -> Result<(), MppError> {
     if value.len() > MAX_LONG_FIELD_BYTES {
-        return Err(input_too_large());
+        return Err(MppError::input_too_large());
     }
     if value.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(invalid_challenge());

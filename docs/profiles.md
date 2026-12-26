@@ -753,7 +753,7 @@ A client reads the key from the keyring when it is built for the role's URL from
 A URL that differs by any byte, such as a CLI flag or the `stellar_fee_stats` `rpc_url` input, gets no credential, and no keyring entry is opened.
 A standard testnet environment overlay of the role's URL keeps the credential, because the loader checked the record against the merged URL.
 
-These commands send the primary credential: `pay`, `claim`, `accounts create --sponsor`, `trustline`, `pool init`, `pool list`, `tx status`, `tx receipt clear`, and `fees stats --profile`.
+These commands send the primary credential: `pay`, `claim`, `accounts create --sponsor`, `trustline`, `pool init`, `pool list`, `tx status`, `tx receipt clear`, and `fees stats` when `--profile` or `STELLAR_AGENT_PROFILE` names a profile.
 The MCP classic tools send it too: `stellar_pay`, `stellar_create_account`, `stellar_trustline`, `stellar_claim` and their commits, `stellar_balances`, `stellar_transaction_status`, `stellar_fee_stats`, and the x402 tools.
 The SEP-43 transaction and auth-entry tools send the primary credential on their endpoint probe, signer-set reads, and account reads, and `stellar_sep43_sign_and_submit_transaction` sends it with its submission.
 The cross-check witness sends the oracle credential.
@@ -1652,6 +1652,7 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `approval.origin_profile_mismatch` | The profile RP differs from the signed origin's host. |
 | `approval.listener_busy` | The configured socket of a one-shot consent or enrollment listener is occupied; use the running inbox. Persistent serve reports the bind failure as `internal.unexpected_state`. |
 | `approve.yes_refused_on_mainnet` | On mainnet, `--yes` refuses before store access in either build. |
+| `accounts.create.generate_requires_json` | `accounts create --generate` with `--output table` refuses before any effect, because only JSON output holds the new secret key. Omit `--output table`. |
 | `accounts.create.generate_refused_on_protected` | Creation on a profile with mainnet protections requires a destination public key. Generated keys are for standard testnet. |
 
 Policy denials retain their `policy.deny.*` codes, and balance floor denials

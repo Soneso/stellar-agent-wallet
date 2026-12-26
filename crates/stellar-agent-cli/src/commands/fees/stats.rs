@@ -3,7 +3,6 @@
 use clap::Args;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{ValidationError, WalletError};
-use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_network::{
     FeeReadCompositionError, FeeStatsView, ReadEndpoint, read_fee_statistics, validate_rpc_url,
 };
@@ -12,16 +11,18 @@ use crate::common::help;
 use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
 use crate::common::profile_access::load_profile_reconciled;
 use crate::common::render::{exit_code_after_output, render_json, write_table_error};
+use crate::common::resolve_profile_name;
 use crate::render::table::render_fee_stats_table;
 
 /// Arguments for `stellar-agent fees stats`.
 #[derive(Debug, Args)]
 pub(super) struct FeesStatsArgs {
-    /// Profile whose endpoint is asked. `STELLAR_AGENT_PROFILE` is not read.
+    /// Profile whose endpoint is asked, else the one that `STELLAR_AGENT_PROFILE` names. Without
+    /// a name no profile is read.
     #[arg(long, value_name = "NAME")]
     pub(super) profile: Option<String>,
 
-    /// RPC endpoint to ask. With `--profile` it replaces the profile's; standard testnet only.
+    /// RPC endpoint to ask. With a profile it replaces the profile's; standard testnet only.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     rpc_url: Option<String>,
 
@@ -47,16 +48,16 @@ pub(super) async fn run(args: &FeesStatsArgs) -> i32 {
     }
 }
 
-/// Resolves the endpoint to read: that of the named profile under the shared
-/// endpoint rules, else `--rpc-url` or the testnet default without a
-/// credential.
+/// Resolves the endpoint to read: that of the profile that `--profile` or
+/// `STELLAR_AGENT_PROFILE` names under the shared endpoint rules, else
+/// `--rpc-url` or the testnet default without a credential.
 fn resolve_rpc_url(args: &FeesStatsArgs) -> Result<ReadEndpoint<'static>, WalletError> {
-    if let Some(name) = &args.profile {
-        let profile = load_profile_reconciled(&ResolvedProfileName::from_flag(name))
-            .map_err(|e| e.to_wallet_error())?;
+    let resolved = resolve_profile_name(args.profile.as_deref());
+    if resolved.source.is_explicit() {
+        let profile = load_profile_reconciled(&resolved).map_err(|e| e.to_wallet_error())?;
         let context = crate::common::network::network_context_for_command(
             &profile,
-            name,
+            &resolved.name,
             crate::common::network::EndpointFlags {
                 network: None,
                 rpc_url: args.rpc_url.as_deref(),
@@ -75,7 +76,7 @@ fn resolve_rpc_url(args: &FeesStatsArgs) -> Result<ReadEndpoint<'static>, Wallet
     Ok(ReadEndpoint::Standalone(url))
 }
 
-/// Refuses an `--rpc-url` without `--profile` that breaks the HTTPS-without-
+/// Refuses an `--rpc-url` without a profile that breaks the HTTPS-without-
 /// credentials rule, naming the failed rule and never the URL.
 fn validate_rpc_url_for_cli(url: &str) -> Result<(), WalletError> {
     validate_rpc_url(url).map_err(|err| {
@@ -125,11 +126,68 @@ mod tests {
 
     use super::*;
 
-    /// Without `--profile` the endpoint is the bare URL variant, the one
-    /// whose client is built without a credential: no profile is loaded and
-    /// no keyring entry is read, with or without `--rpc-url`.
+    /// Stores the profile `name` with the endpoint `https://{name}.example/`.
+    fn save_profile(home: &std::path::Path, name: &str, mainnet: bool) {
+        use stellar_agent_core::profile::{loader, schema::Profile};
+        let url = format!("https://{name}.example/");
+        let builder = if mainnet {
+            Profile::builder_mainnet_named(name, &url, "s", "a", "n", "a")
+        } else {
+            Profile::builder_testnet_named(name, "s", "a", "n", "a").rpc_url(&url)
+        };
+        let profile = builder.with_noop_engine().build();
+        loader::save_to_dir(name, &profile, &home.join("profiles")).unwrap();
+    }
+
+    /// `STELLAR_AGENT_PROFILE` selects a stored standard testnet profile when
+    /// `--profile` is absent, and never a mainnet or missing one.
     #[test]
+    #[serial_test::serial]
+    fn the_environment_variable_selects_the_profile_after_the_flag() {
+        use crate::common::test_support::EnvGuard;
+        use stellar_agent_core::profile::name::PROFILE_ENV_VAR;
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        for (name, mainnet) in [("env", false), ("flag", false), ("main", true)] {
+            save_profile(home.path(), name, mainnet);
+        }
+        let endpoint = |variable: &str, flag: Option<&str>| {
+            let _variable = EnvGuard::set(PROFILE_ENV_VAR.to_owned(), variable);
+            resolve_rpc_url(&FeesStatsArgs {
+                profile: flag.map(str::to_owned),
+                rpc_url: None,
+                output: OutputFormat::DEFAULT,
+            })
+            .map(|endpoint| match endpoint {
+                ReadEndpoint::Context(context) => context.rpc_url,
+                _ => "standalone".to_owned(),
+            })
+            .map_err(|e| e.code().to_owned())
+        };
+        assert_eq!(endpoint("env", None), Ok("https://env.example/".to_owned()));
+        assert_eq!(
+            endpoint("env", Some("flag")),
+            Ok("https://flag.example/".to_owned())
+        );
+        for (name, code) in [
+            ("main", "profile.protected_requires_explicit_profile"),
+            ("absent", "validation.profile_not_found"),
+        ] {
+            assert_eq!(endpoint(name, None), Err(code.to_owned()), "{name}");
+        }
+    }
+
+    /// Without a profile name the endpoint is the bare URL variant, the one
+    /// whose client is built without a credential: no profile is loaded and
+    /// no keyring entry is read, with or without `--rpc-url`, also when a
+    /// profile `default` is stored.
+    #[test]
+    #[serial_test::serial]
     fn fees_stats_without_a_profile_sends_no_credential() {
+        let _variable = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        save_profile(home.path(), "default", false);
         let default = FeesStatsArgs {
             profile: None,
             rpc_url: None,
@@ -156,10 +214,12 @@ mod tests {
         );
     }
 
-    /// A rejected `--rpc-url` without `--profile` names the failed rule and
+    /// A rejected `--rpc-url` without a profile name names the failed rule and
     /// never the URL or a host list.
     #[test]
+    #[serial_test::serial]
     fn a_rejected_rpc_url_names_the_rule_not_the_url() {
+        let _variable = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
         use stellar_agent_test_support::rejected_value::{CREDENTIAL_MARKER, assert_no_marker};
         for (url, expected_rule) in [
             (
@@ -326,6 +386,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let _ = crate::common::render::take_rendered_for_test();
+        let _variable = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
 

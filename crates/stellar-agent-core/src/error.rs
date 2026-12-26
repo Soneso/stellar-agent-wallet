@@ -81,6 +81,8 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::profile::name::shell_word;
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Top-level error enum
 // ──────────────────────────────────────────────────────────────────────────────
@@ -1681,8 +1683,9 @@ pub enum ValidationError {
     ///
     /// `"profile.halted"`.
     #[error(
-        "profile \"{profile}\" is halted since {halted_at}{}; run \"stellar-agent profile resume --profile {profile}\" to lift it",
-        reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default()
+        "profile \"{profile}\" is halted since {halted_at}{}; run \"stellar-agent profile resume --profile {word}\" to lift it",
+        reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default(),
+        word = shell_word(profile)
     )]
     ProfileHalted {
         /// The halted profile.
@@ -1703,7 +1706,8 @@ pub enum ValidationError {
     ///
     /// `"profile.halt_unreadable"`.
     #[error(
-        "the halt marker of profile \"{profile}\" cannot be read ({detail}); agent actions and \"stellar-agent profile resume --profile {profile}\" stay refused until the marker file is repaired or the marker path is removed by hand"
+        "the halt marker of profile \"{profile}\" cannot be read ({detail}); agent actions and \"stellar-agent profile resume --profile {word}\" stay refused until the marker file is repaired or the marker path is removed by hand",
+        word = shell_word(profile)
     )]
     ProfileHaltUnreadable {
         /// The profile whose marker cannot be read.
@@ -1714,8 +1718,9 @@ pub enum ValidationError {
 
     /// A protected profile was selected without an explicit `--profile` flag.
     #[error(
-        "profile `{name}` carries mainnet protections and loads only with `--profile {name}`; {}",
-        named_by.selection_description()
+        "profile `{name}` carries mainnet protections and loads only with `--profile {word}`; {}",
+        named_by.selection_description(),
+        word = shell_word(name)
     )]
     ProtectedRequiresExplicitProfile {
         /// The selected profile name.
@@ -1975,10 +1980,11 @@ pub enum ValidationError {
     #[error(
         "profile '{profile}' has no usable audit chain-root key; the command refuses to proceed \
          unaudited. A profile whose audit log carries no entry tags mints one with \
-         `stellar-agent profile rotate-audit-key {profile}`. A log under entry tags takes \
+         `stellar-agent profile rotate-audit-key {word}`. A log under entry tags takes \
          rows only under its own key: restore that key to its keyring entry, or see \
          docs/maintainers/audit-log-recovery.md section 10. A stored key that cannot be read or \
-         decoded is refused by the rotation too"
+         decoded is refused by the rotation too",
+        word = shell_word(profile)
     )]
     AuditChainKeyUnavailable {
         /// The profile name whose audit chain-root key is unavailable.
@@ -2047,8 +2053,9 @@ pub enum ValidationError {
         "profile '{profile}' has an audit log whose chain tip is not the one its anchor \
          names ({reason}); the command refuses to proceed against a log that may have been \
          rolled back or truncated. Investigate, then run \
-         `stellar-agent audit reanchor --profile {profile} --acknowledge-rollback` to accept \
-         the current tip"
+         `stellar-agent audit reanchor --profile {word} --acknowledge-rollback` to accept \
+         the current tip",
+        word = shell_word(profile)
     )]
     AuditTipAnchorMismatch {
         /// The profile name whose audit log failed the tip-anchor check.
@@ -2081,8 +2088,9 @@ pub enum ValidationError {
         "profile '{profile}' has an audit log with no tip anchor stored for it, although \
          {evidence}; the command refuses to proceed against a log whose anchor was removed. \
          Investigate, then run \
-         `stellar-agent audit reanchor --profile {profile} --acknowledge-rollback` to accept \
-         the current tip"
+         `stellar-agent audit reanchor --profile {word} --acknowledge-rollback` to accept \
+         the current tip",
+        word = shell_word(profile)
     )]
     AuditTipAnchorMissing {
         /// The profile name whose audit log has no anchor.
@@ -2161,7 +2169,8 @@ pub enum ValidationError {
     ///
     /// `"validation.acknowledgement_required"`.
     #[error(
-        "profile '{profile}' audit log ends in {count} entries without a valid entry tag; nothing was written. Re-run `stellar-agent audit reanchor --profile {profile}` with --acknowledge-unauthenticated-tail to keep them as quarantined entries once you have established where they came from"
+        "profile '{profile}' audit log ends in {count} entries without a valid entry tag; nothing was written. Re-run `stellar-agent audit reanchor --profile {word}` with --acknowledge-unauthenticated-tail to keep them as quarantined entries once you have established where they came from",
+        word = shell_word(profile)
     )]
     AuditUnauthenticatedTailNotAcknowledged {
         /// The profile whose audit log ends in unauthenticated entries.
@@ -2185,7 +2194,8 @@ pub enum ValidationError {
     ///
     /// `"audit.log_binding_changed"`.
     #[error(
-        "profile '{profile}' names an audit log or audit key other than the one recorded for it in the keyring; audit writes refuse until the change is acknowledged. Confirm the change, then run `stellar-agent audit reanchor --profile {profile} --acknowledge-binding-change`"
+        "profile '{profile}' names an audit log or audit key other than the one recorded for it in the keyring; audit writes refuse until the change is acknowledged. Confirm the change, then run `stellar-agent audit reanchor --profile {word} --acknowledge-binding-change`",
+        word = shell_word(profile)
     )]
     AuditLogBindingChanged {
         /// The profile whose audit binding changed.
@@ -2201,7 +2211,8 @@ pub enum ValidationError {
     ///
     /// `"validation.acknowledgement_required"`.
     #[error(
-        "profile '{profile}' has a changed audit binding and the repair requires {missing}; nothing was written. Re-run `stellar-agent audit reanchor --profile {profile}` with {missing} once you have confirmed the change"
+        "profile '{profile}' has a changed audit binding and the repair requires {missing}; nothing was written. Re-run `stellar-agent audit reanchor --profile {word}` with {missing} once you have confirmed the change",
+        word = shell_word(profile)
     )]
     AuditBindingChangeNotAcknowledged {
         /// The profile whose audit binding changed.
@@ -3761,9 +3772,9 @@ pub enum AuthError {
 
     /// The protected profile has no valid enrolled signer pin.
     #[error("{}", if *reason == "malformed" {
-        format!("profile `{profile}` has a malformed `mcp_signer_default.account`; correct the profile file, then run `stellar-agent profile enroll-signer --profile {profile}`")
+        format!("profile `{profile}` has a malformed `mcp_signer_default.account`; correct the profile file, then run `stellar-agent profile enroll-signer --profile {}`", shell_word(profile))
     } else {
-        format!("profile `{profile}` has no enrolled signer identity; run `stellar-agent profile enroll-signer --profile {profile}` first")
+        format!("profile `{profile}` has no enrolled signer identity; run `stellar-agent profile enroll-signer --profile {}` first", shell_word(profile))
     })]
     EnrolledSignerUnpinned {
         /// The selected profile name.
@@ -3888,12 +3899,14 @@ fn format_enrolled_identity_unusable(
         "missing" | "malformed" | "unsupported_version" | "malformed_key" | "unsupported_role" => {
             format!(
                 "the enrolled signer identity of profile `{profile}` cannot be used ({reason}); \
-                 run `stellar-agent profile enroll-signer --profile {profile} --repair-identity`"
+                 run `stellar-agent profile enroll-signer --profile {} --repair-identity`",
+                shell_word(profile)
             )
         }
         "unbound" | "owner_mismatch" | "binding_signature_invalid" => format!(
             "the enrolled signer identity of profile `{profile}` cannot be used ({reason}); \
-             run `stellar-agent profile bind-signer --profile {profile} --owner-secret-env <VAR>`"
+             run `stellar-agent profile bind-signer --profile {} --owner-secret-env <VAR>`",
+            shell_word(profile)
         ),
         _ => {
             format!("the enrolled signer identity of profile `{profile}` cannot be used ({reason})")
@@ -7837,5 +7850,87 @@ mod tests {
         );
         assert_eq!(err.code(), "validation.profile_not_found");
         assert_no_marker(&err, &seed_marker());
+    }
+
+    /// Every message that prints a command writes the profile name as one shell
+    /// argument.
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn printed_commands_quote_the_profile_name() {
+        use crate::profile::{ProfileNameSource, loader::ProfileLoadError};
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        let profile = || NAME_TO_QUOTE.to_owned();
+        let unsigned = crate::policy::v1::loader::load_signed_policy_text(
+            "version = 1\nscope = \"profile:default\"\nrules = []\n",
+            NAME_TO_QUOTE,
+            &[0; 32],
+            "",
+        )
+        .unwrap_err();
+        let mut messages = vec![
+            unsigned.to_string(),
+            ProfileLoadError::ProtectedRequiresExplicitProfile {
+                name: profile(),
+                named_by: ProfileNameSource::Env,
+            }
+            .to_string(),
+        ];
+        messages.extend(
+            [
+                ValidationError::ProfileHalted {
+                    profile: profile(),
+                    halted_at: "now".to_owned(),
+                    reason: None,
+                },
+                ValidationError::ProfileHaltUnreadable {
+                    profile: profile(),
+                    detail: "denied".to_owned(),
+                },
+                ValidationError::ProtectedRequiresExplicitProfile {
+                    name: profile(),
+                    named_by: ProfileNameSource::Env,
+                },
+                ValidationError::AuditChainKeyUnavailable { profile: profile() },
+                ValidationError::AuditTipAnchorMismatch {
+                    profile: profile(),
+                    reason: "sequence".to_owned(),
+                },
+                ValidationError::AuditTipAnchorMissing {
+                    profile: profile(),
+                    evidence: "an anchor".to_owned(),
+                },
+                ValidationError::AuditUnauthenticatedTailNotAcknowledged {
+                    profile: profile(),
+                    count: 1,
+                },
+                ValidationError::AuditLogBindingChanged { profile: profile() },
+                ValidationError::AuditBindingChangeNotAcknowledged {
+                    profile: profile(),
+                    missing: "--acknowledge-binding-change",
+                },
+            ]
+            .map(|error| error.to_string()),
+        );
+        messages.extend(["malformed", "absent"].map(|reason| {
+            AuthError::EnrolledSignerUnpinned {
+                profile: profile(),
+                reason,
+            }
+            .to_string()
+        }));
+        messages.extend(["missing", "unbound"].map(|reason| {
+            AuthError::EnrolledIdentityUnusable {
+                profile: profile(),
+                reason,
+                enrolled: None,
+                source_flag: None,
+            }
+            .to_string()
+        }));
+        for message in &messages {
+            assert_commands_quote_the_name(message);
+        }
     }
 }

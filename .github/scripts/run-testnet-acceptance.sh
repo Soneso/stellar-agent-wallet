@@ -153,9 +153,20 @@ BROWSER_SUITE_TARGETS=(
   "browser_origin_testnet_acceptance"
 )
 
+# Whether the first argument equals one of the others. A pipe into `grep -q`
+# can answer wrongly under pipefail: grep ends at the hit, and the writer then
+# dies of SIGPIPE.
+is_listed() {
+  local wanted="$1" entry
+  shift
+  for entry in "$@"; do
+    [ "$entry" = "$wanted" ] && return 0
+  done
+  return 1
+}
+
 is_browser_suite() {
-  local target="$1"
-  printf '%s\n' "${BROWSER_SUITE_TARGETS[@]}" | grep -qxF "$target"
+  is_listed "$1" "${BROWSER_SUITE_TARGETS[@]}"
 }
 
 # MCP suites that compile the shared tests/common module, whose child-driver
@@ -172,7 +183,7 @@ CHILD_DRIVER_SUITES=(
 
 needs_server_child() {
   local crate="$1" target="$2"
-  [ "$crate" = stellar-agent-mcp ] && printf '%s\n' "${CHILD_DRIVER_SUITES[@]}" | grep -qxF "$target"
+  [ "$crate" = stellar-agent-mcp ] && is_listed "$target" "${CHILD_DRIVER_SUITES[@]}"
 }
 
 # Browser suites whose HTTPS cases need a test certificate authority that
@@ -189,7 +200,7 @@ BROWSER_TRUST_HOST=approve.example.invalid
 BROWSER_TRUST_FOREIGN_HOST=foreign.example.invalid
 
 needs_browser_trust() {
-  printf '%s\n' "${TRUSTED_BROWSER_SUITES[@]}" | grep -qxF "$1"
+  is_listed "$1" "${TRUSTED_BROWSER_SUITES[@]}"
 }
 
 # Writes a certificate authority and a leaf it signs for both trust hosts:

@@ -138,7 +138,7 @@ Enrollment and installation enablement work in both builds.
 
 Implicit selection of a protected profile exits with `profile.protected_requires_explicit_profile`.
 The message names the selection source and the recovery command:
-`stellar-agent-mcp --profile <name>`.
+`stellar-agent-mcp --profile NAME`.
 The message leaves out the requested name, which may be a value typed into the
 wrong place; the CLI message for this refusal names the profile. The server's
 refusal of a named profile without a file leaves the name out too.

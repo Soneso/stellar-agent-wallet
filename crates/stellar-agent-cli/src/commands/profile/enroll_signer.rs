@@ -853,7 +853,8 @@ where
         identity_keyring_account: identity_ref.account,
         next_steps: if profile.protection_requirements().is_protected() {
             vec![format!(
-                "stellar-agent profile bind-signer --profile {profile_name} --owner-secret-env <VAR>"
+                "stellar-agent profile bind-signer --profile {} --owner-secret-env <VAR>",
+                shell_word(profile_name)
             )]
         } else {
             Vec::new()
@@ -971,7 +972,8 @@ where
         let remedy = if profile.protection_requirements().is_protected() {
             format!(
                 "a version 1 record needs `stellar-agent profile bind-signer --profile \
-                 {profile_name} --owner-secret-env <VAR>`"
+                 {} --owner-secret-env <VAR>`",
+                shell_word(profile_name)
             )
         } else {
             format!(
@@ -1852,6 +1854,57 @@ mod tests {
             "pin_signer must not be called when the account already pins a \
              G-strkey identity or the run refuses"
         );
+    }
+
+    /// The next step of an enrollment and the refusal of a repair write the
+    /// profile name as one shell argument.
+    #[tokio::test]
+    #[serial]
+    async fn printed_commands_quote_the_profile_name() {
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        keyring_mock::install().unwrap();
+        let (seed, address) = seed_material([0x67; 32]);
+        let mut profile = Profile::builder_testnet_named(
+            NAME_TO_QUOTE,
+            &format!("stellar-agent-signer-{NAME_TO_QUOTE}"),
+            &address,
+            "stellar-agent-nonce",
+            "default",
+        )
+        .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+        .build();
+        profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::False;
+        let run = async |mut args: EnrollSignerArgs| {
+            args.profile = Some(NAME_TO_QUOTE.to_owned());
+            let mut output = Vec::new();
+            run_with_dependencies(
+                &args,
+                |_| Ok(profile.clone()),
+                raw_ref_of(&profile),
+                pin_signer_must_not_be_called,
+                || Ok(()),
+                |_| Ok(seed.clone()),
+                write_keyring_string,
+                &mut output,
+            )
+            .await;
+            render::single_json_document(&output)
+        };
+        let enrolled = run(args("QUOTED_SEED", None, false)).await;
+        let next_step = enrolled["data"]["next_steps"][0].as_str();
+        assert_commands_quote_the_name(next_step.unwrap_or_else(|| panic!("{enrolled}")));
+        write_keyring_string(
+            &signer_identity_entry_ref(&profile.mcp_signer_default),
+            &format!(r#"{{"v":1,"public_key":"{address}","role":"agent"}}"#),
+        )
+        .unwrap();
+        let refused = run(repair_args()).await;
+        assert_eq!(refused["error"]["code"], "enroll_signer.identity_conflict");
+        assert_commands_quote_the_name(refused["error"]["message"].as_str().unwrap());
     }
 
     /// Builds the raw-signer-ref injection for a profile fixture: the raw

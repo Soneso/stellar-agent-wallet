@@ -3,6 +3,8 @@
 See [Mainnet configurations and scope](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions.
 
+`accounts create --generate` with `--output table` refuses before the profile loads
+with `accounts.create.generate_requires_json`.
 The four classic CLI writes reconcile the profile, check structural/build
 refusal, validate endpoint flags, then check disk halt and the loaded protections.
 Mainnet staged pay/claim refuses in both builds. Protected testnet staged pay and claim refuse
@@ -116,7 +118,7 @@ These recur with the same meaning across groups:
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--profile <NAME>` | Selects the per-environment TOML profile (binds CAIP-2 chain, RPC, keyring entry references, thresholds, policy engine). Holds no keys; an endpoint URL can still embed a credential. | resolves `--profile` → `STELLAR_AGENT_PROFILE` → `"default"` on every command that loads a profile (`fees stats` loads only with `--profile`; `accounts deploy-c` opens its writer only with that flag) |
+| `--profile <NAME>` | Selects the per-environment TOML profile (binds CAIP-2 chain, RPC, keyring entry references, thresholds, policy engine). Holds no keys; an endpoint URL can still embed a credential. | resolves `--profile` → `STELLAR_AGENT_PROFILE` → `"default"` on every command that loads a profile (`fees stats` loads one only when the flag or the variable names it; `accounts deploy-c` opens its writer only with the flag) |
 | `--network <NETWORK>` | Optional assertion; must match the profile chain | profile chain |
 | `--rpc-url <URL>` | Standard-testnet override; refused on protected profiles; credentials refused; gets the keyring credential only when it equals the profile's `rpc_url` | profile endpoint |
 | `--secondary-rpc-url <URL>` | Standard-testnet override; refused on protected profiles; credentials refused; sends no keyring credential | profile secondary |
@@ -301,7 +303,7 @@ Argument groups (parser-enforced): mode (exactly one) `--sponsor` xor `--fund-wi
 | Flag / arg | Meaning | Default |
 |---|---|---|
 | `<NEW_G_STRKEY>` (positional) | G-strkey of the account to create | none |
-| `--generate` | Mint a fresh ed25519 keypair in-process; only successful JSON output returns the S-strkey (`data.secret_key`, never in `table`, never logged) | `false` |
+| `--generate` | Mint a fresh ed25519 keypair in-process; only successful JSON output returns the S-strkey (`data.secret_key`, never logged); `--output table` refuses with `accounts.create.generate_requires_json` | `false` |
 | `--sponsor <G_STRKEY>` | Sponsor/source for `CreateAccount` | none |
 | `--starting-balance <AMOUNT>` | Starting balance with units, e.g. `"5 XLM"` (sponsored mode); at least two base reserves (1 XLM) | none |
 | `--secret-env <VAR>` | Env-var name holding sponsor S-strkey; refused on protected profiles | none |
@@ -682,12 +684,12 @@ Fee-statistics group. Subcommand: `stats`.
 
 ### `fees stats [flags]`
 
-Fetches RPC fee statistics for classic fee selection. Read-only; no mainnet gate. With `--profile`, the profile loads first and the shared endpoint rules apply: on standard testnet `--rpc-url` replaces the profile's endpoint, and protected profiles refuse it with `profile.non_overlayable_field`. The profile's primary credential goes only to a URL equal to its `rpc_url`. Without `--profile`, use `--rpc-url`, else the testnet endpoint, with no credential. That `--rpc-url` must be an HTTPS URL without credentials; an `http` URL refuses with `validation.config_invalid`. An HTTP 401 or 403 answer reports `network.rpc_credential_refused`.
+Fetches RPC fee statistics for classic fee selection. Read-only; no mainnet gate. When `--profile` or `STELLAR_AGENT_PROFILE` names a profile, it loads first and the shared endpoint rules apply: on standard testnet `--rpc-url` replaces the profile's endpoint, and protected profiles refuse it with `profile.non_overlayable_field`. The profile's primary credential goes only to a URL equal to its `rpc_url`. When neither names one, use `--rpc-url`, else the testnet endpoint, with no credential. That `--rpc-url` must be an HTTPS URL without credentials; an `http` URL refuses with `validation.config_invalid`. An HTTP 401 or 403 answer reports `network.rpc_credential_refused`.
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--profile <NAME>` | Profile whose RPC URL to use | none |
-| `--rpc-url <URL>` | Endpoint override. Replaces a standard-testnet profile's endpoint and is refused with a protected profile; without `--profile`, an HTTPS URL without credentials | profile endpoint, or testnet without `--profile` |
+| `--profile <NAME>` | Profile whose RPC URL to use | `STELLAR_AGENT_PROFILE`, else none |
+| `--rpc-url <URL>` | Endpoint override. Replaces a standard-testnet profile's endpoint and is refused with a protected profile; without a named profile, an HTTPS URL without credentials | profile endpoint, or testnet without a named profile |
 | `--output` | shared | `json` |
 
 Table output flushes after writing and sanitizes error messages; failed JSON or table writes and flushes exit `1` without panicking.
@@ -1736,8 +1738,8 @@ Shutdown prints one JSON envelope in operator-open mode.
 | `--port <PORT>` | TCP port to bind on `127.0.0.1`, and on `[::1]` too for a protected profile; `0` picks an OS-assigned port | `0` |
 | `--no-open` | Print the bootstrap URL instead of opening a browser, on standard testnet. A protected local inbox refuses it | `false` |
 | `--notify <on\|off>` | Best-effort OS toast notification when the queue grows | `on` |
-| `--bell` | Emit a terminal bell alongside each queue-growth notice | `false` |
-| `--include-expired` | Load the inbox with expired entries shown by default | `false` |
+| `--bell` | Ring the terminal bell with each `approvals pending: N` notice on stderr. No effect with `--remote` | `false` |
+| `--include-expired` | Show expired approvals on the page too. No effect with `--remote` | `false` |
 
 On start the server mints a single-use bootstrap token. A standard-testnet inbox prints `http://127.0.0.1:<port>/bootstrap/<token>`. A protected inbox binds both `127.0.0.1` and `[::1]` on the port and serves `http://localhost:<port>/bootstrap/<token>`. Default protected mode prints only a startup notice and the port. `--open-by-operator` prints the URL once on stderr. Opening it exchanges the token for a session cookie and an origin-scoped session proof that the page keeps in the tab, then shows the inbox. Mutating requests require the session cookie, an origin-scoped session proof, and a CSRF value. Another loopback service the browser visits can receive the cookie and read what it authorizes, but cannot approve or reject without the proof. The inbox session expires after 15 minutes without operator activity or 8 hours after bootstrap. Background polling does not extend it. Restart `approve serve` to establish a new session. The browser opens through a private redirect file that only the current user can read, so the launcher never receives the bootstrap URL. On standard testnet, `--no-open` skips the launch, and if the browser does not open, use the printed URL. Default protected mode refuses `--no-open` and a browser-launch failure with `approval.presence_browser_required`. Until its first use or until the server stops, the printed URL grants an inbox session to whoever opens it, so keep it out of shared logs. Must run as the same OS user as the wallet's MCP server process: the attestation binds that user's id.
 
@@ -2031,7 +2033,7 @@ Reconciles and clears the submission records the value verbs write. The shared s
 
 ### `tx status [<HASH>] [flags]`
 
-Asks the endpoint what became of `<HASH>`. For an ordinary testnet exposure it records a reported success on the wallet's record of it. This is the way out of `submission.tx_timeout`.
+Asks the endpoint what became of `<HASH>`. A `--business-id` whose operation exposes no transaction hash shows the state that the wallet stored, without a request. For an ordinary testnet exposure it records a reported success on the wallet's record of it. This is the way out of `submission.tx_timeout`.
 
 The classic envelopes the wallet builds on standard testnet carry no time bound. A standard-testnet submission whose policy produced window entries therefore keeps a hold without an accounting horizon, open after a reported success. `tx status` then answers `chain_status: SUCCESS` with `record.reservation_open: true`. Close the hold with `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge --acknowledge-unbounded`. A submission that reserved no spending answers `record.reservation_open: false`.
 

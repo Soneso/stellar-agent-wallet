@@ -131,7 +131,7 @@ approval attestations) see `./approvals-and-audit.md` and `./security.md`.
 - A mainnet profile or a protected testnet profile that `STELLAR_AGENT_PROFILE`
   or the name `default` selects exits with
   `profile.protected_requires_explicit_profile`. The message names the selection
-  source and `stellar-agent-mcp --profile <name>`, and leaves out the requested
+  source and `stellar-agent-mcp --profile NAME`, and leaves out the requested
   name, which may be a value typed into the wrong place.
 
 At startup, an invalid V1 owner signature prompts policy review and re-signing, while a policy body error, such as an unknown key, gets no signing hint.

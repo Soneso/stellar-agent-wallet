@@ -7,9 +7,10 @@
 // decision endpoints. It detects which page it is on by the presence of the
 // corresponding JSON data island.
 //
-// Inbox: reads #pending-data, renders one row per pending approval (each a link
+// Inbox: reads #pending-data, renders one row per listed approval (each a link
 // to /approval/<nonce>), then re-fetches /pending.json every 2 seconds to keep
-// the rows and the document-title badge current.
+// the rows and the document-title badge current. The page lists expired
+// approvals when the island says so, and the badge never counts them.
 //
 // Detail: reads #approval-data (nonce + CSRF value), wires the Approve / Reject
 // buttons to POST /approval/<nonce>/{approve,reject} with the
@@ -110,10 +111,12 @@
 
     function apply(data) {
       var pending = data.pending || [];
+      // An expired request waits for no decision, so a listed one is not counted.
+      var waiting = pending.filter(function (view) { return !view.expired; }).length;
       shared.renderInbox(container, pending);
-      updateBadge(pending.length);
+      updateBadge(waiting);
       if (status) {
-        status.textContent = shared.subtitleText(pending.length, data.expired_count || 0);
+        status.textContent = shared.subtitleText(waiting, data.expired_count || 0, includeExpired);
       }
     }
 

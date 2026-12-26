@@ -234,6 +234,7 @@ use stellar_agent_core::policy::v1::validate_unsigned_policy_document;
 #[cfg(test)]
 use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
 use stellar_agent_core::profile::loader::{self, ProfileSaveError};
+use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_core::profile::owner_key::OwnerKeyContext;
 use stellar_agent_core::profile::protections::{ProtectionRequirements, ProtectionSetting};
 use stellar_agent_core::profile::schema::{
@@ -1118,7 +1119,8 @@ async fn enroll_new_signer(
                 refusal,
                 &format!(
                     "The profile and its keys are ready. Enroll the signer with stellar-agent \
-                     profile enroll-signer --profile {profile_name} --secret-env <VAR>."
+                     profile enroll-signer --profile {} --secret-env <VAR>.",
+                    shell_word(profile_name)
                 ),
             )
         })
@@ -1279,9 +1281,9 @@ fn next_steps_for_requirements(
     let protected = requirements.is_protected();
     let mut steps = Vec::new();
     if protected && profile_name == "default" {
-        steps.push("Create a dedicated nondefault profile with the same network and protection settings. Replace <NAME> below with that profile's name. The default profile cannot be enabled.".into());
+        steps.push("Create a dedicated nondefault profile with the same network and protection settings. Replace NAME below with that profile's name. The default profile cannot be enabled.".into());
         // The dedicated profile has no signer yet, whatever this run enrolled.
-        steps.extend(next_steps("<NAME>", engine, protected, false));
+        steps.extend(next_steps("NAME", engine, protected, false));
     } else {
         steps.extend(next_steps(profile_name, engine, protected, signer_enrolled));
     }
@@ -1302,16 +1304,17 @@ fn next_steps(
     protected: bool,
     signer_enrolled: bool,
 ) -> Vec<String> {
+    let word = shell_word(profile_name);
     let mut steps = Vec::new();
     if !signer_enrolled {
         steps.push(format!(
-            "Run `stellar-agent profile enroll-signer --profile {profile_name} --secret-env \
+            "Run `stellar-agent profile enroll-signer --profile {word} --secret-env \
              <VAR>` to register the MCP signer seed."
         ));
     }
     if engine == PolicyEngineKind::V1 {
         steps.push(format!(
-            "Run `stellar-agent profile enroll-owner-key --profile {profile_name} --secret-env \
+            "Run `stellar-agent profile enroll-owner-key --profile {word} --secret-env \
              <VAR>` to enroll the policy-file owner key."
         ));
         steps.push(if protected {
@@ -1329,7 +1332,7 @@ fn next_steps(
         });
         if protected {
             steps.push(format!(
-                "Run `stellar-agent profile bind-signer --profile {profile_name} --owner-secret-env <VAR>` to bind the signer to its owner."
+                "Run `stellar-agent profile bind-signer --profile {word} --owner-secret-env <VAR>` to bind the signer to its owner."
             ));
             steps.push(
                 "Set `oracle_provider_url`, `[providers.oracle]`, and `[providers.primary]` in \
@@ -1339,16 +1342,16 @@ fn next_steps(
                  `profile.protected_oracle_required`."
                     .to_owned(),
             );
-            steps.push(format!("Enroll a real passkey with `stellar-agent approve credential enroll --profile {profile_name}` (add --origin-from <PATH> for a signed origin), add its public entry and a reviewed classic_max_fee_per_op_stroops cap (normally {PRESET_FEE_PER_OPERATION_STROOPS}) to the policy's protections table before signing."));
+            steps.push(format!("Enroll a real passkey with `stellar-agent approve credential enroll --profile {word}` (add --origin-from <PATH> for a signed origin), add its public entry and a reviewed classic_max_fee_per_op_stroops cap (normally {PRESET_FEE_PER_OPERATION_STROOPS}) to the policy's protections table before signing."));
         }
         steps.push(format!(
-            "Run `stellar-agent profile sign-policy --profile {profile_name} --secret-env \
+            "Run `stellar-agent profile sign-policy --profile {word} --secret-env \
              <VAR>` to sign `policies/{profile_name}.toml`."
         ));
         if protected {
-            steps.push(format!("Run `stellar-agent profile enable-protections --profile {profile_name}` (alias enable-mainnet), then sign-policy again to sign the installation binding."));
-            steps.push(format!("Load the signed policy normally to advance its pin, then run `stellar-agent profile enable-protections --profile {profile_name} --check`. Compare-only check cannot establish a pin."));
-            steps.push(format!("Use `stellar-agent approve serve --profile {profile_name} --open-by-operator` for local consent, or --remote --confirm-remote-exposure for the signed origin. Provisioning and consent grant no runtime write permission."));
+            steps.push(format!("Run `stellar-agent profile enable-protections --profile {word}` (alias enable-mainnet), then sign-policy again to sign the installation binding."));
+            steps.push(format!("Load the signed policy normally to advance its pin, then run `stellar-agent profile enable-protections --profile {word} --check`. Compare-only check cannot establish a pin."));
+            steps.push(format!("Use `stellar-agent approve serve --profile {word} --open-by-operator` for local consent, or --remote --confirm-remote-exposure for the signed origin. Provisioning and consent grant no runtime write permission."));
         }
     }
     steps
@@ -3221,10 +3224,10 @@ mod tests {
                 let steps = next_steps_for_requirements("default", engine, requirements, true);
                 let text = steps.join("\n");
                 assert!(text.contains("default profile cannot be enabled"));
-                assert!(text.contains("enroll-signer --profile <NAME>"));
+                assert!(text.contains("enroll-signer --profile NAME "));
                 assert!(!text.contains("--profile default"));
                 assert_eq!(
-                    text.contains("profile enable-protections --profile <NAME>"),
+                    text.contains("profile enable-protections --profile NAME`"),
                     engine == PolicyEngineKind::V1
                 );
                 assert!(!text.contains("profile.protected_writes_unavailable"));
@@ -4105,6 +4108,31 @@ mod tests {
                 appearing.rpc_url
             );
         }
+    }
+
+    /// The next steps and the remedy of a failed enrollment write the profile
+    /// name as one shell argument.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn printed_commands_quote_the_profile_name() {
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        let steps = next_steps(NAME_TO_QUOTE, PolicyEngineKind::V1, true, false);
+        assert_commands_quote_the_name(&steps.join("\n"));
+        let _wallet = TestWallet::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = mainnet(NAME_TO_QUOTE);
+        a.unlisted_budget = Some(YesNo::No);
+        let seams = Seams {
+            read_hidden: typed(&signer(4).0),
+            pin_signer: Some(Box::new(|| {
+                ProfileSaveError::Io(io::Error::other("disk full"))
+            })),
+            ..Seams::default()
+        };
+        let out = init_at_terminal(&a, dir.path(), seams).await;
+        assert_commands_quote_the_name(out.message());
     }
 
     /// On a protected profile the signer prompt follows the preset questions

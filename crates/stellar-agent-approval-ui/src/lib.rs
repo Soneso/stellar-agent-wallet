@@ -142,6 +142,9 @@ pub(crate) struct ServeState {
     /// The identity every served page renders, neutral unless the deployment
     /// configured one.
     pub(crate) identity: Arc<PageIdentity>,
+    /// Whether `GET /inbox` lists expired entries when its query holds no
+    /// choice.
+    pub(crate) include_expired: bool,
 }
 
 /// Configuration for [`start_serve`].
@@ -165,6 +168,9 @@ pub struct ServeConfig {
     /// supplies one: a deployment that configured nothing serves pages with a
     /// plain title, no name, and no mark.
     page_identity: PageIdentity,
+    /// Whether the inbox page lists expired entries when its query holds no
+    /// choice; `false` unless [`ServeConfig::with_include_expired`] sets it.
+    include_expired: bool,
 }
 
 impl ServeConfig {
@@ -182,6 +188,7 @@ impl ServeConfig {
             on_pending_count_changed,
             notify_enabled,
             page_identity: PageIdentity::neutral(),
+            include_expired: false,
         }
     }
 
@@ -189,6 +196,14 @@ impl ServeConfig {
     #[must_use = "builder setters return the updated configuration by value"]
     pub fn with_page_identity(mut self, page_identity: PageIdentity) -> Self {
         self.page_identity = page_identity;
+        self
+    }
+
+    /// Sets whether the inbox page lists expired entries when its query holds
+    /// neither `include_expired=1` nor `include_expired=0`.
+    #[must_use = "builder setters return the updated configuration by value"]
+    pub fn with_include_expired(mut self, include_expired: bool) -> Self {
+        self.include_expired = include_expired;
         self
     }
 }
@@ -412,6 +427,7 @@ pub async fn start_serve(config: ServeConfig) -> Result<ServeHandle, ServeStartE
         ctx,
         identity,
         presence,
+        include_expired: config.include_expired,
     };
 
     let router = build_router(state, local_addr);

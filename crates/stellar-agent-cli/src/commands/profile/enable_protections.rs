@@ -91,7 +91,7 @@ use stellar_agent_core::{
     },
     profile::{
         loader,
-        name::ProfileNameSource,
+        name::{ProfileNameSource, shell_word},
         schema::{
             KeyringEntryRef, PolicyEngineKind, Profile, default_policy_dir, default_profile_dir,
             protections_enablement_entry_ref,
@@ -768,11 +768,13 @@ fn next_steps(name: &str, profile: &Profile, body: &toml_edit::DocumentMut) -> V
     if !has_credentials {
         next.push(format!(
             "Enroll an approval credential with stellar-agent approve credential enroll \
-             --profile {name} and add its entry to [{table}].approval_credentials."
+             --profile {} and add its entry to [{table}].approval_credentials.",
+            shell_word(name)
         ));
     }
     next.push(format!(
-        "stellar-agent profile sign-policy --profile {name} --secret-env OWNER_SEED"
+        "stellar-agent profile sign-policy --profile {} --secret-env OWNER_SEED",
+        shell_word(name)
     ));
     if profile.chain_id.is_mainnet() && !stellar_agent_core::build_info::MAINNET_WRITE {
         next.push("Mainnet writes require a build with mainnet-write enabled.".into());
@@ -806,9 +808,11 @@ fn refuse_absent_pin(
             "the installation holds an enablement nonce but no policy pin, and no wallet \
              command establishes the pin of an enabled installation; remove the keyring entry \
              with service '{}' and account '{}' with the platform keyring tool, rerun \
-             `stellar-agent profile enable-protections --profile {name}` (alias enable-mainnet), and sign the rebound \
+             `stellar-agent profile enable-protections --profile {}` (alias enable-mainnet), and sign the rebound \
              policy; nothing was written",
-            nonce.service, nonce.account
+            nonce.service,
+            nonce.account,
+            shell_word(name)
         ),
     ))
 }
@@ -6957,4 +6961,38 @@ mod tests {
 
     include!("enable_protections_authoring_tests.rs");
     include!("enable_protections_usage_tests.rs");
+
+    /// The next steps and the refusal of an absent pin write the profile name
+    /// as one shell argument.
+    #[test]
+    #[serial]
+    fn printed_commands_quote_the_profile_name() {
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let fixture = Fixture::new();
+        let steps = next_steps(
+            NAME_TO_QUOTE,
+            &fixture.profile,
+            &toml_edit::DocumentMut::new(),
+        );
+        let commands: Vec<_> = steps
+            .iter()
+            .filter(|step| step.contains("--profile "))
+            .collect();
+        assert_eq!(commands.len(), 2, "{steps:?}");
+        for command in commands {
+            assert_commands_quote_the_name(command);
+        }
+        let (_, refusal) = refuse_absent_pin(
+            NAME_TO_QUOTE,
+            &fixture.profile,
+            &fixture.window,
+            &fixture.nonce_ref(),
+        )
+        .unwrap_err();
+        assert_commands_quote_the_name(&refusal);
+    }
 }

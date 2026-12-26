@@ -47,7 +47,7 @@ use crate::transport;
 use stellar_agent_core::observability;
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::name::{
-    PROFILE_ENV_VAR, ProfileNameSource, ResolvedProfileName, resolve_profile_name,
+    PROFILE_ENV_VAR, ProfileNameSource, ResolvedProfileName, resolve_profile_name, shell_word,
     validate_path_component_ascii_safe,
 };
 use stellar_agent_network::keyring::init_platform_keyring_store;
@@ -732,13 +732,13 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         Ok(loaded) => loaded,
         Err(loader::ProfileLoadError::ProtectedRequiresExplicitProfile { named_by, .. }) => {
             let err = loader::ProfileLoadError::ProtectedRequiresExplicitProfile {
-                name: "<name>".to_owned(),
+                name: "NAME".to_owned(),
                 named_by,
             };
             tracing::error!(
                 profile_source = resolved_profile.source.as_str(),
                 code = err.to_validation_error().code(),
-                "stellar-agent-mcp: {err}; run `stellar-agent-mcp --profile <name>`"
+                "stellar-agent-mcp: {err}; run `stellar-agent-mcp --profile NAME`"
             );
             std::process::exit(1);
         }
@@ -928,10 +928,12 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
 ///
 /// The V1 engine is what `stellar-agent profile init` writes by default, and
 /// bringing it up is a ceremony: the owner key must be enrolled, then the policy
-/// file signed, before the server will start. The owner-key step gets its
-/// command here. The loader refuses a policy file without a `[signature]` table
-/// with a message that names `stellar-agent profile sign-policy` with the profile.
-/// A policy file that fails any other check gets no hint.
+/// file signed, before the server will start. [`build_failure_next_step`] names
+/// the step for a missing keyring backend, an owner key that is absent or
+/// unusable, a policy file that cannot be read, and an owner signature that does
+/// not verify. The loader refuses a policy file without a `[signature]` table
+/// with a message that names `stellar-agent profile sign-policy` with the
+/// profile. A policy file that fails any other check gets no hint.
 /// Variants that carry their own refusal text, such as a policy-window store
 /// that fails its integrity check, are logged as they are.
 fn report_build_failure(err: &stellar_agent_core::policy::BuildRegistryError, profile_name: &str) {
@@ -950,8 +952,9 @@ fn report_build_failure(err: &stellar_agent_core::policy::BuildRegistryError, pr
     }
 }
 
-/// Returns the command that clears a server-construction failure, or `None`
-/// for a failure whose own message is the guidance.
+/// Returns the step that clears a server-construction failure, or `None` for a
+/// failure whose own message is the guidance. A command in it writes the profile
+/// name as one shell argument.
 ///
 /// A V1 policy file that is read but fails a body check, such as an unknown
 /// key, gets no hint: re-signing does not clear it, and the error names the key's
@@ -962,11 +965,12 @@ fn build_failure_next_step(
 ) -> Option<String> {
     use stellar_agent_core::policy::BuildRegistryError as E;
     use stellar_agent_core::policy::PolicyError;
+    let word = shell_word(profile_name);
     match err {
         E::OwnerKeyAbsent { .. } => Some(format!(
             "enrol the policy owner key with `stellar-agent profile enroll-owner-key \
-             --profile {profile_name}`, then sign the policy file with \
-             `stellar-agent profile sign-policy --profile {profile_name}`; to run \
+             --profile {word}`, then sign the policy file with \
+             `stellar-agent profile sign-policy --profile {word}`; to run \
              without rules, create a profile under another name with \
              `stellar-agent profile init --profile <new-name> --engine noop`"
         )),
@@ -981,25 +985,26 @@ fn build_failure_next_step(
                 .to_owned(),
         ),
         E::OwnerKeyOlderForm { profile } => Some(format!(
-            "re-enrol the owner public key with `stellar-agent profile enroll-owner-key --profile {profile} --force`"
+            "re-enrol the owner public key with `stellar-agent profile enroll-owner-key --profile {} --force`",
+            shell_word(profile)
         )),
         E::OwnerKeyDecodeFailed { .. } => Some(format!(
             "the stored owner key is not a usable ed25519 public key; re-enrol it with \
-             `stellar-agent profile enroll-owner-key --profile {profile_name} --force`"
+             `stellar-agent profile enroll-owner-key --profile {word} --force`"
         )),
         E::PolicyFileLoadFailed {
             source: PolicyError::PolicyFileLoadFailed { .. },
             ..
         } => Some(format!(
             "the V1 policy file could not be read; create it if it is missing, then sign it with \
-             `stellar-agent profile sign-policy --profile {profile_name}`"
+             `stellar-agent profile sign-policy --profile {word}`"
         )),
         E::PolicyFileLoadFailed {
             source: PolicyError::OwnerSignatureInvalid { .. },
             ..
         } => Some(format!(
             "review the V1 policy file and re-sign it with `stellar-agent profile \
-             sign-policy --profile {profile_name}`"
+             sign-policy --profile {word}`"
         )),
         _ => None,
     }
@@ -1084,6 +1089,36 @@ mod tests {
                  then sign it with `stellar-agent profile sign-policy --profile alice`"
             )
         );
+    }
+
+    /// Every hint that prints a command writes the profile name as one shell
+    /// argument.
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn printed_commands_quote_the_profile_name() {
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        let profile = || NAME_TO_QUOTE.to_owned();
+        let detail = || "detail".to_owned();
+        for err in [
+            BuildRegistryError::OwnerKeyAbsent {
+                profile: profile(),
+                detail: detail(),
+            },
+            BuildRegistryError::OwnerKeyOlderForm { profile: profile() },
+            BuildRegistryError::OwnerKeyDecodeFailed {
+                profile: profile(),
+                detail: detail(),
+            },
+            policy_load_failure(PolicyError::PolicyFileLoadFailed { detail: detail() }),
+            policy_load_failure(PolicyError::OwnerSignatureInvalid {
+                profile: profile(),
+                rules_with_signed_optional_keys: Vec::new(),
+            }),
+        ] {
+            assert_commands_quote_the_name(&build_failure_next_step(&err, NAME_TO_QUOTE).unwrap());
+        }
     }
 
     /// Parses a borrowed token list the way `std::env::args().skip(1)` yields

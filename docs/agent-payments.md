@@ -140,9 +140,10 @@ printf '%s' 'scheduled retention cleanup' | \
 `mpp state prune` requires `--profile <NAME>`; it has no environment or
 `default` fallback.
 Select exactly one reason source: `--reason-stdin` or `--reason-file <PATH>`.
-The reason must contain 1 to 4096 bytes. A reason file must be a regular file;
-the command refuses a symlink. An empty or oversize reason, or a reason file
-that is not a regular file, refuses with `mpp.state_unavailable`. For a file-based reason:
+The reason must contain 1 to 4096 bytes. A reason that is empty or holds only
+white space refuses with `validation.empty_input`, and a longer one with
+`mpp.input_too_large`. A reason file must be a regular file. A missing or
+unreadable file, or a symlink, refuses with `mpp.input_unreadable`. For a file-based reason:
 
 ```bash
 stellar-agent mpp state prune --profile default --reason-file reason.txt
@@ -225,7 +226,7 @@ Profile refusals include `network.mainnet_write_forbidden` and
 `profile.protected_writes_unavailable`. MPP errors include `mpp.challenge_invalid`,
 `mpp.challenge_ambiguous`, `mpp.challenge_mismatch`, `mpp.challenge_expired`,
 `mpp.unsupported_method`, `mpp.unsupported_intent`, `mpp.unsupported_mode`,
-`mpp.input_too_large`, `mpp.approval_required`, `mpp.approval_invalid`,
+`mpp.input_too_large`, `mpp.input_unreadable`, `mpp.approval_required`, `mpp.approval_invalid`,
 `mpp.network_forbidden`, `mpp.authorization_not_found`,
 `mpp.authorization_replayed`, `mpp.authorization_indeterminate`,
 `mpp.state_unavailable`, `mpp.simulation_failed`, `mpp.signing_failed`,
@@ -274,11 +275,10 @@ either one refuses a commit, check the status of the authorization first. Over
 MCP the nonce of that commit is spent. Prepare the same challenge again only for
 a live authorization that is not claimed. Reconcile every uncertain or withheld
 outcome without signing again.
-Call causes (a malformed
-identifier, an input file that is not a bounded regular file) mean the call
-was wrong: correct it and retry. A malformed identifier answers this way on
-every store state, including a profile with no MPP state, so the answer never
-reveals whether a profile has one.
+The call cause is a malformed
+identifier: the call was wrong, so correct it and retry. A malformed identifier
+answers this way on every store state, including a profile with no MPP state,
+so the answer never reveals whether a profile has one.
 
 `wallet.clock_error` means the host clock cannot be read. Every MPP command and
 tool reads it before it opens the store, and that refusal changes no MPP state.

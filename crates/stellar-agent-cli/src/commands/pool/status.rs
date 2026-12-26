@@ -9,7 +9,7 @@
 //!
 //! JSON object with `initialised`, `pool_size`, `free`, `in_flight`, and an
 //! optional `pending` checkpoint naming the transaction hash and resume command.
-//! A pending checkpoint whose receipt is ambiguous also names the
+//! A pending checkpoint whose receipt is ambiguous or failed also names the
 //! acknowledgement command that releases it.
 //!
 //! `--output table` prints one `name: value` line per field, with the fields of
@@ -20,10 +20,11 @@ use std::io::Write;
 use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::envelope::OutputFormat;
+use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
 use stellar_agent_core::profile::schema::PoolInitialization;
 
-use super::print_error;
+use super::{init::resume_command, print_error};
 use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::{escape_for_terminal, field_lines, print_success};
@@ -79,8 +80,9 @@ fn operator_clear_command(profile_name: &str, pending: &PoolInitialization) -> O
     )
     .then(|| {
         format!(
-            "stellar-agent tx receipt clear {} --acknowledge --profile {profile_name}",
-            submission.envelope_hash
+            "stellar-agent tx receipt clear {} --acknowledge --profile {}",
+            submission.envelope_hash,
+            shell_word(profile_name)
         )
     })
 }
@@ -130,7 +132,7 @@ pub(super) async fn run_to(args: &PoolStatusArgs, out: &mut (dyn Write + Send)) 
             "channel_count": pending.channels.len(),
             "tx_hash": pending.submission.as_ref().map(|submission| &submission.tx_hash),
             "seed_ready": pending.seed_ready,
-            "resume_with": format!("stellar-agent pool init --resume --profile {profile_name}")
+            "resume_with": resume_command(&profile_name)
         });
         if let Some(command) = operator_clear_command(&profile_name, pending)
             && let Some(object) = fields.as_object_mut()

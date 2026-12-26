@@ -234,7 +234,8 @@ stellar-agent --help
 If you hold no account yet, `accounts create` generates one and funds it in a
 single step. `--generate` mints a fresh ed25519 keypair in-process and returns
 both the G-strkey and the secret in the JSON envelope (the secret in
-`data.secret_key`, never in `--output table` and never logged).
+`data.secret_key`, never logged). `--generate` refuses `--output table`,
+because the table does not show the secret.
 `--fund-with-friendbot` funds it from Friendbot (standard testnet only):
 
 ```bash

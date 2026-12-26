@@ -1,8 +1,7 @@
 //! Testnet-only sponsored MPP charge CLI.
 
 use std::{
-    fs,
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -20,13 +19,14 @@ use stellar_agent_core::{
         AuditEntry, BindingCheck, NewToolInvocation, PolicyDecision, verify::read_bounded,
     },
     envelope::Envelope,
-    error::WalletError,
+    error::{ValidationError, WalletError},
     policy::v1::ValueClass,
     policy::{Decision, McpToolRegistration, PolicyEngine, ToolDescriptor, ToolValueKind},
     profile::{
         caip2::Caip2,
         schema::{Profile, default_approval_dir},
     },
+    regular_file::{FinalLink, read_regular_file},
 };
 use stellar_agent_mpp::{
     ApprovalDisposition, ChallengeInput, MppAuthorizationStore, MppError, MppErrorCode,
@@ -55,14 +55,15 @@ use crate::common::profile_access::{
 };
 use crate::common::resolve_profile_name;
 
-// The help of `--input-stdin` and `--receipt-stdin` names this limit.
+/// Upper bound on a challenge or receipt input. The help of `--input-stdin` and
+/// `--receipt-stdin` names this limit.
 const MAX_INPUT_BYTES: u64 = 128 * 1024;
-// The help of `--reason-stdin` names this limit.
+/// Upper bound on a prune reason. The help of `--reason-stdin` names this limit.
 const MAX_REASON_BYTES: u64 = 4 * 1024;
-// The help of `--reference-stdin` names this limit.
 /// Upper bound on the settlement reference input: a Stellar transaction hash
 /// is 64 hex characters, and the bound leaves room for the surrounding
-/// whitespace the command trims.
+/// whitespace the command trims. The help of `--reference-stdin` names this
+/// limit.
 const MAX_REFERENCE_BYTES: u64 = 128;
 
 /// MPP command group.
@@ -321,8 +322,8 @@ async fn authorize(args: MppAuthorizeArgs) -> i32 {
         Ok(now) => now,
         Err(error) => return render_wallet_error(&error),
     };
-    if init_platform_keyring_store().is_err() {
-        return render_error(&MppError::state_unavailable());
+    if let Err(error) = init_platform_keyring_store() {
+        return render_wallet_error(&error);
     }
     if let Some(approval_id) = args.approval_id.as_deref() {
         let state = match MppAuthorizationStore::open_for_read(
@@ -342,7 +343,8 @@ async fn authorize(args: MppAuthorizeArgs) -> i32 {
         };
         return commit_cli(&context, &profile_name, &profile, &state, &record).await;
     }
-    // First-use key material is created only after validation, successful simulation, and the prepare and commit rules.
+    // First-use key material is created only after validation, a successful
+    // simulation, and the prepare and commit rules.
     prepare_and_authorize_without_state(&context, &args, &profile_name, &profile, now_ms).await
 }
 
@@ -594,8 +596,8 @@ fn status(args: &MppStatusArgs) -> i32 {
         Ok(now) => now,
         Err(error) => return render_wallet_error(&error),
     };
-    if init_platform_keyring_store().is_err() {
-        return render_error(&MppError::state_unavailable());
+    if let Err(error) = init_platform_keyring_store() {
+        return render_wallet_error(&error);
     }
     let state = match MppAuthorizationStore::open_for_read(
         &profile_name,
@@ -629,8 +631,8 @@ fn record_receipt(args: &MppReceiptArgs) -> i32 {
         Ok(now) => now,
         Err(error) => return render_wallet_error(&error),
     };
-    if init_platform_keyring_store().is_err() {
-        return render_error(&MppError::state_unavailable());
+    if let Err(error) = init_platform_keyring_store() {
+        return render_wallet_error(&error);
     }
     let bytes = match read_selected_input(args.receipt_file.as_deref(), MAX_INPUT_BYTES) {
         Ok(bytes) => bytes,
@@ -697,8 +699,8 @@ async fn reconcile(args: MppReconcileArgs) -> i32 {
         Ok(now) => now,
         Err(error) => return render_wallet_error(&error),
     };
-    if init_platform_keyring_store().is_err() {
-        return render_error(&MppError::state_unavailable());
+    if let Err(error) = init_platform_keyring_store() {
+        return render_wallet_error(&error);
     }
     let reference = match read_selected_input(args.reference_file.as_deref(), MAX_REFERENCE_BYTES) {
         Ok(bytes) => match String::from_utf8(bytes) {
@@ -749,11 +751,16 @@ fn prune(args: &MppPruneArgs) -> i32 {
         Err(error) => return render_wallet_error(&error),
     };
     let reason = match read_selected_input(args.reason_file.as_deref(), MAX_REASON_BYTES) {
-        Ok(reason) if !reason.is_empty() => reason,
-        _ => return render_error(&MppError::state_unavailable()),
+        Ok(reason) => reason,
+        Err(error) => return render_error(&error),
     };
-    if init_platform_keyring_store().is_err() {
-        return render_error(&MppError::state_unavailable());
+    if reason.trim_ascii().is_empty() {
+        return render_wallet_error(&WalletError::Validation(ValidationError::EmptyInput {
+            field: "--reason-stdin or --reason-file",
+        }));
+    }
+    if let Err(error) = init_platform_keyring_store() {
+        return render_wallet_error(&error);
     }
     let state = match MppAuthorizationStore::open_for_read(
         &args.profile,
@@ -854,11 +861,10 @@ fn policy_descriptor(context: &NetworkContext, tool_name: &'static str) -> ToolD
 
 /// Why MPP could not obtain a usable profile.
 ///
-/// The profile step is the one place in this command where a failure is about
-/// the operator's configuration rather than about MPP state, so it carries its
-/// own cause instead of collapsing into `MppError::state_unavailable()`. "The profile file is a
-/// copy of another profile" and "MPP authorization state is unavailable" have
-/// nothing in common and are not recoverable by the same action.
+/// A failure of the profile step is about the operator's configuration and not
+/// about MPP state, so it keeps its own cause instead of
+/// `MppError::state_unavailable()`. A profile file that is a copy of another
+/// profile needs another remedy than an MPP store that cannot be used.
 enum MppProfileError {
     /// The profile could not be loaded, or names a different profile.
     Access(ProfileAccessError),
@@ -925,33 +931,17 @@ fn read_authorize_input(args: &MppAuthorizeArgs) -> Result<ChallengeInput, MppEr
 /// and its file flag, so an absent file means the stdin flag was given.
 fn read_selected_input(file: Option<&Path>, limit: u64) -> Result<Vec<u8>, MppError> {
     match file {
-        Some(path) => read_regular_file(path, limit),
-        None => read_input(io::stdin().lock(), limit),
+        Some(path) => bounded_input(read_regular_file(path, FinalLink::Refuse, limit)),
+        None => bounded_input(read_bounded(io::stdin().lock(), limit)),
     }
 }
 
-fn read_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>, MppError> {
-    let metadata = fs::symlink_metadata(path).map_err(|_| MppError::state_unavailable())?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > limit {
-        return Err(MppError::state_unavailable());
-    }
-    read_input(
-        fs::File::open(path).map_err(|_| MppError::state_unavailable())?,
-        limit,
-    )
-}
-
-/// Names the MPP refusals of [`read_bounded`]: a longer stream is
-/// `mpp.input_too_large`, and a read error is `mpp.state_unavailable`.
-fn read_input(reader: impl Read, limit: u64) -> Result<Vec<u8>, MppError> {
-    read_bounded(reader, limit)
-        .map_err(|_| MppError::state_unavailable())?
-        .ok_or_else(|| {
-            MppError::new(
-                MppErrorCode::InputTooLarge,
-                "MPP input exceeds the size limit",
-            )
-        })
+/// Names the MPP refusals of a bounded read: a longer input is
+/// `mpp.input_too_large`, and an input that cannot be read is
+/// `mpp.input_unreadable`.
+fn bounded_input<E>(read: Result<Option<Vec<u8>>, E>) -> Result<Vec<u8>, MppError> {
+    read.map_err(|_| MppError::input_unreadable())?
+        .ok_or_else(MppError::input_too_large)
 }
 
 fn print_success(value: impl Serialize) {
@@ -1014,7 +1004,8 @@ fn load_mpp_attestation_key(
     Ok(key)
 }
 
-/// Renders policy, audit, and clock refusals with their wallet code and diagnostic.
+/// Renders policy, audit, clock, key store and argument refusals with their
+/// wallet code and diagnostic.
 fn render_wallet_error(error: &WalletError) -> i32 {
     print_json(&crate::commands::submission_record::error_envelope(
         error,
@@ -1076,7 +1067,10 @@ pub(in crate::commands) mod tests {
         reason = "test fixtures use expect for concise setup"
     )]
 
-    use std::sync::{Arc, Mutex};
+    use std::{
+        fs,
+        sync::{Arc, Mutex},
+    };
 
     use clap::Parser;
     use stellar_agent_mpp::service::accounting_error;
@@ -1452,14 +1446,37 @@ pub(in crate::commands) mod tests {
         let directory = TempDir::new().expect("tempdir");
         let path = directory.path().join("input.json");
         fs::write(&path, b"{}").expect("write fixture");
-        assert_eq!(read_regular_file(&path, 2).expect("bounded read"), b"{}");
         assert_eq!(
-            read_regular_file(&path, 1).expect_err("oversize").code(),
-            "mpp.state_unavailable"
+            read_selected_input(Some(&path), 2).expect("bounded read"),
+            b"{}"
         );
         assert_eq!(
-            read_input(&b"{}"[..], 1).expect_err("long stream").code(),
+            read_selected_input(Some(&path), 1)
+                .expect_err("oversize")
+                .code(),
             "mpp.input_too_large"
+        );
+        assert_eq!(
+            bounded_input(read_bounded(&b"{}"[..], 1))
+                .expect_err("long stream")
+                .code(),
+            "mpp.input_too_large"
+        );
+    }
+
+    #[test]
+    fn a_stream_that_fails_is_an_unreadable_input() {
+        struct Failing;
+        impl io::Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("stream fault"))
+            }
+        }
+        assert_eq!(
+            bounded_input(read_bounded(Failing, 1))
+                .expect_err("failing stream")
+                .code(),
+            "mpp.input_unreadable"
         );
     }
 
@@ -1474,9 +1491,175 @@ pub(in crate::commands) mod tests {
         fs::write(&target, b"{}").expect("write fixture");
         symlink(&target, &link).expect("symlink");
         assert_eq!(
-            read_regular_file(&link, 2).expect_err("link").code(),
-            "mpp.state_unavailable"
+            read_selected_input(Some(&link), 2)
+                .expect_err("link")
+                .code(),
+            "mpp.input_unreadable"
         );
+    }
+
+    /// A home that holds the profile `name` alone, and an installed key store.
+    fn saved_profile(
+        name: &str,
+    ) -> (
+        stellar_agent_test_support::sandbox::StateSandbox,
+        stellar_agent_test_support::StellarAgentHomeGuard,
+    ) {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
+        let guard = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring");
+        let payer = g_strkey([0x6a; 32]);
+        let profile = stage_profile(name, &payer, home.path(), "http://127.0.0.1:1");
+        stellar_agent_core::profile::loader::save(name, &profile).expect("save profile");
+        (home, guard)
+    }
+
+    /// No key store is installed and the environment names none, while the
+    /// guards live.
+    fn no_key_store() -> (
+        stellar_agent_test_support::keyring_mock::DefaultStoreGuard,
+        crate::common::test_support::EnvGuard,
+    ) {
+        (
+            stellar_agent_test_support::keyring_mock::DefaultStoreGuard::cleared(),
+            crate::common::test_support::EnvGuard::cleared(
+                stellar_agent_headless_keyring::BACKEND_ENV_VAR.to_owned(),
+            ),
+        )
+    }
+
+    /// Runs `mpp` with `args` and returns the error of its one envelope.
+    async fn refusal(args: &[&str]) -> serde_json::Value {
+        let args = std::iter::once("mpp").chain(args.iter().copied());
+        RENDERED.with(|rows| rows.borrow_mut().clear());
+        let parsed = Harness::try_parse_from(args).expect("command parses");
+        assert_eq!(run(parsed.mpp).await, 1);
+        RENDERED.with(|rows| assert_eq!(rows.borrow().len(), 1));
+        last_rendered()["error"].clone()
+    }
+
+    const AUTHORIZATION: &str = "mpp_00000000000000000000000000000000";
+
+    /// `prune` and `reconcile` name the fault of their input file, and an empty
+    /// reason of `prune`, without a change to the wallet. `prune` reads its
+    /// reason before it opens a key store: none is available here.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_input_fault_names_the_input_and_changes_nothing() {
+        let (home, _guard) = saved_profile("input-fault");
+        let inputs = TempDir::new().expect("tempdir");
+        let path = |name: &str| inputs.path().join(name);
+        fs::write(path("target"), b"reason").expect("write fixture");
+        std::os::unix::fs::symlink(path("target"), path("link")).expect("symlink");
+        let longest = usize::try_from(MAX_REASON_BYTES.max(MAX_REFERENCE_BYTES)).expect("limit");
+        fs::write(path("long"), vec![b'a'; longest + 1]).expect("write fixture");
+        fs::write(path("empty"), b"").expect("write fixture");
+        fs::write(path("blank"), b" \t\r\n").expect("write fixture");
+        let before = crate::common::test_support::tree(home.path());
+
+        const UNREADABLE: (&str, &str) = (
+            "mpp.input_unreadable",
+            "MPP input is missing, a link, no regular file, or unreadable",
+        );
+        const TOO_LARGE: (&str, &str) = ("mpp.input_too_large", "MPP input exceeds the size limit");
+        const EMPTY: (&str, &str) = (
+            "validation.empty_input",
+            "`--reason-stdin or --reason-file` must not be empty",
+        );
+        for (name, prune, reconcile) in [
+            ("missing", UNREADABLE, Some(UNREADABLE)),
+            ("link", UNREADABLE, Some(UNREADABLE)),
+            ("long", TOO_LARGE, Some(TOO_LARGE)),
+            ("empty", EMPTY, None),
+            ("blank", EMPTY, None),
+        ] {
+            let file = path(name);
+            let file = file.to_str().expect("UTF-8 path");
+            let assert_error = |error: &serde_json::Value, (code, text): (&str, &str)| {
+                assert_eq!(error["code"], code, "{name}: {error}");
+                assert_eq!(error["message"], text, "{name}");
+            };
+            let pruned = {
+                let _none = no_key_store();
+                refusal(&[
+                    "state",
+                    "prune",
+                    "--profile",
+                    "input-fault",
+                    "--reason-file",
+                    file,
+                ])
+                .await
+            };
+            assert_error(&pruned, prune);
+            if let Some(expected) = reconcile {
+                let reconciled = refusal(&[
+                    "settlement",
+                    "reconcile",
+                    "--profile",
+                    "input-fault",
+                    "--authorization-id",
+                    AUTHORIZATION,
+                    "--reference-file",
+                    file,
+                ])
+                .await;
+                assert_error(&reconciled, expected);
+            }
+        }
+        assert_eq!(crate::common::test_support::tree(home.path()), before);
+    }
+
+    /// A key store that does not open is named by its own code in every
+    /// command.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_key_store_that_does_not_open_keeps_its_own_code() {
+        let (_home, _guard) = saved_profile("no-store");
+        let inputs = TempDir::new().expect("tempdir");
+        let reason = inputs.path().join("reason.txt");
+        fs::write(&reason, b"housekeeping").expect("write fixture");
+        let reason = reason.to_str().expect("UTF-8 path");
+        let _none = no_key_store();
+        let authorization = ["--authorization-id", AUTHORIZATION];
+        for command in [
+            &[
+                "charge",
+                "authorize",
+                "--approval-id",
+                "AAAAAAAAAAAAAAAAAAAAAA",
+            ][..],
+            &[&["authorization", "status"][..], &authorization].concat(),
+            &[
+                &[
+                    "receipt",
+                    "record",
+                    "--transport",
+                    "http",
+                    "--receipt-stdin",
+                ][..],
+                &authorization,
+            ]
+            .concat(),
+            &[
+                &["settlement", "reconcile", "--reference-stdin"][..],
+                &authorization,
+            ]
+            .concat(),
+            &["state", "prune", "--reason-file", reason],
+        ] {
+            let error = refusal(&[command, &["--profile", "no-store"]].concat()).await;
+            assert_eq!(
+                error["code"], "auth.keyring_platform_error",
+                "{command:?}: {error}"
+            );
+            let message = error["message"].as_str().expect("message");
+            assert!(
+                message.starts_with("keyring operation failed: "),
+                "{command:?}: {message}"
+            );
+        }
     }
 
     // ── Sponsored commit: withheld stages and the queued consent row ─────────

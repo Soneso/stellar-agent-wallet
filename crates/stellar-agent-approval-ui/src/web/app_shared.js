@@ -406,7 +406,9 @@ var stellarAgentApproval = (function () {
     }
   }
 
-  function subtitleText(count, expiredCount) {
+  // The line above the inbox rows: `count` requests wait for a decision, and
+  // `expiredCount` have expired, which the page lists when `expiredShown`.
+  function subtitleText(count, expiredCount, expiredShown) {
     var base =
       count === 0
         ? "No requests are waiting for your decision."
@@ -414,7 +416,7 @@ var stellarAgentApproval = (function () {
           ? "1 request is waiting for your decision."
           : count + " requests are waiting for your decision.";
     if (expiredCount > 0) {
-      return base + " " + expiredCount + " expired and not shown.";
+      return base + " " + expiredCount + (expiredShown ? " expired." : " expired and not shown.");
     }
     return base;
   }

@@ -85,6 +85,7 @@ use crate::policy::v1::criteria::{
 use crate::policy::v1::schema::validate_policy_keys;
 use crate::policy::v1::signature::{digest, verify};
 use crate::policy::{Decision, DenyReason, PolicyError};
+use crate::profile::name::shell_word;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Version range constants (downgrade-replay prevention)
@@ -530,7 +531,8 @@ pub fn load_signed_policy_text(
         .ok_or_else(|| PolicyError::PolicyFileParseFailed {
             detail: format!(
                 "policy file has no `[signature]` table; sign it with \
-                 `stellar-agent profile sign-policy --profile {profile_name}`"
+                 `stellar-agent profile sign-policy --profile {}`",
+                shell_word(profile_name)
             ),
         })?;
     let (owner_id, sig_hex) = extract_signature_fields(sig_item)?;

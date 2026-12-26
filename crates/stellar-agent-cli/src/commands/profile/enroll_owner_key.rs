@@ -53,6 +53,7 @@ use stellar_agent_core::error::WalletError;
 use stellar_agent_core::observability::RedactedStrkey;
 use stellar_agent_core::policy::state_lock::{WindowStoreLock, window_lock_path};
 use stellar_agent_core::profile::loader;
+use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_core::profile::schema::{
     KeyringEntryRef, Profile, default_policy_window_state_path_for,
 };
@@ -416,8 +417,11 @@ fn authorize_at(
                 "profile '{profile_name}' holds an enablement nonce at keyring service \
                  '{}' account '{}' but stores no policy pin at account '{}'; remove the nonce \
                  entry with the platform keyring tool, run `stellar-agent profile \
-                 enable-mainnet --profile {profile_name}`, and sign the rebound policy",
-                nonce_entry.service, nonce_entry.account, pin_entry.account
+                 enable-mainnet --profile {}`, and sign the rebound policy",
+                nonce_entry.service,
+                nonce_entry.account,
+                pin_entry.account,
+                shell_word(profile_name)
             )
         } else {
             format!(
@@ -2108,5 +2112,27 @@ mod tests {
         let rendered = crate::common::render::take_rendered_for_test();
         assert_eq!(rendered.len(), 1);
         assert_eq!(rendered[0]["error"]["code"], "profile.name_mismatch");
+    }
+
+    /// The refusal of an enablement nonce without a pin writes the profile name
+    /// as one shell argument.
+    #[test]
+    #[serial]
+    fn the_absent_pin_refusal_quotes_the_profile_name() {
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let refusal = authorize_at(
+            &profile_for(NAME_TO_QUOTE),
+            NAME_TO_QUOTE,
+            &[0; 32],
+            true,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert_commands_quote_the_name(&refusal.error.unwrap().message);
     }
 }

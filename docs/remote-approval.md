@@ -281,7 +281,9 @@ simply because you are standing at both machines). The certificate is
 persisted and reused across restarts, so this verification is a one-time step
 per wallet host, not a per-session one. A changed `rp_id` gets a new
 certificate with a new fingerprint at the next start, so verify again and
-enroll a passkey for the new name.
+enroll a passkey for the new name. A stored key that belongs to another
+certificate also gets a new pair at the next start. Verify its fingerprint
+again.
 
 Do this before enrolling a passkey: the enrollment page below runs entirely
 over this same TLS connection, so the certificate must already be trusted

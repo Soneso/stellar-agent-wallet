@@ -475,6 +475,7 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `approval.listener_busy` | The configured socket is occupied; use the running inbox. |
 | `approve.yes_refused_on_mainnet` | On mainnet, `--yes` refuses before store access in either build. |
 | `approve.operator_open_protected_required` | `approve` and `approve serve` take `--open-by-operator` only on a protected profile. On standard testnet, omit the flag. |
+| `accounts.create.generate_requires_json` | `accounts create --generate` with `--output table` refuses before any effect, because only JSON output holds the new secret key. Omit `--output table`. |
 | `accounts.create.generate_refused_on_protected` | Creation on a profile with mainnet protections requires a destination public key. Generated keys are for standard testnet. |
 | `approval.presence_invalid` | The passkey assertion fails verification; start a fresh consent. |
 | `approval.presence_changed` | The pending request or policy differs from the displayed consent; reload it. |
@@ -1213,8 +1214,10 @@ form-urlencoded body or a non-string field value.
 MPP codes are closed and redacted. Input/selection failures include
 `mpp.challenge_invalid`, `mpp.challenge_ambiguous`,
 `mpp.challenge_mismatch`, `mpp.challenge_expired`, `mpp.unsupported_method`,
-`mpp.unsupported_intent`, `mpp.unsupported_mode`, `mpp.network_forbidden`, and
-`mpp.input_too_large`. Approval/state/signing failures include
+`mpp.unsupported_intent`, `mpp.unsupported_mode`, `mpp.network_forbidden`,
+`mpp.input_too_large`, and `mpp.input_unreadable`. The last one means that an
+input file or stdin is missing, a link, no regular file, or unreadable: correct
+the path. Approval/state/signing failures include
 `mpp.approval_required`, `mpp.approval_invalid`,
 `mpp.authorization_not_found`, `mpp.authorization_replayed`,
 `mpp.authorization_indeterminate`, `mpp.state_unavailable`,
@@ -1244,10 +1247,10 @@ either one refuses a commit, check the status of the authorization first. Over
 MCP the nonce of that commit is spent. Prepare the same challenge again only for
 a live authorization that is not claimed. Reconcile every uncertain or withheld
 outcome without signing again.
-Its call causes (malformed
-identifier, an input file that is not a bounded regular file) mean the call was
-wrong. Correct it and retry. A malformed identifier answers this way on every
-store state, so it never reveals whether a profile has MPP state.
+Its call cause is a malformed
+identifier: the call was wrong. Correct it and retry. A malformed identifier
+answers this way on every store state, so it never reveals whether a profile has
+MPP state.
 
 `wallet.clock_error` from an MPP command or tool means the host clock cannot be
 read. The call refuses before it opens the store and changes no MPP state.

@@ -1902,8 +1902,12 @@ shared logs.
   headless standard-testnet hosts). A protected local server refuses it with
   `approval.presence_browser_required`; use `--open-by-operator` there.
 - `--notify on|off`: best-effort OS notification on new entries (count only,
-  never amounts or addresses); `--bell` adds a terminal bell.
-- `--include-expired`: grey-list expired entries in the inbox.
+  never amounts or addresses).
+- `--bell`: ring the terminal bell when more approvals wait than before. The
+  local server prints `approvals pending: N` on stderr at that moment, with or
+  without the bell. No effect with `--remote`.
+- `--include-expired`: show expired approvals on the page too. The page hides
+  them otherwise. No effect with `--remote`.
 
 Run `serve` as the same OS user as the agent's MCP server: approvals are
 bound to the user that parked them, and a different user's consent is

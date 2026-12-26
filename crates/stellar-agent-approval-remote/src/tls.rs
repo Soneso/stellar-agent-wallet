@@ -71,7 +71,7 @@ pub enum TlsProvisionError {
 
     /// A certificate or key file cannot be used. Nothing is generated in its place.
     ///
-    /// A generated pair that no longer forms a server configuration also reports this, as `key_path`.
+    /// A generated pair with an unusable key also reports this, as `key_path`.
     #[error("remote-approval TLS {field} {problem}")]
     FileUnavailable {
         /// The configuration field that names the file.
@@ -209,9 +209,12 @@ pub fn tls_file_paths(profile_name: &str) -> Result<(PathBuf, PathBuf), TlsProvi
 
 /// Loads the generated pair of `profile_name`, or generates a new one for `rp_id`.
 ///
-/// It generates a pair when either file is missing or the stored certificate does not name `rp_id`,
-/// because a browser refuses a certificate for another host.
+/// It generates a pair when either file is missing, when the stored certificate does not name `rp_id`,
+/// because a browser refuses a certificate for another host, and when the stored key belongs to another certificate,
+/// because no listener can serve such a pair.
 /// The new pair replaces the stored files and has a new fingerprint.
+///
+/// It returns a pair with a malformed key as it is. [`select_tls`] and the start of a listener refuse that pair.
 ///
 /// A generated certificate is valid until the year 4096, the default of `rcgen`, so no expiry forces a renewal.
 /// To replace the pair, for example after a key leak, delete both files and restart.
@@ -246,12 +249,14 @@ pub fn provision_or_load(
             ),
         };
         let leaf = served_leaf(&cert_pem).map_err(|_| invalid())?;
-        if names_host(&leaf, &name).map_err(|_| invalid())? {
-            return Ok(ProvisionedTls {
-                fingerprint_sha256_hex: hex_sha256(&leaf),
-                cert_pem,
-                key_pem,
-            });
+        let names_rp_id = names_host(&leaf, &name).map_err(|_| invalid())?;
+        let stored = ProvisionedTls {
+            fingerprint_sha256_hex: hex_sha256(&leaf),
+            cert_pem,
+            key_pem,
+        };
+        if names_rp_id && !matches!(rustls_config(&stored), Err(PairFault::Mismatch)) {
+            return Ok(stored);
         }
     }
 
@@ -379,38 +384,57 @@ pub async fn select_tls(
 /// A client that offers only `h2` fails the handshake.
 const LISTENER_ALPN: &[&[u8]] = &[b"http/1.1"];
 
-/// The server configuration of a listener.
-///
-/// It is built here because `RustlsConfig::from_pem` always offers `h2`.
-/// A `key_pem` without exactly one private key refuses.
+/// The server configuration of a listener. Every [`PairFault`] is reported as `InvalidPair` of `key_path`.
 pub(crate) fn server_config(
     tls: &ProvisionedTls,
 ) -> Result<axum_server::tls_rustls::RustlsConfig, TlsProvisionError> {
+    let config = rustls_config(tls)
+        .map_err(|_| file_problem(TlsFileField::KeyPath, TlsFileProblem::InvalidPair))?;
+    Ok(axum_server::tls_rustls::RustlsConfig::from_config(
+        std::sync::Arc::new(config),
+    ))
+}
+
+/// Why a PEM pair forms no `rustls` configuration.
+enum PairFault {
+    /// The key is well formed and belongs to another certificate.
+    Mismatch,
+    /// The chain or the key is malformed, or `rustls` cannot use it.
+    Unusable,
+}
+
+/// The `rustls` configuration of `tls` with [`LISTENER_ALPN`].
+///
+/// It is built here because `RustlsConfig::from_pem` always offers `h2`.
+/// A `key_pem` without exactly one private key refuses.
+fn rustls_config(tls: &ProvisionedTls) -> Result<rustls::ServerConfig, PairFault> {
     use rustls_pki_types::pem::PemObject as _;
-    let invalid = || file_problem(TlsFileField::KeyPath, TlsFileProblem::InvalidPair);
-    let chain = served_chain(&tls.cert_pem).map_err(|_| invalid())?;
+    let chain = served_chain(&tls.cert_pem).map_err(|_| PairFault::Unusable)?;
     let mut keys = rustls_pki_types::PrivateKeyDer::pem_slice_iter(&tls.key_pem)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| invalid())?;
+        .map_err(|_| PairFault::Unusable)?;
     let key = match keys.pop() {
         Some(key) if keys.is_empty() => key,
-        _ => return Err(invalid()),
+        _ => return Err(PairFault::Unusable),
     };
     let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .map_err(|_| invalid())?
+    .map_err(|_| PairFault::Unusable)?
     .with_no_client_auth()
     .with_single_cert(chain, key)
-    .map_err(|_| invalid())?;
+    .map_err(|error| match error {
+        rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch) => {
+            PairFault::Mismatch
+        }
+        _ => PairFault::Unusable,
+    })?;
     config.alpn_protocols = LISTENER_ALPN
         .iter()
         .map(|protocol| protocol.to_vec())
         .collect();
-    Ok(axum_server::tls_rustls::RustlsConfig::from_config(
-        std::sync::Arc::new(config),
-    ))
+    Ok(config)
 }
 
 /// The host and pin checks and [`server_config`] all parse PEM bytes with it, so the same bytes give the same leaf.
@@ -529,8 +553,7 @@ fn leaf_spki(der: &[u8]) -> Option<&[u8]> {
 /// Writes each file atomically. On Unix the key has mode `0600` and a folder created here `0700`.
 ///
 /// The certificate comes last, so a stop between the two writes leaves no certificate or the old one.
-/// The next start then creates a new pair. If the old certificate already names the host,
-/// that start refuses instead, because the new key does not match it.
+/// Two starts at the same time can leave files of different pairs. In each case the next start creates a new pair.
 fn persist_new_cert_and_key(
     cert_path: &Path,
     key_path: &Path,
@@ -677,11 +700,14 @@ mod tests {
     #[serial]
     fn reuses_existing_cert_and_key_across_calls() {
         with_isolated_home(|_home| {
+            let (cert_path, key_path) = tls_file_paths("test-profile-b").unwrap();
             let first = provision_or_load("test-profile-b", "wallet.internal").unwrap();
             let second = provision_or_load("test-profile-b", "wallet.internal").unwrap();
             assert_eq!(first.fingerprint_sha256_hex, second.fingerprint_sha256_hex);
             assert_eq!(first.cert_pem, second.cert_pem);
             assert_eq!(first.key_pem, second.key_pem);
+            assert_eq!(fs::read(&cert_path).unwrap(), first.cert_pem);
+            assert_eq!(fs::read(&key_path).unwrap(), first.key_pem);
         });
     }
 
@@ -708,6 +734,55 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt as _;
                 let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
                 assert_eq!(mode, PRIVATE_FILE_MODE, "key file mode, got {mode:o}");
+            }
+        });
+    }
+
+    /// A stored key of another certificate gets a new pair that a listener
+    /// serves, and the next start keeps that pair.
+    #[test]
+    #[serial]
+    fn a_key_of_another_certificate_replaces_the_pair() {
+        with_isolated_home(|_home| {
+            let old = provision_or_load("mixed", "wallet.internal").unwrap();
+            let other = provision_or_load("other", "wallet.internal").unwrap();
+            let (cert_path, key_path) = tls_file_paths("mixed").unwrap();
+            fs::write(&key_path, &other.key_pem).unwrap();
+
+            let new = provision_or_load("mixed", "wallet.internal").unwrap();
+            assert!(server_config(&new).is_ok(), "the new pair matches");
+            assert_ne!(new.fingerprint_sha256_hex, old.fingerprint_sha256_hex);
+            assert_ne!(new.key_pem, other.key_pem);
+            assert_eq!(fs::read(&cert_path).unwrap(), new.cert_pem);
+            assert_eq!(fs::read(&key_path).unwrap(), new.key_pem);
+
+            let kept = provision_or_load("mixed", "wallet.internal").unwrap();
+            assert_eq!(kept.fingerprint_sha256_hex, new.fingerprint_sha256_hex);
+        });
+    }
+
+    /// A stored key file with no key, a damaged key or two keys is no key of
+    /// another certificate: the listener refuses it, and the files stay.
+    #[test]
+    #[serial]
+    fn a_malformed_stored_key_refuses_and_stays() {
+        with_isolated_home(|_home| {
+            let stored = provision_or_load("damaged-key", "wallet.internal").unwrap();
+            let (cert_path, key_path) = tls_file_paths("damaged-key").unwrap();
+            for damaged in [
+                b"not a key".to_vec(),
+                b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n".to_vec(),
+                stored.key_pem.repeat(2),
+            ] {
+                fs::write(&key_path, &damaged).unwrap();
+                let loaded = provision_or_load("damaged-key", "wallet.internal").unwrap();
+                assert_eq!(
+                    server_config(&loaded).unwrap_err().to_string(),
+                    "remote-approval TLS key_path contains malformed PEM or does not match \
+                     cert_path"
+                );
+                assert_eq!(fs::read(&key_path).unwrap(), damaged);
+                assert_eq!(fs::read(&cert_path).unwrap(), stored.cert_pem);
             }
         });
     }

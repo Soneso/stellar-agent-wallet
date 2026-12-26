@@ -65,7 +65,7 @@ use figment::{
     providers::{Env, Format, Serialized, Toml},
 };
 
-use super::name::validate_path_component_ascii_safe;
+use super::name::{shell_word, validate_path_component_ascii_safe};
 use super::protections::{
     PROTECTED_SCHEMA_VERSION, ProtectionRequirements, ProtectionSetting, STANDARD_SCHEMA_VERSION,
 };
@@ -361,8 +361,9 @@ pub enum ProfileLoadError {
 
     /// A protected profile was selected without an explicit `--profile` flag.
     #[error(
-        "profile `{name}` carries mainnet protections and loads only with `--profile {name}`; {}",
-        named_by.selection_description()
+        "profile `{name}` carries mainnet protections and loads only with `--profile {word}`; {}",
+        named_by.selection_description(),
+        word = shell_word(name)
     )]
     ProtectedRequiresExplicitProfile {
         /// The selected profile name.

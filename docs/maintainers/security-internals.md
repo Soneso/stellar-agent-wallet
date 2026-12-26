@@ -2236,7 +2236,7 @@ Loading the profile reads no credential; building a client reads it only when th
 - A different URL gets no credential, including CLI overrides and agent-supplied URLs.
   An agent therefore cannot forward a provider key to another endpoint.
 - CLI `balances` always uses a standalone client without credentials.
-  CLI `fees stats` uses the primary provider credential only with `--profile`.
+  CLI `fees stats` uses the primary provider credential only when `--profile` or `STELLAR_AGENT_PROFILE` names a profile.
   Profile-based classic reads, classic CLI and MCP transactions, and x402 primary clients use the primary role's binding.
   MCP fee overrides must pass origin validation and still satisfy exact URL matching before receiving a credential.
   Cross-check witnesses use the oracle role's binding.

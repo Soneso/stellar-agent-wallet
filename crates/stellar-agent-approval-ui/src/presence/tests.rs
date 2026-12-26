@@ -1422,6 +1422,7 @@ async fn authenticated_local_revoke_discards_only_after_route_authorization() {
         ctx: h.decision(),
         identity: h.state.identity.clone(),
         presence: Some(h.state.clone()),
+        include_expired: false,
     };
     for omit in ["cookie", "csrf", "proof", ""] {
         let mut request = Request::builder()
@@ -1502,6 +1503,7 @@ async fn retained_testnet_detail_suppresses_the_consent_blob() {
         ctx: Arc::new(context),
         identity: h.state.identity.clone(),
         presence: None,
+        include_expired: false,
     };
     let before = std::fs::read(h.fixture.store_path()).unwrap();
     let request = Request::builder()
@@ -1542,6 +1544,7 @@ async fn protected_testnet_local_http_authentication_parity() {
         ctx: h.decision(),
         identity: h.state.identity.clone(),
         presence: Some(h.state.clone()),
+        include_expired: false,
     };
     for action in [
         "challenge",

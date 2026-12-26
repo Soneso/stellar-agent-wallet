@@ -70,7 +70,7 @@ pub(crate) fn capture(name: &str) -> Option<(String, String)> {
     capture_with_env(name, &[])
 }
 
-pub(super) const CHILD: &str = "CLI_TEST_CAPTURE_CHILD";
+pub(crate) const CHILD: &str = "CLI_TEST_CAPTURE_CHILD";
 
 /// The child test process that runs only `name`, with `env` overlaid.
 pub(crate) fn child_command(name: &str, env: &[(&str, &str)]) -> std::process::Command {
@@ -162,7 +162,7 @@ pub(crate) fn capture_with_env(name: &str, env: &[(&str, &str)]) -> Option<(Stri
 
 /// A child process that is killed and reaped when the guard drops, so a
 /// panic on any path leaves no child running.
-struct ChildGuard(std::process::Child);
+pub(crate) struct ChildGuard(pub(crate) std::process::Child);
 
 impl ChildGuard {
     /// Kills and reaps the child; a child that already exits is reaped only.

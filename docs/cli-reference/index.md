@@ -71,7 +71,7 @@ Smart-account writes require a secondary endpoint on the same network and on a h
 Read-only smart-account commands use the primary when no secondary is configured.
 A configured protected-profile secondary requires `providers.secondary`, a host distinct from the primary, and a `[providers.primary]` record; the fallback provides no independent provider.
 `balances` keeps its testnet endpoint default. Standalone `friendbot` derives its endpoint from its network selector.
-`fees stats --profile` applies the endpoint rules above. Without `--profile`, it reads `--rpc-url`, else the testnet endpoint, and sends no credential. That `--rpc-url` must be an HTTPS URL; another scheme refuses with `validation.config_invalid`.
+`fees stats` applies the endpoint rules above to the profile that `--profile` or `STELLAR_AGENT_PROFILE` names. When neither names one, it reads `--rpc-url`, else the testnet endpoint, and sends no credential. That `--rpc-url` must be an HTTPS URL; another scheme refuses with `validation.config_invalid`.
 
 ### Timeout
 

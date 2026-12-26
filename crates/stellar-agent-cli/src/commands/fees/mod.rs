@@ -17,9 +17,9 @@ pub(crate) struct FeesArgs {
 enum FeesSubcommand {
     /// Show recent transaction fees.
     ///
-    /// The endpoint is `--rpc-url`, else the one of `--profile`, else the public testnet
-    /// endpoint. A protected profile refuses `--rpc-url`. Use the answer to choose `--fee` for a
-    /// payment.
+    /// The endpoint is `--rpc-url`, else the one of the profile that `--profile` or
+    /// `STELLAR_AGENT_PROFILE` names, else the public testnet endpoint. A protected profile
+    /// refuses `--rpc-url`. Use the answer to choose `--fee` for a payment.
     Stats(stats::FeesStatsArgs),
 }
 
@@ -31,14 +31,13 @@ pub(crate) async fn run(args: &FeesArgs) -> i32 {
 }
 
 impl FeesArgs {
-    /// The profile name this invocation operates on, as the selected subcommand
-    /// resolves it.
+    /// The profile name that `--profile` supplies.
     ///
-    /// `None` means the subcommand supplied no name, so
-    /// [`resolve_profile_name`](crate::common::resolve_profile_name) falls through
-    /// to `STELLAR_AGENT_PROFILE` and then `"default"`, the same fall-through the
-    /// subcommand itself performs. The startup advisory consumes this so it scans
-    /// the audit log of the profile the command uses.
+    /// The startup advisory consumes this. `None` means that the option is
+    /// absent. [`resolve_profile_name`](crate::common::resolve_profile_name) then
+    /// falls through to `STELLAR_AGENT_PROFILE`, as the subcommand does, and
+    /// after it to `"default"`. The subcommand does not fall back to `"default"`:
+    /// without a name it loads no profile.
     pub(crate) fn profile_flag(&self) -> Option<&str> {
         match &self.command {
             FeesSubcommand::Stats(a) => a.profile.as_deref(),

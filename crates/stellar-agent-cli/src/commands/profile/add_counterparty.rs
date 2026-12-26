@@ -57,6 +57,7 @@ use stellar_agent_core::policy::v1::signature::digest;
 use stellar_agent_core::policy::v1::validate_unsigned_policy_document;
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::profile::loader;
+use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
 use stellar_agent_core::profile::schema::{
     KeyringEntryRef, Profile, default_policy_dir, default_policy_window_state_path_for,
@@ -994,7 +995,10 @@ fn finish(stderr: &mut dyn Write, data: &AddCounterpartyData) -> i32 {
 
 /// The command that signs a draft.
 fn next_step(profile: &str) -> String {
-    format!("stellar-agent profile sign-policy --profile {profile} --secret-env <VAR>")
+    format!(
+        "stellar-agent profile sign-policy --profile {} --secret-env <VAR>",
+        shell_word(profile)
+    )
 }
 
 /// The result of a recipient every target list already covers.
@@ -3315,5 +3319,13 @@ mod tests {
             .succeeded();
         assert!(!fixture.profile.audit_log_path.exists());
         assert!(!fixture.dir.path().join("audit").exists());
+    }
+
+    #[test]
+    fn the_signing_command_quotes_the_profile_name() {
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        assert_commands_quote_the_name(&next_step(NAME_TO_QUOTE));
     }
 }

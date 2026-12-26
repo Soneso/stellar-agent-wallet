@@ -33,6 +33,7 @@ use stellar_agent_core::approval::{
 use stellar_agent_core::envelope_decode::{EnvelopeDecodeError, decode_authoritative_args};
 use stellar_agent_core::error::{ApprovalFailure, WalletError};
 use stellar_agent_core::policy::v1::ValueClass;
+use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_core::profile::receipt::DestinationFields;
 use stellar_agent_core::protected::decision::ProtectedDecision;
 use stellar_agent_core::sac_payment::{
@@ -610,8 +611,9 @@ fn payment_store_refusal(
         return Err(rmcp::ErrorData::internal_error(
             format!(
                 "{STORE}: {error}; retained payment bindings occupy capacity until their \
-                 retention ends, and `stellar-agent approve gc --profile {profile}` frees \
-                 them afterward"
+                 retention ends, and `stellar-agent approve gc --profile {}` frees \
+                 them afterward",
+                shell_word(profile)
             ),
             None,
         ));
@@ -4167,6 +4169,20 @@ pub(crate) mod tests {
             other.message, "approval.store_error: invalid approval store entry: bad",
             "an unclassified error keeps its text"
         );
+    }
+
+    /// The capacity refusal writes the profile name as one shell argument.
+    #[test]
+    fn payment_capacity_refusal_quotes_the_profile_name() {
+        use stellar_agent_test_support::command_text::{
+            NAME_TO_QUOTE, assert_commands_quote_the_name,
+        };
+        let Err(refusal) =
+            payment_store_refusal(&ApprovalError::PendingStoreFull { max: 1 }, NAME_TO_QUOTE)
+        else {
+            panic!("a full store is an internal error");
+        };
+        assert_commands_quote_the_name(&refusal.message);
     }
 
     /// A standard payment approval without an operation record
