@@ -440,7 +440,7 @@ async fn pubnet_requirements_refused_before_signing_and_any_connection() {
 async fn mainnet_pattern_rpc_url_refused_before_signing_and_any_connection() {
     let counter = stellar_agent_test_support::ConnectionCounter::start().unwrap();
     let req = requirements_with("exact", X402_STELLAR_TESTNET, AMOUNT, true.into());
-    let rpc_url = format!("{}/pubnet", counter.https_uri());
+    let rpc_url = counter.https_uri().replace("127.0.0.1", "pubnet.localhost");
     let called = AtomicBool::new(false);
     let r = pay(&req, &rpc_url, TESTNET_PASSPHRASE, &called).await;
     assert_gate_never_ran(&called);

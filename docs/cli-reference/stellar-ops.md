@@ -706,6 +706,7 @@ Funds a testnet or futurenet account via the Stellar Friendbot HTTP endpoint.
 - Signing: No local signing or key access; Friendbot funds the account.
 - Network: `mainnet` is refused at dispatch with `network.friendbot_mainnet_forbidden` before any HTTP call.
 - Results: Funding success exits `0`; funding errors exit `1` with the error code in a JSON envelope for `--output json` or the [error line](index.md#output-format) for `--output table`. Unless `--friendbot-url-unchecked` is set, the URL must use HTTPS on `friendbot.stellar.org` or `friendbot-futurenet.stellar.org`, without embedded credentials.
+  The command follows no redirect: a redirecting endpoint returns `network.rpc_unreachable` with its HTTP status.
   A successful response must contain a 64-digit hexadecimal transaction hash; otherwise the command returns `network.rpc_unreachable`.
   It then polls the account through RPC, returning `network.friendbot_funding_not_confirmed` if the final poll finds no account; other errors propagate unchanged.
   `data.funding_confirmed_after_ms` measures this verification time, excluding the Friendbot request; it does not measure a balance increase or transaction finality.
@@ -1218,7 +1219,8 @@ stays uncleared after its profile is switched to standard. The verb then asks th
 enablement binds, first for its network identity and then about the
 transaction. An oracle that cannot be reached, or does not answer by the
 verb's deadline, refuses with `network.rpc_unreachable`, and the message names
-the cause. An oracle that answers with a network other than the exposure's
+the cause. An oracle that answers HTTP 401 or 403 refuses with
+`network.rpc_credential_refused`. An oracle that answers with a network other than the exposure's
 chain, or an unsupported protocol, refuses with `submission.not_clearable`. The verb also refuses an
 oracle's `SUCCESS`, and its `FAILED` for a held reservation, with
 `submission.not_clearable`. A reservation with
@@ -1251,7 +1253,7 @@ does, and decides:
 |---|---|
 | The reconciled outcome could not be recorded on its receipt | Refused with `submission.record_unavailable`, naming the receipt-store error. Run `stellar-agent tx status` again. |
 | The receipt disagrees with its reconciliation or with the verified accounting decision | Refused with `submission.record_unavailable`. Run `stellar-agent tx status` again. |
-| For an ordinary testnet exposure, a reconciliation read of the endpoint failed, a ledger-time read failed for a sent submission whose hold or receipt carries a time bound, and the reservation stood | Refused with `network.rpc_unreachable`. Nothing changes. |
+| For an ordinary testnet exposure, a reconciliation read of the endpoint failed, a ledger-time read failed for a sent submission whose hold or receipt carries a time bound, and the reservation stood | Refused with `network.rpc_unreachable`, or with `network.rpc_credential_refused` for an HTTP 401 or 403 answer. Nothing changes. |
 | An authenticated hold without a time bound, whatever its receipt records, without `--acknowledge-unbounded` | Refused with `submission.unbounded_exposure`. Pass both acknowledgement flags to clear and record the exposure. |
 | An authenticated hold without a time bound, with both acknowledgement flags | The receipt is cleared and the hold's entries marked cleared, whatever the endpoint or the oracle reported. Unlinked untimed window entries stop counting; bound signed-intent legs stay charged. A receipt that records an outcome keeps it until the clear, and an endpoint answer reconciliation did not record is the row's `evidence`. |
 | Authenticated accounting expiry, identified by its decision identifier. | Accounting expiry leaves the chain outcome unknown. Its audit event uses the authenticated decision identifier. The expiry commits the accounting disposition before the clear, and the clear row records the acknowledgement. |

@@ -644,6 +644,14 @@ impl ReceiptDestinations {
     }
 }
 
+/// Reads [`SubmissionReceipt::ledger`], where a 0 stands for a ledger the
+/// endpoint did not report.
+fn deserialize_ledger<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    Ok(Option::<u32>::deserialize(deserializer)?.filter(|ledger| *ledger > 0))
+}
+
 /// A persisted record of a transaction submission attempt.
 ///
 /// Keyed by `envelope_hash` inside [`ReceiptStore`]. All fields are public
@@ -732,10 +740,16 @@ pub struct SubmissionReceipt {
 
     /// Ledger sequence in which the transaction was included (if known).
     ///
-    /// `None` while `Pending`; `Some(ledger)` after terminal confirmation.
+    /// `None` while no inclusion is recorded, and when the endpoint confirmed
+    /// the transaction without naming its ledger. No ledger has the sequence 0,
+    /// so a stored 0 reads as `None`.
     /// For `Reorged` receipts this field is `None` (the ledger was rewound);
     /// use `prior_ledger` to access the pre-reorg confirmation ledger.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_ledger",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ledger: Option<u32>,
 
     /// Ledger sequence at which `try_begin` was called (the "recorded-at" ledger).

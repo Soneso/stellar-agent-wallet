@@ -5,9 +5,9 @@
 //! way a proxy or upstream node can. Its `data` carries a second
 //! credential-bearing URL with each slash JSON-escaped. Each error test drives
 //! one public entry point through the real RPC client. It asserts that the text
-//! field of the resulting error keeps only the host and port of both URLs, with
-//! the server's quotes escaped, or that the bound cut the text before the
-//! second URL.
+//! field of the resulting error, or of the outcome the recorder gets, keeps only
+//! the host and port of both URLs, with the server's quotes escaped, or that the
+//! bound cut the text before the second URL.
 //!
 //! The status tests instead serve a success-shaped `getTransaction` answer
 //! whose `status` holds the request URL, and assert that the resulting text
@@ -24,18 +24,15 @@
     reason = "integration test; panics and unwraps are acceptable"
 )]
 
-use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::json;
-use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
+use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_core::profile::receipt::ReceiptStore;
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::fetch_account;
 use stellar_agent_network::idempotent_submit::submit_transaction_idempotent;
-use stellar_agent_network::submission_record::{
-    SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
-};
+use stellar_agent_network::submission_record::SubmissionRecorder;
 use stellar_agent_network::submit::submit_transaction_and_wait;
 use stellar_agent_network::wasm_hash::{FetchContractWasmHashError, fetch_contract_wasm_hash};
 use stellar_agent_test_support::EchoIdResponder;
@@ -138,6 +135,14 @@ impl EchoingEndpoint {
                 "{leaked} survived the scrub: {field}"
             );
         }
+    }
+}
+
+/// The network error of a wallet error.
+fn network_error(err: &WalletError) -> &NetworkError {
+    match err {
+        WalletError::Network(network) => network,
+        other => panic!("expected a network error, got {other:?}"),
     }
 }
 
@@ -337,7 +342,7 @@ async fn get_transaction_status_scrubs_the_server_text_from_its_reason() {
         .await
         .expect_err("the endpoint answers with an error object");
 
-    let (_, reason) = unreachable_parts(&err);
+    let (_, reason) = unreachable_parts(network_error(&err));
     assert!(
         reason.starts_with("getTransaction failed: "),
         "the prefix stays: {reason}"
@@ -370,13 +375,13 @@ async fn wasm_hash_fetch_carries_the_scrubbed_network_error() {
     endpoint.assert_scrubbed(&display);
 }
 
-use super::mount_probe_and_signers;
+use super::{OutcomeLog, mount_probe_and_signers};
 
-/// A send the endpoint answers with an error object, without a recorder,
-/// reports a malformed transaction whose detail keeps the client's wording and
-/// only host and port of the echoed URLs.
+/// A send the endpoint answers with an error object leaves the outcome unknown.
+/// The caller gets the hash, with or without a recorder. The recorder gets the
+/// client's wording with only host and port of the echoed URLs.
 #[tokio::test]
-async fn send_failure_reports_a_scrubbed_malformed_transaction() {
+async fn send_failure_records_a_scrubbed_reason() {
     let endpoint = EchoingEndpoint::start().await;
     let envelope = SignedTestEnvelope::for_source_with_sequence(SOURCE_SEED, 41);
     mount_probe_and_signers(&endpoint.server, &envelope).await;
@@ -385,45 +390,34 @@ async fn send_failure_reports_a_scrubbed_malformed_transaction() {
         .and(query_param("token", "CLIENTSECRET"))
         .and(body_partial_json(json!({"method": "sendTransaction"})))
         .respond_with(endpoint.error_response())
+        .expect(2)
         .mount(&endpoint.server)
         .await;
 
-    let err = submit_transaction_and_wait(
-        &endpoint.client(),
-        envelope.envelope_xdr(),
-        Duration::from_secs(30),
-        TESTNET_PASSPHRASE,
-        None,
-        None,
-    )
-    .await
-    .expect_err("the endpoint answers the send with an error object");
-
-    let sends = endpoint
-        .server
-        .received_requests()
+    let log = OutcomeLog::default();
+    for recorder in [None, Some(&log as &dyn SubmissionRecorder)] {
+        let err = submit_transaction_and_wait(
+            &endpoint.client(),
+            envelope.envelope_xdr(),
+            Duration::from_secs(30),
+            TESTNET_PASSPHRASE,
+            None,
+            recorder,
+        )
         .await
-        .expect("request recording is on")
-        .into_iter()
-        .filter(|request| {
-            serde_json::from_slice::<serde_json::Value>(&request.body)
-                .is_ok_and(|body| body["method"] == "sendTransaction")
-        })
-        .count();
-    assert_eq!(sends, 1, "the send must reach the endpoint once");
-    assert_eq!(err.code(), "submission.tx_malformed");
-    super::assert_sent(&err, envelope.envelope_xdr());
-    let WalletError::Submission(SubmissionError::TxMalformed { detail }) = err.inner() else {
-        panic!("expected TxMalformed, got {err:?}");
-    };
+        .expect_err("the endpoint answers the send with an error object");
+        super::assert_outcome_unknown(&err, &envelope);
+    }
+
+    let reason = log.lost_answer();
     assert!(
-        detail.starts_with("\"No status yet: "),
-        "the detail quotes the client's wording without a prefix: {detail}"
+        reason.contains("answer is unknown: \"transaction submission failed: No status yet: "),
+        "the reason quotes the client's wording: {reason}"
     );
-    endpoint.assert_scrubbed(detail);
+    endpoint.assert_scrubbed_and_cut_before_the_data(&reason, true);
     assert!(
-        !detail.contains("http://"),
-        "no scheme survives in the detail: {detail}"
+        !reason.contains("http://"),
+        "no scheme survives in the reason: {reason}"
     );
 }
 
@@ -457,85 +451,37 @@ async fn mount_send_pending_and_proxied_status(
         .await;
 }
 
-/// A recorder that accepts every send and keeps every outcome it receives.
-#[derive(Default)]
-struct OutcomeLog {
-    outcomes: Mutex<Vec<SubmissionOutcome>>,
-}
-
-#[async_trait::async_trait]
-impl SubmissionRecorder for OutcomeLog {
-    async fn pre_send(&self, _intent: &SubmissionIntent) -> Result<(), WalletError> {
-        Ok(())
-    }
-
-    async fn outcome(&self, _intent: &SubmissionIntent, outcome: &SubmissionOutcome) {
-        self.outcomes.lock().unwrap().push(outcome.clone());
-    }
-}
-
-/// A confirmation poll that reports a status the wallet does not know, which
-/// holds a credential-bearing URL, reports it with only host and port. Without
-/// a recorder the status enters the error; with one it enters the diagnostic
-/// the recorder receives.
+/// A confirmation poll that reports a status the wallet does not know leaves
+/// the outcome unknown, with or without a recorder. The status holds a
+/// credential-bearing URL, of which the recorder gets only host and port.
 #[tokio::test]
 async fn unexpected_transaction_status_enters_the_reason_scrubbed() {
     let endpoint = EchoingEndpoint::start().await;
     let envelope = SignedTestEnvelope::for_source_with_sequence(SOURCE_SEED, 42);
     mount_probe_and_signers(&endpoint.server, &envelope).await;
     mount_send_pending_and_proxied_status(&endpoint, &envelope).await;
-    let client = endpoint.client();
-
-    let err = submit_transaction_and_wait(
-        &client,
-        envelope.envelope_xdr(),
-        Duration::from_secs(30),
-        TESTNET_PASSPHRASE,
-        None,
-        None,
-    )
-    .await
-    .expect_err("the endpoint reports an unknown status");
-
-    super::assert_sent(&err, envelope.envelope_xdr());
-    let WalletError::Network(network) = err.inner() else {
-        panic!("expected a network error, got {err:?}");
-    };
-    let (_, reason) = unreachable_parts(network);
-    assert_eq!(
-        reason,
-        format!(
-            "unexpected getTransaction status: \"PROXIED {}\"",
-            endpoint.authority()
-        )
-    );
 
     let log = OutcomeLog::default();
-    let err = submit_transaction_and_wait(
-        &client,
-        envelope.envelope_xdr(),
-        Duration::from_secs(30),
-        TESTNET_PASSPHRASE,
-        None,
-        Some(&log),
-    )
-    .await
-    .expect_err("the endpoint reports an unknown status");
+    for recorder in [None, Some(&log as &dyn SubmissionRecorder)] {
+        let err = submit_transaction_and_wait(
+            &endpoint.client(),
+            envelope.envelope_xdr(),
+            Duration::from_secs(30),
+            TESTNET_PASSPHRASE,
+            None,
+            recorder,
+        )
+        .await
+        .expect_err("the endpoint reports an unknown status");
+        super::assert_outcome_unknown(&err, &envelope);
+    }
 
-    super::assert_sent(&err, envelope.envelope_xdr());
     assert_eq!(
-        err.code(),
-        "submission.tx_timeout",
-        "with a recorder the outcome is unknown: {err:?}"
-    );
-    assert_eq!(
-        *log.outcomes.lock().unwrap(),
-        vec![SubmissionOutcome::TransportAfterSend {
-            error: format!(
-                "the endpoint reported an unexpected transaction status: \"PROXIED {}\"",
-                endpoint.authority()
-            ),
-        }],
+        log.lost_answer(),
+        format!(
+            "the endpoint reported an unexpected transaction status: \"PROXIED {}\"",
+            endpoint.authority()
+        ),
         "the recorder receives the status with only host and port"
     );
 }

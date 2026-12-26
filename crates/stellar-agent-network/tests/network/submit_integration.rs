@@ -21,10 +21,12 @@ use serde_json::json;
 use stellar_agent_core::error::{LedgerError, NetworkError, SubmissionError, WalletError};
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::submit::{
-    SubmissionSignerKind, redact_tx_hash, submit_transaction_and_wait,
+    SubmissionSignerKind, confirmation_trace, redact_tx_hash, submit_transaction_and_wait,
 };
-use stellar_agent_test_support::EchoIdResponder;
 use stellar_agent_test_support::signed_envelope::{SignedTestEnvelope, get_network_result};
+use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until, wake_at};
+use stellar_agent_test_support::{EchoIdResponder, rpc_request_count};
+use tokio::time::Instant;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -203,7 +205,7 @@ async fn not_found_then_success_confirms_on_subsequent_poll() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// getTransaction→FAILED with a TxFailed([Payment(Underfunded)]) result XDR
-/// returns WalletError::Ledger(InsufficientBalance) with the correct code.
+/// returns `LedgerError::PaymentUnderfunded` with the asset and its code.
 #[tokio::test]
 async fn get_failed_with_underfunded_xdr_returns_insufficient_balance() {
     use stellar_xdr::{
@@ -274,9 +276,10 @@ async fn get_failed_with_underfunded_xdr_returns_insufficient_balance() {
     assert!(
         matches!(
             err.inner(),
-            WalletError::Ledger(LedgerError::InsufficientBalance { .. })
+            WalletError::Ledger(LedgerError::PaymentUnderfunded { asset: Some(asset) })
+                if asset == "XLM"
         ),
-        "FAILED+Underfunded must yield InsufficientBalance; got: {err:?}"
+        "FAILED+Underfunded must name the asset of the payment; got: {err:?}"
     );
     assert_eq!(
         err.code(),
@@ -797,15 +800,16 @@ async fn get_failed_with_tx_success_result_maps_to_defensive_op_failed() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (d) Unexpected getTransaction status → RpcUnreachable
+// (d) Answers that leave the outcome unknown
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// An unknown status string from getTransaction returns RpcUnreachable.
+/// An unknown status string from getTransaction ends the poll with an unknown
+/// outcome under the transaction's hash.
 ///
 /// The status field is server-controlled; an unknown value is not a transient
 /// error but a protocol anomaly that cannot be retried.
 #[tokio::test]
-async fn unexpected_get_transaction_status_returns_rpc_unreachable() {
+async fn unexpected_get_transaction_status_leaves_the_outcome_unknown() {
     let envelope = build_envelope(1011);
     let signed_xdr = envelope.envelope_xdr();
 
@@ -854,20 +858,136 @@ async fn unexpected_get_transaction_status_returns_rpc_unreachable() {
         "unexpected getTransaction status must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
-    super::assert_sent(&err, signed_xdr);
+    super::assert_outcome_unknown(&err, &envelope);
+}
+
+/// A send that the endpoint refuses with HTTP 401 or 403 keeps the hash of the
+/// transaction, whose outcome stays unknown.
+#[tokio::test]
+async fn a_send_with_a_refused_credential_keeps_the_hash() {
+    for status in [401, 403] {
+        let envelope = build_envelope(1012);
+        let server = MockServer::start().await;
+        mount_probe_and_signers(&server, &envelope).await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_partial_json(json!({"method": "sendTransaction"})))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = submit_transaction_and_wait(
+            &StellarRpcClient::new(&server.uri()).unwrap(),
+            envelope.envelope_xdr(),
+            Duration::from_secs(30),
+            TESTNET_PASSPHRASE,
+            None,
+            None,
+        )
+        .await
+        .expect_err("the endpoint refuses the send");
+        super::assert_outcome_unknown(&err, &envelope);
+    }
+}
+
+/// A send answered with `ERROR` and a success result contradicts itself, so
+/// the outcome is unknown and the error keeps the hash.
+#[tokio::test]
+async fn a_send_error_with_a_success_result_leaves_the_outcome_unknown() {
+    use stellar_xdr::{
+        Limits, TransactionResult, TransactionResultExt, TransactionResultResult, WriteXdr as _,
+    };
+
+    let envelope = build_envelope(1014);
+    let server = MockServer::start().await;
+    mount_probe_and_signers(&server, &envelope).await;
+    let mut answer = send_pending_response(&envelope);
+    answer["status"] = json!("ERROR");
+    answer["errorResultXdr"] = json!(
+        TransactionResult {
+            fee_charged: 100,
+            result: TransactionResultResult::TxSuccess(vec![].try_into().unwrap()),
+            ext: TransactionResultExt::V0,
+        }
+        .to_xdr_base64(Limits::none())
+        .unwrap()
+    );
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({"method": "sendTransaction"})))
+        .respond_with(EchoIdResponder::new(answer))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let recorder = super::OutcomeLog::default();
+    let err = submit_transaction_and_wait(
+        &StellarRpcClient::new(&server.uri()).unwrap(),
+        envelope.envelope_xdr(),
+        Duration::from_secs(30),
+        TESTNET_PASSPHRASE,
+        None,
+        Some(&recorder),
+    )
+    .await
+    .expect_err("the answer settles nothing");
+    super::assert_outcome_unknown(&err, &envelope);
     assert!(
-        matches!(
-            err.inner(),
-            WalletError::Network(NetworkError::RpcUnreachable { .. })
+        recorder
+            .lost_answer()
+            .contains("ERROR with the result TxSuccess")
+    );
+}
+
+/// A poll that the endpoint refuses with HTTP 401 goes on to its deadline,
+/// because the transaction is out.
+#[tokio::test(start_paused = true)]
+async fn a_poll_with_a_refused_credential_goes_on_to_the_deadline() {
+    let _hold = ClockHold::new();
+    let envelope = build_envelope(1013);
+    let server = MockServer::start().await;
+    mount_probe_and_signers(&server, &envelope).await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({"method": "sendTransaction"})))
+        .respond_with(EchoIdResponder::new(send_pending_response(&envelope)))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({"method": "getTransaction"})))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let client = StellarRpcClient::new(&server.uri()).unwrap();
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(3);
+    confirmation_trace::reset();
+    let err = drive_call(
+        submit_transaction_and_wait(
+            &client,
+            envelope.envelope_xdr(),
+            deadline - start,
+            TESTNET_PASSPHRASE,
+            None,
+            None,
         ),
-        "unexpected status must map to RpcUnreachable; got: {err:?}"
-    );
-    // The error reason must name the bad status for operability.
-    let reason = format!("{err:?}");
-    assert!(
-        reason.contains("UNKNOWN_FUTURE_STATUS"),
-        "error must reference the unexpected status string; got: {reason}"
-    );
+        |probe| async move {
+            // The first pause lasts one poll interval of two seconds, the second
+            // one ends at the deadline.
+            for (pauses, until) in [(1, start + Duration::from_secs(2)), (2, deadline)] {
+                wait_until("the pause after a poll", || {
+                    confirmation_trace::snapshot().sleeps.len() == pauses
+                })
+                .await;
+                wake_at(&probe, until, "the end of the pause", || {}).await;
+            }
+        },
+    )
+    .await
+    .expect_err("the poll never gets an answer");
+    assert_eq!(Instant::now(), deadline);
+    super::assert_outcome_unknown(&err, &envelope);
+    assert_eq!(rpc_request_count(&server, "getTransaction").await, 2);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -619,13 +619,15 @@ The SEP-43 transaction and auth-entry tools send the primary credential on their
 
 A missing entry reports `auth.keyring_not_found`.
 A stored value that is empty, longer than 1024 bytes, or holds a control character reports `network.rpc_credential_refused`.
-An HTTP 401 or 403 on the endpoint identity check, account read, signer-set read, or fee-stats read reports the same code without retrying.
+So does a value of `.` or `..` for a path placement, because a URL path drops it.
+An HTTP 401 or 403 on a read or a simulation reports the same code without retrying.
+The send reports `submission.tx_timeout` instead, which names the transaction hash, and the confirmation poll asks again until the submit timeout.
 The readiness check instead reports `network.endpoint_not_ready` for HTTP 401 or 403, also without retrying.
 The network layer reports a JSON-RPC error object from the primary endpoint as `network.rpc_unreachable` on a read before a submission is recorded.
 A command or tool that wraps such a read reports its own code instead, for example `trustline.source_account_fetch_failed` for the source account read of CLI `trustline`.
 On the endpoint identity check the network layer reports `network.endpoint_identity_unavailable`, and from the oracle `network.witness_unavailable`.
 The readiness check before a classic write also reports `network.endpoint_not_ready` when the endpoint is unhealthy or its latest ledger closed more than 60 seconds from the host clock.
-The network layer reports a recorded send whose outcome it cannot determine as `submission.tx_timeout`.
+The network layer reports a send whose outcome it cannot determine as `submission.tx_timeout`.
 The confirmation poll retries a JSON-RPC error until the submit timeout, which reports the same code.
 The network layer reports a server hash that differs from the local one as `submission.hash_mismatch`.
 The client removes the stored value and the form it sends from every error text it returns, before it shortens URLs to host and port.

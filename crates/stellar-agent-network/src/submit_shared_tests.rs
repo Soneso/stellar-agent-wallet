@@ -1596,6 +1596,9 @@ async fn bound_recorder_forwards_genuine_checked_consumption() {
     ));
 }
 
+/// Mounts the primary's answers to the send and the poll. An `ERROR` send
+/// carries `txBadAuth`, which shows the sequence number as free; a `FAILED` poll
+/// carries `txBadSeq`.
 async fn answers<C: CheckedChain>(case: &ClassicCase<C>, send: &str, poll: &str) {
     answers_observing(case, send, poll, None).await;
 }
@@ -1625,7 +1628,7 @@ async fn answers_observing<C: CheckedChain>(
     for (rpc, result) in [
         (
             "sendTransaction",
-            json!({"hash":"", "status":send, "latestLedger":100, "latestLedgerCloseTime":"1700000000", "errorResultXdr":"AAAAAAAAAGT////7AAAAAA=="}),
+            json!({"hash":"", "status":send, "latestLedger":100, "latestLedgerCloseTime":"1700000000", "errorResultXdr":result_b64(TransactionResultResult::TxBadAuth)}),
         ),
         (
             "getTransaction",
@@ -2172,7 +2175,7 @@ async fn proof_mismatch_cases(only: Option<u8>) {
             [SubmissionOutcome::Rejected { .. }]
         ));
         let outcome = rec.outcomes.lock().unwrap()[0].clone();
-        let SubmissionOutcome::Rejected { code, error } = outcome else {
+        let SubmissionOutcome::Rejected { code, error, .. } = outcome else {
             unreachable!()
         };
         assert_eq!(code, "network.protected_authorization_refused");
@@ -2746,6 +2749,10 @@ struct Observed {
     oracle_methods: Vec<String>,
     /// The hashes the oracle's `getTransaction` requests named.
     oracle_lookups: Vec<String>,
+    /// The sequence floor the wallet's recorder left for the source account.
+    floor: Option<i64>,
+    /// The sequence number of the sent transaction.
+    sequence: i64,
 }
 
 impl Observed {
@@ -2814,7 +2821,9 @@ async fn observe_grant<C: CheckedChain>(
 where
     RecorderSubmitGrant: From<SubmitGrant<C>>,
 {
-    let rec = recorder(case, &auth);
+    let hook = crate::sequence_floor::tests::FakeHook::new();
+    let mut rec = recorder(case, &auth);
+    rec.inner = rec.inner.with_sequence_floor(Some(&hook));
     answers(case, send, poll).await;
     let before = bodies(&case._oracle).await.len();
     let envelope = signed(case).await;
@@ -2832,12 +2841,15 @@ where
     .await;
     let during = bodies(&case._oracle).await.split_off(before);
     let outcomes = rec.outcomes.lock().unwrap().clone();
-    let consumptions = rec.intents.lock().unwrap().len();
+    let intents = rec.intents.lock().unwrap().clone();
+    let intent = intents.first().expect("the submission is recorded");
     Observed {
         result,
         outcomes,
         reported: rec.reported.at(),
-        consumptions,
+        consumptions: intents.len(),
+        floor: crate::SequenceFloorHook::floor(&hook, &intent.source).await,
+        sequence: intent.sequence,
         local_hash: stellar_agent_test_support::signed_envelope::transaction_hash_hex(
             &envelope,
             C::CHAIN.network_passphrase(),
@@ -3304,7 +3316,7 @@ async fn oracle_failure_with_an_inner_success_result_stays_unknown() {
 #[tokio::test]
 #[serial_test::serial(keyring, clock)]
 #[serial_test::serial]
-async fn protected_send_refusal_and_confirmed_failure_keep_exposure() {
+async fn protected_send_refusal_and_confirmed_failure_keep_exposure_and_raise_the_floor() {
     for (send, poll, reason) in [
         (
             "ERROR",
@@ -3330,6 +3342,7 @@ async fn protected_send_refusal_and_confirmed_failure_keep_exposure() {
             None => observed.confirmed(ORACLE_CODE),
         }
         assert_exposure_retained(&c, id);
+        assert_eq!(observed.floor, Some(observed.sequence), "{send}");
         let receipts = ReceiptStore::open_at(&c.f.home().join("receipts"), c.f.name())
             .unwrap()
             .all()

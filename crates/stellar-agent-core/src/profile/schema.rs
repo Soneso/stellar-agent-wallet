@@ -2513,6 +2513,9 @@ pub enum RpcCredentialDefect {
     /// The endpoint URL carries a username or password.
     #[error("would travel with a username or password in the URL")]
     Userinfo,
+    /// The value of a path placement is `.` or `..`.
+    #[error("is only dots, which a URL path drops")]
+    DotSegment,
 }
 
 /// Checks an RPC credential value: not empty, at most
@@ -2543,6 +2546,42 @@ pub fn check_rpc_credential_value(value: &str) -> Result<(), RpcCredentialDefect
     }
     if value.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
         return Err(RpcCredentialDefect::ControlCharacter);
+    }
+    Ok(())
+}
+
+/// Checks an RPC credential value for the placement that carries it.
+///
+/// The value passes [`check_rpc_credential_value`]. A path placement also
+/// refuses `.` and `..`: a URL path drops both segments, so the request would
+/// go out without the credential.
+///
+/// # Errors
+///
+/// Returns the first [`RpcCredentialDefect`] of
+/// [`check_rpc_credential_value`], or [`RpcCredentialDefect::DotSegment`].
+///
+/// # Examples
+///
+/// ```
+/// use stellar_agent_core::profile::schema::{
+///     RpcCredentialDefect, RpcCredentialPlacement, check_placed_rpc_credential,
+/// };
+///
+/// let path = RpcCredentialPlacement::Path {};
+/// assert!(check_placed_rpc_credential("a.b", &path).is_ok());
+/// assert_eq!(
+///     check_placed_rpc_credential("..", &path),
+///     Err(RpcCredentialDefect::DotSegment)
+/// );
+/// ```
+pub fn check_placed_rpc_credential(
+    value: &str,
+    placement: &RpcCredentialPlacement,
+) -> Result<(), RpcCredentialDefect> {
+    check_rpc_credential_value(value)?;
+    if matches!(placement, RpcCredentialPlacement::Path {}) && matches!(value, "." | "..") {
+        return Err(RpcCredentialDefect::DotSegment);
     }
     Ok(())
 }
@@ -6276,6 +6315,29 @@ mod tests {
         for value in ["Bearer abc", "k\u{e9}y", "a b+c/d%e", "~"] {
             assert_eq!(check_rpc_credential_value(value), Ok(()), "{value:?}");
         }
+    }
+
+    /// Only a path placement refuses `.` and `..`, after the value rules.
+    #[test]
+    fn a_path_placement_refuses_dot_segments() {
+        let path = RpcCredentialPlacement::Path {};
+        let query = RpcCredentialPlacement::Query {
+            name: "key".to_owned(),
+        };
+        for value in [".", ".."] {
+            assert_eq!(
+                check_placed_rpc_credential(value, &path),
+                Err(RpcCredentialDefect::DotSegment)
+            );
+            assert_eq!(check_placed_rpc_credential(value, &query), Ok(()));
+        }
+        for value in ["...", ".a", "%2e"] {
+            assert_eq!(check_placed_rpc_credential(value, &path), Ok(()), "{value}");
+        }
+        assert_eq!(
+            check_placed_rpc_credential("", &path),
+            Err(RpcCredentialDefect::Empty)
+        );
     }
 
     #[test]

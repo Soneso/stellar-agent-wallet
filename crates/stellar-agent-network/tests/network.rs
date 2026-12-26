@@ -93,6 +93,71 @@ fn assert_sent(error: &stellar_agent_core::WalletError, envelope_xdr: &str) {
     );
 }
 
+/// Asserts that a sent transaction ended with an unknown outcome, under the
+/// hash the caller can look up.
+#[allow(
+    clippy::panic,
+    reason = "test helper; another error shape fails the test"
+)]
+fn assert_outcome_unknown(
+    error: &stellar_agent_core::WalletError,
+    envelope: &stellar_agent_test_support::signed_envelope::SignedTestEnvelope,
+) {
+    use stellar_agent_core::error::{SubmissionError, WalletError};
+
+    assert_sent(error, envelope.envelope_xdr());
+    let WalletError::Submission(SubmissionError::TxTimeout { tx_hash, .. }) = error.inner() else {
+        panic!("expected TxTimeout, got {error:?}");
+    };
+    assert_eq!(tx_hash, envelope.tx_hash_hex());
+}
+
+/// A recorder that accepts every send and keeps every outcome it receives.
+#[derive(Default)]
+struct OutcomeLog {
+    outcomes: std::sync::Mutex<Vec<stellar_agent_network::submission_record::SubmissionOutcome>>,
+}
+
+#[allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helper; a poisoned lock or another outcome fails the test"
+)]
+impl OutcomeLog {
+    /// The diagnostic of the only outcome, which must be a lost answer.
+    fn lost_answer(&self) -> String {
+        use stellar_agent_network::submission_record::SubmissionOutcome;
+
+        let outcomes = self.outcomes.lock().unwrap();
+        let [SubmissionOutcome::TransportAfterSend { error }] = outcomes.as_slice() else {
+            panic!("expected one lost answer, got {outcomes:?}");
+        };
+        error.clone()
+    }
+}
+
+#[allow(
+    clippy::unwrap_used,
+    reason = "test helper; a poisoned lock fails the test"
+)]
+#[async_trait::async_trait]
+impl stellar_agent_network::submission_record::SubmissionRecorder for OutcomeLog {
+    async fn pre_send(
+        &self,
+        _intent: &stellar_agent_network::submission_record::SubmissionIntent,
+    ) -> Result<(), stellar_agent_core::WalletError> {
+        Ok(())
+    }
+
+    async fn outcome(
+        &self,
+        _intent: &stellar_agent_network::submission_record::SubmissionIntent,
+        outcome: &stellar_agent_network::submission_record::SubmissionOutcome,
+    ) {
+        self.outcomes.lock().unwrap().push(outcome.clone());
+    }
+}
+
 /// Mounts the two reads every submit performs before it sends: the endpoint
 /// identity probe and the signer-set fetch for the envelope's source accounts.
 pub(crate) async fn mount_probe_and_signers(

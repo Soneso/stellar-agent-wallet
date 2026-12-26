@@ -11401,8 +11401,8 @@ pub(crate) mod tests {
             })
         };
 
-        let key_a = make_ledger_key(addr_a);
-        let key_b = make_ledger_key(addr_b);
+        let key_a = make_ledger_key(addr_a.clone());
+        let key_b = make_ledger_key(addr_b.clone());
 
         // Encode keys to base64 XDR (the format used by `getLedgerEntries`).
         let key_a_b64 = key_a
@@ -11418,15 +11418,15 @@ pub(crate) mod tests {
 
         // Build LedgerEntryData::ContractData(ContractInstance{Wasm(hash)}) XDR.
         // ScVal::ContractInstance takes ScContractInstance directly
-        // (not Box<ScContractInstance>).
-        let make_contract_instance_xdr = |wasm_hash: [u8; 32]| -> String {
+        // (not Box<ScContractInstance>). The data names the contract of its key.
+        let make_contract_instance_xdr = |contract: ScAddress, wasm_hash: [u8; 32]| -> String {
             let instance = ScContractInstance {
                 executable: ContractExecutable::Wasm(Hash(wasm_hash)),
                 storage: None,
             };
             let data = LedgerEntryData::ContractData(ContractDataEntry {
                 ext: ExtensionPoint::V0,
-                contract: ScAddress::Contract(ContractId(Hash([0u8; 32]))),
+                contract,
                 key: ScVal::LedgerKeyContractInstance,
                 durability: ContractDataDurability::Persistent,
                 val: ScVal::ContractInstance(instance),
@@ -11434,8 +11434,8 @@ pub(crate) mod tests {
             data.to_xdr_base64(Limits::none()).expect("must encode")
         };
 
-        let entry_a_xdr = make_contract_instance_xdr(hash_a);
-        let entry_b_xdr = make_contract_instance_xdr(hash_b);
+        let entry_a_xdr = make_contract_instance_xdr(addr_a, hash_a);
+        let entry_b_xdr = make_contract_instance_xdr(addr_b, hash_b);
 
         // Mock server: returns entries for B FIRST, then A (reversed from request order).
         // This tests that the alignment logic uses key matching, not response order.

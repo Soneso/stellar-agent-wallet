@@ -173,10 +173,6 @@ pub struct RecoveryFailure {
     pub(crate) ledger: Option<u32>,
 }
 
-fn stream_is_length_limit(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
-    error.is::<http_body_util::LengthLimitError>()
-}
-
 fn rpc_failure(error: &stellar_rpc_client::Error) -> RecoveryReason {
     use jsonrpsee_core::{ClientError, http_helpers::HttpError};
     use jsonrpsee_http_client::transport::Error as HttpTransportError;
@@ -187,7 +183,7 @@ fn rpc_failure(error: &stellar_rpc_client::Error) -> RecoveryReason {
                     RecoveryReason::ResponseTooLarge
                 }
                 Some(HttpTransportError::Http(HttpError::Stream(error)))
-                    if stream_is_length_limit(error.as_ref()) =>
+                    if crate::retry::stream_is_length_limit(error.as_ref()) =>
                 {
                     RecoveryReason::ResponseTooLarge
                 }
@@ -1336,11 +1332,7 @@ fn classify_outcome_identity(
     } else if signed.is_none() {
         return C::Pending(MISSING_FIELD);
     }
-    let success = matches!(
-        decoded_result.result,
-        stellar_xdr::TransactionResultResult::TxSuccess(_)
-            | stellar_xdr::TransactionResultResult::TxFeeBumpInnerSuccess(_)
-    );
+    let success = crate::submit::is_success_result(&decoded_result.result);
     if success != (status == "SUCCESS") {
         return C::Disagreement(STATUS_RESULT_MISMATCH);
     }
@@ -8988,7 +8980,7 @@ mod tests {
         assert!(
             matches!(error.downcast_ref::<jsonrpsee_http_client::transport::Error>(),
             Some(jsonrpsee_http_client::transport::Error::Http(jsonrpsee_core::http_helpers::HttpError::Stream(error)))
-                if stream_is_length_limit(error.as_ref()))
+                if crate::retry::stream_is_length_limit(error.as_ref()))
         );
     }
 

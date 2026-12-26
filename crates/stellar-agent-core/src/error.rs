@@ -3383,14 +3383,14 @@ pub enum NetworkError {
     EnvelopeUnsigned,
 
     /// The RPC credential read from or written to the keyring breaks the
-    /// value rules: empty, longer than 1024 bytes, or holding a control
-    /// character.
+    /// value rules: empty, longer than 1024 bytes, holding a control
+    /// character, or only dots for a path placement.
     ///
     /// `entry` names the keyring entry as `service/account`, public
     /// metadata. No field holds any part of the value.
     #[error(
         "the RPC credential in keyring entry '{entry}' {reason}; store the provider's key, \
-         at most 1024 bytes and without control characters, with \
+         at most 1024 bytes, without control characters and not `.` or `..` in a path, with \
          `stellar-agent profile enroll-rpc-credential`"
     )]
     RpcCredentialInvalid {
@@ -4254,8 +4254,8 @@ pub enum LedgerError {
     ///
     /// `asset` holds the asset code (e.g. `"XLM"`, `"USDC:GA…"`).
     /// `have` holds the available and `need` the required balance, each as a
-    /// decimal amount in the unit of the asset, or `"unknown"` for a result
-    /// code of the ledger, which names no amount.
+    /// decimal amount in the unit of the asset. A ledger result names no
+    /// amount and uses [`Self::PaymentUnderfunded`].
     #[error("insufficient balance: have {have} {asset}, need {need} {asset}")]
     InsufficientBalance {
         /// The asset code or descriptor for the asset with insufficient balance.
@@ -4264,6 +4264,21 @@ pub enum LedgerError {
         have: String,
         /// The required balance as a string.
         need: String,
+    },
+
+    /// The network refused a sent payment because the source account does not
+    /// hold enough of the asset. The result names neither the amounts nor the
+    /// asset.
+    ///
+    /// Shares the code of [`Self::InsufficientBalance`].
+    #[error(
+        "insufficient balance of {}",
+        asset.as_deref().unwrap_or("the payment's asset")
+    )]
+    PaymentUnderfunded {
+        /// The asset of the wallet's own payment, `"XLM"` or `"CODE:Gissuer"`;
+        /// `None` when the failed operation is not known.
+        asset: Option<String>,
     },
 
     /// The destination account address is invalid for the requested operation
@@ -4309,7 +4324,9 @@ impl LedgerError {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
-            Self::InsufficientBalance { .. } => "ledger.insufficient_balance",
+            Self::InsufficientBalance { .. } | Self::PaymentUnderfunded { .. } => {
+                "ledger.insufficient_balance"
+            }
             Self::DestinationInvalid { .. } => "ledger.destination_invalid",
             Self::TrustlineMissing { .. } => "ledger.trustline_missing",
             Self::OpFailed { .. } => "ledger.op_failed",
@@ -4446,13 +4463,16 @@ pub enum SubmissionError {
 
     /// The submission ended without a confirmed outcome.
     ///
-    /// The submit path returns it when the confirmation deadline passes, and,
-    /// with a submission recorder present, when the endpoint reports an
-    /// unexpected transaction status, when a confirmation poll fails after the
-    /// send, and when the send itself fails without a definitive refusal. In
-    /// every case the signed bytes may have reached the network and the
-    /// transaction may still apply, so the message names the recovery: settle
-    /// the transaction by its hash, and never resubmit.
+    /// The submit path returns it when the confirmation deadline passes, when
+    /// the endpoint reports an unexpected transaction status, when a
+    /// confirmation poll fails after the send, and when the send itself fails
+    /// without a definitive refusal, an HTTP 401 or 403 answer included. A
+    /// protected submission also returns it for a refusal or a failure that no
+    /// independent endpoint confirms.
+    ///
+    /// In every case the signed bytes may have reached the network and the
+    /// transaction may still apply. The message therefore names the recovery:
+    /// settle the transaction by its hash, and never resubmit.
     ///
     /// `tx_hash` holds the hex-encoded transaction hash (public identifier).
     /// Display output redacts to first-8-last-8.

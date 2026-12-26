@@ -553,9 +553,13 @@ the signed SEP-10 challenge. A payment refusal alone cannot tell you that.
 | `network.envelope_unsigned` | The envelope carries no signature, or on a fee-bump the outer or the inner transaction carries none; typically a build-only envelope handed straight to a submit step. | Sign the envelope first, then submit. On a fee-bump, both the inner transaction and the fee source must sign. |
 | `network.account_not_found` | A transaction-source or operation-source account on the envelope is absent from the ledger, so its signer set cannot be read. Both SEP-43 transaction tools read it before the policy decision. The SEP-43 transaction and auth-entry tools also refuse with it when the wallet account of a payment decision is absent. An absent recipient does not refuse. | For SEP-43, these checks precede signing. Confirm the account exists and is funded on the target network. |
 
-`network.rpc_credential_refused` means the credential is empty, exceeds 1024 bytes,
-holds a control character, or an endpoint answers a request with HTTP 401 or 403.
-A rejected request is not retried. A signed request may already have reached the endpoint.
+`network.rpc_credential_refused` means that the credential is empty, exceeds 1024
+bytes, or holds a control character. For a path placement it also means a value of
+`.` or `..`, which a URL path drops. An endpoint that answers a read or a simulation
+with HTTP 401 or 403 reports the same code, and the read is not retried.
+A send answered that way reports `submission.tx_timeout` with the transaction hash.
+The confirmation poll asks again until the submit timeout and then reports that code.
+A signed request may already have reached the endpoint.
 Report it to the operator, who reruns
 `stellar-agent profile enroll-rpc-credential --role <role> --force` and checks the
 placement against the provider's documentation.
@@ -749,13 +753,15 @@ missing or invalid. It then asks the oracle the enablement binds. An oracle
 that cannot be reached, or does not answer by
 the verb's deadline, refuses with `network.rpc_unreachable`, and the message
 names the cause: wait, or ask the operator to check the oracle. An oracle
+that answers HTTP 401 or 403 refuses with `network.rpc_credential_refused`. An oracle
 that reports another network or an unsupported protocol refuses with
 `submission.not_clearable`: its answer does not count. The verb also refuses
 the oracle's `SUCCESS`, and its `FAILED` for a held reservation, with
 `submission.not_clearable`. A failed ledger-time read
 refuses sent, timed
 submissions with `network.rpc_unreachable`; other failed reconciliation reads
-also refuse. Both are operator conditions: wait, or ask the operator. An
+also refuse. An HTTP 401 or 403 answer to such a read refuses with
+`network.rpc_credential_refused`. All are operator conditions: wait, or ask the operator. An
 authenticated hold without a time bound needs `--acknowledge-unbounded` as well
 on every network, whatever its record says and whatever the endpoint or the
 oracle reports; without it the clear refuses with

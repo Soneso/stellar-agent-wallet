@@ -81,7 +81,10 @@ async fn submit_pooled_refuses_mainnet_before_the_seed_copy() {
 
     for (url, passphrase) in [
         (server.uri(), MAINNET_PASSPHRASE),
-        (format!("{}/pubnet", server.uri()), TESTNET_PASSPHRASE),
+        (
+            server.uri().replace("127.0.0.1", "pubnet.localhost"),
+            TESTNET_PASSPHRASE,
+        ),
     ] {
         let pool = pool().await;
         let (result, copies) = submit(&pool, &url, passphrase).await;

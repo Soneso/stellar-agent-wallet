@@ -61,7 +61,7 @@ static CHANNEL_KEY_2: LazyLock<String> = LazyLock::new(|| account_id_for_seed(CH
 async fn init_pool_n0_returns_size_out_of_range() {
     for (url, network_passphrase, mainnet) in [
         ("http://127.0.0.1:1", TESTNET_PASSPHRASE, false),
-        ("http://127.0.0.1:1/pubnet", TESTNET_PASSPHRASE, true),
+        ("http://pubnet.localhost:1", TESTNET_PASSPHRASE, true),
         (
             "http://127.0.0.1:1",
             stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,

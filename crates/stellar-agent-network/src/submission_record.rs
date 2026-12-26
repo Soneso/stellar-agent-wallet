@@ -261,10 +261,11 @@ impl SubmissionIntent {
 /// accident. The enum carries no `#[non_exhaustive]` for that reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmissionOutcome {
-    /// The endpoint reports inclusion in ledger `ledger`.
+    /// The endpoint reports inclusion.
     Success {
-        /// The ledger sequence the transaction confirmed in.
-        ledger: u32,
+        /// The ledger the transaction confirmed in, when the endpoint reports
+        /// one.
+        ledger: Option<u32>,
         /// Close time of the applying ledger, in unix seconds.
         created_at: Option<i64>,
     },
@@ -283,6 +284,9 @@ pub enum SubmissionOutcome {
         /// Non-secret diagnostic detail, carrying the result code the endpoint
         /// reported.
         error: String,
+        /// Whether the refusal shows that the transaction's sequence number
+        /// was still free. `false` when nothing is known about it.
+        sequence_unused: bool,
     },
 
     /// The transaction was accepted for inclusion and was not confirmed within
@@ -1021,10 +1025,10 @@ impl<'a> WalletSubmissionRecorder<'a> {
 
     /// Advances the process-local sequence floor for this source account.
     ///
-    /// Recorded on every outcome where the transaction may have applied, not
-    /// only on a confirmed one: a transaction whose outcome is unknown may
-    /// have consumed the sequence, and a build that assumes otherwise picks
-    /// one the network will reject.
+    /// Recorded on every outcome where the sequence may have been consumed, not
+    /// only on a confirmed one: a build that assumes otherwise picks a number
+    /// the network will reject. A refusal that shows the number as free
+    /// ([`SubmissionOutcome::Rejected`] with `sequence_unused`) records none.
     async fn record_floor(&self, intent: &SubmissionIntent) {
         if let Some(hook) = self.sequence_floor {
             hook.record_confirmed(&intent.source, intent.sequence).await;
@@ -1365,7 +1369,7 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
                 // A primary observation retains a protected receipt and any
                 // checked evidence already projected by recovery.
                 if !self.profile.protection_requirements().is_protected() {
-                    self.finalize_receipt(intent, ReceiptStatus::Success, Some(*ledger));
+                    self.finalize_receipt(intent, ReceiptStatus::Success, *ledger);
                 }
                 self.settle_window(intent, WindowSettlement::Confirm(*created_at), None);
                 self.record_floor(intent).await;
@@ -1383,7 +1387,17 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
                 // purpose or execution bound counts indefinitely.
                 // Total debits require their own checked release proof.
                 self.end_sent_attempt(intent, None);
-                self.record_floor(intent).await;
+                // A next build waits for the floor, so a number the refusal
+                // shows as free does not raise it.
+                if !matches!(
+                    outcome,
+                    SubmissionOutcome::Rejected {
+                        sequence_unused: true,
+                        ..
+                    }
+                ) {
+                    self.record_floor(intent).await;
+                }
                 self.tombstone_approval(intent);
             }
             SubmissionOutcome::NotSent { code, .. } => {
@@ -3428,7 +3442,7 @@ mod tests {
                 .outcome(
                     &fx.intent,
                     &SubmissionOutcome::Success {
-                        ledger: 1005,
+                        ledger: Some(1005),
                         created_at: None,
                     },
                 )
@@ -5473,7 +5487,7 @@ mod tests {
             .outcome(
                 &intent_c,
                 &SubmissionOutcome::Success {
-                    ledger: 2,
+                    ledger: Some(2),
                     created_at: None,
                 },
             )
@@ -5509,7 +5523,7 @@ mod tests {
             .outcome(
                 &intent,
                 &SubmissionOutcome::Success {
-                    ledger: 2,
+                    ledger: Some(2),
                     created_at: None,
                 },
             )
@@ -6128,12 +6142,13 @@ mod tests {
         );
         for outcome in [
             SubmissionOutcome::Success {
-                ledger: 124,
+                ledger: Some(124),
                 created_at: Some(1),
             },
             SubmissionOutcome::Rejected {
                 code: "tx.failed".to_owned(),
                 error: "synthetic refusal".to_owned(),
+                sequence_unused: true,
             },
         ] {
             capture.clear();
@@ -6268,7 +6283,7 @@ mod tests {
             .outcome(
                 &intent,
                 &SubmissionOutcome::Success {
-                    ledger: 124,
+                    ledger: Some(124),
                     created_at: Some(1),
                 },
             )
@@ -6392,7 +6407,7 @@ mod tests {
                 .outcome(
                     &intent,
                     &SubmissionOutcome::Success {
-                        ledger: 124,
+                        ledger: Some(124),
                         created_at: Some(1),
                     },
                 )
@@ -6591,12 +6606,13 @@ mod tests {
             SubmissionOutcome::Rejected {
                 code: "network.refused".into(),
                 error: "refused".into(),
+                sequence_unused: true,
             },
             SubmissionOutcome::Timeout {
                 tx_hash: intent.tx_hash.clone(),
             },
             SubmissionOutcome::Success {
-                ledger: 124,
+                ledger: Some(124),
                 created_at: Some(1),
             },
             SubmissionOutcome::NotSent {
@@ -6667,7 +6683,7 @@ mod tests {
                 .outcome(
                     &wrong,
                     &SubmissionOutcome::Success {
-                        ledger: 999,
+                        ledger: Some(999),
                         created_at: None,
                     },
                 )
@@ -9472,7 +9488,7 @@ mod tests {
                     .outcome(
                         &sub.intent,
                         &SubmissionOutcome::Success {
-                            ledger,
+                            ledger: Some(ledger),
                             created_at: None,
                         },
                     )
@@ -9515,7 +9531,7 @@ mod tests {
                     .outcome(
                         &sub.intent,
                         &SubmissionOutcome::Success {
-                            ledger: 9999,
+                            ledger: Some(9999),
                             created_at: None,
                         },
                     )
@@ -10132,7 +10148,7 @@ mod tests {
                 (
                     "operation-outcome-success",
                     SubmissionOutcome::Success {
-                        ledger: 1005,
+                        ledger: Some(1005),
                         created_at: None,
                     },
                 ),
@@ -10147,6 +10163,7 @@ mod tests {
                     SubmissionOutcome::Rejected {
                         code: "submission.tx_rejected".to_owned(),
                         error: "rejected".to_owned(),
+                        sequence_unused: true,
                     },
                 ),
                 (
@@ -10237,7 +10254,7 @@ mod tests {
                 .outcome(
                     &sub.intent,
                     &SubmissionOutcome::Success {
-                        ledger: 1005,
+                        ledger: Some(1005),
                         created_at: None,
                     },
                 )
@@ -10620,6 +10637,7 @@ mod tests {
                     SubmissionOutcome::Rejected {
                         code: "transaction.failed".to_owned(),
                         error: "definitive refusal".to_owned(),
+                        sequence_unused: true,
                     },
                 ),
                 (
@@ -10631,7 +10649,7 @@ mod tests {
                 (
                     "succeeded",
                     SubmissionOutcome::Success {
-                        ledger: 512,
+                        ledger: Some(512),
                         created_at: Some(1_800_000_001),
                     },
                 ),
@@ -11768,13 +11786,14 @@ mod tests {
                     .unwrap();
                 let outcome = if success {
                     SubmissionOutcome::Success {
-                        ledger: 100,
+                        ledger: Some(100),
                         created_at: Some(i64::try_from(NOW / 1000).unwrap()),
                     }
                 } else {
                     SubmissionOutcome::Rejected {
                         code: "transaction.failed".into(),
                         error: "refused".into(),
+                        sequence_unused: true,
                     }
                 };
                 recorder.outcome(&sub.intent, &outcome).await;
@@ -11842,6 +11861,7 @@ mod tests {
                     &SubmissionOutcome::Rejected {
                         code: "transaction.failed".into(),
                         error: "refused".into(),
+                        sequence_unused: true,
                     },
                 )
                 .await;

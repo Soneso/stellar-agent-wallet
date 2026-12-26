@@ -189,7 +189,11 @@ pub struct FriendbotResult {
     /// The account ID that was funded.
     pub account_id: String,
 
-    /// The Friendbot endpoint URL that was called.
+    /// The Friendbot endpoint URL that was called, without its userinfo.
+    ///
+    /// Only the unchecked entry accepts a URL with a username or password.
+    /// Such a URL is printed as [`redact_url_userinfo`] renders it; any other
+    /// URL stays as given.
     ///
     /// Included in the result so that table renderers and log consumers can
     /// report which endpoint was used without requiring the caller to
@@ -212,6 +216,10 @@ const FRIENDBOT_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Issues the funding request under `timeout`, which bounds connection,
 /// response headers, and response body consumption alike.
 ///
+/// No redirect is followed: the URL rule holds for the given host only, and a
+/// redirect target would get the request unchecked. The 3xx answer comes back
+/// as it is.
+///
 /// The deadline is a parameter so the bound can be exercised without waiting
 /// out the production one; [`fund_with_friendbot`] supplies
 /// [`FRIENDBOT_REQUEST_TIMEOUT`].
@@ -221,6 +229,7 @@ async fn friendbot_request(
 ) -> Result<reqwest::Response, reqwest::Error> {
     reqwest::Client::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()?
         .get(url)
         .send()
@@ -492,7 +501,11 @@ async fn send_friendbot_request(
     Ok(FriendbotResult {
         tx_hash,
         account_id: account_id.to_owned(),
-        friendbot_url_used: friendbot_url.to_owned(),
+        friendbot_url_used: if url.username().is_empty() && url.password().is_none() {
+            friendbot_url.to_owned()
+        } else {
+            redact_url_userinfo(friendbot_url)
+        },
         funding_confirmed_after_ms: u64::try_from(confirmed_after.as_millis()).unwrap_or(u64::MAX),
     })
 }
@@ -565,8 +578,8 @@ async fn fund_with_friendbot_inner(
 ///   HTTP 400 with `already funded` or `createAccountAlreadyExist` in the
 ///   first 64 KiB of the body, compared without regard to ASCII case.
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if
-///   the Friendbot HTTP endpoint is unreachable or returns any other error
-///   status.
+///   the Friendbot HTTP endpoint is unreachable or answers without a success
+///   status. No redirect is followed, so a 3xx answer refuses.
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if
 ///   the Friendbot response is longer than 64 KiB, cannot be parsed, lacks a
 ///   string `hash` field, or has an invalid hash shape as described above.
@@ -1048,6 +1061,100 @@ mod tests {
 
         zero_mock.verify().await;
         assert!(zero_mock.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A redirect answer refuses, and its target gets no request.
+    #[tokio::test]
+    async fn a_redirecting_friendbot_refuses() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
+        let target = MockServer::start().await;
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/friendbot", target.uri())),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        for error in [
+            fund_with_friendbot_allowing_loopback(
+                &server.uri(),
+                FUNDED_ACCOUNT,
+                TESTNET_PASSPHRASE_FOR_TESTS,
+                "http://127.0.0.1:1",
+            )
+            .await,
+            fund_with_friendbot_unchecked_development(
+                &server.uri(),
+                FUNDED_ACCOUNT,
+                TESTNET_PASSPHRASE_FOR_TESTS,
+                "http://127.0.0.1:1",
+            )
+            .await,
+        ] {
+            let error = error.expect_err("a redirect must refuse");
+            assert_eq!(error.code(), "network.rpc_unreachable");
+            assert!(
+                error.to_string().contains("Friendbot returned HTTP 302"),
+                "{error}"
+            );
+        }
+        assert!(target.received_requests().await.unwrap().is_empty());
+    }
+
+    /// The reported endpoint holds no username or password. A URL without
+    /// userinfo is reported as given, without a trailing slash.
+    #[tokio::test]
+    async fn the_reported_friendbot_url_holds_no_userinfo() {
+        use stellar_agent_test_support::EchoIdResponder;
+        use stellar_agent_test_support::xdr_fixtures::{account_entry_xdr, account_ledger_key_xdr};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"hash": SUCCESS_HASH})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(EchoIdResponder::new(serde_json::json!({
+                "entries": [{
+                    "key": account_ledger_key_xdr(FUNDED_ACCOUNT),
+                    "xdr": account_entry_xdr(FUNDED_ACCOUNT, 100_000_000_000, 0),
+                    "lastModifiedLedgerSeq": 100
+                }],
+                "latestLedger": 100
+            })))
+            .mount(&server)
+            .await;
+        let plain = server.uri();
+        let with_userinfo = |userinfo: &str| plain.replace("://", &format!("://{userinfo}@"));
+        for given in [
+            plain.clone(),
+            with_userinfo("operator:FRIENDBOTSECRET"),
+            with_userinfo(":FRIENDBOTSECRET"),
+            with_userinfo("operator"),
+        ] {
+            let used = fund_with_friendbot_unchecked_development(
+                &given,
+                FUNDED_ACCOUNT,
+                TESTNET_PASSPHRASE_FOR_TESTS,
+                &plain,
+            )
+            .await
+            .expect("the endpoint funds the account")
+            .friendbot_url_used;
+            if given == plain {
+                assert_eq!(used, plain);
+            } else {
+                assert!(used.contains(plain.trim_start_matches("http://")), "{used}");
+                assert!(!used.contains("FRIENDBOTSECRET"), "{used}");
+                assert!(!used.contains("operator"), "{used}");
+            }
+        }
     }
 
     /// Accepts one request, answers with `headers`, then stalls forever.

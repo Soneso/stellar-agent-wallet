@@ -96,8 +96,10 @@ struct FixedStatusRpc {
     floor: u32,
     /// The latest ledger close time `getLedgers` reports, unix seconds.
     close_time: u64,
-    /// The method answered with HTTP 500.
+    /// The method answered with [`Self::failing_status`].
     failing_method: Option<&'static str>,
+    /// The HTTP error status for [`Self::failing_method`].
+    failing_status: u16,
     /// Reports that the source account has no ledger entry.
     source_absent: bool,
     /// Alternates the initial status with a successful reconciliation answer.
@@ -116,6 +118,7 @@ impl FixedStatusRpc {
             floor: 1,
             close_time: now_secs(),
             failing_method: None,
+            failing_status: 500,
             source_absent: false,
             reconcile_success: false,
             break_audit: None,
@@ -140,7 +143,9 @@ impl Respond for FixedStatusRpc {
         let rpc_method = body["method"].as_str().unwrap_or_default().to_owned();
         self.log.record(&rpc_method);
         let result = match rpc_method.as_str() {
-            failing if self.failing_method == Some(failing) => return ResponseTemplate::new(500),
+            failing if self.failing_method == Some(failing) => {
+                return ResponseTemplate::new(self.failing_status);
+            }
             "getHealth" => json!({
                 "status": "healthy",
                 "latestLedger": 2_000,
@@ -1721,6 +1726,35 @@ async fn a_reconciliation_endpoint_failure_refuses_the_clear() {
     assert_eq!(receipt(home.path()).status, ReceiptStatus::Pending);
     assert_eq!(cleared_rows(home.path()), 0);
     assert_eq!(rpc.log.sends(), 0, "the verb never sends");
+}
+
+/// An endpoint that refuses the credential refuses the clear. The first lookup
+/// keeps `submission.not_clearable` and names the status; a reconciliation read
+/// reports the credential code.
+#[tokio::test]
+async fn a_refused_credential_refuses_the_clear() {
+    for (refused, status, expected) in [
+        ("getTransaction", 401, "submission.not_clearable"),
+        ("getTransaction", 403, "submission.not_clearable"),
+        ("getLedgers", 401, "network.rpc_credential_refused"),
+        ("getLedgers", 403, "network.rpc_credential_refused"),
+    ] {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let mut rpc = FixedStatusRpc::new("NOT_FOUND");
+        rpc.failing_method = Some(refused);
+        rpc.failing_status = status;
+        let server = endpoint(&rpc).await;
+        fixture_with(home.path(), &server.uri(), 7, now_secs() + 86_400);
+
+        let (code, envelope) = clear(home.path(), true);
+
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(envelope["error"]["code"], expected, "{envelope}");
+        let message = envelope["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&format!("HTTP {status}")), "{envelope}");
+        assert_eq!(receipt(home.path()).status, ReceiptStatus::Pending);
+        assert_eq!(cleared_rows(home.path()), 0);
+    }
 }
 
 /// A clear acknowledgement that cannot be appended leaves the receipt

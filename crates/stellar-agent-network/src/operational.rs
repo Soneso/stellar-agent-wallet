@@ -419,6 +419,9 @@ fn not_ready(reason: String) -> WalletError {
 fn network_failure_reason(error: NetworkError) -> String {
     match error {
         NetworkError::RpcUnreachable { reason, .. } => reason,
+        NetworkError::RpcCredentialRejected { status, .. } => {
+            format!("{}HTTP {status}", crate::client::GET_HEALTH_FAILED)
+        }
         other => other.code().to_owned(),
     }
 }

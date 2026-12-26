@@ -462,6 +462,7 @@ Exits `1` on refusal. Every refusal before the keyring write leaves the file and
 - `enroll_rpc_credential.input_unreadable`: the input could not be read, or the standard input is not UTF-8 text.
 - `profile.busy`: another command is changing the profile file. Run the command again.
 - `network.rpc_credential_refused`: the key is empty, longer than 1024 bytes, or holds a control character.
+  A path placement also refuses `.` and `..`, which a URL path drops.
 - A keyring error: the platform keyring is unavailable or refused the write.
 
 ### `profile enroll-owner-key`

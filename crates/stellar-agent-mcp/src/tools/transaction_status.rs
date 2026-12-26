@@ -324,7 +324,7 @@ fn status_error_result(error: StatusFailure) -> CallToolResult {
         |_| "the system clock is unavailable".to_owned(),
         |e| {
             (
-                "network.rpc_unreachable",
+                e.code(),
                 format!("the endpoint could not be asked about this transaction: {e}"),
             )
         },

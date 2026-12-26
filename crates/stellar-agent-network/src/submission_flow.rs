@@ -18,7 +18,7 @@ use std::time::Duration;
 use stellar_agent_core::audit_log::schema::ValueLegRecord;
 use stellar_agent_core::audit_log::{AuditWriter, PolicyDecision};
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
+use stellar_agent_core::error::{SubmissionError, WalletError};
 use stellar_agent_core::policy::v1::{CheckedSizing, SizingOutcome};
 use stellar_agent_core::profile::receipt::{
     ReceiptStatus, ReceiptStore, ReceiptStoreError, ReleaseEvidence, SubmissionReceipt,
@@ -1659,7 +1659,7 @@ pub enum StatusFailure {
     /// and refuses no status lookup.
     RepairRefused(WalletError),
     /// Querying the chain fails.
-    ChainQueryFailed(NetworkError),
+    ChainQueryFailed(WalletError),
     /// The selectors name no retained operation or two different ones.
     SelectorRefused(WalletError),
 }
@@ -1671,7 +1671,7 @@ impl StatusFailure {
     pub fn to_wire_error(
         self,
         clock_message: impl FnOnce(WalletLifecycleError) -> String,
-        chain_error: impl FnOnce(NetworkError) -> (&'static str, String),
+        chain_error: impl FnOnce(WalletError) -> (&'static str, String),
     ) -> (&'static str, String) {
         match self {
             Self::WindowUnreadable(e) => (
@@ -2658,7 +2658,7 @@ mod tests {
             .outcome(
                 &intent,
                 &SubmissionOutcome::Success {
-                    ledger: 1500,
+                    ledger: Some(1500),
                     created_at: None,
                 },
             )

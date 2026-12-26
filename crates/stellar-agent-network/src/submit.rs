@@ -43,7 +43,7 @@
 //! `JsonRpc(_)` and `TRY_AGAIN_LATER`.
 //! `TransactionSubmissionFailed` is not retried.
 //! Outcome handling separately distinguishes the no-response marker;
-//! `is_definitive_send_refusal` documents that dependency coupling.
+//! `is_definitive_send_refusal` documents that coupling.
 //!
 //! Confirmation tolerates transient `JsonRpc(_)` errors and polls again
 //! at `POLL_INTERVAL`, with sleeps and requests bounded by the send deadline.
@@ -82,20 +82,20 @@ use std::time::Duration;
 use stellar_agent_core::profile::receipt::{OperationDestination, PaymentDestinations};
 
 use serde::{Deserialize, Serialize};
-use stellar_agent_core::envelope_decode::TRANSACTION_ENVELOPE_XDR_FORM;
+use stellar_agent_core::envelope_decode::{TRANSACTION_ENVELOPE_XDR_FORM, strict_asset_string};
 use stellar_agent_core::error::{
     LedgerError, NetworkError, ProtocolError, SubmissionError, WalletError,
 };
 use stellar_xdr::{
-    InnerTransactionResultResult, OperationResult, OperationResultTr, PaymentResult, ReadXdr,
-    TransactionEnvelope, TransactionResult, TransactionResultResult,
+    InnerTransactionResultResult, Operation, OperationBody, OperationResult, OperationResultTr,
+    PaymentResult, ReadXdr, TransactionEnvelope, TransactionResult, TransactionResultResult,
 };
 
 use crate::checked::authorization::{Authorization, Transaction as TransactionUse};
 use crate::checked::consumed::AuthorizationConsumed;
 use crate::checked::refusal::AuthorizedPathError;
 use crate::checked::{AuthorizationDomain, CheckedConsumer, CheckedPrecondition};
-use crate::client::{RpcEndpoint, StellarRpcClient, rpc_unreachable, unexpected_status};
+use crate::client::{RpcEndpoint, SendRefusal, StellarRpcClient, rpc_call_error};
 use crate::endpoint_identity::SubmitOracle;
 use crate::retry::{
     RetryPolicy, StartedByError, is_retryable_poll_error, is_retryable_send_error,
@@ -149,7 +149,8 @@ pub struct SubmissionResult {
     /// The transaction hash (64-character hex string).
     pub tx_hash: String,
 
-    /// The ledger sequence number in which the transaction was included.
+    /// The ledger sequence number in which the transaction was included; 0
+    /// when the endpoint reported none.
     pub ledger: u32,
 
     /// The kind of signer that produced the submitted envelope signature, when
@@ -221,15 +222,16 @@ pub enum SubmissionSignerKind {
 ///   bound to the network the endpoint serves.
 /// - [`WalletError::Submission`] wrapping [`SubmissionError::TxMalformed`]
 ///   if the network rejects the transaction immediately.
-/// - [`WalletError::Ledger`] wrapping [`LedgerError::InsufficientBalance`],
+/// - [`WalletError::Ledger`] wrapping [`LedgerError::PaymentUnderfunded`],
 ///   [`LedgerError::TrustlineMissing`], or [`LedgerError::OpFailed`] on
 ///   on-chain failure.
 ///
 /// After sending, an unknown outcome requires reconciliation using the locally
 /// computed transaction hash. [`SubmissionError::TxTimeout`] carries that hash
-/// when confirmation exceeds `timeout`.
-/// With a recorder, unknown send outcomes and nonretryable poll failures also
-/// return `TxTimeout`; without one, transport errors are mapped directly.
+/// when confirmation exceeds `timeout`. A send without a definitive refusal, a
+/// nonretryable poll failure and an unexpected transaction status return
+/// `TxTimeout` as well, with or without a recorder: the signed bytes may have
+/// reached the network.
 ///
 /// [`SubmissionError::HashMismatch`] means the send response names another
 /// transaction. It reports an unknown outcome to the recorder; reconcile
@@ -736,6 +738,7 @@ impl SubmissionRecorder for BoundIntentRecorder<'_> {
                         &SubmissionOutcome::Rejected {
                             code: code.clone(),
                             error: error.clone(),
+                            sequence_unused: false,
                         },
                     )
                     .await;
@@ -1171,6 +1174,7 @@ where
                                 "the consumption proof does not name this submission ({})",
                                 precondition.label()
                             ),
+                            sequence_unused: false,
                         },
                     )
                     .await;
@@ -1674,12 +1678,12 @@ struct SendPhase<'a> {
 /// the endpoint both reach.
 ///
 /// The status of each answer is read by
-/// [`accepted_hash`](crate::client::accepted_hash): `ERROR` is the endpoint's
-/// refusal, `TRY_AGAIN_LATER` resends the same bytes under the retry's backoff
-/// while neither `send_by` nor the send deadline has passed, and every other
-/// status is an accepted send. A send that ends without an
-/// accepted status, a `TRY_AGAIN_LATER` that outlasts the attempts or the
-/// deadline included, records [`SubmissionOutcome::TransportAfterSend`].
+/// [`accepted_hash`](crate::client::accepted_hash): `ERROR` with the result of a
+/// failure is the endpoint's refusal, `TRY_AGAIN_LATER` resends the same bytes
+/// under the retry's backoff while neither `send_by` nor the send deadline has
+/// passed, and every status but these two is an accepted send. A send that ends
+/// with neither, a `TRY_AGAIN_LATER` that outlasts the attempts or the deadline
+/// included, records [`SubmissionOutcome::TransportAfterSend`].
 async fn send_and_confirm_through<'e, S, SF, P, PF>(
     mut send: S,
     poll: P,
@@ -1706,6 +1710,7 @@ where
     } = phase;
     let retry_policy = RetryPolicy::default();
     let redacted = redact_tx_hash(&intent.tx_hash);
+    let fee_bump = matches!(envelope, TransactionEnvelope::TxFeeBump(_));
 
     // Reuse the captured signed envelope under retry_with_backoff's
     // network-idempotency contract.
@@ -1723,21 +1728,39 @@ where
                 let answer = answer.await;
                 #[cfg(test)]
                 shared_tests::send_answered();
-                lose_send_answer(answer.and_then(crate::client::accepted_hash))
+                lose_send_answer(match answer {
+                    Ok(answer) => crate::client::accepted_hash(answer, fee_bump),
+                    Err(error) => Err(error),
+                })
             }
         },
     )
     .await;
 
     let server_tx_hash = match server_tx_hash {
-        Ok(h) => h,
+        Ok(Ok(h)) => h,
+        Ok(Err(refusal)) => {
+            return Err(SentByError::Failed(
+                handle_send_failure(
+                    recorder,
+                    intent,
+                    &refusal.error,
+                    refusal.sequence_unused,
+                    url,
+                    timeout.as_secs(),
+                    witness,
+                )
+                .await,
+            ));
+        }
         Err(StartedByError::StartByPassed { attempts }) => {
             let err = refuse_past_send_by(url, intent, attempts, timeout, recorder, witness).await;
             return Err(err);
         }
         Err(StartedByError::Failed(e)) => {
             return Err(SentByError::Failed(
-                handle_send_failure(recorder, intent, &e, url, timeout.as_secs(), witness).await,
+                handle_send_failure(recorder, intent, &e, false, url, timeout.as_secs(), witness)
+                    .await,
             ));
         }
     };
@@ -1776,6 +1799,7 @@ where
         send_deadline,
         timeout.as_secs(),
         intent,
+        envelope_operations(envelope),
         server_tx_hash.0,
         recorder,
         signer_kind,
@@ -1968,10 +1992,10 @@ pub mod confirmation_trace {
     reason = "passes the RPC client's own send result through to its retry classification"
 )]
 fn lose_send_answer(
-    answer: Result<stellar_xdr::Hash, stellar_rpc_client::Error>,
-) -> Result<stellar_xdr::Hash, stellar_rpc_client::Error> {
+    answer: Result<Result<stellar_xdr::Hash, SendRefusal>, stellar_rpc_client::Error>,
+) -> Result<Result<stellar_xdr::Hash, SendRefusal>, stellar_rpc_client::Error> {
     #[cfg(feature = "test-hooks")]
-    if answer.is_ok()
+    if matches!(answer, Ok(Ok(_)))
         && LOST_SEND_ANSWERS.with(|lost| match lost.get().checked_sub(1) {
             Some(left) => {
                 lost.set(left);
@@ -2012,7 +2036,11 @@ fn lose_send_answer(
 /// when every poll errors; durable outcome recording then runs to completion.
 ///
 /// A `FAILED` answer is reported as [`settle_failed_answer`] decides under
-/// `witness`; the record and its reservation stand.
+/// `witness`; the record and its reservation stand. `operations` are those of
+/// the envelope that was sent, which name the asset of a failed payment.
+///
+/// A nonretryable error and an unexpected status end the poll through
+/// [`outcome_unknown`], with or without a recorder.
 ///
 /// Keep in sync with the poll loop in `idempotent_submit.rs`: any change to
 /// the deadline or retryable-error treatment here must be mirrored there.
@@ -2026,6 +2054,7 @@ async fn poll_for_confirmation<P, F>(
     send_deadline: tokio::time::Instant,
     timeout_secs: u64,
     intent: &SubmissionIntent,
+    operations: &[Operation],
     tx_hash: [u8; 32],
     recorder: Option<&dyn SubmissionRecorder>,
     signer_kind: Option<SubmissionSignerKind>,
@@ -2082,34 +2111,17 @@ where
                 continue;
             }
             Err(e) => {
-                // The bytes are already away, so the outcome is unknown and
-                // the caller gets the shape the recovery protocol is written
-                // against: the transaction hash, and a verb that settles it.
-                // Without a recorder there is nothing to settle, so the
-                // transport failure is reported as itself.
-                let Some(rec) = recorder else {
-                    return Err(map_rpc_error_generic(&e, url, timeout_secs));
-                };
-                rec.outcome(
-                    intent,
-                    &SubmissionOutcome::TransportAfterSend {
-                        error: format!(
-                            "the confirmation poll could not reach the endpoint: {}",
-                            url.scrub_display(&e)
-                        ),
-                    },
-                )
-                .await;
-                return Err(WalletError::Submission(SubmissionError::TxTimeout {
-                    tx_hash: intent.tx_hash.clone(),
-                    seconds: timeout_secs,
-                }));
+                let reason = format!(
+                    "the confirmation poll could not reach the endpoint: {}",
+                    url.scrub_display(&e)
+                );
+                return Err(outcome_unknown(recorder, intent, reason, timeout_secs).await);
             }
         };
 
         match record.status() {
             "SUCCESS" => {
-                let ledger = record.ledger().unwrap_or(0);
+                let ledger = record.ledger();
                 tracing::info!(
                     tx_hash = %redacted,
                     ledger,
@@ -2127,7 +2139,7 @@ where
                 }
                 return Ok(SubmissionResult {
                     tx_hash: intent.tx_hash.clone(),
-                    ledger,
+                    ledger: ledger.unwrap_or(0),
                     signer_kind,
                 });
             }
@@ -2135,6 +2147,7 @@ where
             "FAILED" => {
                 return Err(settle_failed_answer(
                     &record,
+                    operations,
                     tx_hash,
                     witness,
                     send_deadline,
@@ -2149,23 +2162,11 @@ where
             "NOT_FOUND" => {}
 
             other => {
-                let Some(rec) = recorder else {
-                    return Err(WalletError::Network(unexpected_status(url, "", other)));
-                };
-                rec.outcome(
-                    intent,
-                    &SubmissionOutcome::TransportAfterSend {
-                        error: format!(
-                            "the endpoint reported an unexpected transaction status: {}",
-                            url.scrub(other)
-                        ),
-                    },
-                )
-                .await;
-                return Err(WalletError::Submission(SubmissionError::TxTimeout {
-                    tx_hash: intent.tx_hash.clone(),
-                    seconds: timeout_secs,
-                }));
+                let reason = format!(
+                    "the endpoint reported an unexpected transaction status: {}",
+                    url.scrub(other)
+                );
+                return Err(outcome_unknown(recorder, intent, reason, timeout_secs).await);
             }
         }
 
@@ -2195,6 +2196,7 @@ where
 )]
 async fn settle_failed_answer(
     record: &TransactionRecord,
+    operations: &[Operation],
     tx_hash: [u8; 32],
     witness: FailureWitness<'_>,
     send_deadline: tokio::time::Instant,
@@ -2204,39 +2206,22 @@ async fn settle_failed_answer(
 ) -> WalletError {
     let redacted = redact_tx_hash(&intent.tx_hash);
     let confirmed = match witness {
-        FailureWitness::Primary => Ok(map_failed_record(record)),
+        FailureWitness::Primary => Ok(map_failed_record(record, operations)),
         FailureWitness::Oracle(Err(unbound)) => Err(unbound.to_owned()),
         FailureWitness::Oracle(Ok(oracle)) => oracle
             .transaction(&stellar_xdr::Hash(tx_hash), send_deadline)
             .await
             .and_then(|oracle_record| usable_oracle_failure(&oracle_record, &tx_hash))
-            .map(|result| map_failed_result(Some(&result))),
+            .map(|result| map_failed_result(Some(&result), operations)),
     };
     let err = match confirmed {
         Ok(err) => err,
         Err(unconfirmed) => {
-            tracing::warn!(
-                tx_hash = %redacted,
-                reason = %unconfirmed,
-                "submit_transaction_and_wait: the endpoint reported the transaction failed and \
-                 the oracle did not confirm it; the record stands"
+            let reason = format!(
+                "the endpoint reported the transaction FAILED and the oracle did not confirm it: \
+                 {unconfirmed}"
             );
-            if let Some(rec) = recorder {
-                rec.outcome(
-                    intent,
-                    &SubmissionOutcome::TransportAfterSend {
-                        error: format!(
-                            "the endpoint reported the transaction FAILED and the oracle did not \
-                             confirm it: {unconfirmed}"
-                        ),
-                    },
-                )
-                .await;
-            }
-            return WalletError::Submission(SubmissionError::TxTimeout {
-                tx_hash: intent.tx_hash.clone(),
-                seconds: timeout_secs,
-            });
+            return outcome_unknown(recorder, intent, reason, timeout_secs).await;
         }
     };
     tracing::warn!(
@@ -2282,7 +2267,7 @@ pub async fn confirm_oracle_failure_for_test(
         .transaction(&stellar_xdr::Hash(tx_hash), deadline)
         .await
         .and_then(|record| usable_oracle_failure(&record, &tx_hash))
-        .map(|result| map_failed_result(Some(&result)).code())
+        .map(|result| map_failed_result(Some(&result), &[]).code())
 }
 
 /// The result of the oracle's `FAILED` answer `record` when the answer can
@@ -2313,13 +2298,19 @@ fn usable_oracle_failure(
         .result()
         .map_err(|_| "the oracle's FAILED answer carries an undecodable result")?
         .ok_or("the oracle's FAILED answer carries no result")?;
-    if matches!(
-        result.result,
-        TransactionResultResult::TxSuccess(_) | TransactionResultResult::TxFeeBumpInnerSuccess(_)
-    ) {
+    if is_success_result(&result.result) {
         return Err("the oracle's FAILED answer carries a success result".to_owned());
     }
     Ok(result)
+}
+
+/// Whether `result` is that of a transaction that succeeded, plain or inside a
+/// fee bump.
+pub(crate) const fn is_success_result(result: &TransactionResultResult) -> bool {
+    matches!(
+        result,
+        TransactionResultResult::TxSuccess(_) | TransactionResultResult::TxFeeBumpInnerSuccess(_)
+    )
 }
 
 /// Sleeps `interval` before the next poll, or until `deadline` when that
@@ -2360,22 +2351,54 @@ async fn record_timeout(
     })
 }
 
+/// Reports a sent transaction whose outcome is unknown for `reason`, and
+/// builds the timeout the caller returns.
+///
+/// The bytes are away, so the caller gets the shape the recovery protocol is
+/// written against: the local transaction hash to settle, whether or not a
+/// recorder keeps the submission. That error has no field for the cause, so
+/// the log carries it. `reason` holds only scrubbed endpoint text.
+async fn outcome_unknown(
+    recorder: Option<&dyn SubmissionRecorder>,
+    intent: &SubmissionIntent,
+    reason: String,
+    timeout_secs: u64,
+) -> WalletError {
+    tracing::warn!(
+        tx_hash = %redact_tx_hash(&intent.tx_hash),
+        %reason,
+        "submit_transaction_and_wait: the outcome of the sent transaction is unknown"
+    );
+    if let Some(rec) = recorder {
+        rec.outcome(
+            intent,
+            &SubmissionOutcome::TransportAfterSend { error: reason },
+        )
+        .await;
+    }
+    WalletError::Submission(SubmissionError::TxTimeout {
+        tx_hash: intent.tx_hash.clone(),
+        seconds: timeout_secs,
+    })
+}
+
 /// Reports a send that did not return a transaction hash to the recorder, and
-/// builds the error the caller returns.
+/// builds the error the caller returns, with or without a recorder.
 ///
 /// Two classes, and they return different errors:
 ///
 /// - The endpoint refused the bytes with a real `TransactionResult`. The
-///   submission is reported as rejected, and the caller gets the refusal
-///   itself, with its result code. The bytes left the wallet, so the wallet's
+///   submission is reported as rejected, with `sequence_unused` as that result
+///   gives it, and the caller gets the refusal itself, with its result code.
+///   The bytes left the wallet, so the wallet's
 ///   [`WalletSubmissionRecorder`](crate::submission_record::WalletSubmissionRecorder)
 ///   retains the reservation, the receipt and the pending audit row.
 /// - Anything else left the outcome unknown. The layer cannot tell a refused
 ///   connection from a lost response, and by this point the same client has
 ///   already answered the identity probe and the signer fetch, so the failure
 ///   is mid-flight rather than a dead endpoint. The record stands and the
-///   caller gets the timeout shape, which is what the agent's recovery
-///   protocol is written against.
+///   caller gets the timeout shape of [`outcome_unknown`]. This includes an
+///   HTTP 401 or 403 answer: a credential code would hide the hash.
 ///
 /// Under [`FailureWitness::Oracle`], on Mainnet and protected Testnet, a
 /// refusal settles nothing either: it is the endpoint's word alone, and no
@@ -2386,68 +2409,39 @@ async fn handle_send_failure(
     recorder: Option<&dyn SubmissionRecorder>,
     intent: &SubmissionIntent,
     error: &stellar_rpc_client::Error,
+    sequence_unused: bool,
     url: &RpcEndpoint,
     timeout_secs: u64,
     witness: FailureWitness<'_>,
 ) -> WalletError {
-    let mapped = map_send_error(error, url, timeout_secs);
-    let definitive = is_definitive_send_refusal(error);
-
-    let Some(rec) = recorder else {
-        return mapped;
+    let reason = if is_definitive_send_refusal(error) {
+        let refusal = map_send_error(error, url, timeout_secs);
+        if !matches!(witness, FailureWitness::Oracle(_)) {
+            if let Some(rec) = recorder {
+                rec.outcome(
+                    intent,
+                    &SubmissionOutcome::Rejected {
+                        code: refusal.code().to_owned(),
+                        error: url.scrub_display(error),
+                        sequence_unused,
+                    },
+                )
+                .await;
+            }
+            return refusal;
+        }
+        format!(
+            "the endpoint refused the send with {}, which no independent answer confirms: {}",
+            refusal.code(),
+            url.scrub_display(error)
+        )
+    } else {
+        format!(
+            "the send did not complete and the endpoint's answer is unknown: {}",
+            url.scrub_display(error)
+        )
     };
-
-    if definitive && matches!(witness, FailureWitness::Oracle(_)) {
-        tracing::warn!(
-            tx_hash = %redact_tx_hash(&intent.tx_hash),
-            code = mapped.code(),
-            "submit_transaction_and_wait: the endpoint refused the send; without an independent \
-             witness the record stands"
-        );
-        rec.outcome(
-            intent,
-            &SubmissionOutcome::TransportAfterSend {
-                error: format!(
-                    "the endpoint refused the send with {}, which no independent answer \
-                     confirms: {}",
-                    mapped.code(),
-                    url.scrub_display(error)
-                ),
-            },
-        )
-        .await;
-        return WalletError::Submission(SubmissionError::TxTimeout {
-            tx_hash: intent.tx_hash.clone(),
-            seconds: timeout_secs,
-        });
-    }
-
-    if definitive {
-        rec.outcome(
-            intent,
-            &SubmissionOutcome::Rejected {
-                code: mapped.code().to_owned(),
-                error: url.scrub_display(error),
-            },
-        )
-        .await;
-        return mapped;
-    }
-
-    rec.outcome(
-        intent,
-        &SubmissionOutcome::TransportAfterSend {
-            error: format!(
-                "the send did not complete and the endpoint's answer is unknown: {}",
-                url.scrub_display(error)
-            ),
-        },
-    )
-    .await;
-    WalletError::Submission(SubmissionError::TxTimeout {
-        tx_hash: intent.tx_hash.clone(),
-        seconds: timeout_secs,
-    })
+    outcome_unknown(recorder, intent, reason, timeout_secs).await
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2465,15 +2459,14 @@ pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
         })
 }
 
-/// The marker `stellar-rpc-client` puts on a `sendTransaction` failure where
-/// no response body was read.
+/// The marker [`StellarRpcClient::send_transaction_response`] puts on a
+/// `sendTransaction` request that produced no answer with a status.
 ///
 /// `stellar_rpc_client::Error::TransactionSubmissionFailed` carries two
-/// unrelated conditions: a request that never produced a response, which the
-/// client prefixes with this marker, and an endpoint that answered
-/// `status: "ERROR"` with a decoded `TransactionResult`, whose message is that
-/// result. The two return different errors to the caller, so they have to be
-/// told apart.
+/// unrelated conditions. One is a request without such an answer, whose message
+/// starts with this marker. The other is an endpoint that answered
+/// `status: "ERROR"` with the result of a failure, whose message is that result.
+/// The two return different errors to the caller, so they have to be told apart.
 const SEND_NO_RESPONSE_MARKER: &str = "No status yet:";
 
 /// Returns true when the send step's failure is the endpoint's own verdict on
@@ -2485,24 +2478,20 @@ const SEND_NO_RESPONSE_MARKER: &str = "No status yet:";
 /// A lost response classified as a verdict reports a refusal code instead of
 /// the timeout shape for a transaction that can still apply.
 ///
-/// # Dependency coupling
+/// # Marker coupling
 ///
-/// The marker is the dependency's own wording, not a contract it publishes:
-/// `stellar-rpc-client`'s `send_transaction` builds it at
-/// `src/lib.rs`, in the arm that wraps a `jsonrpsee` request failure, while
-/// the arm that wraps an endpoint verdict carries the decoded
-/// `TransactionResult` instead. A version bump that rewords either arm
-/// reclassifies every transport failure as a verdict, which reports a
+/// The two producers are in the client module:
+/// [`StellarRpcClient::send_transaction_response`] writes the marker, and
+/// [`accepted_hash`](crate::client::accepted_hash) builds the message of a
+/// verdict from the decoded result. If the marker's wording changes at one place
+/// only, every transport failure counts as a verdict. The caller then gets a
 /// refusal code instead of the timeout shape for a transaction that may have
 /// been queued.
 ///
-/// Both sides are pinned against the real client by
 /// `a_transport_failure_after_the_record_returns_the_timeout_shape` and
 /// `a_refused_send_retains_the_reservation_and_sequence`
-/// (`tests/network/submission_record_integration.rs`), which drive a mocked endpoint
-/// through the real client. A reword fails those two rather than silently
-/// reclassifying submissions, so a `stellar-rpc-client` bump that turns them
-/// red is reporting this coupling, not a flake.
+/// (`tests/network/submission_record_integration.rs`) pin both sides with a
+/// mocked endpoint.
 fn is_definitive_send_refusal(error: &stellar_rpc_client::Error) -> bool {
     match error {
         stellar_rpc_client::Error::TransactionSubmissionFailed(detail) => {
@@ -2610,22 +2599,26 @@ pub(crate) fn replay_identity(
 #[path = "submit_destination_tests.rs"]
 pub(crate) mod destination_tests;
 
-/// Every payment operation's complete destination and transaction index.
-///
-/// Fee bumps read their inner transaction. Legacy envelopes return an empty list.
+/// The operations of `envelope`: those of the inner transaction for a fee bump,
+/// and none for a legacy envelope, which the wallet never sends.
+pub(crate) fn envelope_operations(envelope: &TransactionEnvelope) -> &[Operation] {
+    match envelope {
+        TransactionEnvelope::Tx(v1) => &v1.tx.operations,
+        TransactionEnvelope::TxFeeBump(fb) => {
+            let stellar_xdr::FeeBumpTransactionInnerTx::Tx(inner) = &fb.tx.inner_tx;
+            &inner.tx.operations
+        }
+        TransactionEnvelope::TxV0(_) => &[],
+    }
+}
+
+/// Every payment operation's complete destination and transaction index, over
+/// [`envelope_operations`].
 #[must_use]
 pub(crate) fn payment_operation_destinations(
     envelope: &TransactionEnvelope,
 ) -> Vec<OperationDestination> {
-    let tx = match envelope {
-        TransactionEnvelope::Tx(v1) => &v1.tx,
-        TransactionEnvelope::TxFeeBump(fb) => {
-            let stellar_xdr::FeeBumpTransactionInnerTx::Tx(inner) = &fb.tx.inner_tx;
-            &inner.tx
-        }
-        TransactionEnvelope::TxV0(_) => return Vec::new(),
-    };
-    tx.operations
+    envelope_operations(envelope)
         .iter()
         .enumerate()
         .filter_map(|(index, operation)| {
@@ -2691,8 +2684,16 @@ fn tx_hash_bytes(hex: &str) -> Result<[u8; 32], WalletError> {
 /// Best-effort heuristic for the second-layer mainnet guard. Catches
 /// programmatic callers that supply a mainnet RPC URL regardless of how
 /// the network passphrase is configured.
+///
+/// Only the host counts, because a path or a query names no network. A URL
+/// without a readable host is searched as a whole.
 fn is_mainnet_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
+    let parsed = url::Url::parse(url).ok();
+    let lower = parsed
+        .as_ref()
+        .and_then(url::Url::host_str)
+        .unwrap_or(url)
+        .to_lowercase();
     // Known SDF mainnet RPC hostnames.
     lower.contains("mainnet.stellar")
         || lower.contains("horizon.stellar.org")
@@ -2706,10 +2707,11 @@ fn is_mainnet_url(url: &str) -> bool {
 ///
 /// - `network_passphrase` equals the mainnet passphrase. This is the primary
 ///   check, and it holds for any provider whatever its hostname.
-/// - `rpc_url` matches a known mainnet host pattern (`mainnet.stellar`,
-///   `horizon.stellar.org`, or `pubnet`, compared case-insensitively). This
-///   heuristic complements the passphrase check for a mainnet endpoint paired
-///   with another network's passphrase.
+/// - The host of `rpc_url` matches a known mainnet pattern
+///   (`mainnet.stellar`, `horizon.stellar.org`, or `pubnet`, compared
+///   case-insensitively). A URL without a readable host is searched as a
+///   whole. This heuristic complements the passphrase check for a mainnet
+///   endpoint paired with another network's passphrase.
 ///
 /// Neither check establishes which network an endpoint serves. The endpoint
 /// probe in the submit path of [`submit_transaction_and_wait`] remains the
@@ -2786,7 +2788,7 @@ fn map_send_error(
     }
 }
 
-/// Maps a generic RPC error to [`WalletError`].
+/// Maps an RPC error other than a send refusal to [`WalletError`].
 ///
 /// `timeout_secs` is the actual caller-configured timeout, used in the
 /// `RpcTimeout` variant so the value is accurate rather than hardcoded.
@@ -2807,13 +2809,14 @@ fn map_rpc_error_generic(
         RpcErr::Xdr(_) => WalletError::Protocol(ProtocolError::XdrCodecFailed {
             detail: url.scrub_display(e),
         }),
-        _ => WalletError::Network(rpc_unreachable(url, "", e)),
+        _ => WalletError::Network(rpc_call_error(url, "", e)),
     }
 }
 
 /// Maps a `FAILED` `getTransaction` answer to its typed [`WalletError`].
 ///
-/// Decodes the answer's result XDR and delegates to [`map_failed_result`].
+/// Decodes the answer's result XDR and delegates to [`map_failed_result`] with
+/// `operations`, those of the wallet's own envelope.
 /// A result that does not decode yields [`LedgerError::OpFailed`] with op
 /// `unknown` and a reason naming the undecodable result, the variant
 /// [`map_failed_result`] gives an absent result, so the stable code stays
@@ -2829,9 +2832,12 @@ fn map_rpc_error_generic(
 /// Every `FAILED` arm that reads an endpoint's own `getTransaction` answer
 /// calls this, so the returned error and a receipt's `Failed { code }`
 /// derive from one path.
-pub(crate) fn map_failed_record(record: &TransactionRecord) -> WalletError {
+pub(crate) fn map_failed_record(
+    record: &TransactionRecord,
+    operations: &[Operation],
+) -> WalletError {
     match record.result() {
-        Ok(result) => map_failed_result(result.as_ref()),
+        Ok(result) => map_failed_result(result.as_ref(), operations),
         Err(e) => WalletError::Ledger(LedgerError::OpFailed {
             op: "unknown".to_owned(),
             result_code: format!("undecodable result XDR: {e}"),
@@ -2849,10 +2855,17 @@ pub(crate) fn map_failed_record(record: &TransactionRecord) -> WalletError {
 /// transaction order; with none, it maps to [`LedgerError::OpFailed`] with op
 /// `unknown`.
 ///
+/// `operations` are those of the envelope the wallet sent, never of an answer:
+/// a result names no asset, so the operation at the failed index does. An empty
+/// slice stands for an unknown envelope and leaves the asset out.
+///
 /// Ordinary confirmation and idempotent polling or recovery use `map_failed_record`.
 /// Authorized confirmation supplies a validated oracle result directly.
 /// These callers derive the reported failure code from the returned error.
-pub(crate) fn map_failed_result(result: Option<&TransactionResult>) -> WalletError {
+pub(crate) fn map_failed_result(
+    result: Option<&TransactionResult>,
+    operations: &[Operation],
+) -> WalletError {
     let Some(result) = result else {
         return WalletError::Ledger(LedgerError::OpFailed {
             op: "unknown".to_owned(),
@@ -2877,8 +2890,12 @@ pub(crate) fn map_failed_result(result: Option<&TransactionResult>) -> WalletErr
         TransactionResultResult::TxFailed(ops) => {
             // A failed transaction can hold successful results before the
             // operation that failed it, so report the first failure.
-            if let Some(failed_op) = ops.iter().find(|op| !operation_succeeded(op)) {
-                map_operation_result(failed_op)
+            if let Some((index, failed_op)) = ops
+                .iter()
+                .enumerate()
+                .find(|(_, op)| !operation_succeeded(op))
+            {
+                map_operation_result(failed_op, operations.get(index))
             } else {
                 WalletError::Ledger(LedgerError::OpFailed {
                     op: "unknown".to_owned(),
@@ -3010,16 +3027,19 @@ fn operation_succeeded(op: &OperationResult) -> bool {
 ///
 /// Uses typed enum matching on `OperationResultTr::Payment(PaymentResult::*)`
 /// so the mapping is stable against upstream XDR Debug-format changes.
-fn map_operation_result(op: &OperationResult) -> WalletError {
+/// `operation` is the wallet's operation that `op` answers, when it is known.
+fn map_operation_result(op: &OperationResult, operation: Option<&Operation>) -> WalletError {
     match op {
         OperationResult::OpInner(OperationResultTr::Payment(payment_result)) => {
             match payment_result {
                 PaymentResult::Underfunded => {
-                    WalletError::Ledger(LedgerError::InsufficientBalance {
-                        asset: "XLM".to_owned(),
-                        have: "unknown".to_owned(),
-                        need: "unknown".to_owned(),
-                    })
+                    let asset = match operation.map(|operation| &operation.body) {
+                        Some(OperationBody::Payment(payment)) => {
+                            strict_asset_string(&payment.asset).ok()
+                        }
+                        _ => None,
+                    };
+                    WalletError::Ledger(LedgerError::PaymentUnderfunded { asset })
                 }
                 PaymentResult::NoTrust => WalletError::Ledger(LedgerError::TrustlineMissing {
                     asset: "unknown".to_owned(),
@@ -3076,12 +3096,65 @@ mod failed_result_tests {
 
     /// The error a `TxFailed` result with `ops` maps to.
     fn tx_failed(ops: Vec<OperationResult>) -> WalletError {
+        tx_failed_of(ops, &[])
+    }
+
+    /// The error a `TxFailed` result with `ops` of an envelope with
+    /// `operations` maps to.
+    fn tx_failed_of(ops: Vec<OperationResult>, operations: &[Operation]) -> WalletError {
         let ops: VecM<OperationResult> = ops.try_into().unwrap();
-        map_failed_result(Some(&TransactionResult {
-            fee_charged: 100,
-            result: TransactionResultResult::TxFailed(ops),
-            ext: TransactionResultExt::V0,
-        }))
+        map_failed_result(
+            Some(&TransactionResult {
+                fee_charged: 100,
+                result: TransactionResultResult::TxFailed(ops),
+                ext: TransactionResultExt::V0,
+            }),
+            operations,
+        )
+    }
+    /// An underfunded payment names the asset of the operation at the failed
+    /// index, under one code.
+    #[test]
+    fn an_underfunded_payment_names_the_asset_of_its_operation() {
+        use stellar_xdr::{
+            AlphaNum4, Asset, AssetCode4, MuxedAccount, OperationBody, PaymentOp, Uint256,
+        };
+        let pay = |asset| Operation {
+            source_account: None,
+            body: OperationBody::Payment(PaymentOp {
+                destination: MuxedAccount::Ed25519(Uint256([2; 32])),
+                asset,
+                amount: 1,
+            }),
+        };
+        let issuer = stellar_strkey::ed25519::PublicKey([9; 32]).to_string();
+        let usdc = pay(Asset::CreditAlphanum4(AlphaNum4 {
+            asset_code: AssetCode4(*b"USDC"),
+            issuer: stellar_xdr::AccountId(stellar_xdr::PublicKey::PublicKeyTypeEd25519(Uint256(
+                [9; 32],
+            ))),
+        }));
+        let xlm = pay(Asset::Native);
+        let first = vec![payment(PaymentResult::Underfunded)];
+        let second = vec![
+            payment(PaymentResult::Success),
+            payment(PaymentResult::Underfunded),
+        ];
+        let of_usdc = format!("insufficient balance of USDC:{issuer}");
+        for (results, operations, text) in [
+            (&first, vec![usdc.clone()], of_usdc.as_str()),
+            (&first, vec![xlm.clone()], "insufficient balance of XLM"),
+            (&second, vec![xlm, usdc], of_usdc.as_str()),
+            (
+                &first,
+                vec![],
+                "insufficient balance of the payment's asset",
+            ),
+        ] {
+            let error = tx_failed_of(results.clone(), &operations);
+            assert_eq!(error.code(), "ledger.insufficient_balance");
+            assert_eq!(error.to_string(), text);
+        }
     }
 
     #[test]
@@ -3458,7 +3531,7 @@ mod tests {
         }
     }
 
-    /// An XDR error on the poll step keeps only the echoed host and port.
+    /// The generic mapping of an XDR error keeps only the echoed host and port.
     #[test]
     fn map_rpc_error_generic_scrubs_an_xdr_error() {
         match map_rpc_error_generic(&xdr_error(), &RpcEndpoint::plain(ENDPOINT), 30) {
@@ -3469,8 +3542,8 @@ mod tests {
         }
     }
 
-    /// A JSON-RPC error object on the poll step keeps only the echoed host
-    /// and port in its reason.
+    /// The generic mapping of a JSON-RPC error object keeps only the echoed
+    /// host and port in its reason.
     #[test]
     fn map_rpc_error_generic_scrubs_a_json_rpc_error_object() {
         for (case, raw) in ERROR_OBJECTS {
@@ -3489,6 +3562,11 @@ mod tests {
         assert!(is_mainnet_url("https://mainnet.stellar.org"));
         assert!(is_mainnet_url("https://soroban.mainnet.stellar.org"));
         assert!(is_mainnet_url("https://pubnet.example.org"));
+        assert!(is_mainnet_url("https://RPC.PUBNET.example.org/rpc"));
+        assert!(
+            is_mainnet_url("https://exa mple/pubnet"),
+            "the whole text of an unparsable URL counts"
+        );
     }
 
     #[test]
@@ -3496,6 +3574,10 @@ mod tests {
         assert!(!is_mainnet_url("https://soroban-testnet.stellar.org"));
         assert!(!is_mainnet_url("http://localhost:8000"));
         assert!(!is_mainnet_url("https://horizon-testnet.stellar.org"));
+        assert!(
+            !is_mainnet_url("https://rpc.example.org/pubnet?net=mainnet.stellar"),
+            "only the host names the network"
+        );
     }
 
     #[test]
@@ -3625,27 +3707,12 @@ mod tests {
         );
     }
 
-    /// Typed mapping of PAYMENT_UNDERFUNDED returns `LedgerError::InsufficientBalance`.
-    #[test]
-    fn map_operation_result_underfunded_surfaces_insufficient_balance() {
-        use stellar_xdr::OperationResultTr;
-        let op = OperationResult::OpInner(OperationResultTr::Payment(PaymentResult::Underfunded));
-        let err = map_operation_result(&op);
-        assert!(
-            matches!(
-                err,
-                WalletError::Ledger(LedgerError::InsufficientBalance { .. })
-            ),
-            "PAYMENT_UNDERFUNDED must map to InsufficientBalance, got: {err:?}"
-        );
-    }
-
     /// Typed map for NO_TRUST surfaces TrustlineMissing.
     #[test]
     fn map_operation_result_no_trust_surfaces_trustline_missing() {
         use stellar_xdr::OperationResultTr;
         let op = OperationResult::OpInner(OperationResultTr::Payment(PaymentResult::NoTrust));
-        let err = map_operation_result(&op);
+        let err = map_operation_result(&op, None);
         assert!(
             matches!(
                 err,
@@ -3673,7 +3740,7 @@ mod tests {
             result: TransactionResultResult::TxBadSeq,
             ext: TransactionResultExt::V0,
         };
-        let err = map_failed_result(Some(&result));
+        let err = map_failed_result(Some(&result), &[]);
         assert!(
             matches!(
                 err,
@@ -3720,7 +3787,7 @@ mod tests {
             ext: TransactionResultExt::V0,
         };
 
-        let err = map_failed_result(Some(&tx_result));
+        let err = map_failed_result(Some(&tx_result), &[]);
 
         // Must be FeeBumpInnerRejected, not a generic OpFailed.
         let (inner_result_code, inner_tx_hash_redacted) = match &err {
@@ -3802,7 +3869,7 @@ mod tests {
             ext: TransactionResultExt::V0,
         };
 
-        let err = map_failed_result(Some(&tx_result));
+        let err = map_failed_result(Some(&tx_result), &[]);
         // Must NOT be FeeBumpInnerRejected, the inner tx applied.
         // Maps to the defensive OpFailed arm.
         assert!(
@@ -3846,12 +3913,81 @@ mod tests {
         }
     }
 
+    /// A lost send answer and both error exits of the poll return the hash of
+    /// the sent transaction, with and without a recorder.
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_outcome_returns_the_hash_without_a_recorder() {
+        let intent = poll_intent();
+        let endpoint = RpcEndpoint::plain(ENDPOINT);
+        let recorder = Outcomes::default();
+        for recorder in [None, Some(&recorder as &dyn SubmissionRecorder)] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut errors = vec![
+                handle_send_failure(
+                    recorder,
+                    &intent,
+                    &stellar_rpc_client::Error::JsonRpc(
+                        jsonrpsee_core::ClientError::RequestTimeout,
+                    ),
+                    false,
+                    &endpoint,
+                    2,
+                    FailureWitness::Primary,
+                )
+                .await,
+            ];
+            for unusable in ["error", "status"] {
+                errors.push(
+                    poll_for_confirmation(
+                        || {
+                            std::future::ready(if unusable == "error" {
+                                Err(stellar_rpc_client::Error::InvalidResponse)
+                            } else {
+                                Ok(answer("UNKNOWN_FUTURE_STATUS"))
+                            })
+                        },
+                        &endpoint,
+                        deadline,
+                        2,
+                        &intent,
+                        &[],
+                        [0xcd; 32],
+                        recorder,
+                        None,
+                        FailureWitness::Primary,
+                    )
+                    .await
+                    .unwrap_err(),
+                );
+            }
+            for error in errors {
+                assert!(
+                    matches!(
+                        &error,
+                        WalletError::Submission(SubmissionError::TxTimeout { tx_hash, seconds: 2 })
+                            if *tx_hash == intent.tx_hash
+                    ),
+                    "{error:?}"
+                );
+            }
+        }
+        let recorded = recorder.0.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert!(
+            recorded
+                .iter()
+                .all(|outcome| matches!(outcome, SubmissionOutcome::TransportAfterSend { .. })),
+            "{recorded:?}"
+        );
+    }
+
     #[tokio::test]
     async fn unbound_oracle_failed_answer_reports_uncertainty() {
         let recorder = Outcomes::default();
         let intent = poll_intent();
         let error = settle_failed_answer(
             &answer("FAILED"),
+            &[],
             [0xcd; 32],
             FailureWitness::Oracle(Err("the authorization binds no signed oracle host")),
             tokio::time::Instant::now() + Duration::from_secs(2),
@@ -3873,7 +4009,8 @@ mod tests {
         let error = handle_send_failure(
             Some(&recorder),
             &poll_intent(),
-            &stellar_rpc_client::Error::TransactionSubmissionFailed("TxBadSeq".into()),
+            &stellar_rpc_client::Error::TransactionSubmissionFailed("TxBadAuth".into()),
+            true,
             &RpcEndpoint::plain("https://rpc.example.invalid"),
             2,
             FailureWitness::Oracle(Err("the profile names no oracle")),
@@ -3942,6 +4079,7 @@ mod tests {
                 deadline,
                 1,
                 &intent,
+                &[],
                 [0xcd; 32],
                 Some(&recorder),
                 None,
@@ -3991,6 +4129,7 @@ mod tests {
             deadline,
             1,
             &intent,
+            &[],
             [0xcd; 32],
             Some(&recorder),
             None,
@@ -4125,6 +4264,7 @@ mod tests {
                     send_deadline,
                     timeout.as_secs(),
                     intent,
+                    &[],
                     [0xcd; 32],
                     Some(recorder),
                     None,
@@ -4388,7 +4528,7 @@ mod tests {
         assert_eq!(
             outcomes,
             [SubmissionOutcome::Success {
-                ledger: 7,
+                ledger: Some(7),
                 created_at: None,
             }]
         );
@@ -4468,6 +4608,7 @@ mod tests {
             vec![SubmissionOutcome::Rejected {
                 code: "network.rpc_timeout".to_owned(),
                 error: "past send-by".to_owned(),
+                sequence_unused: false,
             }]
         );
     }

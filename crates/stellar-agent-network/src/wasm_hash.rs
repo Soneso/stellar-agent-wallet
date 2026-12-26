@@ -446,8 +446,9 @@ async fn fetch_single_wasm_hash(
 ///   CAP-85 external reference whose owner's persistent executable-tag entry
 ///   holds a 32-byte hash.
 /// - `None` when the key is absent, is a Stellar Asset Contract, fails
-///   bounded XDR decoding, is not a `ContractInstance`, or is an external
-///   reference whose tag entry is absent, undecodable, or not a 32-byte hash.
+///   bounded XDR decoding, is not a `ContractInstance`, was answered with the
+///   data of another entry, or is an external reference whose tag entry is
+///   absent, foreign, undecodable, or not a 32-byte hash.
 ///
 /// External references are resolved with one follow-up `getLedgerEntries`
 /// request on the same endpoint for all distinct tag keys found.
@@ -557,8 +558,9 @@ fn decode_untrusted_entry_data(xdr_b64: &str) -> Result<LedgerEntryData, stellar
 }
 
 /// Requests `keys` from one endpoint and returns decoded `LedgerEntryData`
-/// aligned with `keys`. Every slot whose key equals a returned entry's key is
-/// filled; malformed or unrequested entries leave their slot `None`.
+/// aligned with `keys`. Every slot whose key equals the key of a returned entry
+/// and the key its data names is filled; a malformed, unrequested or foreign
+/// entry leaves its slot `None`.
 async fn fetch_entries_by_key(
     client: &StellarRpcClient,
     keys: &[LedgerKey],
@@ -576,6 +578,9 @@ async fn fetch_entries_by_key(
         let Ok(entry_data) = decode_untrusted_entry_data(&entry_result.xdr) else {
             continue;
         };
+        if entry_data.to_key() != response_key {
+            continue;
+        }
         for (slot, key) in by_pos.iter_mut().zip(keys) {
             if key == &response_key {
                 *slot = Some(entry_data.clone());
@@ -1376,6 +1381,33 @@ mod tests {
                 .expect("encode"),
             fixture_key
         );
+    }
+
+    /// The data of another entry under a requested key fills no slot.
+    #[tokio::test]
+    async fn fetch_entries_by_key_leaves_the_slot_of_a_foreign_entry_empty() {
+        let own = entry(&xdr_fixtures::contract_instance_ledger_entries_json(
+            TEST_CONTRACT,
+            [1; 32],
+        ));
+        let mut foreign = own.clone();
+        foreign["xdr"] = entry(&xdr_fixtures::contract_instance_ledger_entries_json(
+            OWNER, [1; 32],
+        ))["xdr"]
+            .clone();
+        let key = contract_instance_ledger_key(TEST_CONTRACT).expect("valid contract");
+        for (served, filled) in [(own, true), (foreign, false)] {
+            let server = KeyedLedgerEntriesResponder::new()
+                .with_entry(served)
+                .serve()
+                .await;
+            let client = StellarRpcClient::new(&server.uri()).expect("valid URL");
+            let entries = fetch_entries_by_key(&client, std::slice::from_ref(&key))
+                .await
+                .expect("fetch succeeds");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].is_some(), filled);
+        }
     }
 
     #[tokio::test]

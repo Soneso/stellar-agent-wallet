@@ -843,7 +843,16 @@ fn assert_presend_adapter_closure() {
                         "Rejected"
                     );
                     assert!(value.rest.is_none());
-                    assert_eq!(value.fields.len(), 2);
+                    assert_eq!(value.fields.len(), 3);
+                    let unused = &value.fields[2];
+                    assert!(
+                        matches!(&unused.member, Member::Named(member) if member == "sequence_unused")
+                    );
+                    assert!(
+                        matches!(&unused.expr, Expr::Lit(literal)
+                            if matches!(&literal.lit, syn::Lit::Bool(value) if !value.value)),
+                        "an exposed envelope keeps its sequence number"
+                    );
                     for (field, name) in value.fields.iter().zip(["code", "error"]) {
                         assert!(matches!(&field.member, Member::Named(member) if member == name));
                         let Expr::MethodCall(clone) = &field.expr else {

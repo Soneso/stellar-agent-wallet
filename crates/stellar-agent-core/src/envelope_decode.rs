@@ -1355,9 +1355,13 @@ fn muxed_account_to_display_strkey(muxed: &stellar_xdr::MuxedAccount) -> String 
     }
 }
 
-/// Renders an asset as `"XLM"` or `"CODE:Gissuer"`, refusing every asset code
-/// that [`strict_asset_code`] refuses.
-fn strict_asset_string(asset: &stellar_xdr::Asset) -> Result<String, EnvelopeDecodeError> {
+/// Renders an asset as `"XLM"` or `"CODE:Gissuer"`.
+///
+/// # Errors
+///
+/// Returns [`EnvelopeDecodeError::AssetCodeInvalid`] for every asset code that
+/// [`strict_asset_code`] refuses.
+pub fn strict_asset_string(asset: &stellar_xdr::Asset) -> Result<String, EnvelopeDecodeError> {
     match asset {
         stellar_xdr::Asset::Native => Ok("XLM".to_owned()),
         stellar_xdr::Asset::CreditAlphanum4(a) => Ok(format!(

@@ -39,7 +39,7 @@ use stellar_xdr::{
 };
 
 use crate::builder::Asset;
-use crate::client::{GET_LEDGER_ENTRIES_FAILED, RpcEndpoint, StellarRpcClient, rpc_unreachable};
+use crate::client::{GET_LEDGER_ENTRIES_FAILED, RpcEndpoint, StellarRpcClient, rpc_call_error};
 use crate::counterparty::validation::is_valid_ldh_home_domain;
 use crate::rpc_endpoint::{ReadClientError, ReadEndpoint, build_read_client};
 
@@ -791,12 +791,10 @@ impl SignerView {
 ///
 /// - [`WalletError::Network`] wrapping [`NetworkError::AccountNotFound`] if the
 ///   account does not exist on the network.
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcTimeout`] if the RPC
-///   request times out.
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcCredentialRejected`]
 ///   if the endpoint answers HTTP 401 or 403.
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if the
-///   endpoint is unreachable.
+///   request fails otherwise, a transport timeout included.
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcResponseMalformed`]
 ///   if the response holds the same ledger key twice, carries a native
 ///   trustline entry, a substituted account or asset, any unrequested ledger
@@ -1197,7 +1195,9 @@ pub async fn fetch_account_signers(
         client.inner.get_ledger_entries(&keys).await
     })
     .await
-    .map_err(|e| map_signer_fetch_error(&e, &client.url))?;
+    .map_err(|e| {
+        WalletError::Network(rpc_call_error(&client.url, GET_LEDGER_ENTRIES_FAILED, &e))
+    })?;
 
     let entries = response.entries.unwrap_or_default();
     let mut signers_by_account: BTreeMap<String, Vec<[u8; 32]>> = BTreeMap::new();
@@ -1480,14 +1480,19 @@ fn project_home_domain(bytes: &[u8]) -> Option<String> {
 /// If absent, returns `None`. The returned bytes are the raw `DataValue`
 /// payload (UTF-8 or binary, up to 64 bytes per the Stellar protocol).
 ///
+/// Only the requested entry is accepted: its key and its data must both name
+/// `account_id` and `data_key`. An endpoint can still omit the entry, which
+/// reads as absence.
+///
 /// # Errors
 ///
 /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if
-///   the key or returned XDR cannot be encoded / decoded.
+///   `account_id` or `data_key` does not form a ledger key, or if the answer
+///   carries another entry, the same entry twice, or XDR that does not decode.
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcCredentialRejected`]
 ///   if the endpoint answers HTTP 401 or 403.
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] or
-///   [`NetworkError::RpcTimeout`] on other transport errors.
+/// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if the
+///   request fails otherwise, a transport timeout included.
 ///
 /// # Panics
 ///
@@ -1541,39 +1546,10 @@ pub async fn fetch_data_entry(
         data_name,
     });
 
-    let response = client
-        .inner
-        .get_ledger_entries(&[ledger_key])
-        .await
-        .map_err(|e| map_rpc_error_generic(&e, &client.url))?;
-
-    let entries = response.entries.unwrap_or_default();
-    if entries.is_empty() {
-        return Ok(None);
-    }
-
-    // Decode the first (and only) entry's XDR.
-    // The RPC returns `LedgerEntryResult.xdr` as `LedgerEntryData` XDR
-    // (not a full `LedgerEntry`), matching the `get_ledger_entries` wire
-    // format verified against rs-stellar-rpc-client line ~1140.
-    // Data entry XDR comes from an untrusted RPC response; bounded limits
-    // prevent a malformed nested structure from exhausting the stack.
-    let xdr_str = &entries[0].xdr;
-    let entry_data = LedgerEntryData::from_xdr_base64(
-        xdr_str,
-        stellar_agent_xdr_limits::untrusted_decode_limits(xdr_str.len()),
-    )
-    .map_err(|e| {
-        WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!("failed to decode DataEntry XDR: {e}"),
-        })
-    })?;
-
-    match entry_data {
-        LedgerEntryData::Data(data_entry) => Ok(Some(data_entry.data_value.0.to_vec())),
-        other => Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!("expected DataEntry, got {:?}", other.discriminant()),
-        })),
+    match fetch_single_ledger_entry(client, &ledger_key, "account data").await? {
+        None => Ok(None),
+        Some(LedgerEntryData::Data(data_entry)) => Ok(Some(data_entry.data_value.0.to_vec())),
+        Some(_) => Err(invalid_ledger_record("account data answer carries another kind").into()),
     }
 }
 
@@ -1585,18 +1561,20 @@ pub async fn fetch_data_entry(
 /// balance projection of [`fetch_account`].
 ///
 /// The answer is matched by the requested key: every returned entry must
-/// carry that key and decode to a trustline of the requested account and
-/// asset. No entry means the account holds no trustline for the asset.
+/// carry that key, and its data must name the same account and asset. No entry
+/// means the account holds no trustline for the asset.
 ///
 /// # Errors
 ///
 /// - [`ValidationError::AddressInvalid`] when `account_id` is not a G-strkey.
 /// - [`ProtocolError::XdrCodecFailed`] when the answer carries another key,
-///   the same key twice, entry data that does not decode, or a trustline
-///   whose account or asset differs from the request.
-/// - [`NetworkError::RpcUnreachable`] when the read fails; the reason carries
-///   the server text scrubbed of the endpoint's credential forms and of every
-///   URL part but host and port.
+///   the same key twice, entry data that does not decode, or the data of
+///   another entry.
+/// - [`NetworkError::RpcCredentialRejected`] when the endpoint answers HTTP
+///   401 or 403.
+/// - [`NetworkError::RpcUnreachable`] when the read fails otherwise; the reason
+///   carries the server text scrubbed of the endpoint's credential forms and of
+///   every URL part but host and port.
 pub async fn fetch_trustline_entry(
     client: &StellarRpcClient,
     account_id: &str,
@@ -1606,30 +1584,18 @@ pub async fn fetch_trustline_entry(
         .map_err(|_| WalletError::Validation(ValidationError::address_argument("account_id")))?;
     let xdr_account_id = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0)));
     let key = LedgerKey::Trustline(LedgerKeyTrustLine {
-        account_id: xdr_account_id.clone(),
+        account_id: xdr_account_id,
         asset: asset.clone(),
     });
     tracing::debug!(
         account_id = %redact_account_id(account_id),
         "fetch_trustline_entry: querying RPC"
     );
-    let unusable = |detail: &str| {
-        WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!("trustline answer {detail}"),
-        })
-    };
-    let Some(data) = fetch_single_ledger_entry(client, &key, "trustline").await? else {
-        return Ok(None);
-    };
-    let LedgerEntryData::Trustline(trustline) = data else {
-        return Err(unusable("carries an entry that is not a trustline"));
-    };
-    if trustline.account_id != xdr_account_id || trustline.asset != *asset {
-        return Err(unusable(
-            "carries a trustline of another account or asset than the requested one",
-        ));
+    match fetch_single_ledger_entry(client, &key, "trustline").await? {
+        None => Ok(None),
+        Some(LedgerEntryData::Trustline(trustline)) => Ok(Some(trustline)),
+        Some(_) => Err(invalid_ledger_record("trustline answer carries another kind").into()),
     }
-    Ok(Some(trustline))
 }
 
 /// A ledger read failure, separating endpoint failures from invalid returned records.
@@ -1658,6 +1624,8 @@ fn invalid_ledger_record(detail: impl Into<String>) -> LedgerReadError {
     }))
 }
 
+/// Requests `key` and returns the data of its entry, or `None` when the
+/// endpoint returns none. `kind` names the entry in a refusal.
 async fn fetch_single_ledger_entry(
     client: &StellarRpcClient,
     key: &LedgerKey,
@@ -1670,6 +1638,10 @@ async fn fetch_single_ledger_entry(
     single_ledger_entry(response, key, kind)
 }
 
+/// The one entry of `response`, which must be the entry of `key`.
+///
+/// The answer carries the key and the data apart, so both are compared: an
+/// endpoint can return the data of another entry under the requested key.
 fn single_ledger_entry(
     response: stellar_rpc_client::GetLedgerEntriesResponse,
     key: &LedgerKey,
@@ -1696,6 +1668,11 @@ fn single_ledger_entry(
             stellar_agent_xdr_limits::untrusted_decode_limits(entry.xdr.len()),
         )
         .map_err(|_| unusable("carries entry data that does not decode"))?;
+        if &data.to_key() != key {
+            return Err(unusable(
+                "carries the data of an entry other than the requested one",
+            ));
+        }
         found = Some(data);
     }
     Ok(found)
@@ -1714,57 +1691,27 @@ pub async fn fetch_claimable_balance_entry(
     let key = LedgerKey::ClaimableBalance(stellar_xdr::LedgerKeyClaimableBalance {
         balance_id: id.clone(),
     });
-    let Some(data) = fetch_single_ledger_entry(client, &key, "claimable balance").await? else {
-        return Ok(None);
-    };
-    match data {
-        LedgerEntryData::ClaimableBalance(entry) if entry.balance_id == *id => Ok(Some(entry)),
-        _ => Err(invalid_ledger_record(
-            "claimable balance answer carries another kind or balance ID",
+    match fetch_single_ledger_entry(client, &key, "claimable balance").await? {
+        None => Ok(None),
+        Some(LedgerEntryData::ClaimableBalance(entry)) => Ok(Some(entry)),
+        Some(_) => Err(invalid_ledger_record(
+            "claimable balance answer carries another kind",
         )),
     }
 }
 
-/// Maps a generic `stellar_rpc_client::Error` to a [`WalletError`] without
-/// an account-ID context. Used by operations that are not account-specific
-/// (e.g. data-entry lookups that already validated the account separately).
+/// Maps the failed `getLedgerEntries` request of [`fetch_account`] to a
+/// [`WalletError`].
 ///
 /// Every text field takes the error display scrubbed with
-/// [`RpcEndpoint::scrub`], because that display can carry server text. An
-/// HTTP 401 or 403 answer is the endpoint refusing the credential, so it maps
-/// to [`NetworkError::RpcCredentialRejected`], as the identity request does.
+/// [`RpcEndpoint::scrub`], because that display can carry server text. Every
+/// error other than a failed XDR decoding is the one [`rpc_call_error`] builds.
 fn map_rpc_error_generic(e: &RpcError, endpoint: &RpcEndpoint) -> WalletError {
     match e {
-        RpcError::TransactionSubmissionTimeout => WalletError::Network(NetworkError::RpcTimeout {
-            url: endpoint.authority(),
-            timeout_secs: 30,
-        }),
         RpcError::Xdr(_) => WalletError::Protocol(ProtocolError::XdrCodecFailed {
             detail: endpoint.scrub_display(e),
         }),
-        _ => match crate::retry::rejected_status(e) {
-            Some(status @ (401 | 403)) => {
-                WalletError::Network(NetworkError::RpcCredentialRejected {
-                    url: endpoint.authority(),
-                    status,
-                })
-            }
-            _ => WalletError::Network(rpc_unreachable(endpoint, "", e)),
-        },
-    }
-}
-
-/// Maps a failed signer-set `getLedgerEntries` read against `endpoint` to
-/// [`NetworkError::RpcUnreachable`], with the server text scrubbed. An HTTP
-/// 401 or 403 answer maps to [`NetworkError::RpcCredentialRejected`], as the
-/// other account reads do.
-fn map_signer_fetch_error(e: &RpcError, endpoint: &RpcEndpoint) -> WalletError {
-    match crate::retry::rejected_status(e) {
-        Some(status @ (401 | 403)) => WalletError::Network(NetworkError::RpcCredentialRejected {
-            url: endpoint.authority(),
-            status,
-        }),
-        _ => WalletError::Network(rpc_unreachable(endpoint, GET_LEDGER_ENTRIES_FAILED, e)),
+        _ => WalletError::Network(rpc_call_error(endpoint, "", e)),
     }
 }
 
@@ -2645,25 +2592,6 @@ mod tests {
         }
     }
 
-    /// A failed signer-set read keeps its prefix and only the echoed host and
-    /// port of the server text.
-    #[test]
-    fn map_signer_fetch_error_scrubs_the_server_text() {
-        for (case, raw) in ERROR_OBJECTS {
-            match map_signer_fetch_error(&call_error(raw), &RpcEndpoint::plain(ENDPOINT)) {
-                WalletError::Network(NetworkError::RpcUnreachable { url, reason }) => {
-                    assert_eq!(url, ENDPOINT_AUTHORITY, "{case}");
-                    assert!(
-                        reason.starts_with("getLedgerEntries failed: "),
-                        "{case}: the prefix stays: {reason}"
-                    );
-                    assert_scrubbed(case, &reason);
-                }
-                other => panic!("{case}: expected RpcUnreachable, got {other:?}"),
-            }
-        }
-    }
-
     fn test_account_id(g: &str) -> AccountId {
         let pk = stellar_strkey::ed25519::PublicKey::from_string(g).unwrap();
         AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0)))
@@ -2771,6 +2699,32 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn the_data_entry_of_another_name_or_account_refuses() {
+            use stellar_agent_test_support::xdr_fixtures::{data_entry_xdr, data_ledger_key_xdr};
+
+            const NAME: &str = "config.memo_required";
+            for (foreign, accepted) in [
+                (data_entry_xdr(OWNER, "config.other", b"0"), false),
+                (data_entry_xdr(OTHER, NAME, b"0"), false),
+                (data_entry_xdr(OWNER, NAME, b"0"), true),
+            ] {
+                let server = answer(serde_json::json!([{
+                    "key": data_ledger_key_xdr(OWNER, NAME),
+                    "xdr": foreign,
+                    "lastModifiedLedgerSeq": 6,
+                }]))
+                .await;
+                let client = StellarRpcClient::new(&server.uri()).unwrap();
+                let read = fetch_data_entry(&client, OWNER, NAME).await;
+                if accepted {
+                    assert_eq!(read.unwrap(), Some(b"0".to_vec()));
+                } else {
+                    assert_eq!(read.unwrap_err().code(), "protocol.xdr_codec_failed");
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn an_entry_of_another_account_or_asset_refuses() {
             for wrong in [entry(OTHER, usd(ISSUER)), entry(OWNER, usd(OTHER))] {
                 let server = answer(serde_json::json!([{
@@ -2779,7 +2733,7 @@ mod tests {
                     "lastModifiedLedgerSeq": 6,
                 }]))
                 .await;
-                assert!(codec_detail(read(&server).await).contains("another account or asset"));
+                assert!(codec_detail(read(&server).await).contains("other than the requested"));
             }
         }
 

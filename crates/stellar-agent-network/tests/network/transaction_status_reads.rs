@@ -288,6 +288,48 @@ async fn idempotent_receipt_confirms_with_undecodable_meta() {
     assert_eq!(receipt.ledger, Some(LEDGER));
 }
 
+/// The idempotent receipt path stores no ledger for a success that reports
+/// none or reports 0.
+#[tokio::test]
+async fn idempotent_receipt_stores_no_ledger_when_none_is_reported() {
+    for (sequence, ledger) in [(504, json!(null)), (505, json!(0))] {
+        let envelope = envelope(0x26, sequence);
+        let dir = tempfile::tempdir().unwrap();
+        let store = ReceiptStore::open_at(dir.path(), "status-reads").unwrap();
+        let server = MockServer::start().await;
+        mount_send(&server, &envelope).await;
+        let mut answer = success_with_undecodable_meta(envelope.tx_hash_hex());
+        answer["ledger"] = ledger;
+        mount_get_transaction(&server, answer).await;
+
+        let result = submit_transaction_idempotent(
+            &StellarRpcClient::new(&server.uri()).unwrap(),
+            envelope.envelope_xdr(),
+            Duration::from_secs(30),
+            TESTNET_PASSPHRASE,
+            &store,
+            100,
+        )
+        .await
+        .expect("a success confirms without a ledger");
+
+        assert_eq!(result.ledger, 0);
+        let receipt = store
+            .get(&stellar_agent_network::envelope_hash_hex(
+                envelope.envelope_xdr(),
+            ))
+            .unwrap()
+            .expect("receipt");
+        assert_eq!(receipt.status, ReceiptStatus::Success);
+        assert_eq!(receipt.ledger, None);
+        // A read turns a stored 0 into `None`, so the file itself is checked.
+        let stored = std::fs::read_to_string(store.file_path().unwrap()).unwrap();
+        let stored = stored.split_whitespace().collect::<String>();
+        assert!(stored.contains(r#""state":"success""#), "{stored}");
+        assert!(!stored.contains(r#""ledger":"#), "{stored}");
+    }
+}
+
 /// The idempotent receipt path finalizes `Failed` with `ledger.op_failed` for
 /// a FAILED answer whose result does not decode.
 #[tokio::test]

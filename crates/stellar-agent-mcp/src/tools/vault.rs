@@ -1339,7 +1339,7 @@ pub(super) mod shared_step_tests {
         let mut server = WalletServer::new(profile).unwrap();
         server.policy_engine = std::sync::Arc::new(RequireApprovalEngine);
         let other_host = stellar_agent_test_support::second_loopback_host(&rpc.uri());
-        let mainnet_host = format!("{other_host}/pubnet");
+        let mainnet_host = other_host.replace("localhost", "pubnet.localhost");
         for (chain_id, amount, floor, secondary, code) in [
             (
                 "stellar:testnet",

@@ -128,7 +128,8 @@
 //!   `audit.chain_broken` for a broken chain, where the profile has an audit
 //!   writer. The receipt remains clearable for a retry.
 //! - **Endpoint failure.** A reconciliation read of the primary for an ordinary testnet exposure failed, and the reservation stood. Refused with
-//!   `network.rpc_unreachable`, the code `tx status` reports when the
+//!   `network.rpc_unreachable`, or `network.rpc_credential_refused` for an
+//!   HTTP 401 or 403 answer, the codes `tx status` reports when the
 //!   endpoint cannot be asked; nothing more changes. The legacy reconciliation pass sends no chain request for a protected exposure and keeps unexpired reservations pending.
 //! - **Untimed hold.** Without `--acknowledge-unbounded`, refused with
 //!   `submission.unbounded_exposure`. With it, the receipt is cleared and the
@@ -2287,8 +2288,9 @@ impl OracleVeto {
 /// clear: `submission.not_clearable`. So does a transaction status `veto`
 /// refuses. An identity or transaction read that fails in transport or does
 /// not answer by `deadline` is an unreachable endpoint and keeps its cause:
-/// `network.rpc_unreachable`. A `NOT_FOUND` from the oracle refuses nothing:
-/// the acknowledgement and reconciliation decide.
+/// `network.rpc_unreachable`. An HTTP 401 or 403 answer to either read keeps
+/// `network.rpc_credential_refused`. A `NOT_FOUND` from the oracle refuses
+/// nothing: the acknowledgement and reconciliation decide.
 async fn oracle_precheck(
     oracle: &stellar_agent_network::StellarRpcClient,
     requirements: stellar_agent_core::profile::ProtectionRequirements,
@@ -2343,11 +2345,7 @@ async fn oracle_precheck(
             .await
         {
             Ok(Ok(answer)) => answer,
-            Ok(Err(e)) => {
-                return Err(Envelope::<()>::err(
-                    &stellar_agent_core::error::WalletError::Network(e),
-                ));
-            }
+            Ok(Err(e)) => return Err(Envelope::<()>::err(&e)),
             Err(_) => {
                 return Err(Envelope::<()>::err(
                     &stellar_agent_core::error::WalletError::Network(
@@ -4146,6 +4144,37 @@ mod tests {
             elapsed < DEADLINE + std::time::Duration::from_secs(1),
             "the deadline ends the wait: {elapsed:?}"
         );
+    }
+
+    /// An oracle that refuses the credential refuses the clear with the
+    /// credential code.
+    #[tokio::test]
+    async fn an_oracle_that_refuses_the_credential_refuses_the_clear() {
+        use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+        use wiremock::{Mock, ResponseTemplate, matchers::body_partial_json};
+
+        for status in [401, 403] {
+            let (server, oracle) = oracle_reporting(MAINNET_PASSPHRASE, "NOT_FOUND").await;
+            Mock::given(body_partial_json(
+                serde_json::json!({ "method": "getTransaction" }),
+            ))
+            .respond_with(ResponseTemplate::new(status))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+            let checked = oracle_precheck(
+                &oracle,
+                protected_chains()[0].0,
+                &unnamed_profile(),
+                &"ae".repeat(32),
+                oracle_deadline(),
+                OracleVeto::SuccessAndFailure,
+            )
+            .await;
+            let (code, message) = oracle_refusal_error(checked);
+            assert_eq!(code, "network.rpc_credential_refused");
+            assert!(message.contains(&format!("HTTP {status}")), "{message}");
+        }
     }
 
     /// `clear_decision` refuses a `cleared_by_operator` receipt with the

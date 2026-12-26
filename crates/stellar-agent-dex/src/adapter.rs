@@ -666,7 +666,7 @@ mod tests {
                 MAINNET_REFUSAL,
             ),
             (
-                ("stellar:testnet", Some(TESTNET_PASSPHRASE), "/pubnet"),
+                ("stellar:testnet", Some(TESTNET_PASSPHRASE), "pubnet."),
                 |_| {},
                 MAINNET_REFUSAL,
             ),
@@ -711,9 +711,10 @@ mod tests {
 
         let endpoint = stellar_agent_test_support::ConnectionCounter::start().unwrap();
         let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([0x61; 32]);
-        for ((chain_id, passphrase, url_suffix), edit, text) in cases {
+        for ((chain_id, passphrase, host_prefix), edit, text) in cases {
             let pin = test_pin(chain_id);
-            let url = format!("{}{url_suffix}", endpoint.https_uri());
+            let host = format!("{host_prefix}localhost");
+            let url = endpoint.https_uri().replace("127.0.0.1", &host);
             let rpc = stellar_agent_network::StellarRpcClient::new(&url).unwrap();
             let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
                 &pin,

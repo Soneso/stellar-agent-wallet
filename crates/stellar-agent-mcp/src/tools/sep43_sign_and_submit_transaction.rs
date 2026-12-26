@@ -347,8 +347,8 @@ fn submit_failure_result(err: &WalletError, signed_xdr: &str) -> CallToolResult 
 }
 
 /// The failure text for the caller and the log. An `AccountNotFound` account is
-/// redacted, and the two transport errors whose text names the endpoint URL
-/// give a fixed detail.
+/// redacted, and `RpcUnreachable` and `RpcTimeout` give a fixed detail without
+/// the endpoint they name.
 fn submission_failed_detail(err: &WalletError) -> String {
     match err {
         WalletError::Network(NetworkError::RpcUnreachable { .. }) => "rpc_unreachable".to_owned(),

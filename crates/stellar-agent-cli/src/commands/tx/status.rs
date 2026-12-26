@@ -144,7 +144,6 @@
 use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::receipt::SubmissionReceipt;
 use stellar_agent_network::policy_state::{
     BusinessId, OperationProjection, PersistedWindowStore, StatusSelectors,
@@ -489,13 +488,7 @@ pub(super) fn destination_shapes() -> Vec<stellar_agent_core::profile::receipt::
 /// The refusal envelope of a failed lookup, with the wire code and message the
 /// submission flow assigns.
 fn status_error_envelope(error: StatusFailure) -> Envelope<()> {
-    let (code, message) = error.to_wire_error(
-        |e| e.to_string(),
-        |e| {
-            let wallet_err = WalletError::Network(e);
-            (wallet_err.code(), wallet_err.message())
-        },
-    );
+    let (code, message) = error.to_wire_error(|e| e.to_string(), |e| (e.code(), e.message()));
     Envelope::err_raw(code, message)
 }
 

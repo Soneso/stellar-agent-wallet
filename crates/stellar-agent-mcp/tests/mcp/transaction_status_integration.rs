@@ -231,6 +231,41 @@ async fn status(server: &WalletServer) -> Value {
     json
 }
 
+/// An endpoint that refuses the credential fails the status read with the
+/// credential code, not as an unreachable endpoint.
+#[tokio::test]
+#[serial_test::serial]
+async fn transaction_status_reports_a_refused_credential() {
+    let _data_root = crate::common::isolated_data_root();
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    for status in [401, 403] {
+        let endpoint = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&endpoint)
+            .await;
+        let server = WalletServer::new(status_profile(
+            &endpoint.uri(),
+            &format!("status-credential-{status}"),
+        ))
+        .unwrap();
+        let result = server
+            .call_stellar_transaction_status(StellarTransactionStatusArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                tx_hash: Some(TX_HASH.to_owned()),
+                business_id: None,
+                retry_recovery: false,
+            })
+            .await
+            .unwrap();
+        let text = &result.content[0].as_text().unwrap().text;
+        let json: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(result.is_error, Some(true), "{json}");
+        assert_eq!(json["error"]["code"], "network.rpc_credential_refused");
+        assert!(text.contains(&format!("HTTP {status}")), "{json}");
+    }
+}
+
 /// Missing mainnet authority reports `UNKNOWN` with no primary lookup for a
 /// wallet-owned recorded mainnet receipt, while genuinely unrecorded hashes
 /// still perform a primary lookup without settlement.
