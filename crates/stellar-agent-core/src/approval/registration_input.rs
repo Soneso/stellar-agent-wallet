@@ -19,10 +19,14 @@ use super::error::ApprovalError;
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Minimum credential-ID length in bytes (CTAP2 §4.2 / WebAuthn-2 §5.4.7).
+/// Minimum credential-ID length in bytes that this wallet accepts: the minimum
+/// WebAuthn Level 2 sets for a random credential ID.
 pub const CREDENTIAL_ID_MIN_BYTES: usize = 16;
 
-/// Maximum credential-ID length in bytes (CTAP2 §4.2 / WebAuthn-2 §5.4.7).
+/// Maximum credential-ID length in bytes that this wallet accepts.
+///
+/// A limit of the wallet, which bounds each stored credential record. WebAuthn
+/// Level 2 permits up to 1,023 bytes.
 pub const CREDENTIAL_ID_MAX_BYTES: usize = 64;
 
 /// Expected length of an uncompressed SEC1 P-256 public key in bytes.
@@ -58,7 +62,7 @@ const VALID_TRANSPORTS: &[&str] = &["usb", "internal", "ble", "nfc", "hybrid"];
 ///
 /// - `credential_id`: the credential identifier returned by the platform
 ///   authenticator, confirming which stored credential was created.
-///   Must be 16–64 bytes (CTAP2 §4.2 / WebAuthn-2 §5.4.7).
+///   Must be [`CREDENTIAL_ID_MIN_BYTES`] to [`CREDENTIAL_ID_MAX_BYTES`] bytes.
 /// - `public_key_uncompressed_sec1`: uncompressed SEC1 P-256 public key,
 ///   stored as `Vec<u8>` (serde arrays only support up to `[T; 32]`).
 ///   Must be exactly 65 bytes with `[0] == 0x04`.
@@ -91,8 +95,8 @@ const VALID_TRANSPORTS: &[&str] = &["usb", "internal", "ble", "nfc", "hybrid"];
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RegistrationInput {
-    /// The credential identifier returned by the authenticator.  Typically
-    /// 16–64 bytes (CTAP2 §4.2 / WebAuthn-2 §5.4.7).
+    /// The credential identifier returned by the authenticator,
+    /// [`CREDENTIAL_ID_MIN_BYTES`] to [`CREDENTIAL_ID_MAX_BYTES`] bytes.
     ///
     /// Security: MUST NOT be interpolated into tracing events.
     pub credential_id: Vec<u8>,
@@ -130,7 +134,8 @@ impl RegistrationInput {
     ///
     /// # Validation
     ///
-    /// - `credential_id.len()` must be in `[16, 64]` (CTAP2 §4.2 / WebAuthn-2 §5.4.7).
+    /// - `credential_id.len()` must be [`CREDENTIAL_ID_MIN_BYTES`] to
+    ///   [`CREDENTIAL_ID_MAX_BYTES`].
     /// - `public_key_uncompressed_sec1.len()` must be exactly 65 bytes and
     ///   `public_key_uncompressed_sec1[0]` must be `0x04` (uncompressed SEC1 marker).
     /// - `transports.len()` must be `≤ 4`.
@@ -264,9 +269,18 @@ impl std::fmt::Debug for RegistrationInput {
 // Invariant validator (shared by ctor + Deserialize path in store.rs)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Whether `credential_id` satisfies the CTAP2 / WebAuthn-2 length bounds.
-pub(super) fn is_valid_credential_id_len(credential_id: &[u8]) -> bool {
-    (CREDENTIAL_ID_MIN_BYTES..=CREDENTIAL_ID_MAX_BYTES).contains(&credential_id.len())
+/// Checks the credential-ID length this wallet accepts,
+/// [`CREDENTIAL_ID_MIN_BYTES`] to [`CREDENTIAL_ID_MAX_BYTES`], and returns the
+/// text of a refusal.
+pub(super) fn check_credential_id_len(credential_id: &[u8]) -> Result<(), String> {
+    if (CREDENTIAL_ID_MIN_BYTES..=CREDENTIAL_ID_MAX_BYTES).contains(&credential_id.len()) {
+        return Ok(());
+    }
+    Err(format!(
+        "this wallet accepts credential IDs of {CREDENTIAL_ID_MIN_BYTES} to \
+         {CREDENTIAL_ID_MAX_BYTES} bytes, got {}",
+        credential_id.len()
+    ))
 }
 
 /// Framing failure for an uncompressed SEC1 P-256 public key.
@@ -299,14 +313,7 @@ pub(super) fn validate_registration_input_invariants(
     attestation_blob_b64: Option<&str>,
     transports: &[String],
 ) -> Result<(), String> {
-    // credential_id length (CTAP2 §4.2 / WebAuthn-2 §5.4.7).
-    if !is_valid_credential_id_len(credential_id) {
-        return Err(format!(
-            "credential_id must be {CREDENTIAL_ID_MIN_BYTES}–{CREDENTIAL_ID_MAX_BYTES} bytes \
-             (CTAP2 §4.2 / WebAuthn-2 §5.4.7), got {} bytes",
-            credential_id.len()
-        ));
-    }
+    check_credential_id_len(credential_id)?;
 
     if let Err(err) = check_uncompressed_sec1_framing(public_key_uncompressed_sec1) {
         return Err(match err {

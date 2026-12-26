@@ -30,10 +30,11 @@
 //! # Fail-closed reads
 //!
 //! [`read_halt`] maps an absent file to `Ok(None)`. Every other outcome that
-//! is not a valid marker, an I/O error, a directory at the path, an unreadable
-//! file, or content that does not parse or validate, is `Err`. Every caller
-//! treats `Err` as a refusal, so a marker that cannot be read stops the
-//! profile the same way a valid marker does.
+//! is not a valid marker is `Err`: an I/O error, a directory, a link or a
+//! special file at the path, an unreadable file, or content that does not parse
+//! or validate. Every caller treats `Err` as a refusal, so a marker that cannot
+//! be read stops the profile the same way a valid marker does. The read never
+//! waits for a writer of a FIFO.
 //!
 //! # Writes
 //!
@@ -57,15 +58,17 @@
 //! halt marker. The check stops the agent surfaces of this wallet; it does not
 //! defend against a process that already writes the operator's data directory.
 
-use std::io::{ErrorKind, Read as _};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::audit_log::entry::redact_free_text;
+use crate::audit_log::writer::basename_lossy_path;
 use crate::error::{ValidationError, WalletError};
 use crate::profile::name::validate_path_component_ascii_safe;
 use crate::profile::schema::canonical_data_root;
+use crate::regular_file::{FinalLink, RegularFileError, read_regular_file};
 
 /// Wire code of the refusal a halted profile returns.
 pub const HALTED_CODE: &str = "profile.halted";
@@ -144,6 +147,9 @@ impl HaltMarker {
 }
 
 /// Failure to locate, read, write, or remove a halt marker.
+///
+/// The texts name the marker file without its directory, because MCP clients
+/// see them.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HaltError {
@@ -158,7 +164,7 @@ pub enum HaltError {
     #[error("the wallet data directory cannot be determined")]
     NoDataRoot,
     /// An I/O operation on the marker path failed.
-    #[error("halt marker {}: {source}", path.display())]
+    #[error("halt marker {}: {source}", basename_lossy_path(path))]
     Io {
         /// The marker path.
         path: PathBuf,
@@ -166,14 +172,28 @@ pub enum HaltError {
         #[source]
         source: std::io::Error,
     },
+    /// Something other than a regular file stands at the marker path: a
+    /// directory, a link, or a special file such as a FIFO.
+    #[error(
+        "halt marker {} is not a regular file; remove a directory by hand, or run \
+         `profile halt` to replace a link or a special file, then `profile resume`",
+        basename_lossy_path(path)
+    )]
+    NotRegular {
+        /// The marker path.
+        path: PathBuf,
+    },
     /// The marker file is larger than any valid marker.
-    #[error("halt marker {} exceeds {HALT_MARKER_MAX_BYTES} bytes", path.display())]
+    #[error(
+        "halt marker {} exceeds {HALT_MARKER_MAX_BYTES} bytes",
+        basename_lossy_path(path)
+    )]
     TooLarge {
         /// The marker path.
         path: PathBuf,
     },
     /// The marker content is not a valid halt marker.
-    #[error("halt marker {} does not parse: {detail}", path.display())]
+    #[error("halt marker {} does not parse: {detail}", basename_lossy_path(path))]
     Malformed {
         /// The marker path.
         path: PathBuf,
@@ -260,31 +280,19 @@ pub fn halt_path(data_root: &Path, name: &str) -> Result<PathBuf, HaltError> {
 ///
 /// # Errors
 ///
-/// Every outcome other than a valid marker or an absent file is an error:
-/// [`HaltError::InvalidName`], [`HaltError::Io`] (a directory at the path,
-/// missing read permission, any other I/O failure), [`HaltError::TooLarge`],
-/// and [`HaltError::Malformed`].
+/// Every outcome other than a valid marker or an absent path is an error:
+/// [`HaltError::InvalidName`], [`HaltError::NotRegular`], [`HaltError::Io`]
+/// (missing read permission or any other I/O failure),
+/// [`HaltError::TooLarge`], and [`HaltError::Malformed`].
 pub fn read_halt(data_root: &Path, name: &str) -> Result<Option<HaltMarker>, HaltError> {
     let path = halt_path(data_root, name)?;
-    let io = |source| HaltError::Io {
-        path: path.clone(),
-        source,
+    let bytes = match read_regular_file(&path, FinalLink::Refuse, HALT_MARKER_MAX_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(HaltError::TooLarge { path }),
+        Err(RegularFileError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(RegularFileError::Io(source)) => return Err(HaltError::Io { path, source }),
+        Err(RegularFileError::NotRegular) => return Err(HaltError::NotRegular { path }),
     };
-    let file = match std::fs::File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io(error)),
-    };
-    let mut bytes = Vec::new();
-    // The handle closes when `limited` drops at the end of this block, before
-    // parsing.
-    {
-        let mut limited = file.take(HALT_MARKER_MAX_BYTES + 1);
-        limited.read_to_end(&mut bytes).map_err(io)?;
-    }
-    if bytes.len() as u64 > HALT_MARKER_MAX_BYTES {
-        return Err(HaltError::TooLarge { path });
-    }
     let text = String::from_utf8(bytes).map_err(|_| HaltError::Malformed {
         path: path.clone(),
         detail: "content is not UTF-8".to_owned(),
@@ -303,7 +311,8 @@ pub fn read_halt(data_root: &Path, name: &str) -> Result<Option<HaltMarker>, Hal
     Ok(Some(marker))
 }
 
-/// Writes `marker` as the halt marker of `name`, replacing any marker there.
+/// Writes `marker` as the halt marker of `name`, replacing any marker, link or
+/// special file there. A directory at the path stays and fails the write.
 ///
 /// Creates the profile directory when it does not exist. Writes a temporary
 /// file in that directory and renames it over the marker path.
@@ -325,8 +334,10 @@ pub fn write_halt(data_root: &Path, name: &str, marker: &HaltMarker) -> Result<P
     let dir = data_root.join("profiles");
     std::fs::create_dir_all(&dir).map_err(io)?;
     let text = toml::to_string(marker)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(io)?;
-    std::io::Write::write_all(&mut tmp, text.as_bytes()).map_err(io)?;
+    // The errors of `NamedTempFile` name the full path of the temporary file.
+    // The kind does not, and neither does an error of the file inside it.
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|error| io(error.kind().into()))?;
+    std::io::Write::write_all(tmp.as_file_mut(), text.as_bytes()).map_err(io)?;
     tmp.as_file().sync_all().map_err(io)?;
     tmp.persist(&path).map_err(|error| io(error.error))?;
     Ok(path)
@@ -581,10 +592,123 @@ mod tests {
         let path = halt_path(root.path(), "alice").unwrap();
         std::fs::create_dir_all(&path).unwrap();
         let error = read_halt(root.path(), "alice").unwrap_err();
-        assert!(matches!(error, HaltError::Io { .. }), "{error:?}");
+        assert!(matches!(error, HaltError::NotRegular { .. }), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "halt marker alice.halt is not a regular file; remove a directory by hand, or run \
+             `profile halt` to replace a link or a special file, then `profile resume`"
+        );
         let refusal = ensure_not_halted_in(root.path(), "alice").unwrap_err();
         assert_eq!(refusal.code(), HALT_UNREADABLE_CODE);
         assert!(clear_halt(root.path(), "alice").is_err());
+    }
+
+    /// A FIFO, a dangling link and a link to a valid marker refuse without a
+    /// wait. A new halt replaces each of them, and a resume removes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_fifo_or_link_refuses_until_a_new_halt_replaces_it() {
+        use std::os::unix::fs::symlink;
+        use stellar_agent_test_support::fifo::read_planted_fifo;
+        let root = tempfile::tempdir().unwrap();
+        let path = halt_path(root.path(), "alice").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let target = root.path().join("target");
+        let valid = toml::to_string(&marker(None)).unwrap();
+
+        let refuse_and_replace = |read: Result<Option<HaltMarker>, HaltError>| {
+            assert!(
+                matches!(read, Err(HaltError::NotRegular { .. })),
+                "{read:?}"
+            );
+            assert_eq!(
+                ensure_not_halted_in(root.path(), "alice")
+                    .unwrap_err()
+                    .code(),
+                HALT_UNREADABLE_CODE
+            );
+            write_halt(root.path(), "alice", &marker(Some("replaced"))).unwrap();
+            assert!(path.symlink_metadata().unwrap().is_file());
+            assert_eq!(
+                read_halt(root.path(), "alice").unwrap(),
+                Some(marker(Some("replaced")))
+            );
+            assert!(clear_halt(root.path(), "alice").unwrap());
+            ensure_not_halted_in(root.path(), "alice").unwrap();
+        };
+
+        let data_root = root.path().to_owned();
+        refuse_and_replace(read_planted_fifo(&path, move || {
+            read_halt(&data_root, "alice")
+        }));
+        symlink(&target, &path).unwrap();
+        refuse_and_replace(read_halt(root.path(), "alice"));
+        assert!(!target.exists(), "the halt does not write through the link");
+        std::fs::write(&target, &valid).unwrap();
+        symlink(&target, &path).unwrap();
+        refuse_and_replace(read_halt(root.path(), "alice"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), valid);
+    }
+
+    /// Every marker error names the marker file without the data folder.
+    #[test]
+    fn no_marker_error_names_the_data_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().to_str().unwrap();
+        let path = halt_path(root.path(), "alice").unwrap();
+        let profiles = path.parent().unwrap();
+        let assert_file_name_only = |error: HaltError| {
+            let text = error.to_string();
+            assert!(text.contains("alice.halt"), "{text}");
+            assert!(!text.contains(folder), "{text}");
+        };
+        let read = || {
+            let state = halt_state_in(root.path(), "alice");
+            assert!(
+                matches!(&state, HaltState::Unreadable(detail) if !detail.contains(folder)),
+                "{state:?}"
+            );
+            read_halt(root.path(), "alice").unwrap_err()
+        };
+        std::fs::create_dir_all(&path).unwrap();
+        assert_file_name_only(read());
+        assert_file_name_only(write_halt(root.path(), "alice", &marker(None)).unwrap_err());
+        assert_file_name_only(clear_halt(root.path(), "alice").unwrap_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "[").unwrap();
+        assert_file_name_only(read());
+        std::fs::write(
+            &path,
+            vec![b'#'; usize::try_from(HALT_MARKER_MAX_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+        assert_file_name_only(read());
+
+        // A file in place of the directory fails the directory creation.
+        std::fs::remove_dir_all(profiles).unwrap();
+        std::fs::write(profiles, "").unwrap();
+        assert_file_name_only(write_halt(root.path(), "alice", &marker(None)).unwrap_err());
+    }
+
+    /// The temporary file of a write cannot be created in a directory without
+    /// write permission, and the error of that step names no path.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_temporary_file_does_not_name_the_data_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let profiles = root.path().join("profiles");
+        std::fs::create_dir(&profiles).unwrap();
+        std::fs::set_permissions(&profiles, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let written = write_halt(root.path(), "alice", &marker(None));
+        std::fs::set_permissions(&profiles, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // A process with CAP_DAC_OVERRIDE writes the directory despite its mode.
+        if let Err(error) = written {
+            assert_eq!(
+                error.to_string(),
+                "halt marker alice.halt: permission denied"
+            );
+        }
     }
 
     #[cfg(unix)]

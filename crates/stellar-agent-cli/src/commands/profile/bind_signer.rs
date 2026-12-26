@@ -277,8 +277,9 @@ fn bind_validated_with_key(
     if let Some(parent) = window.parent() {
         std::fs::create_dir_all(parent).map_err(storage)?;
     }
-    let lock = WindowStoreLock::acquire_for(window, &input.profile.policy_window_state_key_id)
-        .map_err(storage)?;
+    let lock =
+        WindowStoreLock::acquire_for_with_retry(window, &input.profile.policy_window_state_key_id)
+            .map_err(storage)?;
     // Reread under the window lock so idempotency and replacement observe the
     // serialized state rather than the pre-lock snapshot.
     let record = read_matching_identity(input, read_identity)?;
@@ -321,6 +322,9 @@ fn bind_validated_with_key(
             })
         })?;
     write_identity(&input.identity, &rendered)?;
+    // The record is committed; the row needs only the audit writer, and a
+    // payment waiting for this lock need not wait for that writer too.
+    drop(lock);
     emit_signer_identity_enrolled(
         input.profile,
         input.name,
@@ -329,7 +333,6 @@ fn bind_validated_with_key(
         RedactedStrkey::from_full(&record.public_key_strkey()),
         &uuid::Uuid::new_v4().to_string(),
     );
-    drop(lock);
     Ok(true)
 }
 
@@ -605,6 +608,77 @@ mod tests {
             .collect();
         assert_eq!(rows.len(), 1, "{log}");
         assert_eq!(rows[0]["tool"], "profile_bind_signer", "{log}");
+    }
+
+    /// The row is written without the window lock: the first thing its writer
+    /// reads is the audit key, and a payment can take the lock by then.
+    #[test]
+    #[serial]
+    fn the_audit_row_is_written_without_the_window_lock() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut f = Fixture::new();
+        f.profile.audit_log_path = f.dir.path().join("audit.jsonl");
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("v");
+        let audit_key = &f.profile.audit_log_hash_chain_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(
+            &audit_key.service,
+            &audit_key.account,
+        )
+        .unwrap();
+        let free = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&free);
+        let (window, window_key) = (f.window(), f.profile.policy_window_state_key_id.clone());
+        let _hooked = keyring_mock::hook_reads(vec![keyring_mock::ReadHook::new(
+            &audit_key.service,
+            &audit_key.account,
+            Arc::new(move || {
+                let lock = WindowStoreLock::acquire_for(&window, &window_key);
+                seen.lock().unwrap().push(lock.is_ok());
+            }),
+        )])
+        .unwrap();
+        assert!(f.bind(&f.owner).unwrap());
+        let free = free.lock().unwrap();
+        assert!(!free.is_empty(), "the row reads the audit key");
+        assert!(free.iter().all(|free| *free), "{free:?}");
+    }
+
+    /// A window lock another command holds for a moment delays the binding
+    /// and does not refuse it.
+    #[test]
+    #[serial]
+    fn a_briefly_held_window_lock_delays_the_binding() {
+        use stellar_agent_core::policy::state_lock::{lock_requests, window_lock_path};
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let f = Fixture::new();
+        let input = ValidatedBindInput::validate("v", &f.profile).unwrap();
+        let window_key = &f.profile.policy_window_state_key_id;
+        let lock_file = window_lock_path(&f.window(), window_key);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let observed = std::cell::RefCell::new(None);
+        let read = |entry: &KeyringEntryRef| {
+            observed.borrow_mut().get_or_insert_with(|| {
+                let lock = WindowStoreLock::acquire_for(&f.window(), window_key).unwrap();
+                let held = std::sync::Mutex::new(Some(lock));
+                let (lock_file, requests) = (lock_file.clone(), Arc::clone(&requests));
+                // A second request means that the first one was refused.
+                lock_requests::observe(move |path| {
+                    if path == lock_file && requests.fetch_add(1, Ordering::SeqCst) == 1 {
+                        held.lock().unwrap().take();
+                    }
+                })
+            });
+            read_keyring_string(entry)
+        };
+        let bound =
+            bind_validated_with_key(&input, &f.window(), &f.owner, &read, &write_keyring_string);
+        drop(observed);
+        assert!(bound.unwrap());
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
 
     #[test]

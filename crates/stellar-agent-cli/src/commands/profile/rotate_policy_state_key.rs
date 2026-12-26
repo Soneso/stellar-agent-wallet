@@ -179,6 +179,9 @@ fn run_with_dependencies(
     0
 }
 
+/// What a refusal before the key write says about the key.
+const REFUSED_BEFORE_KEY_WRITE: &str = "rotation refused before changing the key";
+
 /// The error the command reports for a failed rotation.
 ///
 /// - A key refusal, and a failed key write without a store file, keep their own
@@ -196,12 +199,16 @@ fn rotation_refusal(error: RotateKeyError) -> WalletError {
             return match error.chain_validation_error() {
                 Some(refusal) => WalletError::Validation(refusal),
                 None => WalletError::Submission(SubmissionError::RecordUnavailable {
-                    detail: error.to_string(),
+                    // Some store texts end with a sentence.
+                    detail: format!(
+                        "{}; {REFUSED_BEFORE_KEY_WRITE}",
+                        error.to_string().trim_end_matches('.')
+                    ),
                 }),
             };
         }
         RotateKeyError::OldTag(error) => error.with_recovery_notice(format!(
-            "policy_window_state.pre_rotation_verify_failed: {error}; rotation refused before changing the key"
+            "policy_window_state.pre_rotation_verify_failed: {error}; {REFUSED_BEFORE_KEY_WRITE}"
         )),
         RotateKeyError::Lock(error) => format!(
             "policy_window_state.rotation_refused: {error}; the old key is stored; retry the rotation"
@@ -321,6 +328,41 @@ mod tests {
             },
         )
         .await;
+    }
+
+    /// An owner coordinate in another spelling refuses before the keyring opens.
+    #[test]
+    #[serial]
+    fn an_owner_coordinate_refuses_before_the_keyring_opens() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        for (service, account) in [
+            ("Stellar-Agent-Owner-x", "default"),
+            ("v1", "default.stellar-agent-owner-prod"),
+        ] {
+            let (dir, mut profile, _) = rotation_fixture("owner-spelling");
+            let place = stellar_agent_core::profile::schema::KeyringEntryRef::new(service, account);
+            put_raw(&place, "untouched");
+            profile.policy_window_state_key_id = place.clone();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+            let args = RotatePolicyStateKeyArgs {
+                name: Some("owner-spelling".to_owned()),
+                profile: None,
+            };
+            render::take_rendered_for_test();
+            let code = run_with_dependencies(
+                &args,
+                |_| Ok(profile.clone()),
+                || panic!("the refusal precedes the keyring"),
+            );
+            assert_eq!(code, 1);
+            assert_eq!(
+                render::take_rendered_for_test()[0]["error"]["code"],
+                "validation.key_matches_owner_public_key"
+            );
+            assert_eq!(stored(&place).as_deref(), Some("untouched"));
+        }
     }
 
     /// A profile named `name` with a window-state file and an audit key. The audit
@@ -455,9 +497,14 @@ mod tests {
         .unwrap()
         .delete_credential()
         .unwrap();
-        assert_eq!(
-            assert_rotation_refuses(&dir, &profile, &store)["code"],
-            "submission.record_unavailable"
+        let error = assert_rotation_refuses(&dir, &profile, &store);
+        assert_eq!(error["code"], "submission.record_unavailable");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("under a new name; rotation refused before changing the key"),
+            "{error}"
         );
     }
 

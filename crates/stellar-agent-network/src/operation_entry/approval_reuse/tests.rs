@@ -611,7 +611,11 @@ fn reconcile_persistence_failure(case: &str) {
         std::io::ErrorKind::NotFound,
     );
     let failure = inbox.insert(candidate.clone(), now).unwrap_err();
-    assert!(matches!(failure, ApprovalError::Io { .. }));
+    if matches!(case, "after-rename" | "matching-write") {
+        assert!(matches!(failure, ApprovalError::UnconfirmedWrite { .. }));
+    } else {
+        assert!(matches!(failure, ApprovalError::Io { .. }));
+    }
     let original = record_error(&failure).to_string();
     drop(inbox);
     if case == "reopen-fails" {

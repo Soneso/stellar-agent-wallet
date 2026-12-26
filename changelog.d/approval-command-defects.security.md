@@ -1,0 +1,1 @@
+- The consent to a trustline whose issuer can claw back shows the whole issuer address in the terminal summary, on the approval page, in the inbox row, and in `stellar-agent approve list`. It showed five characters at each end, so an issuer with a similar address passed unseen. The JSON summary of `trustline_clawback_opt_in` carries `asset_issuer` in place of `issuer_redacted`.

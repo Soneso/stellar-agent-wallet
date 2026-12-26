@@ -25,13 +25,15 @@
 //! [`ConsentAudit`] sink before it persists anything. A sink that refuses
 //! refuses the approval with nothing persisted.
 //!
-//! # Mainnet consent
+//! # Protected consent
 //!
-//! A protected binding admits only an authorization that carries a
+//! A protected profile admits only an authorization that carries a
 //! [`VerifiedPresence`] and the current owner-signed policy. A
-//! [`ConsentAuthorization::Standard`] approver refuses with
+//! [`ConsentAuthorization::Standard`] approver needs a binding of
+//! [`AttestationBinding::for_requirements`](super::AttestationBinding::for_requirements)
+//! with standard protections. Every other binding, on either chain, refuses it with
 //! `approval.presence_required` before the key is read, a row is written or
-//! anything is persisted, in every build. The mainnet path rechecks the
+//! anything is persisted, in every build. The protected path rechecks the
 //! locked entry against the challenged snapshot and reloads the current policy.
 //! The caller and presence must agree on kind, subject convention, UID and
 //! signed lifetime before audit acquisition. A changed snapshot refuses with
@@ -69,11 +71,12 @@ use crate::timefmt;
 use crate::envelope_decode::{ClassicSummary, ClassicTransactionKind, classic_summary};
 
 use super::attestation::{
-    AttestedApprover, compute_attestation_v4, compute_attestation_v5, compute_attestation_v6,
-    compute_trustline_clawback_opt_in_digest,
+    AttestationScope, AttestedApprover, PENDING_ATTESTATION_VERSION, compute_attestation_v4,
+    compute_attestation_v5, compute_attestation_v6, compute_trustline_clawback_opt_in_digest,
+    protected_attestation_version,
 };
 use super::error::ApprovalError;
-use super::presence::{MAINNET_CHAIN_ID, VerifiedPresence, approval_view_digest};
+use super::presence::{VerifiedPresence, approval_view_digest};
 use super::publication::{ConsentPublicationV1, PublicationFacts};
 use super::store::{ApprovalKind, PendingApproval, PendingApprovalStore};
 use super::subject::{SubjectKind, approval_subject_classic};
@@ -128,12 +131,15 @@ impl Surface {
 /// Parameters for the caller-supplied `persist_toolset_grant` closure passed
 /// to [`attest_and_persist`].
 ///
-/// The caller forwards all fields, including `binding`, `process_uid`,
+/// The caller forwards all fields, including `grant_id`, `binding`, `process_uid`,
 /// `now_unix_ms`, and the attestation key into
 /// `stellar_agent_toolsets_runtime::record_first_invoke_grant`.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct ToolsetGrantRequest<'a> {
+    /// ID the grant takes: the nonce of the approved request. A second approval
+    /// of the same request replaces the grant of the first.
+    pub grant_id: &'a str,
     /// Profile and chain binding forwarded to the grant attester.
     pub binding: &'a super::AttestationBinding<'a>,
     /// Name of the toolset requesting signing-adjacent capability access.
@@ -306,39 +312,19 @@ pub(super) fn map_clock_error(err: &crate::wallet::WalletLifecycleError) -> Wall
 // decode_sha256_hex
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Decodes a 64-byte hexadecimal SHA-256 string into a `[u8; 32]`.
-///
-/// Reads the 64 bytes as 32 two-byte UTF-8 pairs through
-/// `u8::from_str_radix(pair, 16)`, which accepts either letter case and a
-/// leading `+` before one digit.
+/// Decodes a hexadecimal SHA-256 digest through [`crate::hex::decode_hex32`],
+/// which accepts exactly 64 hex digits of either letter case.
 ///
 /// # Errors
 ///
-/// Returns `approval.sha256_hex_error` for any other input.
+/// Returns `approval.sha256_hex_error` for any other input. The text names the
+/// length or the offset of the first bad byte, never the input.
 pub fn decode_sha256_hex(hex: &str) -> Result<[u8; 32], WalletError> {
-    if hex.len() != 64 {
-        return Err(WalletError::Approval(ApprovalFailure::Sha256HexError {
-            detail: format!("expected 64 hex chars, got {} input bytes", hex.len()),
-        }));
-    }
-
-    let mut out = [0u8; 32];
-    for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
-        let byte_str = std::str::from_utf8(chunk).map_err(|_| {
-            WalletError::Approval(ApprovalFailure::Sha256HexError {
-                detail: "non-UTF8 in hex string".to_owned(),
-            })
-        })?;
-        out[i] = u8::from_str_radix(byte_str, 16).map_err(|_| {
-            WalletError::Approval(ApprovalFailure::Sha256HexError {
-                detail: format!(
-                    "SHA-256 must be hexadecimal; invalid byte pair at offset {}",
-                    i * 2
-                ),
-            })
-        })?;
-    }
-    Ok(out)
+    crate::hex::decode_hex32(hex).map_err(|error| {
+        WalletError::Approval(ApprovalFailure::Sha256HexError {
+            detail: format!("the SHA-256 digest does not decode: {error}"),
+        })
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -699,9 +685,9 @@ impl PreparedConsentAudit<'_> {
 }
 
 /// The sink an operator row is written through: the consent row of
-/// `approve --id` and of the mainnet confirmation, the decision rows of the
-/// approval inbox, and the halt and resume rows of `profile halt` and
-/// `profile resume`.
+/// `approve --id` and of the protected confirmation, the decision rows of the
+/// approval inbox, the revocation row of `approve revoke` and of the inbox,
+/// and the halt and resume rows of `profile halt` and `profile resume`.
 #[cfg_attr(
     windows,
     allow(
@@ -786,6 +772,20 @@ fn persist_consent<const STRICT: bool>(
         _ => None,
     };
     let lifetime = entry.attested_lifetime();
+    // The consumers verify only what this selector admits, so an entry it
+    // refuses gets neither a row nor a record.
+    let version = match receipt {
+        None => PENDING_ATTESTATION_VERSION,
+        Some(_) => protected_attestation_version(entry.subject_kind),
+    };
+    AttestationScope::pending_for_subject(
+        version,
+        lifetime,
+        Some(&approver),
+        receipt,
+        entry.subject_kind,
+    )
+    .ok_or_else(super::presence::policy_unavailable)?;
     let blob = match (receipt, entry.subject_kind) {
         (None, _) => compute_attestation_v4(
             key,
@@ -946,8 +946,9 @@ fn persist_standard_consent<const STRICT: bool>(
     reason = "one value is built per consent and moved straight into the attester"
 )]
 pub enum ConsentAuthorization<'a> {
-    /// The approver the approving surface verified, for a testnet binding.
-    /// A mainnet binding refuses it with `approval.presence_required`.
+    /// The approver the approving surface verified, for a profile with standard
+    /// protections. A binding of a protected profile, or one without
+    /// requirements, refuses it with `approval.presence_required`.
     Standard(&'a AttestedApprover),
     /// A verified WebAuthn presence and the current owner-signed policy the
     /// caller loaded after its waits, for the policy's actual protected chain.
@@ -1001,15 +1002,16 @@ pub enum ConsentAuthorization<'a> {
 ///    attestation uses version 4 for Standard and version 5 or 6 for protected
 ///    consent, stored with its approver and any receipt and handoff in one
 ///    replacement. A persist failure returns no success. Recovery reopens
-///    the durable image because a failed write may have reached disk.
+///    the durable image because an unconfirmed write has reached the file.
 ///
 /// `authorization` is what the approving surface verified, never a value
 /// read from request input. For [`ConsentAuthorization::Standard`],
 /// [`Surface::ServeRemote`] requires a [`AttestedApprover::Remote`] approver
 /// and every other surface requires [`AttestedApprover::Local`]; any other
 /// pairing refuses with `approval.user_mismatch` before anything is written.
-/// After stored destination validation, a mainnet binding refuses `Standard`
-/// with `approval.presence_required` before key reads, rows, or store writes.
+/// After stored destination validation, a binding of a protected profile and
+/// one without requirements refuse `Standard` with
+/// `approval.presence_required` before key reads, rows, or store writes.
 /// Every variant of [`ConsentAuthorization`] other than `Standard` is admitted
 /// on a matching protected chain, for a payment, claim, trustline, x402 payment,
 /// or trustline clawback opt-in; the module documentation describes its checks.
@@ -1023,7 +1025,8 @@ pub enum ConsentAuthorization<'a> {
 ///
 /// - Approval: a key-length mismatch (`approval.key_length_error`), a hash-decode
 ///   failure (`approval.sha256_hex_error`), a binding mismatch
-///   (`approval.binding_mismatch`), or an unattestable `entry.kind`
+///   (`approval.binding_mismatch`), including a binding whose chain differs
+///   from that of its requirements, or an unattestable `entry.kind`
 ///   (`approval.wrong_kind`).
 /// - A classic entry whose stored digest disagrees with its envelope or whose
 ///   envelope does not decode, an x402 payment whose invocation is not a token
@@ -1040,7 +1043,11 @@ pub enum ConsentAuthorization<'a> {
 ///   `approval.consumed`, or `approval.wrong_kind`.
 /// - A refused consent row, with the `audit.*` code of the refusal.
 /// - A store or `persist_toolset_grant` failure after the row.
-/// - A mainnet binding with a standard approver: `approval.presence_required`.
+/// - A standard approver on an entry with an intent-digest subject, which no
+///   version 4 attestation covers: `approval.presence_policy_unavailable`,
+///   before the row.
+/// - A binding of a protected profile, or one without requirements, with a
+///   standard approver: `approval.presence_required`.
 ///   Protected consent on either chain: `approval.presence_remote_unsupported`
 ///   from the remote surface with a receipt of a loopback ceremony.
 ///   `approval.listener_policy_stale` applies to a
@@ -1087,7 +1094,7 @@ pub fn attest_and_persist(
 ///
 /// # Errors
 /// Returns the refusals of [`attest_and_persist`].
-/// Mainnet direct rows also refuse if their tip anchor cannot be made current.
+/// Protected direct rows also refuse if their tip anchor cannot be made current.
 #[allow(
     clippy::too_many_arguments,
     reason = "every attester passes the store, entry, key, binding and surface explicitly"
@@ -1122,10 +1129,10 @@ fn attest_and_persist_impl<const STRICT: bool>(
 ) -> Result<(Option<String>, Option<OutboxRowRef>), WalletError> {
     super::verify_stored_destination(&entry.kind)?;
     let approver = match authorization {
-        ConsentAuthorization::Standard(_) if binding.chain_id == MAINNET_CHAIN_ID => {
-            return Err(WalletError::Approval(ApprovalFailure::PresenceRequired));
+        ConsentAuthorization::Standard(approver) => {
+            binding.check_standard_consent()?;
+            approver
         }
-        ConsentAuthorization::Standard(approver) => approver,
         ConsentAuthorization::Presence { presence, policy } => {
             let gated_tool = protected_gated_tool(&entry.kind)?;
             return attest_presence::<STRICT>(
@@ -1268,6 +1275,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
             //      step cannot be a direct core-internal call).
             //   3. CONSUME (remove) the pending entry so it cannot be re-used.
             let request = ToolsetGrantRequest {
+                grant_id: &entry.approval_nonce,
                 binding,
                 toolset_name,
                 install_id,
@@ -1295,21 +1303,22 @@ fn attest_and_persist_impl<const STRICT: bool>(
                 .map_err(|e| WalletError::Approval(ApprovalFailure::GrantPersist { detail: e }))?;
 
             // Step 3: CONSUME the pending entry so it cannot be replayed.
-            // A failure to remove is best-effort (the grant is already persisted).
-            // Log a warning; the entry will expire via gc regardless.
+            // A failed removal does not undo the approval, because the grant is
+            // stored. The entry then stays approvable until it expires, and a
+            // second approval replaces the grant under the same ID.
             if let Err(e) = store.remove(&entry.approval_nonce) {
                 tracing::warn!(
                     nonce = %entry.approval_nonce,
                     error = %e,
                     "ToolsetFirstInvokeGate: pending entry remove failed after grant persist; \
-                     entry will expire via gc"
+                     the entry stays until it expires"
                 );
             }
 
             tracing::debug!(
                 toolset = %toolset_name,
                 capability = %capability,
-                "ToolsetFirstInvokeGate: grant persisted; pending entry consumed"
+                "ToolsetFirstInvokeGate: grant persisted"
             );
 
             // The first-invoke gate reads the persisted grant from the grant
@@ -1721,7 +1730,7 @@ fn protected_gated_tool(kind: &ApprovalKind) -> Result<&'static str, WalletError
 /// 5. Both challenge deadlines are still live, checked immediately before
 ///    the row because the keyring, policy and audit waits can cross them.
 ///
-/// Then the row, then one store replacement with the blob, the mainnet
+/// Then the row, then one store replacement with the blob, the protected
 /// passkey approver and the receipt.
 #[allow(
     clippy::too_many_arguments,
@@ -1748,6 +1757,7 @@ fn attest_presence<const STRICT: bool>(
             ApprovalFailure::PresenceRemoteUnsupported,
         ));
     }
+    binding.check_chain()?;
     if parts.profile_name != binding.profile_name
         || parts.chain_id != binding.chain_id
         || parts.entry.approval_nonce != entry.approval_nonce
@@ -1867,7 +1877,8 @@ fn attest_presence<const STRICT: bool>(
                 tracing::warn!(
                     error = %e,
                     approval_kind = current.kind.kind_name(),
-                    "mainnet approval attest: the consent sink refuses; nothing is persisted"
+                    chain_id = binding.chain_id,
+                    "protected approval: the audit row was not confirmed; the consent is not stored"
                 );
                 audit_writer_refusal(binding.profile_name, &e)
             })?;
@@ -1896,8 +1907,9 @@ pub fn store_busy_or(
 ///
 /// `NotFound`, `Expired`, `Rejected`, `Consumed`, `AlreadyAttested`, and `WrongKind` keep
 /// their own codes. A refused stored destination and an inconsistent payment
-/// recovery binding are `approval.entry_inconsistent`. Every other
-/// store failure is `approval.record_failed` with the store's message.
+/// recovery binding are `approval.entry_inconsistent`. Every other store
+/// failure, such as an unconfirmed write, is `approval.record_failed` with the
+/// store's message.
 #[must_use]
 pub fn record_error(e: &ApprovalError) -> WalletError {
     match e {
@@ -2013,7 +2025,7 @@ fn emit_attested_audit<const STRICT: bool>(
         tracing::warn!(
             error = %e,
             approval_kind,
-            "approval attest: the consent row was not written; nothing is persisted"
+            "approval attest: the consent row was not confirmed; the consent is not stored"
         );
         audit_writer_refusal(profile, &e)
     })
@@ -2086,6 +2098,7 @@ mod tests {
 
     use super::*;
     use crate::approval::fixtures;
+    use crate::approval::presence::MAINNET_CHAIN_ID;
     use crate::approval::store::DEFAULT_TTL_MS;
     use crate::approval::user_id::process_uid_for_attestation;
     use stellar_agent_test_support::keyring_mock;
@@ -2174,7 +2187,7 @@ mod tests {
             &mut store,
             &entry,
             &raw_key,
-            &crate::approval::AttestationBinding::new("a", "stellar:testnet"),
+            &fixtures::standard_binding("a"),
             Surface::Cli,
             ConsentAudit::Writer(&mut audit_writer),
             ConsentAuthorization::Standard(&AttestedApprover::Local),
@@ -2231,8 +2244,89 @@ mod tests {
         assert_eq!(err.code(), "approval.sha256_hex_error");
         assert!(
             err.to_string()
-                .contains("expected 64 hex chars, got 4 input bytes"),
+                .contains("expected 32 bytes (64 hex chars), got 4 input bytes"),
             "unexpected message: {err}"
+        );
+    }
+
+    /// Two hexadecimal digits form a byte; a sign does not stand for one.
+    #[test]
+    fn decode_sha256_hex_refuses_a_signed_byte() {
+        let err = decode_sha256_hex(&"+f".repeat(32)).unwrap_err();
+        assert_eq!(err.code(), "approval.sha256_hex_error");
+        assert!(!err.to_string().contains("+f"), "{err}");
+    }
+
+    /// Runs a standard attestation of `entry` with `key` under `binding` and
+    /// returns its refusal code. No row and no attestation may be left.
+    fn refused_standard_consent(
+        entry: &PendingApproval,
+        key: &[u8],
+        binding: &crate::approval::AttestationBinding<'_>,
+    ) -> String {
+        let dir = TempDir::new().unwrap();
+        let mut store = PendingApprovalStore::open(dir.path().join("pending.toml")).unwrap();
+        store
+            .insert(entry.clone(), entry.created_at_unix_ms)
+            .unwrap();
+        let mut writer = test_audit_writer(&dir);
+        let error = attest_and_persist(
+            &mut store,
+            entry,
+            key,
+            binding,
+            Surface::Cli,
+            ConsentAudit::Writer(&mut writer),
+            ConsentAuthorization::Standard(&AttestedApprover::Local),
+            |_, _| panic!("a payment mints no grant"),
+        )
+        .unwrap_err();
+        assert!(consent_rows(&dir).is_empty());
+        let stored = store.get(&entry.approval_nonce).unwrap();
+        assert!(stored.attestation_blob_b64.is_none());
+        error.code().to_owned()
+    }
+
+    /// Standard consent needs a binding that proves standard protections. The
+    /// refusal comes before the key is looked at, so a key of a wrong length
+    /// does not change it.
+    #[test]
+    fn standard_consent_needs_the_requirements_of_a_standard_profile() {
+        use crate::approval::AttestationBinding;
+        use crate::profile::{ProtectionRequirements, ProtectionSetting, caip2::Caip2};
+        const SHORT_KEY: [u8; 31] = [0x42; 31];
+        let entry = make_entry(DEFAULT_TTL_MS);
+        let protected = ProtectionRequirements::derive(
+            Caip2::Testnet,
+            Some(ProtectionSetting::MainnetEquivalent),
+        )
+        .unwrap();
+        for binding in [
+            AttestationBinding::for_requirements("default", protected),
+            AttestationBinding::new("default", "stellar:testnet"),
+        ] {
+            assert_eq!(
+                refused_standard_consent(&entry, &SHORT_KEY, &binding),
+                "approval.presence_required"
+            );
+        }
+        let mut changed = fixtures::standard_binding("default");
+        changed.chain_id = "stellar:mainnet";
+        assert_eq!(
+            refused_standard_consent(&entry, &SHORT_KEY, &changed),
+            "approval.binding_mismatch"
+        );
+    }
+
+    /// No consumer verifies a version 4 record of an intent entry, so standard
+    /// consent to one writes no row that would claim an approval.
+    #[test]
+    fn standard_consent_to_an_intent_entry_leaves_no_row() {
+        let mut entry = make_entry(DEFAULT_TTL_MS);
+        entry.subject_kind = SubjectKind::IntentDigest;
+        assert_eq!(
+            refused_standard_consent(&entry, &[0x42; 32], &fixtures::standard_binding("default")),
+            "approval.presence_policy_unavailable"
         );
     }
 
@@ -2295,6 +2389,19 @@ mod tests {
             actual: "SignWithPasskey",
         };
         assert_eq!(record_error(&error).code(), "approval.wrong_kind");
+    }
+
+    #[test]
+    fn an_unconfirmed_write_reports_what_to_do() {
+        let error = record_error(&ApprovalError::UnconfirmedWrite { source: None });
+        assert_eq!(error.code(), "approval.record_failed");
+        assert!(
+            error.to_string().contains(
+                "the store was written but not confirmed; run the command again. A refusal \
+                 because the change is already there means that it took effect"
+            ),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2730,7 +2837,7 @@ mod tests {
             &mut store,
             &entry,
             &raw_key,
-            &crate::approval::AttestationBinding::new("a", "stellar:testnet"),
+            &fixtures::standard_binding("a"),
             Surface::Cli,
             ConsentAudit::Writer(&mut audit_writer),
             ConsentAuthorization::Standard(&AttestedApprover::Local),
@@ -2780,7 +2887,7 @@ mod tests {
             &mut store,
             &rejected_entry,
             &raw_key,
-            &crate::approval::AttestationBinding::new("default", "stellar:testnet"),
+            &fixtures::standard_binding("default"),
             Surface::Cli,
             ConsentAudit::Writer(&mut audit_writer),
             ConsentAuthorization::Standard(&AttestedApprover::Local),
@@ -2839,7 +2946,7 @@ mod tests {
             &mut store,
             &entry,
             &raw_key,
-            &crate::approval::AttestationBinding::new("default", "stellar:testnet"),
+            &fixtures::standard_binding("default"),
             Surface::Cli,
             ConsentAudit::Writer(&mut audit_writer),
             ConsentAuthorization::Standard(&AttestedApprover::Local),
@@ -2881,7 +2988,7 @@ mod tests {
             &mut store,
             &entry,
             &raw_key,
-            &crate::approval::AttestationBinding::new("default", "stellar:testnet"),
+            &fixtures::standard_binding("default"),
             Surface::Cli,
             ConsentAudit::Writer(&mut audit_writer),
             ConsentAuthorization::Standard(&AttestedApprover::Local),
@@ -2938,7 +3045,7 @@ mod tests {
             &mut store,
             &entry,
             &[0x55; 32],
-            &crate::approval::AttestationBinding::new("default", "stellar:testnet"),
+            &fixtures::standard_binding("default"),
             Surface::Cli,
             ConsentAudit::Writer(&mut audit),
             ConsentAuthorization::Standard(&AttestedApprover::Local),
@@ -3019,7 +3126,7 @@ mod tests {
             &mut store,
             &entry,
             &raw_key,
-            &crate::approval::AttestationBinding::new("a", "stellar:testnet"),
+            &fixtures::standard_binding("a"),
             Surface::Cli,
             ConsentAudit::Writer(&mut audit_writer),
             ConsentAuthorization::Standard(&AttestedApprover::Local),
@@ -3071,7 +3178,7 @@ mod tests {
                 &mut store,
                 &entry,
                 &[0x42; 32],
-                &crate::approval::AttestationBinding::new("contract", "stellar:testnet"),
+                &fixtures::standard_binding("contract"),
                 Surface::Cli,
                 ConsentAudit::Writer(&mut audit_writer),
                 ConsentAuthorization::Standard(&AttestedApprover::Local),
@@ -3119,7 +3226,7 @@ mod tests {
             &mut store,
             &entry,
             &[0x42; 32],
-            &crate::approval::AttestationBinding::new("a", "stellar:testnet"),
+            &fixtures::standard_binding("a"),
             Surface::Cli,
             ConsentAudit::Writer(&mut audit_writer),
             ConsentAuthorization::Standard(&AttestedApprover::Local),
@@ -3154,7 +3261,7 @@ mod tests {
                 &mut store,
                 &entry,
                 &[0x42; 32],
-                &crate::approval::AttestationBinding::new("a", "stellar:testnet"),
+                &fixtures::standard_binding("a"),
                 Surface::Cli,
                 ConsentAudit::Writer(&mut audit_writer),
                 ConsentAuthorization::Standard(&AttestedApprover::Local),
@@ -3177,7 +3284,7 @@ mod tests {
     const BINDING_PROFILE: &str = "a";
 
     fn binding() -> crate::approval::AttestationBinding<'static> {
-        crate::approval::AttestationBinding::new(BINDING_PROFILE, "stellar:testnet")
+        fixtures::standard_binding(BINDING_PROFILE)
     }
 
     /// One pending entry of every attestable kind, labelled.
@@ -4079,7 +4186,7 @@ mod tests {
     }
 
     /// A refused outbox enqueue stores no consent. On the standard path, a
-    /// full outbox refuses every kind. On the prepared mainnet path, a full
+    /// full outbox refuses every kind. On the prepared protected path, a full
     /// outbox and an oversized row each refuse. No attestation, receipt, or
     /// grant is stored, and the outbox keeps its bytes.
     #[test]
@@ -4274,18 +4381,31 @@ mod tests {
             );
             let queued = std::fs::read(outbox.path()).unwrap_or_default();
             let presence = fixture.presence(&entry, &policy);
-            let err = attest_protected_confirmation(
-                &mut store,
-                &entry,
-                &ATTESTATION_KEY,
-                &fixture.binding(),
-                ConsentAudit::Outbox(&outbox),
-                &gated_tool,
-                &policy,
-                presence,
-            )
-            .unwrap_err();
+            let mut refused = None;
+            let logs = stellar_agent_test_support::with_captured_logs(|| {
+                refused = attest_protected_confirmation(
+                    &mut store,
+                    &entry,
+                    &ATTESTATION_KEY,
+                    &fixture.binding(),
+                    ConsentAudit::Outbox(&outbox),
+                    &gated_tool,
+                    &policy,
+                    presence,
+                )
+                .err();
+            });
+            let err = refused.unwrap();
             assert_eq!(err.code(), expected, "{case}: {err}");
+            // A full outbox refuses before the row is built.
+            if case == "oversized" {
+                assert!(
+                    logs.contains(
+                        "protected approval: the audit row was not confirmed; the consent is not stored"
+                    ) && logs.contains(&format!("chain_id={:?}", fixture.binding().chain_id)),
+                    "{case}: {logs}"
+                );
+            }
             let stored = store.get(&entry.approval_nonce).unwrap();
             assert!(
                 stored.attestation_blob_b64.is_none(),
@@ -4600,7 +4720,7 @@ mod tests {
                 .unwrap();
             let mut writer = test_audit_writer(&dir);
             let key = [42; 32];
-            let binding = crate::approval::AttestationBinding::new("default", "stellar:testnet");
+            let binding = crate::approval::fixtures::standard_binding("default");
             attest_and_persist(
                 &mut store,
                 &entry,
@@ -5145,8 +5265,8 @@ mod tests {
         }
     }
 
-    /// Mainnet approval, through the direct confirmation and through the
-    /// mainnet branch of [`attest_and_persist`], refuses a payment whose
+    /// Protected approval, through the direct confirmation and through the
+    /// protected branch of [`attest_and_persist`], refuses a payment whose
     /// stored summary destination fails its checksum, before any audit write
     /// or row.
     #[test]
@@ -5665,7 +5785,7 @@ mod tests {
 
     /// An envelope that does not decode as the entry's kind is refused even
     /// when the stored digest is its digest, on the approve path and by the
-    /// mainnet consent subject.
+    /// protected consent subject.
     #[test]
     fn attestation_refuses_an_entry_whose_envelope_does_not_decode() {
         let uid = process_uid_for_attestation().unwrap();
@@ -5818,7 +5938,7 @@ mod tests {
             &mut store,
             &entry,
             &[0x42; 32],
-            &crate::approval::AttestationBinding::new("a", "stellar:testnet"),
+            &fixtures::standard_binding("a"),
             Surface::Cli,
             ConsentAudit::Writer(&mut audit_writer),
             ConsentAuthorization::Standard(&AttestedApprover::Local),
@@ -5875,7 +5995,7 @@ mod tests {
             &mut store,
             &loaded,
             &[7; 32],
-            &crate::approval::AttestationBinding::new("default", "stellar:testnet"),
+            &fixtures::standard_binding("default"),
             Surface::Cli,
             ConsentAudit::Writer(&mut audit),
             ConsentAuthorization::Standard(&AttestedApprover::Local),

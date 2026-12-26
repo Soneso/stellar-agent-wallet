@@ -354,7 +354,8 @@ fn validate_https_url(raw: &str, field: &str) -> Result<(), CounterpartyError> {
     })?;
     if parsed.scheme() != "https" {
         return Err(CounterpartyError::TomlInvalid {
-            detail: format!("{field}: must be an https:// URL"),
+            // Written without `://`: `quote_server_text` removes a URL scheme.
+            detail: format!("{field}: must be an HTTPS URL"),
         });
     }
     let Some(host) = parsed.host_str() else {
@@ -1208,7 +1209,7 @@ CURRENCIES = [
             matches!(
                 err,
                 CounterpartyError::TomlInvalid { ref detail }
-                    if detail == "FEDERATION_SERVER: must be an https:// URL"
+                    if detail == "FEDERATION_SERVER: must be an HTTPS URL"
             ),
             "{err:?}"
         );

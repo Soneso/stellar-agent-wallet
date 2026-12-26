@@ -476,7 +476,8 @@ impl ClassicRpc {
         (self.close_clock)() - *self.close_age_secs.lock().unwrap()
     }
 
-    fn ledger_entries(&self, body: &Value) -> Value {
+    /// The endpoint's own answer to the `getLedgerEntries` request `body`.
+    pub(crate) fn ledger_entries(&self, body: &Value) -> Value {
         let requested: Vec<&str> = body["params"]["keys"]
             .as_array()
             .map(|keys| keys.iter().filter_map(Value::as_str).collect())

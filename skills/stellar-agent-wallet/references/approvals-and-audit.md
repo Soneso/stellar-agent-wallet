@@ -717,7 +717,8 @@ The state commits before the `approval.revoked` row with event kind `approval_re
 Rows contain the durable record's kind, nonce prefix and origin; signed-origin rows add a credential pseudonym.
 Results contain no consent payload. Unknown nonces return `approval.not_found` and exit 1.
 Success exits 0. The optional `--output table` prints escaped fields on separate lines and a refusal as `Error: <code> — <message>`.
-Append failure states: "The approval record is revoked, but its audit row cannot be appended. Retrying does not repair the audit row."
+While a running MCP server holds the audit writer, the row is queued in the audit outbox, the server appends it, and the result adds `audit_row: queued`.
+A row that neither the log nor the outbox takes exits 1 with the code of that failure and states: "The approval record is revoked, but its audit row cannot be appended: {cause}. Retrying does not repair the audit row."
 Retrying returns the revoked view without another facade call or audit append.
 
 `stellar-agent approve status <approval-id> --profile default` inspects one approval
@@ -861,7 +862,8 @@ carrying no user data).
 The log records `value_action_pending` before every
 value-moving submit that runs with an audit writer (carrying the gate-sized
 value legs) and
-`keyring_key_written` on each key-writing profile command. It records
+`keyring_key_written` on each `profile` command that writes a key and on
+`counterparty rotate-hmac-key`. It records
 `x402_payment_authorized`, with a passed cross-check witness when the payment
 required one, before a signed x402 authorization leaves the wallet
 in the RPC re-simulation. When that payment then fails, it records
@@ -1252,7 +1254,7 @@ A `pruned_prefix` warning reports `first_file`, the oldest file walked, and
 entry and is authenticated when an audit key is supplied. Verification checks
 every retained entry and bridge, and the warning leaves the verdict successful.
 
-`outbox_pending` counts complete queued consent, rejection, halt, and resume lines. With `--profile` and the profile's log path, verification checks the keyring commitment under the outbox lock after the chain walk. A missing or changed committed prefix, or a complete line past it, fails with `audit.outbox_rows_missing`; a held lock fails with `audit.outbox_busy`. Verification authenticates tagged rows, owner state, and both evidence files under the stored key. An unusable row, or an outbox that is not a regular file or is over the read limit, fails with `audit.outbox_unusable`. Unusable evidence fails with `audit.outbox_evidence_unusable`. The outbox lock is taken through the carrier record, so the check also fails with `audit.carrier_replaced`, `audit.carriers_unbound`, or `audit.carrier_identity_unavailable`. It fails with `audit.outbox_rows_missing` when the retired generation's watched owner state or legacy commitment changed. Under owner state, a dropped tail of queued rows that carry no reference, such as halt and resume rows, passes this check. Without a profile, no commitment is checked. The separate count inspection can report `outbox_torn_tail`, `outbox_unparseable`, or `outbox_unreadable` warnings.
+`outbox_pending` counts complete queued consent, rejection, revocation, halt, and resume lines. With `--profile` and the profile's log path, verification checks the keyring commitment under the outbox lock after the chain walk. A missing or changed committed prefix, or a complete line past it, fails with `audit.outbox_rows_missing`; a held lock fails with `audit.outbox_busy`. Verification authenticates tagged rows, owner state, and both evidence files under the stored key. An unusable row, or an outbox that is not a regular file or is over the read limit, fails with `audit.outbox_unusable`. Unusable evidence fails with `audit.outbox_evidence_unusable`. The outbox lock is taken through the carrier record, so the check also fails with `audit.carrier_replaced`, `audit.carriers_unbound`, or `audit.carrier_identity_unavailable`. It fails with `audit.outbox_rows_missing` when the retired generation's watched owner state or legacy commitment changed. Under owner state, a dropped tail of queued rows that carry no reference, such as halt and resume rows, passes this check. Without a profile, no commitment is checked. The separate count inspection can report `outbox_torn_tail`, `outbox_unparseable`, or `outbox_unreadable` warnings.
 
 An `outbox_loss_acknowledged` warning names each loss acknowledgement's file, line, `expected_rows`, and `found_rows`. It leaves the chain verdict unchanged.
 
@@ -1315,7 +1317,7 @@ no stop: a server running the edited profile refuses before it opens the new
 path, so it holds no lock there. A server still running the old profile refuses
 after the acknowledgement until it restarts.
 
-Queued consent, rejection, halt, and resume rows follow the repair rows and are counted in `outbox_drained`. A drain refusal leaves the repair in force and exits `0`. It omits `outbox_drained`, since every queued row stays queued, and lists the refusal under `warnings`: `audit.outbox_unusable`, `audit.outbox_busy`, `audit.outbox_rows_missing`, or the condition an append refused on, such as `audit.io_error`.
+Queued consent, rejection, revocation, halt, and resume rows follow the repair rows and are counted in `outbox_drained`. A drain refusal leaves the repair in force and exits `0`. It omits `outbox_drained`, since every queued row stays queued, and lists the refusal under `warnings`: `audit.outbox_unusable`, `audit.outbox_busy`, `audit.outbox_rows_missing`, or the condition an append refused on, such as `audit.io_error`.
 
 ```json
 {"ok":true,"data":{"profile":"default","previous_anchor":"42:18104","current_anchor":"39:16820","reanchor_count":1,"acknowledged":["rollback"],"quarantined_rows":0,"recorded_binding":"equal","previous_binding_anchor":null,"outbox_drained":0},"request_id":"..."}
@@ -1328,10 +1330,12 @@ Stop the process holding the profile's writer and inspect the queued rows first.
 `--reason` is required, non-empty, and recorded with the audit string bound.
 
 The command checks the tip anchor, checks that the loss holds and, when the committed prefix is intact, that every committed row parses and is an operator row.
+It records `audit_outbox_loss_acknowledged` with the number of approvals and grants it removes next.
 It then removes from the approval inbox every unexpired entry that holds an attestation or a recorded passkey assertion and is neither consumed nor rejected, and revokes every toolset grant.
+A run that stops before the removal is complete leaves the loss in place: a rerun records it again with what is still present, then completes the removal.
 It writes no `revoked` state to a durable mainnet approval record.
 A mainnet consent whose queued audit row was lost still cannot authorize: before a signing key loads, the commit requires the row's exact Delivered evidence and refuses with `approval.consent_undelivered`.
-It records `audit_outbox_loss_acknowledged`, appends the committed prefix when it is intact and nothing otherwise, resets the commitment, and empties the outbox, discarding every other line.
+It appends the committed prefix when it is intact and nothing otherwise, resets the commitment, and empties the outbox, discarding every other line.
 Under owner state, it appends the authenticated prefix, stores the owner item, and publishes the next generation line.
 A watch-only loss leaves the active queue unchanged.
 Approve affected actions again to record fresh consent.

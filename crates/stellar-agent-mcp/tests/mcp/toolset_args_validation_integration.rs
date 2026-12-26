@@ -482,6 +482,7 @@ async fn dangerous_key_tojson_rejected_gated() {
     let process_uid = process_uid_for_attestation().expect("process uid");
     let now_ms = now_unix_ms().expect("now_unix_ms");
     let grant = build_attested_grant(
+        stellar_agent_core::approval::fixtures::approval_nonce(),
         TOOLSET_SIGN_PAYMENT.to_owned(),
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
         "1.0.0".to_owned(),
@@ -579,6 +580,7 @@ async fn dangerous_key_chain_id_injected_gated_still_caught() {
     let process_uid = process_uid_for_attestation().expect("process uid");
     let now_ms = now_unix_ms().expect("now_unix_ms");
     let grant = build_attested_grant(
+        stellar_agent_core::approval::fixtures::approval_nonce(),
         TOOLSET_SIGN_PAYMENT.to_owned(),
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
         "1.0.0".to_owned(),

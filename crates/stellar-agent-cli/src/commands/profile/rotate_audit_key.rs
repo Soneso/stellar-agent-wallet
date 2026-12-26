@@ -87,9 +87,7 @@ use stellar_agent_core::audit_log::{
     resign_chain_root_sidecars, verify::VerifyError, verify_entry_tags,
 };
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{
-    AuthError, InternalError, KeyringMissingCause, ValidationError, WalletError,
-};
+use stellar_agent_core::error::{AuthError, InternalError, ValidationError, WalletError};
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::name::shell_word;
@@ -106,7 +104,9 @@ use crate::common::profile_access::{
 };
 use crate::common::render;
 
-use super::audit_emit::{emit_keyring_key_written_with_writer, load_audit_hmac_key};
+use super::audit_emit::{
+    absent_key_as_none, emit_keyring_key_written_with_writer, load_audit_hmac_key,
+};
 use super::key_ops::{RotationPreludeError, prepare_key_rotation, rotate_hmac_like_key};
 use super::profile_target;
 
@@ -134,14 +134,8 @@ pub(super) fn existing_audit_key(
     profile: &Profile,
     profile_name: &str,
 ) -> Result<Option<Zeroizing<[u8; 32]>>, WalletError> {
-    match load_audit_hmac_key(profile, profile_name) {
-        Ok(key) => Ok(Some(key)),
-        // An absent entry is the only cause that means no key exists yet.
-        Err(WalletError::Auth(AuthError::KeyringNotFound {
-            cause: KeyringMissingCause::MissingEntry,
-        })) => Ok(None),
-        Err(error) => Err(unusable_stored_key(error, profile_name)),
-    }
+    absent_key_as_none(load_audit_hmac_key(profile, profile_name))
+        .map_err(|error| unusable_stored_key(error, profile_name))
 }
 
 /// Opens the profile's audit writer under `hmac_key`, the chain-root key
@@ -1692,6 +1686,43 @@ mod tests {
         assert!(
             binding_raw(name) == recorded,
             "the refusal leaves the binding"
+        );
+        let key_after = load_audit_hmac_key(&profile, name).expect("load the key");
+        assert!(*key_before == *key_after, "the key is not rotated");
+    }
+
+    /// A writer that holds the log's lock refuses the rotation under the code of
+    /// every other audited verb, and the key stays.
+    #[test]
+    #[serial]
+    fn rotate_audit_key_refuses_a_held_writer_lock_with_the_audit_code() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let name = "rotate-writer-locked";
+        let mut profile = Profile::builder_testnet(name, "acct", "n-svc", "n-acct")
+            .with_profile_name(name)
+            .build();
+        profile.audit_log_path = dir.path().join("audit.jsonl");
+        rotate_hmac_like_key(&profile.audit_log_hash_chain_key_id, "test_seed")
+            .expect("seed the chain-root key");
+        let key_before = load_audit_hmac_key(&profile, name).expect("load the seeded key");
+        let _held = AuditWriter::open(profile.audit_log_path.clone(), None).expect("hold the lock");
+
+        let args = RotateAuditKeyArgs::for_profile(name);
+        let cloned_profile = profile.clone();
+        let error = match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())) {
+            Err(RotateRefusal::Wallet(error)) => error,
+            Err(_) => panic!("a held lock is a wallet refusal"),
+            Ok(_) => panic!("a held lock must refuse the rotation"),
+        };
+        assert_eq!(error.code(), "audit.chain_key_unavailable");
+        let text = error.to_string();
+        assert!(
+            text.contains("audit.writer_locked") && text.contains("retry the command"),
+            "{text}"
         );
         let key_after = load_audit_hmac_key(&profile, name).expect("load the key");
         assert!(*key_before == *key_after, "the key is not rotated");

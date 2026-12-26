@@ -1753,7 +1753,11 @@ async fn sep43_wide_fee_requires_cap() {
     let err = fx.server.sep43_fee_check(&wide).unwrap_err();
     let (code, message) = refused(&err.into_result().unwrap());
     assert_eq!(code, "fees.percentile_exceeds_cap");
-    assert!(message.contains("4294967296"), "{message}");
+    assert_eq!(
+        message,
+        "the envelope's per-operation fee 4294967296 stroops exceeds the profile cap of 500 \
+         stroops; prepare the transaction again with a fee within the cap"
+    );
 
     // Protected testnet and mainnet refuse missing/stored-only signed caps BEFORE wide comparison,
     // and enforce narrow/wide/ceil bounds when a verified signed cap exists.
@@ -1783,8 +1787,12 @@ async fn sep43_wide_fee_requires_cap() {
         let err = fx.server.sep43_fee_check(&wide).unwrap_err();
         let (code, message) = refused(&err.into_result().unwrap());
         assert_eq!(code, "fees.percentile_exceeds_cap");
-        assert!(message.contains("4294967296"), "{message}");
-        assert!(message.contains("500"), "{message}");
+        assert_eq!(
+            message,
+            "the envelope's per-operation fee 4294967296 stroops exceeds the signed policy's cap \
+             of 500 stroops; prepare the transaction again with a fee within the cap or have the \
+             owner sign a policy with a higher classic_max_fee_per_op_stroops"
+        );
 
         // Ceiling division: 1000 / 2 = 500 passes; 1001 / 2 = 501 refuses.
         let ceil_ok = FeeEffect {

@@ -5788,25 +5788,46 @@ mod tests {
         });
     }
 
-    /// Every generic writer keeps an owner public key, whoever calls it.
+    /// Every generic writer keeps an owner public key, whoever calls it, and
+    /// refuses every spelling of its place before it opens the entry. So does
+    /// the lazy signing handle.
     #[test]
     #[serial_test::serial]
     fn generic_writers_refuse_the_owner_key_place() {
         type Writer = fn(&KeyringEntryRef) -> Result<(), WalletError>;
-        let writers: [Writer; 4] = [
+        let writers: [Writer; 5] = [
             |entry| rotate_keyring_secret_32(&entry.service, &entry.account),
             |entry| load_or_mint_secret_32(entry).map(drop),
             |entry| write_keyring_string(entry, "replacement"),
             |entry| write_rpc_credential(entry, &Zeroizing::new("replacement".to_owned())),
+            |entry| lazy_signer_from_keyring(entry, &gstrkey_for_seed([0x4f; 32])).map(drop),
         ];
-        keyring_mock::install().unwrap();
-        let owner = KeyringEntryRef::default_owner_key("write-target");
-        let entry = keyring_core::Entry::new(&owner.service, &owner.account).unwrap();
-        entry.set_password("untouched").unwrap();
-        for write in writers {
-            let error = write(&owner).unwrap_err();
-            assert_eq!(error.code(), "validation.key_matches_owner_public_key");
-            assert_eq!(entry.get_password().unwrap(), "untouched");
+        for place in [
+            KeyringEntryRef::default_owner_key("write-target"),
+            KeyringEntryRef::new("Stellar-Agent-Owner-x", "default"),
+            KeyringEntryRef::new("v1", "default.stellar-agent-owner-prod"),
+        ] {
+            keyring_mock::install().unwrap();
+            let entry = keyring_core::Entry::new(&place.service, &place.account).unwrap();
+            entry.set_password("untouched").unwrap();
+            for write in writers {
+                // The next call of the store takes this error, so a write that
+                // reached the store would fail with it or clear it.
+                let planted = std::io::Error::other("planted");
+                keyring_mock::inject_error(
+                    &place.service,
+                    &place.account,
+                    keyring_core::Error::PlatformFailure(Box::new(planted)),
+                )
+                .unwrap();
+                let error = write(&place).unwrap_err();
+                assert_eq!(error.code(), "validation.key_matches_owner_public_key");
+                assert!(matches!(
+                    entry.get_password(),
+                    Err(keyring_core::Error::PlatformFailure(_))
+                ));
+                assert_eq!(entry.get_password().unwrap(), "untouched");
+            }
         }
     }
 

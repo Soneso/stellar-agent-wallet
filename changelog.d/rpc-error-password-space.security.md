@@ -1,0 +1,1 @@
+- An error text from an RPC endpoint no longer shows a URL password that holds a space or a double quote. The start of the user name and password stays visible when it reads as a host and a port, such as `user:12 34@`, or when it holds an `@`.

@@ -739,6 +739,7 @@ impl Fixture {
             binding,
             &self.signer,
             &self.observed(balance),
+            None,
             &crate::operational::OperationalReport {
                 latest_ledger: 100,
                 close_time_unix: (self.now - 5000) / 1000,
@@ -746,6 +747,105 @@ impl Fixture {
             },
             request,
         )
+    }
+}
+
+/// The locked mint admits the confirmed balance at the confirmed ledger, also
+/// where its caller evaluated and passes a richer account.
+#[test]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+fn a_locked_mint_admits_only_the_confirmed_account() {
+    use crate::cross_check::CrossCheckWitness;
+    // The request spends 11 of the balance.
+    const FLOOR: i64 = 89;
+    for composed in [false, true] {
+        for (balance, ledger, expected) in [
+            (100, 100, None),
+            (
+                99,
+                100,
+                Some(DenyReason::AccountFloorRefused {
+                    min_stroops: i128::from(FLOOR),
+                    balance_after_stroops: i128::from(FLOOR - 1),
+                }),
+            ),
+            (100, 99, Some(DenyReason::AccountUnread)),
+        ] {
+            let f = if composed {
+                Fixture::new(&[], &[FLOOR])
+            } else {
+                Fixture::new(&[FLOOR], &[])
+            };
+            f.cover();
+            let _clock = crate::clock::set_now_ms_for_test(f.now);
+            f.store.reseal_edited_for_test(f.f.profile(), |wire| {
+                wire["admissible_floor_ledger"] = 100.into();
+            });
+            let witness = CrossCheckWitness::for_crate_tests("oracle", ledger, [3; 32], vec![])
+                .source_for_crate_tests(f.observed(balance).view(), None);
+            let inflated = f.observed(1_000);
+            let routed_tool = descriptor(&f.context, "stellar_pay_commit");
+            let routed = f.evaluation("stellar_pay_commit", &inflated);
+            let readiness = crate::operational::OperationalReport {
+                latest_ledger: 100,
+                close_time_unix: (f.now - 5_000) / 1_000,
+                close_lag_seconds: 5,
+            };
+            let mut request = f.request(1);
+            request.floor = if composed {
+                let binding = Evidence::new(&f.context, f.now + 30_000)
+                    .restriction()
+                    .bind(
+                        &f.context,
+                        CheckedConsumer::McpPay,
+                        &args(),
+                        f.now,
+                        &mut None,
+                    )
+                    .unwrap();
+                request.bindings.restriction = Some(binding.fact_digest());
+                request.restriction_end_ms = Some(binding.end_ms());
+                CheckedFloor::for_restricted_mint(
+                    &f.context,
+                    &f.policy,
+                    (&routed_tool, &routed),
+                    (
+                        &descriptor(&f.context, "stellar_toolset_invoke"),
+                        &f.evaluation("stellar_toolset_invoke", &inflated),
+                    ),
+                    &binding,
+                    &f.signer,
+                    &inflated,
+                    witness.source(),
+                    &readiness,
+                    &request,
+                )
+            } else {
+                CheckedFloor::for_mint(
+                    &f.context,
+                    &f.policy,
+                    &routed_tool,
+                    &routed,
+                    &f.signer,
+                    &inflated,
+                    witness.source(),
+                    &readiness,
+                    &request,
+                )
+            }
+            .unwrap();
+            assert!(request.floor.is_some());
+            let refusal = match f.store.mint_authorization(f.f.profile(), &request) {
+                Ok(_) => None,
+                Err(WindowStoreError::PolicyDenied { reason }) => Some(*reason),
+                Err(other) => panic!("{other:?}"),
+            };
+            assert_eq!(
+                refusal, expected,
+                "composed {composed}, {balance}, {ledger}"
+            );
+        }
     }
 }
 
@@ -824,6 +924,7 @@ fn restricted_resolution_binds_inner_and_outer_floors() {
             &routed,
             &f.signer,
             &observed,
+            None,
             &crate::operational::OperationalReport {
                 latest_ledger: 100,
                 close_time_unix: (f.now - 5000) / 1000,
@@ -907,6 +1008,7 @@ async fn shadowed_later_rule_floor_is_neither_read_nor_checked() {
         trustline_assets: &[],
         deadline: crate::operational::readiness_deadline(),
         write_admitted: true,
+        confirmed: None,
     })
     .await;
     assert!(
@@ -1587,6 +1689,7 @@ fn checked_resolver_accounting_is_available_on_both_chains() {
             &evaluation,
             &f.signer,
             &observed,
+            None,
             &crate::operational::OperationalReport {
                 latest_ledger: 100,
                 close_time_unix: (f.now - 5000) / 1000,
@@ -2032,6 +2135,7 @@ fn composed_floor_rejects_foreign_scope_and_bad_observation() {
             &binding,
             &f.signer,
             observed,
+            None,
             readiness,
             request,
         )
@@ -2124,6 +2228,7 @@ fn composed_floor_rejects_foreign_scope_and_bad_observation() {
         &other,
         &f.signer,
         &observed,
+        None,
         &readiness,
         &request,
     ));

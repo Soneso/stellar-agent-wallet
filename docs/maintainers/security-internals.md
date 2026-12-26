@@ -868,7 +868,7 @@ Every `VerifyError` maps to one code from a fixed set; the line number and file 
 
 `audit.chain_broken`, `audit.rotation_gap`, `audit.hmac_mismatch`, `audit.hmac_sidecar_missing`, `audit.entry_tag_invalid`, `audit.too_many_rotated_files`, `audit.non_regular_file_log_path`, `audit.parse_error`, `audit.path_contract`, `audit.log_not_found`, `audit.io_error`, `audit.signer_set_canonical_body`, `audit.partial_rotation`, `audit.tip_anchor_mismatch`, `audit.tip_anchor_missing`.
 
-The writer adds its own refusals outside that set, carried in the envelope detail rather than as `VerifyError` codes. `audit.writer_locked` means another process holds the writer lock. `audit.rotation_bridge_unusable` means the newest archive's handoff fails validation, the archive naming space is exhausted, or a rotation target already exists. `audit.outbox_busy` means the audit outbox lock stays held past its wait. `audit.outbox_unusable` means a queued outbox line does not parse, does not authenticate, sits out of place, or is not an operator row (`approval_attested`, `approval_attested_remote`, `approval_rejected`, `approval_rejected_remote`, `profile_halted`, or `profile_resumed`). It also means that the outbox is not a regular file or is larger than a full queue. `audit.outbox_evidence_unusable` refuses consent evidence files that do not match the owner state. `audit.key_replaced` refuses a writer whose loaded audit key is not the stored key. `audit.tip_anchor_unavailable` means keyring-held audit state could not be read or written. The audit verbs report a classified keyring refusal on that state under the keyring's `auth.*` code. `audit.row_too_large` refuses a row over the byte cap. `audit.outbox_rows_missing` refuses a missing or changed committed queue prefix, and changed watched state of the outbox generation a carrier binding retired. `audit.outbox_loss_not_found` refuses an acknowledgement without a queued-row loss. `audit.outbox_full` and `audit.outbox_row_too_large` refuse a queued row at the outbox bounds described under [Writer lock and reader concurrency](#writer-lock-and-reader-concurrency). Each keeps its own code rather than `audit.chain_key_unavailable`. Two writer refusals reuse codes from the set above with their own reasons. `audit.tip_anchor_mismatch` with reason `unauthenticated_tail` refuses a tail past the anchor without valid entry tags. `audit.chain_key_unavailable` refuses an open without the audit key on a log that shows keying. The carrier refusals are `audit.carrier_replaced`, `audit.carriers_unbound`, `audit.carrier_identity_unavailable`, `audit.carriers_busy`, and `audit.carrier_binding_incomplete`. The audit verbs report them under their own envelope codes, while value verbs keep `audit.chain_key_unavailable` with the carrier code at the head of the message. They protect the writer, drain, and outbox roles with handle identities recorded in the keyring. `audit bind-carriers` enrolls them with every wallet process stopped and isolates stale holders with generation-specific queues and commitments.
+The writer adds its own refusals outside that set, carried in the envelope detail rather than as `VerifyError` codes. `audit.writer_locked` means another process holds the writer lock. `audit.rotation_bridge_unusable` means the newest archive's handoff fails validation, the archive naming space is exhausted, or a rotation target already exists. `audit.outbox_busy` means the audit outbox lock stays held past its wait. `audit.outbox_unusable` means a queued outbox line does not parse, does not authenticate, sits out of place, or is not an operator row (`approval_attested`, `approval_attested_remote`, `approval_rejected`, `approval_rejected_remote`, `approval_revoked`, `profile_halted`, or `profile_resumed`). It also means that the outbox is not a regular file or is larger than a full queue. `audit.outbox_evidence_unusable` refuses consent evidence files that do not match the owner state. `audit.key_replaced` refuses a writer whose loaded audit key is not the stored key. `audit.tip_anchor_unavailable` means keyring-held audit state could not be read or written. The audit verbs report a classified keyring refusal on that state under the keyring's `auth.*` code. `audit.row_too_large` refuses a row over the byte cap. `audit.outbox_rows_missing` refuses a missing or changed committed queue prefix, and changed watched state of the outbox generation a carrier binding retired. `audit.outbox_loss_not_found` refuses an acknowledgement without a queued-row loss. `audit.outbox_full` and `audit.outbox_row_too_large` refuse a queued row at the outbox bounds described under [Writer lock and reader concurrency](#writer-lock-and-reader-concurrency). Each keeps its own code rather than `audit.chain_key_unavailable`. Two writer refusals reuse codes from the set above with their own reasons. `audit.tip_anchor_mismatch` with reason `unauthenticated_tail` refuses a tail past the anchor without valid entry tags. `audit.chain_key_unavailable` refuses an open without the audit key on a log that shows keying. The carrier refusals are `audit.carrier_replaced`, `audit.carriers_unbound`, `audit.carrier_identity_unavailable`, `audit.carriers_busy`, and `audit.carrier_binding_incomplete`. The audit verbs report them under their own envelope codes, while value verbs keep `audit.chain_key_unavailable` with the carrier code at the head of the message. They protect the writer, drain, and outbox roles with handle identities recorded in the keyring. `audit bind-carriers` enrolls them with every wallet process stopped and isolates stale holders with generation-specific queues and commitments.
 
 The value-verb pre-flight surfaces those and the rest of the writer's failure classes the same way. It stays fail closed for all of them, and each refusal names the remedy for its own condition. A tip-anchor mismatch carries `audit.tip_anchor_mismatch` and a missing anchor carries `audit.tip_anchor_missing`; both name the repair verb. A changed audit binding carries `audit.log_binding_changed` and names `audit reanchor --acknowledge-binding-change`. A condition about the LOG (held lock, unusable bridge, broken chain, an anchor that cannot be read or written, busy or unusable outbox, missing or changed committed outbox rows, I/O) carries `audit.chain_key_unavailable`. The detail carries the specific `audit.*` sub-code, after the writer's own context where the writer adds one, with a pointer to the recovery runbook. Unusable consent evidence carries `audit.outbox_evidence_unusable`. Registry path or key conflicts and a writer without an anchor store fall to the open-failed wording. `audit verify`'s tip-anchor refusal carries the verifier's own message under `audit.tip_anchor_mismatch`, with the anchored and observed counts and offsets, rather than the signing-path wording; its missing-anchor failure carries `audit.tip_anchor_missing` with the evidence and the observed count and offset.
 
@@ -1178,7 +1178,7 @@ again; there is no idempotency key or stored signature.
 
 ### Key-write emission sites
 
-Each profile command that writes long-lived key material to the keyring records a `keyring_key_written` row after the write succeeds, naming the key slot (`key_purpose`) and the keyring coordinates. The signer and owner-key enroll commands additionally record a redacted (first-5-last-5) public address; the RPC credential enrollment and the HMAC-key rotations record none. The row NEVER carries a key value, seed, base64 material, or any derived secret.
+Each `profile` command that writes long-lived key material to the keyring, and `counterparty rotate-hmac-key`, records a `keyring_key_written` row after the write succeeds, naming the key slot (`key_purpose`) and the keyring coordinates. The signer and owner-key enroll commands additionally record a redacted (first-5-last-5) public address; the RPC credential enrollment and the HMAC-key rotations record none. The row NEVER carries a key value, seed, base64 material, or any derived secret.
 
 | Command | `key_purpose` | Public address |
 | --- | --- | --- |
@@ -1190,6 +1190,7 @@ Each profile command that writes long-lived key material to the keyring records 
 | `profile rotate-nonce-key` | `nonce_hmac` | none |
 | `profile rotate-attestation-key` | `attestation_hmac` | none |
 | `profile rotate-counterparty-key` | `counterparty_cache_hmac` | none |
+| `counterparty rotate-hmac-key` | `counterparty_cache_hmac` | none |
 | `profile rotate-audit-key` | `audit_hash_chain_hmac` | none |
 | `profile rotate-policy-state-key` | `policy_window_state_hmac` | none |
 
@@ -1656,8 +1657,8 @@ intent, with a mainnet passkey approver and a WebAuthn presence receipt. The
 attester takes a `ConsentAuthorization`. A protected binding admits only an
 authorization carrying a `VerifiedPresence` from
 `verify_presence` and the current owner-signed policy. `Standard`
-refuses on a mainnet binding with `approval.presence_required` before any key
-read, row, or store write.
+refuses on a protected binding, and on one without protection requirements, with
+`approval.presence_required` before any key read, row, or store write.
 
 A same-user process holding the attestation HMAC key can wrap a version 5 or version 6 record
 around a user-verified assertion that its own localhost page obtains. A
@@ -2036,9 +2037,9 @@ the witness. Recovery includes seed and receipt settlement writes.
 | CLI `claim`, full pipeline | Source account, record, trustline (below) | Unvalued |
 | CLI `claim --sign-only` and `--submit-only` | Source account | Unvalued |
 | CLI sponsored `accounts create` | Sponsor account | Starting balance |
-| CLI `trustline` | Source, issuer presence and flags | Unvalued |
+| CLI `trustline` | Source, source trustline for the asset, issuer presence and flags | Unvalued |
 | CLI `pool init`, every send | Funder, absent channels | Unvalued |
-| MCP `stellar_trustline_commit` | Source, fresh issuer flags | Unvalued |
+| MCP `stellar_trustline_commit` | Source, source trustline for the asset, fresh issuer flags | Unvalued |
 | MCP canonical `stellar_claim` | Source, complete claimable record, issued-asset trustline unless the source is the issuer | Unvalued |
 | MCP `stellar_claim_commit` | Source, fresh claimable record, current issued-asset trustline unless the source is the issuer | Unvalued |
 
@@ -2130,7 +2131,9 @@ effects gate.
 The checked fee is the resolved auto-selected, explicit, profile, or
 built-in default fee, or the fee decoded from a presented or staged envelope.
 A fee equal to the cap passes. A fee above it refuses with
-`fees.percentile_exceeds_cap`, whose text names the fee's source.
+`fees.percentile_exceeds_cap`, whose text names the fee's source and the cap that
+decided. That cap is the profile's, the signed policy's, both when they are
+equal, or the fee of the approved request when it is below them.
 On a protected profile, `check_classic_fee_cap` requires a stored cap,
 refusing with `validation.classic_fee_cap_required` when unset;
 `profile init --network mainnet` writes `10000`. The fee is not witnessed: the
@@ -3637,8 +3640,10 @@ The record's closure time takes the revocation time. Consent, both window clocks
 The surface appends `approval_revoked` through tool `approval.revoked` after the state commit.
 The row carries the durable record's approval kind, nonce prefix and origin, plus a credential pseudonym for signed-origin requests only.
 Every surface names the kind from the authenticated record, so inbox collection leaves the row's kind intact.
-The operator outbox refuses this event. No operation notification accompanies revocation.
-If append fails, the error states that the record is revoked. A retry neither appends nor repairs the row.
+The revocation takes effect before its row because it only takes authority away: a process that holds the audit log cannot stop it.
+The row goes through the operator-row sink of the consent rows: the keyed writer, or the audit outbox beside a draining holder. A queued row is reported as `audit_row: queued`.
+No operation notification accompanies revocation.
+If neither the log nor the outbox takes the row, the error carries the code and the cause of that failure and states that the record is revoked. A retry neither appends nor repairs the row.
 Concurrent calls can each append because the recorder returns no changed flag.
 
 The CLI mainnet ceremony under an approval rule produces these records.
@@ -4005,6 +4010,30 @@ Before minting, admission rechecks the bindings, expiry and observation age agai
 An operation takes its audit-writer lock first; the floor check of the locked mint adds no lock or RPC request.
 Approval cannot bypass it; a refusal of the locked mint writes no successor state or operation audit entry.
 
+#### Confirmed source account
+
+A witness bound to a classic envelope or a contract payment keeps the source account and trustline that both endpoints reported.
+The witness of a pool creation keeps neither.
+The resolver reads the source again on the primary after that comparison.
+It first checks that the witness belongs to this transaction and to the signed oracle host.
+A witness without the source account refuses with `WitnessRequired`.
+`WitnessedSource::careful_account` then builds the account that every rule judges.
+It takes the lower native balance and the higher of each reserve part: subentries, net sponsoring and selling liabilities.
+It keeps a trustline only when both reads show it.
+The routed evaluation, the outer toolset evaluation and `CheckedFloor` use this account.
+`CheckedFloor` applies the function itself, so it does not depend on the account its caller evaluated.
+A difference between the reads is no refusal of its own, because money can arrive between them.
+
+An open debit releases at the lower of the primary's ledger and the witness's `oracle_ledger`.
+`FloorSource` and the locked mint both use that ledger.
+The check that an account read covers the readiness report keeps the primary's own ledger.
+
+Three limits of this evidence remain:
+
+- An operation below its witness threshold has no witness, so its balance limits rest on the primary alone.
+- The x402 witness does not cover the payer's account, so the limits of x402 payments rest on the primary alone.
+- A debit that the operator released with a time follows the primary's close time. The readiness check holds that time within 60 seconds of the host clock.
+
 [Coverage requirements](../concepts.md#balance-floor-coverage) govern which balance observations can support a floor.
 The reservation calculation counts each value or fee authorization once across policy epochs and applies release evidence before requiring amounts.
 Unknown amounts on an unreleased obligation refuse the check.
@@ -4014,6 +4043,7 @@ Mint admission repeats the same calculation against the state it is about to com
 Locked mint admission uses the same reducer against its authenticated successor.
 
 `PolicyEngine::evaluate_provisional` defers `minimum_reserve` and `balance_floor`, applies every other criterion and marks the evaluation provisional. Strict evaluation before signing requires the observed facts. For matched classic floors on testnet and mainnet, `FloorSource::read_requesting` checks readiness, reads the operating account under the readiness deadline, and projects `floor_reserved_stroops` at that read.
+The resolver's floor read also takes the [confirmed source account](#confirmed-source-account); the reads of the CLI and MCP surfaces precede the witness and take none.
 The CLI `pay`, `claim`, `trustline`, and sponsored `accounts create` verbs evaluate on that source.
 Standard testnet pay and claim include full, build-only, sign-only, and submit-only routes.
 Full and build-only routes use the preparation tool name; sign-only and submit-only use the commit tool name.

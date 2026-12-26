@@ -2326,7 +2326,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn policy_pin_coordinate_refuses_without_writing() {
+    async fn policy_pin_or_owner_coordinate_refuses_without_writing() {
         let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         assert!(
             dir.path()
@@ -2337,8 +2337,22 @@ mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
         let _env = stellar_agent_test_support::ProfileEnvVarGuard::cleared();
         let name = "pin-refusal";
-        let coordinate = KeyringEntryRef::new("custom", "default-PoLiCy-PiN");
-        for initial in [None, Some("untouched")] {
+        const PIN: &str = "validation.policy_pin_coordinate";
+        const OWNER: &str = "validation.key_matches_owner_public_key";
+        for (service, account, code, initial) in [
+            ("custom", "default-PoLiCy-PiN", PIN, None),
+            ("custom", "default-PoLiCy-PiN", PIN, Some("untouched")),
+            ("Stellar-Agent-Owner-x", "default", OWNER, None),
+            ("Stellar-Agent-Owner-x", "default", OWNER, Some("untouched")),
+            ("v1", "default.stellar-agent-owner-prod", OWNER, None),
+            (
+                "v1",
+                "default.stellar-agent-owner-prod",
+                OWNER,
+                Some("untouched"),
+            ),
+        ] {
+            let coordinate = KeyringEntryRef::new(service, account);
             stellar_agent_test_support::keyring_mock::install().unwrap();
             let entry = KeyringEntry::new(&coordinate.service, &coordinate.account).unwrap();
             if let Some(value) = initial {
@@ -2362,7 +2376,8 @@ mod tests {
             })
             .await
             .unwrap_err();
-            assert_eq!(error.code(), "validation.policy_pin_coordinate");
+            assert_eq!(error.code(), code);
+            assert!(error.to_string().contains("pool_master_key_id"), "{error}");
             assert_eq!(calls.get(), 0);
             assert_eq!(entry.get_password().ok().as_deref(), initial);
         }

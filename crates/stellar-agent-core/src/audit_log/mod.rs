@@ -105,8 +105,8 @@
 //!
 //! # Audit outbox
 //!
-//! Operator consent, rejection, halt, and resume rows that cannot take the
-//! writer because a draining writer in another process holds it queue in
+//! Operator consent, rejection, revocation, halt, and resume rows that cannot
+//! take the writer because a draining writer in another process holds it queue in
 //! `<audit_log_path>.outbox` instead ([`outbox`](crate::audit_log::outbox)).
 //! Draining writers hold `<audit_log_path>.drain.lock` for their life. Checked
 //! anchored opens ([`AuditWriter::open_with_tip_anchor`]) and key-rotation
@@ -119,8 +119,9 @@
 //!
 //! Delivery is at least once. Unkeyed legacy appends commit their queued count
 //! and chain head in the tip-anchor store. Unreserved keyed appends write
-//! HMAC-tagged rows without reading or writing keyring commitments or owner
-//! state. Reservation-bearing consent appends bind exact `Queued` evidence
+//! HMAC-tagged rows and store no keyring commitment or owner state. They read
+//! the commitment only for a queue without a generation line that ends without
+//! a newline. Reservation-bearing consent appends bind exact `Queued` evidence
 //! under owner state, which draining anchored writers advance to `Delivered`.
 //!
 //! # Redaction discipline
@@ -224,7 +225,7 @@ pub use verify::{
     stored_anchor_disagrees_with_walk, verify_entry_tags, verify_log,
 };
 pub use writer::{
-    AuditWriter, AuditWriterRegistry, OutboxLossReport, ReanchorAcknowledgement, ReanchorReport,
-    RevokedCounts, StoredTipAnchor, VerifiedTipFacts, WriterError, audit_log_unusable_detail,
-    audit_writer_refusal,
+    AuditWriter, AuditWriterRegistry, CurrentTip, OutboxLossReport, ReanchorAcknowledgement,
+    ReanchorReport, RevokedCounts, StoredTipAnchor, VerifiedTipFacts, WriterError,
+    audit_log_unusable_detail, audit_writer_refusal, current_tip,
 };

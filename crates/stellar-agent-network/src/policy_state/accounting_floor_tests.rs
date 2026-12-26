@@ -159,7 +159,7 @@ fn floor_checked_input_uses_verified_first_rule_and_operating_source() {
                    evaluation: &stellar_agent_core::policy::Evaluation,
                    request: &MintRequest| {
         CheckedFloor::for_mint(
-            &f.context, &f.policy, &tool, evaluation, &f.signer, seen, &readiness, request,
+            &f.context, &f.policy, &tool, evaluation, &f.signer, seen, None, &readiness, request,
         )
     };
     let unread = |result: Result<Option<CheckedFloor>, WindowStoreError>| {

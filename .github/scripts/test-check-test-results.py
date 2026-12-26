@@ -285,7 +285,7 @@ class TestResults(unittest.TestCase):
         self.assertEqual(len(steps), 7)
         log = "".join(f"test common::child_process::{family}::case{n} ... ok\n"
                       for family, count in (("windows_tests", 1), ("pseudo_console::tests", 3)) for n in range(count))
-        log += "".join(f"test result: ok. {n} passed; 0 failed\n" for n in (1, 3, 4, 7, 9, 38))
+        log += "".join(f"test result: ok. {n} passed; 0 failed\n" for n in (1, 3, 4, 7, 9, 39))
         for name, block in steps:
             for status in (0, 7):
                 with self.subTest(step=name, status=status), tempfile.TemporaryDirectory() as temporary:

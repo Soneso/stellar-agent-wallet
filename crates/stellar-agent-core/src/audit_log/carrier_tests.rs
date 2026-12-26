@@ -846,7 +846,7 @@ fn owner_stage_refreshes_a_changed_successor_item() {
     drop(binding);
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let loss = writer
-        .acknowledge_outbox_loss("retired holder", Default::default())
+        .acknowledge_outbox_loss("retired holder", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((loss.expected_rows, loss.found_rows), (1, 0));
     drop(writer);
@@ -901,7 +901,7 @@ fn legacy_stage_refreshes_a_changed_successor_commitment() {
     );
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let loss = writer
-        .acknowledge_outbox_loss("retained holder delivery", Default::default())
+        .acknowledge_outbox_loss("retained holder delivery", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!(
         (loss.expected_rows, loss.found_rows, loss.drained),
@@ -941,7 +941,13 @@ fn owner_binding_recovers_every_stage_boundary() {
             .unwrap();
         }
         if boundary == 6 {
-            fs::write(outbox_path(&path), b"foreign current queue\n").unwrap();
+            // A queue beside the retired file refuses the rerun, which would
+            // replace it. Without that queue the rerun continues.
+            let foreign = b"foreign current queue\n";
+            fs::write(outbox_path(&path), foreign).unwrap();
+            assert_stage_beside_queue_refuses(&path, &store);
+            assert_eq!(fs::read(outbox_path(&path)).unwrap(), foreign);
+            fs::remove_file(outbox_path(&path)).unwrap();
         }
         if boundary != 5 {
             let mut binding =
@@ -980,13 +986,7 @@ fn owner_loss_validates_before_revocation() {
                 "queue generation overflows"
             }
             _ => {
-                let entry = AuditEntry::new_approval_revoked(
-                    "PaymentSimulated",
-                    "secret",
-                    crate::approval::Surface::Cli,
-                    None,
-                    "forbidden",
-                );
+                let entry = super::tests::make_entry();
                 let mut bytes = test_seam::generation_line(&[0x42; 32], 1);
                 bytes.extend_from_slice(
                     &test_seam::tagged_row(&[0x42; 32], 1, 1, 0, &entry).unwrap(),
@@ -1078,7 +1078,7 @@ fn owner_loss_keeps_only_its_authenticated_prefix() {
             "header excluded and closed prefix counted"
         );
         let report = writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .unwrap();
         assert_eq!(
             (report.drained, report.discarded),
@@ -1121,7 +1121,7 @@ fn owner_loss_without_selected_rows_requires_the_anchor() {
     let mut writer = acknowledge_open(&path, &store).unwrap();
     test_seam::arm_stop(&outbox_path(&path), Stop::AnchorChecked);
     assert!(matches!(
-        writer.acknowledge_outbox_loss("inspection", Default::default()),
+        writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(())),
         Err(WriterError::Io(_))
     ));
     assert_eq!(owner_value(&store, 1), owner);
@@ -1146,7 +1146,7 @@ fn owner_loss_discards_a_broken_closed_prefix() {
     test_seam::arm_stop(&outbox_path(&path), Stop::OwnerStored);
     assert!(
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .is_err()
     );
     assert_eq!(
@@ -1165,7 +1165,7 @@ fn owner_loss_discards_a_broken_closed_prefix() {
     ));
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.drained, report.discarded), (0, 3));
     assert_eq!(owner_value(&store, 1), owner);
@@ -1198,7 +1198,7 @@ fn owner_loss_recovers_every_acknowledgement_boundary() {
         test_seam::arm_stop(&outbox_path(&path), stop);
         assert!(
             matches!(
-                writer.acknowledge_outbox_loss("inspection", Default::default()),
+                writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(())),
                 Err(WriterError::Io(_))
             ),
             "{stop:?}"
@@ -1239,7 +1239,7 @@ fn owner_loss_recovers_every_acknowledgement_boundary() {
             assert!(AuditWriter::open(path.clone(), Some(access(&store))).is_err());
             let mut writer = acknowledge_open(&path, &store).unwrap();
             let report = writer
-                .acknowledge_outbox_loss("inspection", Default::default())
+                .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
                 .unwrap();
             assert_eq!(report.drained, usize::from(!stored), "{stop:?}");
         }
@@ -1270,7 +1270,7 @@ fn owner_loss_of_a_rewrite_only_finds_none_after_the_reset() {
     test_seam::arm_stop(&outbox_path(&path), Stop::LegacyZeroed);
     assert!(
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .is_err()
     );
     assert_eq!(owner_value(&store, 1), owner);
@@ -1296,7 +1296,7 @@ fn owner_loss_after_the_owner_store_meets_the_first_failing_line() {
     test_seam::arm_stop(&outbox_path(&path), Stop::OwnerStored);
     assert!(
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .is_err()
     );
     let owner = owner_value(&store, 1);
@@ -1311,7 +1311,7 @@ fn owner_loss_after_the_owner_store_meets_the_first_failing_line() {
     ));
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.drained, report.discarded), (0, 2));
     assert_eq!(
@@ -1338,7 +1338,7 @@ fn owner_loss_of_an_unidentified_header_advances_the_generation() {
     test_seam::arm_stop(&outbox_path(&path), Stop::OwnerStored);
     assert!(
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .is_err()
     );
     assert_eq!(
@@ -1350,7 +1350,7 @@ fn owner_loss_of_an_unidentified_header_advances_the_generation() {
     drop(writer);
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!(
         (
@@ -1397,7 +1397,8 @@ fn owner_loss_of_a_missing_or_foreign_header_advances_the_generation() {
             if interrupted {
                 test_seam::arm_stop(&outbox_path(&path), Stop::OwnerStored);
             }
-            let result = writer.acknowledge_outbox_loss("inspection", Default::default());
+            let result =
+                writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(()));
             if interrupted {
                 assert!(matches!(result, Err(WriterError::Io(_))));
                 assert_eq!(fs::read(outbox_path(&path)).unwrap(), bytes);
@@ -1441,7 +1442,7 @@ fn owner_loss_never_records_discarded_digests() {
     fs::write(outbox_path(&path), forged).unwrap();
     let mut writer = acknowledge_open(&path, &store).unwrap();
     writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     let value = owner_json(&store, 1);
     let recent = value["recent"].as_array().unwrap();
@@ -1474,7 +1475,7 @@ fn owner_loss_resets_the_watch_after_publication() {
     test_seam::arm_stop(&outbox_path(&path), Stop::ReplacementSynced);
     assert!(
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .is_err()
     );
     assert_eq!(
@@ -1485,7 +1486,7 @@ fn owner_loss_resets_the_watch_after_publication() {
     drop(writer);
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.drained, report.discarded), (0, 1));
     let mut expected = before;
@@ -1498,7 +1499,7 @@ fn owner_loss_resets_the_watch_after_publication() {
     let state = store.load_outbox_state(2).unwrap();
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("watch only", Default::default())
+        .acknowledge_outbox_loss("watch only", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!(
         (
@@ -1528,7 +1529,7 @@ fn recovery_publication_refuses_a_changed_carrier_generation() {
         changed.store_carrier_record(&record).unwrap();
     });
     assert!(matches!(
-        writer.acknowledge_outbox_loss("inspection", Default::default()),
+        writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(())),
         Err(WriterError::CarrierGenerationChanged {
             held: 1,
             current: 2
@@ -1706,7 +1707,7 @@ pub(super) fn owner_diagnostic_failures() -> Vec<(WriterError, String)> {
     });
     cases.push((
         writer
-            .acknowledge_outbox_loss("inspection", Default::default())
+            .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
             .unwrap_err(),
         WriterError::CarrierGenerationChanged {
             held: 1,
@@ -1760,13 +1761,7 @@ pub(super) fn owner_diagnostic_failures() -> Vec<(WriterError, String)> {
         ));
     }
     let (_dir, path, store) = owned_fixture(false);
-    let entry = AuditEntry::new_approval_revoked(
-        "PaymentSimulated",
-        "secret",
-        crate::approval::Surface::Cli,
-        None,
-        "forbidden",
-    );
+    let entry = super::tests::make_entry();
     let mut bytes = test_seam::generation_line(&[0x42; 32], 1);
     bytes.extend_from_slice(&test_seam::tagged_row(&[0x42; 32], 1, 1, 0, &entry).unwrap());
     bytes.push(b'\n');
@@ -1929,7 +1924,7 @@ fn loss_acknowledgement_appends_the_tagged_prefix() {
         "prefix validation refuses before revocation"
     );
     assert!(matches!(
-        writer.acknowledge_outbox_loss("inspection", Default::default()),
+        writer.acknowledge_outbox_loss("inspection", Default::default(), || Ok(())),
         Err(WriterError::OutboxUnusable {
             line: 1,
             column: 1,
@@ -1943,7 +1938,7 @@ fn loss_acknowledgement_appends_the_tagged_prefix() {
     let loss = writer.outbox_loss().unwrap().unwrap();
     assert_eq!((loss.expected_rows, loss.found_rows), (1, 2));
     let report = writer
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.drained, report.discarded), (1, 1));
     assert_eq!(request_ids(&path).last().unwrap(), "prefix");
@@ -2400,7 +2395,7 @@ fn acknowledging_a_retired_write_preserves_carrier_identities() {
     let before = store.load_carrier_record().unwrap().unwrap();
     let mut writer = acknowledge_open(&path, &store).unwrap();
     let report = writer
-        .acknowledge_outbox_loss("queue inspection", RevokedCounts::default())
+        .acknowledge_outbox_loss("queue inspection", RevokedCounts::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.expected_rows, report.found_rows), (1, 0));
     drop(writer);
@@ -2445,7 +2440,7 @@ fn a_retired_write_is_acknowledged_without_clearing_an_owned_queue() {
     let loss = writer.outbox_loss().unwrap().unwrap();
     assert_eq!((loss.expected_rows, loss.found_rows), (1, 0));
     let report = writer
-        .acknowledge_outbox_loss("queue inspection", RevokedCounts::default())
+        .acknowledge_outbox_loss("queue inspection", RevokedCounts::default(), || Ok(()))
         .unwrap();
     assert_eq!(
         (
@@ -2493,6 +2488,162 @@ fn an_appender_paused_before_opening_the_file_refuses_a_new_generation() {
     ));
     assert_eq!(fs::read(outbox.path()).unwrap(), bytes);
     assert_eq!(store.load_outbox_state(2).unwrap(), state);
+}
+
+/// The bytes of every file in the directory of the log, with empty bytes for
+/// each `.lock` file because Windows refuses to read a lock file that is held.
+fn files_beside(path: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| {
+            let file = entry.unwrap().path();
+            let bytes = if file.extension().is_some_and(|ext| ext == "lock") {
+                Vec::new()
+            } else {
+                fs::read(&file).unwrap()
+            };
+            (file, bytes)
+        })
+        .collect()
+}
+
+/// Opening for the binding refuses, names the stage of generation 2, and
+/// changes no file, no record and no queue state.
+fn assert_stage_beside_queue_refuses(path: &Path, store: &Arc<InMemoryTipAnchorStore>) {
+    let durable = || {
+        (
+            files_beside(path),
+            store.load_carrier_record().unwrap(),
+            store.outbox_item_writes(),
+        )
+    };
+    let before = durable();
+    let refused = AuditWriter::open_for_carrier_binding(path.to_path_buf(), access(store))
+        .err()
+        .unwrap();
+    assert_eq!(
+        refused.to_string(),
+        "audit log I/O error: a queue is already installed beside the staged file \
+         audit.jsonl.outbox.g2; move the staged file aside and rerun"
+    );
+    assert_eq!(durable(), before);
+}
+
+/// While a binding that stored its record has not installed its stage, each
+/// kind of append refuses and leaves every file as it is. After the rerun a new
+/// append is delivered.
+#[test]
+fn an_append_refuses_beside_an_unfinished_binding() {
+    for retired in [false, true] {
+        let (_dir, path, store) = fixture();
+        let unkeyed = AuditOutbox::for_log(&path, store.clone());
+        let keyed = AuditOutbox::for_log_keyed(&path, store.clone(), Zeroizing::new([0x42; 32]));
+        unkeyed.append(&row("R")).unwrap();
+        let mut binding =
+            AuditWriter::open_for_carrier_binding(path.clone(), access(&store)).unwrap();
+        binding.binding_fail_after_retire = retired;
+        let stopped = if retired {
+            binding.bind_carriers()
+        } else {
+            binding.bind_carriers_with_fault(4)
+        };
+        assert!(stopped.is_err());
+        drop(binding);
+        assert_eq!(outbox_path(&path).exists(), !retired);
+        let before = files_beside(&path);
+        for outbox in [&unkeyed, &keyed] {
+            let refused = outbox.append(&row("lost"));
+            assert!(
+                matches!(refused, Err(WriterError::CarrierBindingIncomplete)),
+                "retired {retired}: {refused:?}"
+            );
+            assert_eq!(files_beside(&path), before, "retired {retired}");
+        }
+        AuditWriter::open_for_carrier_binding(path.clone(), access(&store))
+            .unwrap()
+            .bind_carriers()
+            .unwrap();
+        unkeyed.append(&row("unkeyed")).unwrap();
+        keyed.append(&row("keyed")).unwrap();
+        drop(AuditWriter::open(path.clone(), Some(access(&store))).unwrap());
+        for id in ["R", "unkeyed", "keyed"] {
+            assert_eq!(count_id(&path, id), 1, "retired {retired}: {id}");
+        }
+    }
+}
+
+/// A stage put back beside a finished binding refuses the rerun, before the
+/// open and after it, and changes no file. With the stage moved aside, the
+/// binding carries the row queued since, and it drains. The same holds when the
+/// log had no queue to retire.
+#[test]
+fn a_restored_stage_never_replaces_an_installed_queue() {
+    for queued in [&["R"][..], &[]] {
+        assert_restored_stage_refuses(queued);
+    }
+}
+
+fn assert_restored_stage_refuses(queued: &[&str]) {
+    let (_dir, path, store) = fixture();
+    let outbox = AuditOutbox::for_log(&path, store.clone());
+    for id in queued {
+        outbox.append(&row(id)).unwrap();
+    }
+    let bound = AuditWriter::open_for_carrier_binding(path.clone(), access(&store))
+        .unwrap()
+        .bind_carriers()
+        .unwrap();
+    assert_eq!(bound.retired_file.is_none(), queued.is_empty());
+    let stage = carriers::generation_path(&path, 2);
+    let staged = fs::read(outbox_path(&path)).unwrap();
+    queue_owned(&path, &store, "later", 0);
+
+    let mut open = AuditWriter::open_for_carrier_binding(path.clone(), access(&store)).unwrap();
+    fs::write(&stage, &staged).unwrap();
+    let before = files_beside(&path);
+    let refused = open.bind_carriers();
+    assert!(
+        matches!(&refused, Err(WriterError::Io(error))
+            if error.kind() == std::io::ErrorKind::AlreadyExists),
+        "{refused:?}"
+    );
+    assert_eq!(files_beside(&path), before);
+    drop(open);
+    assert_stage_beside_queue_refuses(&path, &store);
+    assert!(matches!(
+        outbox.append(&row("refused")),
+        Err(WriterError::CarrierBindingIncomplete)
+    ));
+    assert_eq!(files_beside(&path), before);
+
+    fs::rename(&stage, sidecar_path(&stage, ".saved")).unwrap();
+    let report = AuditWriter::open_for_carrier_binding(path.clone(), access(&store))
+        .unwrap()
+        .bind_carriers()
+        .unwrap();
+    assert_eq!(report.generation, 3);
+    assert_eq!(report.carried_rows, queued.len() as u64 + 1);
+    drop(AuditWriter::open(path.clone(), Some(access(&store))).unwrap());
+    for id in queued.iter().chain(&["later"]) {
+        assert_eq!(count_id(&path, id), 1, "{id}");
+    }
+}
+
+/// The binding syncs the lock files and their directory first: a failed
+/// directory sync leaves an old stage in place and stores no record.
+#[test]
+fn a_binding_syncs_its_carriers_before_it_changes_anything() {
+    let (_dir, path, store) = fixture();
+    let old_stage = carriers::generation_path(&path, 9);
+    fs::write(&old_stage, b"old").unwrap();
+    let mut binding = AuditWriter::open_for_carrier_binding(path.clone(), access(&store)).unwrap();
+    let record = store.load_carrier_record().unwrap();
+    test_seam::arm_sync_failure(&path, test_seam::SyncStep::Directory);
+    assert!(matches!(binding.bind_carriers(), Err(WriterError::Io(_))));
+    assert_eq!(fs::read(&old_stage).unwrap(), b"old");
+    assert_eq!(store.load_carrier_record().unwrap(), record);
+    binding.bind_carriers().unwrap();
+    assert!(!old_stage.exists());
 }
 
 /// Another process takes the chosen retired name after the binding records
@@ -2717,7 +2868,7 @@ fn assert_interrupted_legacy_holder_delivery(
             (ids.len() as u64, 0)
         );
         let loss = writer
-            .acknowledge_outbox_loss("retained holder delivery", Default::default())
+            .acknowledge_outbox_loss("retained holder delivery", Default::default(), || Ok(()))
             .unwrap();
         assert_eq!(
             (loss.expected_rows, loss.found_rows, loss.drained),
@@ -2829,7 +2980,7 @@ fn a_retained_batch_clearing_during_an_interrupted_binding_is_reported_as_a_loss
 
     let mut acknowledgement = acknowledge_open(&path, &store).unwrap();
     let loss = acknowledgement
-        .acknowledge_outbox_loss("retired holder", RevokedCounts::default())
+        .acknowledge_outbox_loss("retired holder", RevokedCounts::default(), || Ok(()))
         .unwrap();
     drop(acknowledgement);
     let mut writer = AuditWriter::open(path.clone(), Some(access(&store))).unwrap();
@@ -2896,7 +3047,7 @@ fn v2_owner_transports_preserve_the_evidence_root() {
     corrupt_middle(&path, 2);
     let mut acknowledging = acknowledge_open(&path, &store).unwrap();
     let report = acknowledging
-        .acknowledge_outbox_loss("inspection", Default::default())
+        .acknowledge_outbox_loss("inspection", Default::default(), || Ok(()))
         .unwrap();
     assert_eq!((report.drained, report.discarded), (1, 1));
     assert_eq!(owner_json(&store, 1)["e"], root);

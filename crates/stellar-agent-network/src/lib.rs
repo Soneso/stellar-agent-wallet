@@ -119,7 +119,7 @@ pub use fees::validate_rpc_url_allowing_loopback;
 pub use fees::{
     BUILT_IN_DEFAULT_LABEL, CLASSIC_SINGLE_OPERATION_COUNT, ClassicFeeChoice, ClassicFeeSelection,
     FeeDistribution, FeePercentile, FeeReadCompositionError, FeeStatsView, RpcUrlError,
-    check_classic_fee_cap, check_contract_transfer_fee_cap, classic_fee_source,
+    check_classic_fee_cap, check_contract_transfer_fee_cap, check_fee_within, classic_fee_source,
     classic_fee_source_for_argument, contract_transfer_fee_cap,
     contract_transfer_fee_cap_for_requirements, default_classic_fee, fetch_fee_stats,
     parse_classic_fee_choice, read_fee_statistics, resolve_classic_fee_selection,

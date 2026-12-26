@@ -3,8 +3,8 @@
 //! Reads the named profile, applies any pending schema migrations atomically
 //! (temp-file + rename), and prints the outcome as a JSON envelope.
 //!
-//! If the profile is already at the current version, the command succeeds
-//! without modifying the file.
+//! If the profile is already at a supported version (2 or 3), the command
+//! succeeds without modifying the file.
 //!
 //! # Atomicity
 //!
@@ -18,10 +18,10 @@
 //!
 //! # Output
 //!
-//! On no-op (already current):
+//! On no-op (already at a supported version):
 //!
 //! ```json
-//! {"ok":true,"data":{"status":"no_op","version":1},"request_id":"..."}
+//! {"ok":true,"data":{"status":"no_op","version":2},"request_id":"..."}
 //! ```
 //!
 //! On successful migration:
@@ -42,16 +42,20 @@
 //! loaded for migration reports the loader's validation code. A missing file
 //! reports `validation.profile_not_found`, and a mainnet file without
 //! `rpc_url` reports `validation.mainnet_rpc_url_required`. An endpoint URL
-//! that breaks the endpoint rule, or any other unreadable file, reports
-//! `validation.config_invalid`. While another command holds the profile lock,
-//! the migration reports `profile.busy`. The profile stays unchanged on a
-//! refusal.
+//! that breaks the endpoint rule, a version without a migration path, a key
+//! that version 1 does not have, or any other unreadable file, reports
+//! `validation.config_invalid`, and an unfinished deletion of the profile
+//! reports `profile.deletion_pending`. While another command holds the profile
+//! lock, the migration reports `profile.busy`. A profile file that cannot be
+//! saved, or an unknown profile directory, reports `io.profile_save`. Any other
+//! failed save reports `internal.unexpected_state`. The profile stays unchanged
+//! on a refusal.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{InternalError, WalletError};
-use stellar_agent_core::profile::loader::default_profile_dir;
+use stellar_agent_core::error::{InternalError, IoSource, ValidationError, WalletError};
+use stellar_agent_core::profile::loader::{ProfileSaveError, default_profile_dir};
 use stellar_agent_core::profile::migrate::{MigrateError, MigrateOutcome, migrate};
 
 use super::profile_target;
@@ -80,11 +84,10 @@ impl MigrateArgs {
 /// JSON payload returned by the migrate command on success.
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-#[non_exhaustive]
 enum MigrateResult {
-    /// The profile was already at the current version; no file was written.
+    /// The profile was already at a supported version; no file was written.
     NoOp {
-        /// The current (already-latest) version.
+        /// The profile's version, 2 or 3.
         version: u32,
     },
     /// The profile was migrated from `from_version` to `to_version`.
@@ -108,11 +111,11 @@ enum MigrateResult {
 pub(super) fn run(args: &MigrateArgs) -> i32 {
     let profile_dir = match default_profile_dir() {
         Ok(d) => d,
-        Err(err) => {
-            let wallet_err = WalletError::Internal(InternalError::UnexpectedState {
-                detail: format!("could not determine profile directory: {err}"),
-            });
-            render::render_json(&Envelope::err(&wallet_err));
+        Err(error) => {
+            let source = ProfileSaveError::NoStateDir(error);
+            render::render_json(&Envelope::err(&migration_error(&MigrateError::Save {
+                source,
+            })));
             return 1;
         }
     };
@@ -134,12 +137,6 @@ pub(super) fn run(args: &MigrateArgs) -> i32 {
             }));
             0
         }
-        // `#[non_exhaustive]` on MigrateOutcome requires a wildcard arm.
-        // No other variants exist currently; this is a forward-compat guard.
-        Ok(_) => {
-            render::render_json(&Envelope::ok(MigrateResult::NoOp { version: 1 }));
-            0
-        }
         Err(error) => {
             render::render_json(&Envelope::err(&migration_error(&error)));
             1
@@ -148,11 +145,29 @@ pub(super) fn run(args: &MigrateArgs) -> i32 {
 }
 
 /// The wallet error of a failed migration: the validation code of a refusal
-/// that the operator can resolve, otherwise an internal error.
+/// that the operator can resolve, `io.profile_save` for a save that the file
+/// system or a missing profile directory prevents, otherwise an internal error.
 fn migration_error(error: &MigrateError) -> WalletError {
+    let save_failed = |message| WalletError::Io {
+        source_kind: IoSource::ProfileSave,
+        message,
+    };
     let refusal = match error {
         MigrateError::Load { source } => Some(source.to_validation_error()),
+        // The error's own text can name the full path of the temporary file.
+        MigrateError::Save {
+            source: ProfileSaveError::Io(error),
+        } => return save_failed(error.kind().to_string().into()),
+        MigrateError::Save {
+            source: ProfileSaveError::NoStateDir(_),
+        } => return save_failed("could not determine the profile directory".into()),
         MigrateError::Save { source } => source.to_validation_error(),
+        MigrateError::UnknownVersion | MigrateError::UnknownKeys { .. } => {
+            Some(ValidationError::ConfigInvalid {
+                component: "profile",
+                reason: error.to_string(),
+            })
+        }
         _ => None,
     };
     refusal.map_or_else(
@@ -184,7 +199,7 @@ mod tests {
 
     #[test]
     fn a_refused_migration_save_keeps_its_code() {
-        use stellar_agent_core::profile::loader::{ProfileLoadError, ProfileSaveError};
+        use stellar_agent_core::profile::loader::ProfileLoadError;
         for (source, code) in [
             (
                 ProfileSaveError::DeletionPending(ProfileLoadError::DeletionPending {
@@ -193,6 +208,10 @@ mod tests {
                 "profile.deletion_pending",
             ),
             (ProfileSaveError::Busy, "profile.busy"),
+            (
+                ProfileSaveError::InvalidName { reason: "r" },
+                "validation.config_invalid",
+            ),
         ] {
             let error = migration_error(&MigrateError::Save { source });
             let mut out = Vec::new();

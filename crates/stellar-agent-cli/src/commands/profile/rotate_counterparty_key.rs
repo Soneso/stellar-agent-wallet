@@ -45,19 +45,16 @@
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
-use stellar_agent_core::audit_log::KeyPurpose;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::profile::{ResolvedProfileName, loader};
 use stellar_agent_network::keyring::init_platform_keyring_store;
-use uuid::Uuid;
 
 use crate::common::help;
 use crate::common::profile_access::injected_profile_load;
 use crate::common::render;
 
-use super::audit_emit::emit_keyring_key_written;
 use super::key_ops::{log_hmac_rotation_failure, rotate_counterparty_cache_key};
 use super::profile_target;
 
@@ -121,29 +118,17 @@ where
     InitKeyring: FnOnce() -> Result<(), WalletError>,
 {
     let resolved = ResolvedProfileName::from_flag(args.profile_name());
-    let profile = match rotate_counterparty_cache_key(
+    if let Err(envelope) = rotate_counterparty_cache_key(
+        "profile_rotate_counterparty_key",
         &resolved,
         load_profile,
         init_keyring,
         |err| tracing::debug!(error = %err, "profile access refused"),
         |err| log_hmac_rotation_failure(err, "rotate_counterparty_key"),
     ) {
-        Ok(p) => p,
-        Err(envelope) => {
-            render::render_json(&envelope);
-            return 1;
-        }
-    };
-    let request_id = Uuid::new_v4().to_string();
-    emit_keyring_key_written(
-        &profile,
-        args.profile_name(),
-        "profile_rotate_counterparty_key",
-        KeyPurpose::CounterpartyCacheHmac,
-        &profile.counterparty_cache_key_id,
-        None,
-        &request_id,
-    );
+        render::render_json(&envelope);
+        return 1;
+    }
     // Info-level log omits the keyring service name to avoid leaking it.
     // After HMAC key rotation the operator must re-fetch every cached
     // stellar.toml because the stored HMAC tags were computed under the
@@ -294,6 +279,35 @@ mod tests {
         );
         assert_eq!(init_calls.get(), 0, "the refusal precedes the keyring");
         assert_eq!(code, 1);
+    }
+
+    /// The rotation writes one audit row under this command's tool name.
+    #[test]
+    #[serial]
+    fn rotation_writes_one_key_row() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let name = "rotate-counterparty-row";
+        let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a").build();
+        profile.audit_log_path = storage_sandbox.path().join("audit.jsonl");
+        let audit_key = &profile.audit_log_hash_chain_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(
+            &audit_key.service,
+            &audit_key.account,
+        )
+        .unwrap();
+
+        let args = RotateCounterpartyKeyArgs {
+            name: Some(name.to_owned()),
+            profile: None,
+        };
+        let code = run_with_dependencies(&args, |_name| Ok(profile.clone()), || Ok(()));
+        assert_eq!(code, 0);
+        let rows = crate::test_rpc::audit_rows(&profile, "keyring_key_written");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["tool"], "profile_rotate_counterparty_key");
     }
 
     /// Installation coordinates refuse on testnet before the keyring opens.

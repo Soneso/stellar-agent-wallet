@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import renderers from "./app_shared.js";
-import { b64url, browser, jsonReply, until } from "./browser_harness.mjs";
+import { LOST_REPLIES, NO_ANSWER, b64url, bareReply, browser, jsonReply, lostAnswer, until } from "./browser_harness.mjs";
 
 for (const [lifetime, deadline] of [[86_400_000, "tomorrow 12:00 (in 1 day)"], [600_000, "12:10 (in 10 minutes)"]]) {
   test(`pending detail renders the approval deadline after ${lifetime} ms`, () => {
@@ -172,16 +172,18 @@ test("toolset gate row names the version, the shasum prefix and the install iden
   assert.deepEqual(row.metaClasses, ["ap-meta", "toolset-gate"]);
 });
 
-// The inbox rules as the server serves them, from `INBOX_STYLE`.
+// The inbox rules as the server serves them, from `INBOX_STYLE`, one per
+// selector of a list.
 function inboxRules() {
   const source = readFileSync(new URL("../templates.rs", import.meta.url), "utf8");
   const start = source.indexOf('pub const INBOX_STYLE: &str = r"') + 'pub const INBOX_STYLE: &str = r"'.length;
   const css = source.slice(start, source.indexOf('";', start));
-  return [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].map(([, selector, body]) => ({
-    selector: selector.trim(),
-    declarations: Object.fromEntries(body.split(";").map((d) => d.trim()).filter(Boolean)
-      .map((d) => [d.slice(0, d.indexOf(":")).trim(), d.slice(d.indexOf(":") + 1).trim()])),
-  }));
+  return [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].flatMap(([, selectors, body]) =>
+    selectors.split(",").map((selector) => ({
+      selector: selector.trim(),
+      declarations: Object.fromEntries(body.split(";").map((d) => d.trim()).filter(Boolean)
+        .map((d) => [d.slice(0, d.indexOf(":")).trim(), d.slice(d.indexOf(":") + 1).trim()])),
+    })));
 }
 
 // The value of `property` for an element with `classes`, applying every
@@ -230,6 +232,17 @@ test("toolset inbox keeps the full muxed destination", () => {
     assert.equal(resolved(row.classes, "text-overflow"), "clip");
     assert.equal(resolved(row.classes, "white-space"), "normal");
   }
+});
+
+test("clawback opt-in inbox row shows the whole issuer", () => {
+  const issuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+  const rows = renderedMain({ kind_name: "TrustlineClawbackOptIn", summary: {
+    kind: "trustline_clawback_opt_in", network: "stellar:testnet", code: "USDC", asset_issuer: issuer,
+  }});
+  assert.deepEqual(rows, [{ text: "USDC · " + issuer, classes: ["ap-meta", "clawback-opt-in"] }]);
+  assert.equal(resolved(rows[0].classes, "overflow"), "visible");
+  assert.equal(resolved(rows[0].classes, "white-space"), "normal");
+  assert.equal(resolved(rows[0].classes, "overflow-wrap"), "anywhere");
 });
 
 const MUX_MAX = "MDK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5L7777777777774ZMO";
@@ -1240,7 +1253,7 @@ test("the remote approve posts it to the challenge route", () => {
 test("the remote ceremony signs the minted challenge and posts the assertion in base64url", async () => {
   const raw = Uint8Array.of(251, 255, 191, 1).buffer;
   const page = remoteDetailPage(
-    (url) => jsonReply(200, url.endsWith("/challenge") ? { challenge: "-_-_AQ" } : {}),
+    (url) => jsonReply(200, url.endsWith("/challenge") ? { challenge: "-_-_AQ" } : { status: "attested" }),
     () => ({ id: "credential", response: { authenticatorData: raw, clientDataJSON: raw, signature: raw } }),
   );
   page.byId["approve-btn"].listeners.click[0]();
@@ -1284,3 +1297,47 @@ test("a refused challenge asks for no passkey", async () => {
   assert.equal(result.children[1].textContent, CHANGED.message);
   assert.equal(page.documentElement.attributes["data-state"], "error");
 });
+
+const DECISION_FAILURES = [
+  ...LOST_REPLIES.map(([name, reply]) => [name, reply, NO_ANSWER]),
+  ["is HTTP 503 without JSON", () => bareReply(503), "Not recorded: HTTP 503"],
+];
+const UNSENT = "Not recorded: the request failed. Reload this page and try again.";
+// A refusal renders as paragraphs, every other failure as the element's text.
+const shownText = (result) => result.children[0]?.textContent ?? result.textContent;
+
+for (const action of ["approve", "reject"]) {
+  for (const [name, reply, text] of DECISION_FAILURES) {
+    test(`a loopback ${action} whose answer ${name} shows "${text}"`, async () => {
+      const page = digestDetailPage(reply);
+      page.byId[`${action}-btn`].listeners.click[0]();
+      const { result } = page.byId;
+      await until(() => page.documentElement.attributes["data-state"] === "error", "the failure");
+      assert.equal(result.className, "result refused");
+      assert.equal(shownText(result), text);
+    });
+  }
+
+  for (const [step, name, reply, text] of [
+    ...DECISION_FAILURES.map((failure) => ["decision", ...failure]),
+    ["challenge", "never comes", lostAnswer, UNSENT],
+    ["passkey prompt", "never comes", null, UNSENT],
+  ]) {
+    test(`a remote ${action} whose ${step} answer ${name} shows "${text}"`, async () => {
+      const raw = Uint8Array.of(1).buffer;
+      const page = remoteDetailPage(
+        (url) => (url.endsWith(`/${step}`) ? reply() : jsonReply(200, { challenge: "AQ" })),
+        () => {
+          if (step === "passkey prompt") throw new Error("the prompt was dismissed");
+          return { id: "credential", response: { authenticatorData: raw, clientDataJSON: raw, signature: raw } };
+        },
+      );
+      page.byId[`${action}-btn`].listeners.click[0]();
+      const { result } = page.byId;
+      await until(() => page.documentElement.attributes["data-state"] === "error", "the failure");
+      assert.equal(result.className, "result refused");
+      assert.equal(shownText(result), text);
+      assert.equal(page.fetches.some(({ url }) => url.endsWith("/decision")), step === "decision");
+    });
+  }
+}

@@ -150,7 +150,7 @@ use rand_core::OsRng;
 use stellar_agent_core::StellarAmount;
 use stellar_agent_core::classic_address::require_account_id;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
-use stellar_agent_core::error::{NetworkError, ValidationError, WalletError};
+use stellar_agent_core::error::{NetworkError, ValidationError, WalletError, details_object};
 use stellar_agent_core::profile::protections::refuse_unsupported_write;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::cross_check::{CrossCheckOutcome, CrossCheckView};
@@ -172,9 +172,7 @@ use crate::common::profile_access::{
     ProfileOrigin, injected_profile_load, load_profile_or_synthesize_testnet_with,
 };
 use crate::common::protected_write::mainnet_write_build_refusal;
-use crate::common::render::{
-    details_object, print_error, print_success, push_sentence, render_json,
-};
+use crate::common::render::{print_error, print_success, push_sentence, render_json};
 use crate::common::{ResolvedProfileName, resolve_profile_name};
 
 // ─────────────────────────────────────────────────────────────────────────────

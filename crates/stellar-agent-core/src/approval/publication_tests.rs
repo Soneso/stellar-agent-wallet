@@ -28,7 +28,7 @@ fn now_ms() -> u64 {
     crate::timefmt::now_unix_ms().unwrap()
 }
 
-/// A strict mainnet consent to `entry` through the direct writer or the
+/// A strict protected consent to `entry` through the direct writer or the
 /// keyed outbox, its attested entry as reopened from disk, and the returned
 /// queued reference.
 fn strict_consent(

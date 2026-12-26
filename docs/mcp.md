@@ -332,8 +332,10 @@ stay readable, and `mcp-resource://profiles/<name>` reports `halted` and
 A marker that exists but cannot be read refuses the same tools with
 `profile.halt_unreadable`, so the stop fails closed. The resource then reports
 `halted: true` with a null `halted_at`. `stellar-agent profile resume <name>`
-refuses such a marker too, so the operator repairs the file or removes the
-marker path by hand. Once the marker is gone, the next call is served normally.
+refuses such a marker too, so the operator repairs the file or removes a
+directory by hand. `stellar-agent profile halt <name>` replaces a link, a
+special file, or a damaged file, and `profile resume` then lifts the halt. Once
+the marker is gone, the next call is served normally.
 On protected testnet, unsupported tools refuse after the halt check with
 `profile.protected_writes_unavailable`. Read-only tools and resources keep answering.
 
@@ -1159,8 +1161,8 @@ drains the audit outbox. A queue without owner state commits its count and
 chain head in the platform keyring. A missing, changed, or reordered committed
 row refuses acquisition with `audit.outbox_rows_missing`, before a signing key
 loads. The operator investigates and runs `audit acknowledge-outbox-loss`, which
-removes decided, unexpired approvals from the approval inbox and revokes toolset
-grants before recording the loss. A queue under owner state authenticates each
+records the loss, then removes decided, unexpired approvals from the approval
+inbox and revokes toolset grants. A queue under owner state authenticates each
 row by its tag and commits delivered batches. A dropped tail of queued rows that
 carry no reference, such as halt and resume rows, is not detected before
 delivery. A protected commit whose queued consent row was not delivered refuses
@@ -1894,7 +1896,7 @@ The store, audit log, and RPC share no atomic transaction.
 A spent approval does not prove the RPC receives a signature.
 The counterparty can stop honoring requirements while the owner waits.
 Account-identity criteria lack account-view inputs and fail closed.
-On a protected profile both payment tools read the enrolled payer for `minimum_reserve` and `balance_floor`. On standard testnet `minimum_reserve` fails closed and a matched `balance_floor` refuses with `account.unread`.
+On a protected profile both payment tools read the enrolled payer for `minimum_reserve` and `balance_floor`. That read rests on the primary endpoint alone, because the x402 witness does not cover the payer's account. On standard testnet `minimum_reserve` fails closed and a matched `balance_floor` refuses with `account.unread`.
 The SEP-43 auth-entry and message tools, SEP-53 signing, the DeFi tools, and `stellar_sep24_interactive_url` refuse an approval requirement with `policy.approval_required_unsupported`.
 
 

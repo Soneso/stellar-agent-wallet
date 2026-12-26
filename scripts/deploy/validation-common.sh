@@ -955,10 +955,10 @@ observe_audit_writer_race() {
   contender=$STEP_RC
   codes=$STEP_CODES
   refusal=$STEP_REFUSAL
-  # The native verb reports the held writer as internal.unexpected_state
-  # whose message starts with the subcode; only that token is recorded.
-  if [[ " $codes " == *" internal.unexpected_state "* ]] &&
-    printf '%s\n' "$STEP_OUTPUT" | grep -qE '"message"[[:space:]]*:[[:space:]]*"audit\.writer_locked[:"]'; then
+  # The native verb reports the held writer as audit.chain_key_unavailable
+  # whose message names the subcode; only that token is recorded.
+  if [[ " $codes " == *" audit.chain_key_unavailable "* ]] &&
+    printf '%s\n' "$STEP_OUTPUT" | grep -qE '"message"[[:space:]]*:[[:space:]]*"[^"]* audit\.writer_locked:'; then
     token=audit.writer_locked
   fi
   note "contender exit: $contender"

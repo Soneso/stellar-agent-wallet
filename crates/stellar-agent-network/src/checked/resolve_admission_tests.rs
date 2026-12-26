@@ -871,16 +871,7 @@ fn resolver_witness_thresholds_remain_required_on_protected_testnet() {
         asset: &CanonicalAsset::Native,
         base_units: amount,
     };
-    witness(
-        &context,
-        body,
-        value(9_999_999_999),
-        false,
-        false,
-        [1; 32],
-        None,
-    )
-    .unwrap();
+    witness_requirement(&context, body, value(9_999_999_999), false, false, None).unwrap();
     for (value, memo) in [
         (value(10_000_000_000), false),
         (value(10_000_000_001), false),
@@ -888,7 +879,7 @@ fn resolver_witness_thresholds_remain_required_on_protected_testnet() {
         (CrossCheckValue::Unvalued, false),
     ] {
         refused(
-            witness(&context, body, value, memo, false, [1; 32], None),
+            witness_requirement(&context, body, value, memo, false, None),
             P::WitnessRequired,
         );
     }
@@ -899,7 +890,7 @@ fn resolver_witness_thresholds_remain_required_on_protected_testnet() {
     .unwrap();
     for memo in [false, true] {
         refused(
-            witness(
+            witness_requirement(
                 &context,
                 body,
                 CrossCheckValue::Amount {
@@ -908,7 +899,6 @@ fn resolver_witness_thresholds_remain_required_on_protected_testnet() {
                 },
                 memo,
                 false,
-                [1; 32],
                 None,
             ),
             P::WitnessThresholdMissing,
@@ -931,19 +921,11 @@ fn resolver_witness_thresholds_remain_required_on_protected_testnet() {
     )
     .unwrap();
     refused(
-        witness(
-            &context,
-            body,
-            value(10_000_000_000),
-            false,
-            false,
-            [1; 32],
-            None,
-        ),
+        witness_requirement(&context, body, value(10_000_000_000), false, false, None),
         P::WitnessOracleMissing,
     );
     refused(
-        witness(
+        witness_requirement(
             &context,
             body,
             CrossCheckValue::Amount {
@@ -952,7 +934,6 @@ fn resolver_witness_thresholds_remain_required_on_protected_testnet() {
             },
             true,
             false,
-            [1; 32],
             None,
         ),
         P::WitnessThresholdMissing,
@@ -1118,26 +1099,27 @@ async fn resolver_witness_requires_subject_and_signed_independent_oracle() {
             panic!("required bound witness")
         };
         refused(
-            witness(&context, body, value, false, false, [99; 32], Some(&proof)),
+            witness_binding(&context, body, false, [99; 32], &proof),
             P::WitnessSubject,
         );
         if chain.is_mainnet() {
             refused(
-                witness(&context, body, value, false, false, content, Some(&proof)),
+                witness_binding(&context, body, false, content, &proof),
                 P::WitnessSubject,
             );
         } else if oracle_host == "rpc.example.invalid" {
             refused(
-                witness(&context, body, value, false, false, content, Some(&proof)),
+                witness_binding(&context, body, false, content, &proof),
                 P::WitnessSameHost,
             );
         } else if oracle_host == "unsigned.example.invalid" {
             refused(
-                witness(&context, body, value, false, false, content, Some(&proof)),
+                witness_binding(&context, body, false, content, &proof),
                 P::WitnessOracleUnbound,
             );
         } else {
-            witness(&context, body, value, false, false, content, Some(&proof)).unwrap();
+            witness_requirement(&context, body, value, false, false, Some(&proof)).unwrap();
+            witness_binding(&context, body, false, content, &proof).unwrap();
         }
     }
 }
@@ -1348,7 +1330,7 @@ fn resolver_asset_thresholds_use_the_actual_network() {
             (threshold, true),
             (threshold + 1, true),
         ] {
-            let result = witness(
+            let result = witness_requirement(
                 &context,
                 body,
                 CrossCheckValue::Amount {
@@ -1357,7 +1339,6 @@ fn resolver_asset_thresholds_use_the_actual_network() {
                 },
                 false,
                 false,
-                [1; 32],
                 None,
             );
             if required {
@@ -1375,7 +1356,7 @@ fn resolver_asset_thresholds_use_the_actual_network() {
         )
         .unwrap();
         refused(
-            witness(
+            witness_requirement(
                 &context,
                 body,
                 CrossCheckValue::Amount {
@@ -1384,7 +1365,6 @@ fn resolver_asset_thresholds_use_the_actual_network() {
                 },
                 false,
                 false,
-                [1; 32],
                 None,
             ),
             P::WitnessRequired,
@@ -1396,7 +1376,7 @@ fn resolver_asset_thresholds_use_the_actual_network() {
         )
         .unwrap();
         refused(
-            witness(
+            witness_requirement(
                 &context,
                 body,
                 CrossCheckValue::Amount {
@@ -1405,7 +1385,6 @@ fn resolver_asset_thresholds_use_the_actual_network() {
                 },
                 true,
                 false,
-                [1; 32],
                 None,
             ),
             P::WitnessThresholdMissing,

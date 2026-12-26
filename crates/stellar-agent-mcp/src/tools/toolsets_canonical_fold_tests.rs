@@ -33,6 +33,7 @@ async fn toolset_canonical_continuation_rebuilds_inside_original_grant() {
         )));
         let key = super::common::load_attestation_key(run.f.server.security_profile()).unwrap();
         let grant = build_attested_grant(
+            stellar_agent_core::approval::fixtures::approval_nonce(),
             TOOLSET.into(),
             INSTALL.into(),
             "1.0.0".into(),

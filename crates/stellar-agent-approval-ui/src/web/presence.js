@@ -15,9 +15,10 @@
 // records it, and the page says so. At a signed origin the texts name no
 // command, which the reader may not have at hand. There a Reject click
 // runs the same ceremony and posts its assertion with the rejection; the
-// loopback inbox posts the rejection alone. A response without a JSON body means
-// the session has ended. Once every handler is wired, the root element carries
-// data-presence="ready".
+// loopback inbox posts the rejection alone. A refusal without a JSON body
+// means that the session has ended. An inbox decision whose answer is lost may
+// be recorded, and the page says so. Once every handler is wired, the root
+// element carries data-presence="ready".
 // Final entry outcomes and one-shot cancellation disable every decision
 // button. Inbox cancellation and retryable failures leave decisions available.
 
@@ -50,31 +51,38 @@
   function SessionEnded() {}
   // Sends one guarded POST and resolves to its status and JSON body. A body
   // that is not JSON, a bare 404 of an ended session among them, rejects
-  // with SessionEnded.
+  // with SessionEnded. An inbox decision whose answer is lost rejects with
+  // NO_ANSWER; the page of a command does not, because the command reports the
+  // outcome.
   async function send(action, body) {
-    var response = await fetch('/approval/' + encodeURIComponent(data.nonce) + '/' + action, {
+    var request = {
       method: 'POST', credentials: 'same-origin', headers: {
         'Content-Type': 'application/json', 'X-Stellar-Approval-CSRF': data.csrf,
         'X-Session-Proof': window.sessionStorage.getItem(data.storageKey) || ''
       }, body: JSON.stringify(body)
-    });
-    var value;
+    };
+    var reply;
     try {
-      value = await response.json();
+      reply = await shared.readReply(
+        await fetch('/approval/' + encodeURIComponent(data.nonce) + '/' + action, request));
     } catch (error) {
-      throw new SessionEnded();
+      if (inbox && (action === 'assertion' || action === 'reject')) {
+        throw new Error(shared.NO_ANSWER, { cause: error });
+      }
+      throw error.name === 'SyntaxError' ? new SessionEnded() : error;
     }
-    return { ok: response.ok, status: response.status, value: value || {} };
+    if (!reply.data) { throw new SessionEnded(); }
+    return reply;
   }
   async function post(action, body) {
     var reply = await send(action, body);
     if (!reply.ok) {
-      throw new Error(typeof reply.value.message === 'string' ? reply.value.message : UNAVAILABLE);
+      throw new Error(typeof reply.data.message === 'string' ? reply.data.message : UNAVAILABLE);
     }
-    if (['expired', 'already_resolved', 'not_found', 'rejected'].indexOf(reply.value.status) !== -1) {
+    if (['expired', 'already_resolved', 'not_found', 'rejected'].indexOf(reply.data.status) !== -1) {
       finish();
     }
-    return reply.value;
+    return reply.data;
   }
   function failed(error) {
     result.className = 'result refused';
@@ -170,10 +178,10 @@
         }
         var reply = await send('reject', body);
         if (reply.ok) {
-          shared.renderResult(result, reply.value);
+          shared.renderResult(result, reply.data);
           finish();
         } else {
-          shared.renderRefusal(result, reply.value, 'HTTP ' + reply.status);
+          shared.renderRefusal(result, reply.data, 'HTTP ' + reply.status);
         }
       } catch (error) {
         failed(error);

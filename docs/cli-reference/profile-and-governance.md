@@ -33,7 +33,7 @@ To recover from `profile.non_overlayable_field`, remove the variable or overlay 
 
 The `profile` group creates, lists, shows, migrates, and deletes profiles. It also enrolls and rotates the keyring-backed keys a profile names, signs and checks policies, enables protections, resets window and MPP state, and halts and resumes a profile's agent actions. A profile is a per-environment TOML config (schema version 2 for standard testnet and mainnet, or version 3 for protected testnet) binding a CAIP-2 chain id, a protection level, an RPC endpoint, keyring entry references, thresholds, and the active policy engine. Wallet secrets are stored in the keyring, and profiles reference their entries. An endpoint URL can still embed a credential.
 
-The nine key-writing commands (`init`, `enroll-signer`, `enroll-owner-key`, `enroll-rpc-credential`, and the five key-rotation subcommands) each write a `keyring_key_written` audit row recording the key purpose and, where applicable, the redacted public address, when the profile's audit key exists. Without the audit key the command keeps the key it wrote, logs a warning, and writes no row. `enroll-signer` also writes a `signer_identity_enrolled` row, with the record's keyring coordinate, the redacted public address, and the role, after it writes the signer identity record; `enroll-signer --repair-identity` writes that row alone. `bind-signer` writes it with tool `profile_bind_signer` when the owner signs a binding. `reset-window-state` writes the `keyring_key_written` row when the reset mints the window-state key on first use. `init` writes one `keyring_key_written` row for each key it creates: the audit, commit-nonce, and attestation keys. When it enrolls the signer, it writes the two rows of `enroll-signer`. All its rows carry the tool name `profile_init`.
+The ten key-writing commands (`init`, `enroll-signer`, `enroll-owner-key`, `enroll-rpc-credential`, the five key-rotation subcommands, and `counterparty rotate-hmac-key`) each write a `keyring_key_written` audit row recording the key purpose and, where applicable, the redacted public address, when the profile's audit key exists. Without the audit key the command keeps the key it wrote, logs a warning, and writes no row. `enroll-signer` also writes a `signer_identity_enrolled` row, with the record's keyring coordinate, the redacted public address, and the role, after it writes the signer identity record; `enroll-signer --repair-identity` writes that row alone. `bind-signer` writes it with tool `profile_bind_signer` when the owner signs a binding. `reset-window-state` writes the `keyring_key_written` row when the reset mints the window-state key on first use. `init` writes one `keyring_key_written` row for each key it creates: the audit, commit-nonce, and attestation keys. When it enrolls the signer, it writes the two rows of `enroll-signer`. All its rows carry the tool name `profile_init`.
 
 `profile list` lists all profile names and takes no profile selector. `profile delete <NAME>` requires its positional name and accepts no `--profile`. Every other `profile` subcommand accepts `--profile <NAME>`. `enable-protections` (visible alias `enable-mainnet`) requires an explicit nondefault protected profile. `bind-signer`, `policy-check`, `policy add-counterparty`, and `apply-fragment` require `--profile <NAME>`. For `init`, `enroll-signer`, `enroll-owner-key`, `enroll-rpc-credential`, and `sign-policy` it is the only form and resolves in the order the index documents: the flag, then `STELLAR_AGENT_PROFILE`, then `"default"`. For `show`, `migrate`, the `rotate-*` subcommands, `reset-window-state`, `reset-mpp-state`, `halt`, and `resume`, supply exactly one positional `<NAME>` or `--profile <NAME>`. These commands require an explicit selection. `reset-mpp-state` requires `--acknowledge`; `profile delete` requires typed-name confirmation and `--protected` for protected profiles.
 
@@ -120,7 +120,7 @@ Later writes remain possible; stop every user of the profile first.
 The JSON data contains `profile`, `backend`, `removed`, `not_found`, `kept_as_shared`, `left_external`, `unlocatable`, and `still_present`.
 `backend` labels the searched keyring backend: `platform`, `headless-env`, or `headless-dpapi`.
 A refused run reports `unrecognized` when `STELLAR_AGENT_KEYRING_BACKEND` names no known backend.
-`removed` lists a keyring entry only when that backend held it and deletion removed it.
+`removed` lists a keyring entry only when that backend held it and deletion removed it, and a file, lock, or directory only when it was there and deletion removed it. That includes a profile lock that the deletion itself created.
 `not_found` lists the enrolled signer's entry when the profile owns it and that backend did not hold it.
 A resumed run also lists a signer there that the interrupted run removed.
 Other absent entries are not reported.
@@ -221,19 +221,20 @@ The flag parser refuses a malformed `--rpc-url`, or one that carries credentials
 2. `profile.deletion_pending` if a deletion record exists; resume with `profile delete`.
 3. `validation.config_invalid` if `--network mainnet` is combined with `--protections standard`.
 4. `validation.mainnet_rpc_url_required` if `--network mainnet` is selected without `--rpc-url`.
-5. `validation.profile_already_exists` if the profile file exists with other content or is not a regular file, or if the place of the file cannot be read.
-6. `validation.profile_state_name_taken` if the name is new and another profile uses the state files of the name, as `a.b` and `a_b` do (see [Profile names](../profiles.md#profile-names)). `profile.deletion_pending` if an interrupted deletion still holds those files; finish it with `profile delete` and the name in the message. `validation.config_invalid` if the `profiles` directory cannot be read.
-7. `validation.config_invalid` if the resolved `rpc_url` breaks the endpoint rule: it must use `http` or `https`, and on protected profiles `https` with no username or password (see [Loader source order](../profiles.md#loader-source-order)).
-8. `validation.usage_error` if a preset flag or `--output` is given outside protected V1 initialization.
-9. `validation.secret_env_not_set` or `validation.secret_env_invalid` for the variable of `--secret-env`.
-10. `profile.preset_invalid` for an unknown preset, a malformed amount, or an amount flag on a USDC preset. It also covers `--unlisted-budget yes` on a preset other than api, a derived limit of zero, and an answer outside the accepted set.
-11. `profile.preset_input_required` for a missing XLM amount or api answer that no terminal can supply.
-12. `internal.unexpected_state` if the generated policy body does not load.
-13. `profile.signer_prompt_unreadable` if the terminal cannot be written or read, and `profile.signer_secret_invalid` for an answer that is not a secret key.
-14. `profile.spending_preview_unwritable` if the preview cannot be written to stderr.
-15. `profile.policy_already_exists` if the policy file holds other content, and `profile.preset_write_failed` if it cannot be written.
+5. `validation.key_matches_owner_public_key` if a later part of the name starts with `stellar-agent-owner-`, as in `a.stellar-agent-owner-b`. The keys of such a profile would sit at the place of an owner key; choose another name.
+6. `validation.profile_already_exists` if the profile file exists with other content or is not a regular file, or if the place of the file cannot be read.
+7. `validation.profile_state_name_taken` if the name is new and another profile uses the state files of the name, as `a.b` and `a_b` do (see [Profile names](../profiles.md#profile-names)). `profile.deletion_pending` if an interrupted deletion still holds those files; finish it with `profile delete` and the name in the message. `validation.config_invalid` if the `profiles` directory cannot be read.
+8. `validation.config_invalid` if the resolved `rpc_url` breaks the endpoint rule: it must use `http` or `https`, and on protected profiles `https` with no username or password (see [Loader source order](../profiles.md#loader-source-order)).
+9. `validation.usage_error` if a preset flag or `--output` is given outside protected V1 initialization.
+10. `validation.secret_env_not_set` or `validation.secret_env_invalid` for the variable of `--secret-env`.
+11. `profile.preset_invalid` for an unknown preset, a malformed amount, or an amount flag on a USDC preset. It also covers `--unlisted-budget yes` on a preset other than api, a derived limit of zero, and an answer outside the accepted set.
+12. `profile.preset_input_required` for a missing XLM amount or api answer that no terminal can supply.
+13. `internal.unexpected_state` if the generated policy body does not load.
+14. `profile.signer_prompt_unreadable` if the terminal cannot be written or read, and `profile.signer_secret_invalid` for an answer that is not a secret key.
+15. `profile.spending_preview_unwritable` if the preview cannot be written to stderr.
+16. `profile.policy_already_exists` if the policy file holds other content, and `profile.preset_write_failed` if it cannot be written.
 
-Each exits `1`. Refusals 1 to 14 write nothing, and refusal 15 writes no profile. A failed profile write (I/O error, unwritable directory) exits `1` with an internal error, after the policy file is written. `profile.busy` at that point means that another command holds the lock of the profile file; run the command again.
+Each exits `1`. Refusals 1 to 15 write nothing, and refusal 16 writes no profile. A failed profile write (I/O error, unwritable directory) exits `1` with an internal error, after the policy file is written. `profile.busy` at that point means that another command holds the lock of the profile file; run the command again.
 
 A key write or an enrollment that fails afterwards keeps the codes of `rotate-audit-key`, `rotate-nonce-key`, `rotate-attestation-key`, and `enroll-signer`. An existing nonce or attestation key that cannot be used refuses with a `nonce.*` or `approval.*` code. The message says what exists and what to run next, unless the refusal names its own remedy or the same command would meet it again.
 
@@ -299,6 +300,8 @@ A refused migration exits `1`, writes nothing, and leaves the v1 file unchanged:
 - `validation.profile_not_found` if the profile file does not exist.
 - `validation.mainnet_rpc_url_required` for a v1 mainnet file without `rpc_url`, because mainnet has no default endpoint. Add `rpc_url` to the v1 file and run the command again.
 - `validation.config_invalid` for an endpoint URL that breaks the endpoint rule (see [Loader source order](../profiles.md#loader-source-order)), or for a file that cannot be read.
+- `validation.config_invalid` for a schema version other than 1, 2, or 3, and for a v1 file with a key that version 1 does not have. The message names the table and the number of unknown keys, then the keys version 1 has there. It never shows an unknown key. Correct or remove the key and run the command again.
+- `io.profile_save` if the new file cannot be written or no profile directory can be determined. The message names the kind of the I/O error.
 - `profile.busy` while another command changes the profile file. Run the command again.
 
 ### `profile enroll-signer`
@@ -874,12 +877,24 @@ The `profile sign-policy` hint appears whenever `policy_needs_signature` is
 Before its first write, the ceremony writes the spending preview to stderr
 as one JSON line. It holds `phase = "before_write"` and the
 `spending_summary` of the rebound policy, with
-`authority_status = "requires_signature"`; the summary is `null` when no
-signed policy was read. It summarizes the body `profile sign-policy` signs
-from the written file, with the sequence signing assigns. A preview that cannot be written refuses with
+`authority_status = "requires_signature"`. It summarizes the body
+`profile sign-policy` signs from the written file, with the sequence signing
+assigns. A policy pin or a signed installed policy gives that sequence, so a
+second `--rotate` before signing also shows a summary. Without both, the
+summary is `null` and the pin step refuses. A pin whose lock file is missing
+cannot be read: the command refuses with `policy.pin_absent` before the preview
+and writes nothing.
+
+`window_state` in the preview is `recorded` when spending history exists for
+the profile and `no_history` otherwise. The command reads that state without a
+lock and does not rewrite it. It refuses before the preview, and writes nothing,
+when the window state is altered, unreadable, or without its key or file. The
+code is the one `--check` reports, mostly `policy.window_state_unverifiable`.
+
+A preview that cannot be written refuses with
 `profile.spending_preview_unwritable`, and nothing is written. Every later
 refusal carries the preview at `error.details.preview`, and the result
-repeats the summary as `spending_summary`.
+repeats `spending_summary` and `window_state`.
 
 After the spending preview, the ceremony takes the policy authoring guard and rechecks the file, nonce presence, and preview pin.
 A changed body refuses with `profile.enable_protections_precondition` and `policy_file: changed during enablement`.
@@ -1388,7 +1403,7 @@ The CLI verbs that only record or reconcile local state, `mpp receipt record`, `
 profile "default" is halted since 2026-10-31T12:00:00Z: agent sent unexpected payments; run "stellar-agent profile resume --profile default" to lift it
 ```
 
-Read-only commands, `profile show`, `audit verify`, the operator ceremonies (`profile sign-policy`, `profile policy add-counterparty`, and the `enroll-*` and `rotate-*` subcommands), and the approval surfaces (`approve`, `approve serve`, and the remote approver) keep working, so the operator can inspect the profile and replace its keys while it is halted. A marker that exists but cannot be read, such as a directory at its path, a file without read permission, or malformed or oversized content, refuses the same verbs and tools with `profile.halt_unreadable` until it is readable again. `profile resume` refuses it too, so the operator repairs the file or removes the marker path by hand. On protected testnet, staged `pay` and `claim` modes, including `--build-only`, refuse with `profile.protected_writes_unavailable` before endpoint flags and halt.
+Read-only commands, `profile show`, `audit verify`, the operator ceremonies (`profile sign-policy`, `profile policy add-counterparty`, and the `enroll-*` and `rotate-*` subcommands), and the approval surfaces (`approve`, `approve serve`, and the remote approver) keep working, so the operator can inspect the profile and replace its keys while it is halted. A marker that exists but cannot be read, such as a directory, a link or a special file at its path, a file without read permission, or malformed or oversized content, refuses the same verbs and tools with `profile.halt_unreadable` until it is readable again. `profile resume` refuses it too, so the operator repairs the file or removes a directory by hand. `profile halt` replaces a link, a special file, or a damaged file, and `profile resume` then lifts the halt. On protected testnet, staged `pay` and `claim` modes, including `--build-only`, refuse with `profile.protected_writes_unavailable` before endpoint flags and halt.
 
 The `profile_halted` audit row records the profile, `halted_at`, and the reason. The marker is written first, so the halt is in effect even when the row cannot be written. The result's `audit_row` field reports where the row went: `written`, `queued` when a running MCP server holds the audit writer and the row waits in the audit outbox, or `not_written` with the cause in the log.
 
@@ -1413,7 +1428,7 @@ State-changing (removes the halt marker and writes one audit row; no network). O
 
 The command loads the profile first, like `profile halt`. On a halted profile it then runs three steps in order:
 
-1. It reads the marker. A marker that cannot be read, such as a directory at the marker path, refuses with `profile.halt_unreadable` and writes no row.
+1. It reads the marker. A marker that cannot be read, such as a directory, a link, or a special file at the marker path, refuses with `profile.halt_unreadable` and writes no row.
 2. It appends the `profile_resumed` row through the audit writer or the outbox. A row that cannot be appended refuses with its audit code and leaves the marker in place.
 3. It removes the marker. A removal failure refuses with `io.halt_marker`; the marker stays, the profile stays halted, and the message tells the operator to fix the file and run `profile resume` again.
 
@@ -1612,7 +1627,7 @@ Other codes include `approval.writer_locked`, `approval.store_open_failed`, `app
 `approval.presence_changed`: The pending request or policy differs from the displayed consent; reload it.
 `approval.presence_expired`: The presence deadline expires; start a fresh consent.
 `approval.presence_consumed`: The challenge is consumed; start a fresh consent.
-`approval.presence_unavailable`: The presence ceremony cannot complete; check the local browser and authenticator.
+`approval.presence_unavailable`: The presence ceremony cannot complete, or the approval summary cannot be shown on stderr; check the terminal, the local browser and the authenticator.
 `approval.presence_canceled`: The presence ceremony is canceled; no approval is recorded.
 `approval.presence_browser_required`: The ceremony requires a local browser; no approval is recorded.
 `approval.listener_policy_stale`: The approval listener serves an earlier owner-signed protected policy; restart it under the current policy.
@@ -1638,11 +1653,11 @@ With `--open-by-operator`, a signed-origin policy on either protected chain refu
 - `--open-by-operator`: Protected local consent only. Prints the presence URL once on stderr; conflicts with `--yes`.
 - `--id <NONCE>` (required in this form): the approval nonce printed in the agent surface's simulate response.
 - `--profile <NAME>`: the profile whose attestation key and pending-approval store to use. Optional; resolves from `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
-- `--yes`: non-interactive auto-approve. Bypasses the stdin prompt; the wallet-controlled summary is still printed so there is a visible record. Intended for trusted automation and tests, not routine operator use.
+- `--yes`: non-interactive auto-approve. Bypasses the stdin prompt; the wallet-controlled summary is still printed so there is a visible record, and a stderr that cannot be written does not stop the approval. Intended for trusted automation and tests, not routine operator use.
   It applies to standard testnet only. Mainnet refuses it before store access with `approve.yes_refused_on_mainnet`; protected testnet refuses with `approval.presence_required`.
 
 On a protected profile the command prints the summary and reads no terminal input.
-It opens the local passkey page, or prints the signed-origin approval link to stderr when policy configures that origin. On a standard-testnet profile, interactively, the command prints the summary and prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. It exits `1` when the nonce is unknown, expired, already attested, created by a different local user, inconsistent, denied at the prompt, or on an I/O error.
+It opens the local passkey page, or prints the signed-origin approval link to stderr when policy configures that origin. On a standard-testnet profile, interactively, the command prints the summary and prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. When the summary cannot be written to stderr, the command refuses before the prompt with `internal.unexpected_state` and `approve.summary_unwritable` in the message. It exits `1` when the nonce is unknown, expired, already attested, created by a different local user, inconsistent, denied at the prompt, or on an I/O error.
 On a protected profile, a payment, claim, trustline, or x402 approval without an authenticated durable record refuses with `approval.not_found`.
 A revoked, spent, or expired durable record refuses with `approval.revoked`, `approval.consumed`, or `approval.expired`.
 
@@ -1759,8 +1774,12 @@ It does not affect any other authorization minted before it, which keeps its lif
 After a revocation commits, the wallet appends an `approval_revoked` audit event with tool `approval.revoked`.
 It carries the durable record's approval kind, eight-character nonce prefix and origin, also after inbox collection.
 Only signed-origin rows carry a credential pseudonym.
-An append failure returns `audit.append_failed`, exit 1, and this message:
-"The approval record is revoked, but its audit row cannot be appended. Retrying does not repair the audit row."
+While a running MCP server holds the audit writer, the row is queued in the audit outbox and the server appends it.
+The result then adds `audit_row: queued`. A row written to the log adds no field.
+A row that neither the log nor the outbox takes exits 1 with the code of that failure.
+A full outbox returns `audit.outbox_full`. A busy outbox, or a writer held by a process that does not drain it, returns `audit.chain_key_unavailable`, with `audit.outbox_busy` or `audit.writer_locked` in the cause.
+The message is:
+"The approval record is revoked, but its audit row cannot be appended: {cause}. Retrying does not repair the audit row."
 The state remains revoked. Retrying returns the view without another revocation or append.
 
 ### `approve gc`
@@ -1867,6 +1886,12 @@ A signed origin refuses with `approval.origin_signed_remote`; an invalid body re
 Protected local `--no-open` refuses before presence state is loaded or policy pins advance. Protected-testnet `--remote` uses verified signed authority and requires explicit exposure consent.
 Shutdown prints one JSON envelope in operator-open mode.
 
+Ctrl-C stops the inbox, and a clean shutdown exits `0`. The command exits `1`
+when the wait for Ctrl-C fails, the server does not stop cleanly, or the private
+redirect file is not removed. It then prints `approve serve: <cause>` on stderr,
+also with `--remote`. In operator-open mode the JSON envelope carries the cause
+instead.
+
 Each decision writes its audit row (`approval_attested` or `approval_rejected`)
 before it takes effect. The inbox opens the audit log for each decision and
 releases it before it answers. While a running MCP server holds the audit
@@ -1877,9 +1902,11 @@ start, with exit code `1`, while a process that does not drain the outbox holds
 the audit writer (`audit.chain_key_unavailable` with the sub-code
 `audit.writer_locked` in its message).
 
-The outbox takes no revocation row. A revocation in the inbox while a running
-MCP server holds the audit writer takes effect and answers
-`audit.append_failed`.
+A revocation in the inbox takes effect before its row, because it only takes
+authority away. Its row is written or queued the same way, and the answer adds
+`audit_row: queued` for a queued row. When the row can be neither written nor
+queued, the approval is revoked and the answer carries the code and the cause
+of the failure.
 
 On a protected profile, `approve serve` needs a V1 profile that `profile enable-protections` has enabled (compatibility alias `enable-mainnet`). Without an enablement record the local inbox exits `1` with `approval.presence_policy_unavailable` before it binds a port.
 On a protected profile, Approve with passkey requests a fresh verified assertion.
@@ -2280,7 +2307,7 @@ A `pruned_prefix` warning reports `first_file`, the oldest file walked, and
 entry and is authenticated when an audit key is supplied. Verification checks
 every retained entry and bridge, and the warning leaves the verdict successful.
 
-`outbox_pending` counts complete queued consent, rejection, halt, and resume lines. With `--profile` and the profile's log path, verification checks the keyring commitment under the outbox lock after the chain walk. A missing or changed committed prefix, or a complete line past it, fails with `audit.outbox_rows_missing`; a held lock fails with `audit.outbox_busy`. Verification authenticates tagged rows, owner state, and both evidence files under the stored key. An unusable row, or an outbox that is not a regular file or is over the read limit, fails with `audit.outbox_unusable`, and unusable evidence fails with `audit.outbox_evidence_unusable`. The outbox lock is taken through the carrier record, so the check also fails with `audit.carrier_replaced`, `audit.carriers_unbound`, or `audit.carrier_identity_unavailable`. It fails with `audit.outbox_rows_missing` when the retired generation's watched owner state or legacy commitment changed. Under owner state, a dropped tail of queued rows that carry no reference, such as halt and resume rows, passes this check. Without a profile, no commitment is checked. The separate count inspection can report `outbox_torn_tail`, `outbox_unparseable`, or `outbox_unreadable` warnings.
+`outbox_pending` counts complete queued consent, rejection, revocation, halt, and resume lines. With `--profile` and the profile's log path, verification checks the keyring commitment under the outbox lock after the chain walk. A missing or changed committed prefix, or a complete line past it, fails with `audit.outbox_rows_missing`; a held lock fails with `audit.outbox_busy`. Verification authenticates tagged rows, owner state, and both evidence files under the stored key. An unusable row, or an outbox that is not a regular file or is over the read limit, fails with `audit.outbox_unusable`, and unusable evidence fails with `audit.outbox_evidence_unusable`. The outbox lock is taken through the carrier record, so the check also fails with `audit.carrier_replaced`, `audit.carriers_unbound`, or `audit.carrier_identity_unavailable`. It fails with `audit.outbox_rows_missing` when the retired generation's watched owner state or legacy commitment changed. Under owner state, a dropped tail of queued rows that carry no reference, such as halt and resume rows, passes this check. Without a profile, no commitment is checked. The separate count inspection can report `outbox_torn_tail`, `outbox_unparseable`, or `outbox_unreadable` warnings.
 
 An `outbox_loss_acknowledged` warning names each loss acknowledgement's file, line, `expected_rows`, and `found_rows`. It leaves the chain verdict unchanged.
 
@@ -2311,11 +2338,11 @@ In every row, an unauthenticated tail also requires `--acknowledge-unauthenticat
 
 The first row covers both anchor refusals: an anchor that disagrees with the log (`audit.tip_anchor_mismatch`), and an absent anchor on a log that shows it was anchored before (`audit.tip_anchor_missing`). In the binding-changed rows, an absent anchor disagrees when a chain-root sidecar or the row evidence of the missing-anchor rule shows prior anchoring. Without evidence it agrees.
 
-A flag the matrix does not require is ignored. The binding is checked before the repair writer opens, and the anchor's disagreement is decided again under the writer's lock. A missing flag changes nothing and exits `1` with `validation.acknowledgement_required`, naming the flag. Without `--acknowledge-rollback` on an equal or absent binding the command reports the anchor in force and the anchor it would write, both as `<entry count>:<byte offset>`, changes nothing, and exits `1` with `validation.acknowledgement_required`. Moving the anchor forgives whatever made the log disagree with it, and the command cannot tell a restored backup from tampering. That judgment is the operator's, and the operator makes it before the anchor moves.
+A flag the matrix does not require is ignored. The binding and the flags are checked before the repair writer opens. For a changed binding, the anchor's disagreement is decided again under the writer's lock. A missing flag changes nothing and exits `1` with `validation.acknowledgement_required`, naming the flag. Without `--acknowledge-rollback` on an equal or absent binding the command reports the anchor in force and the anchor it would write, both as `<entry count>:<byte offset>`, changes nothing, and exits `1` with `validation.acknowledgement_required`. This report takes no lock and needs no audit key, so it also answers beside a running server. It covers the log as long as it was when the command opened it. It names a last row that is not complete by its byte offset, because `--acknowledge-rollback` refuses such a log. The message then gives the steps that remove the row; see [Truncated last entry](../maintainers/audit-log-recovery.md#23-truncated-last-entry). Moving the anchor forgives whatever made the log disagree with it, and the command cannot tell a restored backup from tampering. That judgment is the operator's, and the operator makes it before the anchor moves.
 
-After the operator investigates, reanchor accepts an intact prefix with the required flags. It replays the whole log first and refuses a broken chain. It writes the current tip as the anchor, bumps the current path's re-anchor counter held in the keyring once, and appends the rows, each carrying that count. `rollback_acknowledged` names the superseded anchor. `binding_changed` names the anchor of the log path the previous binding named, or none when the record was unreadable. The rows are permanent: the log carries its own record that a rollback or a binding change was accepted. The new binding is stored last, so a run that stops earlier leaves the refusal in place, and an absent binding is recorded after a rollback repair. The envelope lists the conditions acknowledged and how the recorded binding compared.
+After the operator investigates, reanchor accepts an intact prefix with the required flags. It replays the whole log first and refuses a broken chain. It repairs a log unkeyed only when no audit key is stored; a key that cannot be read or used refuses with the code of that read. It writes the current tip as the anchor, bumps the current path's re-anchor counter held in the keyring once, and appends the rows, each carrying that count. `rollback_acknowledged` names the superseded anchor. `binding_changed` names the anchor of the log path the previous binding named, or none when the record was unreadable. The rows are permanent: the log carries its own record that a rollback or a binding change was accepted. The new binding is stored last, so a run that stops earlier leaves the refusal in place, and an absent binding is recorded after a rollback repair. The envelope lists the conditions acknowledged and how the recorded binding compared.
 
-Queued consent, rejection, halt, and resume rows follow the repair rows and are counted in `outbox_drained`. A drain refusal leaves the repair in force and exits `0`. It omits `outbox_drained`, since every queued row stays queued, and lists the refusal under `warnings`: `audit.outbox_unusable`, `audit.outbox_busy`, `audit.outbox_rows_missing`, or the condition an append refused on, such as `audit.io_error`.
+Queued consent, rejection, revocation, halt, and resume rows follow the repair rows and are counted in `outbox_drained`. A drain refusal leaves the repair in force and exits `0`. It omits `outbox_drained`, since every queued row stays queued, and lists the refusal under `warnings`: `audit.outbox_unusable`, `audit.outbox_busy`, `audit.outbox_rows_missing`, or the condition an append refused on, such as `audit.io_error`.
 
 Recovery takes all three audit carriers with immediate try-locks and refuses with `audit.carriers_busy` when any is held. Stop an MCP server that holds this profile's writer before a rollback repair. See [Key-rotation subcommands](#key-rotation-subcommands) for acquisition and replacement eviction. A binding change needs no stop: a server running the edited profile refuses before it opens the new path, so it holds no lock there. A server still running the old profile refuses after the acknowledgement until it restarts.
 
@@ -2338,10 +2365,12 @@ Stop the process holding the profile's writer and inspect the queued rows first.
 `--reason` is required, non-empty, and recorded with the audit string bound.
 
 The command checks the tip anchor, checks that the loss holds and, when the committed prefix is intact, that every committed row parses and is an operator row.
+It records `audit_outbox_loss_acknowledged` with the number of approvals and grants it removes next.
 It then removes from the approval inbox every unexpired entry that holds an attestation or a recorded passkey assertion and is neither consumed nor rejected, and revokes every toolset grant.
+A run that stops before the removal is complete leaves the loss in place: a rerun records it again with what is still present, then completes the removal.
 It writes no `revoked` state to a durable mainnet approval record.
 A mainnet consent whose queued audit row was lost still cannot authorize: before a signing key loads, the commit requires the row's exact Delivered evidence and refuses with `approval.consent_undelivered`.
-It records `audit_outbox_loss_acknowledged`, appends the committed prefix when it is intact and nothing otherwise, resets the commitment, and empties the outbox, discarding every other line.
+It appends the committed prefix when it is intact and nothing otherwise, resets the commitment, and empties the outbox, discarding every other line.
 Under owner state, it appends the authenticated prefix, stores the owner item, and publishes the next generation line.
 A loss of the retired generation alone leaves the active queue unchanged.
 Approve affected actions again to record fresh consent.

@@ -5,7 +5,7 @@
     reason = "test assertions"
 )]
 
-use super::super::tests::persists_during;
+use super::super::tests::{assert_memory_follows_disk, persists_during};
 use super::*;
 use crate::approval::subject::SubjectKind;
 use crate::approval::{
@@ -50,10 +50,10 @@ fn fill_entries_to(
     target_count: usize,
     template: &PendingApproval,
 ) {
-    while store.entries.len() < target_count {
+    while store.image.entries.len() < target_count {
         let mut entry = template.clone();
-        entry.approval_nonce = format!("capacity{:014}", store.entries.len());
-        store.entries.push(entry);
+        entry.approval_nonce = format!("capacity{:014}", store.image.entries.len());
+        store.image.entries.push(entry);
     }
 }
 
@@ -126,17 +126,17 @@ fn exact_selection(case: &str) {
         "retention" => context.operation = Some(([7; 16], RETAIN + 1)),
         "no-operation" => {
             context.operation = None;
-            store.payment_recovery[0].key.operation = None;
-            store.payment_recovery[0].retain_until = END;
+            store.image.payment_recovery[0].key.operation = None;
+            store.image.payment_recovery[0].retain_until = END;
             interval.1 = END;
         }
-        "missing" => store.entries.clear(),
-        "bad-link" => store.entries[0].created_at_unix_ms -= 1,
+        "missing" => store.image.entries.clear(),
+        "bad-link" => store.image.entries[0].created_at_unix_ms -= 1,
         "rejected" => {
-            store.entries.clear();
-            store.payment_recovery[0].disposition = Disposition::Rejected;
+            store.image.entries.clear();
+            store.image.payment_recovery[0].disposition = Disposition::Rejected;
         }
-        "recorded-expiry" => store.payment_recovery[0].disposition = Disposition::Expired,
+        "recorded-expiry" => store.image.payment_recovery[0].disposition = Disposition::Expired,
         "retained-start" => {
             now = START - 1;
             interval.0 = now;
@@ -151,12 +151,12 @@ fn exact_selection(case: &str) {
         "invalid-envelope" => {
             envelope = "not xdr".into();
             let subject = crate::approval::subject::approval_subject_classic(&envelope);
-            store.payment_recovery[0].key.subject = subject;
+            store.image.payment_recovery[0].key.subject = subject;
             let ApprovalKind::PaymentSimulated {
                 envelope_xdr_b64,
                 envelope_sha256_hex,
                 ..
-            } = &mut store.entries[0].kind
+            } = &mut store.image.entries[0].kind
             else {
                 unreachable!()
             };
@@ -164,8 +164,9 @@ fn exact_selection(case: &str) {
             *envelope_sha256_hex = crate::hex::encode(&subject);
         }
         "duplicate-binding" => store
+            .image
             .payment_recovery
-            .push(store.payment_recovery[0].clone()),
+            .push(store.image.payment_recovery[0].clone()),
         "live" => {}
         _ => unreachable!(),
     }
@@ -391,7 +392,7 @@ fn selected_identity_case(case: &str) {
             profile = "foreign";
         }
         "metadata" => {
-            let key = &mut store.payment_recovery[0].key;
+            let key = &mut store.image.payment_recovery[0].key;
             key.policy_digest = [6; 32];
             key.policy_sequence += 1;
             key.version = None;
@@ -505,7 +506,7 @@ fn recovery_retains_explicit_protection_in_every_entry() {
                 bytes,
                 "origin inspection and open are read-only"
             );
-            let binding = &store.payment_recovery[0];
+            let binding = &store.image.payment_recovery[0];
             assert_eq!(binding.key.version, Some(1));
             assert_eq!(binding.key.protections, Some(setting));
             assert_eq!(binding.key.chain, chain);
@@ -603,7 +604,10 @@ fn recovery_retains_explicit_protection_in_every_entry() {
                     "{case}: binding validates before lookup"
                 );
                 assert_eq!(std::fs::read(&path).unwrap(), bytes);
-                assert_eq!(store.payment_recovery[0].disposition, Disposition::Active);
+                assert_eq!(
+                    store.image.payment_recovery[0].disposition,
+                    Disposition::Active
+                );
             }
             if chain == Caip2::Testnet && retained {
                 let other = if setting == ProtectionSetting::Standard {
@@ -640,9 +644,16 @@ fn recovery_retains_explicit_protection_in_every_entry() {
                         ),
                         "binding setting mismatch precedes expiry"
                     );
-                    assert_eq!(store.payment_recovery.len(), 1, "no duplicate old identity");
+                    assert_eq!(
+                        store.image.payment_recovery.len(),
+                        1,
+                        "no duplicate old identity"
+                    );
                     assert_eq!(std::fs::read(&path).unwrap(), bytes);
-                    assert_eq!(store.payment_recovery[0].disposition, Disposition::Active);
+                    assert_eq!(
+                        store.image.payment_recovery[0].disposition,
+                        Disposition::Active
+                    );
                 }
             }
         }
@@ -737,11 +748,11 @@ fn legacy_recovery_normalizes_without_guessing_or_rewriting() {
                 "{case}: no rewrite"
             );
             assert_eq!(
-                store.payment_recovery[0].key.version,
+                store.image.payment_recovery[0].key.version,
                 Some(RECOVERY_KEY_VERSION)
             );
             assert_eq!(
-                store.payment_recovery[0].key.protections,
+                store.image.payment_recovery[0].key.protections,
                 Some(if case == "mainnet" {
                     ProtectionSetting::MainnetEquivalent
                 } else {
@@ -767,10 +778,13 @@ fn legacy_recovery_normalizes_without_guessing_or_rewriting() {
             drop(store);
             let store = PendingApprovalStore::open(path.clone()).unwrap();
             assert_eq!(
-                store.payment_recovery[0].key.version,
+                store.image.payment_recovery[0].key.version,
                 Some(RECOVERY_KEY_VERSION)
             );
-            assert_eq!(store.payment_recovery[0].disposition, Disposition::Rejected);
+            assert_eq!(
+                store.image.payment_recovery[0].disposition,
+                Disposition::Rejected
+            );
         } else {
             assert!(
                 matches!(opened, Err(ApprovalError::InvalidEntry { .. })),
@@ -791,8 +805,8 @@ fn attestation_recovery_link_precedes_expiry() {
     let path = fixture.store_path();
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
     let entry = queue(&mut store, &policy, START).unwrap();
-    store.entries.clear();
-    store.persist().unwrap();
+    store.image.entries.clear();
+    store.image.persist(&store.path).unwrap();
     let bytes = std::fs::read(&path).unwrap();
     for now in [END - 1, END, END + 1] {
         assert!(matches!(
@@ -815,7 +829,10 @@ fn attestation_recovery_link_precedes_expiry() {
             ),
             Err(ApprovalError::RecoveryInconsistent)
         ));
-        assert_eq!(store.payment_recovery[0].disposition, Disposition::Active);
+        assert_eq!(
+            store.image.payment_recovery[0].disposition,
+            Disposition::Active
+        );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 }
@@ -848,7 +865,7 @@ fn protected_recovery_migration_preserves_terminal_history() {
                 SubjectKind::EnvelopeText,
             )
             .unwrap();
-        let key = store.payment_recovery[0].key.clone();
+        let key = store.image.payment_recovery[0].key.clone();
         match mode {
             "rejected" => {
                 store.reject(&first.approval_nonce, START + 1, 300).unwrap();
@@ -885,18 +902,18 @@ fn protected_recovery_migration_preserves_terminal_history() {
             }
             _ => unreachable!(),
         }
-        let disposition = store.payment_recovery[0].disposition;
-        assert_eq!(store.retained_count(), 1);
+        let disposition = store.image.payment_recovery[0].disposition;
+        assert_eq!(store.image.retained_count(), 1);
         drop(store);
         let mut store = PendingApprovalStore::open(path.clone()).unwrap();
-        assert_eq!(store.payment_recovery[0].key, key);
-        assert_eq!(store.payment_recovery[0].disposition, disposition);
-        assert_eq!(store.payment_recovery[0].nonce, first.approval_nonce);
+        assert_eq!(store.image.payment_recovery[0].key, key);
+        assert_eq!(store.image.payment_recovery[0].disposition, disposition);
+        assert_eq!(store.image.payment_recovery[0].nonce, first.approval_nonce);
         assert_eq!(
             (
-                store.payment_recovery[0].created,
-                store.payment_recovery[0].expires,
-                store.payment_recovery[0].retain_until
+                store.image.payment_recovery[0].created,
+                store.image.payment_recovery[0].expires,
+                store.image.payment_recovery[0].retain_until
             ),
             (START, END, RETAIN)
         );
@@ -1046,11 +1063,11 @@ fn contract_recovery_keeps_the_captured_interval_and_context() {
         Err(ApprovalError::RecoveryInconsistent)
     ));
     let mut entry = first.clone();
-    store.payment_recovery[0].disposition = Disposition::Active;
+    store.image.payment_recovery[0].disposition = Disposition::Active;
     if let ApprovalKind::PaymentSimulated {
         sac_payment_context,
         ..
-    } = &mut store.entries[0].kind
+    } = &mut store.image.entries[0].kind
     {
         *sac_payment_context = None;
     }
@@ -1075,7 +1092,7 @@ fn contract_recovery_keeps_the_captured_interval_and_context() {
     {
         *summary_amount_stroops += 1;
     }
-    store.entries[0] = entry;
+    store.image.entries[0] = entry;
     assert!(matches!(
         store.recover_payment_with_context(
             context,
@@ -1193,18 +1210,18 @@ fn payment_recovery_preserves_consent_and_each_key_component() {
         "original consent bytes"
     );
     assert_eq!(store.len(), 1);
-    assert_eq!(store.payment_recovery.len(), 1);
-    let original_key = store.payment_recovery[0].key.clone();
+    assert_eq!(store.image.payment_recovery.len(), 1);
+    let original_key = store.image.payment_recovery[0].key.clone();
     for component in 0..5 {
-        store.payment_recovery[0].key = original_key.clone();
+        store.image.payment_recovery[0].key = original_key.clone();
         match component {
-            0 => store.payment_recovery[0].key.profile = "another".to_owned(),
+            0 => store.image.payment_recovery[0].key.profile = "another".to_owned(),
             1 => {
-                store.payment_recovery[0].key.chain = Caip2::Testnet;
+                store.image.payment_recovery[0].key.chain = Caip2::Testnet;
             }
-            2 => store.payment_recovery[0].key.operation = Some([8; 16]),
-            3 => store.payment_recovery[0].key.policy_digest[0] ^= 1,
-            4 => store.payment_recovery[0].key.policy_sequence += 1,
+            2 => store.image.payment_recovery[0].key.operation = Some([8; 16]),
+            3 => store.image.payment_recovery[0].key.policy_digest[0] ^= 1,
+            4 => store.image.payment_recovery[0].key.policy_sequence += 1,
             _ => unreachable!(),
         }
         let next = queue(&mut store, &policy, START).unwrap();
@@ -1213,12 +1230,13 @@ fn payment_recovery_preserves_consent_and_each_key_component() {
             "component {component}"
         );
         store
+            .image
             .entries
             .retain(|e| e.approval_nonce == first.approval_nonce);
-        store.payment_recovery.truncate(1);
-        store.payment_recovery[0].retain_until = RETAIN;
+        store.image.payment_recovery.truncate(1);
+        store.image.payment_recovery[0].retain_until = RETAIN;
     }
-    store.payment_recovery[0].key = original_key;
+    store.image.payment_recovery[0].key = original_key;
     let mut other_envelope = envelope();
     use stellar_xdr::{ReadXdr, WriteXdr};
     let mut tx = stellar_xdr::TransactionEnvelope::from_xdr_base64(
@@ -1257,13 +1275,13 @@ fn payment_recovery_preserves_consent_and_each_key_component() {
     let at_capacity = queue(&mut store, &policy, START).unwrap();
     assert_eq!(at_capacity.approval_nonce, first.approval_nonce);
     assert_eq!(store.len(), super::super::MAX_PENDING_APPROVALS);
-    store.entries.push(store.entries[2].clone());
+    store.image.entries.push(store.image.entries[2].clone());
     assert_eq!(
-        store.retained_count(),
+        store.image.retained_count(),
         super::super::MAX_PENDING_APPROVALS,
         "one slot per retained nonce"
     );
-    store.entries.pop();
+    store.image.entries.pop();
     store.remove(&first.approval_nonce).unwrap();
     assert_eq!(store.len(), super::super::MAX_PENDING_APPROVALS - 1);
     let mut fresh = first;
@@ -1277,7 +1295,7 @@ fn payment_recovery_preserves_consent_and_each_key_component() {
     );
     store.gc_expired(RETAIN).unwrap();
     assert_eq!(
-        store.retained_count(),
+        store.image.retained_count(),
         0,
         "ended retention releases capacity"
     );
@@ -1337,7 +1355,7 @@ fn payment_recovery_process_exit_preserves_atomic_pair() {
         };
         let path = fixture.home().join(format!("{chain_label}-{step}.toml"));
         let store = PendingApprovalStore::open(path.clone()).unwrap();
-        store.persist().unwrap();
+        store.image.persist(&store.path).unwrap();
         drop(store);
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--exact").arg("approval::store::recovery::tests::payment_recovery_process_exit_preserves_atomic_pair")
@@ -1349,11 +1367,15 @@ fn payment_recovery_process_exit_preserves_atomic_pair() {
         let old_or_new = if step == "temporary" { 0 } else { 1 };
         assert_eq!(store.len(), old_or_new, "payload at {step}");
         assert_eq!(
-            store.payment_recovery.len(),
+            store.image.payment_recovery.len(),
             old_or_new,
             "binding at {step}"
         );
-        let original_nonce = store.payment_recovery.first().map(|b| b.nonce.clone());
+        let original_nonce = store
+            .image
+            .payment_recovery
+            .first()
+            .map(|b| b.nonce.clone());
         let recovered = queue(&mut store, chain).unwrap();
         if let Some(nonce) = original_nonce {
             assert_eq!(recovered.approval_nonce, nonce, "post-rename recovery");
@@ -1361,14 +1383,14 @@ fn payment_recovery_process_exit_preserves_atomic_pair() {
         drop(store);
         let store = PendingApprovalStore::open(path).unwrap();
         assert_eq!(store.len(), 1);
-        assert_eq!(store.payment_recovery.len(), 1);
+        assert_eq!(store.image.payment_recovery.len(), 1);
         assert_eq!(
-            store.payment_recovery[0].key.version,
+            store.image.payment_recovery[0].key.version,
             Some(RECOVERY_KEY_VERSION)
         );
-        assert_eq!(store.payment_recovery[0].key.chain, chain);
+        assert_eq!(store.image.payment_recovery[0].key.chain, chain);
         assert_eq!(
-            store.payment_recovery[0].key.protections,
+            store.image.payment_recovery[0].key.protections,
             Some(ProtectionSetting::MainnetEquivalent)
         );
     }
@@ -1442,9 +1464,9 @@ fn payment_recovery_terminal_writers_and_backward_clock_refuse() {
                 "{mode}: {error:?}"
             );
         }
-        assert_eq!(store.payment_recovery.len(), 1);
-        assert_eq!(store.payment_recovery[0].nonce, first.approval_nonce);
-        assert_eq!(store.payment_recovery[0].expires, END);
+        assert_eq!(store.image.payment_recovery.len(), 1);
+        assert_eq!(store.image.payment_recovery[0].nonce, first.approval_nonce);
+        assert_eq!(store.image.payment_recovery[0].expires, END);
         assert_eq!(std::fs::read(&path).unwrap(), before);
         // Every ordinary writer carries the binding into its replacement.
         let mut unrelated = first.clone();
@@ -1454,7 +1476,7 @@ fn payment_recovery_terminal_writers_and_backward_clock_refuse() {
         drop(store);
         let store = PendingApprovalStore::open(path).unwrap();
         assert_eq!(
-            store.payment_recovery.len(),
+            store.image.payment_recovery.len(),
             1,
             "{mode}: binding survives writers"
         );
@@ -1741,6 +1763,46 @@ fn payment_recovery_check_at_persists_expiry_and_keeps_terminal_state() {
     }
 }
 
+/// The writers of a recovery binding change the memory only with the file.
+#[test]
+#[serial_test::serial]
+fn memory_follows_the_disk_in_the_recovery_writers() {
+    let fixture = ProtectedConsentFixture::new("recovery");
+    let policy = fixture.current_policy();
+    assert_memory_follows_disk(
+        "recover_payment",
+        |_| {},
+        |store| queue(store, &policy, START),
+    );
+    assert_memory_follows_disk(
+        "bind_payment",
+        |_| {},
+        |store| {
+            store.bind_payment(
+                recovery_context(
+                    "recovery",
+                    Caip2::Mainnet,
+                    None,
+                    &policy,
+                    Some(([7; 16], RETAIN)),
+                ),
+                payment_entry(START, END, None),
+                START,
+            )
+        },
+    );
+    let nonce = std::cell::RefCell::new(String::new());
+    assert_memory_follows_disk(
+        "check_payment_recovery_at",
+        |store| *nonce.borrow_mut() = queue(store, &policy, START).unwrap().approval_nonce,
+        |store| match store.check_payment_recovery_at(&nonce.borrow(), END) {
+            // The write that records the expiry succeeded.
+            Err(ApprovalError::Expired) => Ok(()),
+            other => other,
+        },
+    );
+}
+
 /// A queue call with an explicit chain, operation, and interval.
 fn queue_with(
     store: &mut PendingApprovalStore,
@@ -1798,8 +1860,8 @@ fn payment_recovery_standard_testnet_retry_after_retention_gets_fresh_consent() 
         "expired payload"
     );
     assert_eq!(store.len(), 1);
-    assert_eq!(store.payment_recovery.len(), 1);
-    assert_eq!(store.payment_recovery[0].nonce, fresh.approval_nonce);
+    assert_eq!(store.image.payment_recovery.len(), 1);
+    assert_eq!(store.image.payment_recovery[0].nonce, fresh.approval_nonce);
 }
 
 #[test]
@@ -1818,7 +1880,7 @@ fn recovery_capacity_prunes_expired_payloads_without_evidence() {
     )
     .unwrap();
     fill_entries_to(&mut store, super::super::MAX_PENDING_APPROVALS, &first);
-    store.persist().unwrap();
+    store.image.persist(&store.path).unwrap();
     queue_with(
         &mut store,
         &policy,
@@ -1827,7 +1889,7 @@ fn recovery_capacity_prunes_expired_payloads_without_evidence() {
         (END, END + 1000, END),
     )
     .unwrap();
-    assert_eq!(store.retained_count(), 1);
+    assert_eq!(store.image.retained_count(), 1);
     drop(store);
     assert_eq!(PendingApprovalStore::open(path).unwrap().len(), 1);
 }
@@ -1857,9 +1919,9 @@ fn recovery_collection_grants_bind_the_consumed_snapshot() {
             )
             .unwrap();
         if full {
-            let template = store.entries[0].clone();
+            let template = store.image.entries[0].clone();
             fill_entries_to(&mut store, super::super::MAX_PENDING_APPROVALS, &template);
-            store.persist().unwrap();
+            store.image.persist(&store.path).unwrap();
         }
         let before = std::fs::read(&store.path).unwrap();
         let result = queue_with(
@@ -1900,6 +1962,7 @@ fn recovery_collection_grants_bind_the_consumed_snapshot() {
         }
         assert!(
             !store
+                .image
                 .collection_evidence
                 .contains_key(&first.approval_nonce)
         );
@@ -1949,7 +2012,10 @@ fn terminal_refusals_keep_recovery_disposition() {
                     Err(ApprovalError::InvalidEntry { .. })
                 ));
                 assert_eq!(std::fs::read(&path).unwrap(), before);
-                assert_eq!(store.payment_recovery[0].disposition, Disposition::Consumed);
+                assert_eq!(
+                    store.image.payment_recovery[0].disposition,
+                    Disposition::Consumed
+                );
             }
         } else {
             for call in [
@@ -1971,7 +2037,7 @@ fn terminal_refusals_keep_recovery_disposition() {
         drop(store);
         let store = PendingApprovalStore::open(path).unwrap();
         assert_eq!(
-            store.payment_recovery[0].disposition,
+            store.image.payment_recovery[0].disposition,
             if consumed {
                 Disposition::Consumed
             } else {
@@ -1991,10 +2057,11 @@ fn bound_recovery_does_not_transfer_collection_grants() {
     let nonce = entry.approval_nonce.clone();
     // An absent payload leaves this seeded stale grant outside the pruning loop.
     store
+        .image
         .collection_evidence
         .insert(nonce.clone(), toml::to_string(&entry).unwrap());
     assert!(store.get(&nonce).is_none());
-    assert!(store.collection_evidence.contains_key(&nonce));
+    assert!(store.image.collection_evidence.contains_key(&nonce));
     let bound = store
         .bind_payment(
             recovery_context("recovery", Caip2::Testnet, None, &policy, None),
@@ -2005,7 +2072,7 @@ fn bound_recovery_does_not_transfer_collection_grants() {
     assert_eq!(bound.approval_nonce, nonce);
     assert!(store.get(&nonce).is_some());
     assert!(store.has_recovery_binding(&nonce));
-    assert!(!store.collection_evidence.contains_key(&nonce));
+    assert!(!store.image.collection_evidence.contains_key(&nonce));
 }
 
 /// A rejected unlinked testnet binding whose tombstone outlives its retention
@@ -2057,7 +2124,7 @@ fn payment_recovery_capacity_refusal_keeps_old_binding_or_fresh_consent() {
             super::super::MAX_PENDING_APPROVALS - free,
             &template,
         );
-        store.persist().unwrap();
+        store.image.persist(&store.path).unwrap();
         drop(store);
         let before = std::fs::read(&path).unwrap();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -2075,11 +2142,11 @@ fn payment_recovery_capacity_refusal_keeps_old_binding_or_fresh_consent() {
         );
         let store = PendingApprovalStore::open(path.clone()).unwrap();
         assert_eq!(
-            store.payment_recovery.len(),
+            store.image.payment_recovery.len(),
             1,
             "{case}: the old binding or the fresh consent survives; child exit {code:?}"
         );
-        let survivor = &store.payment_recovery[0].nonce;
+        let survivor = &store.image.payment_recovery[0].nonce;
         if free == 0 {
             assert_eq!(code, Some(82), "{case}: the refusal writes nothing");
             assert_eq!(survivor, &first.approval_nonce, "{case}: old binding");
@@ -2140,7 +2207,7 @@ fn payment_recovery_retry_interval_refuses_on_reuse() {
         ),
         "the retry's own end has passed"
     );
-    assert_eq!(store.payment_recovery.len(), 1);
+    assert_eq!(store.image.payment_recovery.len(), 1);
     assert_eq!(store.len(), 1);
 }
 
@@ -2182,13 +2249,13 @@ fn payment_recovery_remove_without_entry_closes_the_binding() {
     let path = fixture.store_path();
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
     let nonce = queue(&mut store, &policy, START).unwrap().approval_nonce;
-    store.entries.clear();
-    store.persist().unwrap();
+    store.image.entries.clear();
+    store.image.persist(&store.path).unwrap();
     assert!(!store.remove(&nonce).unwrap());
     drop(store);
     let mut store = PendingApprovalStore::open(path).unwrap();
     assert_eq!(
-        store.payment_recovery[0].disposition,
+        store.image.payment_recovery[0].disposition,
         Disposition::Collected
     );
     let (removed, persists) = persists_during(|| store.remove(&nonce).unwrap());
@@ -2214,7 +2281,7 @@ fn payment_recovery_survives_unrelated_inbox_writers() {
         "base_inbox.toml fixture entries remain readable"
     );
     assert!(
-        legacy.payment_recovery.is_empty(),
+        legacy.image.payment_recovery.is_empty(),
         "legacy entries gain no guessed binding"
     );
     let entries: Vec<_> = [34, 35, 24, 30]
@@ -2248,7 +2315,7 @@ fn payment_recovery_survives_unrelated_inbox_writers() {
             SubjectKind::EnvelopeText,
         )
         .unwrap();
-    let binding = serde_json::to_value(&store.payment_recovery).unwrap();
+    let binding = serde_json::to_value(&store.image.payment_recovery).unwrap();
     for (writer, mut entry) in entries.into_iter().enumerate() {
         entry.created_at_unix_ms = now;
         entry.expires_at_unix_ms = now + 120_000;
@@ -2293,7 +2360,7 @@ fn payment_recovery_survives_unrelated_inbox_writers() {
         drop(store);
         store = PendingApprovalStore::open(path.clone()).unwrap();
         assert_eq!(
-            serde_json::to_value(&store.payment_recovery).unwrap(),
+            serde_json::to_value(&store.image.payment_recovery).unwrap(),
             binding,
             "writer {writer}: unrelated writer keeps recovery binding"
         );
@@ -2328,7 +2395,7 @@ fn payment_binding_of_a_built_entry_keeps_one_entry_per_key() {
         matches!(elapsed, Err(ApprovalError::Expired)),
         "an entry whose signed interval has ended refuses, as recovery does: {elapsed:?}"
     );
-    assert!(store.payment_recovery.is_empty() && store.snapshot(START).is_empty());
+    assert!(store.image.payment_recovery.is_empty() && store.snapshot(START).is_empty());
     let bound = store.bind_payment(context, entry.clone(), START).unwrap();
     assert_eq!(bound.approval_nonce, entry.approval_nonce);
     store.check_payment_recovery(&entry.approval_nonce).unwrap();
@@ -2337,14 +2404,14 @@ fn payment_binding_of_a_built_entry_keeps_one_entry_per_key() {
         reused.approval_nonce, entry.approval_nonce,
         "recovery reuses the bound entry"
     );
-    let before = serde_json::to_value(&store.payment_recovery).unwrap();
+    let before = serde_json::to_value(&store.image.payment_recovery).unwrap();
     let refused = store.bind_payment(context, built(), START + 1);
     assert!(
         matches!(refused, Err(ApprovalError::RecoveryInconsistent)),
         "a retained binding refuses a second entry: {refused:?}"
     );
     assert_eq!(
-        serde_json::to_value(&store.payment_recovery).unwrap(),
+        serde_json::to_value(&store.image.payment_recovery).unwrap(),
         before
     );
     assert_eq!(store.snapshot(START + 1).len(), 1);
@@ -2408,7 +2475,7 @@ fn protected_testnet_sac_recovery_retains_protection_and_context() {
 
     let mut store = PendingApprovalStore::open(path.clone()).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), wire, "open is read-only");
-    let binding = &store.payment_recovery[0];
+    let binding = &store.image.payment_recovery[0];
     assert_eq!(binding.key.version, Some(RECOVERY_KEY_VERSION));
     assert_eq!(
         binding.key.protections,
@@ -2584,8 +2651,8 @@ fn broken_recovery_links_refuse_every_consumer() {
 
     // Consumer-specific broken link (interval mismatch): open still succeeds,
     // while both consumers refuse with approval.entry_inconsistent.
-    store.payment_recovery[0].created -= 1;
-    store.persist().unwrap();
+    store.image.payment_recovery[0].created -= 1;
+    store.image.persist(&store.path).unwrap();
     drop(store);
     let mut store = PendingApprovalStore::open(pending_path.clone()).unwrap();
     assert_eq!(
@@ -2604,9 +2671,9 @@ fn broken_recovery_links_refuse_every_consumer() {
     // Consumer-specific broken link (missing payload for active binding): open
     // still succeeds, while both consumers refuse with approval.entry_inconsistent
     // rather than approval.not_found.
-    store.payment_recovery[0].created = created;
-    store.entries.clear();
-    store.persist().unwrap();
+    store.image.payment_recovery[0].created = created;
+    store.image.entries.clear();
+    store.image.persist(&store.path).unwrap();
     drop(store);
     let store = PendingApprovalStore::open(pending_path).unwrap();
     assert_eq!(
@@ -2692,8 +2759,8 @@ fn broken_recovery_links_refuse_every_consumer() {
     assert_eq!(witness.kind(), ApprovedKind::Payment);
 
     // Break interval link on disk; open succeeds, verify_approval refuses.
-    store.payment_recovery[0].created -= 1;
-    store.persist().unwrap();
+    store.image.payment_recovery[0].created -= 1;
+    store.image.persist(&store.path).unwrap();
     drop(store);
     let mut store = PendingApprovalStore::open(verify_path.clone()).unwrap();
     assert_eq!(
@@ -2714,9 +2781,9 @@ fn broken_recovery_links_refuse_every_consumer() {
 
     // Break active-payload link on disk; open succeeds, verify_approval refuses
     // with approval.entry_inconsistent rather than approval.not_found.
-    store.payment_recovery[0].created = payment.created_at_unix_ms;
-    store.entries.clear();
-    store.persist().unwrap();
+    store.image.payment_recovery[0].created = payment.created_at_unix_ms;
+    store.image.entries.clear();
+    store.image.persist(&store.path).unwrap();
     drop(store);
     let store = PendingApprovalStore::open(verify_path).unwrap();
     assert_eq!(
@@ -2760,12 +2827,12 @@ fn broken_recovery_links_refuse_every_consumer() {
         store.bind_payment(bind_ctx, mismatched, START),
         Err(ApprovalError::RecoveryInconsistent)
     ));
-    assert!(store.is_empty() && store.payment_recovery.is_empty());
+    assert!(store.is_empty() && store.image.payment_recovery.is_empty());
 
     let valid = payment_entry(START, END, None);
     store.bind_payment(bind_ctx, valid, START).unwrap();
-    store.payment_recovery[0].created -= 1;
-    store.persist().unwrap();
+    store.image.payment_recovery[0].created -= 1;
+    store.image.persist(&store.path).unwrap();
     drop(store);
 
     let mut store = PendingApprovalStore::open(bind_path.clone()).unwrap();
@@ -2821,14 +2888,17 @@ fn protected_testnet_store_lifecycle_insert_gc_and_sent_consumption() {
     drop(store);
     let mut store = PendingApprovalStore::open(gc_path.clone()).unwrap();
     assert!(store.get(&first.approval_nonce).is_none());
-    assert_eq!(store.payment_recovery.len(), 1);
-    assert_eq!(store.payment_recovery[0].disposition, Disposition::Expired);
+    assert_eq!(store.image.payment_recovery.len(), 1);
     assert_eq!(
-        store.payment_recovery[0].key.version,
+        store.image.payment_recovery[0].disposition,
+        Disposition::Expired
+    );
+    assert_eq!(
+        store.image.payment_recovery[0].key.version,
         Some(RECOVERY_KEY_VERSION)
     );
     assert_eq!(
-        store.payment_recovery[0].key.protections,
+        store.image.payment_recovery[0].key.protections,
         Some(ProtectionSetting::MainnetEquivalent)
     );
 
@@ -2840,15 +2910,15 @@ fn protected_testnet_store_lifecycle_insert_gc_and_sent_consumption() {
     ));
     let unrelated = payment_entry(END, RETAIN + 1_000, None);
     store.insert(unrelated.clone(), END).unwrap();
-    assert_eq!(store.payment_recovery.len(), 1);
-    assert_eq!(store.payment_recovery[0].nonce, first.approval_nonce);
+    assert_eq!(store.image.payment_recovery.len(), 1);
+    assert_eq!(store.image.payment_recovery[0].nonce, first.approval_nonce);
 
     // At RETAIN, gc_expired drops the protected-testnet binding; inserting the old
     // nonce now succeeds because retention has ended.
     assert_eq!(store.gc_expired(RETAIN).unwrap(), 0);
     drop(store);
     let mut store = PendingApprovalStore::open(gc_path).unwrap();
-    assert!(store.payment_recovery.is_empty());
+    assert!(store.image.payment_recovery.is_empty());
     assert!(store.get(&unrelated.approval_nonce).is_some());
     store.insert(duplicate, RETAIN).unwrap();
     assert!(store.get(&first.approval_nonce).is_some());
@@ -2886,7 +2956,7 @@ fn protected_testnet_store_lifecycle_insert_gc_and_sent_consumption() {
     drop(store);
 
     let mut store = PendingApprovalStore::open(consume_path.clone()).unwrap();
-    let binding = &store.payment_recovery[0];
+    let binding = &store.image.payment_recovery[0];
     assert_eq!(binding.disposition, Disposition::Consumed);
     assert_eq!(binding.key.version, Some(RECOVERY_KEY_VERSION));
     assert_eq!(
@@ -2941,12 +3011,12 @@ fn protected_testnet_store_lifecycle_insert_gc_and_sent_consumption() {
     // Without collection evidence, gc_expired keeps the consumed tombstone and binding.
     assert_eq!(store.gc_expired(END).unwrap(), 0);
     assert!(store.get(&entry.approval_nonce).is_some());
-    assert_eq!(store.payment_recovery.len(), 1);
+    assert_eq!(store.image.payment_recovery.len(), 1);
 
     // With collection evidence at RETAIN, both tombstone and binding are collected.
     store.allow_collection_with(|_| true);
     assert_eq!(store.gc_expired(RETAIN).unwrap(), 1);
     drop(store);
     let store = PendingApprovalStore::open(consume_path).unwrap();
-    assert!(store.is_empty() && store.payment_recovery.is_empty());
+    assert!(store.is_empty() && store.image.payment_recovery.is_empty());
 }

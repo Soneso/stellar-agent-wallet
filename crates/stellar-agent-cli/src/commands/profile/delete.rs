@@ -50,6 +50,7 @@ struct DeleteData {
     profile: String,
     /// The keyring backend that `removed` and `not_found` speak about.
     backend: &'static str,
+    /// What this run removed. An item that was already absent is not listed.
     removed: Vec<String>,
     /// The owned, enrolled signer entry when the backend did not hold it.
     not_found: Vec<String>,
@@ -372,8 +373,7 @@ where
     let result = (|| {
         checkpoint("record")?;
         validate_record(&mut record, name, &root, false)?;
-        if !document_kept {
-            remove_file(&document_path, &root)?;
+        if !document_kept && remove_file(&document_path, &root)? {
             data.removed
                 .push(record.inventory.display_path(&document_path));
         }
@@ -1218,11 +1218,12 @@ fn present(path: &Path) -> Result<bool, WalletError> {
         Err(_) => Err(WalletError::Validation(ValidationError::ProfileDeleteIo)),
     }
 }
-fn remove_file(path: &Path, root: &Path) -> Result<(), WalletError> {
+/// Removes the file at `path` and returns whether it was there.
+fn remove_file(path: &Path, root: &Path) -> Result<bool, WalletError> {
     validate_location(path, root, "recorded location")?;
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(_) => Err(WalletError::Validation(ValidationError::ProfileDeleteIo)),
     }
 }
@@ -1302,8 +1303,9 @@ fn remove_inventory(
         checkpoint("entry")?;
     }
     for path in &inventory.files {
-        remove_file(path, root)?;
-        data.removed.push(inventory.display_path(path));
+        if remove_file(path, root)? {
+            data.removed.push(inventory.display_path(path));
+        }
         checkpoint("file")?;
     }
     // Released first: Windows removes no lock file that is open. A writer of the
@@ -1311,8 +1313,9 @@ fn remove_inventory(
     // and refuses.
     locks.clear();
     for path in &inventory.locks {
-        remove_file(path, root)?;
-        data.removed.push(inventory.display_path(path));
+        if remove_file(path, root)? {
+            data.removed.push(inventory.display_path(path));
+        }
         checkpoint("lock")?;
     }
     for path in &inventory.directories {

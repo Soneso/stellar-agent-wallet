@@ -28,7 +28,7 @@ use stellar_agent_core::audit_log::{
 };
 use stellar_agent_core::envelope_decode::read_envelope;
 use stellar_agent_core::error::{
-    ApprovalFailure, InternalError, SubmissionError, ValidationError, WalletError,
+    ApprovalFailure, FeeBound, InternalError, SubmissionError, ValidationError, WalletError,
 };
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::receipt::{DestinationFields, PaymentDestinations};
@@ -743,13 +743,16 @@ pub fn canonical_max_time_s(now_ms: u64, authority_end_ms: u64) -> u64 {
 ///
 /// The reads run in order: the readiness check, the source account, the fee
 /// statistics when the choice is a percentile, then the oracle check bound
-/// to the rebuilt envelope. A contract payment reads its payer's trustline
-/// where it needs one, no fee statistics, and keeps the transaction data and
-/// the total fee of the retained envelope. The envelope takes the account's next sequence,
-/// the chosen fee, and a deadline at the earlier of
-/// [`PROTECTED_CLASSIC_DEADLINE_SECONDS`] after the authorization clock and the last
-/// whole second before the request's `authority_end_ms`, so the transaction
-/// cannot land once its authority has ended. Nothing is signed or stored.
+/// to the rebuilt envelope. A trustline change reads the source's trustline
+/// after the account. A contract payment does so where its payer needs one,
+/// reads no fee statistics, and keeps the transaction data and the total fee
+/// of the retained envelope.
+///
+/// The envelope takes the account's next sequence, the chosen fee, and a
+/// deadline at the earlier of [`PROTECTED_CLASSIC_DEADLINE_SECONDS`] after the
+/// authorization clock and the last whole second before the request's
+/// `authority_end_ms`, so the transaction cannot land once its authority has
+/// ended. Nothing is signed or stored.
 ///
 /// [`PROTECTED_CLASSIC_DEADLINE_SECONDS`]: crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS
 ///
@@ -767,6 +770,7 @@ pub async fn rebuild_canonical<C: crate::CheckedChain>(
     context: &crate::CheckedWriteContext<C>,
     request: &CanonicalRebuildRequest<'_>,
 ) -> Result<CanonicalRebuild, WalletError> {
+    use crate::cross_check::{ClassicInputs, TrustlineObservation};
     let intent = checked_rebuild_intent(context, request.policy, request.intent)?;
     let report = crate::operational::operational_check(request.client, request.deadline).await?;
     let account = crate::operational::read_within_readiness_deadline(
@@ -775,12 +779,23 @@ pub async fn rebuild_canonical<C: crate::CheckedChain>(
     )
     .await?;
     let mut request = request.clone();
-    if let crate::cross_check::ClassicInputs::ContractPay(inputs) = &mut request.witness_inputs {
-        inputs.trustline = crate::operational::read_within_readiness_deadline(
-            request.deadline,
-            crate::payment::contract_trustline(request.client, &inputs.payment),
-        )
-        .await?;
+    match (&mut request.witness_inputs, intent.payload()) {
+        (ClassicInputs::ContractPay(inputs), _) => {
+            inputs.trustline = crate::operational::read_within_readiness_deadline(
+                request.deadline,
+                crate::payment::contract_trustline(request.client, &inputs.payment),
+            )
+            .await?;
+        }
+        (ClassicInputs::Trustline(inputs), IntentPayload::Trustline { code, issuer, .. }) => {
+            let asset = crate::Asset::from_code_and_issuer(code, issuer)?;
+            inputs.trustline = crate::operational::read_within_readiness_deadline(
+                request.deadline,
+                TrustlineObservation::read(request.client, intent.base().source(), &asset),
+            )
+            .await?;
+        }
+        _ => {}
     }
     let provisional = build_canonical_provisional(context, &request, account, report).await?;
     finalize_canonical(context, &request, provisional, request.authority_end_ms).await
@@ -914,13 +929,13 @@ async fn provisional_fee<C: crate::CheckedChain>(
     request: &CanonicalRebuildRequest<'_>,
     intent: &ClassicIntent,
 ) -> Result<u32, WalletError> {
-    use stellar_agent_core::error::DerivedFee;
     let signed = request
         .policy
         .protections()
         .map(|body| body.classic_max_fee_per_op_stroops);
-    let signed_cap = crate::fees::select_signed_classic_fee_cap(context.profile(), signed)?
-        .ok_or(ValidationError::ClassicFeeCapRequired)?;
+    let (signed_cap, signed_bound) =
+        crate::fees::select_signed_classic_fee_cap(context.profile(), signed)?
+            .ok_or(ValidationError::ClassicFeeCapRequired)?;
     let fee = crate::fees::resolve_classic_fee_selection(
         request.client,
         (
@@ -931,20 +946,26 @@ async fn provisional_fee<C: crate::CheckedChain>(
     )
     .await?
     .per_op_stroops;
-    let cap = intent
-        .base()
-        .fee_bound_stroops()
-        .min(request.fee_cap_stroops)
-        .min(signed_cap);
-    if fee > cap {
-        let fee_source =
-            crate::fees::classic_fee_source(request.fee_choice, request.default_fee_source.clone());
-        return Err(WalletError::Validation(ValidationError::FeeAboveCap {
-            per_op: DerivedFee::new(fee, &fee_source),
-            cap,
-            fee_source,
-        }));
-    }
+    // `request.fee_cap_stroops` is the cap the caller passes, bounded by the
+    // profile. Only protected profiles reach this function, and no environment
+    // override changes their cap, so only a direct caller of the library can
+    // pass a tighter one than the cap selected here.
+    let current = if request.fee_cap_stroops < signed_cap {
+        (request.fee_cap_stroops, FeeBound::Profile)
+    } else {
+        (signed_cap, signed_bound)
+    };
+    // A new request gets a bound within the current cap, so the approved one
+    // decides only when it lies strictly below that cap.
+    let approved = intent.base().fee_bound_stroops();
+    let cap = if approved < current.0 {
+        (approved, FeeBound::ApprovedRequest)
+    } else {
+        current
+    };
+    let fee_source =
+        crate::fees::classic_fee_source(request.fee_choice, request.default_fee_source.clone());
+    crate::fees::check_fee_within(fee.into(), cap, fee_source)?;
     Ok(fee)
 }
 
@@ -2300,7 +2321,9 @@ impl OperationAudit for ConsentOnlyAudit {
 /// # Errors
 ///
 /// `approval.revoked` when the store refuses because the record is revoked,
-/// at any time after the revocation; otherwise the refusals of
+/// at any time after the revocation. `approval.presence_policy_busy` when
+/// another process holds the window lock: nothing is written, and a repeated
+/// commit can succeed. Otherwise the refusals of
 /// [`ApprovalRecorder::record_consent`] and
 /// `ApprovalRecorder::record_consent_with_delivery`, rendered through
 /// [`operation_refusal`].
@@ -2334,6 +2357,8 @@ pub fn commit_consent(
             WalletError::Approval(ApprovalFailure::Revoked {
                 detail: "this approval has been revoked".to_owned(),
             })
+        } else if matches!(error, WindowStoreError::WriterLocked) {
+            WalletError::Approval(ApprovalFailure::PresencePolicyBusy)
         } else {
             operation_refusal(error)
         }
@@ -2838,6 +2863,15 @@ pub(crate) mod tests {
             }
         }
 
+        /// Another process's shared hold on the window lock.
+        fn window_reader(&self) -> stellar_agent_core::policy::state_lock::WindowStoreReadLock {
+            stellar_agent_core::policy::state_lock::WindowStoreReadLock::acquire_for_with_retry(
+                self.store.path(),
+                &self.fixture.profile().policy_window_state_key_id,
+            )
+            .unwrap()
+        }
+
         fn completion(&self, admitted: bool) -> Result<ConsentCompletion, WalletError> {
             let admission = admitted.then(|| self.fixture.authority().admit().unwrap());
             let pending = PendingApprovalStore::open(self.fixture.store_path()).unwrap();
@@ -2894,6 +2928,24 @@ pub(crate) mod tests {
             );
             assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
         }
+    }
+
+    /// A reader of the window lock lets the admission pass and stops the
+    /// commit, which writes nothing and succeeds after the release.
+    #[test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    fn a_consent_commit_beside_a_held_window_lock_is_busy() {
+        let fx = PublicationFixture::new(true, false);
+        let held = fx.window_reader();
+        let completion = fx.completion(true).unwrap();
+        let before = std::fs::read(fx.store.path()).unwrap();
+        let busy = commit_consent(&fx.store, fx.fixture.profile(), &completion).unwrap_err();
+        assert_eq!(busy.code(), "approval.presence_policy_busy");
+        assert_eq!(std::fs::read(fx.store.path()).unwrap(), before);
+        drop(held);
+        let committed = commit_consent(&fx.store, fx.fixture.profile(), &completion).unwrap();
+        assert!(committed.record.consent.is_some());
     }
 
     #[test]
@@ -3042,7 +3094,9 @@ pub(crate) mod tests {
                         &mut ordinary,
                         &plain,
                         &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
-                        &fx.fixture.binding(),
+                        &stellar_agent_core::approval::fixtures::standard_binding(
+                            fx.fixture.name(),
+                        ),
                         surface,
                         stellar_agent_core::approval::attest::ConsentAudit::Writer(
                             &mut fx.writer.lock().unwrap(),
@@ -3446,12 +3500,16 @@ pub(crate) mod tests {
             ApprovalRecorder::new(&fx.store, fx.fixture.profile(), &mut Rows, "revoke")
                 .revoke(completion.id)
                 .unwrap();
-            assert_eq!(
-                commit_consent(&fx.store, fx.fixture.profile(), &completion)
-                    .unwrap_err()
-                    .code(),
-                "approval.revoked"
-            );
+            // The revocation is named with the window lock free and held.
+            for held in [None, Some(fx.window_reader())] {
+                assert_eq!(
+                    commit_consent(&fx.store, fx.fixture.profile(), &completion)
+                        .unwrap_err()
+                        .code(),
+                    "approval.revoked",
+                    "{held:?}"
+                );
+            }
             crate::policy_state::approvals::release_ended_consent_evidence(
                 &fx.store,
                 fx.fixture.profile(),
@@ -5927,14 +5985,15 @@ pub(crate) mod tests {
                         let WalletError::Validation(ValidationError::FeeAboveCap {
                             per_op,
                             cap,
+                            bound,
                             fee_source,
                         }) = error
                         else {
                             panic!("expected a fee-cap refusal")
                         };
                         assert_eq!(fee_source, expected_source);
-                        assert_eq!(per_op.stroops(), derived);
-                        assert_eq!(cap, 500);
+                        assert_eq!(per_op.stroops(), derived.map(u64::from));
+                        assert_eq!((cap, bound), (500, FeeBound::SignedPolicy));
                         assert!(methods(&oracle).await.is_empty());
                     }
                 }
@@ -5942,6 +6001,140 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(cases_run, 8);
+    }
+
+    /// The bound of the approved request decides only when it lies strictly
+    /// below the current cap. Otherwise the profile, the signed policy, or both
+    /// decide, and the text names the one that did. A direct caller of the library
+    /// can pass a tighter cap than the stored profile holds.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_rebuilt_fee_names_the_bound_that_refused_it() {
+        use crate::cross_check::{
+            AccountObservation, DestinationObservation, MemoObservation, PayWitnessInputs,
+        };
+        use stellar_agent_core::error::FeeSource;
+
+        /// The cap of the policy that the fixture signs.
+        const SIGNED_CAP: u32 = 500;
+        let fixture = checked_rebuild_fixture("fee-bounds", SOURCE);
+        let policy = fixture.current_policy();
+        let client = crate::StellarRpcClient::new("http://127.0.0.1:1").unwrap();
+        let thresholds =
+            stellar_agent_core::cross_check::ThresholdSet::from_profile(fixture.profile());
+        let path = fixture
+            .home()
+            .join("profiles")
+            .join(format!("{}.toml", fixture.name()));
+        let document = std::fs::read_to_string(&path).unwrap();
+        for (stored, tighter, approved, cap, name) in [
+            (Some(400), None, 400, 400, "the profile cap of 400 stroops"),
+            (None, Some(400), 400, 400, "the profile cap of 400 stroops"),
+            (
+                None,
+                None,
+                SIGNED_CAP,
+                500,
+                "the signed policy's cap of 500 stroops",
+            ),
+            (
+                Some(900),
+                None,
+                500,
+                500,
+                "the signed policy's cap of 500 stroops",
+            ),
+            (
+                Some(SIGNED_CAP),
+                None,
+                900,
+                500,
+                "the cap of 500 stroops in the profile and in the signed policy",
+            ),
+            (
+                Some(400),
+                None,
+                399,
+                399,
+                "the 399 stroops of the approved request",
+            ),
+        ] {
+            let line = stored.map(|cap| format!("classic_max_fee_per_op_stroops = {cap}\n"));
+            std::fs::write(&path, line.unwrap_or_default() + &document).unwrap();
+            let passed = tighter.or(stored);
+            let context = crate::NetworkContext::testnet_write(
+                fixture.profile(),
+                &stellar_agent_core::profile::name::ResolvedProfileName::from_flag(fixture.name()),
+                &fixture.home().join("profiles"),
+                crate::CheckedEndpointFlags::default(),
+            )
+            .unwrap();
+            let intent = ClassicIntent::new(
+                stellar_agent_core::approval::IntentBase::new(
+                    "stellar:testnet".into(),
+                    SOURCE.into(),
+                    policy.digest(),
+                    approved,
+                    MemoFact::None,
+                )
+                .unwrap(),
+                IntentPayload::Pay {
+                    destination: DESTINATION.into(),
+                    asset: IntentAsset::Native,
+                    amount_stroops: 10,
+                },
+            )
+            .unwrap();
+            let slot = IntentSlot::Canonical {
+                intent_digest: *intent.digest().as_bytes(),
+                intent: serde_json::to_value(&intent).unwrap(),
+            };
+            let request = |fee| CanonicalRebuildRequest {
+                policy: &policy,
+                client: &client,
+                deadline: crate::operational::readiness_deadline(),
+                intent: &slot,
+                fee_choice: ClassicFeeChoice::ProfileDefault,
+                default_fee_per_op_stroops: fee,
+                default_fee_source: FeeSource::Envelope,
+                fee_cap_stroops: passed.map_or(SIGNED_CAP, |cap| cap.min(SIGNED_CAP)),
+                witness_inputs: PayWitnessInputs {
+                    source: AccountObservation {
+                        account_id: SOURCE.into(),
+                        sequence: 1,
+                        native_balance: 0,
+                        subentry_count: 0,
+                        net_sponsoring: 0,
+                        selling_liabilities: 0,
+                        flags: None,
+                    },
+                    destination: DestinationObservation::from_view(DESTINATION, None),
+                    memo: MemoObservation::Read(false),
+                    trustline: None,
+                }
+                .into(),
+                thresholds: &thresholds,
+                tool: "stellar_pay",
+                authority_end_ms: u64::MAX,
+                retained_envelope: None,
+            };
+            assert_eq!(
+                provisional_fee(&context, &request(cap), &intent)
+                    .await
+                    .unwrap(),
+                cap
+            );
+            let error = provisional_fee(&context, &request(cap + 1), &intent)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "fees.percentile_exceeds_cap");
+            let text = error.to_string();
+            assert!(
+                text.contains(&format!("{} stroops exceeds {name};", cap + 1)),
+                "stored {stored:?}, tighter {tighter:?}, approved {approved}: {text}"
+            );
+        }
     }
 
     #[test]

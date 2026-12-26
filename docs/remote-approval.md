@@ -188,6 +188,7 @@ The profile allowlist and enrolled public keys grant no protected trust.
 The canonical profile operator store supplies counters only; a custom store path refuses signed startup.
 Missing counter rows are created with policy metadata.
 Each verified login or decision updates the counter once under the store lock.
+A counter that stays zero changes nothing in the store.
 Login waits up to two seconds for the credential store lock.
 If the store stays busy, the listener returns HTTP 503 with this body:
 

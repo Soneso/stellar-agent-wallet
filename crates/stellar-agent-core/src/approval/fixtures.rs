@@ -24,6 +24,25 @@ use stellar_xdr::{
 
 use super::store::PendingApproval;
 
+/// A fresh approval nonce, which a toolset grant of a test takes as its ID.
+#[must_use]
+pub fn approval_nonce() -> String {
+    super::store::generate_approval_nonce()
+}
+
+/// The binding of `profile_name` on testnet with standard protections, which
+/// admits standard consent.
+#[must_use]
+pub fn standard_binding(profile_name: &str) -> super::AttestationBinding<'_> {
+    super::AttestationBinding::for_requirements(
+        profile_name,
+        crate::profile::ProtectionRequirements::effective(
+            crate::profile::caip2::Caip2::Testnet,
+            None,
+        ),
+    )
+}
+
 /// Rewrites the inbox row of `nonce` in the approval store at `path`.
 ///
 /// # Panics

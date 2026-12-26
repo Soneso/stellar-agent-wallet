@@ -3852,6 +3852,41 @@ async fn a_loopback_retry_recovers_consent_before_the_consumed_refusal() {
     assert_eq!(h.consent.calls().len(), 3);
 }
 
+/// A retried assertion beside a held approval store answers the busy body, and
+/// a repeat after the release completes the consent. A store that cannot be
+/// read keeps the consumed refusal.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_retry_beside_a_held_store_is_busy_and_recovers_after_the_release() {
+    use crate::decision::ConsentRowSource::{Recovered, Written};
+    let h = Harness::named("retry-store-busy");
+    let nonce = h.entry.approval_nonce.clone();
+    let assertion = h.signed(&h.challenge().await, 5);
+    let (status, body) = h.post("assertion", assertion.clone(), "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let held = PendingApprovalStore::open(h.fixture.store_path()).unwrap();
+    let (status, body) = h.post("assertion", assertion.clone(), "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body, busy_body());
+    assert_eq!(h.consent.calls(), [(nonce.clone(), Written)]);
+    drop(held);
+
+    let stored = std::fs::read(h.fixture.store_path()).unwrap();
+    std::fs::write(h.fixture.store_path(), "not a store").unwrap();
+    let (_, body) = h.post("assertion", assertion.clone(), "").await;
+    assert_eq!(body["error"], "approval.presence_consumed", "{body}");
+    assert_eq!(h.consent.calls(), [(nonce.clone(), Written)]);
+    std::fs::write(h.fixture.store_path(), stored).unwrap();
+
+    let (_, body) = h.post("assertion", assertion, "").await;
+    assert_eq!(body["error"], "approval.presence_consumed", "{body}");
+    assert_eq!(
+        h.consent.calls(),
+        [(nonce.clone(), Written), (nonce, Recovered)]
+    );
+}
+
 /// The signed-origin listener recovers a retried assertion as the loopback
 /// inbox does: completion before the consumed refusal, no row.
 #[tokio::test]

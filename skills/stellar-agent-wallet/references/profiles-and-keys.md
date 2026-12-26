@@ -374,6 +374,13 @@ A protected profile without an oracle refuses before that rule, with
 `profile.protected_oracle_required`.
 The resolver independently checks the bound action and its witnesses.
 
+On a protected profile, `minimum_reserve` and `balance_floor` use the witness too.
+The primary reads the source account again after the comparison.
+The limits then use the lower balance and the higher reserve of both reads.
+A trustline counts as existing only when both reads show it.
+Below the witness threshold, a balance limit rests on the primary endpoint alone.
+The same holds for the x402 payment tools, whose witness does not cover the payer's account.
+
 The classic witness covers CLI `pay`, `claim`, sponsored `accounts create`,
 `trustline`, and every sending `pool init` path. It also covers MCP
 `stellar_pay_commit`, `stellar_create_account_commit`, `stellar_trustline_commit`,
@@ -845,7 +852,9 @@ that is not read-only. The CLI verbs that only record or reconcile local state
 `tx status`) stay usable for the operator. A file that exists but cannot be
 read, parsed, or validated refuses the same actions with
 `profile.halt_unreadable`, and so does `stellar-agent profile resume <name>`:
-repair the file or remove the marker path by hand.
+repair the file or remove a directory by hand. `stellar-agent profile halt <name>`
+replaces a link, a special file, or a damaged file, and `profile resume` then
+lifts the halt.
 
 Every CLI command that signs or submits, except the staged pay and claim modes, checks the loaded protections after disk halt.
 Removing or downgrading the profile file cannot weaken the loaded protections.

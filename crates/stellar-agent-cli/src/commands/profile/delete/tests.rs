@@ -555,6 +555,27 @@ async fn unknown_documents_and_missing_or_unsafe_names_refuse_without_mutations(
     }
 }
 
+/// The answer of a profile with few files lists what the preview announced,
+/// and none of the other locations the inventory covers.
+#[tokio::test]
+#[serial_test::serial]
+async fn removed_lists_only_what_was_there() {
+    let fixture = Fixture::new("few", Caip2::Testnet, false);
+    let halt = fixture.home.path().join("profiles").join("few.halt");
+    std::fs::write(&halt, b"owned fixture").unwrap();
+    let _tty = test_tty(true, true);
+    let (envelope, preview) = accept_with_preview("few", false).await;
+    let mut removed = envelope.data.unwrap().removed;
+    let mut announced: Vec<_> = preview
+        .lines()
+        .filter_map(|line| line.strip_prefix("Delete: "))
+        .collect();
+    removed.sort();
+    announced.sort_unstable();
+    assert_eq!(removed, announced, "{preview}");
+    assert!(removed.contains(&halt.display().to_string()), "{removed:?}");
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn every_owned_resource_is_removed_including_staged_and_prior_generations() {
@@ -812,6 +833,12 @@ async fn interrupted_stages_resume_and_pending_record_blocks_load_save_and_synth
             let data = envelope.data.unwrap();
             assert_eq!(data.removed.contains(&signer), !entries_deleted, "{stage}");
             assert_eq!(data.not_found.contains(&signer), entries_deleted, "{stage}");
+            let document = dir.join(format!("{name}.toml"));
+            assert_eq!(
+                data.removed.contains(&document.display().to_string()),
+                stage == "record",
+                "{stage}: only the run that removed the document lists it"
+            );
             assert!(!dir.join(format!("{name}.delete.json")).exists());
             for entry in fixture.inventory(name).entries {
                 assert!(

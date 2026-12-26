@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { LOST_REPLIES, NO_ANSWER, bareReply, browser, jsonReply, lostAnswer } from './browser_harness.mjs';
 
 // The page loads /static/app-shared.js before /static/revoke.js.
 const source = fs.readFileSync(new URL('./app_shared.js', import.meta.url), 'utf8') + '\n'
@@ -65,3 +66,32 @@ test('revocation_action_posts_only_the_selected_record', async () => {
     }
   }
 });
+
+for (const [step, name, reply, text, disabled] of [
+  ...LOST_REPLIES.map(([name, reply]) => ['revoke', name, reply, NO_ANSWER, true]),
+  ['revoke', 'is HTTP 503 without JSON', () => bareReply(503), 'The revocation request is refused: HTTP 503', false],
+  ['challenge', 'never comes', lostAnswer, 'Failed to fetch', false],
+  ['passkey prompt', 'never comes', null, 'the prompt was dismissed', false],
+]) {
+  test(`a revocation whose ${step} answer ${name} shows "${text}"`, async () => {
+    const raw = Uint8Array.of(1).buffer;
+    const page = browser({
+      islands: { 'revoke-data': { nonce: 'nonce', csrf: 'csrf', signed_origin: true, consent_view_digest: 'digest' } },
+      elements: ['revoke-btn', 'revoke-result'],
+      reply: url => (url.endsWith(`/${step}`) ? reply() : jsonReply(200, {
+        challenge: 'AQ', rp_id: 'approve.example.invalid', allow_credentials: ['AQ'], timeout_ms: 1000, request_id: 'request'
+      })),
+      credential: () => {
+        if (step === 'passkey prompt') { throw new Error('the prompt was dismissed'); }
+        return { rawId: raw, response: { authenticatorData: raw, clientDataJSON: raw, signature: raw } };
+      }
+    });
+    page.run('./app_shared.js');
+    page.run('./revoke.js');
+    const button = page.byId['revoke-btn'];
+    await button.listeners.click[0]({ isTrusted: true });
+    assert.equal(page.byId['revoke-result'].textContent, text);
+    assert.equal(button.disabled, disabled);
+    assert.equal(page.fetches.some(({ url }) => url.endsWith('/revoke')), step === 'revoke');
+  });
+}

@@ -4017,8 +4017,8 @@ case_remote_key_signal_restores_terminal() {
 WRITER_LOCKED_ENVELOPE='{
   "ok": false,
   "error": {
-    "code": "internal.unexpected_state",
-    "message": "audit.writer_locked: the audit log'"'"'s writer lock is held by another process; stop the running stellar-agent-mcp server and retry"
+    "code": "audit.chain_key_unavailable",
+    "message": "profile '"'"'mainnet'"'"' cannot be audited: audit.writer_locked: an active audit writer holds this profile'"'"'s lock (for example, a running stellar-agent-mcp server); stop the process using this profile, retry the command, then restart the server if needed; the command refuses to proceed unaudited. See docs/maintainers/audit-log-recovery.md"
   },
   "request_id": "req-writer"
 }'
@@ -4970,7 +4970,7 @@ case_validation_scripts_record_every_item() {
       grep -qx 'token: audit.writer_locked' "$file" || fail "no writer lock token: $(cat "$file")"
       grep -qx 'contender exit: 1' "$file" || fail "no contender exit: $(cat "$file")"
       grep -qx 'holder pid: 999' "$file" || fail "no holder pid: $(cat "$file")"
-      if grep -qF 'held by another process' "$file"; then
+      if grep -qF 'cannot be audited' "$file"; then
         fail "the writer lock entry copies the message text"
       fi
       # The commit result keeps its hash and ledger, marked operator-entered.

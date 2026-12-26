@@ -1252,7 +1252,7 @@ mod tests {
     const ATTESTATION_KEY: [u8; 32] = [0x42; 32];
 
     fn binding() -> AttestationBinding<'static> {
-        AttestationBinding::new("mpp-profile", "stellar:testnet")
+        stellar_agent_core::approval::fixtures::standard_binding("mpp-profile")
     }
 
     /// Opens the store at `path`, which is `<folder>/<name>.toml`, as both

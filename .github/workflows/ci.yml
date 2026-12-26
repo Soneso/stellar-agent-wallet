@@ -527,7 +527,7 @@ jobs:
       - name: Test the inbox renderers
         run: node --test crates/stellar-agent-approval-ui/src/web/app_shared.test.mjs crates/stellar-agent-webauthn-bridge/src/web/glue.test.mjs crates/stellar-agent-approval-remote/src/web/signed-login.test.mjs
       - name: Test the mainnet approval pages
-        run: node --test crates/stellar-agent-approval-ui/src/web/presence.test.mjs
+        run: node --test crates/stellar-agent-approval-ui/src/web/presence.test.mjs crates/stellar-agent-approval-ui/src/web/revoke.test.mjs
 
   mpp-interop:
     name: mpp released-sdk interop
@@ -972,7 +972,7 @@ jobs:
         run: |
           set -euo pipefail
           timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --bin stellar-agent -- commands::profile::delete:: 2>&1 | tee windows-profile-delete-off.log
-          grep -q 'test result: ok. 38 passed' windows-profile-delete-off.log
+          grep -q 'test result: ok. 39 passed' windows-profile-delete-off.log
       - name: Portable CLI integration regressions, feature off
         shell: bash
         run: |

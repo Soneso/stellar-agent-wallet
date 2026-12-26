@@ -468,26 +468,33 @@ async fn resolve_web_auth(home_domain: &str) -> Result<ResolvedWebAuth, Identity
 
     let body = fetch_stellar_toml(home_domain).await.map_err(|e| {
         warn!(authority = %auth, "x402-identity: stellar.toml fetch failed");
-        match e {
-            // FetchFailed = network / HTTP error → reachability failure.
-            CounterpartyError::FetchFailed { .. } => IdentityError::HomeDomainUnresolvable {
-                authority: auth.clone(),
-            },
-            // Forward-compatibility fallback: `CounterpartyError` is
-            // `#[non_exhaustive]`. `validate_home_domain` already ran above,
-            // so `fetch_stellar_toml` only produces `FetchFailed` here; any
-            // other variant maps to a fetch failure with a fixed reason, so no
-            // text of an unknown variant is relayed.
-            _ => IdentityError::TomlFetchFailed {
-                authority: auth.clone(),
-                reason: "unexpected stellar.toml failure".to_owned(),
-            },
-        }
+        fetch_refusal(&auth, &e)
     })?;
 
     let resolved = parse_web_auth_toml(home_domain, &body, &auth)?;
     validate_web_auth_endpoint_host(&resolved.web_auth_endpoint, home_domain)?;
     Ok(resolved)
+}
+
+/// The refusal for the stellar.toml at `authority` whose fetch failed with
+/// `error`.
+fn fetch_refusal(authority: &str, error: &CounterpartyError) -> IdentityError {
+    match error {
+        // FetchFailed = network / HTTP error → reachability failure.
+        CounterpartyError::FetchFailed { .. } => IdentityError::HomeDomainUnresolvable {
+            authority: authority.to_owned(),
+            reason: error.quoted_cause(),
+        },
+        // Forward-compatibility fallback: `CounterpartyError` is
+        // `#[non_exhaustive]`. `resolve_web_auth` validates the domain first,
+        // so `fetch_stellar_toml` only produces `FetchFailed` here; any
+        // other variant maps to a fetch failure with a fixed reason, so no
+        // text of an unknown variant is relayed.
+        _ => IdentityError::TomlFetchFailed {
+            authority: authority.to_owned(),
+            reason: "unexpected stellar.toml failure".to_owned(),
+        },
+    }
 }
 
 /// Test-seam variant of [`resolve_web_auth`]: fetches stellar.toml from
@@ -513,6 +520,7 @@ async fn resolve_web_auth_at(
         warn!(authority = %auth, "x402-identity[test]: stellar.toml fetch failed");
         IdentityError::HomeDomainUnresolvable {
             authority: auth.clone(),
+            reason: "the request failed".to_owned(),
         }
     })?;
 
@@ -520,6 +528,7 @@ async fn resolve_web_auth_at(
         warn!(authority = %auth, status = %resp.status(), "x402-identity[test]: non-200 stellar.toml");
         return Err(IdentityError::HomeDomainUnresolvable {
             authority: auth.clone(),
+            reason: format!("HTTP {}", resp.status().as_u16()),
         });
     }
 
@@ -560,7 +569,7 @@ fn parse_web_auth_toml(
         warn!(authority = %toml_authority, "x402-identity: stellar.toml parse failed");
         IdentityError::TomlFetchFailed {
             authority: toml_authority.to_owned(),
-            reason: quote_server_text(&e.to_string()),
+            reason: e.quoted_cause(),
         }
     })?;
 
@@ -1029,6 +1038,37 @@ mod tests {
             "the web-auth answer does not parse as a SEP-10 challenge or token \
              (authority: auth.example.com:8443)"
         );
+    }
+
+    /// A failed fetch and a file that does not parse each name their cause next
+    /// to the authority.
+    #[test]
+    fn a_failed_toml_fetch_or_parse_names_its_cause() {
+        for detail in ["fetch timed out", "unexpected HTTP status 404"] {
+            let error = CounterpartyError::FetchFailed {
+                detail: detail.to_owned(),
+                transient: false,
+            };
+            assert_eq!(
+                fetch_refusal("example.com", &error).to_string(),
+                format!(
+                    "x402-identity: home domain unreachable: stellar.toml fetch failed \
+                     (authority: example.com): \"{detail}\""
+                )
+            );
+        }
+        for field in ["SIGNING_KEY", "WEB_AUTH_ENDPOINT"] {
+            let error = parse_web_auth_toml("example.com", &format!("{field} = 1"), "example.com")
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "x402-identity: stellar.toml parse failed (authority: example.com): \
+                     \"{field}: must be a string\""
+                )
+            );
+        }
     }
 
     #[test]

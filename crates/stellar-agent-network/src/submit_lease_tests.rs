@@ -181,6 +181,7 @@ impl Toolset {
     fn grant(&self, scope: &Scope, granted_at: u64) {
         record_first_invoke_grant(
             &scope.profile,
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             TOOLSET,
             INSTALL_ID,
             "1.0.0",
@@ -330,6 +331,7 @@ pub(crate) fn peer() -> bool {
     let chain = var(PEER_CHAIN);
     let insert = match record_first_invoke_grant(
         &profile,
+        &stellar_agent_core::approval::fixtures::approval_nonce(),
         TOOLSET,
         INSTALL_ID,
         "1.0.0",

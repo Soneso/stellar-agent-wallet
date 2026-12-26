@@ -54,6 +54,7 @@ async fn toolset_harness(name: &str, rules: &str) -> Harness {
     h.install_payment_toolset();
     let now = now_unix_ms().unwrap();
     let grant = build_attested_grant(
+        stellar_agent_core::approval::fixtures::approval_nonce(),
         TOOLSET.to_owned(),
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
         "1.0.0".to_owned(),

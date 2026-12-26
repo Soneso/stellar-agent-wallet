@@ -164,7 +164,9 @@ mod tests {
         PendingApprovalStore, Surface, approval_view_digest, attest::attest_and_persist_with_row,
         attest_and_persist, protected_fixtures::ATTESTATION_KEY,
     };
-    use stellar_agent_core::policy::state_lock::{lock_requests, window_lock_path};
+    use stellar_agent_core::policy::state_lock::{
+        WindowStoreReadLock, lock_requests, window_lock_path,
+    };
     use stellar_agent_network::checked::CheckedPrecondition;
     use stellar_agent_network::policy_state::approvals::{
         ConsentDeliveryV1, ConsentEvidenceEnforcementGuard, UnreadableSiblingProfile,
@@ -1301,6 +1303,63 @@ mod tests {
                 .contains(APPROVED_MESSAGE)
         );
         assert_eq!(window(&f), bytes);
+        assert_eq!(attested_rows(&f), 1);
+        listener.shutdown().await;
+    }
+
+    /// While another process shares the window lock, the stored page of an
+    /// attested entry and a fresh assertion answer the busy status, because
+    /// neither can commit the durable consent. The same requests commit it
+    /// after the release; the repeated assertion finds its challenge used.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_held_window_lock_answers_busy_until_the_consent_commits() {
+        let hold = |f: &Fixture| {
+            WindowStoreReadLock::acquire_for_with_retry(
+                f.store.path(),
+                &f.core.profile().policy_window_state_key_id,
+            )
+            .unwrap()
+        };
+        {
+            let f = Fixture::new();
+            attested_without_consent(&f);
+            let (listener, browser) = Browser::start(&f, false).await;
+            let held = hold(&f);
+            let response = browser
+                .request("GET", &format!("/approval/{}", f.entry.approval_nonce))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 503);
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"], "store_busy", "{body}");
+            assert!(f.view().record.consent.is_none());
+            drop(held);
+            assert!(
+                browser
+                    .page(&f.entry.approval_nonce)
+                    .await
+                    .contains(APPROVED_MESSAGE)
+            );
+            assert!(f.view().record.consent.is_some());
+            listener.shutdown().await;
+        }
+        let f = Fixture::new();
+        let nonce = &f.entry.approval_nonce;
+        let (listener, browser) = Browser::start(&f, false).await;
+        let (options, csrf) = challenge(&browser, nonce).await;
+        let held = hold(&f);
+        let (status, body, assertion) = assert_once(&browser, nonce, &options, &csrf).await;
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["error"], "store_busy", "{body}");
+        assert!(f.view().record.consent.is_none());
+        drop(held);
+        let (status, body) = answer(&browser, nonce, &csrf, &assertion).await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], "approval.presence_consumed", "{body}");
+        assert!(f.view().record.consent.is_some());
         assert_eq!(attested_rows(&f), 1);
         listener.shutdown().await;
     }

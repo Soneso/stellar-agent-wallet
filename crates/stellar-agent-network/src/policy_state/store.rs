@@ -2038,6 +2038,19 @@ impl PersistedWindowStore {
         }
     }
 
+    /// Whether window state is recorded for `profile`: `false` when neither
+    /// the file nor its generation counter exists.
+    ///
+    /// Takes no lock and writes nothing, so an earlier build's file stays as
+    /// it is.
+    ///
+    /// # Errors
+    /// Refuses a file that is altered, unreadable or without its key, and a
+    /// generation counter without its file.
+    pub fn has_history(&self, profile: &Profile) -> Result<bool, WindowStoreError> {
+        Ok(self.read_for_inspection(profile)?.is_some())
+    }
+
     /// Requires the supplied scope, profile and authenticated state to agree.
     ///
     /// # Errors

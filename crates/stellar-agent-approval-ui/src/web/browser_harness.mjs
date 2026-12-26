@@ -1,8 +1,8 @@
 // The minimal browser the page-script tests run in: a fresh VM context
 // with a fake DOM, a recorded sessionStorage, a recorded fetch, and a manual
 // clock, so a test observes exactly what a script stores, requests, and
-// navigates to. Shared by app_shared.test.mjs, presence.test.mjs and
-// the WebAuthn bridge's glue.test.mjs.
+// navigates to. Shared by app_shared.test.mjs, presence.test.mjs,
+// revoke.test.mjs and the WebAuthn bridge's glue.test.mjs.
 
 import { readFileSync } from "node:fs";
 import { webcrypto } from "node:crypto";
@@ -15,6 +15,31 @@ export function b64url(bytes) {
 export function jsonReply(status, body) {
   return Promise.resolve({ ok: status >= 200 && status < 300, status, json: () => Promise.resolve(body) });
 }
+
+// A complete body that is not JSON, as the bare 404 of an ended session is.
+export function bareReply(status) {
+  return Promise.resolve({
+    ok: status >= 200 && status < 300, status,
+    json: () => Promise.reject(new SyntaxError("Unexpected token N in JSON at position 0")),
+  });
+}
+
+// A connection that breaks before the response, and one that breaks inside
+// its body.
+export const lostAnswer = () => Promise.reject(new TypeError("Failed to fetch"));
+export function brokenReply(status) {
+  return Promise.resolve({ ok: status >= 200 && status < 300, status, json: lostAnswer });
+}
+
+// Every reply that leaves the outcome of a sent decision unknown, and the text
+// each page shows for it.
+export const NO_ANSWER = "No answer from the wallet, so the decision may be recorded. Reload this page to check.";
+export const LOST_REPLIES = [
+  ["never comes", lostAnswer],
+  ["breaks off with HTTP 200", () => brokenReply(200)],
+  ["breaks off with HTTP 503", () => brokenReply(503)],
+  ["is HTTP 200 without JSON", () => bareReply(200)],
+];
 
 export function source(relative) {
   return readFileSync(new URL(relative, import.meta.url), "utf8");

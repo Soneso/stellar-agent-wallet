@@ -11,7 +11,8 @@ use stellar_agent_core::WalletError;
 use stellar_agent_core::policy::v1::asset_equivalence::total_budget_identity;
 use stellar_agent_core::policy::v1::criteria::balance_floor::BalanceFloorCriterion;
 use stellar_agent_core::policy::v1::{
-    AccountReservesView, FloorInput, ObservedAccount, PolicyEngineV1, PolicyRule,
+    AccountObservation, AccountReservesView, FloorInput, ObservedAccount, PolicyEngineV1,
+    PolicyRule,
 };
 use stellar_agent_core::policy::{DenyReason, ToolDescriptor, ToolValueKind};
 use stellar_agent_core::profile::schema::Profile;
@@ -23,6 +24,7 @@ use super::store::ChainScope;
 use super::{ledger, operations};
 use crate::account::AccountView;
 use crate::checked::restriction::RestrictionBinding;
+use crate::cross_check::WitnessedSource;
 use crate::{CheckedChain, CheckedWriteContext};
 
 fn unread() -> WindowStoreError {
@@ -213,6 +215,8 @@ impl CheckedFloor {
     /// Binds the first matching verified rule's strongest floor to this mint.
     /// The observed account must be the enrolled operating signer, and cover
     /// the readiness ledger and close-time floor of the same endpoint read.
+    /// A `confirmed` source bounds the bound balance and the ledger that
+    /// releases open debits, whatever account the caller evaluated.
     /// `request.native_reservation` must come from authenticated action facts.
     /// An unrestricted rule without a floor returns `None`. A restricted payment
     /// requires the resolver's composed entry, which checks both evaluated rules.
@@ -234,6 +238,7 @@ impl CheckedFloor {
         evaluation: &stellar_agent_core::policy::Evaluation,
         signer: &crate::keyring::EnrolledSigner,
         observed: &stellar_agent_core::policy::v1::ObservedAccount<crate::account::AccountView>,
+        confirmed: Option<&WitnessedSource>,
         readiness: &crate::operational::OperationalReport,
         request: &ledger::MintRequest,
     ) -> Result<Option<Self>, WindowStoreError> {
@@ -244,6 +249,7 @@ impl CheckedFloor {
             None,
             signer,
             observed,
+            confirmed,
             readiness,
             request,
         )
@@ -262,6 +268,7 @@ impl CheckedFloor {
         restriction: &RestrictionBinding,
         signer: &crate::keyring::EnrolledSigner,
         observed: &ObservedAccount<AccountView>,
+        confirmed: Option<&WitnessedSource>,
         readiness: &crate::operational::OperationalReport,
         request: &ledger::MintRequest,
     ) -> Result<Option<Self>, WindowStoreError> {
@@ -272,6 +279,7 @@ impl CheckedFloor {
             Some(restriction),
             signer,
             observed,
+            confirmed,
             readiness,
             request,
         )
@@ -288,6 +296,7 @@ impl CheckedFloor {
         restriction: Option<&RestrictionBinding>,
         signer: &crate::keyring::EnrolledSigner,
         observed: &ObservedAccount<AccountView>,
+        confirmed: Option<&WitnessedSource>,
         readiness: &crate::operational::OperationalReport,
         request: &ledger::MintRequest,
     ) -> Result<Option<Self>, WindowStoreError> {
@@ -366,14 +375,18 @@ impl CheckedFloor {
         if amounts.debit_stroops < 0 || amounts.fee_stroops < 0 {
             return Err(WindowStoreError::AccountingInvalid);
         }
+        let account = match confirmed {
+            Some(confirmed) => Cow::Owned(
+                confirmed
+                    .careful_account(observed.view())
+                    .map_err(|_| unread())?,
+            ),
+            None => Cow::Borrowed(observed.view()),
+        };
         Ok(Some(Self {
             minimum,
-            balance: observed.balance_stroops().map_err(|_| unread())?,
-            observation: operations::WindowObservation {
-                ledger: observation.ledger_sequence,
-                close_time_floor_ms: observation.close_time_floor_ms,
-                observed_at_ms: observation.observed_at_ms,
-            },
+            balance: account.balance_stroops().map_err(|_| unread())?,
+            observation: release_observation(observation, confirmed),
             chain: request.chain,
             consumer: request.consumer,
             profile: context.profile_name().to_owned(),
@@ -442,6 +455,24 @@ impl CheckedFloor {
             });
         }
         Ok(())
+    }
+}
+
+/// The observation at which a floor read releases the wallet's open debits.
+///
+/// Its ledger is the lower of the primary's and the `confirmed` source's. The
+/// primary alone could name a later ledger, and so release a debit that the
+/// balance does not show yet.
+fn release_observation(
+    seen: AccountObservation,
+    confirmed: Option<&WitnessedSource>,
+) -> operations::WindowObservation {
+    operations::WindowObservation {
+        ledger: confirmed.map_or(seen.ledger_sequence, |source| {
+            source.ledger().min(seen.ledger_sequence)
+        }),
+        close_time_floor_ms: seen.close_time_floor_ms,
+        observed_at_ms: seen.observed_at_ms,
     }
 }
 
@@ -650,6 +681,7 @@ pub async fn read_floor_source(
         tools: &[tool],
         deadline: crate::operational::readiness_deadline(),
         write_admitted: request.write_admitted,
+        confirmed: None,
     })
     .await
     .map_err(WalletError::from)
@@ -675,6 +707,9 @@ pub struct ClassicFloorRequest<'a> {
     pub deadline: tokio::time::Instant,
     /// Whether the caller may write, as [`FloorSource::read`] states.
     pub write_admitted: bool,
+    /// The source that the operation's witness confirmed. `None` for a read
+    /// before the witness, and for an operation without one.
+    pub confirmed: Option<&'a WitnessedSource>,
 }
 
 /// Reads one observed source and its retained native exposure when a tool needs a floor.
@@ -703,6 +738,7 @@ pub async fn read_classic_floor(
         request.profile,
         request.deadline,
         request.write_admitted,
+        request.confirmed,
     )
     .await
     .map(Some)
@@ -710,9 +746,13 @@ pub async fn read_classic_floor(
 
 /// The observed operating account and the retained native exposure at that
 /// read: the account input of a strict evaluation under a `balance_floor`.
+///
+/// Where a witness confirmed the account, `observed` is the more careful of
+/// both reads and `reserved_stroops` counts at the lower of both ledgers.
 #[derive(Debug)]
 pub struct FloorSource {
     observed: ObservedAccount<AccountView>,
+    confirmed: Option<Box<WitnessedSource>>,
     reserved_stroops: u64,
     readiness: crate::operational::OperationalReport,
 }
@@ -770,16 +810,22 @@ impl FloorSource {
             profile,
             deadline,
             write_admitted,
+            None,
         )
         .await
     }
 
     /// [`FloorSource::read`] whose account read also requests the trustlines
-    /// of `trustline_assets`, so the source tells whether each exists.
+    /// of `trustline_assets`, so the source tells whether each exists. A
+    /// `confirmed` source bounds the account and the projection's ledger.
     ///
     /// # Errors
     ///
     /// The errors of [`FloorSource::read`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the inputs of `read`, the requested trustlines and the witness"
+    )]
     async fn read_requesting(
         client: &crate::StellarRpcClient,
         account_id: &str,
@@ -788,6 +834,7 @@ impl FloorSource {
         profile: &Profile,
         deadline: tokio::time::Instant,
         write_admitted: bool,
+        confirmed: Option<&WitnessedSource>,
     ) -> Result<Self, FloorSourceError> {
         let report = crate::operational::operational_check_single(client, deadline)
             .await
@@ -799,17 +846,14 @@ impl FloorSource {
                 account_id,
                 trustline_assets,
                 &report,
+                confirmed,
             ),
         )
         .await
         .map_err(FloorSourceError::Read)?;
         let observation = observed
             .observation()
-            .map(|seen| operations::WindowObservation {
-                ledger: seen.ledger_sequence,
-                close_time_floor_ms: seen.close_time_floor_ms,
-                observed_at_ms: seen.observed_at_ms,
-            });
+            .map(|seen| release_observation(seen, confirmed));
         let verified = write_admitted
             .then(|| store.ensure_native_coverage(profile))
             .transpose()
@@ -819,6 +863,7 @@ impl FloorSource {
             .map_err(FloorSourceError::Store)?;
         Ok(Self {
             observed,
+            confirmed: confirmed.cloned().map(Box::new),
             reserved_stroops,
             readiness: report,
         })
@@ -850,6 +895,7 @@ impl FloorSource {
             evaluation,
             signer,
             &self.observed,
+            self.confirmed.as_deref(),
             &self.readiness,
             request,
         )
@@ -878,6 +924,7 @@ impl FloorSource {
             restriction,
             signer,
             &self.observed,
+            self.confirmed.as_deref(),
             &self.readiness,
             request,
         )
@@ -1185,6 +1232,7 @@ mod floor_source_tests {
                     trustline_assets: &[],
                     deadline: tokio::time::Instant::now() - std::time::Duration::from_secs(1),
                     write_admitted: true,
+                    confirmed: None,
                 })
                 .await;
                 if minimum.is_some() && !tools.is_empty() {
@@ -1339,6 +1387,7 @@ mod floor_source_tests {
             trustline_assets: &assets,
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
             write_admitted: false,
+            confirmed: None,
         })
         .await
         .unwrap()
@@ -1492,6 +1541,7 @@ mod floor_source_tests {
         ];
         let floor = FloorSource {
             observed: ObservedAccount::new(view.clone(), 100, 1_000, 900),
+            confirmed: None,
             reserved_stroops: 0,
             readiness: crate::operational::OperationalReport {
                 latest_ledger: 100,

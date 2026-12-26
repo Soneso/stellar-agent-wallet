@@ -103,6 +103,8 @@ pub enum IoSource {
     AuditWriterSetup,
     /// Halt marker write or removal by `profile halt` and `profile resume`.
     HaltMarker,
+    /// Profile file save by `profile migrate`.
+    ProfileSave,
 }
 
 impl IoSource {
@@ -117,6 +119,7 @@ impl IoSource {
             Self::MulticallRegistrySave => "io.multicall_registry_save",
             Self::AuditWriterSetup => "io.audit_writer_setup",
             Self::HaltMarker => "io.halt_marker",
+            Self::ProfileSave => "io.profile_save",
         }
     }
 
@@ -128,6 +131,7 @@ impl IoSource {
             Self::MulticallRegistrySave => "multicall registry save",
             Self::AuditWriterSetup => "audit writer setup",
             Self::HaltMarker => "halt marker",
+            Self::ProfileSave => "profile save",
         }
     }
 }
@@ -214,6 +218,7 @@ pub enum WalletError {
     /// | [`IoSource::MulticallRegistrySave`] | `io.multicall_registry_save` |
     /// | [`IoSource::AuditWriterSetup`] | `io.audit_writer_setup` |
     /// | [`IoSource::HaltMarker`] | `io.halt_marker` |
+    /// | [`IoSource::ProfileSave`] | `io.profile_save` |
     #[error("io ({}): {message}", source_kind.label())]
     Io {
         /// Closed-set source for the failing I/O site.
@@ -1734,7 +1739,7 @@ pub enum ValidationError {
     ///
     /// `"profile.halt_unreadable"`.
     #[error(
-        "the halt marker of profile \"{profile}\" cannot be read ({detail}); agent actions and \"stellar-agent profile resume --profile {word}\" stay refused until the marker file is repaired or the marker path is removed by hand",
+        "the halt marker of profile \"{profile}\" cannot be read ({detail}); agent actions and \"stellar-agent profile resume --profile {word}\" stay refused until the marker file is repaired or removed",
         word = shell_word(profile)
     )]
     ProfileHaltUnreadable {
@@ -2166,15 +2171,17 @@ pub enum ValidationError {
     /// explicitly that the current tip is the one to trust.
     ///
     /// Both anchors are reported as `<entry count>:<end offset>` coordinates;
-    /// `current` is `none` when the log has never been anchored.
+    /// `current` is `none` when the log has never been anchored. When the log
+    /// ends in an unfinished row, the acknowledged run refuses it, so the
+    /// message names that row and how to remove it instead of the flag.
     ///
     /// # Wire code
     ///
     /// `"validation.acknowledgement_required"`.
     #[error(
         "profile '{profile}' audit log would be re-anchored from {current} to {proposed} \
-         (entries:bytes); this accepts the current log as authoritative and cannot be undone — \
-         re-run with --acknowledge-rollback once you have established why the log changed"
+         (entries:bytes); {next_step}",
+        next_step = reanchor_next_step(*unfinished_row)
     )]
     AuditReanchorNotAcknowledged {
         /// The profile whose audit log would be re-anchored.
@@ -2183,6 +2190,9 @@ pub enum ValidationError {
         current: String,
         /// Coordinates the anchor would move to.
         proposed: String,
+        /// Byte offset at which an unfinished last row of the log starts, or
+        /// `None` when the log ends on a complete line.
+        unfinished_row: Option<u64>,
     },
 
     /// `audit reanchor` found entries past the last entry with a valid entry
@@ -2249,18 +2259,20 @@ pub enum ValidationError {
         missing: &'static str,
     },
 
-    /// A symmetric key loader refused a key that is, or may be, the profile's
-    /// owner public key.
+    /// A key that is not an owner key is, or would sit at the place of, an owner
+    /// public key.
     ///
-    /// The loader refuses a coordinate in the owner key namespace before any
-    /// keyring read, and a loaded key equal to the profile's own owner public
-    /// key. The message names the profile field, never key material.
+    /// The refusal covers every such key of the wallet: the symmetric keys, the
+    /// signer, the pool master key and the provider credentials. A coordinate in
+    /// the owner key namespace refuses before any keyring access. A loaded
+    /// symmetric key also refuses when it equals the profile's own owner public
+    /// key. The message names the field of the key, never key material.
     ///
     /// # Wire code
     ///
     /// `"validation.key_matches_owner_public_key"`.
     #[error(
-        "the key for `{field}` is an owner public key or sits in the owner key namespace, so no other key can use it. Point `{field}` at its own keyring coordinate and create that key with its rotate or enroll command"
+        "the key for `{field}` is an owner public key or sits in the owner key namespace. Point `{field}` at its own keyring entry"
     )]
     KeyMatchesOwnerPublicKey {
         /// The profile field whose key was refused.
@@ -2356,24 +2368,24 @@ pub enum ValidationError {
     )]
     ClassicFeeCapRequired,
 
-    /// A classic per-operation fee exceeds the profile's
-    /// `classic_max_fee_per_op_stroops`.
+    /// A classic per-operation fee exceeds the cap that applies to it.
     ///
-    /// The text names where the fee came from, because the remedy differs:
-    /// a lower percentile, a lower explicit fee, a lower profile fee, an
-    /// explicit fee in place of the command default, or a freshly prepared
-    /// envelope.
+    /// The text names where the fee came from and which cap decided, because
+    /// the remedy depends on both: a lower fee from that source, or a higher
+    /// cap at the place that sets it.
     ///
     /// # Wire code
     ///
     /// `"fees.percentile_exceeds_cap"`.
-    #[error("{}", fee_above_cap_text(*per_op, *cap, fee_source))]
+    #[error("{}", fee_above_cap_text(*per_op, *cap, *bound, fee_source))]
     FeeAboveCap {
         /// Per-operation fee in stroops that the stage refuses to sign or
         /// send, when the wallet derived it.
         per_op: DerivedFee,
-        /// The profile's per-operation cap in stroops.
+        /// The per-operation cap that decided, in stroops.
         cap: u32,
+        /// Where that cap comes from.
+        bound: FeeBound,
         /// Where the per-operation fee came from.
         fee_source: FeeSource,
     },
@@ -2747,19 +2759,75 @@ pub enum FeeSource {
     Envelope,
 }
 
+/// Where the per-operation cap that a fee exceeds comes from.
+///
+/// Carried by [`ValidationError::FeeAboveCap`] so its text names the cap that
+/// decided and the way to raise it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FeeBound {
+    /// The profile's `classic_max_fee_per_op_stroops`.
+    Profile,
+    /// The owner-signed policy's `classic_max_fee_per_op_stroops`.
+    SignedPolicy,
+    /// The profile and the signed policy, which set the same cap.
+    Both,
+    /// The fee the approved request allows.
+    ApprovedRequest,
+}
+
+impl FeeBound {
+    /// Names the cap with its amount.
+    fn cap_name(self, cap: u32) -> String {
+        match self {
+            Self::Profile => format!("the profile cap of {cap} stroops"),
+            Self::SignedPolicy => format!("the signed policy's cap of {cap} stroops"),
+            Self::Both => {
+                format!("the cap of {cap} stroops in the profile and in the signed policy")
+            }
+            Self::ApprovedRequest => format!("the {cap} stroops of the approved request"),
+        }
+    }
+
+    /// Names the cap beside a fee that the caller or the profile chose. The
+    /// profile cap appears as its field.
+    fn cap_name_beside_chosen_fee(self, cap: u32) -> String {
+        match self {
+            Self::Profile => "classic_max_fee_per_op_stroops".to_owned(),
+            _ => self.cap_name(cap),
+        }
+    }
+
+    /// How to raise the cap.
+    const fn remedy(self) -> &'static str {
+        match self {
+            Self::Profile => "raise classic_max_fee_per_op_stroops",
+            Self::SignedPolicy => {
+                "have the owner sign a policy with a higher classic_max_fee_per_op_stroops"
+            }
+            Self::Both => {
+                "raise classic_max_fee_per_op_stroops in the profile file and in a newly signed \
+                 policy"
+            }
+            Self::ApprovedRequest => "prepare the request again and approve it",
+        }
+    }
+}
+
 /// The per-operation fee a cap refusal reports.
 ///
 /// A fee the caller or the profile chose is the refused value, so the wallet
 /// keeps no copy of it; a fee the wallet derived stays for the diagnostic.
+/// It is a `u64` because the fee of a presented envelope can exceed a `u32`.
 /// [`DerivedFee::new`] is the only constructor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DerivedFee(Option<u32>);
+pub struct DerivedFee(Option<u64>);
 
 impl DerivedFee {
     /// Keeps `per_op` unless `fee_source` names a fee the caller or the
     /// profile chose.
     #[must_use]
-    pub fn new(per_op: u32, fee_source: &FeeSource) -> Self {
+    pub fn new(per_op: u64, fee_source: &FeeSource) -> Self {
         match fee_source {
             FeeSource::Explicit
             | FeeSource::ExplicitArgument { .. }
@@ -2772,42 +2840,81 @@ impl DerivedFee {
 
     /// The derived fee in stroops, or `None` for a chosen fee.
     #[must_use]
-    pub fn stroops(self) -> Option<u32> {
+    pub fn stroops(self) -> Option<u64> {
         self.0
     }
 }
 
-fn explicit_fee_above_cap_text(argument: &str) -> String {
+fn explicit_fee_above_cap_text(argument: &str, cap: u32, bound: FeeBound) -> String {
     format!(
-        "{argument} must be a per-operation stroop amount within \
-         classic_max_fee_per_op_stroops; lower {argument} or raise \
-         classic_max_fee_per_op_stroops."
+        "{argument} must be a per-operation stroop amount within {}; lower {argument} or {}.",
+        bound.cap_name_beside_chosen_fee(cap),
+        bound.remedy()
     )
 }
 
-fn fee_above_cap_text(per_op: DerivedFee, cap: u32, fee_source: &FeeSource) -> String {
+/// What the operator does after the re-anchor report, given the byte offset of
+/// an unfinished last row.
+///
+/// The offset counts only once no process appends: a running one can complete
+/// the row and leave another unfinished. A log cut before that row can agree
+/// with its anchor, and then needs no re-anchor.
+fn reanchor_next_step(unfinished_row: Option<u64>) -> String {
+    match unfinished_row {
+        None => "this accepts the current log as authoritative and cannot be undone — \
+                 re-run with --acknowledge-rollback once you have established why the log changed"
+            .to_owned(),
+        Some(offset) => format!(
+            "the last row, which starts at byte {offset}, is not complete, and \
+             --acknowledge-rollback refuses such a log — stop the processes that use this log and \
+             run this command again, because a running one can still be writing the row. If the \
+             row is still reported, cut the file at the byte that run names, as \
+             docs/maintainers/audit-log-recovery.md section 2.3 describes, then run \
+             `audit verify --profile` on the log; --acknowledge-rollback is needed only if that \
+             refuses the log"
+        ),
+    }
+}
+
+fn fee_above_cap_text(
+    per_op: DerivedFee,
+    cap: u32,
+    bound: FeeBound,
+    fee_source: &FeeSource,
+) -> String {
     let per_op = per_op.stroops().unwrap_or_default();
+    let cap_name = bound.cap_name(cap);
+    let remedy = bound.remedy();
     match fee_source {
         FeeSource::Selected { percentile } => format!(
             "auto-selected per-operation fee {per_op} stroops (percentile {percentile}) exceeds \
-             the profile cap of {cap} stroops; raise classic_max_fee_per_op_stroops or accept a \
-             lower fee percentile"
+             {cap_name}; {remedy} or accept a lower fee percentile"
         ),
-        FeeSource::Explicit => explicit_fee_above_cap_text("--fee"),
-        FeeSource::ExplicitArgument { argument } => explicit_fee_above_cap_text(argument),
-        FeeSource::ProfileDefault => "classic_fee_per_op_stroops must not exceed \
-             classic_max_fee_per_op_stroops; lower classic_fee_per_op_stroops or raise \
-             classic_max_fee_per_op_stroops."
-            .to_owned(),
+        FeeSource::Explicit => explicit_fee_above_cap_text("--fee", cap, bound),
+        FeeSource::ExplicitArgument { argument } => {
+            explicit_fee_above_cap_text(argument, cap, bound)
+        }
+        FeeSource::ProfileDefault => format!(
+            "classic_fee_per_op_stroops must not exceed {}; lower classic_fee_per_op_stroops or \
+             {remedy}.",
+            bound.cap_name_beside_chosen_fee(cap)
+        ),
         FeeSource::CommandDefault => format!(
-            "the default per-operation fee {per_op} stroops exceeds the profile cap of {cap} \
-             stroops; pass an explicit fee within the cap or raise \
-             classic_max_fee_per_op_stroops"
+            "the default per-operation fee {per_op} stroops exceeds {cap_name}; pass an explicit \
+             fee within the cap or {remedy}"
         ),
-        FeeSource::Envelope => format!(
-            "the envelope's per-operation fee {per_op} stroops exceeds the profile cap of {cap} \
-             stroops; prepare the transaction again with a fee within the cap"
-        ),
+        FeeSource::Envelope => {
+            let prepare_again = "prepare the transaction again with a fee within the cap";
+            let remedy = match bound {
+                FeeBound::Profile => prepare_again.to_owned(),
+                FeeBound::SignedPolicy | FeeBound::Both => format!("{prepare_again} or {remedy}"),
+                // Its remedy already prepares the transaction again.
+                FeeBound::ApprovedRequest => remedy.to_owned(),
+            };
+            format!(
+                "the envelope's per-operation fee {per_op} stroops exceeds {cap_name}; {remedy}"
+            )
+        }
     }
 }
 
@@ -3028,12 +3135,40 @@ impl SignedRequest {
     /// Adds the known identifiers without replacing recovery details.
     pub fn add_details(&self, details: &mut Option<serde_json::Value>) {
         if let Some(ledger) = self.ledger {
-            details.get_or_insert_default()["signature_expiration_ledger"] = ledger.into();
+            insert_detail(details, "signature_expiration_ledger", ledger.into());
         }
         if let Some(hash) = &self.envelope_hash {
-            details.get_or_insert_default()["envelope_hash"] = hash.clone().into();
+            insert_detail(details, "envelope_hash", hash.clone().into());
         }
     }
+}
+
+/// Returns the `details` of an error envelope as an object that takes further
+/// fields.
+///
+/// Absent and `null` details give an empty object. Any other value that is not
+/// an object, such as a string, is kept under `detail`.
+#[must_use]
+pub fn details_object(
+    details: Option<serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    match details {
+        Some(serde_json::Value::Object(fields)) => fields,
+        None | Some(serde_json::Value::Null) => serde_json::Map::new(),
+        Some(other) => serde_json::Map::from_iter([("detail".to_owned(), other)]),
+    }
+}
+
+/// Sets `field` to `value` in the `details` of an error envelope and keeps what
+/// they hold, as [`details_object`] describes.
+pub fn insert_detail(
+    details: &mut Option<serde_json::Value>,
+    field: &str,
+    value: serde_json::Value,
+) {
+    let mut fields = details_object(details.take());
+    fields.insert(field.to_owned(), value);
+    *details = Some(serde_json::Value::Object(fields));
 }
 
 /// Retry guidance common to every signed request.
@@ -3049,6 +3184,24 @@ pub fn signed_retry(ledger: Option<u32>) -> String {
 /// `Display` of [`NetworkError::RpcCredentialRejected`] names the endpoint.
 pub const RPC_CREDENTIAL_REFUSED: &str = "the RPC endpoint refused the credential; check the \
      credential the profile configures for this endpoint";
+
+/// The transaction of an envelope that carries no signatures, for
+/// [`NetworkError::EnvelopeUnsigned`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum MissingSignatures {
+    /// The only transaction of an envelope without a fee bump.
+    #[error("the envelope carries no signatures")]
+    Transaction,
+    /// The outer transaction of a fee bump.
+    #[error("the fee-bump transaction carries no signatures")]
+    FeeBump,
+    /// The inner transaction of a fee bump.
+    #[error("the inner transaction of the fee bump carries no signatures")]
+    Inner,
+    /// Both transactions of a fee bump.
+    #[error("neither the fee-bump transaction nor its inner transaction carries a signature")]
+    FeeBumpAndInner,
+}
 
 /// Errors arising from network connectivity failures or protocol-level
 /// rejection from Stellar RPC or Horizon endpoints.
@@ -3380,13 +3533,16 @@ pub enum NetworkError {
     )]
     EnvelopeSignatureUnverifiable,
 
-    /// The envelope carries no signatures at all.
+    /// A transaction of the envelope carries no signatures.
     ///
-    /// Signature-network binding has nothing to verify, and the network would
-    /// reject the transaction after the round trip; the submit layer refuses
-    /// before sending.
-    #[error("the envelope carries no signatures; sign it before submitting")]
-    EnvelopeUnsigned,
+    /// Signature-network binding has nothing to verify there, and the network
+    /// would reject the transaction after the round trip; the submit layer
+    /// refuses before sending.
+    #[error("{missing}; sign it before submitting")]
+    EnvelopeUnsigned {
+        /// Which transaction lacks its signatures.
+        missing: MissingSignatures,
+    },
 
     /// The RPC credential read from or written to the keyring breaks the
     /// value rules: empty, longer than 1024 bytes, holding a control
@@ -3670,7 +3826,7 @@ impl NetworkError {
             Self::UnsupportedProtocolVersion { .. } => "network.unsupported_protocol_version",
             Self::EnvelopeSignedForMainnet => "network.envelope_signed_for_mainnet",
             Self::EnvelopeSignatureUnverifiable { .. } => "network.envelope_signature_unverifiable",
-            Self::EnvelopeUnsigned => "network.envelope_unsigned",
+            Self::EnvelopeUnsigned { .. } => "network.envelope_unsigned",
             Self::RpcCredentialInvalid { .. }
             | Self::RpcCredentialUnusable { .. }
             | Self::RpcCredentialRejected { .. } => "network.rpc_credential_refused",
@@ -5380,6 +5536,7 @@ mod tests {
                     profile: "default".to_owned(),
                     current: "12:3400".to_owned(),
                     proposed: "9:2600".to_owned(),
+                    unfinished_row: None,
                 },
                 "validation.acknowledgement_required",
             ),
@@ -5449,6 +5606,7 @@ mod tests {
                 ValidationError::FeeAboveCap {
                     per_op: DerivedFee::new(500, &FeeSource::Envelope),
                     cap: 400,
+                    bound: FeeBound::Profile,
                     fee_source: FeeSource::Envelope,
                 },
                 "fees.percentile_exceeds_cap",
@@ -5600,6 +5758,7 @@ mod tests {
             let error = ValidationError::FeeAboveCap {
                 per_op,
                 cap: 100,
+                bound: FeeBound::Profile,
                 fee_source,
             };
             stellar_agent_test_support::rejected_value::assert_no_marker(&error, "424242");
@@ -5607,6 +5766,7 @@ mod tests {
         let derived = ValidationError::FeeAboveCap {
             per_op: DerivedFee::new(424_242, &FeeSource::Envelope),
             cap: 100,
+            bound: FeeBound::Profile,
             fee_source: FeeSource::Envelope,
         };
         assert!(derived.to_string().contains("424242"), "{derived}");
@@ -5620,6 +5780,7 @@ mod tests {
             ValidationError::FeeAboveCap {
                 per_op: DerivedFee::new(500, &fee_source),
                 cap: 400,
+                bound: FeeBound::Profile,
                 fee_source,
             }
             .to_string()
@@ -5667,6 +5828,112 @@ mod tests {
             "classic_fee_per_op_stroops multiplied by the operation count must fit in u32; lower \
              classic_fee_per_op_stroops."
         );
+    }
+
+    /// Every other bound names its own cap and its own remedy, whatever the
+    /// source of the fee.
+    #[test]
+    fn fee_cap_texts_name_the_bound_that_decided() {
+        let sources = [
+            (
+                FeeSource::Selected {
+                    percentile: "p95".to_owned(),
+                },
+                "auto-selected per-operation fee 500 stroops (percentile p95) exceeds {cap}; \
+                 {remedy} or accept a lower fee percentile",
+            ),
+            (
+                FeeSource::Explicit,
+                "--fee must be a per-operation stroop amount within {cap}; lower --fee or \
+                 {remedy}.",
+            ),
+            (
+                FeeSource::ExplicitArgument { argument: "fee" },
+                "fee must be a per-operation stroop amount within {cap}; lower fee or {remedy}.",
+            ),
+            (
+                FeeSource::ProfileDefault,
+                "classic_fee_per_op_stroops must not exceed {cap}; lower \
+                 classic_fee_per_op_stroops or {remedy}.",
+            ),
+            (
+                FeeSource::CommandDefault,
+                "the default per-operation fee 500 stroops exceeds {cap}; pass an explicit fee \
+                 within the cap or {remedy}",
+            ),
+            (
+                FeeSource::Envelope,
+                "the envelope's per-operation fee 500 stroops exceeds {cap}; prepare the \
+                 transaction again with a fee within the cap or {remedy}",
+            ),
+        ];
+        let bounds = [
+            (
+                FeeBound::SignedPolicy,
+                "the signed policy's cap of 400 stroops",
+                "have the owner sign a policy with a higher classic_max_fee_per_op_stroops",
+            ),
+            (
+                FeeBound::Both,
+                "the cap of 400 stroops in the profile and in the signed policy",
+                "raise classic_max_fee_per_op_stroops in the profile file and in a newly signed \
+                 policy",
+            ),
+            (
+                FeeBound::ApprovedRequest,
+                "the 400 stroops of the approved request",
+                "prepare the request again and approve it",
+            ),
+        ];
+        for (fee_source, template) in sources {
+            for (bound, cap, remedy) in bounds {
+                let template =
+                    if (&fee_source, bound) == (&FeeSource::Envelope, FeeBound::ApprovedRequest) {
+                        "the envelope's per-operation fee 500 stroops exceeds {cap}; {remedy}"
+                    } else {
+                        template
+                    };
+                let error = ValidationError::FeeAboveCap {
+                    per_op: DerivedFee::new(500, &fee_source),
+                    cap: 400,
+                    bound,
+                    fee_source: fee_source.clone(),
+                };
+                assert_eq!(
+                    error.to_string(),
+                    template.replace("{cap}", cap).replace("{remedy}", remedy)
+                );
+            }
+        }
+    }
+
+    /// Details that are not an object stay beside the identifiers of a signed
+    /// request, and a request without identifiers changes nothing.
+    #[test]
+    fn signed_request_details_keep_a_value_that_is_no_object() {
+        use serde_json::json;
+        let request = SignedRequest {
+            ledger: Some(7),
+            envelope_hash: Some("ab".to_owned()),
+        };
+        for (before, after) in [
+            (None, json!({})),
+            (Some(json!(null)), json!({})),
+            (Some(json!({ "tx_hash": "cd" })), json!({ "tx_hash": "cd" })),
+            (Some(json!("scalar")), json!({ "detail": "scalar" })),
+            (Some(json!([1, 2])), json!({ "detail": [1, 2] })),
+        ] {
+            let mut unchanged = before.clone();
+            SignedRequest::default().add_details(&mut unchanged);
+            assert_eq!(unchanged, before);
+
+            let mut expected = after;
+            expected["signature_expiration_ledger"] = json!(7);
+            expected["envelope_hash"] = json!("ab");
+            let mut details = before;
+            request.add_details(&mut details);
+            assert_eq!(details, Some(expected));
+        }
     }
 
     // ── Network errors ───────────────────────────────────────────────────────
@@ -5837,7 +6104,12 @@ mod tests {
                 NetworkError::EnvelopeSignatureUnverifiable,
                 "network.envelope_signature_unverifiable",
             ),
-            (NetworkError::EnvelopeUnsigned, "network.envelope_unsigned"),
+            (
+                NetworkError::EnvelopeUnsigned {
+                    missing: MissingSignatures::Transaction,
+                },
+                "network.envelope_unsigned",
+            ),
             (
                 NetworkError::FriendbotAccountAlreadyFunded {
                     account_id: "GABCDE".to_owned(),
@@ -5878,6 +6150,7 @@ mod tests {
             (Defect::Empty, "is empty"),
             (Defect::TooLong, "is longer than 1024 bytes"),
             (Defect::ControlCharacter, "holds a control character"),
+            (Defect::DotSegment, "is only dots, which a URL path drops"),
         ] {
             let error = NetworkError::RpcCredentialInvalid {
                 entry: "stellar-agent-rpc-p/oracle".to_owned(),
@@ -5897,6 +6170,7 @@ mod tests {
             (Defect::Empty, "is empty"),
             (Defect::TooLong, "is longer than 1024 bytes"),
             (Defect::ControlCharacter, "holds a control character"),
+            (Defect::DotSegment, "is only dots, which a URL path drops"),
             (Defect::Placement, "names an invalid placement"),
             (
                 Defect::Userinfo,
@@ -6934,7 +7208,9 @@ mod tests {
             }),
             WalletError::Network(NetworkError::EnvelopeSignedForMainnet),
             WalletError::Network(NetworkError::EnvelopeSignatureUnverifiable),
-            WalletError::Network(NetworkError::EnvelopeUnsigned),
+            WalletError::Network(NetworkError::EnvelopeUnsigned {
+                missing: MissingSignatures::Transaction,
+            }),
             WalletError::Network(NetworkError::FriendbotAccountAlreadyFunded {
                 account_id: "GABCDEFGHIJKLMNOPQR".to_owned(),
             }),
@@ -7598,6 +7874,7 @@ mod tests {
             IoSource::MulticallRegistrySave,
             IoSource::AuditWriterSetup,
             IoSource::HaltMarker,
+            IoSource::ProfileSave,
         ];
 
         for source in cases {
@@ -7607,7 +7884,8 @@ mod tests {
                 IoSource::MulticallRegistryLoad
                 | IoSource::MulticallRegistrySave
                 | IoSource::AuditWriterSetup
-                | IoSource::HaltMarker => (),
+                | IoSource::HaltMarker
+                | IoSource::ProfileSave => (),
             }
             let err = WalletError::Io {
                 source_kind: source,
@@ -7914,6 +8192,19 @@ mod tests {
             assert_eq!(err.to_string(), *expected);
             assert_no_marker(err, &seed_marker());
         }
+    }
+
+    #[test]
+    fn an_unreadable_halt_marker_names_one_remedy() {
+        let err = ValidationError::ProfileHaltUnreadable {
+            profile: "alice".to_owned(),
+            detail: "denied".to_owned(),
+        };
+        assert!(
+            err.to_string()
+                .ends_with("stay refused until the marker file is repaired or removed"),
+            "{err}"
+        );
     }
 
     #[test]

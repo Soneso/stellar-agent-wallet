@@ -47,26 +47,17 @@
 
   // ── Detail / per-action ceremony ──────────────────────────────────────
 
-  function replyOf(resp) {
-    return resp
-      .json()
-      .catch(function () {
-        return {};
-      })
-      .then(function (data) {
-        return { ok: resp.ok, status: resp.status, data: data };
-      });
-  }
-
   // Mints a challenge bound to THIS approval, signs it with the operator's
   // passkey, then posts the decision. A failed challenge request skips the
   // passkey prompt. A failed decision request follows signing. Both HTTP errors
-  // render as refusals, so the operator cannot read them as success.
+  // render as refusals, so the operator cannot read them as success. A decision
+  // whose answer is lost may be recorded, and its text says so.
   function decide(nonce, csrf, decision, viewDigest, result) {
     result.className = "result";
     result.textContent = "Requesting challenge…";
     shared.setPageState("busy");
     var encodedNonce = encodeURIComponent(nonce);
+    var decisionSent = false;
     var mintHeaders = {};
     mintHeaders[CSRF_HEADER] = csrf;
     var mint = { method: "POST", headers: mintHeaders };
@@ -79,7 +70,7 @@
       shared.setPageState("error");
     }
     return fetch("/approval/" + encodedNonce + "/challenge", mint)
-      .then(replyOf)
+      .then(shared.readReply)
       .then(function (minted) {
         if (!minted.ok) {
           refuse(minted);
@@ -98,16 +89,18 @@
             result.textContent = "Working…";
             var headers = { "content-type": "application/json" };
             headers[CSRF_HEADER] = csrf;
+            var body = JSON.stringify({
+              decision: decision,
+              assertion: assertionToWire(assertion),
+            });
+            decisionSent = true;
             return fetch("/approval/" + encodedNonce + "/decision", {
               method: "POST",
               headers: headers,
-              body: JSON.stringify({
-                decision: decision,
-                assertion: assertionToWire(assertion),
-              }),
+              body: body,
             });
           })
-          .then(replyOf)
+          .then(shared.readReply)
           .then(function (res) {
             if (res.ok) {
               shared.renderResult(result, res.data);
@@ -120,7 +113,9 @@
       .catch(function (e) {
         console.error("stellar-agent approval: decision ceremony failed", e);
         result.className = "result refused";
-        result.textContent = "Not recorded: the request failed. Reload this page and try again.";
+        result.textContent = decisionSent
+          ? shared.NO_ANSWER
+          : "Not recorded: the request failed. Reload this page and try again.";
         shared.setPageState("error");
       });
   }

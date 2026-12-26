@@ -643,7 +643,11 @@ async fn canonical_consent_summary_and_completion() {
         .await;
         let output = crate::common::render::take_rendered_for_test();
         assert_eq!(code, 0, "approve canonical stored subject: {output:?}");
-        let rendered = shown_summaries().pop().expect("approve shows the intent");
+        let shown = shown_summaries();
+        let [rendered, consent_line] = shown.as_slice() else {
+            panic!("approve shows the intent, then its consent line: {shown:?}")
+        };
+        assert_eq!(consent_line.trim_end(), CONSENT_LINE);
         let lasting = match kind {
             0 => "Amount: 37 stroops",
             1 => "Starting balance: 53 stroops",
@@ -721,6 +725,22 @@ async fn canonical_consent_summary_and_completion() {
     );
     assert!(driver::ceremonies().is_empty(), "no presence for a swap");
     assert!(durable_record(&context, &handle).unwrap().consent.is_none());
+}
+
+/// `approve --id` starts no ceremony when the summary of a canonical intent or
+/// the consent line after it cannot be shown.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unshown_intent_summary_starts_no_ceremony() {
+    let (fixture, context, _) = confirmation_fixture("unshown-intent");
+    let (intent, summary, handle) = staged(&fixture, &context, 0, MemoFact::None, 0);
+    let entry = park_staged(&fixture, &context, &intent, &summary, &handle);
+    for shown in [0, 1] {
+        crate::commands::approve::run::tests::assert_unshown_summary_refuses(
+            &fixture, &entry, shown,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

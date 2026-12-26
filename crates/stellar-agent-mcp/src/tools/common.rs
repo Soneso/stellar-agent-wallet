@@ -1998,7 +1998,7 @@ pub(crate) fn assert_mainnet_write_forbidden(result: &rmcp::model::CallToolResul
 ///   redacted to first-5-last-5.  `asset` is preserved verbatim (non-secret).
 /// - `LedgerError::DestinationInvalid`: `destination` field may be a full
 ///   G-strkey; redacted to first-5-last-5.
-/// - [`ValidationError::MemoRequired`]: `destination` field is a full
+/// - `ValidationError::MemoRequired`: `destination` field is a full
 ///   G-strkey; redacted to first-5-last-5.
 ///
 /// All other variants are rendered verbatim via `Envelope::err`, which uses the
@@ -3424,6 +3424,7 @@ impl WalletServer {
             tools: &descriptors,
             deadline: stellar_agent_network::operational::readiness_deadline(),
             write_admitted: true,
+            confirmed: None,
         })
         .await
         .map_err(|error| {
@@ -9297,9 +9298,8 @@ pub(crate) mod tests {
             &mut store,
             &entry,
             &attestation_key,
-            &stellar_agent_core::approval::AttestationBinding::new(
+            &stellar_agent_core::approval::fixtures::standard_binding(
                 &server.profile_name_for_approval(),
-                "stellar:testnet",
             ),
             Surface::Cli,
             stellar_agent_core::approval::ConsentAudit::Writer(&mut consent_writer),
@@ -9610,9 +9610,8 @@ pub(crate) mod tests {
             &mut store,
             &entry,
             &attestation_key,
-            &stellar_agent_core::approval::AttestationBinding::new(
+            &stellar_agent_core::approval::fixtures::standard_binding(
                 &server.profile_name_for_approval(),
-                "stellar:testnet",
             ),
             Surface::Cli,
             stellar_agent_core::approval::ConsentAudit::Writer(&mut consent_writer),
@@ -11181,11 +11180,13 @@ pub(crate) mod tests {
         )
         .unwrap();
         if chain != profile.chain_id.caip2_str() {
+            let standard = stellar_agent_core::approval::fixtures::standard_binding("operator");
+            assert_eq!(standard.chain_id, chain, "standard consent is testnet only");
             attest_and_persist(
                 &mut store,
                 entry,
                 &key,
-                &AttestationBinding::new("operator", chain),
+                &standard,
                 Surface::Cli,
                 ConsentAudit::Writer(&mut readiness.writer().lock().unwrap()),
                 ConsentAuthorization::Standard(
@@ -17349,6 +17350,7 @@ pub(crate) mod tests {
                 .unwrap();
                 stellar_agent_toolsets_runtime::record_first_invoke_grant(
                     "operator",
+                    &stellar_agent_core::approval::fixtures::approval_nonce(),
                     TOOLSET,
                     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                     "1.0.0",
@@ -24034,6 +24036,7 @@ pub(super) mod restricted_nonce_tests {
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let grant = record_first_invoke_grant(
             "restricted",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             &"a".repeat(32),
             "1.0.0",

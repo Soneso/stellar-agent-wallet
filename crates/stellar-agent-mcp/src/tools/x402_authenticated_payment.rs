@@ -437,13 +437,17 @@ impl WalletServer {
         if IDENTITY_FAILURE.with(std::cell::Cell::get) {
             return Err(IdentityError::HomeDomainUnresolvable {
                 authority: home_domain.to_owned(),
+                reason: "test fault".to_owned(),
             });
         }
         #[cfg(any(test, feature = "test-helpers"))]
         if let Some(probe) = &self.x402_identity_probe
             && let Err(authority) = probe(home_domain)
         {
-            return Err(IdentityError::HomeDomainUnresolvable { authority });
+            return Err(IdentityError::HomeDomainUnresolvable {
+                authority,
+                reason: "test probe".to_owned(),
+            });
         }
         #[cfg(any(test, feature = "test-helpers"))]
         if let Some((jwt, sub, accounts)) = &self.x402_identity_session_override {

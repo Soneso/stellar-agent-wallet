@@ -1197,6 +1197,8 @@ type GrantStorePathOverride = Option<std::path::PathBuf>;
 ///
 /// Called by the CLI `approve` handler after verifying the attestation.
 /// The grant is persisted to the grant store with the supplied attestation key.
+/// `grant_id` is the nonce of the approved request, so a repeated approval of
+/// one request replaces its grant.
 ///
 /// Pass `None` for `grant_store_path_override` in production. Integration tests
 /// pass `Some(path)` pointing to a `tempfile::TempDir` to avoid writing to the
@@ -1211,6 +1213,7 @@ type GrantStorePathOverride = Option<std::path::PathBuf>;
 #[allow(clippy::too_many_arguments)]
 pub fn record_first_invoke_grant(
     profile_name: &str,
+    grant_id: &str,
     toolset_name: &str,
     install_id: &str,
     package_version: &str,
@@ -1232,6 +1235,7 @@ pub fn record_first_invoke_grant(
         return Err(ToolsetRuntimeError::BindingMismatch);
     }
     let grant = build_attested_grant(
+        grant_id.to_owned(),
         toolset_name.to_owned(),
         install_id.to_owned(),
         package_version.to_owned(),
@@ -2429,6 +2433,7 @@ mod tests {
             );
             record_first_invoke_grant(
                 "test",
+                &stellar_agent_core::approval::fixtures::approval_nonce(),
                 "pay-toolset",
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "1.0.0",
@@ -2976,6 +2981,7 @@ attestation_version = 3
         // Write a matching grant to the grant store before calling the resolver.
         let recorded = record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "1.0.0",
@@ -3134,6 +3140,7 @@ attestation_version = 3
 
         let recorded = record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "rule-toolset",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "1.0.0",
@@ -3229,6 +3236,7 @@ attestation_version = 3
         // the positivity check ran after the grant lookup.
         record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "1.0.0",
@@ -3453,6 +3461,7 @@ attestation_version = 3
         // Store a grant covering [0, 10_000_000].
         record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "1.0.0",
@@ -3534,6 +3543,7 @@ attestation_version = 3
 
         let grant = record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "my-toolset",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "1.0.0",
@@ -3736,6 +3746,7 @@ attestation_version = 3
         assert_eq!(install_id, pin_a.install_id);
         record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             &toolset_name,
             &install_id,
             &package_version,
@@ -3779,6 +3790,7 @@ attestation_version = 3
         // uninstall, and every grant writer; each leaves the pin unchanged.
         record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             &pin_b.install_id,
             &pin_b.version,
@@ -3845,6 +3857,7 @@ attestation_version = 3
         let error = resolve_toolset_gated(&params).unwrap_err();
         let grant_error = record_first_invoke_grant(
             "store-marker",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             &"a".repeat(32),
             "1.0.0",
@@ -3949,6 +3962,7 @@ attestation_version = 3
         let _storage = storage_guard();
         let fixture = GatedGrantFixture::new();
         let grant = build_attested_grant(
+            stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset".to_owned(),
             "a".repeat(32),
             "1.0.0".to_owned(),
@@ -4061,6 +4075,7 @@ attestation_version = 3
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let recorded = record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             &"a".repeat(32),
             "1.0.0",
@@ -4356,6 +4371,7 @@ attestation_version = 3
             stellar_agent_core::approval::ApprovalContext::from_profile("test", &fixture.profile());
         record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             &"a".repeat(32),
             "1.0.0",
@@ -4561,6 +4577,7 @@ attestation_version = 3
         ));
         let recorded = record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "1.0.0",
@@ -4928,6 +4945,7 @@ attestation_version = 3
     ) -> Result<ToolsetGrant, ToolsetRuntimeError> {
         record_first_invoke_grant(
             "test",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-toolset",
             &pin.install_id,
             &pin.version,

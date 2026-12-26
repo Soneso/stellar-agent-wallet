@@ -1,0 +1,13 @@
+- `counterparty rotate-hmac-key` writes a `keyring_key_written` audit row, as `profile rotate-counterparty-key` does. The key changed without a row.
+- The `mainnet_enablement_minted` audit row names the endpoint host the policy carries after `profile enable-protections --rotate`. It named the host of the profile's current RPC URL.
+- `counterparty warm-up` restricts the cache directory to its owner, as `counterparty refresh` does.
+- `counterparty warm-up` refuses when the policy file is there but cannot be read. It reported success with no domains.
+- `profile enable-protections` shows the spending bounds before a second rotation of a policy that is not signed yet. The preview and the result add `window_state`, which says whether spending history is recorded. Window state that does not verify refuses the command before it writes anything. It showed no bounds and went on.
+- `profile enable-protections` refuses a first enablement with `policy.pin_absent` before the preview when a policy pin exists but its lock file is missing. The preview named a sequence that signing did not assign.
+- `profile enable-protections` no longer rewrites the window state of an earlier build before it shows the preview.
+- `profile bind-signer` waits briefly for a busy window-state lock and releases it before it writes its audit row.
+- `profile delete` lists a file under `removed` only when the file was there.
+- `audit reanchor`, `audit bind-carriers`, and `audit acknowledge-outbox-loss` open a log without its key only when no key is stored. An unreadable or refused key ends the command with the code of that key.
+- `audit reanchor` without `--acknowledge-rollback` creates nothing and takes no lock. It created the log folder, the log, and the lock files.
+- `audit reanchor` without `--acknowledge-rollback` names a last row that is not complete and the steps that remove it, because the repair refuses such a log.
+- `audit acknowledge-outbox-loss` records the loss before it removes approvals and grants. A failed row left them removed and uncounted.

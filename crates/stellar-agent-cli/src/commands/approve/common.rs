@@ -76,7 +76,9 @@ pub(super) fn saved_profile_name(name: String) -> Option<String> {
 /// [`WalletError::Approval`] carrying a distinct wire code per failure class.
 ///
 /// The `approve`, `approve gc`, and `approve list` paths
-/// share this mapping for store-open failures from `open_with_retry`.
+/// share this mapping for store-open failures from `open_with_retry`. A caller
+/// that also writes the store can get an unconfirmed write, which is
+/// `approval.record_failed` because the store opened.
 pub(crate) fn approval_store_open_error(e: &ApprovalError) -> WalletError {
     let detail = e.to_string();
     WalletError::Approval(match e {
@@ -85,6 +87,7 @@ pub(crate) fn approval_store_open_error(e: &ApprovalError) -> WalletError {
         ApprovalError::WriterLocked => ApprovalFailure::WriterLocked {
             detail: "approval store is locked by another writer".to_owned(),
         },
+        ApprovalError::UnconfirmedWrite { .. } => ApprovalFailure::RecordFailed { detail },
         _ => ApprovalFailure::StoreOpenFailed { detail },
     })
 }
@@ -152,6 +155,19 @@ mod tests {
         let err = approval_store_open_error(&ApprovalError::WriterLocked);
         assert_eq!(err.code(), "approval.writer_locked");
         assert_eq!(err.message(), "approval store is locked by another writer");
+    }
+
+    #[test]
+    fn an_unconfirmed_write_is_a_record_failure() {
+        let err = approval_store_open_error(&ApprovalError::UnconfirmedWrite { source: None });
+        assert_eq!(err.code(), "approval.record_failed");
+        assert!(
+            err.message().contains(
+                "the store was written but not confirmed; run the command again. A refusal \
+                 because the change is already there means that it took effect"
+            ),
+            "{err}"
+        );
     }
 
     /// `approve gc` and `approve list` report an unreadable clock as

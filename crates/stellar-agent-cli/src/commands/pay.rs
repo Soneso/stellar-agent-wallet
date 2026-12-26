@@ -9748,9 +9748,9 @@ pub(crate) mod tests {
             assert_refused_before_confirmation(&fixture, &run, "fees.percentile_exceeds_cap").await;
             assert_eq!(
                 run.message(),
-                "--fee must be a per-operation stroop amount within \
-                 classic_max_fee_per_op_stroops; lower --fee or raise \
-                 classic_max_fee_per_op_stroops."
+                "--fee must be a per-operation stroop amount within the signed policy's \
+                 cap of 200 stroops; lower --fee or have the owner sign a policy with a \
+                 higher classic_max_fee_per_op_stroops."
             );
         }
 
@@ -9953,11 +9953,11 @@ pub(crate) mod tests {
             assert_no_invalidation(&fixture, &capture);
         }
 
-        /// A resolver denial under policy authority logs its precondition
-        /// and withholds the signature.
+        /// The resolver's reserve denial keeps its code under policy authority
+        /// too, before the signer is resolved.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
-        async fn the_resolver_policy_denial_under_allow_refuses_authorization() {
+        async fn the_resolver_reserve_denial_under_allow_keeps_the_deny_code() {
             let fixture = Spec::new("mainnet-pay-resolver-deny-allow")
                 .rules(vec![pay_rule("allow", &minimum_reserve(0))])
                 .primary(accounts().with_script(|method, index, _| {
@@ -9972,10 +9972,12 @@ pub(crate) mod tests {
             let run = run(&fixture, &memo_args(&fixture)).await;
 
             assert_eq!(run.code, 1, "{}", run.envelope);
-            assert_eq!(run.code(), "network.protected_authorization_refused");
-            assert_eq!(
-                run.message(),
-                "the protected write was refused; the signature was withheld and nothing was sent"
+            assert_eq!(run.code(), "policy.deny.minimum_reserve_breached");
+            assert!(
+                run.message()
+                    .ends_with(" The signature was withheld and nothing was sent."),
+                "{}",
+                run.message()
             );
             assert_eq!(signer_resolutions_on_this_thread(), before);
             assert!(fixture.sent_envelopes().await.is_empty());
@@ -9984,10 +9986,6 @@ pub(crate) mod tests {
             assert!(fixture.open_authorizations(now()).is_empty());
             assert!(fixture.authorization_records().is_empty());
             assert_no_invalidation(&fixture, &capture);
-            assert_eq!(
-                refusal_warnings(&capture, "resolve_canonical_tx_sign"),
-                vec!["\"fresh_decision_requires_approval\"".to_owned()]
-            );
         }
 
         /// [`memo_args`] signing with the Ledger at index 0.
@@ -11407,6 +11405,65 @@ pub(crate) mod tests {
                 3,
                 "the source's floor read refuses before signing resolution: {methods:?}"
             );
+        }
+
+        /// A primary that reports the true balance for both comparisons with
+        /// the oracle and doubles it in every other read moves nothing below
+        /// the floor: the confirmed balance decides at the signing resolution.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn the_floor_decides_on_the_confirmed_balance_on_mainnet() {
+            const LEFT: i64 = BALANCE - AMOUNT - ENVELOPE_FEE;
+            // The build and the canonical rebuild, whose reads the oracle
+            // compares. The surface's floor read lies between them, and the
+            // reads of the signing resolution follow.
+            const COMPARED: [usize; 2] = [1, 3];
+            for (name, minimum, code) in [
+                (
+                    "mainnet-pay-confirmed-low",
+                    LEFT + 1,
+                    "account.floor_refused",
+                ),
+                ("mainnet-pay-confirmed-funded", LEFT, ""),
+            ] {
+                let agent =
+                    stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+                let key = crate::test_rpc::account_key(&agent);
+                let reads = std::sync::atomic::AtomicUsize::new(0);
+                let primary = ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
+                    .entries_at_readiness_ledger();
+                let inflated = primary.fresh().with_account(&agent, 2 * BALANCE, 0, 0);
+                let fixture = Spec::new(name)
+                    .primary(primary.with_script(move |method, _, body| {
+                        let reads_agent = method == "getLedgerEntries"
+                            && body["params"]["keys"].as_array()?.contains(&json!(key));
+                        let lies = reads_agent
+                            && !COMPARED.contains(
+                                &(1 + reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst)),
+                            );
+                        lies.then(|| inflated.ledger_entries(body))
+                    }))
+                    .oracle(ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]))
+                    .rules(vec![pay_rule("allow", &balance_floor(minimum))])
+                    .build()
+                    .await;
+                fixture.cover_native_history();
+
+                let run = run(&fixture, &protected_args(&fixture)).await;
+
+                assert_eq!(run.code(), code, "{}", run.envelope);
+                let effects = usize::from(code.is_empty());
+                assert_eq!(fixture.authorization_records().len(), effects, "{name}");
+                assert_eq!(fixture.sent_envelopes().await.len(), effects, "{name}");
+                assert!(
+                    fixture
+                        .oracle_methods()
+                        .await
+                        .contains(&"getLedgerEntries".to_owned()),
+                    "{name}: the oracle compared the source"
+                );
+            }
         }
 
         #[tokio::test(flavor = "current_thread")]

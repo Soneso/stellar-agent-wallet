@@ -3,7 +3,7 @@
 use clap::Args;
 use stellar_agent_approval_ui::decision::{RevocationAccess, RevocationFailure, RevocationView};
 use stellar_agent_core::WalletError;
-use stellar_agent_core::approval::{OperatorRowSink, OperatorRowSinkSource, Surface};
+use stellar_agent_core::approval::{OperatorRowSinkSource, Surface};
 use stellar_agent_core::audit_log::{AuditEntry, BindingCheck};
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::policy::state_lock::WindowStoreLock;
@@ -16,11 +16,11 @@ use stellar_agent_network::policy_state::approvals::{
 use stellar_agent_network::policy_state::operations::OperationAudit;
 use stellar_agent_network::policy_state::{PersistedWindowStore, WindowStoreError};
 
-use crate::commands::smart_account::common::open_audit_writer;
-use crate::common::help;
-use crate::common::profile_access::{
-    ProfileOrigin, load_profile_reconciled, profile_access_envelope,
+use crate::common::consent::{
+    OperatorRowOutcome, WriterHold, acquire_operator_row_sink, append_operator_row,
 };
+use crate::common::help;
+use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::{escape_for_terminal, print_error, print_success};
 use crate::common::resolve_profile_name;
 
@@ -52,6 +52,7 @@ fn project(view: &ApprovalView) -> RevocationView {
         consent_at_ms: record.consent.as_ref().map(|c| c.consent_at_ms),
         revoked_at_ms: record.revoked_at_ms,
         closed_at_ms: record.closed_at_ms,
+        audit_row: None,
     }
 }
 
@@ -69,11 +70,24 @@ fn store_failure(error: &WindowStoreError) -> RevocationFailure {
     )
 }
 
+/// The answer for a committed revocation whose audit row neither the log nor
+/// the outbox takes: the code and the message of `error`.
+fn unrecorded_failure(error: &WalletError) -> RevocationFailure {
+    failure(
+        error.code(),
+        &format!(
+            "The approval record is revoked, but its audit row cannot be appended: {}. \
+             Retrying does not repair the audit row.",
+            error.message()
+        ),
+    )
+}
+
 trait RevocationCalls {
     fn lookup(&mut self, nonce: &str) -> Result<ApprovalView, RevocationFailure>;
     fn revoke(&mut self, id: [u8; 32]) -> Result<ApprovalView, RevocationFailure>;
-    /// Appends the revocation row; `revoke_with` reports any failure itself.
-    fn append(&mut self, entry: AuditEntry) -> Result<(), ()>;
+    /// Appends the revocation row and returns where it went.
+    fn append(&mut self, entry: AuditEntry) -> Result<OperatorRowOutcome, WalletError>;
     /// Releases the consent evidence of the committed revoked `record`.
     fn release(&mut self, record: &WireApproval) -> Result<(), WalletError>;
 }
@@ -89,6 +103,18 @@ fn expired_while_admitted(record: &WireApproval) -> bool {
             .is_none_or(|at| at == record.waiting_expires_at_ms)
 }
 
+/// Revokes the record `nonce` names, then appends its audit row, then releases
+/// its evidence.
+///
+/// The revocation takes effect first because it only takes authority away: a
+/// process that holds the audit log cannot stop it. A failed append leaves the
+/// record revoked, and a second run returns its view without another row.
+///
+/// # Errors
+///
+/// The lookup and store refusals, `approval.denied` for a record the inbox
+/// cannot revoke, and the code of a refused append with a message that states
+/// the committed revocation.
 fn revoke_with(
     calls: &mut impl RevocationCalls,
     nonce: &str,
@@ -121,18 +147,21 @@ fn revoke_with(
         ));
     }
     let after = calls.revoke(before.record.id)?;
+    let mut view = project(&after);
     if after.record.state == ApprovalState::Revoked {
         // The row names the authenticated record's kind on every surface.
-        calls.append(AuditEntry::new_approval_revoked(
-            before.record.kind.kind_name(),
-            nonce,
-            origin,
-            attribution,
-            uuid::Uuid::new_v4().to_string(),
-        )).map_err(|_| failure(
-            "audit.append_failed",
-            "The approval record is revoked, but its audit row cannot be appended. Retrying does not repair the audit row.",
-        ))?;
+        let outcome = calls
+            .append(AuditEntry::new_approval_revoked(
+                before.record.kind.kind_name(),
+                nonce,
+                origin,
+                attribution,
+                uuid::Uuid::new_v4().to_string(),
+            ))
+            .map_err(|error| unrecorded_failure(&error))?;
+        if outcome == OperatorRowOutcome::Queued {
+            view.audit_row = Some(outcome.label());
+        }
         // The committed revocation stands whether or not its evidence leaves.
         if let Err(error) = calls.release(&after.record) {
             tracing::warn!(
@@ -141,7 +170,7 @@ fn revoke_with(
             );
         }
     }
-    Ok(project(&after))
+    Ok(view)
 }
 
 /// The facade performs no operation transition during revocation.
@@ -190,21 +219,12 @@ impl RevocationCalls for &DurableRevocations {
         .map_err(|error| store_failure(&error))
     }
 
-    fn append(&mut self, entry: AuditEntry) -> Result<(), ()> {
-        let writer = match &self.row_sink {
-            Some(row_sink) => match row_sink().map_err(|_| ())? {
-                OperatorRowSink::Writer(writer) => writer,
-                // The outbox accepts the row, but its drain refuses the kind
-                // and with it every later payment.
-                OperatorRowSink::Outbox(_) => return Err(()),
-            },
-            None => {
-                open_audit_writer(&self.profile, ProfileOrigin::Persisted, &self.name)
-                    .map_err(|_| ())?
-                    .0
-            }
+    fn append(&mut self, entry: AuditEntry) -> Result<OperatorRowOutcome, WalletError> {
+        let sink = match &self.row_sink {
+            Some(row_sink) => row_sink()?,
+            None => acquire_operator_row_sink(&self.profile, &self.name, WriterHold::Process)?,
         };
-        writer.lock().map_err(|_| ())?.append(entry).map_err(|_| ())
+        append_operator_row(&sink, &self.name, entry)
     }
 
     /// Releases `record`'s evidence, then sweeps every other retained ended
@@ -273,7 +293,7 @@ impl RevocationCalls for HeldRevocations<'_> {
         .map_err(|error| store_failure(&error))
     }
 
-    fn append(&mut self, entry: AuditEntry) -> Result<(), ()> {
+    fn append(&mut self, entry: AuditEntry) -> Result<OperatorRowOutcome, WalletError> {
         RevocationCalls::append(&mut self.inner, entry)
     }
 
@@ -285,10 +305,10 @@ impl RevocationCalls for HeldRevocations<'_> {
 }
 
 /// Renders the view as one `name: value` line per field; an absent time prints
-/// `none`.
+/// `none`, and `audit_row` has a line only when it is present.
 fn render_view(view: &RevocationView) -> String {
     let optional = |value: Option<u64>| value.map_or_else(|| "none".to_owned(), |n| n.to_string());
-    [
+    let mut fields = vec![
         ("state", view.state.clone()),
         ("expired", view.expired.to_string()),
         (
@@ -302,11 +322,15 @@ fn render_view(view: &RevocationView) -> String {
         ("consent_at_ms", optional(view.consent_at_ms)),
         ("revoked_at_ms", optional(view.revoked_at_ms)),
         ("closed_at_ms", optional(view.closed_at_ms)),
-    ]
-    .into_iter()
-    .map(|(key, value)| format!("{key}: {}", escape_for_terminal(&value)))
-    .collect::<Vec<_>>()
-    .join("\n")
+    ];
+    if let Some(audit_row) = view.audit_row {
+        fields.push(("audit_row", audit_row.to_owned()));
+    }
+    fields
+        .into_iter()
+        .map(|(key, value)| format!("{key}: {}", escape_for_terminal(&value)))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Prints the view or the refusal in the selected format and returns the exit
@@ -460,6 +484,9 @@ pub(super) mod tests {
             core: ProtectedConsentFixture,
             kind: ApprovedKind,
         ) -> Self {
+            // An earlier test of this name can leave its writer cached, and the
+            // registry refuses this fixture's log under it.
+            stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(core.name());
             let unpublished =
                 stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::new(
                     core.name(),
@@ -1207,7 +1234,7 @@ pub(super) mod tests {
             }
             RevocationCalls::revoke(&mut self.real, id)
         }
-        fn append(&mut self, entry: AuditEntry) -> Result<(), ()> {
+        fn append(&mut self, entry: AuditEntry) -> Result<OperatorRowOutcome, WalletError> {
             self.calls.push("append");
             let nonce = self.real_nonce();
             assert_eq!(
@@ -1218,7 +1245,9 @@ pub(super) mod tests {
                 ApprovalState::Revoked
             );
             if self.fail_append {
-                return Err(());
+                return Err(
+                    stellar_agent_network::audit_acquisition::writer_open_failed(&self.real.name),
+                );
             }
             RevocationCalls::append(&mut self.real, entry)
         }
@@ -1382,8 +1411,17 @@ pub(super) mod tests {
                 }
                 "append-error" => {
                     let error = result.unwrap_err();
-                    assert_eq!(error.code, "audit.append_failed");
-                    assert!(error.message.contains("record is revoked"));
+                    assert_eq!(error.code, "audit.chain_key_unavailable");
+                    let cause =
+                        stellar_agent_network::audit_acquisition::writer_open_failed(f.core.name());
+                    assert_eq!(
+                        error.message,
+                        format!(
+                            "The approval record is revoked, but its audit row cannot be \
+                             appended: {}. Retrying does not repair the audit row.",
+                            cause.message()
+                        )
+                    );
                     assert_eq!(f.view().record.state, ApprovalState::Revoked);
                 }
                 _ => assert_eq!(result.unwrap().state, "revoked"),
@@ -2288,7 +2326,11 @@ pub(super) mod tests {
                 (Listener::Local(handle), browser)
             }
         }
-        fn request(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
+        pub(in crate::commands::approve) fn request(
+            &self,
+            method: &str,
+            path: &str,
+        ) -> reqwest::RequestBuilder {
             self.client
                 .request(method.parse().unwrap(), format!("{}{path}", self.address))
                 .header("host", self.origin.split_once("://").unwrap().1)
@@ -2455,30 +2497,183 @@ pub(super) mod tests {
         assert_eq!(log.matches("\"approval_revoked\"").count(), 1);
     }
 
-    /// Beside a draining holder a revocation takes effect and queues no row,
-    /// because the drain refuses its kind: the holder drains as before.
+    /// The surfaces a revocation answers on: the command in both formats, and
+    /// the inbox over HTTP.
+    #[derive(Debug, Clone, Copy)]
+    enum Answer {
+        Json,
+        Table,
+        Inbox,
+    }
+
+    impl Answer {
+        const ALL: [Self; 3] = [Self::Json, Self::Table, Self::Inbox];
+
+        /// Revokes the fixture's entry and returns whether the surface reports
+        /// success, with the text it answers.
+        async fn revoke(self, f: &Fixture) -> (bool, String) {
+            let format = match self {
+                Self::Inbox => {
+                    let (listener, browser) =
+                        Browser::start_with_context(f, false, f.serving_context()).await;
+                    let response = browser.revoke(&f.entry.approval_nonce).await;
+                    let answer = (response.status() == 200, response.text().await.unwrap());
+                    listener.shutdown().await;
+                    return answer;
+                }
+                Self::Json => "json",
+                Self::Table => "table",
+            };
+            crate::common::render::take_rendered_raw_for_test();
+            let parsed = Command::try_parse_from([
+                "approve",
+                "revoke",
+                "--id",
+                &f.entry.approval_nonce,
+                "--profile",
+                f.core.name(),
+                "--output",
+                format,
+            ])
+            .unwrap();
+            let code = super::super::dispatch(parsed.args).await;
+            let rendered = crate::common::render::take_rendered_raw_for_test();
+            (code == 0, rendered.join("\n"))
+        }
+
+        /// The answer's line or field for a queued row.
+        fn queued(self) -> &'static str {
+            match self {
+                Self::Table => "audit_row: queued",
+                Self::Json | Self::Inbox => "\"audit_row\":\"queued\"",
+            }
+        }
+    }
+
+    /// The JSON text without whitespace, so one pattern matches both the
+    /// command's and the inbox's layout.
+    fn compact(text: &str) -> String {
+        serde_json::from_str::<Value>(text)
+            .map_or_else(|_| text.to_owned(), |value| value.to_string())
+    }
+
+    /// Beside a draining holder a revocation takes effect and queues its row,
+    /// and its answer says so. A second run writes no row and names none. The
+    /// holder then writes the row.
     #[tokio::test]
     #[serial_test::serial(clock)]
     #[serial_test::serial]
-    async fn a_revocation_beside_a_draining_holder_leaves_its_outbox() {
-        use stellar_agent_approval_ui::decision::Outcome;
-        let f = Fixture::new();
-        mint_audit_key(f.core.name()).await;
-        let mut holder = f.keyed_writer();
-        let outbox =
-            crate::common::consent::consent_outbox(f.core.profile(), f.core.name()).unwrap();
-        outbox
-            .append(&AuditEntry::new_profile_resumed("fixture", true, "queued"))
-            .unwrap();
-        let before = std::fs::read(outbox.path()).unwrap();
-        let outcome = revoke_in(&f, &f.serving_context());
-        let Outcome::RevocationRefused(error) = outcome else {
-            panic!("the row is not appended: {outcome:?}")
-        };
-        assert_eq!(error.code, "audit.append_failed");
-        assert_eq!(f.view().record.state, ApprovalState::Revoked);
-        assert_eq!(std::fs::read(outbox.path()).unwrap(), before);
-        assert_eq!(holder.drain_outbox().unwrap(), 1);
+    async fn a_revocation_beside_a_draining_holder_queues_its_row() {
+        for answer in Answer::ALL {
+            let f = Fixture::new();
+            mint_audit_key(f.core.name()).await;
+            let mut holder = f.keyed_writer();
+            let outbox =
+                crate::common::consent::consent_outbox(f.core.profile(), f.core.name()).unwrap();
+            outbox
+                .append(&AuditEntry::new_profile_resumed("fixture", true, "queued"))
+                .unwrap();
+            let (revoked, text) = answer.revoke(&f).await;
+            assert!(revoked, "{answer:?}: {text}");
+            assert!(
+                compact(&text).contains(answer.queued()),
+                "{answer:?}: {text}"
+            );
+            assert_eq!(f.view().record.state, ApprovalState::Revoked);
+            let queue = std::fs::read(outbox.path()).unwrap();
+            // The page of a revoked request offers no second revocation.
+            let again = match answer {
+                Answer::Inbox => Answer::Json,
+                command => command,
+            };
+            let (revoked, text) = again.revoke(&f).await;
+            assert!(revoked, "{answer:?}: {text}");
+            assert!(!text.contains("audit_row"), "{answer:?}: {text}");
+            assert_eq!(std::fs::read(outbox.path()).unwrap(), queue);
+            assert_eq!(holder.drain_outbox().unwrap(), 2);
+            let log = std::fs::read_to_string(f.core.audit_path()).unwrap();
+            let row: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+            assert_eq!(row["kind"], "approval_revoked");
+            assert_eq!(
+                row["origin"],
+                if matches!(answer, Answer::Inbox) {
+                    "serve"
+                } else {
+                    "cli"
+                }
+            );
+        }
+    }
+
+    /// When neither the log nor the outbox takes the row, the approval is
+    /// revoked, and the answer names the code and the cause of the failure: a
+    /// failed write to the outbox, or a full one.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_revocation_without_a_row_names_the_cause() {
+        use stellar_agent_core::audit_log::outbox::{MAX_OUTBOX_ROWS, test_seam};
+        for (queued, code, cause) in [
+            (0, "audit.chain_key_unavailable", "cannot be audited"),
+            (
+                MAX_OUTBOX_ROWS,
+                "audit.outbox_full",
+                "the audit outbox holds ",
+            ),
+        ] {
+            for answer in Answer::ALL {
+                let f = Fixture::new();
+                mint_audit_key(f.core.name()).await;
+                let mut holder = f.keyed_writer();
+                let outbox =
+                    crate::common::consent::consent_outbox(f.core.profile(), f.core.name())
+                        .unwrap();
+                for _ in 0..queued {
+                    outbox
+                        .append(&AuditEntry::new_profile_resumed("fixture", true, "queued"))
+                        .unwrap();
+                }
+                if queued == 0 {
+                    test_seam::arm_partial_write(outbox.path(), 5);
+                }
+                let (revoked, text) = answer.revoke(&f).await;
+                test_seam::disarm(outbox.path());
+                assert!(!revoked, "{answer:?}: {text}");
+                for part in [
+                    code,
+                    "The approval record is revoked, but its audit row cannot be appended: ",
+                    cause,
+                    ". Retrying does not repair the audit row.",
+                ] {
+                    assert!(text.contains(part), "{answer:?} {part}: {text}");
+                }
+                assert_eq!(f.view().record.state, ApprovalState::Revoked);
+                assert_eq!(holder.drain_outbox().unwrap(), queued);
+            }
+        }
+    }
+
+    /// A payment proves its audit log ready before it signs. That proof drains
+    /// the queued revocation row and stands.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_payment_after_a_queued_revocation_passes_the_outbox_check() {
+        let f = Fixture::from_core(ProtectedConsentFixture::new("revocation-then-payment"));
+        let name = f.core.name();
+        mint_audit_key(name).await;
+        let holder = f.keyed_writer();
+        let (revoked, text) = Answer::Json.revoke(&f).await;
+        assert!(revoked, "{text}");
+        assert!(compact(&text).contains(Answer::Json.queued()), "{text}");
+        drop(holder);
+        let ready = stellar_agent_network::checked::audit_readiness::audit_readiness(
+            f.core.profile(),
+            name,
+        );
+        assert!(ready.is_ok(), "{ready:?}");
+        let log = std::fs::read_to_string(f.core.audit_path()).unwrap();
+        assert_eq!(log.matches("\"approval_revoked\"").count(), 1);
     }
 
     /// Revokes through the listener that `serve::run` starts and installs.
@@ -3034,6 +3229,11 @@ pub(super) mod tests {
         hostile.state = "pending\nforged\u{1b}[31m".to_owned();
         let escaped = render_view(&hostile);
         assert_eq!(escaped.lines().count(), 7);
+        hostile.audit_row = Some(OperatorRowOutcome::Queued.label());
+        assert_eq!(
+            render_view(&hostile),
+            format!("{escaped}\naudit_row: queued")
+        );
         assert!(!escaped.contains('\u{1b}'));
         let output = format!(
             "{}{}{}",

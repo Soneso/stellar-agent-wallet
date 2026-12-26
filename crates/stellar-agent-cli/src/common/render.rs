@@ -20,6 +20,7 @@
 use std::io::Write;
 
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
+use stellar_agent_core::error::insert_detail;
 
 /// Separates the code from the message in a `--output table` error line.
 ///
@@ -304,35 +305,17 @@ pub(crate) struct WithPreview<T: serde::Serialize, P: serde::Serialize> {
 ///
 /// A failure after a command's preview stage still reports the preview, so
 /// the operator sees what the command was about to sign. Every field the
-/// failure's `details` object already carries is kept beside it. A `details`
-/// value that is not an object, such as a string, is kept under
-/// `details.detail` so the preview can sit beside it. An envelope without an
-/// error is returned unchanged.
+/// failure's `details` already carries is kept beside it, as [`insert_detail`]
+/// describes. An envelope without an error is returned unchanged.
 #[must_use]
 pub(crate) fn with_preview_detail(
     mut envelope: Envelope<()>,
     preview: serde_json::Value,
 ) -> Envelope<()> {
     if let Some(error) = envelope.error.as_mut() {
-        let mut details = details_object(error.details.take());
-        details.insert("preview".to_owned(), preview);
-        error.details = Some(serde_json::Value::Object(details));
+        insert_detail(&mut error.details, "preview", preview);
     }
     envelope
-}
-
-/// Returns `details` as an object that takes further fields.
-///
-/// A value that is not an object is kept under `detail`, and an absent one
-/// gives an empty object.
-pub(crate) fn details_object(
-    details: Option<serde_json::Value>,
-) -> serde_json::Map<String, serde_json::Value> {
-    match details {
-        Some(serde_json::Value::Object(map)) => map,
-        Some(other) => serde_json::Map::from_iter([("detail".to_owned(), other)]),
-        None => serde_json::Map::new(),
-    }
 }
 
 /// Appends `sentence` to `message`, after a period when the message does not

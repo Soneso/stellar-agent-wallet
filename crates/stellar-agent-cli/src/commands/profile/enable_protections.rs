@@ -46,10 +46,18 @@
 //! before its first write: the bounds of the rebound body with
 //! `authority_status = "requires_signature"`. It summarizes the bytes
 //! `sign-policy` signs from the written body, with the sequence signing
-//! assigns against the pin the ceremony leaves. A preview that cannot be
+//! assigns against the pin the ceremony leaves. It is `null` only when no
+//! signed policy was read and no policy pin exists; the pin step then
+//! refuses. A pin whose lock file is missing cannot be read and refuses before
+//! the preview with `policy.pin_absent`. The preview's `window_state` says whether spending history is
+//! recorded (`recorded`) or not (`no_history`), read without a lock or a
+//! write. Window state that does not verify refuses before the preview with
+//! the code `--check` reports for it, mostly `policy.window_state_unverifiable`;
+//! this command is no way out of that state. A preview that cannot be
 //! written refuses with `profile.spending_preview_unwritable` and writes
 //! nothing. Every later refusal carries the preview at
-//! `error.details.preview`, and the result repeats it as `spending_summary`.
+//! `error.details.preview`, and the result repeats `spending_summary` and
+//! `window_state`.
 //! A full binding writes `classic_max_fee_per_op_stroops = 10000` into
 //! `[protections]` or `[mainnet]` when the body states no fee cap, and keeps an authored one.
 
@@ -115,6 +123,13 @@ use stellar_agent_network::{
 };
 
 type Failure = (&'static str, String);
+
+/// `window_state` of a profile without a window state file and without its
+/// generation counter: nothing was spent under it.
+const WINDOW_STATE_NO_HISTORY: &str = "no_history";
+
+/// `window_state` of a profile whose window state file is there and verifies.
+const WINDOW_STATE_RECORDED: &str = "recorded";
 
 /// Random byte length of the installation nonce (256-bit preimage for the
 /// SHA-256 `installation_nonce_sha256` binding verified by
@@ -535,22 +550,22 @@ pub(super) fn execute(
                 .join("; "))
         },
     );
+    // The body inspection runs on an empty memory store; the window state is
+    // read separately, authenticated and without writing.
+    let inspection = owner.map(|owner| {
+        inspect_verified_policy(
+            &PolicyLoad {
+                path: policy_path,
+                profile,
+                profile_name: name,
+                owner_pubkey: &owner,
+                owner_source: OwnerKeySource::Keyring,
+                window_path: window.path(),
+            },
+            PolicyStateStore::new(),
+        )
+    });
     if args.check {
-        // The body inspection runs on an empty memory store; the window state
-        // is read separately, authenticated and without writing.
-        let inspection = owner.clone().map(|owner| {
-            inspect_verified_policy(
-                &PolicyLoad {
-                    path: policy_path,
-                    profile,
-                    profile_name: name,
-                    owner_pubkey: &owner,
-                    owner_source: OwnerKeySource::Keyring,
-                    window_path: window.path(),
-                },
-                PolicyStateStore::new(),
-            )
-        });
         // The installed body's bounds, labeled by the outcome of its
         // verified load; `null` when no signed body was read.
         let spending_summary = inspected_summary(&inspection, profile);
@@ -576,28 +591,13 @@ pub(super) fn execute(
     }
     let oracle_host = staged_oracle_host(profile)?;
     check_stored_configuration(name, profile, profile_dir)?;
-    // The signed body the installation holds, read after loading persisted
-    // window state (dropping to `None` if `window.load_into` fails); the
-    // preview summarizes the bound body only when one was read.
-    let installed = {
-        let state = PolicyStateStore::new();
-        match (window.load_into(name, profile, &state), owner.as_ref()) {
-            (Ok(()), Ok(owner)) => {
-                inspect_verified_policy(
-                    &PolicyLoad {
-                        path: policy_path,
-                        profile,
-                        profile_name: name,
-                        owner_pubkey: owner,
-                        owner_source: OwnerKeySource::Keyring,
-                        window_path: window.path(),
-                    },
-                    state,
-                )
-                .document
-            }
-            _ => None,
-        }
+    let window_state = if window.has_history(profile).map_err(|error| {
+        let error = TotalUsageError::State(error);
+        (error.code(), error.to_string())
+    })? {
+        WINDOW_STATE_RECORDED
+    } else {
+        WINDOW_STATE_NO_HISTORY
     };
     let raw = std::fs::read_to_string(policy_path)
         .map_err(|e| precondition(format!("policy_file: {e}")))?;
@@ -653,9 +653,9 @@ pub(super) fn execute(
         args.rotate,
         profile.protection_requirements(),
     )?;
-    // The result names the hosts the written protections table carries: a
+    // The audit row and the result name the hosts the written protections table carries: a
     // rotation of a bound table keeps its signed hosts, and an absent or
-    // non-string field reads as `null`.
+    // non-string field reads as `null`, in the row as an empty string.
     let written_table = protections_item(&rewritten)
         .ok()
         .flatten()
@@ -670,12 +670,17 @@ pub(super) fn execute(
         (written_host("endpoint_host"), written_host("oracle_host"));
     // The bounds of the bytes the owner signs next, before the first write:
     // the rebound body with the sequence signing assigns it.
-    let preview_pin = installed
-        .as_ref()
-        .map(|_| signing_pin(name, profile, window.path(), &body))
-        .transpose()?;
+    let signed_body = inspection
+        .is_ok_and(|inspection| inspection.document.is_some())
+        .then_some(&body);
+    let preview_pin = signing_pin(name, profile, window.path(), signed_body)?;
     let spending_summary = signing_summary(&rewritten, preview_pin, profile)?;
-    preview.show(spending_summary.as_ref(), None, OutputFormat::Json)?;
+    preview.show_with(
+        spending_summary.as_ref(),
+        None,
+        &[("window_state", window_state.into())],
+        OutputFormat::Json,
+    )?;
     let _authoring = acquire(policy_path)?;
     let current = std::fs::read_to_string(policy_path)
         .map_err(|e| precondition(format!("policy_file: {e}")))?;
@@ -689,9 +694,7 @@ pub(super) fn execute(
     if exists && read_pin_checked(name, profile, window.path())? == PinState::Absent {
         return Err(state_changed());
     }
-    if let Some(pin) = preview_pin
-        && signing_pin(name, profile, window.path(), &body)? != pin
-    {
+    if signing_pin(name, profile, window.path(), signed_body)? != preview_pin {
         return Err(state_changed());
     }
     #[cfg(test)]
@@ -708,7 +711,7 @@ pub(super) fn execute(
     ));
     audit.event_kind = EventKind::MainnetEnablementMinted {
         profile: name.into(),
-        endpoint_host: host.clone(),
+        endpoint_host: written_endpoint_host.clone().unwrap_or_default(),
         installation_nonce_sha256: digest.clone(),
         rotated: exists,
     };
@@ -737,6 +740,7 @@ pub(super) fn execute(
         "rotated": exists,
         "next": next,
         "spending_summary": spending_summary,
+        "window_state": window_state,
     }))
 }
 
@@ -837,19 +841,27 @@ fn refuse_absent_pin(
     ))
 }
 
-/// The pinned sequence `sign-policy` reads after this ceremony: the
+/// The pinned sequence `sign-policy` reads after this ceremony: that of the
 /// existing pin, which [`ensure_policy_pin`] preserves, or else the sequence
-/// of the signed `body` it pins.
+/// of `signed_body`, the installed policy when its signature was read, which
+/// it pins. `None` without both, when it refuses.
+///
+/// # Errors
+///
+/// `policy.pin_absent` for a pin entry whose lock file is missing, since the
+/// pin then exists and its sequence cannot be read, or the code of the lock or
+/// pin read failure.
 fn signing_pin(
     name: &str,
     profile: &Profile,
     window_path: &Path,
-    body: &toml_edit::DocumentMut,
-) -> Result<Option<i64>, Failure> {
-    use stellar_agent_core::policy::v1::verified::read_pin_without_creating;
-    match read_pin_without_creating(window_path, profile).map_err(|e| pin_read_failure(name, e))? {
-        PinState::Present(pin) => Ok(Some(pin.sequence())),
-        PinState::Absent => Ok(body.get("sequence").and_then(toml_edit::Item::as_integer)),
+    signed_body: Option<&toml_edit::DocumentMut>,
+) -> Result<Option<Option<i64>>, Failure> {
+    match read_pin_checked(name, profile, window_path)? {
+        PinState::Present(pin) => Ok(Some(Some(pin.sequence()))),
+        PinState::Absent => {
+            Ok(signed_body.map(|body| body.get("sequence").and_then(toml_edit::Item::as_integer)))
+        }
     }
 }
 
@@ -888,7 +900,8 @@ fn inspected_summary(
     })
 }
 
-/// The rebound signing body's bounds before publication, when a body was read.
+/// The rebound signing body's bounds before publication, when [`signing_pin`]
+/// found the sequence signing builds on.
 fn signing_summary(
     rewritten: &toml_edit::DocumentMut,
     preview_pin: Option<Option<i64>>,
@@ -1666,6 +1679,10 @@ mod tests {
                 .open(self.dir.path().join("audit.jsonl"))
                 .unwrap();
             writeln!(file, "{}", serde_json::to_string(entry).unwrap()).unwrap();
+        }
+        fn last_audit_row(&self) -> serde_json::Value {
+            let log = std::fs::read_to_string(self.dir.path().join("audit.jsonl")).unwrap();
+            serde_json::from_str(log.lines().last().unwrap()).unwrap()
         }
         fn run_with(
             &self,
@@ -3226,12 +3243,12 @@ mod tests {
             old.to_string()
         );
     }
-    /// A rotation of a bound table keeps its signed hosts, and the result
-    /// reports those hosts, not the ones the profile names after its oracle
-    /// URL moved.
+    /// A rotation of a bound table keeps its signed hosts, and the result and
+    /// the audit row name those hosts, not the ones the profile names after
+    /// its URLs moved.
     #[test]
     #[serial]
-    fn rotate_reports_the_bound_hosts_after_the_oracle_url_moved() {
+    fn rotate_reports_the_bound_hosts_after_the_urls_moved() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3240,7 +3257,12 @@ mod tests {
         fixture.signed_body(7);
         fixture.profile.oracle_provider_url =
             Some(url::Url::parse("https://moved-oracle.example.invalid").unwrap());
+        fixture.profile.rpc_url = "https://moved-rpc.example.invalid".to_owned();
         if let Some(providers) = fixture.profile.providers.as_mut() {
+            providers.primary = Some(PrimaryProviderRecord::new(
+                "Primary operator",
+                "moved-rpc.example.invalid",
+            ));
             providers.oracle = Some(ProviderRecord::new(
                 "Oracle operator",
                 "moved-oracle.example.invalid",
@@ -3257,6 +3279,10 @@ mod tests {
         let output = fixture.run().unwrap();
         assert_eq!(output["oracle_host"], ORACLE, "{output}");
         assert_eq!(output["endpoint_host"], "rpc.example.invalid", "{output}");
+        assert_eq!(
+            fixture.last_audit_row()["endpoint_host"],
+            "rpc.example.invalid"
+        );
         let doc = std::fs::read_to_string(fixture.path())
             .unwrap()
             .parse::<toml_edit::DocumentMut>()
@@ -3264,10 +3290,11 @@ mod tests {
         assert_eq!(doc["mainnet"]["oracle_host"].as_str(), Some(ORACLE));
     }
     /// A rotation of a table without `oracle_host` binds in full, while a
-    /// bound table with a non-string `oracle_host` keeps it and reports none.
+    /// bound table with non-string hosts keeps them and reports none; the
+    /// audit row then names an empty host.
     #[test]
     #[serial]
-    fn rotate_binds_absent_oracle_host_in_full_and_keeps_non_string_oracle_host() {
+    fn rotate_binds_absent_oracle_host_in_full_and_keeps_non_string_hosts() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3284,16 +3311,21 @@ mod tests {
                 table.remove("oracle_host").unwrap();
             } else {
                 table.insert("oracle_host", toml_edit::value(1));
+                table.insert("endpoint_host", toml_edit::value(1));
             }
             std::fs::write(fixture.path(), doc.to_string()).unwrap();
             fixture.args.rotate = true;
             let output = fixture.run().unwrap();
+            let row_host = fixture.last_audit_row()["endpoint_host"].clone();
             if absent {
                 assert_eq!(output["oracle_host"], ORACLE, "{output}");
+                assert_eq!(output["endpoint_host"], "rpc.example.invalid", "{output}");
+                assert_eq!(row_host, "rpc.example.invalid");
             } else {
                 assert_eq!(output["oracle_host"], serde_json::Value::Null, "{output}");
+                assert_eq!(output["endpoint_host"], serde_json::Value::Null, "{output}");
+                assert_eq!(row_host, "");
             }
-            assert_eq!(output["endpoint_host"], "rpc.example.invalid", "{output}");
             let doc = std::fs::read_to_string(fixture.path())
                 .unwrap()
                 .parse::<toml_edit::DocumentMut>()
@@ -4370,6 +4402,68 @@ mod tests {
         );
         assert_eq!(summary["classic_max_fee_per_op_stroops"], fee);
         assert_eq!(result["spending_summary"], *summary);
+        assert_eq!(preview["window_state"], "no_history");
+        assert_eq!(result["window_state"], "no_history");
+    }
+
+    /// A pin names the sequence signing builds on, so a body nobody signed yet
+    /// is summarized too, and one whose sequence signing refuses stops here.
+    #[test]
+    #[serial]
+    fn a_pinned_installation_previews_an_unsigned_body() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fixture = Fixture::new();
+        fixture.run().unwrap();
+        fixture.args.rotate = true;
+        let output = fixture.run().unwrap();
+        assert_eq!(output["spending_summary"]["sequence"], 2, "{output}");
+
+        let raw = std::fs::read_to_string(fixture.path()).unwrap();
+        let mut body = raw.parse::<toml_edit::DocumentMut>().unwrap();
+        body.remove("signature");
+        body["sequence"] = toml_edit::value(0);
+        std::fs::write(fixture.path(), body.to_string()).unwrap();
+        fixture.preview.borrow_mut().clear();
+        let before = wallet_state(&fixture);
+        let (code, detail) = fixture.run().unwrap_err();
+        assert_eq!(code, "profile.enable_protections_precondition");
+        assert_eq!(detail, "policy_file: the sequence must be in 1..=i64::MAX");
+        assert!(fixture.preview.borrow().is_empty());
+        assert_eq!(wallet_state(&fixture), before);
+    }
+
+    /// A pin whose lock file is missing cannot be read, so a first enablement
+    /// refuses before a preview that would name another sequence, and writes
+    /// nothing.
+    #[test]
+    #[serial]
+    fn a_first_enablement_refuses_a_pin_without_its_lock_file_before_the_preview() {
+        use stellar_agent_core::policy::state_lock::window_lock_path;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let fixture = Fixture::new();
+        fixture.put_pin(5);
+        std::fs::remove_file(window_lock_path(
+            &fixture.window,
+            &fixture.profile.policy_window_state_key_id,
+        ))
+        .unwrap();
+        let pin = stellar_agent_core::profile::schema::policy_pin_entry_ref(
+            &fixture.profile.policy_window_state_key_id,
+        );
+        let stored_pin = get(&pin);
+        assert!(stored_pin.is_some());
+        let before = wallet_state(&fixture);
+        assert_eq!(
+            fixture.run().unwrap_err(),
+            ("policy.pin_absent", missing_pin_lock_detail("operator"))
+        );
+        assert!(fixture.preview.borrow().is_empty());
+        assert_eq!(wallet_state(&fixture), before);
+        assert_eq!(get(&pin), stored_pin);
     }
 
     /// The preview summarizes the bytes `sign-policy` signs from the rebound

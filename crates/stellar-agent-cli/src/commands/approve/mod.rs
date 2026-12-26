@@ -81,9 +81,9 @@ pub(crate) struct ApproveArgs {
 enum ApproveSubcommand {
     /// Take back an approval, so that nothing more happens under it.
     ///
-    /// Works on protected profiles only. A used approval can be taken back while its time window
-    /// is open; after that the command changes nothing. A transaction that was already sent is
-    /// not canceled.
+    /// Only an approval of a protected profile can be taken back. A used approval can be taken
+    /// back while its time window is open; after that the command changes nothing. A transaction
+    /// that was already sent is not canceled.
     ///
     /// On standard testnet, reject a waiting approval in `approve serve`, or let it expire.
     Revoke(revoke::RevokeArgs),

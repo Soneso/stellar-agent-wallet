@@ -1404,7 +1404,7 @@ A witness refusal answers `simulation.divergence`, `network.witness_unavailable`
 with `x402.payment_build_failed`. Results carry `cross_check`. On standard testnet, a
 failure after admission keeps the admitted spend.
 
-On a protected profile both payment tools read the enrolled payer for `minimum_reserve` and `balance_floor`. On standard testnet `minimum_reserve` fails closed and a matched `balance_floor` refuses with `account.unread`.
+On a protected profile both payment tools read the enrolled payer for `minimum_reserve` and `balance_floor`. That read rests on the primary endpoint alone, because the x402 witness does not cover the payer's account. On standard testnet `minimum_reserve` fails closed and a matched `balance_floor` refuses with `account.unread`.
 
 ### Mainnet x402 calls
 

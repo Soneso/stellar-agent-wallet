@@ -57,11 +57,11 @@ const PAYEE_MUX_ID: u64 = 7;
 /// The native balance the local endpoint reports for the payer, the test
 /// support envelope's default account balance.
 const PAYER_BALANCE_STROOPS: i64 = 100_000_000_000;
-/// How long before the payment's instant a floor fixture commits the
+/// How long before the operation's instant a floor fixture commits the
 /// store's first write: the 300 s establishment allowance of the native
 /// coverage marker that write sets, plus 5 s, so that the endpoint's close
 /// time of now lies past the marker's admissible close time.
-const COVERAGE_LEAD_MS: u64 = 305_000;
+pub(super) const COVERAGE_LEAD_MS: u64 = 305_000;
 const CREATE_TOOL: &str = "stellar_x402_create_payment";
 const AUTHENTICATED_TOOL: &str = "stellar_x402_authenticated_payment";
 

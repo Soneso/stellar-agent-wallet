@@ -5,7 +5,7 @@
 //! mainnet has no default endpoint. A v1 mainnet file whose endpoint breaks
 //! the endpoint rule cannot become a v2 profile the loader accepts. Both are
 //! the operator's to repair in the file, so neither may surface as
-//! `internal.unexpected_state`.
+//! `internal.unexpected_state`. A save that fails reports `io.profile_save`.
 //!
 //! # Hermetic fixtures
 //!
@@ -51,18 +51,28 @@ fn write_v1_profile(home: &Path, name: &str, chain_id: &str, rpc_url: Option<&st
 /// Runs `stellar-agent profile migrate <name>` and returns the exit code and
 /// stdout.
 fn run_migrate(home: &Path, name: &str) -> (i32, String) {
-    let output = stellar_agent_test_support::cli_child::cli_command(
+    run_migrate_child(home, name, |_| {})
+}
+
+/// [`run_migrate`] on a child that `change` alters before it starts.
+fn run_migrate_child(
+    home: &Path,
+    name: &str,
+    change: impl FnOnce(&mut std::process::Command),
+) -> (i32, String) {
+    let mut command = stellar_agent_test_support::cli_child::cli_command(
         env!("CARGO_BIN_EXE_stellar-agent"),
         home,
     )
-    .expect("isolated CLI child")
-    .args(["profile", "migrate", name])
-    .env("STELLAR_AGENT_HOME", home)
-    .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
-    .env("STELLAR_AGENT_HEADLESS_KEYRING_KEY", HEADLESS_KEY)
-    .env_remove("STELLAR_AGENT_PROFILE")
-    .output()
-    .expect("binary runs");
+    .expect("isolated CLI child");
+    command
+        .args(["profile", "migrate", name])
+        .env("STELLAR_AGENT_HOME", home)
+        .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
+        .env("STELLAR_AGENT_HEADLESS_KEYRING_KEY", HEADLESS_KEY)
+        .env_remove("STELLAR_AGENT_PROFILE");
+    change(&mut command);
+    let output = command.output().expect("binary runs");
     (
         output.status.code().expect("process exits with a code"),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -121,6 +131,104 @@ fn a_missing_profile_reports_not_found() {
         "validation.profile_not_found",
         "{stdout}"
     );
+}
+
+fn error_message(stdout: &str) -> String {
+    let json: Value = serde_json::from_str(stdout.trim()).expect("one JSON envelope");
+    json["error"]["message"]
+        .as_str()
+        .expect("an error message")
+        .to_owned()
+}
+
+/// A version without a migration path and a key that version 1 does not have
+/// are the operator's to correct. The file stays, and the key stays out of the
+/// text.
+#[test]
+fn an_unknown_version_or_key_reports_config_invalid_and_keeps_the_file() {
+    const SECRET_WORD: &str = "correcthorsebatterystaple";
+    let v1 = |home: &Path| write_v1_profile(home, "treasury", "stellar:testnet", None);
+    for (from, to, expected) in [
+        (
+            "version = 1\n",
+            "version = 4\n".to_owned(),
+            "this wallet reads profile versions 2 and 3 and migrates version 1",
+        ),
+        (
+            "version = 1\n",
+            format!("version = 1\n{SECRET_WORD} = 1\n"),
+            "1 unknown key(s) at the top level; version 1 has version, chain_id,",
+        ),
+        (
+            "[mcp_signer_default]\n",
+            format!("[mcp_signer_default]\n{SECRET_WORD} = 1\n"),
+            "1 unknown key(s) in [mcp_signer_default]; version 1 has service, account there",
+        ),
+    ] {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
+        let path = v1(home.path());
+        let body = std::fs::read_to_string(&path)
+            .expect("fixture reads")
+            .replace(from, &to);
+        std::fs::write(&path, &body).expect("fixture writes");
+        let (code, stdout) = run_migrate(home.path(), "treasury");
+        assert_eq!(code, 1, "{stdout}");
+        assert_eq!(error_code(&stdout), "validation.config_invalid", "{stdout}");
+        assert!(error_message(&stdout).contains(expected), "{stdout}");
+        assert!(!stdout.contains(SECRET_WORD), "{stdout}");
+        assert_eq!(std::fs::read_to_string(&path).expect("file reads"), body);
+    }
+}
+
+/// A folder that denies the write reports `io.profile_save` with the kind of
+/// the error and no path, and the file stays.
+#[cfg(unix)]
+#[test]
+fn a_failed_save_reports_the_profile_save_code() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
+    let path = write_v1_profile(home.path(), "treasury", "stellar:testnet", None);
+    let before = std::fs::read(&path).expect("fixture reads");
+    let profiles = home.path().join("profiles");
+    // With its lock file in place the command fails at the write itself.
+    std::fs::write(profiles.join("treasury.profile.lock"), "").expect("lock file writes");
+    let mode = |mode| {
+        std::fs::set_permissions(&profiles, std::fs::Permissions::from_mode(mode)).expect("mode");
+    };
+    mode(0o500);
+    let writes_anyway = std::fs::File::create(profiles.join("probe")).is_ok();
+    let (code, stdout) = run_migrate(home.path(), "treasury");
+    mode(0o700);
+    // A process with CAP_DAC_OVERRIDE writes the folder despite its mode.
+    if writes_anyway {
+        assert_eq!(code, 0, "{stdout}");
+        return;
+    }
+    assert_eq!(code, 1, "{stdout}");
+    assert_eq!(error_code(&stdout), "io.profile_save", "{stdout}");
+    assert_eq!(
+        error_message(&stdout),
+        "io (profile save): permission denied"
+    );
+    assert_eq!(std::fs::read(&path).expect("file reads"), before);
+}
+
+/// Without a state folder there is no profile directory to save to.
+#[test]
+fn a_missing_state_folder_reports_the_profile_save_code() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("temp home");
+    let path = write_v1_profile(home.path(), "treasury", "stellar:testnet", None);
+    let before = std::fs::read(&path).expect("fixture reads");
+    let (code, stdout) = run_migrate_child(home.path(), "treasury", |command| {
+        command.env_remove("STELLAR_AGENT_HOME");
+    });
+    assert_eq!(code, 1, "{stdout}");
+    assert_eq!(error_code(&stdout), "io.profile_save", "{stdout}");
+    assert_eq!(
+        error_message(&stdout),
+        "io (profile save): could not determine the profile directory"
+    );
+    assert_eq!(std::fs::read(&path).expect("file reads"), before);
 }
 
 /// The control: a v1 mainnet file with an HTTPS endpoint migrates.

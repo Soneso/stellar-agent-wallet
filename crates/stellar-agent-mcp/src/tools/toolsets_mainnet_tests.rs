@@ -1404,6 +1404,7 @@ async fn public_refreshed_toolset_deadline_clips_to_grant_end() {
                 stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(now);
             let key = super::common::load_attestation_key(run.f.server.security_profile()).unwrap();
             let grant = build_attested_grant(
+                stellar_agent_core::approval::fixtures::approval_nonce(),
                 TOOLSET.into(),
                 INSTALL.into(),
                 "1.0.0".into(),
@@ -2143,6 +2144,7 @@ impl Run {
         let key = super::common::load_attestation_key(self.f.server.security_profile()).unwrap();
         record_first_invoke_grant(
             "operator",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             TOOLSET,
             INSTALL,
             "1.0.0",
@@ -2183,6 +2185,16 @@ impl Run {
 
     /// Applies `edit` to the source account that both endpoints report.
     fn edit_source(&self, edit: impl Fn(&mut stellar_xdr::AccountEntry)) {
+        let entries = self.edited_entries(edit);
+        *self.control.entries.lock().unwrap() = Some(entries.clone());
+        *self.oracle_control.entries.lock().unwrap() = Some(entries);
+    }
+
+    /// The primary's entries with `edit` applied to the source account.
+    fn edited_entries(
+        &self,
+        edit: impl Fn(&mut stellar_xdr::AccountEntry),
+    ) -> Vec<serde_json::Value> {
         use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
         use stellar_xdr::{LedgerEntryData, Limits, ReadXdr, WriteXdr};
         let key = account_ledger_key_xdr(self.f.envelope.source());
@@ -2207,8 +2219,7 @@ impl Run {
                 entry["xdr"] = data.to_xdr_base64(Limits::none()).unwrap().into();
             }
         }
-        *self.control.entries.lock().unwrap() = Some(entries.clone());
-        *self.oracle_control.entries.lock().unwrap() = Some(entries);
+        entries
     }
 
     async fn invoke(&self, action: &str, args: Value) -> Value {
@@ -3355,6 +3366,68 @@ async fn restricted_canonical_commit_refuses_unfunded_outer_floor() {
             "{inner:?}: nothing minted"
         );
         assert!(run.control.sent().is_empty(), "{inner:?}: nothing sent");
+    }
+}
+
+/// A primary that inflates the balance in every floor read, and reports the
+/// true one only for the witness of the commit, moves nothing below the floor. The confirmed balance decides, on the direct route and under the
+/// outer rule of the toolset route.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn a_commit_floor_decides_on_the_confirmed_balance() {
+    use super::common::tests::mainnet::{cover_native_history, with_floor};
+    // 100 000 000 000 stroops minus the payment of 10 and its fee of 100.
+    const LEFT: i64 = 99_999_999_890;
+    /// The readiness check of the canonical rebuild, whose account read the
+    /// witness compares. The entry check precedes it; the floor reads of the
+    /// surface and of the signing resolution follow.
+    const REBUILD_CHECK: usize = 2;
+    for toolset in [false, true] {
+        for (minimum, code) in [(LEFT + 1, Some("account.floor_refused")), (LEFT, None)] {
+            let label = format!("toolset {toolset}, minimum {minimum}");
+            let tool = if toolset {
+                "stellar_toolset_invoke"
+            } else {
+                "stellar_pay_commit"
+            };
+            let run = Run::with_policy(
+                "allow",
+                "allow",
+                &["propose-transaction", "sign-payment"],
+                |raw| with_floor(&raw, tool, minimum),
+            )
+            .await;
+            cover_native_history(&run.f);
+            let honest = run.edited_entries(|_| {});
+            let inflated = run.edited_entries(|account| account.balance *= 2);
+            *run.control.entries.lock().unwrap() = Some(inflated.clone());
+            let args = Tool::Pay.prepare_args(&run.f);
+            let prepared = run.prepare_route(&args, false).await;
+            assert_eq!(prepared["ok"], true, "{label}: {prepared}");
+            run.grant(args["destination"].as_str().unwrap());
+            let checks = std::sync::atomic::AtomicUsize::new(0);
+            let primary = run.control.clone();
+            run.control.on_request(move |method| {
+                if method == "getHealth" {
+                    let entries = if checks.fetch_add(1, Ordering::SeqCst) + 1 == REBUILD_CHECK {
+                        &honest
+                    } else {
+                        &inflated
+                    };
+                    *primary.entries.lock().unwrap() = Some(entries.clone());
+                }
+            });
+            let result = run
+                .commit_route(run.commit_args(args, &prepared), toolset)
+                .await;
+            assert_eq!(result["error"]["code"].as_str(), code, "{label}: {result}");
+            let effects = usize::from(code.is_none());
+            assert_eq!(authorizations(&run.f).len(), effects, "{label}");
+            assert_eq!(run.control.sent().len(), effects, "{label}");
+            assert_eq!(run.oracle_control.count("getLedgerEntries"), 1, "{label}");
+        }
     }
 }
 

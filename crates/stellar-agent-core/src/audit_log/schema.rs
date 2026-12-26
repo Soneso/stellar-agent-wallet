@@ -937,7 +937,7 @@ impl From<&crate::policy::v1::value::ValueLeg> for ValueLegRecord {
     }
 }
 
-/// The category of long-lived key material a profile command wrote to the
+/// The category of long-lived key material a command wrote for a profile to the
 /// platform keyring, recorded in [`EventKind::KeyringKeyWritten`].
 ///
 /// Carries only WHICH key slot was written, never any key value. Closed set;
@@ -3917,7 +3917,11 @@ pub enum EventKind {
     MainnetEnablementMinted {
         /// The profile enabled by the ceremony.
         profile: String,
-        /// The normalized RPC endpoint host.
+        /// The RPC endpoint host the rewritten policy carries. A rotation of a
+        /// bound table keeps its signed host, which differs from the host of
+        /// the profile's RPC URL after that URL moved. Empty when the kept
+        /// field is not a string: this field stays a string because earlier
+        /// builds cannot read `null` here.
         endpoint_host: String,
         /// SHA-256 of the installation nonce, in lowercase hex.
         installation_nonce_sha256: String,
@@ -4025,9 +4029,11 @@ pub enum EventKind {
         /// had no outbox file.
         retired_file: Option<String>,
     },
-    /// The operator acknowledges lost queued operator rows after the decided
-    /// approvals are removed from the approval inbox and the toolset grants
-    /// are revoked.
+    /// The operator acknowledges lost queued operator rows. The row precedes
+    /// the removal of the decided approvals from the approval inbox and the
+    /// revocation of the toolset grants. A run that stops between them is
+    /// repeated and writes another row, so the counts of several rows can
+    /// include one permission twice.
     AuditOutboxLossAcknowledged {
         /// Number of rows committed in the keyring.
         expected_rows: u64,
@@ -4035,9 +4041,10 @@ pub enum EventKind {
         found_rows: u64,
         /// Redacted and bounded operator-supplied reason.
         reason: String,
-        /// Decided approvals removed from the approval inbox before this row.
+        /// Decided approvals in the approval inbox that the acknowledgement
+        /// removes after this row.
         revoked_approvals: usize,
-        /// Toolset grants revoked before this row.
+        /// Toolset grants that the acknowledgement revokes after this row.
         revoked_grants: usize,
     },
     /// The audit log's entry-tag boundary: from this row on, every entry

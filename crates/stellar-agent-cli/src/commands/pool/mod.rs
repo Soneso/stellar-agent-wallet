@@ -47,8 +47,8 @@ enum PoolSubcommand {
 
     /// Show how many accounts the pool has.
     ///
-    /// This reads only the profile. It cannot see which accounts another process is using, so
-    /// all of them count as free.
+    /// This reads the profile and, while a pool creation is pending, its receipt. It cannot see
+    /// which accounts another process is using, so all of them count as free.
     Status(status::PoolStatusArgs),
 }
 

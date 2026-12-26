@@ -27,8 +27,9 @@
 //! written or queued in the audit outbox. A row that cannot be appended
 //! keeps the halt:
 //!
-//! - a marker that cannot be read, such as a directory at its path, refuses
-//!   with `profile.halt_unreadable` and writes no row;
+//! - a marker that cannot be read, such as a directory, a link or a special
+//!   file at its path, refuses with `profile.halt_unreadable` and writes no
+//!   row; `profile halt` replaces a link or a special file;
 //! - a row that cannot be appended refuses with its audit code and leaves the
 //!   marker in place;
 //! - a marker that cannot be removed after the row refuses with
@@ -97,12 +98,13 @@ use stellar_agent_core::profile::halt::{
 };
 use stellar_agent_core::profile::name::shell_word;
 use stellar_agent_core::profile::schema::{Profile, canonical_data_root};
-use stellar_agent_network::audit_acquisition;
 use stellar_agent_network::keyring::init_platform_keyring_store;
 use uuid::Uuid;
 
 use super::{key_ops::validate_nonblank_reason, profile_target};
-use crate::common::consent::{WriterHold, acquire_operator_row_sink};
+use crate::common::consent::{
+    OperatorRowOutcome, WriterHold, acquire_operator_row_sink, append_operator_row,
+};
 use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::{print_error, print_success, sanitize_for_table};
@@ -173,9 +175,18 @@ enum AuditRowOutcome {
 impl AuditRowOutcome {
     fn label(self) -> &'static str {
         match self {
-            Self::Written => "written",
-            Self::Queued => "queued",
+            Self::Written => OperatorRowOutcome::Written.label(),
+            Self::Queued => OperatorRowOutcome::Queued.label(),
             Self::NotWritten => "not_written",
+        }
+    }
+}
+
+impl From<OperatorRowOutcome> for AuditRowOutcome {
+    fn from(outcome: OperatorRowOutcome) -> Self {
+        match outcome {
+            OperatorRowOutcome::Written => Self::Written,
+            OperatorRowOutcome::Queued => Self::Queued,
         }
     }
 }
@@ -283,7 +294,7 @@ pub(super) fn run_halt(args: &HaltArgs) -> i32 {
     let audit_row = match operator_row_sink(&profile, name)
         .and_then(|sink| append_operator_row(&sink, name, entry))
     {
-        Ok(outcome) => outcome,
+        Ok(outcome) => outcome.into(),
         Err(error) => {
             tracing::warn!(
                 profile = %name,
@@ -354,7 +365,7 @@ pub(super) fn run_resume(args: &ResumeArgs) -> i32 {
         operator_row_sink(&profile, name).and_then(|sink| append_operator_row(&sink, name, entry));
     if !was_halted {
         let audit_row = match recorded {
-            Ok(outcome) => outcome,
+            Ok(outcome) => outcome.into(),
             Err(error) => {
                 tracing::warn!(
                     profile = %name,
@@ -371,7 +382,7 @@ pub(super) fn run_resume(args: &ResumeArgs) -> i32 {
     // Halted: the row is committed while the marker still stops every agent
     // action, and the marker is removed only after it.
     let audit_row = match recorded {
-        Ok(outcome) => outcome,
+        Ok(outcome) => outcome.into(),
         Err(error) => {
             tracing::warn!(
                 profile = %name,
@@ -443,29 +454,6 @@ fn print_resumed(
 fn operator_row_sink(profile: &Profile, name: &str) -> Result<OperatorRowSink, WalletError> {
     init_platform_keyring_store()?;
     acquire_operator_row_sink(profile, name, WriterHold::Process)
-}
-
-/// Appends `entry` through `sink`.
-fn append_operator_row(
-    sink: &OperatorRowSink,
-    name: &str,
-    entry: AuditEntry,
-) -> Result<AuditRowOutcome, WalletError> {
-    match sink {
-        OperatorRowSink::Writer(writer) => {
-            let mut guard = writer
-                .lock()
-                .map_err(|_| audit_acquisition::writer_open_failed(name))?;
-            audit_acquisition::append_strict(&mut guard, name, entry)?;
-            Ok(AuditRowOutcome::Written)
-        }
-        OperatorRowSink::Outbox(outbox) => {
-            outbox.append(&entry).map_err(|error| {
-                stellar_agent_core::audit_log::audit_writer_refusal(name, &error)
-            })?;
-            Ok(AuditRowOutcome::Queued)
-        }
-    }
 }
 
 /// The data root the marker lives under.

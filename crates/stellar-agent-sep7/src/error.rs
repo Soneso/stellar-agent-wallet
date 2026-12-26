@@ -72,11 +72,15 @@ pub enum Sep7Error {
 
     /// The `stellar.toml` of the `origin_domain` could not be fetched or parsed.
     ///
-    /// The cause goes to the log only.
-    #[error("SEP-7 stellar.toml fetch failed for origin_domain: {authority_hint}")]
+    /// Neither field holds the fetched URL, a redirect target or a query.
+    #[error("SEP-7 stellar.toml fetch failed for origin_domain: {authority_hint}: {reason}")]
     TomlFetchFailed {
         /// The domain and the fixed path, `<domain>/.well-known/stellar.toml`.
         authority_hint: String,
+        /// Why the fetch or the parse failed, as
+        /// [`CounterpartyError::quoted_cause`](stellar_agent_network::counterparty::CounterpartyError::quoted_cause)
+        /// gives it.
+        reason: String,
     },
 
     /// The fetched `stellar.toml` has no `URI_REQUEST_SIGNING_KEY`.

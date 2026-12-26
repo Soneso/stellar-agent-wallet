@@ -398,3 +398,82 @@ fn a_repin_to_the_body_during_the_check_reports_no_usage() {
     let owner = fixture.owner.verifying_key().to_bytes();
     assert_repin_race(&fixture, digest, Pin::new(2, digest, owner).unwrap());
 }
+
+/// An earlier build's window state is only read: neither an unwritable
+/// preview nor a completed rotation rewrites the file or its generation. The
+/// preview and the answer say that history is recorded.
+#[test]
+#[serial]
+fn the_ceremony_reads_an_earlier_window_state_without_rewriting_it() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let mut fixture = Fixture::new();
+    fixture.put_pin(1);
+    fixture.args.rotate = true;
+    seal_total_rows(
+        &PersistedWindowStore::at_path(fixture.window.clone()),
+        &fixture.profile,
+        EARLIER_BUILD_VERSION,
+        None,
+        &[(1, "total:native", 6, None)],
+    );
+    let before = wallet_state(&fixture);
+    let (code, _) = fixture.run_into(&mut render::FailingWriter::Write).unwrap_err();
+    assert_eq!(code, "profile.spending_preview_unwritable");
+    assert_eq!(wallet_state(&fixture), before);
+
+    let window = std::fs::read(&fixture.window).unwrap();
+    let output = fixture.run().unwrap();
+    let preview: serde_json::Value = serde_json::from_slice(&fixture.preview.borrow()).unwrap();
+    assert_eq!(preview["window_state"], "recorded");
+    assert_eq!(output["window_state"], "recorded");
+    assert!(output["spending_summary"].is_object(), "{output}");
+    assert_eq!(std::fs::read(&fixture.window).unwrap(), window);
+    assert_eq!(wallet_state(&fixture).3, before.3, "the generation");
+}
+
+/// Window state that does not verify refuses the ceremony before its preview
+/// and before any write: an altered file, a file without its key, and a
+/// generation without its file.
+#[test]
+#[serial]
+fn unverifiable_window_state_refuses_the_ceremony_before_its_preview() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    type Damage = fn(&Fixture);
+    let damages: [(&str, Damage); 3] = [
+        ("altered file", |fixture| {
+            std::fs::write(&fixture.window, b"{").unwrap();
+        }),
+        ("removed key", |fixture| {
+            let key = &fixture.profile.policy_window_state_key_id;
+            keyring_core::Entry::new(&key.service, &key.account)
+                .unwrap()
+                .delete_credential()
+                .unwrap();
+        }),
+        ("removed file", |fixture| std::fs::remove_file(&fixture.window).unwrap()),
+    ];
+    for (label, damage) in damages {
+        let mut fixture = Fixture::new();
+        fixture.run().unwrap();
+        fixture.sign_rewritten_and_verify(2);
+        fixture.args.rotate = true;
+        seal_total_rows(
+            &PersistedWindowStore::at_path(fixture.window.clone()),
+            &fixture.profile,
+            TOTAL_INTENTS_VERSION,
+            None,
+            &[],
+        );
+        damage(&fixture);
+        fixture.preview.borrow_mut().clear();
+        let before = wallet_state(&fixture);
+        let (code, _) = fixture.run().unwrap_err();
+        assert_eq!(code, "policy.window_state_unverifiable", "{label}");
+        assert!(fixture.preview.borrow().is_empty(), "{label}");
+        assert_eq!(wallet_state(&fixture), before, "{label}");
+    }
+}

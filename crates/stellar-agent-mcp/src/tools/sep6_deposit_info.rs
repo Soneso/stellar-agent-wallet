@@ -243,8 +243,8 @@ pub(super) fn check_transfer_server<'a>(
 ///
 /// # Errors
 ///
-/// `anchor.fetch_failed` with the cause when `fetch` fails, and the refusals
-/// of [`transfer_server_from_toml`].
+/// `anchor.fetch_failed` with the cause for a failure of `fetch`, and the
+/// refusals of [`transfer_server_from_toml`].
 pub(super) async fn resolve_transfer_server(
     input: TransferServerInput<'_>,
     chain: Caip2,
@@ -262,7 +262,7 @@ pub(super) async fn resolve_transfer_server(
             let toml = fetch(domain).await.map_err(|error| {
                 anchor_refusal(&AnchorError::AnchorFetchFailed {
                     authority_hint: stellar_toml_location(domain),
-                    detail: error.to_string(),
+                    detail: error.quoted_cause(),
                 })
             })?;
             transfer_server_from_toml(domain, &toml, chain, toml_key, read)
@@ -295,7 +295,7 @@ fn transfer_server_from_toml(
         })
     };
     // The parser names a position, a field or a rule, and no text of the file.
-    let mut sep1 = parse_minimal_sep1(toml).map_err(|error| undecodable(error.to_string()))?;
+    let mut sep1 = parse_minimal_sep1(toml).map_err(|error| undecodable(error.quoted_cause()))?;
     let url = read(&mut sep1)
         .ok_or_else(|| undecodable(format!("stellar.toml does not declare {toml_key}")))?;
     let expected = chain.network_passphrase();
@@ -584,20 +584,26 @@ pub(super) mod tests {
             (
                 failed("resolved address is in a private or reserved range"),
                 "anchor.fetch_failed",
-                "fetch failed at anchor.example/.well-known/stellar.toml: counterparty \
-                 stellar.toml fetch failed: resolved address is in a private or reserved range",
+                "fetch failed at anchor.example/.well-known/stellar.toml: \
+                 \"resolved address is in a private or reserved range\"",
             ),
             (
                 failed("network error: connection refused"),
                 "anchor.fetch_failed",
-                "fetch failed at anchor.example/.well-known/stellar.toml: counterparty \
-                 stellar.toml fetch failed: network error: connection refused",
+                "fetch failed at anchor.example/.well-known/stellar.toml: \
+                 \"network error: connection refused\"",
             ),
             (
                 Ok("TRANSFER_SERVER=\"http://anchor.example\"\n".to_owned()),
                 "anchor.response_decode_failed",
-                "decode failed at anchor.example/.well-known/stellar.toml: counterparty \
-                 stellar.toml parse failed: TRANSFER_SERVER: must be an https:// URL",
+                "decode failed at anchor.example/.well-known/stellar.toml: \
+                 \"TRANSFER_SERVER: must be an HTTPS URL\"",
+            ),
+            (
+                Ok("TRANSFER_SERVER=1\n".to_owned()),
+                "anchor.response_decode_failed",
+                "decode failed at anchor.example/.well-known/stellar.toml: \
+                 \"TRANSFER_SERVER: must be a string\"",
             ),
         ] {
             let refused = resolve_transfer_server(
@@ -705,28 +711,38 @@ pub(super) mod tests {
     }
 
     /// Without a usable transfer server the tool refuses before any request;
-    /// the refusal of absent inputs names the argument of this tool.
+    /// the refusal of absent inputs names the argument of this tool, and the one
+    /// of a URL in place of a domain does not repeat it.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn a_refused_transfer_server_names_the_fault() {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let fixture = Fixture::new();
-        for (direct, code, message) in [
+        for (domain, direct, code, message) in [
             (
+                None,
                 None,
                 "anchor.invalid_domain",
                 "either anchor_domain or transfer_server must be provided",
             ),
             (
+                None,
                 Some("http://example.invalid"),
                 "anchor.invalid_direct_url",
                 "transfer server URL must use https://",
             ),
+            (
+                Some("https://user:secret@anchor.example"),
+                None,
+                "anchor.fetch_failed",
+                "fetch failed at anchor_domain: the value must be a public host name in \
+                 lowercase, such as testanchor.stellar.org",
+            ),
         ] {
             let result = fixture
                 .server()
-                .stellar_sep6_deposit_info(Parameters(args(None, direct)))
+                .stellar_sep6_deposit_info(Parameters(args(domain, direct)))
                 .await
                 .unwrap();
             let (got, text, _) = assert_business_envelope(&result);

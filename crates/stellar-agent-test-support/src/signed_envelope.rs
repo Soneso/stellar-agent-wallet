@@ -338,7 +338,7 @@ pub struct SignedTestEnvelopeBuilder {
     invocation: Option<InvokeHostFunctionOp>,
     fee_bump_source: Option<[u8; 32]>,
     inner_signatures: Option<Vec<SignatureSpec>>,
-    outer_signatures: Vec<SignatureSpec>,
+    outer_signatures: Option<Vec<SignatureSpec>>,
     ledger_overrides: Vec<(String, LedgerAccountOverride)>,
 }
 
@@ -365,7 +365,7 @@ impl SignedTestEnvelopeBuilder {
             invocation: None,
             fee_bump_source: None,
             inner_signatures: None,
-            outer_signatures: Vec::new(),
+            outer_signatures: None,
             ledger_overrides: Vec::new(),
         }
     }
@@ -510,11 +510,20 @@ impl SignedTestEnvelopeBuilder {
             self.fee_bump_source.is_some(),
             "sign_outer requires fee_bump to have been called first"
         );
-        self.outer_signatures.push(SignatureSpec {
-            seed,
-            passphrase: passphrase.to_owned(),
-            hint_override: None,
-        });
+        self.outer_signatures
+            .get_or_insert_with(Vec::new)
+            .push(SignatureSpec {
+                seed,
+                passphrase: passphrase.to_owned(),
+                hint_override: None,
+            });
+        self
+    }
+
+    /// Leaves the outer (fee-bump) transaction with no signatures at all.
+    #[must_use]
+    pub fn unsigned_outer(mut self) -> Self {
+        self.outer_signatures = Some(Vec::new());
         self
     }
 
@@ -671,15 +680,13 @@ impl SignedTestEnvelopeBuilder {
                     ext: FeeBumpTransactionExt::V0,
                 };
 
-                let outer_specs = if self.outer_signatures.is_empty() {
+                let outer_specs = self.outer_signatures.unwrap_or_else(|| {
                     vec![SignatureSpec {
                         seed: fee_seed,
                         passphrase: self.network_passphrase.clone(),
                         hint_override: None,
                     }]
-                } else {
-                    self.outer_signatures.clone()
-                };
+                });
 
                 let tagged =
                     TransactionSignaturePayloadTaggedTransaction::TxFeeBump(fee_bump_tx.clone());

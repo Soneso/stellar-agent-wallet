@@ -955,6 +955,48 @@ fn trustline_mainnet_flag_passes_selection() {
     );
 }
 
+/// A value that is not UTF-8 refuses although a `default` profile exists, and
+/// an explicit `--profile` still wins over it.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_environment_value_refuses_instead_of_selecting_default() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    write_profile(home.path(), "default", DEFAULT_PROFILE_RPC, None);
+    write_profile(home.path(), FLAG_PROFILE, FLAG_PROFILE_RPC, None);
+    let list = |args: &[&str]| {
+        let output = stellar_agent_test_support::cli_child::cli_command(
+            env!("CARGO_BIN_EXE_stellar-agent"),
+            home.path(),
+        )
+        .unwrap()
+        .args(["counterparty", "list"])
+        .args(args)
+        .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
+        .env("STELLAR_AGENT_HEADLESS_KEYRING_KEY", HEADLESS_KEY)
+        .env(
+            "STELLAR_AGENT_PROFILE",
+            std::ffi::OsStr::from_bytes(b"def\xffault"),
+        )
+        .output()
+        .unwrap();
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), envelope)
+    };
+    let (code, refused) = list(&[]);
+    assert_eq!(code, Some(1), "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("must contain only printable ASCII characters"),
+        "{refused}"
+    );
+    let (code, listed) = list(&["--profile", FLAG_PROFILE]);
+    assert_eq!(code, Some(0), "{listed}");
+    assert!(listed.to_string().contains(FLAG_PROFILE), "{listed}");
+}
+
 fn assert_registration_environment_refuses(verb: &str, extra: &[&str]) {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     write_mainnet_profile(home.path(), "mainnet", UNREACHABLE_HTTPS_RPC);

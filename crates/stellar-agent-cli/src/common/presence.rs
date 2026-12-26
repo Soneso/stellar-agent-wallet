@@ -76,10 +76,13 @@ pub(crate) fn stored_intent(
     )
 }
 
-/// How the operator receives a passkey ceremony URL.
+/// How the operator receives the URL of a protected page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenMode {
+    /// The command opens the browser through a private redirect file and
+    /// prints no URL.
     Private,
+    /// The command prints the URL on stderr and opens no browser.
     Operator,
 }
 
@@ -113,7 +116,12 @@ impl OpenMode {
                     eprintln!("Browser launch attempted in test mode.");
                     return Err(std::io::Error::other("test browser unavailable"));
                 }
-                crate::common::private_open::open_private(url, opener).map(Some)
+                crate::common::private_open::open_private(
+                    url,
+                    crate::common::private_open::Handoff::Private,
+                    opener,
+                )
+                .map(Some)
             }
         }
     }
@@ -211,7 +219,7 @@ pub(crate) async fn acquire_presence_with_mode(
 async fn acquire_signed_presence(
     config: stellar_agent_approval_ui::PresenceConfig,
 ) -> Result<VerifiedPresence, WalletError> {
-    let interrupt = register_interrupt().await;
+    let interrupt = register_interrupt(tokio::signal::ctrl_c()).await;
     let entry = config.entry.clone();
     let handle = stellar_agent_approval_remote::start_remote_presence(config)
         .await
@@ -261,10 +269,13 @@ pub(crate) mod bound_listener {
     }
 }
 
-/// Polls the signal future before binding so startup cannot expose an unhandled interrupt.
-pub(crate) async fn register_interrupt() -> impl std::future::Future<Output = std::io::Result<()>> {
-    use std::future::Future as _;
-    let mut signal = Box::pin(tokio::signal::ctrl_c());
+/// Polls `signal` once, which installs the handler of a Ctrl-C future, and
+/// returns the rest of its wait. A caller awaits this before it announces a
+/// listener, so an early interrupt still ends the command cleanly.
+pub(crate) async fn register_interrupt(
+    signal: impl std::future::Future<Output = std::io::Result<()>>,
+) -> impl std::future::Future<Output = std::io::Result<()>> {
+    let mut signal = Box::pin(signal);
     let ready = std::future::poll_fn(|cx| {
         std::task::Poll::Ready(match signal.as_mut().poll(cx) {
             std::task::Poll::Ready(result) => Some(result),
@@ -1214,6 +1225,26 @@ mod tests {
             let (stdout, stderr) = capture(name).unwrap();
             assert_url_output(&stdout, &stderr);
         }
+    }
+
+    /// Private mode prints no URL, so its redirect page sends the operator to a
+    /// new run and not to an address in the terminal.
+    #[test]
+    fn a_private_redirect_page_names_a_new_run() {
+        let mut page = None;
+        let guard = OpenMode::Private
+            .open("http://localhost:4100/approve/token", |file_url| {
+                page = crate::common::private_open::handoff_probe::page_at(file_url);
+                Ok(())
+            })
+            .unwrap();
+        assert!(guard.is_some());
+        let page = page.unwrap();
+        assert!(
+            page.contains("press Ctrl-C in the terminal and run the command again."),
+            "{page}"
+        );
+        assert!(!page.contains("the address the command printed"), "{page}");
     }
 
     /// The literal is the name `child_command` sets for a captured test.

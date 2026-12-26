@@ -46,7 +46,7 @@
 
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
 use sha2::{Digest, Sha256};
-use stellar_agent_core::error::{NetworkError, ProtocolError, WalletError};
+use stellar_agent_core::error::{MissingSignatures, NetworkError, ProtocolError, WalletError};
 use stellar_xdr::{
     DecoratedSignature, FeeBumpTransactionInnerTx, Hash, MuxedAccount, Transaction,
     TransactionEnvelope, TransactionSignaturePayloadTaggedTransaction,
@@ -133,8 +133,10 @@ pub(crate) async fn verify_signature_network_binding(
     // signed and whose inner transaction is not carries no authority for the
     // inner operations, and counting across groups would let the outer
     // signature stand in for the missing inner one.
-    if groups.iter().any(|g| g.signatures.is_empty()) {
-        return Err(WalletError::Network(NetworkError::EnvelopeUnsigned));
+    if let Some(missing) = missing_signatures(&groups) {
+        return Err(WalletError::Network(NetworkError::EnvelopeUnsigned {
+            missing,
+        }));
     }
 
     // One round trip covers every account that already exists. Accounts the
@@ -179,9 +181,24 @@ pub(crate) async fn verify_signature_network_binding(
     Ok(latest_ledger)
 }
 
+/// Which transactions of an envelope carry no signatures, or `None` when each
+/// carries one. `groups` are those of [`signature_groups`].
+fn missing_signatures(groups: &[SignatureGroup<'_>]) -> Option<MissingSignatures> {
+    match groups {
+        [transaction] if transaction.signatures.is_empty() => Some(MissingSignatures::Transaction),
+        [outer, inner] => match (outer.signatures.is_empty(), inner.signatures.is_empty()) {
+            (true, false) => Some(MissingSignatures::FeeBump),
+            (false, true) => Some(MissingSignatures::Inner),
+            (true, true) => Some(MissingSignatures::FeeBumpAndInner),
+            (false, false) => None,
+        },
+        _ => None,
+    }
+}
+
 /// Splits an envelope into the signature groups that must be verified, each
 /// carrying the payload its signatures cover and the accounts that may have
-/// signed it.
+/// signed it. The outer transaction of a fee bump comes first.
 fn signature_groups(
     envelope: &TransactionEnvelope,
 ) -> Result<Vec<SignatureGroup<'_>>, WalletError> {

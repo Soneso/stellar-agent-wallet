@@ -347,6 +347,11 @@ async fn trustline_commit_full_round_trip_succeeds_with_string_encoded_limit() {
         .collect();
     let issuer = account_ledger_key_xdr(USDC_TESTNET_ISSUER);
     let holder = account_ledger_key_xdr(&source_g);
+    let trustline = stellar_agent_test_support::xdr_fixtures::trustline_ledger_key_xdr(
+        &source_g,
+        "USDC",
+        USDC_TESTNET_ISSUER,
+    );
     assert_eq!(
         accounts,
         [
@@ -354,6 +359,7 @@ async fn trustline_commit_full_round_trip_succeeds_with_string_encoded_limit() {
             holder.clone(),
             holder.clone(),
             issuer,
+            trustline,
             holder
         ]
     );
@@ -1017,8 +1023,9 @@ async fn trustline_endpoint(seed: [u8; 32]) -> (MockServer, String) {
     (server, source_g)
 }
 
-/// Answers a source read that requests the held trustline with the source
-/// account and that trustline, and every other request through `inner`.
+/// Answers a read that requests the held trustline with that trustline, after
+/// the source account when the read requests it too, and every other request
+/// through `inner`.
 struct HeldTrustlineResponder {
     inner: TrustlineSubmitSuccessRpcResponder,
     trustline_key_xdr: String,
@@ -1033,24 +1040,20 @@ impl Respond for HeldTrustlineResponder {
         }
         let request_value: serde_json::Value =
             serde_json::from_slice(&request.body).unwrap_or_default();
+        let entries: Vec<_> = [
+            (&self.inner.source_key_xdr, &self.inner.source_xdr),
+            (&self.trustline_key_xdr, &self.trustline_xdr),
+        ]
+        .into_iter()
+        .filter(|(key, _)| body.contains(key.as_str()))
+        .map(
+            |(key, xdr)| serde_json::json!({"key": key, "xdr": xdr, "lastModifiedLedgerSeq": 1000}),
+        )
+        .collect();
         ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "jsonrpc": "2.0",
             "id": request_value.get("id").cloned().unwrap_or_else(|| serde_json::json!(1)),
-            "result": {
-                "entries": [
-                    {
-                        "key": self.inner.source_key_xdr,
-                        "xdr": self.inner.source_xdr,
-                        "lastModifiedLedgerSeq": 1000
-                    },
-                    {
-                        "key": self.trustline_key_xdr,
-                        "xdr": self.trustline_xdr,
-                        "lastModifiedLedgerSeq": 1000
-                    }
-                ],
-                "latestLedger": 1001
-            },
+            "result": {"entries": entries, "latestLedger": 1001},
         }))
     }
 }

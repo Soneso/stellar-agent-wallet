@@ -50,9 +50,12 @@
 //!
 //! # Exit codes
 //!
-//! - `0`: shutdown after Ctrl-C.
-//! - `1`: failure to start (profile not found, keyring init, port in use), or a
-//!   protected local inbox that does not stop cleanly.
+//! - `0`: a clean shutdown after Ctrl-C.
+//! - `1`: failure to start (profile not found, keyring init, port in use), or an
+//!   unclean shutdown: the wait for Ctrl-C fails, the server does not stop
+//!   within its deadline, or the redirect file cannot be removed. Stderr then
+//!   holds `approve serve: <cause>`; under `--open-by-operator` the JSON
+//!   envelope holds the cause instead.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -71,7 +74,7 @@ use stellar_agent_network::keyring::init_platform_keyring_store;
 use crate::commands::profile::policy_check::guard_consent_operator_open;
 use crate::common::consent::{WriterHold, acquire_operator_row_sink};
 use crate::common::help;
-use crate::common::presence::OpenMode;
+use crate::common::presence::{OpenMode, register_interrupt};
 use crate::common::private_open;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::render_json;
@@ -99,7 +102,8 @@ pub(super) struct ServeArgs {
     #[arg(long = "port", default_value_t = 0, value_name = "PORT")]
     port: u16,
 
-    /// Print the address instead of opening the browser; standard testnet only.
+    /// Print the address instead of opening the browser; standard testnet only. No effect with
+    /// `--remote`.
     #[arg(long = "no-open")]
     no_open: bool,
 
@@ -131,9 +135,9 @@ pub(super) struct ServeArgs {
 
 /// Runs `stellar-agent approve serve`.
 ///
-/// Returns `1` on any failure to start; once the server is running it awaits
-/// Ctrl-C and returns `0`, or `1` when a protected local inbox does not stop
-/// cleanly.
+/// Returns `1` on any failure to start. Once the server is running it awaits
+/// Ctrl-C and returns the code of [`shutdown_code`]: `0` after a clean
+/// shutdown of the local or the remote inbox, `1` otherwise.
 ///
 /// # Panics
 ///
@@ -240,6 +244,7 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
             profile.remote_approval.as_ref(),
             context,
             page_identity,
+            tokio::signal::ctrl_c(),
         )
         .await;
     }
@@ -293,8 +298,7 @@ pub(super) async fn run(args: ServeArgs) -> i32 {
             private_open::browser_opener,
             tokio::signal::ctrl_c(),
         )
-        .await;
-        0
+        .await
     };
 
     notice_task.abort();
@@ -359,11 +363,8 @@ async fn serve_protected(
             return 1;
         }
     };
-    // Polling installs the signal handler before the listening notice.
-    let mut interrupt = std::pin::pin!(interrupt);
-    let interrupted =
-        std::future::poll_fn(|cx| std::task::Poll::Ready(interrupt.as_mut().poll(cx).is_ready()))
-            .await;
+    // The signal handler is installed before the listening notice.
+    let interrupt = register_interrupt(interrupt).await;
     #[allow(
         clippy::print_stderr,
         reason = "CLI startup notice excludes bearer material"
@@ -371,28 +372,77 @@ async fn serve_protected(
     {
         eprintln!("Protected approval inbox listens on localhost port {port}.");
     }
-    if !interrupted {
-        let _ = interrupt.await;
-    }
+    let waited = interrupt.await;
     let stopped = handle.shutdown().await;
-    let closed = handoff.map(private_open::PrivateOpen::close).transpose();
-    if stopped.is_err() || closed.is_err() {
-        if mode == OpenMode::Operator {
-            render_json(&Envelope::<()>::err(&WalletError::Internal(
+    let code = shutdown_code(
+        waited,
+        stopped,
+        close_handoff(handoff),
+        |cause| match mode {
+            OpenMode::Operator => render_json(&Envelope::<()>::err(&WalletError::Internal(
                 InternalError::UnexpectedState {
-                    detail: "approve.serve_shutdown: the listener did not stop cleanly.".into(),
+                    detail: format!("approve.serve_shutdown: {cause}"),
                 },
-            )));
-        }
-        return 1;
-    }
-    if mode == OpenMode::Operator {
+            ))),
+            OpenMode::Private => print_shutdown_failure(cause),
+        },
+    );
+    if code == 0 && mode == OpenMode::Operator {
         render_json(&Envelope::ok(serde_json::json!({"stopped": true})));
     }
-    0
+    code
 }
 
-/// Runs the started inbox server until `shutdown_signal` resolves (Ctrl-C).
+/// Removes the redirect file of `handoff`, if the browser was opened through
+/// one.
+fn close_handoff(handoff: Option<private_open::PrivateOpen>) -> io::Result<()> {
+    handoff.map_or(Ok(()), private_open::PrivateOpen::close)
+}
+
+/// The exit code of an inbox after its wait for Ctrl-C, the shutdown of its
+/// server and the removal of its redirect file: `0` when all three succeeded.
+/// Otherwise `report` receives every cause on one line, and the code is `1`.
+///
+/// A redirect file that stays is named by its error kind, because the whole
+/// error can hold a path.
+fn shutdown_code(
+    waited: io::Result<()>,
+    stopped: Result<(), impl std::fmt::Display>,
+    closed: io::Result<()>,
+    report: impl FnOnce(&str),
+) -> i32 {
+    let causes: Vec<String> = [
+        waited
+            .err()
+            .map(|e| format!("the wait for Ctrl-C failed: {e}")),
+        stopped
+            .err()
+            .map(|e| format!("the server did not stop cleanly: {e}")),
+        closed
+            .err()
+            .map(|e| format!("the redirect file was not removed: {}", e.kind())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if causes.is_empty() {
+        return 0;
+    }
+    report(&causes.join("; "));
+    1
+}
+
+/// Reports an unclean shutdown on stderr.
+#[allow(
+    clippy::print_stderr,
+    reason = "CLI binary intentional user output: unclean shutdown"
+)]
+fn print_shutdown_failure(cause: &str) {
+    eprintln!("approve serve: {cause}");
+}
+
+/// Runs the started inbox server until `shutdown_signal` resolves (Ctrl-C), and
+/// returns the exit code.
 ///
 /// When `open_browser` is set, opens the bootstrap URL through a private
 /// redirect file first; `opener` receives only the file's URL. The file stays
@@ -405,7 +455,7 @@ async fn serve_until_shutdown(
     open_browser: bool,
     opener: impl FnOnce(&str) -> io::Result<()>,
     shutdown_signal: impl Future<Output = io::Result<()>>,
-) {
+) -> i32 {
     let browser_handoff = if open_browser {
         private_open::open_or_point_to_handoff(
             bootstrap_url,
@@ -416,18 +466,14 @@ async fn serve_until_shutdown(
         None
     };
 
-    if let Err(e) = shutdown_signal.await {
-        tracing::debug!(error = %e, "approve serve: ctrl-c wait failed; shutting down");
-    }
-
-    if let Err(e) = handle.shutdown().await {
-        tracing::debug!(error = %e, "approve serve: shutdown did not complete cleanly");
-    }
-    if let Some(handoff) = browser_handoff
-        && let Err(e) = handoff.close()
-    {
-        tracing::debug!(error.kind = ?e.kind(), "approve serve: redirect file cleanup failed");
-    }
+    let waited = shutdown_signal.await;
+    let stopped = handle.shutdown().await;
+    shutdown_code(
+        waited,
+        stopped,
+        close_handoff(browser_handoff),
+        print_shutdown_failure,
+    )
 }
 
 /// Runs `stellar-agent approve serve --remote`.
@@ -439,6 +485,9 @@ async fn serve_until_shutdown(
 /// fail-closed before touching TLS or the network: `rp_id` must be a DNS
 /// hostname, never an IP literal; `bind` must parse as a `SocketAddr`.
 ///
+/// Serves until `interrupt` resolves (Ctrl-C) and returns the exit code of the
+/// shutdown.
+///
 /// # Panics
 ///
 /// Never panics.
@@ -448,8 +497,8 @@ async fn run_remote(
     remote_config: Option<&stellar_agent_core::profile::schema::RemoteApprovalConfig>,
     context: DecisionContext,
     page_identity: PageIdentity,
+    interrupt: impl Future<Output = io::Result<()>>,
 ) -> i32 {
-    let interrupt = crate::common::presence::register_interrupt().await;
     let Some(remote_config) = remote_config.filter(|c| c.enabled) else {
         let err = WalletError::Internal(InternalError::UnexpectedState {
             detail: "approve.remote_not_configured: profile has no enabled [remote_approval] \
@@ -525,6 +574,8 @@ async fn run_remote(
         }
     };
 
+    // The signal handler is installed before the inbox announces itself.
+    let interrupt = register_interrupt(interrupt).await;
     #[cfg(any(test, feature = "test-helpers"))]
     crate::common::presence::remote_test_ready(&handle).await;
 
@@ -538,14 +589,10 @@ async fn run_remote(
         );
     }
 
-    if let Err(e) = interrupt.await {
-        tracing::debug!(error = %e, "approve serve --remote: ctrl-c wait failed; shutting down");
-    }
-
-    if let Err(e) = handle.shutdown().await {
-        tracing::debug!(error = %e, "approve serve --remote: shutdown did not complete cleanly");
-    }
-    0
+    let waited = interrupt.await;
+    let stopped = handle.shutdown().await;
+    // The remote inbox opens no browser, so it leaves no redirect file.
+    shutdown_code(waited, stopped, Ok(()), print_shutdown_failure)
 }
 
 #[allow(clippy::print_stdout, reason = "CLI signed-origin startup notice")]
@@ -772,19 +819,20 @@ pub(crate) mod tests {
         let listener_tasks = handle.listener_tasks();
         assert_eq!(listener_tasks.len(), 1);
         let probe = HandoffProbe::default();
-        tokio::time::timeout(
+        let code = tokio::time::timeout(
             bound,
             serve_until_shutdown(handle, &url, true, probe.opener(Ok(())), probe.interrupt()),
         )
         .await
         .expect("the shutdown signal ends the serve phase");
+        assert_eq!(code, 0, "a clean shutdown");
         probe.assert_private_handoff(&url, &token);
         crate::common::test_support::assert_listeners_stopped(&listener_tasks, 1);
 
         let (handle, url, token) = start_test_inbox(&dir).await;
         let listener_tasks = handle.listener_tasks();
         let probe = HandoffProbe::default();
-        tokio::time::timeout(
+        let code = tokio::time::timeout(
             bound,
             serve_until_shutdown(
                 handle,
@@ -796,6 +844,7 @@ pub(crate) mod tests {
         )
         .await
         .expect("the shutdown signal ends the serve phase");
+        assert_eq!(code, 0, "the printed URL is the handoff");
         assert!(probe.waited());
         probe.assert_failed_open_left_nothing(&token);
         crate::common::test_support::assert_listeners_stopped(&listener_tasks, 1);
@@ -803,15 +852,214 @@ pub(crate) mod tests {
         let (handle, url, _token) = start_test_inbox(&dir).await;
         let listener_tasks = handle.listener_tasks();
         let probe = HandoffProbe::default();
-        tokio::time::timeout(
+        let code = tokio::time::timeout(
             bound,
             serve_until_shutdown(handle, &url, false, probe.opener(Ok(())), probe.interrupt()),
         )
         .await
         .expect("the shutdown signal ends the serve phase");
+        assert_eq!(code, 0, "no browser was asked for");
         assert!(probe.waited());
         assert!(probe.launched().is_empty());
         crate::common::test_support::assert_listeners_stopped(&listener_tasks, 1);
+    }
+
+    /// An unclean shutdown exits 1 with every cause on one line, and a clean
+    /// one exits 0 and reports nothing. The redirect file is named by its error
+    /// kind alone, because the whole error can hold a path.
+    #[test]
+    fn an_unclean_shutdown_exits_1_and_names_every_cause() {
+        let stop = || Err("a task panicked".to_owned());
+        let close = || {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "/secret/open.html",
+            ))
+        };
+        let wait = || Err(io::Error::other("no signal handler"));
+        for (waited, stopped, closed, expected) in [
+            (Ok(()), Ok(()), Ok(()), None),
+            (
+                wait(),
+                Ok(()),
+                Ok(()),
+                Some("the wait for Ctrl-C failed: no signal handler"),
+            ),
+            (
+                Ok(()),
+                stop(),
+                Ok(()),
+                Some("the server did not stop cleanly: a task panicked"),
+            ),
+            (
+                Ok(()),
+                Ok(()),
+                close(),
+                Some("the redirect file was not removed: permission denied"),
+            ),
+            (
+                Ok(()),
+                stop(),
+                close(),
+                Some(
+                    "the server did not stop cleanly: a task panicked; the redirect file was not \
+                     removed: permission denied",
+                ),
+            ),
+        ] {
+            let mut reported = None;
+            let code = shutdown_code(waited, stopped, closed, |cause| {
+                reported = Some(cause.to_owned());
+            });
+            assert_eq!(reported.as_deref(), expected);
+            assert_eq!(code, i32::from(expected.is_some()));
+        }
+    }
+
+    /// An opener that leaves a file beside the redirect file, so the private
+    /// directory cannot be removed. Returns the directory through `left`.
+    fn opener_that_blocks_cleanup(
+        left: &std::cell::RefCell<std::path::PathBuf>,
+    ) -> impl FnOnce(&str) -> io::Result<()> + '_ {
+        |file_url| {
+            let file = url::Url::parse(file_url).unwrap().to_file_path().unwrap();
+            let directory = file.parent().unwrap().to_owned();
+            std::fs::write(directory.join("left"), b"").unwrap();
+            *left.borrow_mut() = directory;
+            Ok(())
+        }
+    }
+
+    /// Removes the directory [`opener_that_blocks_cleanup`] kept.
+    fn remove_left(left: &std::cell::RefCell<std::path::PathBuf>) {
+        let directory = left.borrow();
+        std::fs::remove_file(directory.join("left")).unwrap();
+        std::fs::remove_dir(&*directory).unwrap();
+    }
+
+    /// Both local inboxes exit 1 when the redirect file stays or the wait for
+    /// Ctrl-C fails, with the cause on stderr. Under operator-open the envelope
+    /// holds the cause instead.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn a_local_inbox_returns_the_code_of_its_shutdown() {
+        const STAYED: &str =
+            "approve serve: the redirect file was not removed: directory not empty";
+        const WAIT: &str = "the wait for Ctrl-C failed: no signal handler";
+        if let Some((_, stderr)) =
+            crate::common::test_support::capture("a_local_inbox_returns_the_code_of_its_shutdown")
+        {
+            assert_eq!(stderr.matches(STAYED).count(), 2, "{stderr}");
+            assert_eq!(
+                stderr.matches(&format!("approve serve: {WAIT}")).count(),
+                1,
+                "{stderr}"
+            );
+            return;
+        }
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let dir = tempfile::tempdir().unwrap();
+        let left = std::cell::RefCell::default();
+
+        let (handle, url, _) = start_test_inbox(&dir).await;
+        let opener = opener_that_blocks_cleanup(&left);
+        let code = serve_until_shutdown(handle, &url, true, opener, async { Ok(()) }).await;
+        assert_eq!(code, 1);
+        remove_left(&left);
+
+        let (handle, url, _) = start_test_inbox(&dir).await;
+        let wait = async { Err(io::Error::other("no signal handler")) };
+        let code = serve_until_shutdown(handle, &url, false, |_| Ok(()), wait).await;
+        assert_eq!(code, 1);
+
+        let (handle, url, _) = start_test_inbox(&dir).await;
+        let opener = opener_that_blocks_cleanup(&left);
+        let code = serve_protected(handle, &url, 0, OpenMode::Private, opener, async { Ok(()) });
+        assert_eq!(code.await, 1);
+        remove_left(&left);
+
+        let (handle, url, _) = start_test_inbox(&dir).await;
+        crate::common::render::take_rendered_for_test();
+        let wait = async { Err(io::Error::other("no signal handler")) };
+        let code = serve_protected(handle, &url, 0, OpenMode::Operator, |_| Ok(()), wait).await;
+        assert_eq!(code, 1);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1, "{rendered:?}");
+        let message = rendered[0]["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!("approve.serve_shutdown: {WAIT}")),
+            "{message}"
+        );
+    }
+
+    /// The remote inbox exits 1 when its wait for Ctrl-C fails and 0 after a
+    /// clean stop.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_remote_inbox_returns_the_code_of_its_shutdown() {
+        let (f, _files) = super::super::revoke::tests::signed_fixture();
+        let profile = f.core.authority().load_current().unwrap().profile().clone();
+        let args = Wrap::try_parse_from(["prog", "--remote", "--confirm-remote-exposure"])
+            .unwrap()
+            .args;
+        for (waited, code) in [(Ok(()), 0), (Err(io::Error::other("no signal handler")), 1)] {
+            let exit = run_remote(
+                &args,
+                f.core.name(),
+                profile.remote_approval.as_ref(),
+                f.context(),
+                page_identity_for(&profile),
+                async { waited },
+            )
+            .await;
+            assert_eq!(exit, code);
+        }
+    }
+
+    /// A remote inbox that refuses to start never polls its interrupt, so it
+    /// installs no Ctrl-C handler. The refusals are the first two and the last
+    /// one, the bind of an occupied port.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_refused_remote_inbox_installs_no_interrupt_handler() {
+        let (f, _files) = super::super::revoke::tests::signed_fixture();
+        let mut profile = f.core.authority().load_current().unwrap().profile().clone();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        profile.remote_approval.as_mut().unwrap().bind = held.local_addr().unwrap().to_string();
+        stellar_agent_core::profile::loader::save(f.core.name(), &profile).unwrap();
+        let confirmed = &["prog", "--remote", "--confirm-remote-exposure"][..];
+        for (flags, configured, refusal) in [
+            (confirmed, false, "approve.remote_not_configured"),
+            (
+                &["prog", "--remote"][..],
+                true,
+                "approve.remote_exposure_not_confirmed",
+            ),
+            (
+                confirmed,
+                true,
+                "approve.remote_serve_start_failed: remote-approval listener bind failed: AddrInUse",
+            ),
+        ] {
+            crate::common::render::take_rendered_for_test();
+            let exit = run_remote(
+                &Wrap::try_parse_from(flags).unwrap().args,
+                f.core.name(),
+                profile.remote_approval.as_ref().filter(|_| configured),
+                f.context(),
+                page_identity_for(&profile),
+                async { panic!("a refused start polls no interrupt") },
+            )
+            .await;
+            assert_eq!(exit, 1, "{refusal}");
+            let rendered = crate::common::render::take_rendered_for_test();
+            let message = rendered[0]["error"]["message"].as_str().unwrap();
+            assert!(message.contains(refusal), "{message}");
+        }
     }
 
     async fn operator_inbox() {

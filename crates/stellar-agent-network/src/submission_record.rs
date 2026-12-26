@@ -1542,8 +1542,7 @@ impl WalletSubmissionRecorder<'_> {
         if let Err(error) = scope {
             let refusal = reservation_refusal(error, intent);
             if exposed {
-                self.end_sent_attempt(intent, Some(refusal.code()));
-                self.tombstone_approval(intent);
+                self.retain_exposed_refusal(intent, Some(refusal.code()));
             } else {
                 self.end_unsent_attempt(refusal.code());
             }
@@ -1566,8 +1565,7 @@ impl WalletSubmissionRecorder<'_> {
                 {
                     let _ = self.write_pending_row(intent);
                 }
-                self.end_sent_attempt(intent, None);
-                self.tombstone_approval(intent);
+                self.retain_exposed_refusal(intent, None);
             } else {
                 self.end_unsent_attempt(error.code());
             }

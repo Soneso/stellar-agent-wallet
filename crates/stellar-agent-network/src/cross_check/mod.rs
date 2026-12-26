@@ -17,6 +17,7 @@ pub use inputs::*;
 pub(crate) use soroban::tests::entry_with;
 
 use crate::{
+    account::{AccountView, AssetType},
     client::StellarRpcClient,
     context::NetworkContext,
     redact_url_authority,
@@ -26,6 +27,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{future::Future, time::Duration};
 use stellar_agent_core::{
+    StellarAmount,
     audit_log::CrossCheckRecord,
     cross_check::{
         CrossCheckRequirement, CrossCheckSkip, CrossCheckValue, ThresholdSet, WitnessEntry,
@@ -118,7 +120,65 @@ pub struct CrossCheckWitness {
     /// hash of a classic envelope, or the Soroban intent digest of a payment.
     /// `None` from the producers that take no envelope.
     subject: Option<[u8; 32]>,
+    source: Option<Box<WitnessedSource>>,
     claim: Option<Box<WitnessedClaim>>,
+}
+
+/// The source account of a compared classic operation as both endpoints
+/// reported it.
+///
+/// A balance limit reads the account again on the primary after the
+/// comparison. `careful_account` bounds that later read by this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WitnessedSource {
+    account: AccountObservation,
+    /// `None` when the operation needs no trustline of the source.
+    trustline: Option<TrustlineObservation>,
+    /// The witness's oracle ledger.
+    ledger: u32,
+}
+
+impl WitnessedSource {
+    /// The ledger the second endpoint answered at.
+    pub(crate) fn ledger(&self) -> u32 {
+        self.ledger
+    }
+
+    /// The more careful of the confirmed account and the primary's `later`
+    /// read of it: the lower native balance, the higher of each part of the
+    /// reserve, and a trustline only where both show it.
+    ///
+    /// The maximum holds for each part alone, so a later read cannot hide a
+    /// rise of one part behind a fall of another.
+    ///
+    /// # Errors
+    /// The refusals of [`AccountObservation::from_view`] for `later`.
+    pub(crate) fn careful_account(&self, later: &AccountView) -> Result<AccountView, WalletError> {
+        let read = AccountObservation::from_view(later)?;
+        let balance = read.native_balance.min(self.account.native_balance);
+        let selling = read
+            .selling_liabilities
+            .max(self.account.selling_liabilities);
+        let confirmed = self
+            .trustline
+            .as_ref()
+            .filter(|line| line.state.is_some())
+            .map(|line| line.asset.to_string());
+        let mut account = later.clone();
+        account.subentry_count = read.subentry_count.max(self.account.subentry_count);
+        account.net_sponsoring = read.net_sponsoring.max(self.account.net_sponsoring);
+        account.balances.retain_mut(|entry| {
+            if entry.asset.asset_type == AssetType::Native {
+                entry.balance = StellarAmount::from_stroops(balance).as_xlm_decimal_string();
+                entry.selling_liabilities =
+                    StellarAmount::from_stroops(selling).as_xlm_decimal_string();
+                return true;
+            }
+            let line = entry.asset.code.as_ref().zip(entry.asset.issuer.as_ref());
+            line.is_some_and(|(code, issuer)| confirmed == Some(format!("{code}:{issuer}")))
+        });
+        Ok(account)
+    }
 }
 
 /// Immutable balance evidence owned by a successful envelope-bound comparison.
@@ -207,8 +267,25 @@ impl CrossCheckWitness {
             inputs_digest,
             kinds,
             subject: None,
+            source: None,
             claim: None,
         }
+    }
+
+    /// Attaches the source both endpoints reported to a test witness.
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used, reason = "test fixture")]
+    pub(crate) fn source_for_crate_tests(
+        mut self,
+        account: &AccountView,
+        trustline: Option<TrustlineObservation>,
+    ) -> Self {
+        self.source = Some(Box::new(WitnessedSource {
+            account: AccountObservation::from_view(account).unwrap(),
+            trustline,
+            ledger: self.oracle_ledger,
+        }));
+        self
     }
 
     /// Attaches a checked envelope subject to a test witness.
@@ -224,6 +301,13 @@ impl CrossCheckWitness {
     #[must_use]
     pub fn subject(&self) -> Option<[u8; 32]> {
         self.subject
+    }
+
+    /// The source both endpoints reported, from a comparison bound to a
+    /// classic envelope or a contract payment.
+    #[must_use]
+    pub(crate) fn source(&self) -> Option<&WitnessedSource> {
+        self.source.as_deref()
     }
 
     /// The present balance record compared by this envelope-bound witness.
@@ -785,6 +869,7 @@ async fn classic_witness(
         inputs_digest,
         kinds,
         subject,
+        source: None,
         claim: None,
     }))
 }
@@ -1103,6 +1188,7 @@ impl SorobanCrossCheck {
             )?,
             kinds: vec![WitnessEntry::SorobanSimulation],
             subject,
+            source: None,
             claim: None,
         }))
     }
@@ -1150,6 +1236,84 @@ pub(super) mod log_capture {
 mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
     use super::*;
+
+    /// The judged account takes each part from the read that allows less.
+    #[test]
+    fn the_careful_account_takes_the_stricter_part_of_each_read() {
+        use crate::account::{AssetView, BalanceView, ThresholdsView};
+        let issuer = stellar_strkey::ed25519::PublicKey([9; 32])
+            .to_string()
+            .to_string();
+        let usd = stellar_agent_core::asset_id::CanonicalAsset::classic("USD", &issuer).unwrap();
+        // The balance, the subentries, the net sponsoring, the selling
+        // liabilities, and whether the trustline exists.
+        type Parts = (i64, u32, i64, i64, bool);
+        let view = |(balance, subentries, sponsoring, selling, line): Parts| {
+            let amount = |stroops| StellarAmount::from_stroops(stroops).as_xlm_decimal_string();
+            let entry = |asset, balance, selling| {
+                BalanceView::new(asset, balance, None, amount(0), selling)
+            };
+            let mut balances = vec![entry(AssetView::native(), amount(balance), amount(selling))];
+            if line {
+                balances.push(entry(
+                    AssetView::credit("USD", issuer.clone()),
+                    amount(1),
+                    amount(0),
+                ));
+            }
+            let mut view = AccountView::new(
+                "GACCOUNT".into(),
+                1,
+                subentries,
+                balances,
+                ThresholdsView::new(1, 0, 0, 0),
+                vec![],
+                None,
+                None,
+            );
+            view.net_sponsoring = sponsoring;
+            view
+        };
+        let careful = |confirmed: Parts, later: Parts| {
+            let line = confirmed.4.then_some((1, 10, 1));
+            let account = WitnessedSource {
+                account: AccountObservation::from_view(&view(confirmed)).unwrap(),
+                trustline: Some(TrustlineObservation {
+                    account_id: "GACCOUNT".into(),
+                    asset: usd.clone(),
+                    state: line,
+                }),
+                ledger: 100,
+            }
+            .careful_account(&view(later))
+            .unwrap();
+            let read = AccountObservation::from_view(&account).unwrap();
+            (
+                read.native_balance,
+                read.subentry_count,
+                read.net_sponsoring,
+                read.selling_liabilities,
+                account.balances.len() == 2,
+            )
+        };
+        let base = (1_000, 3, 2, 50, true);
+        assert_eq!(careful(base, base), base);
+        for (changed, expected) in [
+            ((900, 3, 2, 50, true), (900, 3, 2, 50, true)),
+            ((1_000, 4, 2, 50, true), (1_000, 4, 2, 50, true)),
+            ((1_000, 3, 3, 50, true), (1_000, 3, 3, 50, true)),
+            ((1_000, 3, 2, 60, true), (1_000, 3, 2, 60, true)),
+            ((1_000, 3, 2, 50, false), (1_000, 3, 2, 50, false)),
+        ] {
+            assert_eq!(careful(base, changed), expected, "only the later read");
+            assert_eq!(careful(changed, base), expected, "only the confirmed read");
+        }
+        assert_eq!(
+            careful((900, 4, 1, 60, true), (1_000, 3, 2, 50, true)),
+            (900, 4, 2, 60, true),
+            "a fall of one part hides no rise of another"
+        );
+    }
 
     async fn busy_witness(
         busy: u64,
@@ -1388,6 +1552,7 @@ mod tests {
             inputs_digest: [0; 32],
             kinds: vec![WitnessEntry::SourceAccount],
             subject: None,
+            source: None,
             claim: None,
         });
         let cases = [
@@ -1595,6 +1760,7 @@ mod tests {
             inputs_digest: [3; 32],
             kinds: vec![],
             subject: Some([4; 32]),
+            source: None,
             claim: None,
         };
         assert_eq!(

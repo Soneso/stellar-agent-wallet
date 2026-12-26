@@ -61,14 +61,15 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 
+use super::durable_write::{refuse_unconfirmed, write_durably};
 use super::error::{ApprovalError, toml_error_position};
 use crate::approval::attestation::{
     ATTESTATION_VERSION, ATTESTATION_VERSION_V2, AttestationScope, AttestedLifetime,
     compute_attestation, compute_toolset_gate_digest, verify_toolset_gate_attestation,
 };
+use crate::audit_log::outbox::create_private_dir;
 use crate::file_lock::HeldFileLock;
 use crate::payment_accounts::PaymentAccount;
 
@@ -157,7 +158,9 @@ pub const TOOLSET_GRANT_DEFAULT_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 #[serde(try_from = "GrantRecord", into = "GrantRecord")]
 #[non_exhaustive]
 pub struct ToolsetGrant {
-    /// Wallet-issued grant identifier (16 bytes, URL-safe base64 no-pad).
+    /// Grant identifier (16 bytes, URL-safe base64 no-pad): the nonce of the
+    /// approved first-invoke request. Any other ID of this form authorizes too,
+    /// because only a repeated insertion compares it.
     pub grant_id: String,
 
     /// Name of the toolset the grant was issued to.
@@ -531,6 +534,9 @@ fn load_grants(path: &Path) -> Result<Vec<ToolsetGrant>, ApprovalError> {
 pub struct ToolsetGrantStore {
     path: PathBuf,
     grants: Vec<ToolsetGrant>,
+    /// Whether a sync failed after the rename of an earlier write. Such a
+    /// store answers every write with [`ApprovalError::UnconfirmedWrite`].
+    unconfirmed: bool,
     _lock: HeldFileLock,
 }
 
@@ -559,19 +565,7 @@ impl ToolsetGrantStore {
     /// - [`ApprovalError::Toml`] if the file cannot be parsed.
     pub fn open(path: PathBuf, now_unix_ms: u64) -> Result<Self, ApprovalError> {
         if let Some(parent) = path.parent() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)
-                    .map_err(ApprovalError::from_io)?;
-            }
-            #[cfg(not(unix))]
-            {
-                fs::create_dir_all(parent).map_err(ApprovalError::from_io)?;
-            }
+            create_private_dir(parent).map_err(ApprovalError::from_io)?;
         }
 
         let mut options = fs::OpenOptions::new();
@@ -579,7 +573,7 @@ impl ToolsetGrantStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
+            options.mode(crate::constants::PRIVATE_FILE_MODE);
         }
         let sidecar = options
             .open(grant_lock_path(&path))
@@ -591,6 +585,7 @@ impl ToolsetGrantStore {
         Ok(Self {
             path,
             grants,
+            unconfirmed: false,
             _lock: lock,
         })
     }
@@ -616,23 +611,28 @@ impl ToolsetGrantStore {
             .find(|g| g.verifies_for(query, attestation_key, binding))
     }
 
-    /// Inserts a new `ToolsetGrant` and persists the store.
+    /// Stores `grant` and persists the store. A stored grant with the same
+    /// `grant_id` is replaced, so a request the owner approves twice leaves
+    /// one grant, with the lifetime of the second approval.
     ///
-    /// Does not check for duplicate `(toolset, capability, destination, asset,
-    /// bucket)`: deduplication is the caller's responsibility.  Calling
-    /// `revoke_toolset` before `insert` prevents accumulation of redundant
-    /// grants for the same toolset.
+    /// Grants with different IDs stand beside each other even when they cover
+    /// the same `(toolset, capability, destination, asset, bucket)`.
     ///
     /// # Errors
     ///
     /// - [`ApprovalError::InvalidEntry`] if a `sign-payment` grant names a
     ///   destination other than a canonical G, M, or C address.
     /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence failure.
+    /// - [`ApprovalError::UnconfirmedWrite`] if the file was replaced but not
+    ///   synced, now or by an earlier write of this store.
     pub fn insert(&mut self, grant: ToolsetGrant) -> Result<(), ApprovalError> {
         check_grant_destination(&grant.capability, &grant.destination)
             .map_err(|detail| ApprovalError::InvalidEntry { detail })?;
-        self.grants.push(grant);
-        self.persist()
+        self.commit(|grants| {
+            grants.retain(|stored| stored.grant_id != grant.grant_id);
+            grants.push(grant);
+            ((), true)
+        })
     }
 
     /// Removes all grants for the given `toolset_name`.
@@ -642,27 +642,28 @@ impl ToolsetGrantStore {
     /// # Errors
     ///
     /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence failure.
+    /// - [`ApprovalError::UnconfirmedWrite`] as for [`Self::insert`].
     pub fn revoke_toolset(&mut self, toolset_name: &str) -> Result<usize, ApprovalError> {
-        let before = self.grants.len();
-        self.grants.retain(|g| g.toolset_name != toolset_name);
-        let removed = before - self.grants.len();
-        if removed > 0 {
-            self.persist()?;
-        }
-        Ok(removed)
+        self.commit(|grants| {
+            let before = grants.len();
+            grants.retain(|g| g.toolset_name != toolset_name);
+            let removed = before - grants.len();
+            (removed, removed > 0)
+        })
     }
 
     /// Removes every toolset grant and returns the number removed.
     ///
     /// # Errors
-    /// Returns an approval-store error if persistence fails.
+    ///
+    /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence failure.
+    /// - [`ApprovalError::UnconfirmedWrite`] as for [`Self::insert`].
     pub fn revoke_all(&mut self) -> Result<usize, ApprovalError> {
-        let removed = self.grants.len();
-        if removed > 0 {
-            self.grants.clear();
-            self.persist()?;
-        }
-        Ok(removed)
+        self.commit(|grants| {
+            let removed = grants.len();
+            grants.clear();
+            (removed, removed > 0)
+        })
     }
 
     /// Returns the number of grants currently in the store.
@@ -677,41 +678,50 @@ impl ToolsetGrantStore {
         self.grants.is_empty()
     }
 
-    /// Persists the grant store atomically via tempfile + rename.
-    fn persist(&self) -> Result<(), ApprovalError> {
-        let file_content = toml::to_string_pretty(&GrantStoreFile {
-            grants: self.grants.iter().cloned().map(GrantRecord::from).collect(),
-        })
-        .map_err(|e| ApprovalError::Toml {
-            detail: format!("toolset_grant_store: serialize error: {e}"),
-        })?;
-
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(ApprovalError::from_io)?;
-
-        use std::io::Write as _;
-        tmp.write_all(file_content.as_bytes())
-            .map_err(ApprovalError::from_io)?;
-        tmp.flush().map_err(ApprovalError::from_io)?;
-        // Durable content before rename: `flush` only empties the userspace
-        // buffer; the rename must never publish a file whose bytes are not
-        // yet on stable storage.
-        tmp.as_file().sync_data().map_err(ApprovalError::from_io)?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))
-                .map_err(ApprovalError::from_io)?;
+    /// Runs one mutation: applies `change` to a copy of the grants, replaces
+    /// the file with the copy when `change` reports a change, and then makes
+    /// the copy the state of this handle.
+    ///
+    /// # Errors
+    ///
+    /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] when the file was not
+    ///   replaced: this handle keeps its grants, and the caller may try again.
+    /// - [`ApprovalError::UnconfirmedWrite`] when the file was replaced but a
+    ///   sync failed, and from then on for every call. The handle holds the
+    ///   grants the file names; only a store opened again accepts a write.
+    fn commit<T>(
+        &mut self,
+        change: impl FnOnce(&mut Vec<ToolsetGrant>) -> (T, bool),
+    ) -> Result<T, ApprovalError> {
+        refuse_unconfirmed(self.unconfirmed)?;
+        let mut grants = self.grants.clone();
+        let (value, changed) = change(&mut grants);
+        if !changed {
+            return Ok(value);
         }
-
-        tmp.persist(&self.path)
-            .map_err(|e| ApprovalError::from_io(e.error))?;
-
-        crate::audit_log::outbox::sync_parent_dir(&self.path).map_err(ApprovalError::from_io)?;
-
-        Ok(())
+        let written = persist_grants(&self.path, &grants);
+        self.unconfirmed = matches!(written, Err(ApprovalError::UnconfirmedWrite { .. }));
+        if written.is_ok() || self.unconfirmed {
+            self.grants = grants;
+        }
+        written.map(|()| value)
     }
+}
+
+/// Replaces the grant file at `path` with `grants` through [`write_durably`].
+///
+/// # Errors
+///
+/// Returns [`ApprovalError::Toml`] on serialization failure and the errors of
+/// [`write_durably`].
+fn persist_grants(path: &Path, grants: &[ToolsetGrant]) -> Result<(), ApprovalError> {
+    let content = toml::to_string_pretty(&GrantStoreFile {
+        grants: grants.iter().cloned().map(GrantRecord::from).collect(),
+    })
+    .map_err(|e| ApprovalError::Toml {
+        detail: format!("toolset_grant_store: serialize error: {e}"),
+    })?;
+    write_durably(path, &content)
 }
 
 /// A read-only view of a grant store under the sidecar's shared lock.
@@ -834,6 +844,7 @@ pub fn verify_toolset_gate_entry_terms(
 ///
 /// # Parameters
 ///
+/// - `grant_id`: nonce of the approved first-invoke request.
 /// - `toolset_name`: package name of the toolset.
 /// - `install_id`: random identity of the approved installation.
 /// - `package_version`: approved package version.
@@ -857,6 +868,7 @@ pub fn verify_toolset_gate_entry_terms(
 /// is not a canonical G, M, or C address.
 #[allow(clippy::too_many_arguments)]
 pub fn build_attested_grant(
+    grant_id: String,
     toolset_name: String,
     install_id: String,
     package_version: String,
@@ -874,10 +886,6 @@ pub fn build_attested_grant(
 ) -> Result<ToolsetGrant, ApprovalError> {
     check_grant_destination(&capability, &destination)
         .map_err(|detail| ApprovalError::InvalidEntry { detail })?;
-    let mut raw = [0u8; 16];
-    OsRng.fill_bytes(&mut raw);
-    let grant_id = URL_SAFE_NO_PAD.encode(raw);
-
     let expires_at_unix_ms = now_unix_ms.saturating_add(ttl_ms);
 
     let digest = compute_toolset_gate_digest(
@@ -950,12 +958,13 @@ pub fn default_toolset_grants_path(profile_name: &str) -> Result<PathBuf, Approv
     clippy::panic,
     reason = "test-only; panics acceptable in unit tests"
 )]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::approval::attestation::compute_toolset_gate_digest;
 
     /// The G account of the key `[1; 32]`.
-    const DEST_G: &str = "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H";
+    pub(in crate::approval) const DEST_G: &str =
+        "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H";
     /// M addresses of [`DEST_G`] with IDs zero, seven, and `u64::MAX`.
     const DEST_M0: &str = "MAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAAAAAAAAAAAABAXI";
     const DEST_M7: &str = "MAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAAAAAAAAAAAA6TAI";
@@ -981,6 +990,7 @@ mod tests {
         key: &[u8; 32],
     ) -> Result<ToolsetGrant, ApprovalError> {
         build_attested_grant(
+            crate::approval::fixtures::approval_nonce(),
             toolset.to_owned(),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             "1.0.0".to_owned(),
@@ -1581,6 +1591,56 @@ mod tests {
         assert_eq!(reopened.len(), 5, "all five persisted grants must reload");
     }
 
+    /// Every writer leaves the memory equal to the file after a failed write. A
+    /// failure before the rename may be repeated; after one behind it the store
+    /// refuses every later write.
+    #[test]
+    fn memory_follows_the_disk_in_every_writer() {
+        use crate::approval::store::persist_test_seam::{PersistCall, fail_call};
+        type Write = fn(&mut ToolsetGrantStore) -> Result<(), ApprovalError>;
+        let writers: [(&str, Write); 3] = [
+            ("insert", |store| {
+                store.insert(grant_to(SIGN_PAYMENT_CAPABILITY, OTHER_G)?)
+            }),
+            ("revoke_toolset", |store| {
+                store.revoke_toolset("my-toolset").map(drop)
+            }),
+            ("revoke_all", |store| store.revoke_all().map(drop)),
+        ];
+        for (name, write) in writers {
+            for call in [PersistCall::Rename, PersistCall::OpenParentDir] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let stored = grant_to(SIGN_PAYMENT_CAPABILITY, DEST_G).unwrap();
+                let mut store = store_with_grant(&dir, stored.clone());
+                fail_call(&store.path, call, std::io::ErrorKind::PermissionDenied);
+                let error = write(&mut store).unwrap_err();
+                let memory = store.grants.clone();
+                if call == PersistCall::Rename {
+                    assert!(
+                        matches!(error, ApprovalError::Io { .. }),
+                        "{name}: {error:?}"
+                    );
+                    assert_eq!(memory, [stored], "{name}: nothing changed");
+                } else {
+                    assert_ne!(memory, [stored], "{name}: the change is in the file");
+                    for error in [error, write(&mut store).unwrap_err()] {
+                        assert!(
+                            matches!(error, ApprovalError::UnconfirmedWrite { .. }),
+                            "{name}: {error:?}"
+                        );
+                    }
+                }
+                let path = store.path.clone();
+                drop(store);
+                let mut reopened = ToolsetGrantStore::open(path, NOW_MS).unwrap();
+                assert_eq!(reopened.grants, memory, "{name}, {call:?}");
+                if call == PersistCall::Rename {
+                    write(&mut reopened).unwrap();
+                }
+            }
+        }
+    }
+
     #[test]
     fn store_revoke_toolset_removes_grants() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1680,6 +1740,7 @@ mod tests {
     fn build_attested_grant_attestation_is_verifiable() {
         let key = [0x99u8; 32];
         let grant = build_attested_grant(
+            crate::approval::fixtures::approval_nonce(),
             "my-toolset".to_owned(),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             "1.0.0".to_owned(),
@@ -1724,6 +1785,7 @@ mod tests {
         // We can reconstruct the digest independently and verify HMAC.
         let key = [0xabu8; 32];
         let grant = build_attested_grant(
+            crate::approval::fixtures::approval_nonce(),
             "verified-toolset".to_owned(),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             "1.0.0".to_owned(),
@@ -1847,7 +1909,10 @@ mod tests {
     }
 
     /// A grant of the bucket `[2, 10]` to `destination` under [`KEY`].
-    fn grant_to(capability: &str, destination: &str) -> Result<ToolsetGrant, ApprovalError> {
+    pub(in crate::approval) fn grant_to(
+        capability: &str,
+        destination: &str,
+    ) -> Result<ToolsetGrant, ApprovalError> {
         build_test_grant(
             "my-toolset",
             capability,
@@ -2212,7 +2277,7 @@ mod tests {
         }
         assert_eq!(reopened.len(), 2);
         assert!(found(&reopened, DEST_MMAX));
-        reopened.persist().unwrap();
+        persist_grants(&path, &reopened.grants).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), written);
     }
 

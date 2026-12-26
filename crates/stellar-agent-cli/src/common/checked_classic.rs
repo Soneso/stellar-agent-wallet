@@ -170,6 +170,7 @@ const SOURCE: &str = "getLedgerEntries: source";
 const BALANCE: &str = "getLedgerEntries: balance";
 const ISSUER_READ: &str = "getLedgerEntries: issuer";
 const TRUST: &str = "getLedgerEntries: source, trustline";
+const LINE: &str = "getLedgerEntries: trustline";
 const MEMO: &str = "getLedgerEntries: destination memo_required";
 const DEST: &str = "getLedgerEntries: destination";
 const PAY_CHECK: &str = "getLedgerEntries: source, destination, destination memo_required";
@@ -255,15 +256,16 @@ async fn checked_classic_rows() {
                 sign: SIGN,
             },
             Row {
-                // CLI resolves the asset again even on replay.
+                // CLI resolves the asset again even on replay. Each of its two
+                // witnesses reads the trustline by itself.
                 op: Trustline,
                 mcp: false,
                 policy: &[ISSUER_READ, TRUST],
-                before_witness: &[],
+                before_witness: &[LINE],
                 answer: Some(("code", "USDC")),
                 records_before_witness: true,
                 replay: &[NETWORK, HEALTH, LEDGERS, ISSUER_READ, TRUST],
-                sign: &[HEALTH, LEDGERS, SOURCE, NETWORK, TRUST],
+                sign: &[HEALTH, LEDGERS, SOURCE, LINE, NETWORK, TRUST],
             },
             // MCP prepares a nonce then commits. Replay only checks the network.
             // Pay echoes the destination and first witnesses at commit.
@@ -316,6 +318,7 @@ async fn checked_classic_rows() {
                     HEALTH,
                     LEDGERS,
                     TRUST,
+                    LINE,
                 ],
                 answer: None,
                 records_before_witness: true,
@@ -371,12 +374,12 @@ async fn checked_case(
     let primary = &shared.primary;
     let oracle = &shared.oracle;
     let key = shared.balance_key;
-    let at_commit = !row.before_witness.is_empty();
+    let at_commit = mcp && !row.before_witness.is_empty();
     let witness_read = match op {
         Pay => PAY_CHECK,
         Claim => CLAIM_CHECK,
         Create => SOURCE,
-        Trustline => "getLedgerEntries: source, issuer",
+        Trustline => "getLedgerEntries: source, trustline, issuer",
     };
     let asset = format!("USDC:{issuer}");
     let decision = if case == Policy {

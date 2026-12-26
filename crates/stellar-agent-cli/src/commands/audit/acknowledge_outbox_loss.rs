@@ -1,5 +1,7 @@
-//! Acknowledges lost queued operator rows after removing the profile's
-//! decided approvals from its approval inbox and revoking its toolset grants.
+//! Acknowledges lost queued operator rows, then removes the profile's decided
+//! approvals from its approval inbox and revokes its toolset grants. The
+//! acknowledgement row precedes the removal, and the loss stands until the
+//! removal is complete, so a rerun after an interruption finishes it.
 //! It writes no `revoked` state to a durable approval record; a mainnet
 //! consent whose queued row was lost refuses with
 //! `approval.consent_undelivered` at its delivery check.
@@ -15,7 +17,7 @@ use stellar_agent_core::{
     },
     audit_log::{AuditWriter, BindingCheck, OutboxLossReport, RevokedCounts, WriterError},
     envelope::Envelope,
-    error::{AuthError, InternalError, WalletError},
+    error::{InternalError, WalletError},
     profile::schema::Profile,
 };
 use stellar_agent_network::keyring::{
@@ -23,7 +25,7 @@ use stellar_agent_network::keyring::{
 };
 
 use crate::commands::approve::{approval_store_dir, approval_store_open_error};
-use crate::commands::profile::audit_emit::load_audit_hmac_key;
+use crate::commands::profile::audit_emit::{absent_key_as_none, load_audit_hmac_key};
 use crate::common::help;
 use crate::common::render;
 
@@ -87,11 +89,7 @@ fn acknowledge(
     // does: the tip anchor and the outbox commitment do not depend on that
     // key. Every other key failure refuses, an owner-key refusal included, so
     // a key the profile must not use never writes the acknowledgement row.
-    let hmac_key = match load_audit_hmac_key(profile, &args.profile) {
-        Ok(key) => Some(key),
-        Err(WalletError::Auth(AuthError::KeyringNotFound { .. })) => None,
-        Err(e) => return Err(e),
-    };
+    let hmac_key = absent_key_as_none(load_audit_hmac_key(profile, &args.profile))?;
     let mut writer = AuditWriter::open_for_outbox_acknowledgement(
         profile.audit_log_path.clone(),
         hmac_key,
@@ -113,17 +111,25 @@ fn acknowledge(
     })?;
     // Normal operator-row appends acquire the approval-store lock before the
     // outbox lock. Recovery holds all three audit carriers and uses nonblocking
-    // acquisition of the permission stores. The approval lock stays held
-    // through the acknowledgement, so concurrent approval persistence cannot
-    // escape the removal.
+    // acquisition of the permission stores. Both store locks stay held through
+    // the acknowledgement, so the row counts exactly what the removal finds.
     let mut approvals = PendingApprovalStore::open(approvals_path.to_path_buf())
         .map_err(|e| approval_store_open_error(&e))?;
     // Load without expiry pruning so every recorded grant is removed.
     let mut grants = ToolsetGrantStore::open(grants_path.to_path_buf(), 0)
         .map_err(|e| approval_store_open_error(&e))?;
-    let revoked = revoke_permissions(&mut approvals, &mut grants, now)?;
+    let decided = decided_approvals(&approvals, now);
+    let revoked = RevokedCounts {
+        approvals: decided.len(),
+        grants: grants.len(),
+    };
     let report = writer
-        .acknowledge_outbox_loss(&args.reason, revoked)
+        .acknowledge_outbox_loss(&args.reason, revoked, || {
+            for nonce in &decided {
+                approvals.remove(nonce)?;
+            }
+            grants.revoke_all().map(|_| ())
+        })
         .map_err(|e| writer_error(&e, &args.profile))?;
     Ok(AcknowledgementResult {
         profile: args.profile.clone(),
@@ -131,32 +137,24 @@ fn acknowledge(
     })
 }
 
-fn revoke_permissions(
-    approvals: &mut PendingApprovalStore,
-    grants: &mut ToolsetGrantStore,
-    now: u64,
-) -> Result<RevokedCounts, WalletError> {
-    let mut revoked = RevokedCounts::default();
-    for view in approvals.snapshot(now) {
-        let decided = approvals.get(&view.approval_nonce).is_some_and(|entry| {
-            !entry.is_expired(now)
-                && !matches!(
-                    entry.kind,
-                    ApprovalKind::Consumed { .. } | ApprovalKind::Rejected { .. }
-                )
-                && (entry.attestation_blob_b64.is_some() || entry.passkey_assertion.is_some())
-        });
-        if decided {
-            approvals
-                .remove(&view.approval_nonce)
-                .map_err(|e| approval_store_open_error(&e))?;
-            revoked.approvals += 1;
-        }
-    }
-    revoked.grants = grants
-        .revoke_all()
-        .map_err(|e| approval_store_open_error(&e))?;
-    Ok(revoked)
+/// The nonces of the approvals the acknowledgement removes: unexpired, holding
+/// an attestation or a passkey assertion, and neither consumed nor rejected.
+fn decided_approvals(approvals: &PendingApprovalStore, now: u64) -> Vec<String> {
+    approvals
+        .snapshot(now)
+        .into_iter()
+        .map(|view| view.approval_nonce)
+        .filter(|nonce| {
+            approvals.get(nonce).is_some_and(|entry| {
+                !entry.is_expired(now)
+                    && !matches!(
+                        entry.kind,
+                        ApprovalKind::Consumed { .. } | ApprovalKind::Rejected { .. }
+                    )
+                    && (entry.attestation_blob_b64.is_some() || entry.passkey_assertion.is_some())
+            })
+        })
+        .collect()
 }
 
 fn writer_error(error: &WriterError, profile: &str) -> WalletError {
@@ -354,6 +352,70 @@ mod tests {
                 .pending,
             0
         );
+    }
+
+    /// A run that stops after its row leaves the permissions and the loss in
+    /// place, so the rerun counts and removes all of them.
+    #[test]
+    #[serial_test::serial]
+    fn a_stop_after_the_row_removes_nothing_and_the_rerun_counts_everything() {
+        use stellar_agent_core::audit_log::outbox::test_seam::{Stop, arm_stop};
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (args, profile) = fixture(dir.path());
+        let permissions = Permissions::seed(dir.path());
+        queue_and_lose(&profile);
+        let assert_loss_rows = |expected: usize| {
+            let rows = crate::test_rpc::audit_rows(&profile, "audit_outbox_loss_acknowledged");
+            assert_eq!(rows.len(), expected, "{rows:?}");
+            for row in &rows {
+                assert_eq!(row["revoked_approvals"], 1, "{row}");
+                assert_eq!(row["revoked_grants"], 1, "{row}");
+            }
+        };
+
+        arm_stop(&outbox_path(&profile.audit_log_path), Stop::Acknowledged);
+        permissions.acknowledge(&args, &profile).unwrap_err();
+        assert_loss_rows(1);
+        permissions.assert_untouched();
+
+        permissions.acknowledge(&args, &profile).unwrap();
+        assert_loss_rows(2);
+        let approvals = PendingApprovalStore::open(permissions.approvals_path.clone()).unwrap();
+        assert!(approvals.get(&permissions.decided).is_none());
+        assert!(
+            ToolsetGrantStore::open(permissions.grants_path.clone(), 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// An approval store that cannot be written after the row reports its own
+    /// `approval.*` code, not the fallback of the acknowledgement.
+    #[test]
+    #[serial_test::serial]
+    fn a_failed_revocation_reports_the_code_of_the_approval_store() {
+        use stellar_agent_core::approval::store::persist_test_seam::{PersistCall, fail_call};
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (args, profile) = fixture(dir.path());
+        let permissions = Permissions::seed(dir.path());
+        queue_and_lose(&profile);
+        fail_call(
+            &permissions.approvals_path,
+            PersistCall::Rename,
+            std::io::ErrorKind::StorageFull,
+        );
+        let error = permissions.acknowledge(&args, &profile).unwrap_err();
+        assert_eq!(error.code(), "approval.store_open_failed", "{error}");
+        assert!(error.message().contains("StorageFull"), "{error}");
+        permissions.assert_untouched();
     }
 
     /// A decided approval whose stored summary destination fails its checksum
@@ -760,19 +822,13 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         use std::io::Write as _;
+        use stellar_agent_core::audit_log::outbox::test_seam::commit_every_line;
 
         keyring_mock::install().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (args, profile) = fixture(dir.path());
         let permissions = Permissions::seed(dir.path());
-        AuditOutbox::for_log(
-            &profile.audit_log_path,
-            KeyringTipAnchorStore::shared(
-                &profile.audit_log_hash_chain_key_id,
-                &profile.audit_log_path,
-            ),
-        )
-        .append(&AuditEntry::new_tool_invocation(NewToolInvocation::new(
+        let mut row = serde_json::to_vec(&AuditEntry::new_tool_invocation(NewToolInvocation::new(
             "stellar_pay_commit",
             "stellar:testnet",
             vec![],
@@ -780,6 +836,9 @@ mod tests {
             "queued-tool-row".to_owned(),
         )))
         .unwrap();
+        row.push(b'\n');
+        std::fs::write(outbox_path(&profile.audit_log_path), row).unwrap();
+        commit_every_line(&profile.audit_log_path, &commitment_store(&profile)).unwrap();
         std::fs::OpenOptions::new()
             .append(true)
             .open(outbox_path(&profile.audit_log_path))
@@ -844,7 +903,7 @@ mod tests {
     }
 
     #[test]
-    fn revocation_includes_passkeys_and_preserves_expired_and_consumed_entries() {
+    fn decided_approvals_include_passkeys_and_omit_expired_and_consumed_entries() {
         use stellar_agent_core::approval::assertion_input::AssertionInput;
         let dir = tempfile::tempdir().unwrap();
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
@@ -895,12 +954,16 @@ mod tests {
         approvals.remove(&passkey.approval_nonce).unwrap();
         passkey.expires_at_unix_ms = expiry + 60_000;
         approvals.insert(passkey.clone(), now).unwrap();
-        let mut grants = ToolsetGrantStore::open(dir.path().join("grants.toml"), 0).unwrap();
-        let revoked = revoke_permissions(&mut approvals, &mut grants, expiry).unwrap();
-        assert_eq!(revoked.approvals, 1);
-        assert!(approvals.get(&passkey.approval_nonce).is_none());
-        assert!(approvals.get(&expired.approval_nonce).is_some());
-        assert!(approvals.get(&consumed.approval_nonce).is_some());
+        assert!(
+            !approvals
+                .get(&consumed.approval_nonce)
+                .unwrap()
+                .is_expired(expiry)
+        );
+        assert_eq!(
+            decided_approvals(&approvals, expiry),
+            [passkey.approval_nonce]
+        );
     }
 
     /// The refusal event for an absent profile names the verb under the
@@ -949,14 +1012,8 @@ mod tests {
         };
         approvals.remove(&entry.approval_nonce).unwrap();
         approvals.insert(rejected, now).unwrap();
-        let mut grants = ToolsetGrantStore::open(dir.path().join("grants.toml"), 0).unwrap();
 
-        let revoked = revoke_permissions(&mut approvals, &mut grants, now).unwrap();
-        assert_eq!(revoked.approvals, 0);
-        assert!(matches!(
-            approvals.get(&entry.approval_nonce).map(|kept| &kept.kind),
-            Some(ApprovalKind::Rejected { .. })
-        ));
+        assert!(decided_approvals(&approvals, now).is_empty());
     }
 
     #[test]

@@ -89,6 +89,7 @@ impl Writers {
     fn record_grant(&self, destination: &str) -> Result<(), ToolsetRuntimeError> {
         record_first_invoke_grant(
             PROFILE,
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             TOOLSET,
             INSTALL_ID,
             "1.0.0",
@@ -239,6 +240,7 @@ fn leased_restriction(root: &Path, grants: &Path) -> ToolsetRestriction {
     let requirements = ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
     record_first_invoke_grant(
         PROFILE,
+        &stellar_agent_core::approval::fixtures::approval_nonce(),
         TOOLSET,
         INSTALL_ID,
         "1.0.0",

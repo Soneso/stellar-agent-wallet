@@ -1401,7 +1401,7 @@ async fn a_stored_creation_below_the_minimum_commits_and_is_not_prepared_again()
 #[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn the_rebuilt_fee_refusal_names_the_prepared_envelope() {
-    use stellar_agent_core::error::{DerivedFee, FeeSource, ValidationError};
+    use stellar_agent_core::error::{DerivedFee, FeeBound, FeeSource, ValidationError};
     let run = ClassicRun::allowed(Tool::CreateAccount).await;
     let id = BusinessId::parse("rebuilt-fee-source").unwrap();
     let args = seeded_creation(&run, &id, 99, 10_000_000);
@@ -1414,6 +1414,7 @@ async fn the_rebuilt_fee_refusal_names_the_prepared_envelope() {
     let text = ValidationError::FeeAboveCap {
         per_op: DerivedFee::new(100, &source),
         cap: 99,
+        bound: FeeBound::ApprovedRequest,
         fee_source: source,
     }
     .to_string();

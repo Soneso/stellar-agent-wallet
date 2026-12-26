@@ -86,6 +86,21 @@ pub(crate) fn child_command(name: &str, env: &[(&str, &str)]) -> std::process::C
     command
 }
 
+/// Requires that the test `name` passes in a child whose stderr is a pipe
+/// without a reader. Returns `false` in that child, which runs the test body.
+pub(crate) fn passes_with_broken_stderr(name: &str) -> bool {
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = child_command(name, &[]).stderr(writer).output().unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{stdout}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+    true
+}
+
 /// Restores an environment variable when a serial test leaves its scope.
 pub(crate) struct EnvGuard {
     var: String,

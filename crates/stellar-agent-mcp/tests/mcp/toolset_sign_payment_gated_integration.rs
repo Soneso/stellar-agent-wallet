@@ -1251,6 +1251,7 @@ async fn assert_approved_submission_audit(
     // This approval belongs to the audit profile and its current installation.
     stellar_agent_toolsets_runtime::record_first_invoke_grant(
         name,
+        &stellar_agent_core::approval::fixtures::approval_nonce(),
         TOOLSET_NAME,
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "1.0.0",
@@ -1440,6 +1441,7 @@ fn insert_valid_grant(
     let process_uid = process_uid_for_attestation().expect("process uid");
     let now_ms = now_unix_ms().expect("now_unix_ms");
     let grant = build_attested_grant(
+        stellar_agent_core::approval::fixtures::approval_nonce(),
         toolset_name.to_owned(),
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
         "1.0.0".to_owned(),

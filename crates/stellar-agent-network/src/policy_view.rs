@@ -168,12 +168,6 @@ pub fn create_policy_args(
 /// criterion is active.  The caller must have already fetched the
 /// `AccountView` from the network before constructing the context.
 ///
-/// # Per-call-site wiring
-///
-/// The actual call-site population (MCP tool handlers and CLI commands
-/// constructing this adapter and passing it in) is a separate concern.  See
-/// the module-level note.
-///
 /// # Examples
 ///
 /// ```
@@ -392,7 +386,7 @@ pub(crate) mod tests {
             close_lag_seconds: 1,
         };
         let observed =
-            crate::account::fetch_account_observed_requesting(&client, OWNER, &[], &report)
+            crate::account::fetch_account_observed_requesting(&client, OWNER, &[], &report, None)
                 .await
                 .unwrap();
         let adapter = AccountViewAdapter::new(observed.view());

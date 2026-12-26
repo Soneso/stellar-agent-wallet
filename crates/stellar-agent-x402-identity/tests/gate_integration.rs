@@ -1076,10 +1076,7 @@ async fn stellar_toml_syntax_error_reports_line_and_column_only() {
     match &err {
         IdentityError::TomlFetchFailed { authority, reason } => {
             assert_eq!(authority, &mock_host);
-            assert_eq!(
-                reason,
-                &format!("\"counterparty stellar.toml parse failed: {detail}\"")
-            );
+            assert_eq!(reason, &format!("\"{detail}\""));
         }
         other => panic!("expected TomlFetchFailed, got {other:?}"),
     }
@@ -1272,6 +1269,7 @@ async fn gate_abort_unreachable_domain_returns_home_domain_unresolvable() {
 fn redaction_home_domain_unresolvable_authority_only() {
     let err = IdentityError::HomeDomainUnresolvable {
         authority: "example.com".to_owned(),
+        reason: "\"HTTP 404\"".to_owned(),
     };
     let display = err.to_string();
     assert!(
@@ -1367,6 +1365,7 @@ fn all_identity_error_variants_have_stable_wire_codes() {
         },
         IdentityError::HomeDomainUnresolvable {
             authority: "x.com".to_owned(),
+            reason: "\"HTTP 404\"".to_owned(),
         },
         IdentityError::TomlFetchFailed {
             authority: "x.com".to_owned(),

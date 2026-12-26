@@ -38,7 +38,9 @@
 //! (the non-cached path), bypassing any caching resolver.
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use stellar_agent_network::counterparty::{fetch::fetch_stellar_toml, parser::parse_minimal_sep1};
+use stellar_agent_network::counterparty::{
+    CounterpartyError, fetch::fetch_stellar_toml, parser::parse_minimal_sep1,
+};
 
 use crate::error::Sep7Error;
 use crate::parse::{decode_base64_either, signed_prefix};
@@ -103,8 +105,7 @@ impl SignatureStatus {
 ///
 /// - `uri`: the complete original URI string (including `signature=`; the
 ///   function strips it before building the payload).
-/// - `origin_domain`: for error messages (the authority hint, the domain
-///   plus the `/.well-known/stellar.toml` path).
+/// - `origin_domain`: the validated domain, which an error names.
 /// - `sig_b64`: the URL-decoded signature string.
 /// - `toml_body`: the raw stellar.toml body text (already fetched).
 ///
@@ -138,9 +139,7 @@ pub fn verify_against_toml_body(
             error = %e,
             "SEP-7 stellar.toml parse failed for origin_domain"
         );
-        Sep7Error::TomlFetchFailed {
-            authority_hint: format!("{origin_domain}/.well-known/stellar.toml"),
-        }
+        toml_refusal(origin_domain, &e)
     })?;
 
     let signing_key_str = minimal
@@ -241,14 +240,20 @@ pub(super) async fn verify_origin_signature(
             error = %e,
             "SEP-7 stellar.toml fetch failed for origin_domain"
         );
-        Sep7Error::TomlFetchFailed {
-            // Authority hint (domain plus path); the full URL is not exposed.
-            authority_hint: format!("{domain}/.well-known/stellar.toml"),
-        }
+        toml_refusal(domain, &e)
     })?;
 
     // Delegate to the single post-fetch verify path.
     verify_against_toml_body(uri, domain, sig_b64, &body)
+}
+
+/// The refusal for the stellar.toml of `domain` whose fetch or parse failed
+/// with `error`.
+fn toml_refusal(domain: &str, error: &CounterpartyError) -> Sep7Error {
+    Sep7Error::TomlFetchFailed {
+        authority_hint: format!("{domain}/.well-known/stellar.toml"),
+        reason: error.quoted_cause(),
+    }
 }
 
 /// Builds SEP-7 signature payload bytes for test fixtures, stripping the signature parameter.
@@ -328,21 +333,45 @@ mod tests {
         destination=GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO\
         &origin_domain=example.com";
 
+    /// A file that does not parse refuses before the signature is decoded, and
+    /// the refusal names the cause.
     #[test]
-    fn toml_body_malformed_toml_returns_toml_fetch_failed() {
-        // A TOML body that fails parsing must return TomlFetchFailed; the TOML
-        // parse runs before the signature is decoded.
-        let err = verify_against_toml_body(
-            VALID_URI,
-            "example.com",
-            "dGVzdA==", // valid base64 "test"
-            "= not valid toml =",
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, crate::error::Sep7Error::TomlFetchFailed { .. }),
-            "malformed TOML body must return TomlFetchFailed, got: {err:?}"
-        );
+    fn toml_body_that_does_not_parse_names_its_cause() {
+        for (body, cause) in [
+            ("SIGNING_KEY = 1", "\"SIGNING_KEY: must be a string\""),
+            (
+                "WEB_AUTH_ENDPOINT = \"http://example.com/auth?token=SECRET\"",
+                "\"WEB_AUTH_ENDPOINT: must be an HTTPS URL\"",
+            ),
+        ] {
+            let err =
+                verify_against_toml_body(VALID_URI, "example.com", "dGVzdA==", body).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "SEP-7 stellar.toml fetch failed for origin_domain: \
+                     example.com/.well-known/stellar.toml: {cause}"
+                )
+            );
+        }
+    }
+
+    /// Two causes of a failed fetch of one domain give two texts.
+    #[test]
+    fn a_failed_fetch_names_its_cause() {
+        for detail in ["the DNS lookup took longer than 10 seconds", "HTTP 302"] {
+            let error = CounterpartyError::FetchFailed {
+                detail: detail.to_owned(),
+                transient: false,
+            };
+            assert_eq!(
+                toml_refusal("example.com", &error).to_string(),
+                format!(
+                    "SEP-7 stellar.toml fetch failed for origin_domain: \
+                     example.com/.well-known/stellar.toml: \"{detail}\""
+                )
+            );
+        }
     }
 
     // NOTE: `parse_minimal_sep1` in stellar-agent-network keeps

@@ -4554,6 +4554,7 @@ decision = "allow"
         }
 
         async fn retained_claim_mismatch(standalone: u8) {
+            use crate::common::protected_confirm::CONSENT_LINE;
             use stellar_agent_core::error::{ApprovalFailure, WalletError};
             let mut fixture = spec("retained-claim-value").build().await;
             let args = protected_args(&fixture);
@@ -4597,10 +4598,12 @@ decision = "allow"
                     oracle_calls,
                     "standalone consent reads no witness"
                 );
+                // `approve --id` shows its consent line after the summary.
                 assert!(
                     fixture
                         .summaries()
-                        .last()
+                        .iter()
+                        .rfind(|shown| shown.trim_end() != CONSENT_LINE)
                         .unwrap()
                         .contains("Amount (ledger entry): 100000000 stroops")
                 );
