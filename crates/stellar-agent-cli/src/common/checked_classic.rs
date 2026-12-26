@@ -127,12 +127,8 @@ impl Verb {
 }
 
 /// Records the operator's presence-verified consent to `nonce` through
-/// `approve --id`, and returns its attestation.
-pub(super) async fn approve_through_the_cli(
-    name: &str,
-    path: std::path::PathBuf,
-    nonce: &str,
-) -> String {
+/// `approve --id`.
+pub(super) async fn approve_through_the_cli(name: &str, nonce: &str) {
     use clap::Parser as _;
     #[derive(clap::Parser)]
     struct Approve {
@@ -145,13 +141,6 @@ pub(super) async fn approve_through_the_cli(
     let exit = crate::commands::approve::dispatch(parsed.args).await;
     let rendered = crate::common::render::take_rendered_for_test();
     assert_eq!(exit, 0, "approve --id: {rendered:?}");
-    stellar_agent_core::approval::PendingApprovalStore::open(path)
-        .unwrap()
-        .get(nonce)
-        .unwrap()
-        .attestation_blob_b64
-        .clone()
-        .unwrap()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -574,10 +563,9 @@ async fn checked_case(
             terms["simulated_seq_num"] = json!(101);
             assert_eq!(data["approval"]["summary"], terms, "{name} approval terms");
             let nonce = data["approval"]["approval_nonce"].as_str().unwrap();
-            let proof = Box::pin(approve_through_the_cli(name, fixture.store_path(), nonce)).await;
+            Box::pin(approve_through_the_cli(name, nonce)).await;
             args = commit_args(args, data);
             args["approval_nonce"] = json!(nonce);
-            args["approval_attestation"] = json!(proof);
             let result = Box::pin(commit_prepared(&server, tool, args.clone())).await;
             commit = Some((server, args));
             result

@@ -311,6 +311,7 @@ test("the explicit consent cancel button sends operator_cancel", async () => {
   assert.equal(JSON.parse(page.fetches[0].init.body).reason, "operator_cancel");
   assert.equal(page.credentialCalls.length, 0);
 });
+const APPROVED_MESSAGE = "Approved. Repeat the request, or tell your agent to go on.";
 test("an inbox approval renders the recorded attestation with the shared renderer", async () => {
   const page = consentPage({ mode: "inbox", replies: { assertion: () => jsonReply(200, { status: "attested", attestation: "BLOB", expires_at_unix_ms: 7 }) } });
   page.run("./presence.js");
@@ -322,6 +323,14 @@ test("an inbox approval renders the recorded attestation with the shared rendere
   const area = result.children.find((child) => child.name === "textarea");
   assert.equal(area.value, "BLOB");
   assert.ok(result.children.some((child) => child.textContent === "Copy attestation"));
+  assert.equal(page.byId["presence-approve"].disabled, true);
+});
+test("an inbox approval without an attestation shows the next step alone", async () => {
+  const page = consentPage({ mode: "inbox", replies: { assertion: () => jsonReply(200, { status: "attested", message: APPROVED_MESSAGE, expires_at_unix_ms: 7 }) } });
+  page.run("./presence.js");
+  await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
+  const result = page.byId["presence-result"];
+  assert.deepEqual(result.children.map((child) => child.textContent), [APPROVED_MESSAGE]);
   assert.equal(page.byId["presence-approve"].disabled, true);
 });
 test("a ceremony approval keeps its fixed text and names the command", async () => {
@@ -356,7 +365,7 @@ test("a cancel reply without a JSON body shows the ended session", async () => {
   await page.byId["presence-cancel"].listeners.click[0]({ isTrusted: true });
   assert.equal(page.byId["presence-result"].textContent, SESSION_ENDED);
 });
-test("the inbox Reject posts the guarded rejection and renders it as not recorded", async () => {
+test("the inbox Reject posts the guarded rejection and renders its result", async () => {
   const page = consentPage({ mode: "inbox", replies: { reject: () => jsonReply(200, { status: "rejected" }) } });
   page.run("./presence.js");
   await page.byId["presence-reject"].listeners.click[0]({ isTrusted: false });
@@ -369,14 +378,15 @@ test("the inbox Reject posts the guarded rejection and renders it as not recorde
   assert.equal(posted.init.headers["X-Session-Proof"], PROOF);
   assert.equal(page.credentialCalls.length, 0);
   const result = page.byId["presence-result"];
-  assert.equal(result.className, "result refused");
-  assert.equal(result.children[0].textContent, "Not recorded: rejected");
+  assert.equal(result.className, "result");
+  assert.equal(result.children[0].textContent, "Status: rejected");
   assert.equal(page.byId["presence-approve"].disabled, true);
 });
 test("a refused inbox rejection renders the server code", async () => {
   const page = consentPage({ mode: "inbox", replies: { reject: () => jsonReply(409, { error: "approval.presence_changed", message: "changed" }) } });
   page.run("./presence.js");
   await page.byId["presence-reject"].listeners.click[0]({ isTrusted: true });
+  assert.equal(page.byId["presence-result"].className, "result refused");
   assert.equal(page.byId["presence-result"].children[0].textContent, "Not recorded: approval.presence_changed");
   assert.notEqual(page.byId["presence-approve"].disabled, true);
 });
@@ -404,8 +414,8 @@ test("a signed-origin Reject runs the ceremony and posts its assertion with the 
   assert.equal(posted.init.headers["X-Stellar-Approval-CSRF"], "csrf");
   assert.equal(posted.init.headers["X-Session-Proof"], PROOF);
   const result = page.byId["presence-result"];
-  assert.equal(result.className, "result refused");
-  assert.equal(result.children[0].textContent, "Not recorded: rejected");
+  assert.equal(result.className, "result");
+  assert.equal(result.children[0].textContent, "Status: rejected");
   assert.equal(page.byId["presence-approve"].disabled, true);
 });
 test("a signed-origin Reject whose ceremony is canceled posts no rejection", async () => {

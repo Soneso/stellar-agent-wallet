@@ -98,7 +98,7 @@ fn status_rules(mut raw: String) -> String {
 enum Prepared {
     Classic(Box<ClassicRun>),
     X402(Box<X402Run>),
-    Authenticated(Box<AuthenticatedRun>, (String, String)),
+    Authenticated(Box<AuthenticatedRun>, String),
 }
 
 impl Prepared {
@@ -145,7 +145,7 @@ impl Prepared {
         match self {
             Self::Classic(run) => run.entry.approval_nonce.clone(),
             Self::X402(run) => run.nonce.clone(),
-            Self::Authenticated(_, approval) => approval.0.clone(),
+            Self::Authenticated(_, approval) => approval.clone(),
         }
     }
 
@@ -162,10 +162,7 @@ impl Prepared {
     async fn consume(&self) -> Value {
         match self {
             Self::Classic(run) => run.commit().await,
-            Self::X402(run) => {
-                run.pay_with(x402_args(&run.f, Some((&run.nonce, &run.attestation))))
-                    .await
-            }
+            Self::X402(run) => run.pay_with(x402_args(&run.f, Some(&run.nonce))).await,
             Self::Authenticated(run, approval) => run.pay(HOME, approval).await,
         }
     }

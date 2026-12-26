@@ -40,8 +40,8 @@ use stellar_agent_core::amount::StellarAmount;
 use stellar_agent_core::approval::view::format_trustline_limit;
 use stellar_agent_core::approval::witness::APPROVAL_EXECUTION_MAX_MS;
 use stellar_agent_core::approval::{
-    ApprovalSummaryView, ContextRuleProposalSnapshot, IntentPayloadView, IntentView,
-    PendingApprovalView, RuleProposalContextType, RuleProposalSignerKind,
+    APPROVED_MESSAGE, ApprovalSummaryView, ContextRuleProposalSnapshot, IntentPayloadView,
+    IntentView, PendingApprovalView, RuleProposalContextType, RuleProposalSignerKind,
     try_decode_spending_limit_params,
 };
 use stellar_agent_core::observability::redact::escape_untrusted_text;
@@ -357,8 +357,9 @@ pub fn render_not_found_page(identity: &PageIdentity, trust_line: &str) -> Strin
 ///
 /// Every field of the entry's redacted view is rendered server-side. The CSRF
 /// value and the nonce ride in the `#approval-data` island so `/static/app.js`
-/// can wire the Approve / Reject buttons; the response JSON (including any
-/// surfaced attestation blob) is rendered into the result container by the JS.
+/// can wire the Approve / Reject buttons; the response JSON (including the
+/// attestation of a rule proposal) is rendered into the result container by
+/// the JS.
 ///
 /// `view_digest_hex` is the hex [`approval_view_digest`] of the entry `view`
 /// was rendered from, read from the same store handle. The island carries it
@@ -378,7 +379,7 @@ pub(crate) fn render_detail_page(
     context: &stellar_agent_core::approval::ApprovalContext,
     csrf_hex: &str,
     activity_csrf_hex: &str,
-    attestation_blob: Option<&str>,
+    consent: &ConsentState,
     view_digest_hex: Option<&str>,
     identity: &PageIdentity,
 ) -> String {
@@ -386,7 +387,7 @@ pub(crate) fn render_detail_page(
         view,
         context,
         csrf_hex,
-        attestation_blob,
+        consent,
         view_digest_hex,
         identity,
         DetailSurface::Loopback {
@@ -394,6 +395,31 @@ pub(crate) fn render_detail_page(
             decisions: true,
         },
     )
+}
+
+/// Whether the recorded consent of an entry can be shown as an approval. Its
+/// producer decides that the approval can still release its action; the page
+/// and the decision answers only render the state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConsentState {
+    /// The entry is undecided or lapsed, or a check of its recorded consent
+    /// failed.
+    NotSettled,
+    /// The approval stands, and the wallet reads it from its own record.
+    Settled,
+    /// The approval stands, and the owner hands this attestation of a rule
+    /// proposal to the agent.
+    SettledWithAttestation(String),
+}
+
+impl ConsentState {
+    /// The state of a consent that passed every check. `attestation` is the
+    /// entry's
+    /// [`attestation_for_agent`](stellar_agent_core::approval::PendingApproval::attestation_for_agent).
+    #[must_use]
+    pub fn settled(attestation: Option<String>) -> Self {
+        attestation.map_or(Self::Settled, Self::SettledWithAttestation)
+    }
 }
 
 /// The listener a detail page serves.
@@ -413,13 +439,13 @@ pub enum DetailSurface<'a> {
 
 /// Renders the per-approval detail page for the listener `surface`. A
 /// listener without decision routes, the single protected consent ceremony,
-/// renders the same card, notices and recorded attestation with no action.
+/// renders the same card, notices and recorded consent with no action.
 #[must_use]
 pub fn render_detail_page_with(
     view: &PendingApprovalView,
     context: &stellar_agent_core::approval::ApprovalContext,
     csrf_hex: &str,
-    attestation_blob: Option<&str>,
+    consent: &ConsentState,
     view_digest_hex: Option<&str>,
     identity: &PageIdentity,
     surface: DetailSurface<'_>,
@@ -444,19 +470,22 @@ pub fn render_detail_page_with(
     };
 
     let kind_head = kind_head_html(view);
-    let status_notice = status_notice_html(view, surface);
+    let status_notice = status_notice_html(view, context, surface);
 
-    let attested_block = match (view.attested, attestation_blob) {
-        (true, Some(blob)) => format!(
+    let attested_block = match consent {
+        ConsentState::Settled => {
+            format!("<div class=\"attested\"><p>{APPROVED_MESSAGE}</p></div>")
+        }
+        ConsentState::SettledWithAttestation(attestation) => format!(
             "<div class=\"attested\">\n\
              <h2>Recorded attestation</h2>\n\
              <p>This approval was already recorded. Give this attestation to \
              your agent, which needs it to finish the request:</p>\n\
              <textarea class=\"output\" readonly rows=\"3\">{}</textarea>\n\
              </div>",
-            html_escape(blob)
+            html_escape(attestation)
         ),
-        _ => String::new(),
+        ConsentState::NotSettled => String::new(),
     };
 
     let actions = if approvable {
@@ -689,8 +718,15 @@ fn kind_head_html(view: &PendingApprovalView) -> String {
 /// states where the request stands. A notice appears only when the entry
 /// cannot be approved, so it never competes with the decision. Only a
 /// `surface` with a reject route offers rejection in the expired notice;
-/// otherwise the notice points at a new request.
-fn status_notice_html(view: &PendingApprovalView, surface: DetailSurface<'_>) -> &'static str {
+/// otherwise the notice points at a new request. An entry whose content
+/// contradicts its approval says so first, also with a recorded consent, and
+/// then names what is left to do. Only a protected profile keeps the durable
+/// record that `approve revoke` ends.
+fn status_notice_html(
+    view: &PendingApprovalView,
+    context: &stellar_agent_core::approval::ApprovalContext,
+    surface: DetailSurface<'_>,
+) -> &'static str {
     let rejectable = !matches!(
         surface,
         DetailSurface::Loopback {
@@ -698,7 +734,17 @@ fn status_notice_html(view: &PendingApprovalView, surface: DetailSurface<'_>) ->
             ..
         }
     );
-    if view.attested && matches!(surface, DetailSurface::Remote) {
+    if matches!(view.summary, ApprovalSummaryView::Inconsistent { .. }) {
+        if view.attested && context.requirements().is_protected() {
+            INCONSISTENT_REVOCABLE_NOTICE
+        } else if view.attested {
+            INCONSISTENT_RECORDED_NOTICE
+        } else if rejectable {
+            INCONSISTENT_NOTICE
+        } else {
+            INCONSISTENT_CLOSED_NOTICE
+        }
+    } else if view.attested && matches!(surface, DetailSurface::Remote) {
         r#"<div class="notice">Already resolved &mdash; consent for this request is recorded.</div>"#
     } else if view.attested {
         r#"<div class="notice">Already resolved. Consent for this request is recorded.</div>"#
@@ -706,8 +752,6 @@ fn status_notice_html(view: &PendingApprovalView, surface: DetailSurface<'_>) ->
         r#"<div class="notice">This request was rejected. Nothing was signed.</div>"#
     } else if matches!(view.summary, ApprovalSummaryView::Consumed { .. }) {
         r#"<div class="notice">This approval was already spent on a submission. There is nothing left to decide; ask the wallet what became of that transaction.</div>"#
-    } else if matches!(view.summary, ApprovalSummaryView::Inconsistent { .. }) {
-        INCONSISTENT_NOTICE
     } else if view.expired && rejectable {
         r#"<div class="notice warn">This request has expired. It can only be rejected now.</div>"#
     } else if view.expired {
@@ -772,24 +816,60 @@ pub fn render_expiry_html(view: &PendingApprovalView, renders_intent: bool) -> S
 }
 
 /// Expands to the sentence every approval surface shows for an
-/// [`ApprovalSummaryView::Inconsistent`] entry, so the plain and the HTML
-/// constant share one literal.
+/// [`ApprovalSummaryView::Inconsistent`] entry, followed by the given texts, so
+/// all constants below share one literal.
 macro_rules! inconsistent_message {
-    () => {
-        "This request cannot be approved: what it shows does not match what it would authorize. Reject it."
+    ($($next:tt)*) => {
+        concat!(
+            "This request cannot be approved: what it shows does not match what it would authorize.",
+            $($next)*
+        )
     };
 }
 
-/// The sentence the CLI, both detail pages and both decision routes show for
-/// an [`ApprovalSummaryView::Inconsistent`] entry, whatever its kind.
+/// Expands to the detail page notice of [`inconsistent_message`].
+macro_rules! inconsistent_notice {
+    ($($next:tt)*) => {
+        concat!(
+            r#"<div class="notice warn">"#,
+            inconsistent_message!($($next)*),
+            "</div>"
+        )
+    };
+}
+
+/// Expands to what both notices of an entry with a recorded consent say next.
+macro_rules! recorded_consent {
+    () => {
+        " Consent for it is already recorded, so it can no longer be rejected. The wallet may still use that consent until it expires."
+    };
+}
+
+/// The sentence for an [`ApprovalSummaryView::Inconsistent`] entry, whatever
+/// its kind. A surface without a reject action adds what the person can do.
 pub const INCONSISTENT_MESSAGE: &str = inconsistent_message!();
 
-/// The notice on the detail page of an [`ApprovalSummaryView::Inconsistent`]
-/// entry, which offers no approve action on either approval surface.
-pub const INCONSISTENT_NOTICE: &str = concat!(
-    r#"<div class="notice warn">"#,
-    inconsistent_message!(),
-    "</div>"
+/// The answer of both decision routes for an entry without a recorded consent.
+/// Both offer a rejection.
+pub(crate) const INCONSISTENT_REJECT_MESSAGE: &str = inconsistent_message!(" Reject it.");
+
+/// The notice of an entry without a recorded consent on a page that offers
+/// a rejection.
+pub const INCONSISTENT_NOTICE: &str = inconsistent_notice!(" Reject it.");
+
+/// The notice of an entry without a recorded consent on a page that offers
+/// no rejection.
+const INCONSISTENT_CLOSED_NOTICE: &str = inconsistent_notice!(" Prepare the request again.");
+
+/// The notice of an entry with a recorded consent. A commit checks the bound
+/// transaction and not every shown term, so it can still use the consent.
+pub const INCONSISTENT_RECORDED_NOTICE: &str = inconsistent_notice!(recorded_consent!());
+
+/// [`INCONSISTENT_RECORDED_NOTICE`] for a protected profile, whose commit
+/// reads the durable record and not this entry.
+const INCONSISTENT_REVOCABLE_NOTICE: &str = inconsistent_notice!(
+    recorded_consent!(),
+    " To end it now, run <code>stellar-agent approve revoke</code>."
 );
 
 /// Commit compares the displayed simulated fee with the prepared charge.
@@ -1635,7 +1715,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1834,7 +1914,15 @@ mod tests {
         let view = store.snapshot(entry.created_at_unix_ms).remove(0);
         let mut context = test_context();
         context.profile_name = "<script>&\"".into();
-        let html = render_detail_page(&view, &context, "csrf", "activity", None, None, &neutral());
+        let html = render_detail_page(
+            &view,
+            &context,
+            "csrf",
+            "activity",
+            &ConsentState::NotSettled,
+            None,
+            &neutral(),
+        );
         for fact in [
             "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ",
             "<dt>Simulated fee (stroops)</dt><dd>500100</dd>",
@@ -2232,7 +2320,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -2260,7 +2348,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -2270,7 +2358,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn detail_page_attested_shows_blob() {
+    fn detail_page_attested_names_the_next_step() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2282,14 +2370,12 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            Some("BLOB123"),
+            &ConsentState::Settled,
             None,
             &neutral(),
         );
-        assert!(html.contains("BLOB123"));
-        assert!(html.contains(
-            "Give this attestation to your agent, which needs it to finish the request:"
-        ));
+        assert!(html.contains(APPROVED_MESSAGE), "{html}");
+        assert!(!html.contains("Give this attestation to your agent"));
         assert!(!html.contains("id=\"approve-btn\""));
     }
 
@@ -2545,7 +2631,7 @@ mod tests {
             &test_context(),
             "aa",
             "bb",
-            None,
+            &ConsentState::NotSettled,
             None,
             &PageIdentity::default(),
         );
@@ -2820,7 +2906,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -2843,7 +2929,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -2883,7 +2969,7 @@ mod tests {
                     &test_context(),
                     &"c".repeat(64),
                     &"d".repeat(64),
-                    None,
+                    &ConsentState::NotSettled,
                     None,
                     identity,
                 ),
@@ -3051,7 +3137,7 @@ mod tests {
                     &test_context(),
                     &csrf,
                     &"d".repeat(64),
-                    None,
+                    &ConsentState::NotSettled,
                     None,
                     identity,
                 ))
@@ -3133,7 +3219,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3183,7 +3269,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3221,7 +3307,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3246,7 +3332,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3310,7 +3396,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3327,7 +3413,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3346,7 +3432,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            Some("BLOB123"),
+            &ConsentState::Settled,
             None,
             &neutral(),
         );
@@ -3365,7 +3451,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3513,7 +3599,7 @@ mod tests {
                 &test_context(),
                 "csrf",
                 "activity",
-                None,
+                &ConsentState::NotSettled,
                 None,
                 &neutral(),
             ),
@@ -3549,7 +3635,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3577,7 +3663,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3607,7 +3693,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3632,7 +3718,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3731,7 +3817,7 @@ mod tests {
             &context,
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3748,7 +3834,15 @@ mod tests {
             );
         }
         context.signer_account = None;
-        let html = render_detail_page(view, &context, "csrf", "activity", None, None, &neutral());
+        let html = render_detail_page(
+            view,
+            &context,
+            "csrf",
+            "activity",
+            &ConsentState::NotSettled,
+            None,
+            &neutral(),
+        );
         assert!(html.contains("<dt>Signer</dt><dd>(not enrolled)</dd>"));
     }
 
@@ -3766,7 +3860,7 @@ mod tests {
             &test_context(),
             "csrf",
             "activity",
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3782,7 +3876,7 @@ mod tests {
             &test_context(),
             "csrf",
             "activity",
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3841,7 +3935,7 @@ mod tests {
                 &test_context(),
                 &"c".repeat(64),
                 &"d".repeat(64),
-                None,
+                &ConsentState::NotSettled,
                 None,
                 &neutral(),
             );
@@ -3866,7 +3960,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3878,7 +3972,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -3965,7 +4059,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -4021,7 +4115,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -4031,6 +4125,53 @@ mod tests {
         assert!(html.contains(r#"data-expiry-form="absolute""#), "{html}");
         assert!(!html.contains(OTHER_G), "{html}");
         assert!(!html.contains(DEST_G), "{html}");
+    }
+
+    /// The notice of a contradictory entry offers a rejection only where the
+    /// page has one, and a revocation only where a durable record exists.
+    #[test]
+    #[serial_test::serial]
+    fn the_notice_of_an_inconsistent_entry_names_only_what_is_possible() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut view = view_of(fixtures::mpp_pending());
+        view.summary = ApprovalSummaryView::Inconsistent {
+            original_kind_name: "PaymentSimulated".to_owned(),
+            reason: "test".to_owned(),
+        };
+        let protected = stellar_agent_core::approval::ApprovalContext::from_profile(
+            "render-test",
+            &stellar_agent_core::profile::schema::Profile::builder_mainnet(
+                "https://rpc.example",
+                "svc",
+                "default",
+                "nonce",
+                "default",
+            )
+            .build(),
+        );
+        assert!(protected.requirements().is_protected());
+        let page = |decisions| DetailSurface::Loopback {
+            activity_csrf_hex: "",
+            decisions,
+        };
+        for (attested, context, surface, reject, revoke) in [
+            (false, &test_context(), page(true), true, false),
+            (false, &protected, DetailSurface::Remote, true, false),
+            (false, &protected, page(false), false, false),
+            (true, &test_context(), page(true), false, false),
+            (true, &protected, page(true), false, true),
+            (true, &protected, page(false), false, true),
+        ] {
+            view.attested = attested;
+            let notice = status_notice_html(&view, context, surface);
+            let case = format!("{attested} {surface:?}: {notice}");
+            assert!(notice.contains(INCONSISTENT_MESSAGE), "{case}");
+            assert_eq!(notice.contains("Reject it."), reject, "{case}");
+            assert_eq!(notice.contains("approve revoke"), revoke, "{case}");
+            assert_eq!(notice.contains("already recorded"), attested, "{case}");
+        }
     }
 
     /// Every summary value renders control characters as visible escapes,
@@ -4086,7 +4227,7 @@ mod tests {
             &test_context(),
             &"c".repeat(64),
             &"d".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );

@@ -238,13 +238,27 @@ fn fixed_argument_refusal(
     argument_refusal(tool)
 }
 
+/// The attestation field that only `stellar_rule_create_commit` takes.
+const ATTESTATION_FIELD: &str = "approval_attestation";
+
 /// The tool result for arguments of `tool` with the unknown `field`. The client
-/// chose that name, so it is escaped and bounded.
+/// chose that name, so it is escaped and bounded. For the attestation field it
+/// adds what a tool with an approval takes instead.
 fn unknown_field_result(
     tool: &str,
     field: &str,
     allowed: Option<&rmcp::model::JsonObject>,
 ) -> rmcp::model::CallToolResult {
+    let hint = if field == ATTESTATION_FIELD
+        && allowed.is_some_and(|allowed| allowed.contains_key(crate::tools::common::SENDS_NONCE))
+    {
+        format!(
+            ". The wallet reads the recorded approval itself; send {} only.",
+            crate::tools::common::SENDS_NONCE
+        )
+    } else {
+        String::new()
+    };
     let field = untrusted_display_bounded(field.as_bytes());
     let fields = match allowed.filter(|allowed| !allowed.is_empty()) {
         Some(allowed) => {
@@ -254,7 +268,7 @@ fn unknown_field_result(
         None => "takes no fields".to_owned(),
     };
     rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
-        "{tool}: unknown field \"{field}\"; {fields}"
+        "{tool}: unknown field \"{field}\"; {fields}{hint}"
     ))])
 }
 
@@ -1688,7 +1702,7 @@ impl ServerHandler for WalletServer {
              TransactionEnvelope XDR, returns signedTxXdr + signerAddress, \
              NOT destructive, does not submit; testnet only, a mainnet or \
              protected testnet profile refuses at entry; an approval requirement \
-             returns approval first, and the repeat passes approval_nonce and approval_attestation); \
+             returns approval first, and the repeat passes approval_nonce); \
              stellar_sep43_sign_auth_entry (SEP-43 signAuthEntry: signs the \
              base64 HashIdPreimage of a Soroban authorization entry, envelope \
              type 9 or 10, for the signing G-key, returns the raw signature as \
@@ -1703,7 +1717,7 @@ impl ServerHandler for WalletServer {
              TransactionEnvelope XDR, returns signedTxXdr + txHash + status, \
              destructive; testnet only, a mainnet or protected testnet profile \
              refuses at entry; an approval requirement returns approval first, and the repeat passes \
-             approval_nonce and approval_attestation); \
+             approval_nonce); \
              stellar_x402_create_payment (x402 v2 Exact Stellar payer: construct \
              and sign a PAYMENT-SIGNATURE payload from a PaymentRequirements \
              object, returns paymentSignature + payer + asset + amount + payTo + \
@@ -4365,10 +4379,7 @@ reason = "operator review"
                         .unwrap()
                         .clone();
                         args["approval_nonce"] = nonce.into();
-                        args["approval_attestation"] = crate::tools::common::tests::attest_with(
-                            &server, &entry, "operator", chain, true,
-                        )
-                        .into();
+                        crate::tools::common::tests::attest_with(&server, &entry, chain, true);
                         let payment =
                             async { value(&call_direct(&server, tool, args.clone()).await) };
                         if let Some(expected) = fault {
@@ -4390,7 +4401,6 @@ reason = "operator review"
                                 let mut retry = args.clone();
                                 let fields = retry.as_object_mut().unwrap();
                                 fields.remove("approval_nonce");
-                                fields.remove("approval_attestation");
                                 fields.remove("home_domain");
                                 if let Some(domain) = domain {
                                     fields.insert("home_domain".to_owned(), domain.into());

@@ -27,6 +27,7 @@ use stellar_agent_core::approval::witness::ApprovalWitness;
 use stellar_agent_core::approval::{PendingApproval, process_uid_for_attestation};
 use stellar_agent_core::policy::v1::ValueClass;
 use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
+use stellar_agent_core::protocol_consts::MAX_TRANSACTION_SIGNATURES;
 use stellar_agent_network::checked::CheckedConsumer;
 use stellar_agent_network::checked::message::{MessageFacts, MessageUseReceipt};
 use stellar_agent_sep10::Sep10Client;
@@ -140,7 +141,6 @@ pub(super) async fn call_muxed(
                     address: args.address,
                     business_id: args.business_id,
                     approval_nonce: args.approval_nonce,
-                    approval_attestation: args.approval_attestation,
                 })
                 .await
                 .unwrap(),
@@ -223,7 +223,7 @@ pub(super) async fn assert_muxed_approval_path(authenticated: bool) {
         assert_eq!(operations.len(), 1);
         assert_eq!(operations[0]["intent"]["x402"]["intent"]["pay_to"], payee);
         args.approval_nonce = Some(nonce.to_owned());
-        args.approval_attestation = Some(run.f.attest(&pending));
+        run.f.attest(&pending);
         if contract {
             run.control.protocol.store(29, Ordering::SeqCst);
             for business_id in [None, args.business_id.clone()] {
@@ -231,7 +231,6 @@ pub(super) async fn assert_muxed_approval_path(authenticated: bool) {
                 retry.payment_required = args.payment_required.clone();
                 retry.business_id = business_id;
                 retry.approval_nonce = args.approval_nonce.clone();
-                retry.approval_attestation = args.approval_attestation.clone();
                 let before = ledger(&run.f);
                 let rows = audit_rows(&run.f);
                 let result = call_muxed(&run, authenticated, retry).await;
@@ -298,7 +297,7 @@ async fn assert_muxed_approval_id_binding(authenticated: bool, contract: bool) {
         .unwrap();
     let pending = stored_approval(&run.f, nonce).unwrap();
     args.approval_nonce = Some(nonce.to_owned());
-    args.approval_attestation = Some(run.f.attest(&pending));
+    run.f.attest(&pending);
     for business_id in [None, args.business_id.clone()] {
         let mut changed = run.args(HOME, None);
         let mut altered = requirements.clone();
@@ -308,7 +307,6 @@ async fn assert_muxed_approval_id_binding(authenticated: bool, contract: bool) {
             .clone()
             .or_else(|| run.args(HOME, None).business_id);
         changed.approval_nonce = args.approval_nonce.clone();
-        changed.approval_attestation = args.approval_attestation.clone();
         let result = call_muxed(&run, authenticated, changed).await;
         assert_eq!(
             result["error"]["code"],
@@ -488,8 +486,8 @@ async fn muxed_protocol_library_mapping_preserves_code() {
         .as_str()
         .unwrap();
     let pending = stored_approval(&run.f, nonce).unwrap();
-    let attestation = run.f.attest(&pending);
-    let mut args = run.args(HOME, Some((nonce, &attestation)));
+    run.f.attest(&pending);
+    let mut args = run.args(HOME, Some(nonce));
     args.payment_required = serde_json::to_string(&requirements).unwrap();
     run.control.clear();
     let control = Arc::clone(&run.control);
@@ -543,8 +541,8 @@ async fn muxed_id_substitutions_refuse_at_policy_and_simulations() {
                     .as_str()
                     .unwrap();
                 let pending = stored_approval(&run.f, nonce).unwrap();
-                let attestation = run.f.attest(&pending);
-                let mut args = run.args(HOME, Some((nonce, &attestation)));
+                run.f.attest(&pending);
+                let mut args = run.args(HOME, Some(nonce));
                 args.payment_required = serde_json::to_string(&requirements).unwrap();
                 run.control
                     .first_simulation_mux_id
@@ -584,7 +582,6 @@ async fn muxed_contract_mainnet_payment_refuses_before_state() {
             address: None,
             business_id: None,
             approval_nonce: None,
-            approval_attestation: None,
         })
         .await
         .unwrap();
@@ -776,20 +773,15 @@ impl Run {
         }
     }
 
-    pub(super) fn args(
-        &self,
-        home: &str,
-        approval: Option<(&str, &str)>,
-    ) -> X402AuthenticatedPaymentArgs {
+    pub(super) fn args(&self, home: &str, approval: Option<&str>) -> X402AuthenticatedPaymentArgs {
         X402AuthenticatedPaymentArgs {
             payment_required: serde_json::to_string(&self.f.requirements()).unwrap(),
             chain_id: "stellar:mainnet".to_owned(),
             home_domain: home.to_owned(),
             address: None,
-            approval_nonce: approval.map(|(nonce, _)| nonce.to_owned()),
-            approval_attestation: approval.map(|(_, attestation)| attestation.to_owned()),
+            approval_nonce: approval.map(str::to_owned),
             business_id: approval
-                .and_then(|(nonce, _)| {
+                .and_then(|nonce| {
                     super::common::tests::mainnet::approval_business_id(&self.f, nonce)
                 })
                 .or_else(|| Some(crate::tools::common::tests::fresh_business_id())),
@@ -809,24 +801,28 @@ impl Run {
     }
 
     /// Runs call 1 for `HOME` and attests its pending approval.
-    pub(super) async fn prepare(&self) -> (String, String) {
+    pub(super) async fn prepare(&self) -> String {
+        let nonce = self.prepare_unattested().await;
+        self.f.attest(&stored_approval(&self.f, &nonce).unwrap());
+        nonce
+    }
+
+    /// Runs call 1 for `HOME` and returns the nonce of its pending approval.
+    pub(super) async fn prepare_unattested(&self) -> String {
         let prepared = self.call(self.args(HOME, None)).await;
         assert_eq!(prepared["ok"], true, "{prepared}");
-        let nonce = prepared["data"]["approval"]["approval_nonce"]
+        prepared["data"]["approval"]["approval_nonce"]
             .as_str()
             .unwrap()
-            .to_owned();
-        let entry = stored_approval(&self.f, &nonce).unwrap();
-        (nonce.clone(), self.f.attest(&entry))
+            .to_owned()
     }
 
     /// Runs call 2 for `home` with the approval; the RPC histories then hold
     /// this call's requests only.
-    pub(super) async fn pay(&self, home: &str, approval: &(String, String)) -> serde_json::Value {
+    pub(super) async fn pay(&self, home: &str, nonce: &str) -> serde_json::Value {
         self.control.clear();
         self.oracle_control.clear();
-        self.call(self.args(home, Some((&approval.0, &approval.1))))
-            .await
+        self.call(self.args(home, Some(nonce))).await
     }
 
     fn simulations(&self) -> usize {
@@ -860,11 +856,7 @@ impl Run {
 /// SEP-10 POST, the signing under exactly the Message record, the three used
 /// records of the chain, the `RequireApproval` audit row, the tombstone over
 /// the final envelope, and a replay refused as consumed.
-pub(super) async fn assert_accepted(
-    run: &Run,
-    approval: &(String, String),
-    result: &serde_json::Value,
-) {
+pub(super) async fn assert_accepted(run: &Run, approval: &str, result: &serde_json::Value) {
     assert_eq!(result["ok"], true, "{result}");
     let data = &result["data"];
     assert!(data["paymentSignature"].is_string(), "{result}");
@@ -891,7 +883,7 @@ pub(super) async fn assert_accepted(
         .collect();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["policy_decision"], "require_approval", "{rows:?}");
-    let stored = stored_approval(&run.f, &approval.0).unwrap();
+    let stored = stored_approval(&run.f, approval).unwrap();
     let stellar_agent_core::approval::ApprovalKind::Consumed { tx_hash, .. } = &stored.kind else {
         panic!("the approval is tombstoned")
     };
@@ -1098,7 +1090,7 @@ async fn authenticated_floor_reads_the_payer_at_both_calls() {
     let result = run.pay(HOME, &approval).await;
     assert_eq!(result["error"]["code"], "account.floor_refused", "{result}");
     assert!(
-        stored_approval(&run.f, &approval.0).is_some(),
+        stored_approval(&run.f, &approval).is_some(),
         "the approval is not consumed"
     );
     assert!(authorizations(&run.f).is_empty(), "no message or payment");
@@ -1147,22 +1139,17 @@ async fn call_one_refuses_a_mismatching_address() {
     assert!(authorizations(&run.f).is_empty());
 }
 
-/// One approval argument without the other refuses before any request.
+/// An unknown approval nonce refuses before any request.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
-async fn a_partial_approval_pair_refuses_without_a_request() {
+async fn an_unknown_approval_nonce_refuses_without_a_request() {
     let run = Run::new().await;
-    for (nonce, attestation) in [(Some("partial"), None), (None, Some("partial"))] {
-        let mut args = run.args(HOME, None);
-        args.approval_nonce = nonce.map(str::to_owned);
-        args.approval_attestation = attestation.map(str::to_owned);
-        let result = run.call_raw(args).await;
-        assert_eq!(
-            crate::tools::common::assert_business_envelope(&result).0,
-            "policy.approval_required"
-        );
-    }
+    let result = run.call_raw(run.args(HOME, Some("unknown"))).await;
+    assert_eq!(
+        crate::tools::common::assert_business_envelope(&result).0,
+        "policy.approval_required"
+    );
     assert!(!approval_file_exists(&run.f));
     assert!(run.control.methods().is_empty());
     assert_eq!(run.double.requests().await, 0);
@@ -1200,7 +1187,7 @@ async fn authenticated_x402_message_mint_consumes_for_its_operation() {
     let run = Run::new().await;
     let approval = run.prepare().await;
     let status = ApprovalStatus::new(&run.f.server.window_store, run.f.server.security_profile());
-    let before = status.find_by_nonce(&approval.0).unwrap().unwrap().record;
+    let before = status.find_by_nonce(&approval).unwrap().unwrap().record;
     // Stop after message use, before an intent can consume the same approval.
     run.oracle_control
         .latest_ledger_behind
@@ -1210,7 +1197,7 @@ async fn authenticated_x402_message_mint_consumes_for_its_operation() {
         result["error"]["code"], "simulation.divergence",
         "the message mint passes the retained record check"
     );
-    let after = status.find_by_nonce(&approval.0).unwrap().unwrap().record;
+    let after = status.find_by_nonce(&approval).unwrap().unwrap().record;
     assert_eq!(
         after.state,
         ApprovalState::Consumed,
@@ -1240,7 +1227,7 @@ async fn authenticated_x402_message_mint_consumes_for_its_operation() {
 async fn authenticated_x402_message_mint_refuses_another_operation_identity() {
     let run = Run::new().await;
     let approval = run.prepare().await;
-    let mut args = run.args(HOME, Some((&approval.0, &approval.1)));
+    let mut args = run.args(HOME, Some(&approval));
     args.business_id = Some(super::common::tests::fresh_business_id());
     let (capture, _guard) =
         stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
@@ -1506,7 +1493,7 @@ async fn call_two_refuses_after_the_enablement_rotates() {
 async fn call_two_refuses_another_home_domain() {
     let run = Run::new().await;
     let approval = run.prepare().await;
-    let args = || run.args("other.example.com", Some((&approval.0, &approval.1)));
+    let args = || run.args("other.example.com", Some(&approval));
     let fresh = X402AuthenticatedPaymentArgs {
         business_id: Some(crate::tools::common::tests::fresh_business_id()),
         ..args()
@@ -1522,25 +1509,36 @@ async fn call_two_refuses_another_home_domain() {
     assert!(authorizations(&run.f).is_empty());
 }
 
-/// A challenge for another client account is a failed login at this server. It
-/// refuses before the mint, so the approval stays unspent and a following
-/// call 2 accepts.
+/// A challenge for another client account, or one with 20 signatures and no
+/// place for the client's, is a failed login at this server. It refuses before
+/// the mint, so the approval stays unspent and a following call 2 accepts, also
+/// with 19 signatures.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
-async fn a_challenge_for_another_account_spends_no_approval() {
+async fn a_refused_challenge_spends_no_approval() {
     let run = Run::new().await;
     let approval = run.prepare().await;
-    *run.double.control.other_account.lock().unwrap() = Some([0x77; 32]);
-    let result = run.pay(HOME, &approval).await;
-    assert_eq!(
-        result["error"]["code"], "identity.sep10_auth_failed",
-        "{result}"
-    );
+    let control = &run.double.control;
+    *control.other_account.lock().unwrap() = Some([0x77; 32]);
+    let other_account = run.pay(HOME, &approval).await;
+    *control.other_account.lock().unwrap() = None;
+    control
+        .extra_signatures
+        .store(MAX_TRANSACTION_SIGNATURES as usize - 1, Ordering::SeqCst);
+    let full = run.pay(HOME, &approval).await;
+    for result in [other_account, full] {
+        assert_eq!(
+            result["error"]["code"], "identity.sep10_auth_failed",
+            "{result}"
+        );
+    }
     assert_eq!(run.double.posts().await, 0);
     assert!(authorizations(&run.f).is_empty());
     assert!(signings().is_empty());
-    *run.double.control.other_account.lock().unwrap() = None;
+    control
+        .extra_signatures
+        .store(MAX_TRANSACTION_SIGNATURES as usize - 2, Ordering::SeqCst);
     let accepted = run.pay(HOME, &approval).await;
     assert_eq!(accepted["ok"], true, "{accepted}");
     assert_eq!(used_message_record(&run.f)["state"], "used");
@@ -1815,7 +1813,7 @@ impl Boundary {
             },
             &entry,
         );
-        let blob = self.f.attest(&entry);
+        self.f.attest(&entry);
         let outcome = self
             .f
             .server
@@ -1845,7 +1843,6 @@ impl Boundary {
             ),
             None,
             Some(&entry.approval_nonce),
-            Some(&blob),
             Some(link.operation_id),
             TOOL,
         )
@@ -2161,32 +2158,6 @@ async fn the_sibling_refuses_a_corrupted_signature() {
             "complete_ephemeral_auth_authorized".to_owned(),
             "signature_invalid".to_owned()
         )]
-    );
-    assert_eq!(signings(), [serde_json::to_value(receipt.id()).unwrap()]);
-    assert_eq!(b.double.posts().await, 0);
-    used_message_record(&b.f);
-}
-
-/// A challenge that already holds twenty signatures cannot take the client
-/// signature: the completion fails after signing and before the POST.
-#[tokio::test]
-#[serial_test::serial(keyring)]
-#[serial_test::serial]
-async fn the_sibling_fails_to_attach_to_a_full_envelope() {
-    let b = Boundary::new().await;
-    b.double
-        .control
-        .extra_signatures
-        .store(19, Ordering::SeqCst);
-    let (prepared, receipt) = b.prepared_with_receipt().await;
-    let error = b.complete(prepared, &receipt).await;
-    assert!(
-        matches!(
-            &error,
-            stellar_agent_sep10::Sep10Error::XdrDecodeError { detail }
-                if detail.contains("VecM<20>")
-        ),
-        "{error:?}"
     );
     assert_eq!(signings(), [serde_json::to_value(receipt.id()).unwrap()]);
     assert_eq!(b.double.posts().await, 0);
@@ -4299,7 +4270,7 @@ async fn x402_release_send_by_withholds_payload() {
                 .unwrap()
                 .to_owned();
             let entry = stored_approval(&run.f, &nonce).unwrap();
-            let approval = (nonce, run.f.attest(&entry));
+            run.f.attest(&entry);
             let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() + 5_000;
             let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
             let signed_sim_seen = Arc::new(AtomicBool::new(false));
@@ -4335,12 +4306,7 @@ async fn x402_release_send_by_withholds_payload() {
                     }
                 }),
             );
-            let res = call_muxed(
-                &run,
-                authenticated,
-                run.args(HOME, Some((&approval.0, &approval.1))),
-            )
-            .await;
+            let res = call_muxed(&run, authenticated, run.args(HOME, Some(&nonce))).await;
             assert_eq!(
                 res["ok"], false,
                 "auth={authenticated} final handoff: {res}"

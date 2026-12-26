@@ -570,4 +570,5 @@ moved = [
   {crate = "stellar-agent-mcp", from = "stellar-agent-mcp:src/tools/submission_record::mod tests::fn mainnet_recorder_preparation_refuses_before_authorization", to = "stellar-agent-mcp:src/tools/submission_record::mod tests::fn checked_recorder_preparation_refuses_before_authorization", change = "neutral-names"},
   {crate = "stellar-agent-mcp", from = "stellar-agent-mcp:src/tools/x402_create_payment::mod approval_tests::fn off_mainnet_published_case", to = "stellar-agent-mcp:src/tools/x402_create_payment::mod approval_tests::fn standard_testnet_published_case", change = "neutral-names"},
   {crate = "stellar-agent-mcp", from = "stellar-agent-mcp:tests/mcp/mainnet_oracle_required_integration::mod self", to = "stellar-agent-mcp:tests/mcp/protected_oracle_required_integration::mod self", change = "neutral-names"},
+  {crate = "stellar-agent-mcp", from = "stellar-agent-mcp:src/tools/x402_create_payment::mod tests::fn mainnet_partial_approval_and_minimum_reserve_persist_nothing", to = "stellar-agent-mcp:src/tools/x402_create_payment::mod tests::fn mainnet_unknown_nonce_and_minimum_reserve_persist_nothing", change = "mcp-x402-create-execution"},
 ]

@@ -1624,7 +1624,7 @@ A rerun commits an attested entry's open consent, then reports `approval.already
 
 `approve --id` and `approve serve` refuse while a process that does not drain the outbox holds the writer.
 
-For a payment-style approval the response also returns `approval_attestation`: the HMAC blob the agent surface must present as the `approval_attestation` argument to the matching `*_commit` tool, or to the repeat call of an x402 or SEP-43 transaction tool. The operator relays it to the agent over a trusted channel; the attestation binds the specific envelope, so it authorizes only that one transaction. The field is omitted for approval kinds whose gate reads the recorded consent from the store directly (toolset first-invoke grants, trustline clawback opt-ins).
+For a smart account rule proposal the response also returns `approval_attestation`, which `stellar_rule_create_commit` takes. Every other approval prints `Approved. Repeat the request, or tell your agent to go on.` on stderr, and the agent repeats its call with the approval nonce alone.
 
 ```bash
 stellar-agent approve --id ABCxyzNonce --profile <name>
@@ -1638,7 +1638,7 @@ An enforced kind additionally requires exact Delivered evidence before use.
 For an enforced kind, recoverable delivery and evidence errors retry the existing grant without another ceremony.
 
 ```json
-{"ok":true,"data":{"approval_nonce":"ABCxyzNonce","attested":true,"process_uid":"501","expires_at_unix_ms":1717000000000,"approval_attestation":"q83vEjRWeJq83v...","audit":"written"},"request_id":"..."}
+{"ok":true,"data":{"approval_nonce":"ABCxyzNonce","attested":true,"process_uid":"501","expires_at_unix_ms":1717000000000,"audit":"written"},"request_id":"..."}
 ```
 
 A mainnet success adds `presence` with `method: "webauthn_uv"`, `credential_fingerprint`, and the consent `request_id`.
@@ -1659,6 +1659,8 @@ The view requires `state` and `kind`. States are `pending`, `attested`,
 over expiry and retain the original kind. Rejection reports `rejected_at_ms`
 instead of `created_at_ms`; consumed entries include available `tx_hash` and
 `outcome`. Consumed and rejected entries omit `subject_digest`.
+On a protected profile, a rejection in the inbox sets a pending durable record
+to `rejected` and keeps the times and the `business_id` of that record.
 
 Available timestamps include `created_at_ms`, `expires_at_ms`, and the stored
 protected consent time as `attested_at_ms`. Durable records can supply
@@ -1817,7 +1819,8 @@ stellar-agent approve serve --profile default
 Starts a resident, loopback-only approval inbox: a local web page that lists
 pending approvals as they arrive, renders each wallet-controlled summary, and
 offers Approve and Reject. Approve drives the same attestation path as
-`approve --id <nonce> --profile <name>` and displays the attestation for copying back to the agent.
+`approve --id <nonce> --profile <name>`. The page displays the attestation only
+for a smart account rule proposal, whose commit takes it.
 Reject replaces the entry with a short-lived rejection marker so the agent's
 next commit attempt is refused with the distinct `policy.approval_rejected`
 code. (Answering `n` at the `approve --id <nonce> --profile <name>` prompt
@@ -2365,12 +2368,12 @@ Key rotation backs this loop. After `rotate-attestation-key`, attestations minte
 ## x402 owner approval
 
 These approval steps apply to protected profiles and standard testnet.
-Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
+Supply `approval_nonce` when the policy requires approval, on either network.
 On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
 When the policy requires approval, the x402 tools queue the payment and return
 `data.approval`. The owner approves with `stellar-agent approve`.
-Repeat with `approval_nonce` and `approval_attestation` to pay once.
+Repeat with `approval_nonce` to pay once.
 Each x402 payment call on a protected profile also needs `business_id`.
 Queueing signs nothing, reads no signing seed, and runs no SEP-10.
 On a protected profile, Allow without proof pays in one call; a supplied proof must verify.

@@ -11,7 +11,7 @@ use axum::{
     http::Request,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+use stellar_agent_core::approval::{APPROVED_MESSAGE, protected_fixtures::ProtectedConsentFixture};
 use stellar_agent_test_support::webauthn::fixture_authenticator;
 use tower::ServiceExt as _;
 
@@ -639,11 +639,12 @@ async fn mainnet_local_approve_route_requires_assertion() {
     let (status, body) = h.post("assertion", h.signed(&options, 5), "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "attested");
+    assert!(body.get("attestation").is_none(), "{body}");
     let store = PendingApprovalStore::open(h.fixture.store_path()).unwrap();
-    let blob = URL_SAFE_NO_PAD
-        .decode(body["attestation"].as_str().unwrap())
+    let blob = store
+        .get(&h.entry.approval_nonce)
         .unwrap()
-        .try_into()
+        .decoded_attestation_blob()
         .unwrap();
     let stellar_agent_core::approval::ApprovalKind::PaymentSimulated {
         envelope_xdr_b64, ..
@@ -3371,7 +3372,8 @@ async fn decision_loads_answer_busy_and_unavailable_apart() {
 /// The detail page of an attested trustline clawback opt-in first loads the
 /// policy for its attestation key. A writer that holds the lock makes it
 /// answer the busy body, and an invalid policy answers unavailable, also
-/// under the writer. The page renders after both.
+/// under the writer. The page renders after both and shows the next step, not
+/// the attestation.
 #[tokio::test]
 #[serial_test::serial]
 async fn the_reshow_load_answers_busy_and_unavailable_apart() {
@@ -3388,15 +3390,10 @@ async fn the_reshow_load_answers_busy_and_unavailable_apart() {
     let options = h.challenge().await;
     let (status, body) = h.post("assertion", h.signed(&options, 5), "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["message"], APPROVED_MESSAGE, "{body}");
     let nonce = h.entry.approval_nonce.clone();
-    assert!(
-        PendingApprovalStore::open(h.fixture.store_path())
-            .unwrap()
-            .get(&nonce)
-            .unwrap()
-            .attestation_blob_b64
-            .is_some()
-    );
+    let recorded = recorded_blob(&h.fixture, &nonce);
+    assert!(!body.to_string().contains(&recorded), "{body}");
     let mut writer = Some(policy_writer(&h.fixture));
     let (status, body) = page_text(detail(&h.state, &h.session, &nonce)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
@@ -3419,6 +3416,8 @@ async fn the_reshow_load_answers_busy_and_unavailable_apart() {
     std::fs::write(&path, signed).unwrap();
     let (status, body) = page_text(detail(&h.state, &h.session, &nonce)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(APPROVED_MESSAGE), "{body}");
+    assert!(!body.contains(&recorded), "{body}");
 }
 
 /// A writer that holds the lock before the startup load of a mainnet inbox
@@ -3450,6 +3449,17 @@ async fn a_busy_inbox_start_keeps_the_busy_refusal() {
 
 // ── Durable consent ─────────────────────────────────────────────────────────
 
+/// The attestation the inbox of `fixture` records for `nonce`.
+fn recorded_blob(fixture: &ProtectedConsentFixture, nonce: &str) -> String {
+    PendingApprovalStore::open(fixture.store_path())
+        .unwrap()
+        .get(nonce)
+        .unwrap()
+        .attestation_blob_b64
+        .clone()
+        .unwrap()
+}
+
 /// The body of the stored page of the entry `nonce` at the signed origin.
 async fn signed_stored_page(so: &SignedOrigin) -> String {
     let response = so
@@ -3460,13 +3470,14 @@ async fn signed_stored_page(so: &SignedOrigin) -> String {
     html
 }
 
-/// Every inbox response that carries a value attestation follows its durable
+/// Every inbox response that reports a value approval follows its durable
 /// consent, on the loopback inbox and at the signed origin. The assertion
 /// completes the consent of the row it wrote before it answers. The stored
-/// page completes it as recovered before it shows the blob.
+/// page completes it as recovered before it says `Approved`. Neither shows the
+/// recorded attestation.
 #[tokio::test]
 #[serial_test::serial]
-async fn inbox_consent_completes_before_every_attestation_response() {
+async fn inbox_consent_completes_before_every_approved_response() {
     use crate::decision::ConsentRowSource::{Recovered, Written};
     {
         let h = Harness::named("consent-loopback");
@@ -3474,11 +3485,13 @@ async fn inbox_consent_completes_before_every_attestation_response() {
         let options = h.challenge().await;
         let (status, body) = h.post("assertion", h.signed(&options, 5), "").await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let blob = body["attestation"].as_str().unwrap().to_owned();
+        assert_eq!(body["message"], APPROVED_MESSAGE, "{body}");
+        assert!(body.get("attestation").is_none(), "{body}");
         assert_eq!(h.consent.calls(), [(nonce.clone(), Written)]);
         let (status, html) = page_text(detail(&h.state, &h.session, &nonce)).await;
         assert_eq!(status, StatusCode::OK, "{html}");
-        assert!(html.contains(&blob), "{html}");
+        assert!(html.contains(APPROVED_MESSAGE), "{html}");
+        assert!(!html.contains(&recorded_blob(&h.fixture, &nonce)), "{html}");
         assert_eq!(
             h.consent.calls(),
             [(nonce.clone(), Written), (nonce, Recovered)]
@@ -3491,21 +3504,25 @@ async fn inbox_consent_completes_before_every_attestation_response() {
         .post("assertion", &SignedOrigin::signed(&options, 3))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let blob = body["attestation"].as_str().unwrap().to_owned();
+    assert_eq!(body["message"], APPROVED_MESSAGE, "{body}");
+    assert!(body.get("attestation").is_none(), "{body}");
     assert_eq!(so.consent.calls(), [(nonce.clone(), Written)]);
-    assert!(signed_stored_page(&so).await.contains(&blob));
+    let html = signed_stored_page(&so).await;
+    assert!(html.contains(APPROVED_MESSAGE), "{html}");
+    let blob = so.stored().attestation_blob_b64.unwrap();
+    assert!(!html.contains(&blob), "{html}");
     assert_eq!(
         so.consent.calls(),
         [(nonce.clone(), Written), (nonce, Recovered)]
     );
 }
 
-/// A refused completion returns no attestation on either listener: the
-/// assertion answers unavailable and the stored page renders without the
-/// blob. The entry stays attested, so a later completion can succeed.
+/// A refused completion says `Approved` on neither listener: the assertion
+/// answers unavailable and the stored page renders without the next step. The
+/// entry stays attested, so a later completion can succeed.
 #[tokio::test]
 #[serial_test::serial]
-async fn inbox_completion_failure_returns_no_attestation() {
+async fn inbox_completion_failure_does_not_say_approved() {
     use std::sync::atomic::Ordering;
     {
         let h = Harness::named("consent-refused-loopback");
@@ -3514,21 +3531,16 @@ async fn inbox_completion_failure_returns_no_attestation() {
         let options = h.challenge().await;
         let (status, body) = h.post("assertion", h.signed(&options, 5), "").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-        assert!(body.get("attestation").is_none(), "{body}");
-        let blob = PendingApprovalStore::open(h.fixture.store_path())
-            .unwrap()
-            .get(&nonce)
-            .unwrap()
-            .attestation_blob_b64
-            .clone()
-            .unwrap();
+        assert!(body.get("message").is_none(), "{body}");
+        let blob = recorded_blob(&h.fixture, &nonce);
         let (status, html) = page_text(detail(&h.state, &h.session, &nonce)).await;
         assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(!html.contains(APPROVED_MESSAGE), "{html}");
         assert!(!html.contains(&blob), "{html}");
         assert_eq!(h.consent.calls().len(), 2);
         h.consent.refuse.store(false, Ordering::SeqCst);
         let (_, html) = page_text(detail(&h.state, &h.session, &nonce)).await;
-        assert!(html.contains(&blob), "{html}");
+        assert!(html.contains(APPROVED_MESSAGE), "{html}");
     }
     let so = SignedOrigin::new("consent-refused-signed");
     so.consent.refuse.store(true, Ordering::SeqCst);
@@ -3537,9 +3549,11 @@ async fn inbox_completion_failure_returns_no_attestation() {
         .post("assertion", &SignedOrigin::signed(&options, 3))
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert!(body.get("attestation").is_none(), "{body}");
+    assert!(body.get("message").is_none(), "{body}");
     let blob = so.stored().attestation_blob_b64.unwrap();
-    assert!(!signed_stored_page(&so).await.contains(&blob));
+    let html = signed_stored_page(&so).await;
+    assert!(!html.contains(APPROVED_MESSAGE), "{html}");
+    assert!(!html.contains(&blob), "{html}");
 }
 
 /// The `approval_attested` rows in the audit log of `fixture`.

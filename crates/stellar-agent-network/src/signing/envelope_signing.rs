@@ -26,6 +26,7 @@
 use stellar_agent_core::envelope_decode::TRANSACTION_ENVELOPE_XDR_FORM;
 use stellar_agent_core::error::{NetworkError, ProtocolError, WalletError};
 use stellar_agent_core::profile::caip2::Caip2;
+use stellar_agent_core::protocol_consts::MAX_TRANSACTION_SIGNATURES;
 use stellar_xdr::{
     DecoratedSignature, Limits, ReadXdr, Signature, SignatureHint, TransactionEnvelope, WriteXdr,
 };
@@ -55,8 +56,9 @@ use crate::submit::{MAINNET_PASSPHRASE, replay_identity};
 /// - [`WalletError::Network`] wrapping [`NetworkError::MainnetWriteForbidden`]
 ///   if `network_passphrase` is the mainnet passphrase.
 /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if
-///   the envelope cannot be decoded or re-encoded, or is a legacy `TxV0`
-///   envelope.
+///   the envelope cannot be decoded or re-encoded, is a legacy `TxV0`
+///   envelope, or has no free place for a signature. The last case is refused
+///   before any call on `signer`.
 /// - [`WalletError::Auth`] or [`WalletError::WalletState`] from the signer.
 ///
 /// # Panics
@@ -84,6 +86,7 @@ pub async fn attach_signature(
     }
     let envelope = decode_envelope(unsigned_envelope_xdr)?;
     let payload = TxSigningPayload::for_envelope(&envelope, network_passphrase)?;
+    check_free_signature_place(&envelope)?;
 
     // Invoke the signer exactly once, then read the key for the hint.
     #[cfg(feature = "test-hooks")]
@@ -101,7 +104,8 @@ pub async fn attach_signature(
 /// must name the bound chain. The consumer must then match the bound verb.
 /// Next comes expiry on [`crate::clock::now_ms`], followed by the digest of
 /// the unsigned envelope text. Finally, checks compare the transaction hash under
-/// the passphrase, the source account, and the sequence. Only a `Tx` is signed.
+/// the passphrase, the source account, and the sequence, and the envelope must
+/// have a free place for the signature. Only a `Tx` is signed.
 /// The signer's reported public key must be the bound agent signer's; that is the
 /// first call on `signer`. The window store durably claims the authorization
 /// before that key check and every signer callback. A late signature is
@@ -119,8 +123,9 @@ pub async fn attach_signature(
 ///   passphrase is not that of `C`, the envelope is a fee bump, or the
 ///   signature does not verify. The broken precondition is logged.
 /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if
-///   the envelope cannot be decoded or re-encoded, or is a legacy `TxV0`
-///   envelope.
+///   the envelope cannot be decoded or re-encoded, is a legacy `TxV0`
+///   envelope, or has no free place for a signature. The last case is refused
+///   before any call on `signer`.
 /// - `wallet.clock_error` if the clock cannot be read.
 /// - [`WalletError::Auth`] or [`WalletError::WalletState`] from the signer.
 ///
@@ -175,6 +180,7 @@ pub(crate) async fn authorized_signature<C: CheckedChain>(
     let (source, sequence) = replay_identity(&envelope)?;
     authorization.check_source_sequence(&source, sequence)?;
 
+    check_free_signature_place(&envelope)?;
     authorization.claim()?;
     let public_key = signer.public_key().await?;
     authorization.check_signer(&public_key.0, SignerRole::AgentSigner)?;
@@ -228,13 +234,24 @@ fn record_sign_request_for_test() {
 ///
 /// Returns `protocol.xdr_codec_failed` for a CAP-84 muxed contract address.
 pub fn check_envelope_address_forms(envelope_xdr: &str) -> Result<(), WalletError> {
-    if let Ok(envelope) = TransactionEnvelope::from_xdr_base64(
-        envelope_xdr,
-        stellar_agent_xdr_limits::untrusted_decode_limits(envelope_xdr.len()),
-    ) {
+    decode_untrusted(envelope_xdr).map_or(Ok(()), |envelope| refuse_muxed_contract(&envelope))
+}
+
+/// Refuses a decoded envelope that the wallet cannot sign, before an intake
+/// uses an approval, a limit or a key: one that
+/// [`check_envelope_address_forms`] refuses, or one without a free place for a
+/// signature. An envelope that is only sent may hold a full list.
+/// Malformed XDR remains subject to the caller's existing validation order.
+///
+/// # Errors
+///
+/// Returns `protocol.xdr_codec_failed` for a CAP-84 muxed contract address or
+/// a full signature list.
+pub fn check_envelope_to_sign(envelope_xdr: &str) -> Result<(), WalletError> {
+    decode_untrusted(envelope_xdr).map_or(Ok(()), |envelope| {
         refuse_muxed_contract(&envelope)?;
-    }
-    Ok(())
+        check_free_signature_place(&envelope)
+    })
 }
 
 /// Refuses a decoded envelope that carries a muxed contract address.
@@ -247,15 +264,18 @@ pub(crate) fn refuse_muxed_contract(envelope: &TransactionEnvelope) -> Result<()
     Ok(())
 }
 
-/// Decodes a caller-supplied envelope under the untrusted-input limits.
-fn decode_envelope(envelope_xdr: &str) -> Result<TransactionEnvelope, WalletError> {
-    // The unsigned envelope is caller-supplied and untrusted; bounded limits
-    // prevent a deeply nested auth-invocation tree from exhausting the stack.
-    let envelope = TransactionEnvelope::from_xdr_base64(
+/// Decodes a caller-supplied envelope under the untrusted-input limits, which
+/// prevent a deeply nested auth-invocation tree from exhausting the stack.
+fn decode_untrusted(envelope_xdr: &str) -> Result<TransactionEnvelope, stellar_xdr::Error> {
+    TransactionEnvelope::from_xdr_base64(
         envelope_xdr,
         stellar_agent_xdr_limits::untrusted_decode_limits(envelope_xdr.len()),
     )
-    .map_err(|_| {
+}
+
+/// Decodes a caller-supplied envelope and refuses a muxed contract address.
+fn decode_envelope(envelope_xdr: &str) -> Result<TransactionEnvelope, WalletError> {
+    let envelope = decode_untrusted(envelope_xdr).map_err(|_| {
         WalletError::Protocol(ProtocolError::XdrCodecFailed {
             detail: format!(
                 "failed to decode TransactionEnvelope: {TRANSACTION_ENVELOPE_XDR_FORM}"
@@ -264,6 +284,29 @@ fn decode_envelope(envelope_xdr: &str) -> Result<TransactionEnvelope, WalletErro
     })?;
     refuse_muxed_contract(&envelope)?;
     Ok(envelope)
+}
+
+/// Refuses an envelope whose signature list is full.
+fn check_free_signature_place(envelope: &TransactionEnvelope) -> Result<(), WalletError> {
+    let signatures = match envelope {
+        TransactionEnvelope::TxV0(v0) => &v0.signatures,
+        TransactionEnvelope::Tx(v1) => &v1.signatures,
+        TransactionEnvelope::TxFeeBump(fb) => &fb.signatures,
+    };
+    if signatures.len() < MAX_TRANSACTION_SIGNATURES as usize {
+        Ok(())
+    } else {
+        Err(too_many_signatures())
+    }
+}
+
+/// The refusal of a signature beyond [`MAX_TRANSACTION_SIGNATURES`].
+fn too_many_signatures() -> WalletError {
+    WalletError::Protocol(ProtocolError::XdrCodecFailed {
+        detail: format!(
+            "too many signatures: an envelope holds at most {MAX_TRANSACTION_SIGNATURES}"
+        ),
+    })
 }
 
 /// Appends the signature by `public_key` to the envelope's signature list and
@@ -293,21 +336,16 @@ fn append_signature(
     };
 
     // Append the decorated signature to the matching envelope's signature list.
-    let too_many = |_| {
-        WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: "too many signatures for VecM<DecoratedSignature, 20>".to_owned(),
-        })
-    };
     match &mut envelope {
         TransactionEnvelope::Tx(v1) => {
             let mut sigs: Vec<DecoratedSignature> = v1.signatures.to_vec();
             sigs.push(decorated);
-            v1.signatures = sigs.try_into().map_err(too_many)?;
+            v1.signatures = sigs.try_into().map_err(|_| too_many_signatures())?;
         }
         TransactionEnvelope::TxFeeBump(fb) => {
             let mut sigs: Vec<DecoratedSignature> = fb.signatures.to_vec();
             sigs.push(decorated);
-            fb.signatures = sigs.try_into().map_err(too_many)?;
+            fb.signatures = sigs.try_into().map_err(|_| too_many_signatures())?;
         }
         TransactionEnvelope::TxV0(_) => {
             return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
@@ -694,38 +732,46 @@ mod tests {
         }
     }
 
-    /// The 21st call to `attach_signature` on the same envelope triggers a
-    /// `WalletError::Protocol(ProtocolError::XdrCodecFailed)` with a detail
-    /// message containing "too many signatures".
-    ///
-    /// `VecM<DecoratedSignature, 20>` is the Stellar XDR limit.
+    /// A full signature list refuses the 21st signature with the limit in the
+    /// text and before any key access, on a transaction and on a fee bump. The
+    /// check before an intake refuses it alike, and a full envelope stays
+    /// sendable.
     #[tokio::test]
     async fn twenty_first_signature_exceeds_stellar_limit() {
-        let key = SoftwareSigningKey::new_from_bytes([9u8; 32]);
-        let unsigned = unsigned_v1_envelope_b64();
+        for unsigned in [unsigned_v1_envelope_b64(), fee_bump_envelope_b64()] {
+            let signer = CountingSigner::new([9u8; 32]);
+            let mut current = unsigned;
+            // The limit counts signatures, so one key fills the list.
+            for i in 0..MAX_TRANSACTION_SIGNATURES {
+                current = attach_signature(&current, &signer, TESTNET)
+                    .await
+                    .unwrap_or_else(|e| panic!("signature {i} failed: {e:?}"));
+            }
+            let accesses = signer.key_accesses();
 
-        // Attach 20 signatures using the same key (no real uniqueness required;
-        // the limit check fires on the count, not on uniqueness of signers).
-        let mut current = unsigned;
-        for i in 0..20 {
-            current = attach_signature(&current, &key, TESTNET)
+            let err = attach_signature(&current, &signer, TESTNET)
                 .await
-                .unwrap_or_else(|e| panic!("signature {i} failed: {e:?}"));
+                .expect_err("the 21st signature must be refused");
+
+            assert!(
+                matches!(
+                    &err,
+                    WalletError::Protocol(ProtocolError::XdrCodecFailed { detail })
+                        if detail == "too many signatures: an envelope holds at most 20"
+                ),
+                "got: {err:?}"
+            );
+            assert_eq!(
+                signer.key_accesses(),
+                accesses,
+                "no key access at the refusal"
+            );
+            assert_eq!(
+                check_envelope_to_sign(&current).unwrap_err().to_string(),
+                err.to_string()
+            );
+            check_envelope_address_forms(&current).unwrap();
         }
-
-        // The 21st call must fail with XdrCodecFailed / too many signatures.
-        let err = attach_signature(&current, &key, TESTNET)
-            .await
-            .expect_err("21st signature must exceed VecM<_, 20> limit");
-
-        assert!(
-            matches!(
-                &err,
-                WalletError::Protocol(ProtocolError::XdrCodecFailed { detail })
-                    if detail.contains("too many signatures")
-            ),
-            "expected XdrCodecFailed with 'too many signatures', got: {err:?}"
-        );
     }
 
     // ── Error-path tests ──────────────────────────────────────────────────────
@@ -1204,6 +1250,54 @@ mod tests {
                 .is_err()
             );
             assert_eq!(signer.key_accesses(), 0);
+        }
+
+        /// An envelope without a free signature place is refused before the
+        /// claim, so the authorization stays open and the signer is not asked.
+        #[tokio::test]
+        #[serial(clock)]
+        #[serial]
+        async fn a_full_signature_list_leaves_the_authorization_open() {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            let f = fixtures::LedgerFixture::new("full-signature-list", NOW);
+            let full = (0..MAX_TRANSACTION_SIGNATURES)
+                .fold(
+                    SignedTestEnvelope::builder(SIGNER_SEED)
+                        .network_passphrase(MAINNET)
+                        .sequence(SEQUENCE),
+                    |builder, _| builder.sign(OTHER_SEED, MAINNET),
+                )
+                .build();
+            let auth = f.mint(
+                fixtures::tx_binding(full.envelope_xdr(), full.tx_hash_hex()),
+                &[fixtures::hold(&f.name, f.now, 70)],
+                None,
+                "signing-claim",
+            );
+            let signer = CountingSigner::new(SIGNER_SEED);
+
+            let result = authorized_signature(
+                full.envelope_xdr(),
+                &signer,
+                MAINNET,
+                CheckedConsumer::CliPay,
+                &auth,
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(AuthorizedPathError::Wallet(WalletError::Protocol(
+                        ProtocolError::XdrCodecFailed { detail }
+                    ))) if detail.starts_with("too many signatures")
+                ),
+                "got: {result:?}"
+            );
+            assert_eq!(signer.key_accesses(), 0);
+            assert!(f.is_open(auth.id()));
         }
 
         #[tokio::test]

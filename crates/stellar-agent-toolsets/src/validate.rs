@@ -117,7 +117,7 @@ pub const ARGS_KEY_DENYLIST: &[&str] = &[
 ///   amount_in_stroops?, memo?, memo_type?, chain_id? }`.
 /// - `StellarPayCommitArgs`, flat: `{ source?, destination, asset?, amount?,
 ///   amount_in_stroops?, memo?, memo_type?, chain_id?, envelope_xdr,
-///   approval_nonce?, approval_attestation? }`.
+///   approval_nonce? }`.
 /// - SEP tool args: flat to single nested object for metadata.
 ///
 /// Setting `TOOLSET_ARGS_MAX_DEPTH = 16` is 15x the deepest legitimate depth,

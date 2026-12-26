@@ -390,8 +390,9 @@ approval, names another `rp_id` or another chain, or cannot be read.
    The browser calls out to your authenticator again, over a challenge bound
    to that exact entry, before the decision is applied. This is by design:
    see [Operational notes](#operational-notes).
-6. On approve, the attestation appears with a copy button; hand it to the
-   agent to complete the commit, the same as the local inbox's flow.
+6. After an approval, tell the agent to go on; it repeats its request. Only a
+   smart account rule proposal shows an attestation with a copy button to hand
+   to the agent, the same as in the local inbox.
 
 ## Operational notes
 

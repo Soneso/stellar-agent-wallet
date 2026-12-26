@@ -1832,7 +1832,7 @@ fn browser_seeded_payment_verifies_canonical_intent_and_releases_writer() {
     verify_durable_intent_approval(
         Some(&facts),
         Some(record.operation_id.as_bytes()),
-        &blob,
+        Some(&blob),
         profile,
         fixture.name(),
         &intent,

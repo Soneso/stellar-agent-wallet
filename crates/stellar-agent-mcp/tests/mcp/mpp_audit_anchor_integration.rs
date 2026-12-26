@@ -799,7 +799,6 @@ async fn x402_accounting_cap_refusal_withholds_the_payment_signature() {
     let result = server
         .call_stellar_x402_create_payment(X402CreatePaymentArgs {
             approval_nonce: None,
-            approval_attestation: None,
             chain_id: "stellar:testnet".into(),
             address: None,
             payment_required: serde_json::json!({
@@ -1127,6 +1126,30 @@ async fn mpp_policy_denial_without_an_audit_key_answers_the_policy_code() {
     let result = commit(&fixture.server, &data).await;
     let (code, _, _) = crate::common::assert_business_envelope(&result);
     assert_eq!(code, "policy.deny.no_matching_rule");
+}
+
+/// A commit that needs an approval refuses without the attestation key. The
+/// refusal names no `approval_nonce`, which the MPP commit does not take.
+#[tokio::test]
+#[serial]
+async fn mpp_commit_without_the_attestation_key_names_no_argument() {
+    const NAME: &str = "mpp-no-attestation-key";
+    let mut fixture = mpp_fixture(NAME, [0xa8; 32], true, |r, _| r).await;
+    let approvals = tempfile::tempdir().unwrap();
+    fixture
+        .server
+        .set_approval_dir_for_test(approvals.path().to_path_buf());
+    fixture
+        .server
+        .set_policy_engine_for_test(std::sync::Arc::new(
+            crate::common::policy_mock::MockPolicyEngine::require_approval(),
+        ));
+    let data = prepare(&fixture.server, NAME, challenge(17)).await;
+    assert!(data["authorization"]["approval_id"].is_string(), "{data}");
+    let result = commit(&fixture.server, &data).await;
+    let (code, message, _) = crate::common::assert_business_envelope(&result);
+    assert_eq!(code, "mpp.approval_invalid");
+    assert!(!message.contains("approval_nonce"), "{message}");
 }
 
 // ── A consent row queued beside the running server ───────────────────────────
@@ -1562,7 +1585,6 @@ async fn profile_chain_x402_accounting_persists_cap() {
         .set_policy_engine_for_test(std::sync::Arc::new(profile_chain_cap_engine(NAME)));
     let args = || X402CreatePaymentArgs {
         approval_nonce: None,
-        approval_attestation: None,
         chain_id: "stellar:testnet".into(),
         address: None,
         payment_required: serde_json::json!({

@@ -417,9 +417,10 @@ are decoded authoritatively from that envelope.
 If the first-invoke gate fires, the call returns
 `toolset.first_invoke_approval_required` with the approval nonce; once a grant
 exists, the composed payment policies determine whether consent is required. A
-payment commit with only one of `approval_nonce` and `approval_attestation`
-answers `policy.approval_required`, or `policy.approval_rejected` for a live
-rejection without the attestation, and queues nothing. For a
+payment commit without `approval_nonce` that needs it answers
+`policy.approval_required` and carries the approval in `error.details.approval`,
+as `stellar_pay` returns it. Repeat the commit with that nonce after the
+operator approves. For a
 `sign-rule-create` toolset, `action: "stellar_rule_create_commit"` takes the same
 gated route, and the operator attestation over the proposal is always required.
 That route requires `args.approval_nonce` from `stellar_rule_create` and refuses

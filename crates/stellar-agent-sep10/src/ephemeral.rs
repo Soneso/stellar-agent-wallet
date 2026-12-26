@@ -40,6 +40,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use rand_core::OsRng;
 use stellar_agent_core::error::{MAINNET_SIGNING_REFUSAL_DETAIL, NetworkError, WalletError};
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+use stellar_agent_core::protocol_consts::MAX_TRANSACTION_SIGNATURES;
 use stellar_agent_network::CheckedChain;
 #[cfg(any(test, feature = "test-helpers"))]
 use stellar_agent_network::checked::AuthorizationId;
@@ -398,8 +399,7 @@ async fn complete_ephemeral_auth(
 /// - [`Sep10Error::MainnetSigningForbidden`] when the authorization check
 ///   reports `FeatureDisabled`, which maps to the signing refusal.
 /// - [`Sep10Error::XdrDecodeError`] when the envelope cannot be decoded, or
-///   the signature cannot be attached because the envelope already holds
-///   twenty signatures.
+///   the signature cannot be attached.
 /// - The HTTP, JWT and [`Sep10Error::SessionAccountMismatch`] errors of the
 ///   submission.
 pub async fn complete_ephemeral_auth_authorized<C: CheckedChain>(
@@ -626,14 +626,14 @@ fn attach_ephemeral_signature(
             }
         })?,
     };
-    // VecM<DecoratedSignature, 20> does not implement DerefMut, so direct push
-    // is not possible. Reconstruct: take the existing signatures into a Vec,
-    // push the new DecoratedSignature, then convert back via try_into(). An
-    // envelope that already holds twenty signatures fails here.
+    // `VecM` has no push, so the list is rebuilt from a `Vec`. The validation of
+    // the challenge has already refused a full list.
     let mut sigs: Vec<DecoratedSignature> = v1_envelope.signatures.to_vec();
     sigs.push(dec_sig);
     v1_envelope.signatures = sigs.try_into().map_err(|_| Sep10Error::XdrDecodeError {
-        detail: "too many signatures in challenge envelope (exceeded VecM<20> bound)".to_owned(),
+        detail: format!(
+            "too many signatures in challenge envelope (exceeded VecM<{MAX_TRANSACTION_SIGNATURES}> bound)"
+        ),
     })?;
 
     let signed = TransactionEnvelope::Tx(v1_envelope)
@@ -746,7 +746,9 @@ mod tests {
         take_authorized_signings_for_test,
     };
     use ed25519_dalek::SigningKey;
-    use stellar_agent_core::protocol_consts::MAX_TRANSACTION_OPERATIONS;
+    use stellar_agent_core::protocol_consts::{
+        MAX_TRANSACTION_OPERATIONS, MAX_TRANSACTION_SIGNATURES,
+    };
     use stellar_agent_network::signing::test_support::{
         TESTNET_HOME_DOMAIN as PREPARE_HOME_DOMAIN, TestnetSorobanFixture, native_testnet_sac,
     };
@@ -846,12 +848,14 @@ mod tests {
         let server_sig = server_sk.sign(&tx_hash);
         let server_hint: [u8; 4] = server_vk.to_bytes()[28..32].try_into().unwrap();
 
-        let sigs_vec: VecM<DecoratedSignature, 20> = vec![DecoratedSignature {
-            hint: SignatureHint(server_hint),
-            signature: stellar_xdr::Signature::try_from(server_sig.to_bytes().to_vec()).unwrap(),
-        }]
-        .try_into()
-        .unwrap();
+        let sigs_vec: VecM<DecoratedSignature, MAX_TRANSACTION_SIGNATURES> =
+            vec![DecoratedSignature {
+                hint: SignatureHint(server_hint),
+                signature: stellar_xdr::Signature::try_from(server_sig.to_bytes().to_vec())
+                    .unwrap(),
+            }]
+            .try_into()
+            .unwrap();
 
         let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
             tx,
@@ -1779,7 +1783,12 @@ mod tests {
     #[test]
     fn a_full_envelope_refuses_the_attachment_after_signing() {
         let key = SigningKey::from_bytes(&[0x22; 32]);
-        let envelope = challenge_xdr(key.verifying_key().to_bytes(), TESTNET, None, 19);
+        let envelope = challenge_xdr(
+            key.verifying_key().to_bytes(),
+            TESTNET,
+            None,
+            super::MAX_TRANSACTION_SIGNATURES as usize - 1,
+        );
         let hash = super::challenge_payload_hash(&envelope, TESTNET).unwrap();
         let signed = signatures();
         let err = super::attach_ephemeral_signature(&envelope, &key, &hash).unwrap_err();

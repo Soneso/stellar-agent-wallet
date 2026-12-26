@@ -363,7 +363,6 @@ async fn pay_wire_text() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -405,7 +404,6 @@ async fn create_account_wire_text() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -448,7 +446,6 @@ async fn trustline_wire_text() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -491,7 +488,6 @@ async fn claim_wire_text() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -657,7 +653,6 @@ async fn x402_create_payment_wire_text() {
     let result = server
         .call_stellar_x402_create_payment(X402CreatePaymentArgs {
             approval_nonce: None,
-            approval_attestation: None,
             chain_id: "stellar:testnet".into(),
             address: None,
             payment_required: payment_required(),
@@ -678,7 +673,6 @@ async fn x402_authenticated_payment_wire_text() {
             chain_id: "stellar:testnet".into(),
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
             home_domain: "merchant.example".into(),
             payment_required: payment_required(),
             business_id: None,
@@ -924,7 +918,6 @@ async fn check_pay_refusal(refusal: PayRefusal) {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -1200,7 +1193,6 @@ async fn pay_commit_skips_prepare_only_floor_on_standard_testnet() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -1267,7 +1259,6 @@ async fn pay_commit_evaluates_commit_floor_on_standard_testnet() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -1323,7 +1314,6 @@ async fn claim_commit_skips_prepare_only_floor_on_standard_testnet() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -1375,7 +1365,6 @@ async fn trustline_commit_skips_prepare_only_floor_on_standard_testnet() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -1430,7 +1419,6 @@ async fn create_account_commit_skips_prepare_only_floor_on_standard_testnet() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await

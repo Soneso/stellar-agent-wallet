@@ -175,10 +175,9 @@ pub(super) fn compute_payto_anchored(pay_to: &str, accounts: &[String]) -> Payto
 /// - `home_domain`: operator-supplied home domain for SEP-10 identity
 ///   verification (e.g. `"testanchor.stellar.org"`).
 /// - `address`: optional signer address (G-strkey).
-/// - `approval_nonce`, `approval_attestation`: the approval of the queueing
-///   call, on either network. Both are absent for the queueing call and
-///   present for the payment.
-#[derive(serde::Deserialize, schemars::JsonSchema)]
+/// - `approval_nonce`: the approval of the queueing call, on either network.
+///   It is absent for the queueing call and present for the payment.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct X402AuthenticatedPaymentArgs {
     /// Base64-encoded `PAYMENT-REQUIRED` header value OR raw JSON
@@ -215,55 +214,21 @@ pub struct X402AuthenticatedPaymentArgs {
 
     /// Wallet-issued approval nonce from the queueing call's `data.approval` block.
     ///
-    /// Supply it with `approval_attestation` when the policy requires approval, on either network.
-    /// The call verifies the attestation and the approved payment intent and home domain before the SEP-10 authentication.
+    /// Supply it when the policy requires approval, on either network. The
+    /// wallet reads the recorded approval and verifies it, the approved payment
+    /// intent and the home domain before the SEP-10 authentication.
+    /// An undecided, altered or expired approval returns
+    /// `policy.approval_required`, a rejected one `policy.approval_rejected`,
+    /// and a spent one `policy.approval_consumed`.
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
-    /// HMAC-SHA256 attestation blob, URL-safe base64 no-pad encoded (32 bytes).
-    ///
-    /// Written to the pending-approvals store by `stellar-agent approve --id
-    /// <approval_nonce> --profile <name>` after the operator approves. On
-    /// standard testnet the operator confirms at a terminal or in the
-    /// `approve serve` page. On a protected profile the operator approves with
-    /// a verified passkey assertion, in the local browser or at the signed
-    /// approval origin. The payment call verifies the proof before the SEP-10
-    /// authentication. On standard testnet it compares the HMAC under the
-    /// attestation key. On a protected profile it verifies the passkey
-    /// approval witness.
-    ///
-    /// Required alongside `approval_nonce` when the policy requires approval.
-    /// An absent, invalid, or expired attestation returns
-    /// `policy.approval_required`. A rejected approval returns
-    /// `policy.approval_rejected`, and a spent one returns
-    /// `policy.approval_consumed`.
-    #[serde(default)]
-    pub approval_attestation: Option<String>,
     /// Business id naming this value operation: 1 to 64 printable ASCII
     /// characters, no space. Required on protected profiles, where the same id
     /// resumes or replays the operation. Standard testnet validates and
     /// echoes a supplied id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_id: Option<String>,
-}
-
-/// Prints every field but the attestation, which shows only whether it is
-/// set: the attestation is the operator's approval credential.
-impl std::fmt::Debug for X402AuthenticatedPaymentArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("X402AuthenticatedPaymentArgs")
-            .field("payment_required", &self.payment_required)
-            .field("chain_id", &self.chain_id)
-            .field("home_domain", &self.home_domain)
-            .field("address", &self.address)
-            .field("approval_nonce", &self.approval_nonce)
-            .field("business_id", &self.business_id)
-            .field(
-                "approval_attestation",
-                &crate::tools::common::AttestationPresence(&self.approval_attestation),
-            )
-            .finish()
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -435,7 +400,7 @@ impl WalletServer {
                        failure aborts BEFORE the payment is built or admitted. \
                        When policy requires approval, the first call returns an approval block, \
                        signs nothing, and runs no SEP-10. \
-                       Repeat the call with approval_nonce and approval_attestation. \
+                       Repeat the call with approval_nonce. \
                        Protected payments require business_id. \
                        Returns { paymentSignature, authorization (Bearer JWT for Authorization header), \
                        payer, asset, amount, payTo, home_domain, network, payto_anchored, \
@@ -458,7 +423,6 @@ impl WalletServer {
         let home_domain = args.home_domain;
         let payment_args = X402CreatePaymentArgs {
             approval_nonce: args.approval_nonce,
-            approval_attestation: args.approval_attestation,
             payment_required: args.payment_required,
             chain_id: args.chain_id,
             address: args.address,
@@ -902,7 +866,6 @@ mod tests {
                 address: None,
                 business_id: None,
                 approval_nonce: None,
-                approval_attestation: None,
             })
             .await
             .unwrap();
@@ -1106,7 +1069,6 @@ mod tests {
             payment_required: sample_requirements_json(),
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         };
         let result = server
@@ -1151,7 +1113,6 @@ mod tests {
         let result = server
             .call_stellar_x402_authenticated_payment(X402AuthenticatedPaymentArgs {
                 approval_nonce: None,
-                approval_attestation: None,
                 chain_id: "stellar:testnet".to_owned(),
                 address: None,
                 business_id: None,
@@ -1211,7 +1172,6 @@ mod tests {
                             payment_required: sample_requirements_json(),
                             address: None,
                             approval_nonce: None,
-                            approval_attestation: None,
                             business_id: None,
                         },
                     )),
@@ -1263,7 +1223,6 @@ mod tests {
             payment_required: sample_requirements_json(),
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         };
         let result = server
@@ -1297,7 +1256,6 @@ mod tests {
                 payment_required: sample_requirements_json(),
                 address: None,
                 approval_nonce: None,
-                approval_attestation: None,
                 business_id: Some(crate::tools::common::tests::fresh_business_id()),
             })
             .await
@@ -1313,15 +1271,14 @@ mod tests {
         assert!(!text.contains("\"paymentSignature\""), "{text}");
     }
 
-    /// Both approval arguments are optional properties and the required
-    /// fields are the three the testnet flow requires.
+    /// The approval nonce is an optional property and the required fields are
+    /// the three the testnet flow requires.
     #[test]
-    fn the_approval_arguments_are_optional_in_the_schema() {
+    fn the_approval_nonce_is_optional_in_the_schema() {
         let schema =
             serde_json::to_value(schemars::schema_for!(X402AuthenticatedPaymentArgs)).unwrap();
         let properties = schema["properties"].as_object().unwrap();
         assert!(properties.contains_key("approval_nonce"));
-        assert!(properties.contains_key("approval_attestation"));
         let mut required = schema["required"]
             .as_array()
             .unwrap()
@@ -1330,25 +1287,6 @@ mod tests {
             .collect::<Vec<_>>();
         required.sort();
         assert_eq!(required, ["chain_id", "home_domain", "payment_required"]);
-    }
-
-    /// The arguments print whether an attestation is set, never the
-    /// attestation.
-    #[test]
-    fn the_arguments_debug_hides_the_attestation() {
-        let args = X402AuthenticatedPaymentArgs {
-            chain_id: "stellar:mainnet".to_owned(),
-            home_domain: "anchor.example.com".to_owned(),
-            payment_required: sample_requirements_json(),
-            address: None,
-            approval_nonce: Some("nonce-1".to_owned()),
-            approval_attestation: Some("attestation-secret".to_owned()),
-            business_id: Some(crate::tools::common::tests::fresh_business_id()),
-        };
-        let text = format!("{args:?}");
-        assert!(text.contains("approval_attestation: Some(<set>)"), "{text}");
-        assert!(text.contains("nonce-1"), "{text}");
-        assert!(!text.contains("attestation-secret"), "{text}");
     }
 
     /// Preconditions whose labels must never reach an agent-facing text.

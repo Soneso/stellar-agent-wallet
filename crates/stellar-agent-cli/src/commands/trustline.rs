@@ -6,8 +6,12 @@
 //!
 //! # Order
 //!
+//! A negative limit is refused before step 1, before the keyring and any
+//! request.
+//!
 //! 1. `resolve_denomination`: USDT refusal, lookalike denylist,
-//!    pinned-issuer mismatch and unpinned bare code.
+//!    pinned-issuer mismatch and unpinned bare code. A removal takes an
+//!    explicit `CODE:ISSUER` as written.
 //! 2. The endpoint probe and the readiness check on the one client that every
 //!    later read and the send use.
 //! 3. The issuer and source reads, under the readiness deadline.
@@ -16,7 +20,7 @@
 //! 5. The policy evaluation. A denial signs nothing and needs no audit setup.
 //! 6. The audit log, which must open before any later step.
 //! 7. The clawback gate and the typed preview. The opt-in comes from the
-//!    approval store and is never a flag.
+//!    approval store and is never a flag. A removal needs none.
 //! 8. The witness of the source account and the issuer.
 //! 9. The enrolled keyring signer, which must be the `--from` account, then
 //!    the signature and the send.
@@ -68,8 +72,9 @@ use stellar_agent_network::payment::{
 use stellar_agent_network::submit::redact_tx_hash;
 use stellar_agent_network::{NetworkContext, init_platform_keyring_store};
 use stellar_agent_stablecoin::{
+    change::TrustlineChange,
     preview::{GateDecisionView, TrustlinePreview},
-    resolve::{DenominationInput, ResolvedAsset, resolve_denomination},
+    resolve::{ResolvedAsset, parse_denomination_input, resolve_denomination},
 };
 
 use crate::commands::pay::{PaymentFlags, payment_error, run_payment};
@@ -104,11 +109,13 @@ pub(crate) struct TrustlineArgs {
     #[arg(long)]
     pub(crate) from: String,
 
-    /// `USDC` or `EURC` for the known asset, or `CODE:ISSUER`.
+    /// `USDC` or `EURC` for the known asset, or `CODE:ISSUER`; write that code
+    /// exactly as the asset does.
     #[arg(long)]
     pub(crate) asset: String,
 
-    /// Highest balance in stroops; 0 removes the trustline. Default: no limit.
+    /// Highest balance in stroops, not negative; 0 removes the trustline, also of
+    /// a `CODE:ISSUER` that this command refuses to open. Default: no limit.
     #[arg(long, value_name = "STROOPS")]
     pub(crate) limit_stroops: Option<i64>,
 
@@ -214,7 +221,10 @@ async fn run_admitted(
     init_keyring: impl Fn() -> Result<(), WalletError>,
     out: &mut dyn Write,
 ) -> i32 {
-    let run = TrustlineRun::new(args, &resolved.name);
+    let run = match TrustlineRun::new(args, &resolved.name) {
+        Ok(run) => run,
+        Err(refused) => return write_envelope(out, &refused, 1),
+    };
     let request = run.request();
     let outcome = run_payment(
         &args.flags(),
@@ -253,9 +263,11 @@ enum ConsentGate {
     Requested(Envelope<serde_json::Value>),
 }
 
-/// One run of the command: its arguments and how its clawback gate ended.
+/// One run of the command: its arguments, the change their limit makes and how
+/// its clawback gate ended.
 struct TrustlineRun<'a> {
     args: &'a TrustlineArgs,
+    change: TrustlineChange,
     name: &'a str,
     gate: OnceCell<ConsentGate>,
 }
@@ -277,19 +289,23 @@ impl TrustlineArgs {
 }
 
 impl<'a> TrustlineRun<'a> {
-    fn new(args: &'a TrustlineArgs, name: &'a str) -> Self {
-        Self {
+    /// Refuses a negative limit.
+    fn new(args: &'a TrustlineArgs, name: &'a str) -> Result<Self, Envelope<()>> {
+        let change = TrustlineChange::from_limit(args.limit_stroops)
+            .map_err(|e| Envelope::err_raw("trustline.invalid_limit", e.to_string()))?;
+        Ok(Self {
             args,
+            change,
             name,
             gate: OnceCell::new(),
-        }
+        })
     }
 
     fn request(&self) -> Trustline<'_> {
         Trustline {
             business_id: self.args.business_id.as_deref(),
             source: &self.args.from,
-            limit_stroops: self.args.limit_stroops,
+            limit_stroops: self.change.limit_stroops(),
             fee: self.args.classic_base.as_deref(),
             resolve: Box::new(|profile| self.resolve(profile)),
             facts: trustline_policy_args,
@@ -310,7 +326,7 @@ impl<'a> TrustlineRun<'a> {
             entry_business_id(profile, self.args.business_id.as_deref())
                 .map_err(|e| Envelope::err(&e))?;
         }
-        let asset = resolve_trustline_asset(&self.args.asset, profile.chain_id)?;
+        let asset = resolve_trustline_asset(&self.args.asset, self.change, profile.chain_id)?;
         Ok(TrustlineAsset {
             code: asset.code,
             issuer: asset.issuer,
@@ -363,8 +379,8 @@ impl<'a> TrustlineRun<'a> {
         )
     }
 
-    /// Refuses when no valid opt-in is left for the clawback-enabled issuer
-    /// the gate passed, and when the gate did not pass.
+    /// Refuses when no valid opt-in is left for the clawback-enabled issuer of
+    /// a line that opens, and when the gate did not pass.
     fn recheck_opt_in(
         &self,
         profile: &Profile,
@@ -372,10 +388,11 @@ impl<'a> TrustlineRun<'a> {
     ) -> Result<(), Envelope<()>> {
         if let Some(ConsentGate::Passed(preview)) = self.gate.get() {
             let asset = (preview.code.as_str(), preview.issuer.as_str());
-            let needed = preview
-                .issuer_flags
-                .as_ref()
-                .is_some_and(|flags| flags.auth_clawback_enabled);
+            let needed = !self.change.removes()
+                && preview
+                    .issuer_flags
+                    .as_ref()
+                    .is_some_and(|flags| flags.auth_clawback_enabled);
             if !needed || self.opted_in(profile, asset, Some(policy), gate_now_ms()?) {
                 return Ok(());
             }
@@ -429,8 +446,9 @@ impl<'a> TrustlineRun<'a> {
     }
 
     /// Applies the clawback gate after the audit log opened, which an ordinary
-    /// write opens here. A clawback-enabled issuer without an opt-in parks a
-    /// request that `stellar-agent approve` consents to.
+    /// write opens here. A line that opens for a clawback-enabled issuer without
+    /// an opt-in parks a request that `stellar-agent approve` consents to. A
+    /// removal reads no opt-in and parks none.
     fn consent(
         &self,
         profile: &Profile,
@@ -443,14 +461,19 @@ impl<'a> TrustlineRun<'a> {
                 .map_err(|e| Envelope::err(&e))?;
         }
         let network = profile.chain_id.caip2_str();
-        let now_ms = gate_now_ms()?;
-        let opted_in = self.opted_in(profile, (&asset.code, &asset.issuer), policy, now_ms);
+        let opted_in = !self.change.removes()
+            && self.opted_in(
+                profile,
+                (&asset.code, &asset.issuer),
+                policy,
+                gate_now_ms()?,
+            );
         let resolved = ResolvedAsset {
             code: asset.code.clone(),
             issuer: asset.issuer.clone(),
             is_pinned: asset.is_pinned,
         };
-        let preview = TrustlinePreview::build(resolved, self.args.limit_stroops, flags, opted_in);
+        let preview = TrustlinePreview::build(resolved, self.change, flags, opted_in);
         tracing::info!(
             subcommand = "trustline",
             chain = %network,
@@ -594,10 +617,11 @@ fn validate_from_address(from: &str) -> Result<(), Envelope<()>> {
 /// Parses and resolves the trustline asset denomination.
 fn resolve_trustline_asset(
     asset: &str,
+    change: TrustlineChange,
     chain: stellar_agent_core::profile::caip2::Caip2,
 ) -> Result<ResolvedAsset, Envelope<()>> {
     let input = parse_denomination_input(asset);
-    resolve_denomination(input, chain.network_passphrase()).map_err(|e| {
+    resolve_denomination(input, change, chain.network_passphrase()).map_err(|e| {
         tracing::info!(
             subcommand = "trustline",
             chain = %chain.caip2_str(),
@@ -641,30 +665,6 @@ fn render_trustline_outcome<T: serde::Serialize>(
         }
         (Err(envelope), None) => write_envelope(out, &envelope, 1),
     }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Denomination-input parser
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Parses the `--asset` CLI string into a `DenominationInput`.
-///
-/// Grammar:
-/// - Starts with `C` and is 56 chars → `SacAddress`
-/// - Contains `:` → `CodeAndIssuer { code, issuer }` (split on first `:`)
-/// - Otherwise → `BareCode`
-fn parse_denomination_input(asset: &str) -> DenominationInput {
-    if asset.len() == 56 && asset.starts_with('C') {
-        return DenominationInput::SacAddress(asset.to_owned());
-    }
-    if let Some(colon) = asset.find(':') {
-        let (code, rest) = asset.split_at(colon);
-        return DenominationInput::CodeAndIssuer {
-            code: code.to_owned(),
-            issuer: rest[1..].to_owned(),
-        };
-    }
-    DenominationInput::BareCode(asset.to_owned())
 }
 
 #[cfg(test)]
@@ -807,6 +807,7 @@ pub(crate) mod tests {
         );
         let build = async |args: &TrustlineArgs, profile: &Profile| {
             TrustlineRun::new(args, "bounds")
+                .unwrap()
                 .request()
                 .build_for_test(
                     &StellarRpcClient::new("http://127.0.0.1:9").unwrap(),
@@ -934,112 +935,32 @@ pub(crate) mod tests {
         }
     }
 
-    // ── parse_denomination_input variants ─────────────────────────────────────
+    // ── Resolution under the change ───────────────────────────────────────────
 
-    #[test]
-    fn parse_input_bare_code() {
-        let input = parse_denomination_input("USDC");
-        assert!(
-            matches!(input, DenominationInput::BareCode(ref c) if c == "USDC"),
-            "expected BareCode, got: {input:?}"
-        );
+    /// The change of an explicit `limit`, or of none.
+    fn change(limit: Option<i64>) -> TrustlineChange {
+        TrustlineChange::from_limit(limit).unwrap()
     }
 
+    /// A line that opens refuses USDT and a lookalike under this verb's code,
+    /// and a removal names them as written. `USDT` alone names no asset.
     #[test]
-    fn parse_input_code_issuer() {
-        let issuer = stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER;
-        let asset = format!("USDC:{issuer}");
-        let input = parse_denomination_input(&asset);
-        assert!(
-            matches!(
-                &input,
-                DenominationInput::CodeAndIssuer { code, issuer: i }
-                if code == "USDC" && i == issuer
-            ),
-            "expected CodeAndIssuer, got: {input:?}"
-        );
-    }
-
-    #[test]
-    fn parse_input_sac_address() {
-        let sac = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
-        let input = parse_denomination_input(sac);
-        assert!(
-            matches!(input, DenominationInput::SacAddress(_)),
-            "expected SacAddress, got: {input:?}"
-        );
-    }
-
-    #[test]
-    fn parse_input_short_c_prefix_is_bare_code() {
-        let input = parse_denomination_input("CUPS");
-        assert!(
-            matches!(input, DenominationInput::BareCode(_)),
-            "short C-prefixed string must be BareCode, got: {input:?}"
-        );
-    }
-
-    // ── USDT refused at resolve step ──────────────────────────────────────────
-
-    #[test]
-    fn usdt_bare_code_refused_by_resolver() {
-        let input = parse_denomination_input("USDT");
-        let result = resolve_denomination(input, "Test SDF Network ; September 2015");
-        assert!(
-            result.is_err(),
-            "USDT bare code must be refused by resolver"
-        );
-        let err = result.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                stellar_agent_stablecoin::resolve::ResolveError::UsdtRefused
-            ),
-            "expected UsdtRefused, got: {err:?}"
-        );
-        let env =
-            resolve_trustline_asset("USDT", stellar_agent_core::profile::caip2::Caip2::Testnet)
-                .expect_err("USDT must produce trustline.denomination_refused");
-        assert_eq!(env.error.unwrap().code, "trustline.denomination_refused");
-    }
-
-    #[test]
-    fn usdt_lowercase_refused_by_resolver() {
-        let input = parse_denomination_input("usdt");
-        let result = resolve_denomination(input, "Test SDF Network ; September 2015");
-        assert!(result.is_err(), "USDT (lowercase) must be refused");
-    }
-
-    // ── lookalike denylist ────────────────────────────────────────────────────
-
-    #[test]
-    fn eurau_lookalike_1_refused_by_resolver() {
-        let input = parse_denomination_input(
-            "EURAU:GCMHTNLK3N2QYQENZTJAKO34J3GGNL26BILAWPWVRB37JLV7TXDBHNFT",
-        );
-        let result = resolve_denomination(input, "Test SDF Network ; September 2015");
-        assert!(
-            matches!(
-                result.unwrap_err(),
-                stellar_agent_stablecoin::resolve::ResolveError::LookalikeRefused { .. }
-            ),
-            "EURAU lookalike must be refused"
-        );
-    }
-
-    // ── bare unknown code refused ─────────────────────────────────────────────
-
-    #[test]
-    fn bare_unknown_code_refused_as_unpinned() {
-        let input = parse_denomination_input("FOO");
-        let result = resolve_denomination(input, "Test SDF Network ; September 2015");
-        assert!(
-            matches!(
-                result.unwrap_err(),
-                stellar_agent_stablecoin::resolve::ResolveError::UnpinnedBareCode { .. }
-            ),
-            "bare unknown code must be refused as unpinned"
-        );
+    fn refused_assets_resolve_for_a_removal_only() {
+        let testnet = stellar_agent_core::profile::caip2::Caip2::Testnet;
+        let refused = |asset: &str, limit| {
+            let refusal = resolve_trustline_asset(asset, change(limit), testnet).unwrap_err();
+            assert_eq!(
+                refusal.error.unwrap().code,
+                "trustline.denomination_refused"
+            );
+        };
+        for asset in [USDT, EURAU_LOOKALIKE] {
+            refused(asset, None);
+            refused(asset, Some(1));
+            let removed = resolve_trustline_asset(asset, change(Some(0)), testnet).unwrap();
+            assert_eq!(format!("{}:{}", removed.code, removed.issuer), asset);
+        }
+        refused("USDT", Some(0));
     }
 
     // ── mainnet refusal ahead of the keyring and the endpoint ────────────────
@@ -1230,7 +1151,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// The holder is checked first, then the business id, then the asset.
+    /// The limit is checked first, then the holder, the business id and the asset.
     #[test]
     #[serial_test::serial]
     fn arguments_are_checked_in_order() {
@@ -1241,23 +1162,27 @@ pub(crate) mod tests {
             profile: Some("order".to_owned()),
             from: String::new(),
             asset: String::new(),
-            limit_stroops: None,
+            limit_stroops: Some(-1),
             classic_base: None,
             timeout_seconds: None,
             business_id: Some(String::new()),
         };
         let code = |args: &TrustlineArgs| {
-            let refused = TrustlineRun::new(args, "order").resolve(&profile);
+            let refused =
+                TrustlineRun::new(args, "order").and_then(|run| run.resolve(&profile).map(drop));
             refused.err().and_then(|e| e.error).unwrap().code
         };
+        let limit = code(&args);
+        args.limit_stroops = None;
         let holder = code(&args);
         args.from = ONE_ENVELOPE_FROM.to_owned();
         let id = code(&args);
         args.business_id = None;
         let asset = code(&args);
         assert_eq!(
-            [holder.as_str(), id.as_str(), asset.as_str()],
+            [limit.as_str(), holder.as_str(), id.as_str(), asset.as_str()],
             [
+                "trustline.invalid_limit",
                 "trustline.invalid_from",
                 "validation.business_id_required",
                 "trustline.denomination_refused"
@@ -1270,6 +1195,11 @@ pub(crate) mod tests {
     const ONE_ENVELOPE_FROM: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
     /// The testnet issuer the wallet pins for USDC.
     const ONE_ENVELOPE_ISSUER: &str = stellar_agent_stablecoin::pins::USDC_TESTNET_ISSUER;
+
+    /// A `USDT` line, which the wallet opens for no issuer.
+    const USDT: &str = "USDT:GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+    /// An entry of the denylist of known lookalikes.
+    const EURAU_LOOKALIKE: &str = "EURAU:GCMHTNLK3N2QYQENZTJAKO34J3GGNL26BILAWPWVRB37JLV7TXDBHNFT";
 
     /// A `USDC` trustline of [`ONE_ENVELOPE_FROM`] that sets no option.
     fn usdc_args() -> TrustlineArgs {
@@ -1287,15 +1217,14 @@ pub(crate) mod tests {
     /// The preview a `USDC:<issuer>` trustline renders when the issuer sets
     /// no flags.
     fn usdc_preview() -> TrustlinePreview {
-        let resolved = resolve_denomination(
-            DenominationInput::CodeAndIssuer {
-                code: "USDC".to_owned(),
-                issuer: ONE_ENVELOPE_ISSUER.to_owned(),
-            },
-            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+        let resolved = resolve_trustline_asset(
+            &format!("USDC:{ONE_ENVELOPE_ISSUER}"),
+            change(None),
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
         )
         .unwrap();
-        TrustlinePreview::build(resolved, None, Some(&AccountFlagsView::from_raw(0)), false)
+        let flags = AccountFlagsView::from_raw(0);
+        TrustlinePreview::build(resolved, change(None), Some(&flags), false)
     }
 
     /// The result of the workflow for a submitted `USDC` trustline.
@@ -1647,7 +1576,7 @@ pub(crate) mod tests {
 
         let result = run_payment(
             &args.flags(),
-            Request::Trustline(&TrustlineRun::new(&args, NAME).request()),
+            Request::Trustline(&TrustlineRun::new(&args, NAME).unwrap().request()),
             &ResolvedProfileName::from_flag(NAME),
             &profile,
             ProfileOrigin::Persisted,
@@ -2116,55 +2045,63 @@ pub(crate) mod tests {
             Replaced,
             /// The signer's entry disappears between its load and the signature.
             Lost,
+            /// The removal of this asset, whose issuer has these flags or is gone.
+            Removal(String, Option<u32>),
         }
 
         async fn exercise(case: Case) {
             let from = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x5d; 32]);
-            let issuer_flags = if matches!(case, Case::Clawback) { 8 } else { 0 };
+            let removal = matches!(case, Case::Removal(..));
+            let (asset, issuer_flags) = match &case {
+                Case::Removal(asset, flags) => (asset.clone(), *flags),
+                // `YUSDC` would be another asset.
+                Case::Clawback => (format!("yUSDC:{ONE_ENVELOPE_ISSUER}"), Some(8)),
+                _ => (format!("USDC:{ONE_ENVELOPE_ISSUER}"), Some(0)),
+            };
+            let issuer = asset.split_once(':').unwrap().1;
+            let with_issuer = |rpc: ClassicRpc, flags: Option<u32>| match flags {
+                Some(flags) => {
+                    rpc.with_entry(account_key(issuer), account_xdr(issuer, 0, flags, ""))
+                }
+                None => rpc,
+            };
             let cosigned =
                 stellar_agent_test_support::signed_envelope::account_id_for_seed([0x6e; 32]);
             let primary_rpc = ClassicRpc::testnet(&[&from, &cosigned]);
-            let primary_rpc = if matches!(case, Case::Absent) {
-                primary_rpc
-            } else {
-                primary_rpc.with_entry(
-                    account_key(ONE_ENVELOPE_ISSUER),
-                    account_xdr(ONE_ENVELOPE_ISSUER, 0, issuer_flags, ""),
-                )
-            };
+            let primary_flags = issuer_flags.filter(|_| !matches!(case, Case::Absent));
+            let primary_rpc = with_issuer(primary_rpc, primary_flags);
             let primary = primary_rpc.clone().serve().await;
-            let oracle_rpc = ClassicRpc::testnet(&[&cosigned])
-                .with_entry(
-                    account_key(&from),
-                    account_xdr(
-                        &from,
-                        if matches!(case, Case::Source) {
-                            ACCOUNT_SEQUENCE + 9
-                        } else {
-                            ACCOUNT_SEQUENCE
-                        },
-                        0,
-                        "",
-                    ),
-                )
-                .with_entry(
-                    account_key(ONE_ENVELOPE_ISSUER),
-                    account_xdr(
-                        ONE_ENVELOPE_ISSUER,
-                        0,
-                        if matches!(case, Case::Issuer) {
-                            2
-                        } else {
-                            issuer_flags
-                        },
-                        "",
-                    ),
-                );
+            let oracle_rpc = ClassicRpc::testnet(&[&cosigned]).with_entry(
+                account_key(&from),
+                account_xdr(
+                    &from,
+                    if matches!(case, Case::Source) {
+                        ACCOUNT_SEQUENCE + 9
+                    } else {
+                        ACCOUNT_SEQUENCE
+                    },
+                    0,
+                    "",
+                ),
+            );
+            let oracle_flags = if matches!(case, Case::Issuer) {
+                Some(2)
+            } else {
+                issuer_flags
+            };
+            let oracle_rpc = with_issuer(oracle_rpc, oracle_flags);
             if matches!(case, Case::Unavailable) {
                 oracle_rpc.report(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE);
             }
             let oracle = oracle_rpc.serve().await;
-            let name = format!("trustline witness {case:?}").to_ascii_lowercase();
+            // A profile name holds at most 64 characters and no colon.
+            let label = if removal {
+                let code = asset.split_once(':').unwrap().0;
+                format!("removal {code} {issuer_flags:?}")
+            } else {
+                format!("{case:?}")
+            };
+            let name = format!("trustline witness {label}").to_ascii_lowercase();
             let (mut profile, from, _dir, _home) = seeded_trustline_profile(&name, &primary.uri());
             profile.oracle_provider_url = if matches!(case, Case::Skipped) {
                 None
@@ -2192,24 +2129,35 @@ pub(crate) mod tests {
             let count = reads.clone();
             let signer = profile.mcp_signer_default.clone();
             let lost = matches!(case, Case::Lost);
-            install_with_read_hooks(vec![ReadHook::new(
-                &profile.mcp_signer_default.service,
-                &profile.mcp_signer_default.account,
-                Arc::new(move || {
-                    let read = count.fetch_add(1, Ordering::SeqCst);
-                    if read == 0
-                        && let Some((staged, path)) = &replacement
-                    {
-                        std::fs::rename(staged, path).unwrap();
-                    }
-                    if read == 1 && lost {
-                        KeyringEntry::new(&signer.service, &signer.account)
-                            .unwrap()
-                            .delete_credential()
-                            .unwrap();
-                    }
-                }),
-            )])
+            let consent_reads = Arc::new(AtomicUsize::new(0));
+            let consent_count = consent_reads.clone();
+            install_with_read_hooks(vec![
+                ReadHook::new(
+                    &profile.mcp_signer_default.service,
+                    &profile.mcp_signer_default.account,
+                    Arc::new(move || {
+                        let read = count.fetch_add(1, Ordering::SeqCst);
+                        if read == 0
+                            && let Some((staged, path)) = &replacement
+                        {
+                            std::fs::rename(staged, path).unwrap();
+                        }
+                        if read == 1 && lost {
+                            KeyringEntry::new(&signer.service, &signer.account)
+                                .unwrap()
+                                .delete_credential()
+                                .unwrap();
+                        }
+                    }),
+                ),
+                ReadHook::new(
+                    &profile.attestation_key_id.service,
+                    &profile.attestation_key_id.account,
+                    Arc::new(move || {
+                        consent_count.fetch_add(1, Ordering::SeqCst);
+                    }),
+                ),
+            ])
             .unwrap();
             if replaced {
                 crate::test_rpc::install_signed_policy(&profile, &name, &policy);
@@ -2253,8 +2201,8 @@ pub(crate) mod tests {
             let mut args = TrustlineArgs {
                 profile: Some(name.clone()),
                 from,
-                asset: format!("USDC:{ONE_ENVELOPE_ISSUER}"),
-                limit_stroops: None,
+                asset: asset.clone(),
+                limit_stroops: removal.then_some(0),
                 classic_base: None,
                 timeout_seconds: None,
                 business_id: None,
@@ -2367,6 +2315,27 @@ pub(crate) mod tests {
                     assert_pending_row_carries_witness(&profile, &oracle.uri());
                 }
             }
+            let preview = &value["data"]["preview"];
+            if refusal.is_none() {
+                let (code, issuer) = asset.split_once(':').unwrap();
+                assert_eq!(
+                    (&preview["code"], &preview["issuer"]),
+                    (&json!(code), &json!(issuer))
+                );
+            }
+            if removal {
+                assert_eq!(preview["limit_stroops"], "0", "{preview}");
+                assert_eq!(preview["gate_decision"]["kind"], "proceed", "{preview}");
+                assert_eq!(
+                    preview["issuer_flags"]["auth_clawback_enabled"].as_bool(),
+                    issuer_flags.map(|flags| flags == 8),
+                    "{preview}"
+                );
+                assert!(sent(&primary).await);
+                assert_eq!(consent_reads.load(Ordering::SeqCst), 0);
+                let store = default_approval_dir().unwrap().join(format!("{name}.toml"));
+                assert!(!store.exists(), "a removal parks no opt-in request");
+            }
         }
 
         /// The ordinary opt-in stands under its attestation key alone: a key
@@ -2377,7 +2346,7 @@ pub(crate) mod tests {
         fn assert_opt_in_readers(name: &str, args: &TrustlineArgs, profile: &Profile) {
             use stellar_agent_core::profile::schema::KeyringEntryRef;
             let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-            let run = TrustlineRun::new(args, name);
+            let run = TrustlineRun::new(args, name).unwrap();
             let (code, issuer) = args.asset.split_once(':').unwrap();
             let read = || {
                 let mut found = false;
@@ -2391,6 +2360,11 @@ pub(crate) mod tests {
             let owner = entry(&KeyringEntryRef::default_owner_key(name));
             let key = attestation.get_password().unwrap();
             assert!(read().0, "the consented opt-in stands");
+            let upper = code.to_ascii_uppercase();
+            assert!(
+                !run.opted_in(profile, (&upper, issuer), None, now_ms),
+                "a consent to {code} covers no {upper}"
+            );
 
             let protected = Profile::builder_testnet_named(name, "svc-endpoint", "a", "n", "a")
                 .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
@@ -2544,6 +2518,22 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn absent_issuer_refuses_gate() {
             exercise(Case::Absent).await;
+        }
+
+        /// A holder removes a line that the wallet refuses to open, one whose
+        /// issuer allows clawback and one whose issuer is gone. `usdc` of the
+        /// USDC issuer is a line of its own.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn a_removal_sends_without_the_checks_of_a_new_line() {
+            for (asset, issuer_flags) in [
+                (USDT.to_owned(), Some(0)),
+                (EURAU_LOOKALIKE.to_owned(), Some(0)),
+                (format!("usdc:{ONE_ENVELOPE_ISSUER}"), Some(8)),
+                (format!("USDC:{ONE_ENVELOPE_ISSUER}"), None),
+            ] {
+                exercise(Case::Removal(asset, issuer_flags)).await;
+            }
         }
     }
 
@@ -3552,6 +3542,7 @@ pub(crate) mod tests {
         async fn removing_a_held_trustline_adds_no_reserve() {
             let agent = agent();
             // The code as the caller spells it, and whether it names the issuer.
+            // With an issuer the code names the held line in its exact case.
             for (name, mainnet, code, with_issuer) in [
                 ("mainnet-trustline-held-removal", true, "USDC", true),
                 ("mainnet-trustline-held-lower", true, "usdc", true),
@@ -3560,18 +3551,18 @@ pub(crate) mod tests {
                 ("testnet-trustline-held-lower", false, "usdc", true),
             ] {
                 let issuer = if mainnet { ISSUER } else { TESTNET_ISSUER };
-                let spelling = if with_issuer {
-                    format!("{code}:{issuer}")
+                let (spelling, held) = if with_issuer {
+                    (format!("{code}:{issuer}"), code)
                 } else {
-                    code.to_owned()
+                    (code.to_owned(), "USDC")
                 };
-                let (key, entry) = crate::test_rpc::trustline_xdr(&agent, "USDC", issuer, 0, 1, 0);
+                let (key, entry) = crate::test_rpc::trustline_xdr(&agent, held, issuer, 0, 1, 0);
                 let endpoint = || {
                     ledger(mainnet, 0)
                         .with_account(&agent, 16_000_000, 1, 0)
                         .with_entry(key.clone(), entry.clone())
                 };
-                let asset = format!("USDC:{issuer}");
+                let asset = format!("{held}:{issuer}");
                 let spec = Spec::new(name).primary(endpoint()).rules(vec![
                     trustline_rule("allow", &minimum_reserve(0)).replace(TRUSTLINE_ASSET, &asset),
                 ]);
@@ -3996,7 +3987,7 @@ pub(crate) mod tests {
             timeout_seconds: None,
             business_id: None,
         };
-        let run = TrustlineRun::new(&args, fixture.name());
+        let run = TrustlineRun::new(&args, fixture.name()).unwrap();
         let profile = fixture.profile();
         let asset = ("USDC", ONE_ENVELOPE_ISSUER);
         let requested = || clawback_opt_in_pending(profile.chain_id.caip2_str(), asset.1);
@@ -4027,8 +4018,8 @@ pub(crate) mod tests {
         let clawback = AccountFlagsView::from_raw(8);
         run.gate.get_or_init(|| {
             ConsentGate::Passed(TrustlinePreview::build(
-                resolve_trustline_asset(&args.asset, profile.chain_id).unwrap(),
-                None,
+                resolve_trustline_asset(&args.asset, run.change, profile.chain_id).unwrap(),
+                run.change,
                 Some(&clawback),
                 true,
             ))
@@ -4045,6 +4036,20 @@ pub(crate) mod tests {
     #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn a_protected_testnet_repeat_names_the_waiting_opt_in() {
+        protected_testnet_clawback("cli-testnet-opt-in", None).await;
+    }
+
+    /// On protected testnet the first run that removes a line of a
+    /// clawback-enabled issuer sends, and parks no opt-in request.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_protected_testnet_removal_needs_no_opt_in() {
+        protected_testnet_clawback("cli-testnet-removal", Some(0)).await;
+    }
+
+    /// Changes the trustline of a clawback-enabled issuer on protected testnet.
+    async fn protected_testnet_clawback(name: &str, limit_stroops: Option<i64>) {
         use crate::common::presence::driver;
         use crate::test_rpc::{ClassicRpc, account_key, account_xdr, sent};
         use stellar_agent_core::approval::protected_fixtures::{
@@ -4053,7 +4058,6 @@ pub(crate) mod tests {
         use stellar_agent_core::profile::caip2::Caip2;
         const SEED: [u8; 32] = [0x5d; 32];
         let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(SEED);
-        let name = "cli-testnet-opt-in";
         let fixture =
             ProtectedConsentFixture::with_chain_profile(name, Caip2::Testnet, |profile| {
                 profile.mcp_signer_default.account.clone_from(&source);
@@ -4083,7 +4087,7 @@ pub(crate) mod tests {
             profile: Some(name.to_owned()),
             from: source,
             asset: format!("USD:{TRUSTLINE_ISSUER}"),
-            limit_stroops: None,
+            limit_stroops,
             classic_base: None,
             timeout_seconds: None,
             business_id: Some("opt-in-repeat".to_owned()),
@@ -4099,6 +4103,21 @@ pub(crate) mod tests {
             .await;
             (code, crate::common::render::single_json_document(&out))
         };
+        if limit_stroops == Some(0) {
+            let (code, removed) = run().await;
+            assert_eq!(code, 0, "{removed}");
+            assert!(sent(&rpc).await);
+            let path = default_approval_dir().unwrap().join(format!("{name}.toml"));
+            let parked = PendingApprovalStore::open(path).unwrap();
+            let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            assert!(
+                parked
+                    .snapshot(now_ms)
+                    .iter()
+                    .all(|view| view.kind_name != "TrustlineClawbackOptIn")
+            );
+            return;
+        }
         let ((first_code, first), (second_code, second)) = (run().await, run().await);
         assert_eq!((first_code, second_code), (1, 1), "{first} {second}");
         assert_one_opt_in_request(name, &first, &second);

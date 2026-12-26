@@ -7,11 +7,12 @@
 //! identity. The issuer controls its own home domain.
 //!
 //! The clawback gate consults the wallet's approval store after policy and
-//! before the fee balance check. Only then can preparation bind an envelope,
-//! mint a nonce and publish a policy approval.
+//! before the fee balance check, unless the change removes the line. Only then
+//! can preparation bind an envelope, mint a nonce and publish a policy approval.
 //!
 //! A commit rebuilds the stored intent or compares the presented envelope.
-//! Both routes recheck issuer consent and obtain a witness before signing.
+//! Both routes recheck issuer consent for a line that opens and obtain a witness
+//! before signing.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -38,8 +39,9 @@ use stellar_agent_network::{
     policy_state::OperationKind,
 };
 use stellar_agent_stablecoin::{
+    change::TrustlineChange,
     preview::{GateDecisionView, TrustlinePreview},
-    resolve::{DenominationInput, ResolvedAsset, resolve_denomination},
+    resolve::{ResolvedAsset, parse_denomination_input, resolve_denomination},
 };
 
 use crate::server::WalletServer;
@@ -67,13 +69,17 @@ use crate::tools::common::{
 ///
 /// # Security invariants
 ///
-/// - USDT (any case) is refused unconditionally.
+/// The first three hold for a line that opens. A removal (`limit_stroops`
+/// `"0"`) takes an explicit `CODE:ISSUER` exactly as written and reads neither
+/// issuer nor opt-in for its decision.
+///
+/// - USDT (any case) is refused.
 /// - Known lookalike `(code, issuer)` pairs are refused.
 /// - Pinned codes with a non-canonical issuer are refused.
 /// - Bare codes with no pin row are refused.
 /// - An issuer read error refuses with its own code before the gate runs; an
-///   absent issuer yields `Refuse`. The tool never assumes "safe" when the
-///   issuer cannot be read.
+///   absent issuer yields `Refuse` for a line that opens. The tool never assumes
+///   "safe" when the issuer cannot be read.
 /// - `opt_in_present` is NOT a caller-supplied argument; it is derived from
 ///   the wallet-controlled `PendingApprovalStore`.
 ///
@@ -105,13 +111,15 @@ pub struct StellarTrustlineArgs {
     /// Grammar:
     /// - `"USDC"` — bare code, resolved via pin table.
     /// - `"USDC:G…ISSUER"` — explicit code+issuer.
+    ///   The code is case-sensitive.
     /// - `"C…"` (56-char) — SAC address (deferred; returns a typed error).
     pub asset: String,
 
     /// Optional explicit trustline limit in stroops, decimal-string encoded.
     ///
     /// `null` or absent → the Stellar protocol default (`i64::MAX`, unlimited).
-    /// `"0"` removes the trustline. Accepted range is `0..=i64::MAX`
+    /// `"0"` removes the trustline, also of an asset the tool refuses to open.
+    /// Accepted range is `0..=i64::MAX`
     /// (a client-side tightening over the raw `ChangeTrustOp.limit` field,
     /// which is a signed `i64`: a negative limit is always refused
     /// server-side, so this rejects it earlier, at the wallet boundary,
@@ -148,7 +156,7 @@ pub struct StellarTrustlineArgs {
 ///   "envelope_xdr": "<base64 from simulate>"
 /// }
 /// ```
-#[derive(Clone, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarTrustlineCommitArgs {
     /// CAIP-2 chain identifier (same as simulate step).
@@ -186,65 +194,11 @@ pub struct StellarTrustlineCommitArgs {
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
-    /// HMAC-SHA256 attestation blob (URL-safe base64 no-pad, 32 bytes).
-    ///
-    /// Written by `stellar-agent approve --id <approval_nonce> --profile <name>` after the
-    /// operator approves. On standard testnet the operator confirms at a terminal or in
-    /// the `approve serve` page. On protected profiles the operator approves with a verified
-    /// passkey assertion, in the local browser or at the signed approval
-    /// origin. Required alongside `approval_nonce` when policy
-    /// requires approval.
-    #[serde(default)]
-    pub approval_attestation: Option<String>,
     /// The preparation's business id. Required on a protected profile.
     /// A different id refuses with
     /// `operation.business_id_mismatch`.
     #[serde(default)]
     pub business_id: Option<String>,
-}
-
-/// Prints every field but the attestation, which shows only whether it is
-/// set: the attestation is the operator's approval credential.
-impl std::fmt::Debug for StellarTrustlineCommitArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StellarTrustlineCommitArgs")
-            .field("chain_id", &self.chain_id)
-            .field("from", &self.from)
-            .field("nonce", &self.nonce)
-            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
-            .field("envelope_xdr", &self.envelope_xdr)
-            .field("approval_nonce", &self.approval_nonce)
-            .field("business_id", &self.business_id)
-            .field(
-                "approval_attestation",
-                &crate::tools::common::AttestationPresence(&self.approval_attestation),
-            )
-            .finish()
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Denomination-input parser
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Parses the `asset` string field from tool args into a `DenominationInput`.
-///
-/// Grammar:
-/// - Starts with `C` and is 56 chars → `SacAddress`
-/// - Contains `:` → `CodeAndIssuer { code, issuer }` (split on first `:`)
-/// - Otherwise → `BareCode`
-fn parse_denomination_input(asset: &str) -> DenominationInput {
-    if asset.len() == 56 && asset.starts_with('C') {
-        return DenominationInput::SacAddress(asset.to_owned());
-    }
-    if let Some(colon) = asset.find(':') {
-        let (code, issuer) = asset.split_at(colon);
-        return DenominationInput::CodeAndIssuer {
-            code: code.to_owned(),
-            issuer: issuer[1..].to_owned(),
-        };
-    }
-    DenominationInput::BareCode(asset.to_owned())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -348,22 +302,18 @@ impl WalletServer {
     fn trustline_preview(
         &self,
         resolved: &ResolvedAsset,
-        limit_stroops: Option<i64>,
+        change: TrustlineChange,
         issuer_flags: Option<&AccountFlagsView>,
         chain: &str,
     ) -> Result<(u64, TrustlinePreview), ToolError> {
         let now_ms = now_unix_ms()
             .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
         let network_key = self.context.chain_id.caip2_str();
-        let opt_in_present =
-            self.verified_clawback_opt_in(&resolved.code, &resolved.issuer, now_ms);
+        let opt_in_present = !change.removes()
+            && self.verified_clawback_opt_in(&resolved.code, &resolved.issuer, now_ms);
 
-        let preview = TrustlinePreview::build(
-            resolved.clone(),
-            limit_stroops,
-            issuer_flags,
-            opt_in_present,
-        );
+        let preview =
+            TrustlinePreview::build(resolved.clone(), change, issuer_flags, opt_in_present);
 
         match &preview.gate_decision {
             GateDecisionView::Proceed => Ok((now_ms, preview)),
@@ -457,16 +407,23 @@ impl WalletServer {
         }
     }
 
+    /// Applies the clawback gate again before a commit signs. A removal reads no
+    /// opt-in.
     pub(super) fn commit_clawback_gate(
         &self,
         code: &str,
         issuer: &str,
+        limit_stroops: Option<i64>,
         flags: Option<&AccountFlagsView>,
     ) -> Result<(), ToolError> {
         use stellar_agent_stablecoin::flags::{GateDecision, clawback_gate};
+        let change = TrustlineChange::from_limit(limit_stroops).map_err(|e| {
+            super::common::business_error_result("trustline.gate_refused", e.to_string())
+        })?;
         let now = now_unix_ms()
             .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
-        match clawback_gate(flags, self.verified_clawback_opt_in(code, issuer, now)) {
+        let opt_in_present = !change.removes() && self.verified_clawback_opt_in(code, issuer, now);
+        match clawback_gate(change, flags, opt_in_present) {
             GateDecision::Proceed => Ok(()),
             GateDecision::Refuse { reason } => {
                 Err(super::common::business_error_result("trustline.gate_refused", reason).into())
@@ -577,7 +534,8 @@ impl WalletServer {
                        A matching balance_floor rule adds an endpoint readiness \
                        check and an operating account read. \
                        For an envelope commit, pass the envelope, expiry and nonce to stellar_trustline_commit. \
-                       USDT is refused unconditionally. \
+                       USDT is refused, except that limit_stroops \"0\" removes a held line \
+                       named as CODE:ISSUER, also of an asset the wallet refuses to open. \
                        destructive_hint=false; read_only_hint=false.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
@@ -597,15 +555,8 @@ impl WalletServer {
             "limit_stroops",
             args.limit_stroops.as_deref(),
         )?;
-        if let Some(v) = limit_stroops
-            && v < 0
-        {
-            return Err(rmcp::ErrorData::invalid_params(
-                "limit_stroops must be >= 0 (0 removes the trustline; omit or pass null for \
-                 the default unlimited i64::MAX)",
-                None,
-            ));
-        }
+        let change = TrustlineChange::from_limit(limit_stroops)
+            .map_err(|e| rmcp::ErrorData::invalid_params(e.to_string(), None))?;
 
         // ── Validate G-strkey (from account) ─────────────────────────────────
         crate::tools::common::validate_g_strkey(&args.from, "from")?;
@@ -613,7 +564,7 @@ impl WalletServer {
         // ── Step 1: Resolve denomination (USDT deny + lookalike + pinned) ────
         let input = parse_denomination_input(&args.asset);
         let resolved: ResolvedAsset =
-            match resolve_denomination(input, self.context.network_passphrase()) {
+            match resolve_denomination(input, change, self.context.network_passphrase()) {
                 Ok(r) => r,
                 Err(e) => {
                     // The refused asset and the chain id are caller input that
@@ -658,7 +609,7 @@ impl WalletServer {
             &resolved.code,
             &resolved.issuer,
             limit_stroops,
-            Box::new(|_, issuer, flags| {
+            Box::new(|_, issuer, _, flags| {
                 if let Some(flags) = flags {
                     tracing::info!(
                         tool = "stellar_trustline",
@@ -669,8 +620,7 @@ impl WalletServer {
                         "issuer flags fetched"
                     );
                 }
-                let preview =
-                    self.trustline_preview(&resolved, limit_stroops, flags, &args.chain_id)?;
+                let preview = self.trustline_preview(&resolved, change, flags, &args.chain_id)?;
                 let _ = display.set(preview);
                 Ok(())
             }),
@@ -836,9 +786,9 @@ impl WalletServer {
     /// intent with a fresh sequence and deadline at the retained fee. An
     /// envelope commit compares bytes before reading the issuer and consumes
     /// the nonce after the witness, audit, signer and recorder checks.
-    /// Neither route issues new consent. A missing issuer refuses with
-    /// `trustline.gate_refused` and missing consent for a clawback issuer
-    /// refuses with `trustline.clawback_opt_in_required`.
+    /// Neither route issues new consent. For a line that opens, a missing issuer
+    /// refuses with `trustline.gate_refused` and missing consent for a clawback
+    /// issuer refuses with `trustline.clawback_opt_in_required`.
     #[mcp_tool_item(
         name = "stellar_trustline_commit",
         destructive_hint = true,
@@ -859,8 +809,7 @@ impl WalletServer {
                        that intent at the prepared fee. After compaction, supply the envelope \
                        to compare terms or query stellar_transaction_status. Every \
                        other commit requires them and verifies the nonce. Also pass \
-                       approval_nonce and approval_attestation when the simulate step \
-                       returned an approval block. Pass business_id on a protected profile. Checks \
+                       approval_nonce when the simulate step returned an approval block. Pass business_id on a protected profile. Checks \
                        the envelope and issuer consent under current policy, \
                        obtains the cross-check witness, signs via keyring, and submits. \
                        A matching balance_floor rule adds an endpoint readiness \
@@ -1170,7 +1119,7 @@ pub(crate) mod tests {
             code,
             issuer,
             limit,
-            Box::new(|_, _, _| panic!("assembly does not read consent")),
+            Box::new(|_, _, _, _| panic!("assembly does not read consent")),
         )
     }
 
@@ -1358,43 +1307,6 @@ pub(crate) mod tests {
 
     use super::*;
 
-    #[test]
-    fn parse_denomination_input_bare_code() {
-        let input = parse_denomination_input("USDC");
-        assert!(matches!(input, DenominationInput::BareCode(c) if c == "USDC"));
-    }
-
-    #[test]
-    fn parse_denomination_input_code_issuer() {
-        let issuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
-        let asset = format!("USDC:{issuer}");
-        let input = parse_denomination_input(&asset);
-        match input {
-            DenominationInput::CodeAndIssuer {
-                ref code,
-                issuer: ref actual_issuer,
-            } => {
-                assert_eq!(code, "USDC");
-                assert_eq!(actual_issuer, issuer);
-            }
-            other => panic!("expected CodeAndIssuer, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_denomination_input_sac_address() {
-        // 56-char C-strkey
-        let sac = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
-        let input = parse_denomination_input(sac);
-        assert!(matches!(input, DenominationInput::SacAddress(_)));
-    }
-
-    #[test]
-    fn parse_denomination_input_short_c_prefix_is_bare_code() {
-        // A short string starting with C is NOT a SAC address.
-        let input = parse_denomination_input("CUPS");
-        assert!(matches!(input, DenominationInput::BareCode(_)));
-    }
     #[test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
@@ -1683,30 +1595,6 @@ pub(crate) mod tests {
                 .starts_with("approval.store_error: open failed:"),
             "{err:?}"
         );
-    }
-
-    /// `Debug` shows whether the attestation is set and never its value; every
-    /// other field prints as usual.
-    #[test]
-    fn commit_args_debug_hides_the_attestation() {
-        let args: StellarTrustlineCommitArgs = match serde_json::from_value(serde_json::json!({
-            "chain_id":"stellar:testnet", "from":"GSOURCE",
-            "nonce": "commit-nonce", "expires_at_unix_ms": 1, "envelope_xdr": "AAAA",
-            "approval_nonce": "approval-nonce", "approval_attestation": "SENTINEL-ATTESTATION"
-        })) {
-            Ok(args) => args,
-            Err(error) => panic!("{error}"),
-        };
-        let printed = format!("{args:?}");
-        assert!(!printed.contains("SENTINEL-ATTESTATION"), "{printed}");
-        assert!(
-            printed.contains("approval_attestation: Some(<set>)"),
-            "{printed}"
-        );
-        assert!(printed.contains("approval-nonce") && printed.contains("commit-nonce"));
-        let mut absent = args.clone();
-        absent.approval_attestation = None;
-        assert!(format!("{absent:?}").contains("approval_attestation: None"));
     }
 
     /// An asset the denomination resolver refuses yields the refusal envelope

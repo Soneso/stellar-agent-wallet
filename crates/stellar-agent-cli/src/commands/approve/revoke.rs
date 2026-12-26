@@ -696,7 +696,7 @@ pub(super) mod tests {
             let policy = self.core.current_policy();
             let presence = self.presence();
             let mut store = PendingApprovalStore::open(self.core.store_path()).unwrap();
-            let blob = attest_and_persist(
+            attest_and_persist(
                 &mut store,
                 &self.entry,
                 &ATTESTATION_KEY,
@@ -709,10 +709,9 @@ pub(super) mod tests {
                 },
                 |_, _| Err("unsupported grant".to_owned()),
             )
-            .unwrap()
             .unwrap();
-            let attestation = B64.decode(blob).unwrap().try_into().unwrap();
             let entry = store.get(&self.entry.approval_nonce).unwrap();
+            let attestation = entry.decoded_attestation_blob().unwrap();
             let payload = ConsentPayload::new(
                 attestation,
                 entry.mainnet_presence.clone().unwrap(),

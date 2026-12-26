@@ -84,6 +84,10 @@ impl ApprovalContext {
     }
 }
 
+/// What the owner reads after an approval whose attestation nobody passes on.
+/// The wallet reads its own record, so the agent only repeats its call.
+pub const APPROVED_MESSAGE: &str = "Approved. Repeat the request, or tell your agent to go on.";
+
 /// Builds an approve command with the store profile name.
 ///
 /// Quoting is POSIX. PowerShell reads the same single-quoted word literally

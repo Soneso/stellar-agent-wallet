@@ -35,16 +35,16 @@ fn changed(facts: &ApprovalFacts, edit: impl FnOnce(&mut ApprovalRecordFacts)) -
     ApprovalFacts::new(facts.profile().to_owned(), facts.chain(), record)
 }
 
-fn verify(
+fn verify<'a>(
     fx: &Fx,
     facts: Option<&ApprovalFacts>,
-    blob: &[u8; 32],
+    presented: impl Into<Option<&'a [u8; 32]>>,
     now: u64,
 ) -> Result<ApprovalWitness, WalletError> {
     verify_durable_approval(
         facts,
         Some(fx.operation.as_bytes()),
-        blob,
+        presented.into(),
         fx.fixture.profile(),
         fx.fixture.name(),
         &ApprovalExpectation {
@@ -133,7 +133,7 @@ fn durable_witness_requires_the_admitted_operation() {
                 let result = verify_durable_approval(
                     Some(&facts),
                     operation,
-                    &fx.payload.attestation,
+                    Some(&fx.payload.attestation),
                     fx.fixture.profile(),
                     fx.fixture.name(),
                     &expected,
@@ -154,7 +154,7 @@ fn durable_witness_requires_the_admitted_operation() {
                     verify_durable_approval(
                         Some(&facts),
                         operation,
-                        &[0; 32],
+                        Some(&[0; 32]),
                         fx.fixture.profile(),
                         fx.fixture.name(),
                         &expected,
@@ -187,7 +187,7 @@ fn durable_witness_requires_the_admitted_operation() {
                 let result = verify_durable_intent_approval(
                     Some(&facts),
                     operation,
-                    &fx.blob,
+                    Some(&fx.blob),
                     fx.fixture.profile(),
                     fx.fixture.name(),
                     &fx.intent,
@@ -228,7 +228,7 @@ fn durable_operation_binding_preserves_policy_precedence() {
         let result = verify_durable_approval(
             Some(&facts),
             operation,
-            &fx.payload.attestation,
+            Some(&fx.payload.attestation),
             fx.fixture.profile(),
             fx.fixture.name(),
             &ApprovalExpectation {
@@ -306,7 +306,7 @@ fn envelope_proof_precedence(operation: Option<&[u8; 16]>, presence: bool) {
     let result = verify_durable_approval(
         Some(&facts),
         operation,
-        &blob,
+        Some(&blob),
         fx.fixture.profile(),
         fx.fixture.name(),
         &ApprovalExpectation {
@@ -348,7 +348,7 @@ fn intent_proof_precedence(operation: Option<&[u8; 16]>, presence: bool) {
     let result = verify_durable_intent_approval(
         Some(&facts),
         operation,
-        &blob,
+        Some(&blob),
         fx.fixture.profile(),
         fx.fixture.name(),
         &fx.intent,
@@ -438,7 +438,7 @@ fn durable_intent_proof_and_policy_precede_operation_binding() {
             verify_durable_intent_approval(
                 Some(&fx.facts),
                 operation,
-                &fx.blob,
+                Some(&fx.blob),
                 fx.fixture.profile(),
                 fx.fixture.name(),
                 &fx.intent,
@@ -454,7 +454,7 @@ fn durable_intent_proof_and_policy_precede_operation_binding() {
             verify_durable_intent_approval(
                 Some(&fx.facts),
                 operation,
-                &[0; 32],
+                Some(&[0; 32]),
                 fx.fixture.profile(),
                 fx.fixture.name(),
                 &fx.intent,
@@ -480,7 +480,7 @@ fn durable_intent_proof_and_policy_precede_operation_binding() {
             verify_durable_intent_approval(
                 Some(&fx.facts),
                 operation,
-                &fx.blob,
+                Some(&fx.blob),
                 fx.fixture.profile(),
                 fx.fixture.name(),
                 &fx.intent,
@@ -669,37 +669,48 @@ fn durable_witness_state_matrix() {
     let original = facts(&fx);
     let at = original.record().consent.as_ref().unwrap().consent_at_ms;
     let blob = fx.payload.attestation;
+    // A record refuses alike with a presented proof and with its own.
+    let refused = |fx: &Fx, facts: Option<&ApprovalFacts>, now, code, message| {
+        for presented in [None, Some(&blob)] {
+            refusal(verify(fx, facts, presented, now), code, message);
+        }
+    };
     let wrong_clock = changed(&original, |r| {
         r.consent.as_mut().unwrap().consent_at_ms -= 1
     });
-    refusal(
-        verify(&fx, Some(&wrong_clock), &blob, at),
+    refused(
+        &fx,
+        Some(&wrong_clock),
+        at,
         "approval.attestation_invalid",
         "the consent clocks do not match the signed facts",
     );
-    refusal(
-        verify(&fx, None, &blob, at),
+    refused(
+        &fx,
+        None,
+        at,
         "approval.not_found",
         "no durable approval record for that nonce",
     );
-    refusal(
-        verify(&fx, Some(&no_consent), &blob, at),
+    refused(
+        &fx,
+        Some(&no_consent),
+        at,
         "approval.presence_required",
         "Protected consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page.",
     );
-    refusal(
-        verify(
-            &fx,
-            Some(&no_consent),
-            &blob,
-            no_consent.record().expires_at_ms,
-        ),
+    refused(
+        &fx,
+        Some(&no_consent),
+        no_consent.record().expires_at_ms,
         "approval.expired",
         "the consent is outside the waiting window",
     );
     let released = changed(&original, |r| r.consent.as_mut().unwrap().payload = None);
-    refusal(
-        verify(&fx, Some(&released), &blob, at),
+    refused(
+        &fx,
+        Some(&released),
+        at,
         "approval.expired",
         "the approval is outside its execution window",
     );
@@ -708,8 +719,10 @@ fn durable_witness_state_matrix() {
             r.disposition = ApprovalDisposition::Revoked;
             r.revoked_at_ms = Some(at);
         });
-        refusal(
-            verify(&fx, Some(&revoked), &blob, at + 1_000_000),
+        refused(
+            &fx,
+            Some(&revoked),
+            at + 1_000_000,
             "approval.revoked",
             "this approval has been revoked",
         );
@@ -718,13 +731,17 @@ fn durable_witness_state_matrix() {
         .mint_authorization(fx.fixture.profile(), &fx.mint_request())
         .unwrap();
     let consumed = facts(&fx);
-    assert!(
-        verify(&fx, Some(&consumed), &blob, at).is_ok(),
-        "retained consumed consent verifies"
-    );
+    for presented in [None, Some(&blob)] {
+        assert!(
+            verify(&fx, Some(&consumed), presented, at).is_ok(),
+            "retained consumed consent verifies"
+        );
+    }
     let revoked_consumed = changed(&consumed, |r| r.disposition = ApprovalDisposition::Revoked);
-    refusal(
-        verify(&fx, Some(&revoked_consumed), &blob, at),
+    refused(
+        &fx,
+        Some(&revoked_consumed),
+        at,
         "approval.revoked",
         "this approval has been revoked",
     );
@@ -768,7 +785,7 @@ fn durable_scope_and_policy_are_current() {
         verify_durable_approval(
             Some(&foreign),
             Some(fx.operation.as_bytes()),
-            &blob,
+            Some(&blob),
             &testnet,
             fx.fixture.name(),
             &expected,
@@ -785,7 +802,7 @@ fn durable_scope_and_policy_are_current() {
         let result = verify_durable_approval(
             Some(&original),
             Some(fx.operation.as_bytes()),
-            &fx.payload.attestation,
+            Some(&fx.payload.attestation),
             fx.fixture.profile(),
             fx.fixture.name(),
             &ApprovalExpectation { kind, subject },
@@ -799,7 +816,7 @@ fn durable_scope_and_policy_are_current() {
         verify_durable_approval(
             Some(&original),
             Some(fx.operation.as_bytes()),
-            &fx.payload.attestation,
+            Some(&fx.payload.attestation),
             &testnet,
             fx.fixture.name(),
             &expected,
@@ -814,7 +831,7 @@ fn durable_scope_and_policy_are_current() {
         verify_durable_approval(
             None,
             Some(fx.operation.as_bytes()),
-            &fx.payload.attestation,
+            Some(&fx.payload.attestation),
             &testnet,
             fx.fixture.name(),
             &expected,
@@ -837,7 +854,7 @@ fn durable_scope_and_policy_are_current() {
         verify_durable_approval(
             Some(&original),
             Some(fx.operation.as_bytes()),
-            &fx.payload.attestation,
+            Some(&fx.payload.attestation),
             fx.fixture.profile(),
             fx.fixture.name(),
             &expected,
@@ -855,7 +872,7 @@ fn durable_scope_and_policy_are_current() {
     let result = verify_durable_approval(
         Some(&original),
         Some(fx.operation.as_bytes()),
-        &fx.payload.attestation,
+        Some(&fx.payload.attestation),
         fx.fixture.profile(),
         fx.fixture.name(),
         &expected,
@@ -1311,7 +1328,7 @@ impl IntentFx {
         verify_durable_intent_approval(
             Some(facts),
             Some(self.operation.as_bytes()),
-            &self.blob,
+            Some(&self.blob),
             self.fixture.profile(),
             self.fixture.name(),
             &self.intent,
@@ -1492,7 +1509,7 @@ fn durable_subject_dispatch_and_receipt_challenge() {
         verify_durable_approval(
             Some(&fx.facts),
             Some(fx.operation.as_bytes()),
-            &fx.blob,
+            Some(&fx.blob),
             fx.fixture.profile(),
             fx.fixture.name(),
             &expected,
@@ -1551,7 +1568,7 @@ fn durable_subject_dispatch_and_receipt_challenge() {
             verify_durable_intent_approval(
                 Some(&forged),
                 Some(fx.operation.as_bytes()),
-                &blob,
+                Some(&blob),
                 fx.fixture.profile(),
                 fx.fixture.name(),
                 &fx.intent,
@@ -1869,7 +1886,7 @@ fn durable_intent_consent_refuses_after_a_resign() {
         verify_durable_intent_approval(
             Some(&fx.facts),
             Some(fx.operation.as_bytes()),
-            &fx.blob,
+            Some(&fx.blob),
             fx.fixture.profile(),
             fx.fixture.name(),
             &fx.intent,

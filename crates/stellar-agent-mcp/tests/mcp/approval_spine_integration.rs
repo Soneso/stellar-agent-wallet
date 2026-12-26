@@ -251,8 +251,7 @@ fn profile_name_for_approval_falls_back_to_default() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the dispatch gate returns `RequireApproval` and the commit args carry
-/// no `approval_nonce` / `approval_attestation`, the handler must return a
-/// gate error before signing.
+/// no `approval_nonce`, the handler must return a gate error before signing.
 ///
 /// Gate ordering on `stellar_pay_commit`: endpoint check → account reads →
 /// policy gate → attestation gate → nonce parse. The local endpoint passes
@@ -290,7 +289,6 @@ async fn stellar_pay_commit_require_approval_no_attestation_is_blocked() {
         expires_at_unix_ms: Some(9_999_999_999_000),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -338,7 +336,6 @@ async fn stellar_create_account_commit_require_approval_no_attestation_is_blocke
         expires_at_unix_ms: Some(9_999_999_999_000),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -395,7 +392,6 @@ async fn stellar_pay_commit_allow_engine_no_attestation_gate() {
         expires_at_unix_ms: Some(9_999_999_999_000),
         envelope_xdr: Some(minimal_payment_envelope_b64(source, dest)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -585,7 +581,6 @@ async fn commit_with_valid_nonce_but_no_attestation_returns_indistinguishable_ap
         envelope_xdr: Some(envelope_xdr),
         // Attestation fields absent — attestation gate must fire before nonce HMAC.
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 

@@ -962,7 +962,7 @@ test("the loopback approve posts the island digest", () => {
   assert.deepEqual(JSON.parse(init.body), { view_digest: VIEW_DIGEST });
 });
 
-test("an attested approve hands the attestation over for the agent", async () => {
+test("an approved rule proposal hands the attestation over for the agent", async () => {
   const page = digestDetailPage(() => jsonReply(200, { status: "attested", attestation: "BLOB" }));
   page.byId["approve-btn"].listeners.click[0]();
   const result = page.byId.result;
@@ -970,6 +970,16 @@ test("an attested approve hands the attestation over for the agent", async () =>
   assert.equal(result.children[1].textContent,
     "Give this attestation to your agent, which needs it to finish the request:");
   assert.equal(result.children[2].value, "BLOB");
+});
+
+test("an approve without an attestation shows the next step alone", async () => {
+  const message = "Approved. Repeat the request, or tell your agent to go on.";
+  const page = digestDetailPage(() =>
+    jsonReply(200, { status: "attested", message, expires_at_unix_ms: 7 }));
+  page.byId["approve-btn"].listeners.click[0]();
+  const result = page.byId.result;
+  await until(() => result.children.length > 0, "the next step");
+  assert.deepEqual(result.children.map((child) => child.textContent), [message]);
 });
 
 test("the remote approve posts it to the challenge route", () => {

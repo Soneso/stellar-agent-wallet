@@ -11,7 +11,7 @@
 // "Approve with passkey". It asks for user verification with the credentials
 // and relying-party ID the server's challenge names. It posts the authenticator's
 // raw response bytes. In the inbox a successful assertion records the consent
-// and the page shows the attestation; in a command's ceremony the command
+// and the page shows the server's message; in a command's ceremony the command
 // records it, and the page says so. At a signed origin a Reject click runs the
 // same ceremony and posts its assertion with the rejection; the loopback inbox
 // posts the rejection alone. A response without a JSON body means the session
@@ -164,8 +164,12 @@
           if (!body) { return; }
         }
         var reply = await send('reject', body);
-        shared.renderRefusal(result, reply.value, 'HTTP ' + reply.status);
-        if (reply.ok) { finish(); }
+        if (reply.ok) {
+          shared.renderResult(result, reply.value);
+          finish();
+        } else {
+          shared.renderRefusal(result, reply.value, 'HTTP ' + reply.status);
+        }
       } catch (error) {
         failed(error);
       } finally {

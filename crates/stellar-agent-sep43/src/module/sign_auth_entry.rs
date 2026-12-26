@@ -50,13 +50,13 @@ use crate::signing::{refuse_mainnet, sign_soroban_auth_entry};
 /// - [`Sep43Error::InvalidAddress`]: provided `address` is not a valid strkey
 ///   or does not match the signing key, or a type 10 preimage is bound to an
 ///   address other than the signing key's account.
-/// - [`Sep43Error::InvalidXdr`]: `preimage_xdr` is not valid base64 or not a
-///   well-formed `HashIdPreimage`.
+/// - [`Sep43Error::InvalidXdr`]: `preimage_xdr` is not valid base64, not a
+///   well-formed `HashIdPreimage`, or not its canonical encoding.
 /// - [`Sep43Error::MalformedAuthEntry`]: the preimage is neither envelope
 ///   type 9 (`SorobanAuthorization`) nor type 10
 ///   (`SorobanAuthorizationWithAddress`).
-/// - [`Sep43Error::UserRejected`]: signer user-rejection.
-/// - [`Sep43Error::SignerUnavailable`]: signer wallet-state error.
+/// - [`Sep43Error::UserRejected`]: the user declined on the hardware device.
+/// - [`Sep43Error::SignerUnavailable`]: the signer cannot use its key.
 ///
 /// # Panics
 ///

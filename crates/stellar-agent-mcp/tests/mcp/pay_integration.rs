@@ -1771,7 +1771,6 @@ async fn mainnet_profile_commit_refuses_at_entry() {
         // call before the policy gate.
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -1829,7 +1828,6 @@ async fn policy_v1_engine_allow_rule_passes_gate() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -1883,7 +1881,6 @@ async fn policy_v1_engine_no_matching_rule_emits_wire_code() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -1934,7 +1931,6 @@ async fn policy_v1_engine_explicit_deny_emits_wire_code() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -1980,7 +1976,6 @@ async fn commit_returns_nonce_expired_on_bad_nonce() {
         // and the call reaches the nonce parse gate.
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -2024,7 +2019,6 @@ async fn commit_returns_nonce_expired_on_wrong_length_nonce() {
         // and the call reaches the nonce parse gate.
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -2109,7 +2103,6 @@ async fn commit_handles_rpc_error_during_rebuild() {
         // and the call reaches the account-fetch step (which uses the mock RPC).
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -2167,7 +2160,6 @@ async fn indistinguishability_expired_and_parse_fail_produce_same_wire_code() {
         // parse gate that this test exercises.
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -2255,7 +2247,6 @@ async fn commit_invalid_memo_parse_matches_nonce_hmac_wire_response() {
         expires_at_unix_ms: Some(3_000_000_000_000),
         envelope_xdr: Some(envelope.envelope_xdr().to_owned()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -2411,7 +2402,6 @@ async fn timing_expired_rebuild_vs_hmac_mismatch_rebuild() {
             expires_at_unix_ms: Some(3_000_000_000_000), // far future: expiry check passes
             envelope_xdr: Some(valid_payment_envelope_b64()),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         };
         let t0 = Instant::now();
@@ -2439,7 +2429,6 @@ async fn timing_expired_rebuild_vs_hmac_mismatch_rebuild() {
             expires_at_unix_ms: Some(1), // past epoch: expiry check fires immediately
             envelope_xdr: Some(valid_payment_envelope_b64()),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         };
         let t0 = Instant::now();
@@ -2812,7 +2801,6 @@ async fn pay_commit_full_round_trip_succeeds_with_string_encoded_amounts() {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let commit_result = server
@@ -2955,7 +2943,6 @@ async fn pay_two_phase_round_trip_succeeds_under_satisfied_minimum_reserve_rule(
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let commit_result = server
@@ -3031,7 +3018,6 @@ async fn pay_commit_denies_under_unsatisfied_minimum_reserve_rule() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -3634,7 +3620,6 @@ async fn pay_two_phase_per_period_cap_second_call_denied_by_persisted_window() {
             expires_at_unix_ms: Some(expires1),
             envelope_xdr: Some(envelope1),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -3775,7 +3760,6 @@ async fn pay_commit_refuses_with_audit_chain_key_unavailable_when_key_unminted()
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -3991,7 +3975,6 @@ async fn commit_once(
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -4107,7 +4090,6 @@ async fn commit_endpoint_network_mismatch_refuses_without_burning_nonce() {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -4305,7 +4287,6 @@ async fn simulate_then_commit(
             expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().expect("expires")),
             envelope_xdr: Some(data["envelope_xdr"].as_str().expect("envelope").to_owned()),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -5368,7 +5349,6 @@ async fn pay_commit_refused_at_the_reservation_reports_the_gate_code_and_sends_n
             expires_at_unix_ms: Some(expires),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -5462,7 +5442,6 @@ fn simulated_commit_args(
         expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().expect("expires")),
         envelope_xdr: Some(data["envelope_xdr"].as_str().expect("envelope").to_owned()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     }
 }
@@ -5882,7 +5861,6 @@ async fn prepare_and_commit_send_the_primary_credential() {
                 .to_owned(),
         ),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let committed = server
@@ -5927,7 +5905,6 @@ fn unverifiable_commit() -> StellarPayCommitArgs {
         expires_at_unix_ms: Some(3_000_000_000_000),
         envelope_xdr: Some(valid_payment_envelope_b64()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     }
 }
@@ -6320,7 +6297,6 @@ async fn witness_payment_case(
                 .to_owned(),
         ),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     if mode == "primary_memo" {

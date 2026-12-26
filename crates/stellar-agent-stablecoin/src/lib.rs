@@ -26,6 +26,7 @@
 
 #![deny(missing_docs)]
 
+pub mod change;
 mod deny;
 pub mod flags;
 pub mod pins;

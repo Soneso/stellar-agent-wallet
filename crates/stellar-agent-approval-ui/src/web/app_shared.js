@@ -452,8 +452,9 @@ var stellarAgentApproval = (function () {
   // second.
   var TIMESTAMP_REFRESH_MS = 1000;
 
-  // Renders a decision the server accepted: its status line and, when the
-  // decision produced one, the attestation blob to give to the agent.
+  // Renders a decision the server accepted: the server's message, or its status,
+  // and the attestation of a rule proposal, which the operator gives to the
+  // agent.
   function renderResult(result, data) {
     result.textContent = "";
     result.className = "result";

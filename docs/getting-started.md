@@ -963,7 +963,7 @@ when the rules of both the commit and its preparation allow the action, and
 needs a verified approval under RequireApproval. Both x402
 payment tools pay in one call under Allow without proof. RequireApproval queues the payment.
 A supplied proof verifies under either decision.
-Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
+Supply `approval_nonce` when the policy requires approval, on either network.
 [x402](mcp.md#x402) describes the approval calls. For an enabled profile, the server checks the stored network settings and verifies
 the enrolled signer at startup. Both builds run these checks on protected testnet.
 On mainnet, only builds with `mainnet-write` run them.
@@ -1027,7 +1027,7 @@ tool.
    - URL: client construction and its credential (CLI, classic MCP, plain x402).
    - x402 reads: Each call of both x402 tools can leave this state before policy evaluation through two unsigned reads. A W payee triggers the endpoint identity request. A first matching rule with `balance_floor` or `minimum_reserve` triggers the payer account read.
    - x402 under RequireApproval: call 1 sends nothing else and ends here. Under Allow, call 1 is the signing call.
-   - Plain x402 call 2 sends nothing else before the payment build. Its checks up to there: requirements, `chain_id`, the approval pair, enrollment and address, local policy evaluation, forced approval, the attestation, audit readiness, the signing handle.
+   - Plain x402 call 2 sends nothing else before the payment build. Its checks up to there: requirements, `chain_id`, enrollment and address, local policy evaluation, forced approval, the recorded attestation, audit readiness, the signing handle.
    - Authenticated x402 call 2 runs the same checks through the attestation, plus the home domain, the audit pre-flight, and identity audit readiness. It leaves this state at primary entry readiness before the identity exchange.
    - Codes: `network.mainnet_write_forbidden`, `network.protected_write_refused`, profile and validation codes, `policy.engine_unavailable` and `trustline.policy_engine_unavailable` (CLI), keyring codes, `network.rpc_unreachable`, `network.rpc_credential_refused`, `simulation.divergence` (classic MCP), JSON-RPC invalid params, `x402.*` requirement codes, `identity.home_domain_invalid`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `policy.deny.*`, `policy.engine_required`, `policy.unexpected_decision`, `auth.enrolled_*`, `audit.*`, approval-store codes.
 2. Unsigned requests sent: the endpoint identity probe, the endpoint readiness reads, account and chain reads, the oracle simulation or latest-ledger read, the unsigned payment simulation (x402).

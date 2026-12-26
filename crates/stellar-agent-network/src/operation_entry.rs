@@ -3003,7 +3003,7 @@ pub(crate) mod tests {
                         verify_durable_intent_approval(
                             Some(facts),
                             operation,
-                            presented,
+                            Some(presented),
                             fx.fixture.profile(),
                             fx.fixture.name(),
                             intent.as_ref().unwrap(),
@@ -3015,7 +3015,7 @@ pub(crate) mod tests {
                         verify_durable_approval(
                             Some(facts),
                             operation,
-                            presented,
+                            Some(presented),
                             fx.fixture.profile(),
                             fx.fixture.name(),
                             &ApprovalExpectation {
@@ -3065,7 +3065,7 @@ pub(crate) mod tests {
                     ordinary
                         .insert(plain.clone(), plain.created_at_unix_ms)
                         .unwrap();
-                    let recorded = stellar_agent_core::approval::attest::attest_and_persist(
+                    stellar_agent_core::approval::attest::attest_and_persist(
                         &mut ordinary,
                         &plain,
                         &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
@@ -3078,8 +3078,8 @@ pub(crate) mod tests {
                             &approver,
                         ),
                         |_, _| panic!("value consent"),
-                    );
-                    let _ = recorded.unwrap();
+                    )
+                    .unwrap();
                     assert_eq!(
                         ordinary
                             .get(&plain.approval_nonce)

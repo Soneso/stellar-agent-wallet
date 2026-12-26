@@ -1514,7 +1514,7 @@ pending = "cli-trustline-mainnet-reserve"
 claim = "sizing.reserve_refuses_mainnet"
 rows = ["mcp.x402_create_payment"]
 tests = [
-  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_create_payment::tests::mainnet_partial_approval_and_minimum_reserve_persist_nothing", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::x402_create_payment::tests::mainnet_unknown_nonce_and_minimum_reserve_persist_nothing", builds = "feature-on" },
 ]
 
 [[cell]]

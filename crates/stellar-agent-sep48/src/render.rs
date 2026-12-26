@@ -34,8 +34,11 @@
 //! name and type is used to label and coerce the corresponding positional
 //! `ScVal` arg.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Map, Value};
 use soroban_spec_tools::Spec;
+use stellar_agent_core::observability::redact::untrusted_display_bounded;
 use stellar_xdr::{ScSpecEntry, ScSpecFunctionV0};
 
 use crate::error::Sep48Error;
@@ -83,6 +86,9 @@ pub struct TypedPreview {
 /// # Errors
 ///
 /// - [`Sep48Error::FunctionNotFound`]: the function is not in the spec.
+/// - [`Sep48Error::DuplicateParameterName`]: the spec declares two parameters
+///   of the function under one name, so the preview could not show both
+///   arguments.
 /// - [`Sep48Error::ArgCountMismatch`]: the number of supplied args does not
 ///   match the number of parameters declared in the spec. Fail-closed: a
 ///   surplus arg is refused instead of dropped, and a missing arg is refused
@@ -97,9 +103,27 @@ pub fn render_typed_args(
 ) -> Result<TypedPreview, Sep48Error> {
     let spec = Spec::new(entries);
 
-    let func: &ScSpecFunctionV0 = spec
-        .find_function(function_name)
-        .map_err(|_| Sep48Error::FunctionNotFound)?;
+    // `Spec::find_function` stops at the first entry of any kind with the name,
+    // so a type of the same name would hide the function.
+    let func: &ScSpecFunctionV0 = entries
+        .iter()
+        .find_map(|entry| match entry {
+            ScSpecEntry::FunctionV0(func) if func.name.to_utf8_string_lossy() == function_name => {
+                Some(func)
+            }
+            _ => None,
+        })
+        .ok_or(Sep48Error::FunctionNotFound)?;
+
+    // The names are compared as the keys of the preview, after lossy decoding.
+    let mut names = BTreeSet::new();
+    for param in func.inputs.iter() {
+        if !names.insert(param.name.to_utf8_string_lossy()) {
+            return Err(Sep48Error::DuplicateParameterName {
+                parameter: untrusted_display_bounded(param.name.as_slice()),
+            });
+        }
+    }
 
     // ── Fail-closed arity check ───────────────────────────────────────────────
     //
@@ -249,6 +273,53 @@ mod tests {
              parameter type"
         );
         assert!(!format!("{err:?}").contains("credmarker7"), "{err:?}");
+    }
+
+    /// Two parameters of one name are refused before the argument count is
+    /// compared, and the refusal escapes the name.
+    #[test]
+    fn a_repeated_parameter_name_is_refused_with_the_name_escaped() {
+        use stellar_xdr::{ScSpecTypeDef, VecM};
+        let param = || ScSpecFunctionInputV0 {
+            doc: StringM::default(),
+            name: "to\n\u{202E}".try_into().unwrap(),
+            type_: ScSpecTypeDef::Bool,
+        };
+        let entries = [ScSpecEntry::FunctionV0(ScSpecFunctionV0 {
+            doc: StringM::default(),
+            name: "approve".try_into().unwrap(),
+            inputs: vec![param(), param()].try_into().unwrap(),
+            outputs: VecM::default(),
+        })];
+        for args in [vec![], vec![stellar_xdr::ScVal::Bool(true); 2]] {
+            let err = render_typed_args(&entries, "CTEST...", "approve", &args).unwrap_err();
+            assert!(
+                matches!(&err, Sep48Error::DuplicateParameterName { .. }),
+                "{err:?}"
+            );
+            assert_eq!(
+                err.to_string(),
+                r#"the contract spec declares the parameter "to\n\u{202e}" more than once"#
+            );
+        }
+    }
+
+    /// A type that carries the function's name and precedes it in the spec does
+    /// not hide the function.
+    #[test]
+    fn a_type_of_the_same_name_does_not_hide_the_function() {
+        use stellar_xdr::{Int128Parts, ScAddress, ScSpecUdtStructV0, ScVal};
+        let mut entries = vec![ScSpecEntry::UdtStructV0(ScSpecUdtStructV0 {
+            name: "approve".try_into().unwrap(),
+            ..Default::default()
+        })];
+        entries.extend(make_approve_spec());
+        let args = [
+            ScVal::Address(ScAddress::default()),
+            ScVal::I128(Int128Parts { hi: 0, lo: 7 }),
+        ];
+        let preview = render_typed_args(&entries, "CTEST...", "approve", &args).unwrap();
+        assert_eq!(preview.args["amount"], "7");
     }
 
     /// Verifies that supplying fewer args than spec params (or zero args) returns

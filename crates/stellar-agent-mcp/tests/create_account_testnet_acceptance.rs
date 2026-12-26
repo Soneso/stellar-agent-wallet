@@ -237,7 +237,6 @@ async fn t1_sponsored_create_account_two_phase_happy_path() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await

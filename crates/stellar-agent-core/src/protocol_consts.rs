@@ -44,6 +44,9 @@ pub const DEFAULT_CLASSIC_FEE_STROOPS: u32 = 100;
 /// Maximum operations in a classic transaction, from Stellar-transaction.x `Transaction.operations<100>`.
 pub const MAX_TRANSACTION_OPERATIONS: u32 = 100;
 
+/// Maximum signatures on a transaction or fee-bump envelope, from Stellar-transaction.x `DecoratedSignature signatures<20>`.
+pub const MAX_TRANSACTION_SIGNATURES: u32 = 20;
+
 /// Ceiling, in stroops, on the Soroban resource fee a simulation answer may
 /// report for a contract call (1 XLM = 10,000,000 stroops).
 ///

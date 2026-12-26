@@ -135,7 +135,8 @@ fn expired(detail: &str) -> WalletError {
     })
 }
 
-/// Verifies retained envelope consent using the presented proof and current policy.
+/// Verifies retained envelope consent under the current policy, using the
+/// `presented` proof, or the record's own attestation without one.
 /// No inbox read is performed. `operation` names the caller's admitted operation.
 /// Consumed records can verify retained consent only for that operation.
 /// A witness proves consent; the locked authorization transaction decides reuse.
@@ -152,7 +153,7 @@ fn expired(detail: &str) -> WalletError {
 pub fn verify_durable_approval(
     facts: Option<&ApprovalFacts>,
     operation: Option<&[u8; 16]>,
-    presented: &[u8; 32],
+    presented: Option<&[u8; 32]>,
     profile: &Profile,
     profile_name: &str,
     expected: &ApprovalExpectation,
@@ -190,7 +191,7 @@ pub fn verify_durable_approval(
 pub fn verify_durable_intent_approval(
     facts: Option<&ApprovalFacts>,
     operation: Option<&[u8; 16]>,
-    presented: &[u8; 32],
+    presented: Option<&[u8; 32]>,
     profile: &Profile,
     profile_name: &str,
     intent: &ClassicIntent,
@@ -245,7 +246,7 @@ fn consent(
 fn verify(
     facts: Option<&ApprovalFacts>,
     operation: Option<&[u8; 16]>,
-    presented: &[u8; 32],
+    presented: Option<&[u8; 32]>,
     profile: &Profile,
     profile_name: &str,
     expected: &ApprovalExpectation,
@@ -303,7 +304,7 @@ fn verify(
         &record.subject,
         &payload.process_uid,
         &scope,
-        presented,
+        presented.unwrap_or(&payload.attestation),
     ) || payload.receipt.digest() != Some(consent.receipt_sha256)
     {
         return Err(invalid("the attestation does not verify"));

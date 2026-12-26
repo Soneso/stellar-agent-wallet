@@ -2359,7 +2359,7 @@ pub(in crate::policy_state) mod tests {
             .unwrap();
         let presence = fixture.presence(entry, &policy);
         let mut audit = fixture.audit_writer();
-        let blob = attest_and_persist(
+        attest_and_persist(
             &mut inbox,
             entry,
             &ATTESTATION_KEY,
@@ -2372,10 +2372,9 @@ pub(in crate::policy_state) mod tests {
             },
             |_, _| Err("unsupported test grant".to_owned()),
         )
-        .unwrap()
         .unwrap();
-        let attestation = URL_SAFE_NO_PAD.decode(blob).unwrap().try_into().unwrap();
         let approved = inbox.get(&entry.approval_nonce).unwrap();
+        let attestation = approved.decoded_attestation_blob().unwrap();
         let receipt = approved.mainnet_presence.as_ref().unwrap().clone();
         let (kind, subject) = match &entry.kind {
             stellar_agent_core::approval::store::ApprovalKind::PaymentSimulated {

@@ -96,9 +96,9 @@ use crate::tools::submission_record::{
 ///   configured passphrase.
 /// - `address`: optional signer address (G-strkey); if provided must match
 ///   the active signer enrolled in the profile.
-/// - `approval_nonce`, `approval_attestation`: the approval proof of the
-///   repeat call after an approval response.
-#[derive(serde::Deserialize, schemars::JsonSchema)]
+/// - `approval_nonce`: the approval of the repeat call after an approval
+///   response.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43SignAndSubmitTransactionArgs {
     /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
@@ -129,28 +129,6 @@ pub struct Sep43SignAndSubmitTransactionArgs {
     /// The `approval_nonce` of the approval response this call repeats.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_nonce: Option<String>,
-
-    /// The operator's attestation for `approval_nonce`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_attestation: Option<String>,
-}
-
-/// Prints every field but the attestation, which shows only whether it is
-/// set: the attestation is the operator's approval credential.
-impl std::fmt::Debug for Sep43SignAndSubmitTransactionArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Sep43SignAndSubmitTransactionArgs")
-            .field("chain_id", &self.chain_id)
-            .field("transaction_xdr", &self.transaction_xdr)
-            .field("network_passphrase", &self.network_passphrase)
-            .field("address", &self.address)
-            .field("approval_nonce", &self.approval_nonce)
-            .field(
-                "approval_attestation",
-                &crate::tools::common::AttestationPresence(&self.approval_attestation),
-            )
-            .finish()
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -237,7 +215,7 @@ impl WalletServer {
                        policy gate, any key access, and any RPC request. \
                        Returns { signedTxXdr: string, txHash: string, status: \"success\" | \"pending\" }. \
                        An approval requirement returns { approval } instead; the repeat \
-                       passes approval_nonce and approval_attestation. \
+                       passes approval_nonce. \
                        read_only_hint=false; destructive_hint=true.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
@@ -248,7 +226,6 @@ impl WalletServer {
         self.sep43_sign_supplied(SuppliedCall {
             mode: SuppliedMode::Submit(SuppliedProof {
                 nonce: args.approval_nonce,
-                attestation: args.approval_attestation,
             }),
             chain_id: &args.chain_id,
             xdr: &args.transaction_xdr,
@@ -649,7 +626,6 @@ mod tests {
                 ),
                 address: None,
                 approval_nonce: None,
-                approval_attestation: None,
                 network_passphrase: None,
             })
             .await
@@ -733,7 +709,6 @@ mod tests {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         };
         let result = server
             .call_stellar_sep43_sign_and_submit_transaction(args)
@@ -786,7 +761,6 @@ mod tests {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         };
         let result = server
             .call_stellar_sep43_sign_and_submit_transaction(args)
@@ -838,7 +812,6 @@ mod tests {
                     network_passphrase: None,
                     address: None,
                     approval_nonce: None,
-                    approval_attestation: None,
                 })
                 .await
                 .expect("a business envelope");

@@ -58,17 +58,17 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "approval attestation absent, invalid, or expired; run `stellar-agent approve --id <nonce> --profile operator` then re-submit with attestation"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
-=== Pay partial
+=== Pay undecided
 Some(true)
 {
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "approval attestation absent, invalid, or expired; run `stellar-agent approve --id <nonce> --profile operator` then re-submit with attestation"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -130,17 +130,17 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "approval attestation absent, invalid, or expired; run `stellar-agent approve --id <nonce> --profile operator` then re-submit with attestation"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
-=== Claim partial
+=== Claim undecided
 Some(true)
 {
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "approval attestation absent, invalid, or expired; run `stellar-agent approve --id <nonce> --profile operator` then re-submit with attestation"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -195,17 +195,17 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "approval attestation absent, invalid, or expired; run `stellar-agent approve --id <nonce> --profile operator` then re-submit with attestation"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
-=== CreateAccount partial
+=== CreateAccount undecided
 Some(true)
 {
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "approval attestation absent, invalid, or expired; run `stellar-agent approve --id <nonce> --profile operator` then re-submit with attestation"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -274,17 +274,17 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "approval attestation absent, invalid, or expired; run `stellar-agent approve --id <nonce> --profile operator` then re-submit with attestation"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
-=== Trustline partial
+=== Trustline undecided
 Some(true)
 {
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "approval attestation absent, invalid, or expired; run `stellar-agent approve --id <nonce> --profile operator` then re-submit with attestation"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -298,7 +298,7 @@ Some(false)
       "chain_id": "stellar:mainnet",
       "endpoint_host": "rpc.example.invalid",
       "expires_at_unix_ms": "<volatile>",
-      "instructions": "Run stellar-agent approve --id <volatile> --profile operator in a terminal, then repeat this call with approval_nonce and approval_attestation",
+      "instructions": "Run `stellar-agent approve --id <volatile> --profile operator` in a terminal, then repeat this call with approval_nonce",
       "profile": "operator",
       "reason": "operator review",
       "signer": "GAMX62ZD4FWIKMWGVPEDR6WNL2TYTPQMO2ZJEAZUAON7VCZ5G2GWDF7W",
@@ -318,17 +318,17 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "approval attestation absent, invalid, or expired; run `stellar-agent approve --id <nonce> --profile operator` then re-submit with attestation"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
-=== X402 partial
+=== X402 undecided
 Some(true)
 {
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "approval attestation absent, invalid, or expired; run `stellar-agent approve --id <nonce> --profile operator` then re-submit with attestation"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
@@ -342,7 +342,7 @@ Some(false)
       "chain_id": "stellar:mainnet",
       "endpoint_host": "rpc.example.invalid",
       "expires_at_unix_ms": "<volatile>",
-      "instructions": "Run stellar-agent approve --id <volatile> --profile operator in a terminal, then repeat this call with approval_nonce and approval_attestation",
+      "instructions": "Run `stellar-agent approve --id <volatile> --profile operator` in a terminal, then repeat this call with approval_nonce",
       "profile": "operator",
       "reason": "operator review",
       "signer": "GAMX62ZD4FWIKMWGVPEDR6WNL2TYTPQMO2ZJEAZUAON7VCZ5G2GWDF7W",
@@ -362,17 +362,17 @@ Some(true)
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "approval attestation absent, invalid, or expired; run `stellar-agent approve --id <nonce> --profile operator` then re-submit with attestation"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }
-=== AuthenticatedX402 partial
+=== AuthenticatedX402 undecided
 Some(true)
 {
   "ok": false,
   "error": {
     "code": "policy.approval_required",
-    "message": "approval attestation absent, invalid, or expired; run `stellar-agent approve --id <nonce> --profile operator` then re-submit with attestation"
+    "message": "This action needs a recorded, valid and unexpired approval; the owner runs `stellar-agent approve --id <nonce> --profile operator`, then repeat the call with approval_nonce"
   },
   "request_id": "<volatile>"
 }

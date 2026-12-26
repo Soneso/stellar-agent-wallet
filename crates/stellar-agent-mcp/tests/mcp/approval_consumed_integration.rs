@@ -223,8 +223,7 @@ async fn spent_pay_order_case(decision: Decision, invalid: bool) {
     receipts.mark_submitted("held").unwrap();
     receipts.mark_approval_consumed("held").unwrap();
     let before = serde_json::to_value(receipts.all().unwrap()).unwrap();
-    let proof = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0; 32]);
-    let mut args = commit_args(&source, &envelope, nonce, expiry, approval, &proof);
+    let mut args = commit_args(&source, &envelope, nonce, expiry, approval);
     if invalid {
         args.destination = "invalid-address".to_owned();
     }
@@ -427,7 +426,6 @@ fn commit_args(
     nonce: String,
     expiry: u64,
     approval: &str,
-    attestation: &str,
 ) -> StellarPayCommitArgs {
     StellarPayCommitArgs {
         chain_id: "stellar:testnet".to_owned(),
@@ -444,7 +442,6 @@ fn commit_args(
         expires_at_unix_ms: Some(expiry),
         envelope_xdr: Some(envelope_xdr.to_owned()),
         approval_nonce: Some(approval.to_owned()),
-        approval_attestation: Some(attestation.to_owned()),
         business_id: None,
     }
 }
@@ -590,7 +587,6 @@ async fn exercise_approval_consumption(fail_once: bool) {
             nonce,
             expiry,
             &approval_nonce,
-            &attestation_b64,
         ))
         .await
         .expect("commit must not error");
@@ -649,7 +645,6 @@ async fn exercise_approval_consumption(fail_once: bool) {
             nonce2,
             expiry,
             &approval_nonce,
-            &attestation_b64,
         ))
         .await
         .expect("the second commit must not error");
@@ -755,7 +750,6 @@ async fn exercise_approval_consumption(fail_once: bool) {
                 nonce,
                 expiry,
                 &approval_nonce,
-                &attestation_b64,
             ))
             .await
             .unwrap();
@@ -896,7 +890,6 @@ async fn a_refused_commit_consumes_its_approval_with_an_unknown_outcome() {
             nonce,
             expiry,
             &approval_nonce,
-            &attestation_b64,
         ))
         .await
         .expect("commit must not error");
@@ -1035,7 +1028,6 @@ async fn pay_commit_logs_a_queued_consent_row_before_the_signer_loads() {
         &entry.attested_lifetime(),
         &stellar_agent_core::approval::AttestedApprover::Local,
     );
-    let attestation_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob);
 
     // An earlier keyed call caches the writer in this process.
     let _cached = AuditWriterRegistry::get_or_open_keyed(
@@ -1120,7 +1112,6 @@ async fn pay_commit_logs_a_queued_consent_row_before_the_signer_loads() {
             nonce,
             expiry,
             &approval_nonce,
-            &attestation_b64,
         ))
         .await
         .expect("commit must not error at the protocol layer");

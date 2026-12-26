@@ -4,7 +4,6 @@
 //! its independent expected subject and checks receipt and nonce single use.
 //! Expiry is a view at the supplied time, with no durable clock watermark.
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use zeroize::Zeroizing;
 
 use super::attestation::{AttestationScope, AttestedApprover, AttestedLifetime};
@@ -245,12 +244,7 @@ fn precheck<'a>(
             if entry.expires_at_unix_ms < entry.created_at_unix_ms {
                 return Err(invalid());
             }
-            let attestation = entry
-                .attestation_blob_b64
-                .as_ref()
-                .and_then(|blob| URL_SAFE_NO_PAD.decode(blob).ok())
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(invalid)?;
+            let attestation = entry.decoded_attestation_blob().ok_or_else(invalid)?;
             if entry
                 .mainnet_presence
                 .as_ref()
@@ -477,6 +471,29 @@ pub fn read_pending_approval(
     )
     .map(|store| store.get(nonce).cloned())
     .map_err(|error| store_open_error(&error))
+}
+
+/// The unexpired rejection of `nonce` in the inbox at `path`. A missing, locked
+/// or unreadable inbox gives none: a rejection only informs the agent, and the
+/// caller decides without it.
+#[must_use]
+pub fn read_live_rejection(
+    path: &std::path::Path,
+    nonce: &str,
+    now_ms: u64,
+) -> Option<PendingApproval> {
+    read_pending_approval(path, nonce)
+        .inspect_err(|error| {
+            tracing::debug!(
+                code = error.code(),
+                "the inbox cannot be read for a rejection"
+            );
+        })
+        .ok()
+        .flatten()
+        .filter(|entry| {
+            matches!(entry.kind, ApprovalKind::Rejected { .. }) && !entry.is_expired(now_ms)
+        })
 }
 
 /// Maps status opening failures without exposing stored values or paths.

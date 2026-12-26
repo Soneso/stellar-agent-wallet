@@ -274,16 +274,22 @@ fn approve_binary_case(mainnet: bool, case: ApprovalCase) {
         assert!(stderr.contains(&row), "missing {row:?}: {stderr}");
     }
     let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    let blob: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(json["data"]["approval_attestation"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
+    assert!(
+        json["data"].get("approval_attestation").is_none(),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains(stellar_agent_core::approval::APPROVED_MESSAGE),
+        "{stderr}"
+    );
     let attested = PendingApprovalStore::open(home.join("approvals").join(format!("{name}.toml")))
         .expect("read attested approval")
         .get(&nonce)
         .expect("the attested request is persisted")
         .clone();
+    let blob = attested
+        .decoded_attestation_blob()
+        .expect("the attestation is recorded");
     let scope = attested
         .attestation_scope()
         .expect("the attested request names a readable attestation layout");
@@ -369,6 +375,6 @@ fn approve_binary_closed_stdin_denies_without_attesting() {
 
 #[test]
 #[serial]
-fn approve_trustline_json_returns_approval_attestation() {
+fn approve_trustline_records_its_attestation() {
     approve_binary_case(false, ApprovalCase::Trustline);
 }

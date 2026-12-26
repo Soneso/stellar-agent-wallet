@@ -41,9 +41,9 @@ use crate::tools::sep43_effects::{SuppliedCall, SuppliedMode};
 /// - `network_passphrase`: optional; if provided must match profile passphrase.
 /// - `address`: optional signer address (G-strkey); if provided must match
 ///   the active signer.
-/// - `approval_nonce`, `approval_attestation`: the approval proof of the
-///   repeat call after an approval response.
-#[derive(serde::Deserialize, schemars::JsonSchema)]
+/// - `approval_nonce`: the approval of the repeat call after an approval
+///   response.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43SignTransactionArgs {
     /// CAIP-2 chain identifier (e.g. `"stellar:testnet"`).
@@ -69,28 +69,6 @@ pub struct Sep43SignTransactionArgs {
     /// The `approval_nonce` of the approval response this call repeats.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_nonce: Option<String>,
-
-    /// The operator's attestation for `approval_nonce`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_attestation: Option<String>,
-}
-
-/// Prints every field but the attestation, which shows only whether it is
-/// set: the attestation is the operator's approval credential.
-impl std::fmt::Debug for Sep43SignTransactionArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Sep43SignTransactionArgs")
-            .field("chain_id", &self.chain_id)
-            .field("transaction_xdr", &self.transaction_xdr)
-            .field("network_passphrase", &self.network_passphrase)
-            .field("address", &self.address)
-            .field("approval_nonce", &self.approval_nonce)
-            .field(
-                "approval_attestation",
-                &crate::tools::common::AttestationPresence(&self.approval_attestation),
-            )
-            .finish()
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -149,7 +127,7 @@ impl WalletServer {
                        profile with profile.protected_writes_unavailable, before signing. \
                        Returns { signedTxXdr: string, signerAddress: string }. \
                        An approval requirement returns { approval } instead; the repeat \
-                       passes approval_nonce and approval_attestation. \
+                       passes approval_nonce. \
                        read_only_hint=false; destructive_hint=false.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
@@ -160,7 +138,6 @@ impl WalletServer {
         self.sep43_sign_supplied(SuppliedCall {
             mode: SuppliedMode::Sign(SuppliedProof {
                 nonce: args.approval_nonce,
-                attestation: args.approval_attestation,
             }),
             chain_id: &args.chain_id,
             xdr: &args.transaction_xdr,
@@ -187,7 +164,7 @@ impl WalletServer {
     /// mismatch. A policy denial is an `Ok` result with the business-error
     /// envelope. A `RequireApproval` takes two calls:
     /// the first returns a pending approval, and the repeat with
-    /// `approval_nonce` and `approval_attestation` signs. A shape the approval
+    /// `approval_nonce` signs. A shape the approval
     /// surfaces cannot show refuses `policy.approval_required_unsupported`.
     ///
     /// # Panics
@@ -309,7 +286,6 @@ mod tests {
                 ),
                 address: None,
                 approval_nonce: None,
-                approval_attestation: None,
                 network_passphrase: None,
             })
             .await
@@ -377,7 +353,6 @@ mod tests {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         };
         let result = server
             .call_stellar_sep43_sign_transaction(args)
@@ -428,7 +403,6 @@ mod tests {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         };
         let result = server
             .call_stellar_sep43_sign_transaction(args)
@@ -480,7 +454,6 @@ mod tests {
                     network_passphrase: None,
                     address: None,
                     approval_nonce: None,
-                    approval_attestation: None,
                 })
                 .await
                 .expect("a business envelope");
@@ -520,7 +493,6 @@ mod tests {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         };
         let result = server
             .call_stellar_sep43_sign_transaction(args)
@@ -573,7 +545,6 @@ mod tests {
                 network_passphrase: None,
                 address: None,
                 approval_nonce: None,
-                approval_attestation: None,
             })
             .await
             .expect("a refusal is a business envelope");
@@ -641,7 +612,6 @@ mod tests {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         };
         let result = server
             .call_stellar_sep43_sign_transaction(args)
@@ -701,7 +671,6 @@ mod tests {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         };
         let result = server.call_stellar_sep43_sign_transaction(args).await;
         let result = result.expect(
@@ -856,7 +825,6 @@ mod tests {
                         network_passphrase: None,
                         address: None,
                         approval_nonce: None,
-                        approval_attestation: None,
                     })
                     .await
                     .expect("sign");

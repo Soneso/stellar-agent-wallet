@@ -24,7 +24,7 @@ async fn toolset_canonical_continuation_rebuilds_inside_original_grant() {
         if decision == "require_approval" {
             let entry = run.pending().pop().unwrap();
             commit["approval_nonce"] = entry.approval_nonce.clone().into();
-            commit["approval_attestation"] = run.f.attest(&entry).into();
+            run.f.attest(&entry);
         }
         let now = now_unix_ms().unwrap();
         let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
@@ -158,7 +158,7 @@ async fn toolset_canonical_changed_stored_facts_refuse_without_renewal() {
         let entry = run.pending().pop().unwrap();
         let mut commit = run.commit_args(args, &prepared);
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entry).into();
+        run.f.attest(&entry);
         let before =
             OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
                 .view(&id)

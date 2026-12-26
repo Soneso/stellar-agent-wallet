@@ -396,7 +396,7 @@ async fn bootstrap_session(client: &reqwest::Client, bootstrap_url: &str) -> Ses
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Simulate under `RequireApproval` → operator approves via real HTTP against
-/// `approve serve` → the surfaced attestation completes `stellar_pay_commit`
+/// `approve serve` → the approval nonce completes `stellar_pay_commit`
 /// on the live testnet ledger.
 #[tokio::test]
 #[serial]
@@ -560,21 +560,15 @@ async fn t1_serve_approve_then_commit_on_testnet() {
         .await
         .expect("approve response body must be JSON");
     assert_eq!(approve_json["status"], "attested");
-    let attestation_b64 = approve_json["attestation"]
-        .as_str()
-        .expect("payment approval surfaces an attestation blob")
-        .to_owned();
+    assert!(
+        approve_json.get("attestation").is_none(),
+        "a payment approval shows no attestation: {approve_json}"
+    );
 
-    // Independently verify the surfaced blob against the attestation key —
-    // never trust the server's own JSON without cross-checking the crypto.
+    // Independently verify the recorded blob against the attestation key.
     let sha = stellar_agent_core::approval::envelope_sha256(envelope_xdr.as_bytes());
     let uid = stellar_agent_core::approval::process_uid_for_attestation()
         .expect("process uid on test host");
-    let attestation_bytes: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&attestation_b64)
-        .expect("attestation decodes as base64")
-        .try_into()
-        .expect("attestation is 32 bytes");
     let stored = stellar_agent_core::approval::PendingApprovalStore::open(
         approval_dir
             .path()
@@ -584,6 +578,9 @@ async fn t1_serve_approve_then_commit_on_testnet() {
     .get(&approval_nonce)
     .expect("the approved request is persisted")
     .clone();
+    let attestation_bytes = stored
+        .decoded_attestation_blob()
+        .expect("the approval records its attestation");
     let scope = stored
         .attestation_scope()
         .expect("the approved request names a readable attestation layout");
@@ -600,7 +597,7 @@ async fn t1_serve_approve_then_commit_on_testnet() {
             &scope,
             &attestation_bytes,
         ),
-        "the HTTP-surfaced attestation must verify against the attestation key"
+        "the recorded attestation must verify against the attestation key"
     );
 
     serve_handle.shutdown().await.expect("serve shutdown");
@@ -622,7 +619,6 @@ async fn t1_serve_approve_then_commit_on_testnet() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: Some(approval_nonce),
-            approval_attestation: Some(attestation_b64),
             business_id: None,
         })
         .await
@@ -792,9 +788,7 @@ async fn t2_serve_reject_then_commit_refused() {
     serve_handle.shutdown().await.expect("serve shutdown");
 
     // ── 3. Commit is refused: a live Rejected tombstone short-circuits the ───
-    //    attestation gate before any hash/HMAC check runs, so any well-formed
-    //    32-byte attestation blob reaches (and is refused by) that check.
-    let bogus_attestation_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 32]);
+    //    attestation gate before any hash/HMAC check runs.
     let commit_result = server
         .call_stellar_pay_commit(StellarPayCommitArgs {
             chain_id: TESTNET_CHAIN_ID.to_owned(),
@@ -811,7 +805,6 @@ async fn t2_serve_reject_then_commit_refused() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: Some(approval_nonce),
-            approval_attestation: Some(bogus_attestation_b64),
             business_id: None,
         })
         .await

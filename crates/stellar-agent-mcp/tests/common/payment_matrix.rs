@@ -689,9 +689,6 @@ pub async fn run(route: Route, evidence_test: &str, local: bool) {
                         .record_attestation(&entry.approval_nonce, blob, AttestedApprover::Local)
                         .unwrap();
                     args["approval_nonce"] = entry.approval_nonce.into();
-                    args["approval_attestation"] = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .encode(blob)
-                        .into();
                     wire(&commit(&server, args.clone(), toolset).await)
                 } else {
                     let store = PendingApprovalStore::open(

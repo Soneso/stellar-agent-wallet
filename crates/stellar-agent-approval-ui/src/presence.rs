@@ -30,6 +30,7 @@ use crate::{
     auth::{AuthState, OpaqueToken, SessionPurpose, SessionState, compute_csrf},
     decision::{Decision, DecisionContext, RequestIdentity, apply_admitted_decision},
     routes::{SESSION_ACTIVITY_NONCE, authorize_mutation, outcome_to_response, require_session},
+    templates::ConsentState,
     templates::{ConsentPageMode, render_not_found_page, render_presence_consent_page},
 };
 use axum::{
@@ -478,7 +479,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         &self,
         view: &PendingApprovalView,
         session: &G::Session,
-        attestation: Option<&str>,
+        consent: &ConsentState,
     ) -> Response {
         let csrf = self.auth.csrf(session, &view.approval_nonce);
         let html = match (&self.mode, &self.site) {
@@ -489,7 +490,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
                 &self.context,
                 &csrf,
                 &self.auth.csrf(session, SESSION_ACTIVITY_NONCE),
-                attestation,
+                consent,
                 None,
                 &self.identity,
             ),
@@ -497,7 +498,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
                 view,
                 &self.context,
                 &csrf,
-                attestation,
+                consent,
                 None,
                 &self.identity,
                 crate::templates::DetailSurface::Loopback {
@@ -1109,7 +1110,7 @@ async fn detail_get<G: ConsentSessionGate>(
 /// this listener offers no passkey consent for keeps the inbox detail
 /// route's outcome: an unknown nonce is the not-found page with 404, and an
 /// expired, rejected, spent, inconsistent or recorded entry is its detail
-/// card. A recorded consent's attestation is shown only after its receipt
+/// card. A recorded consent is shown as an approval only after its receipt
 /// verifies against the current signed policy.
 pub(crate) fn detail<G: ConsentSessionGate>(
     state: &PresenceState<G>,
@@ -1158,7 +1159,7 @@ fn render_detail<G: ConsentSessionGate>(
             .into_response());
     };
     if view.attested {
-        let blob = match verified_blob(
+        let consent = match verified_consent_state(
             state,
             &store,
             &current,
@@ -1167,20 +1168,20 @@ fn render_detail<G: ConsentSessionGate>(
             &admission,
             intent,
         ) {
-            Ok(blob) => Some(blob),
+            Ok(consent) => consent,
             Err(error) if crate::decision::presence_refusal(&error).is_some() => {
                 return Err(error);
             }
-            Err(_) => None,
+            Err(_) => ConsentState::NotSettled,
         };
-        let blob = match &state.mode {
+        let consent = match &state.mode {
             Mode::Inbox(context)
-                if blob.is_some()
+                if consent != ConsentState::NotSettled
                     && store.get(nonce).is_some_and(|entry| {
                         crate::decision::needs_durable_consent(context, &entry.kind)
                     }) =>
             {
-                // The inbox shows a value attestation only once its durable
+                // The inbox shows a value approval only once its durable
                 // consent is complete; the commit runs after the store and
                 // the guard drop.
                 drop(key);
@@ -1192,19 +1193,19 @@ fn render_detail<G: ConsentSessionGate>(
                     admission,
                     crate::decision::ConsentRowSource::Recovered,
                 ) {
-                    Ok(()) => blob,
+                    Ok(()) => consent,
                     Err(error) => {
                         tracing::warn!(code = %error.code(), "stored page: consent completion failed");
-                        None
+                        ConsentState::NotSettled
                     }
                 }
             }
             _ => {
                 drop(store);
-                blob
+                consent
             }
         };
-        return Ok(state.settled_page(&view, session, blob.as_deref()));
+        return Ok(state.settled_page(&view, session, &consent));
     }
     if view.expired
         || matches!(
@@ -1215,7 +1216,7 @@ fn render_detail<G: ConsentSessionGate>(
         )
     {
         drop(store);
-        return Ok(state.settled_page(&view, session, None));
+        return Ok(state.settled_page(&view, session, &ConsentState::NotSettled));
     }
     let consent = live_entry(&store, nonce).and_then(|entry| {
         let digest = presence_intent_consent_view_digest(
@@ -1230,7 +1231,7 @@ fn render_detail<G: ConsentSessionGate>(
     let (entry, digest) = match consent {
         Ok(consent) => consent,
         Err(error) if crate::decision::presence_refusal(&error).is_some() => return Err(error),
-        Err(_) => return Ok(state.settled_page(&view, session, None)),
+        Err(_) => return Ok(state.settled_page(&view, session, &ConsentState::NotSettled)),
     };
     let mut data = json!({
         "nonce": nonce,
@@ -1348,10 +1349,10 @@ async fn revoke_style<G: ConsentSessionGate>(
     )
 }
 
-/// The stored attestation of `nonce`, after its receipt verifies against
-/// the current signed policy. `key` is the attestation key
+/// The settled consent of `nonce`, after its receipt verifies against the
+/// current signed policy. `key` is the attestation key
 /// [`PresenceState::reshow_key`] loaded for a trustline clawback opt-in.
-fn verified_blob<G: ConsentSessionGate>(
+fn verified_consent_state<G: ConsentSessionGate>(
     state: &PresenceState<G>,
     store: &PendingApprovalStore,
     current: &CurrentPresencePolicy,
@@ -1359,7 +1360,7 @@ fn verified_blob<G: ConsentSessionGate>(
     key: Option<&[u8]>,
     admission: &PolicyAdmission,
     intent: Option<&ClassicIntent>,
-) -> Result<String, WalletError> {
+) -> Result<ConsentState, WalletError> {
     let entry = store
         .get(nonce)
         .ok_or_else(|| failure(Failure::PresenceChanged))?;
@@ -1368,10 +1369,6 @@ fn verified_blob<G: ConsentSessionGate>(
     {
         return Err(failure(Failure::PresenceInvalid));
     }
-    let encoded = entry
-        .attestation_blob_b64
-        .as_ref()
-        .ok_or_else(|| failure(Failure::PresenceInvalid))?;
     match &entry.kind {
         ApprovalKind::TrustlineClawbackOptIn { code, issuer, .. } => {
             // The entry became an attested opt-in after the key was read:
@@ -1403,7 +1400,7 @@ fn verified_blob<G: ConsentSessionGate>(
             )?;
         }
     }
-    Ok(encoded.clone())
+    Ok(ConsentState::settled(entry.attestation_for_agent()))
 }
 
 /// The rendered consent digest returned on challenge issue.

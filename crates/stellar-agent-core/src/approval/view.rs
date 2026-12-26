@@ -807,7 +807,8 @@ impl PendingApprovalView {
     /// A classic entry's summary is decoded from its envelope; its stored
     /// `summary_*` fields are not read. A contextual contract payment also
     /// requires its stored summary to agree with the envelope.
-    pub(super) fn from_entry(entry: &PendingApproval, now_unix_ms: u64) -> Self {
+    #[must_use]
+    pub fn from_entry(entry: &PendingApproval, now_unix_ms: u64) -> Self {
         let inconsistent = |error: crate::error::WalletError| ApprovalSummaryView::Inconsistent {
             original_kind_name: entry.kind.kind_name().to_owned(),
             reason: error.message(),

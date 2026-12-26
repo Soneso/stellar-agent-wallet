@@ -118,6 +118,9 @@ pub(crate) struct Observed {
     methods: Vec<String>,
 }
 
+/// An action the mock runs at one request.
+type RunOnce = Box<dyn FnOnce() + Send>;
+
 /// Simulate endpoint for the x402 Exact flow.
 #[derive(Clone)]
 pub(crate) struct X402Rpc {
@@ -143,6 +146,9 @@ pub(crate) struct X402Rpc {
     /// gate, so the gate's own acquisition drains it.
     queue_on_first: Arc<Mutex<Option<stellar_agent_core::audit_log::AuditEntry>>>,
     outbox_store: Arc<Mutex<Option<Arc<dyn stellar_agent_core::audit_log::TipAnchorStore>>>>,
+    /// Runs once at the unsigned simulate: after the approval gate and before
+    /// the signature.
+    run_on_first: Arc<Mutex<Option<RunOnce>>>,
     pub(crate) observed: Arc<Mutex<Observed>>,
 }
 
@@ -164,6 +170,7 @@ impl X402Rpc {
             forget_on_first: None,
             queue_on_first: Arc::new(Mutex::new(None)),
             outbox_store: Arc::new(Mutex::new(None)),
+            run_on_first: Arc::new(Mutex::new(None)),
             observed: Arc::new(Mutex::new(Observed::default())),
         }
     }
@@ -384,6 +391,9 @@ impl Respond for X402Rpc {
         if !signed {
             if let Some(bytes) = self.roll_back_to.lock().unwrap().take() {
                 std::fs::write(&self.log_path, bytes).expect("roll the audit log back");
+            }
+            if let Some(run) = self.run_on_first.lock().unwrap().take() {
+                run();
             }
             if let Some(row) = self.queue_on_first.lock().unwrap().take() {
                 stellar_agent_core::audit_log::AuditOutbox::for_log(
@@ -708,7 +718,6 @@ async fn call(fixture: &Fixture, tool: Tool) -> rmcp::model::CallToolResult {
             .server
             .call_stellar_x402_create_payment(X402CreatePaymentArgs {
                 approval_nonce: None,
-                approval_attestation: None,
                 chain_id: "stellar:testnet".into(),
                 address: None,
                 payment_required: payment_required(),
@@ -722,7 +731,6 @@ async fn call(fixture: &Fixture, tool: Tool) -> rmcp::model::CallToolResult {
                 chain_id: "stellar:testnet".into(),
                 address: None,
                 approval_nonce: None,
-                approval_attestation: None,
                 home_domain: "merchant.example".into(),
                 payment_required: payment_required(),
                 business_id: None,
@@ -760,7 +768,6 @@ type PayerBarrier = Arc<(Mutex<usize>, std::sync::Condvar)>;
 pub(crate) struct ApprovedFixture {
     pub(crate) fixture: Fixture,
     pub(crate) nonce: String,
-    pub(crate) attestation: String,
     pub(crate) store_path: PathBuf,
     pub(crate) signer_reads: Arc<std::sync::atomic::AtomicUsize>,
     signer_barrier: Arc<Mutex<Option<PayerBarrier>>>,
@@ -829,7 +836,7 @@ async fn approval_fixture_with_terms(
     let queued = proof_call(
         &fixture,
         tool,
-        (None, None),
+        None,
         requirements.clone(),
         None,
         "merchant.example",
@@ -844,11 +851,10 @@ async fn approval_fixture_with_terms(
         .unwrap()
         .to_owned();
     let store_path = directory.join(format!("{name}.toml"));
-    let attestation = attest_pending(&fixture, &store_path, &nonce);
+    attest_pending(&fixture, &store_path, &nonce);
     ApprovedFixture {
         fixture,
         nonce,
-        attestation,
         store_path,
         signer_reads,
         signer_barrier,
@@ -920,18 +926,18 @@ pub(crate) fn attest_pending(
 pub(crate) async fn proof_call(
     fixture: &Fixture,
     tool: Tool,
-    proof: (Option<&str>, Option<&str>),
+    nonce: Option<&str>,
     requirements: String,
     address: Option<String>,
     domain: &str,
 ) -> rmcp::model::CallToolResult {
-    proof_call_server(&fixture.server, tool, proof, requirements, address, domain).await
+    proof_call_server(&fixture.server, tool, nonce, requirements, address, domain).await
 }
 
 async fn proof_call_server(
     server: &WalletServer,
     tool: Tool,
-    proof: (Option<&str>, Option<&str>),
+    nonce: Option<&str>,
     requirements: String,
     address: Option<String>,
     domain: &str,
@@ -939,8 +945,7 @@ async fn proof_call_server(
     match tool {
         Tool::CreatePayment => server
             .call_stellar_x402_create_payment(X402CreatePaymentArgs {
-                approval_nonce: proof.0.map(str::to_owned),
-                approval_attestation: proof.1.map(str::to_owned),
+                approval_nonce: nonce.map(str::to_owned),
                 chain_id: "stellar:testnet".to_owned(),
                 payment_required: requirements,
                 address,
@@ -950,8 +955,7 @@ async fn proof_call_server(
             .unwrap(),
         Tool::AuthenticatedPayment => server
             .call_stellar_x402_authenticated_payment(X402AuthenticatedPaymentArgs {
-                approval_nonce: proof.0.map(str::to_owned),
-                approval_attestation: proof.1.map(str::to_owned),
+                approval_nonce: nonce.map(str::to_owned),
                 chain_id: "stellar:testnet".to_owned(),
                 payment_required: requirements,
                 address,
@@ -964,10 +968,6 @@ async fn proof_call_server(
 }
 
 impl ApprovedFixture {
-    fn pair(&self) -> (Option<&str>, Option<&str>) {
-        (Some(&self.nonce), Some(&self.attestation))
-    }
-
     fn entry(&self) -> stellar_agent_core::approval::PendingApproval {
         stellar_agent_core::approval::PendingApprovalStore::open(self.store_path.clone())
             .unwrap()
@@ -980,7 +980,7 @@ impl ApprovedFixture {
         proof_call(
             &self.fixture,
             tool,
-            self.pair(),
+            Some(&self.nonce),
             self.requirements.clone(),
             None,
             "merchant.example",
@@ -1131,6 +1131,7 @@ async fn approved_payment_audit_row_records_require_approval() {
 #[tokio::test]
 #[serial]
 async fn unverified_proof_signs_nothing() {
+    use stellar_agent_core::approval::fixtures::replace_recorded_attestation;
     for tool in [Tool::CreatePayment, Tool::AuthenticatedPayment] {
         let mut approved =
             approval_fixture(tool, |rpc| rpc.network = NetworkAnswer::Protocols(vec![30])).await;
@@ -1163,7 +1164,7 @@ async fn unverified_proof_signs_nothing() {
                 &proof_call(
                     &approved.fixture,
                     tool,
-                    approved.pair(),
+                    Some(&approved.nonce),
                     requirements.to_string(),
                     None,
                     "merchant.example",
@@ -1178,34 +1179,33 @@ async fn unverified_proof_signs_nothing() {
             .unwrap();
         let other_attestation =
             attest_pending(&approved.fixture, &approved.store_path, other_nonce);
-        for pair in [
-            (
-                Some(approved.nonce.as_str()),
-                Some(other_attestation.as_str()),
-            ),
-            (Some(approved.nonce.as_str()), Some("forged")),
-            (Some("absent"), Some(approved.attestation.as_str())),
-            (Some(approved.nonce.as_str()), None),
-            (None, Some(approved.attestation.as_str())),
+        let recorded = std::fs::read(&approved.store_path).unwrap();
+        for (nonce, altered) in [
+            (approved.nonce.as_str(), Some(other_attestation.as_str())),
+            (approved.nonce.as_str(), Some("forged")),
+            (approved.nonce.as_str(), None),
+            ("absent", None),
         ] {
+            replace_recorded_attestation(&approved.store_path, &approved.nonce, altered);
             assert_approval_refusal(
                 &proof_call(
                     &approved.fixture,
                     tool,
-                    pair,
+                    Some(nonce),
                     payment_required(),
                     None,
                     "merchant.example",
                 )
                 .await,
             );
+            std::fs::write(&approved.store_path, &recorded).unwrap();
         }
         if matches!(tool, Tool::AuthenticatedPayment) {
             assert_approval_refusal(
                 &proof_call(
                     &approved.fixture,
                     tool,
-                    approved.pair(),
+                    Some(&approved.nonce),
                     payment_required(),
                     None,
                     "another.example",
@@ -1257,7 +1257,7 @@ async fn unverified_proof_signs_nothing() {
         let result = proof_call(
             &approved.fixture,
             tool,
-            approved.pair(),
+            Some(&approved.nonce),
             payment_required_with(|r| r["payTo"] = w.into()),
             None,
             "merchant.example",
@@ -1276,6 +1276,38 @@ async fn unverified_proof_signs_nothing() {
         );
         let result = approved.pay(tool).await;
         assert_ne!(result.is_error, Some(true), "{}", result_json(&result));
+    }
+}
+
+/// The wallet reads the recorded attestation again before it signs: one that is
+/// removed or altered after the approval gate signs nothing.
+#[tokio::test]
+#[serial]
+async fn an_attestation_changed_after_the_gate_signs_nothing() {
+    use stellar_agent_core::approval::fixtures::replace_recorded_attestation;
+    for tool in [Tool::CreatePayment, Tool::AuthenticatedPayment] {
+        for altered in [None, Some("A".repeat(43))] {
+            let approved = approval_fixture(tool, |_| {}).await;
+            let recorded = std::fs::read(&approved.store_path).unwrap();
+            let (path, nonce) = (approved.store_path.clone(), approved.nonce.clone());
+            *approved.fixture.rpc.run_on_first.lock().unwrap() = Some(Box::new(move || {
+                replace_recorded_attestation(&path, &nonce, altered.as_deref());
+            }));
+            assert_approval_refusal(&approved.pay(tool).await);
+            {
+                let observed = approved.fixture.rpc.observed.lock().unwrap();
+                assert_eq!(
+                    observed.signed,
+                    [false],
+                    "the call passed the approval gate"
+                );
+                assert!(observed.transmitted.is_empty());
+            }
+            assert!(x402_rows(&approved.fixture.profile).0.is_empty());
+            std::fs::write(&approved.store_path, recorded).unwrap();
+            let result = approved.pay(tool).await;
+            assert_ne!(result.is_error, Some(true), "{}", result_json(&result));
+        }
     }
 }
 
@@ -1456,7 +1488,7 @@ async fn proof_with_a_foreign_network_answers_approval_required() {
                 let stored = proof_call(
                     &approved.fixture,
                     tool,
-                    approved.pair(),
+                    Some(&approved.nonce),
                     requirements.to_string(),
                     None,
                     "merchant.example",
@@ -1465,7 +1497,7 @@ async fn proof_with_a_foreign_network_answers_approval_required() {
                 let absent = proof_call(
                     &approved.fixture,
                     tool,
-                    (Some("absent"), Some(&approved.attestation)),
+                    Some("absent"),
                     requirements.to_string(),
                     None,
                     "merchant.example",
@@ -1511,7 +1543,7 @@ async fn proof_with_a_foreign_network_answers_approval_required() {
             let result = proof_call(
                 &approved.fixture,
                 tool,
-                approved.pair(),
+                Some(&approved.nonce),
                 payment_required_with(|r| r[field] = value),
                 None,
                 "merchant.example",
@@ -1535,7 +1567,7 @@ async fn proof_with_a_foreign_network_answers_approval_required() {
         let result = proof_call(
             &approved.fixture,
             tool,
-            (Some("arbitrary"), Some("arbitrary")),
+            Some("arbitrary"),
             valid.clone(),
             None,
             "merchant.example",
@@ -1572,7 +1604,7 @@ async fn proof_with_a_foreign_payer_address_answers_approval_required() {
             let result = proof_call(
                 &approved.fixture,
                 tool,
-                (Some(nonce), Some(&approved.attestation)),
+                Some(nonce),
                 payment_required(),
                 Some(gstrkey_for_seed([0x94; 32])),
                 "merchant.example",
@@ -1608,7 +1640,7 @@ async fn proof_with_an_invalid_home_domain_answers_approval_required() {
         let result = proof_call(
             &approved.fixture,
             Tool::AuthenticatedPayment,
-            (Some(nonce), Some(&approved.attestation)),
+            Some(nonce),
             payment_required(),
             None,
             "INVALID.example",
@@ -1652,32 +1684,26 @@ async fn proof_with_unsupported_w_payee_answers_approval_required() {
         let result = proof_call(
             &approved.fixture,
             tool,
-            approved.pair(),
+            Some(&approved.nonce),
             requirements.to_string(),
             None,
             "merchant.example",
         )
         .await;
         assert_approval_refusal(&result);
-        for pair in [
-            (None, None),
-            (Some(approved.nonce.as_str()), None),
-            (None, Some(approved.attestation.as_str())),
-        ] {
-            let result = proof_call(
-                &approved.fixture,
-                tool,
-                pair,
-                requirements.to_string(),
-                None,
-                "merchant.example",
-            )
-            .await;
-            assert_eq!(
-                result_json(&result)["error"]["code"],
-                "x402.muxed_contract_protocol_unsupported"
-            );
-        }
+        let result = proof_call(
+            &approved.fixture,
+            tool,
+            None,
+            requirements.to_string(),
+            None,
+            "merchant.example",
+        )
+        .await;
+        assert_eq!(
+            result_json(&result)["error"]["code"],
+            "x402.muxed_contract_protocol_unsupported"
+        );
         assert!(
             approved
                 .fixture
@@ -1707,7 +1733,7 @@ async fn x402_wait_uses_the_paying_calls_ledger() {
         let result = proof_call(
             &approved.fixture,
             tool,
-            approved.pair(),
+            Some(&approved.nonce),
             requirements.to_string(),
             None,
             "merchant.example",
@@ -1720,7 +1746,7 @@ async fn x402_wait_uses_the_paying_calls_ledger() {
             proof_call(
                 &approved.fixture,
                 tool,
-                approved.pair(),
+                Some(&approved.nonce),
                 requirements.to_string(),
                 None,
                 "merchant.example"
@@ -1745,7 +1771,7 @@ async fn x402_wait_uses_the_paying_calls_ledger() {
         let result = proof_call(
             &approved.fixture,
             tool,
-            approved.pair(),
+            Some(&approved.nonce),
             requirements.to_string(),
             None,
             "merchant.example",
@@ -1775,7 +1801,7 @@ async fn proof_absent_wrong_terms_keep_their_errors() {
             let result = proof_call(
                 &approved.fixture,
                 tool,
-                (None, None),
+                None,
                 terms.to_string(),
                 None,
                 "merchant.example",
@@ -1788,7 +1814,7 @@ async fn proof_absent_wrong_terms_keep_their_errors() {
             let result = proof_call(
                 &approved.fixture,
                 tool,
-                (None, None),
+                None,
                 payment_required(),
                 Some(gstrkey_for_seed([0x95; 32])),
                 "merchant.example",
@@ -1814,7 +1840,6 @@ async fn proof_absent_wrong_terms_keep_their_errors() {
                 let result = server
                     .call_stellar_x402_authenticated_payment(X402AuthenticatedPaymentArgs {
                         approval_nonce: None,
-                        approval_attestation: None,
                         chain_id: "stellar:testnet".into(),
                         payment_required: payment_required(),
                         address: None,
@@ -1867,7 +1892,7 @@ async fn approved_protocol_change(tool: Tool) {
     let result = proof_call(
         &approved.fixture,
         tool,
-        approved.pair(),
+        Some(&approved.nonce),
         terms.to_string(),
         None,
         "merchant.example",
@@ -1922,12 +1947,11 @@ async fn concurrent_approved_calls_release_one_payment() {
             Some(Arc::new((Mutex::new(0), std::sync::Condvar::new())));
         let pay = |server: Arc<WalletServer>| {
             let nonce = approved.nonce.clone();
-            let attestation = approved.attestation.clone();
             async move {
                 proof_call_server(
                     &server,
                     tool,
-                    (Some(&nonce), Some(&attestation)),
+                    Some(&nonce),
                     payment_required(),
                     None,
                     "merchant.example",
@@ -2357,24 +2381,17 @@ async fn testnet_create_payment_traces_the_endpoint_protocol_version() {
     assert!(fields.contains("protocol_version"), "{fields}");
 }
 
-/// On testnet the create-payment tool ignores the approval arguments under an
-/// allowing policy: absent, either half alone, or both, the payment is signed
-/// and returned as without them.
+/// On testnet the create-payment tool ignores the approval nonce under an
+/// allowing policy: the payment is signed and returned as without it.
 #[tokio::test]
 #[serial]
-async fn testnet_create_payment_ignores_supplied_approval_arguments() {
-    for (seed, nonce, attestation) in [
-        (0xb0, None, None),
-        (0xb1, Some("approval-nonce"), None),
-        (0xb2, None, Some("approval-attestation")),
-        (0xb3, Some("approval-nonce"), Some("approval-attestation")),
-    ] {
+async fn testnet_create_payment_ignores_a_supplied_approval_nonce() {
+    for (seed, nonce) in [(0xb0, None), (0xb1, Some("approval-nonce"))] {
         let fixture = fixture(&format!("x402-approval-args-{seed:x}"), [seed; 32], |_| {}).await;
         let result = fixture
             .server
             .call_stellar_x402_create_payment(X402CreatePaymentArgs {
                 approval_nonce: nonce.map(str::to_owned),
-                approval_attestation: attestation.map(str::to_owned),
                 chain_id: "stellar:testnet".into(),
                 address: None,
                 payment_required: payment_required(),
@@ -2383,17 +2400,13 @@ async fn testnet_create_payment_ignores_supplied_approval_arguments() {
             .await
             .expect("no protocol error");
         let envelope = result_json(&result);
-        assert_ne!(
-            result.is_error,
-            Some(true),
-            "{nonce:?} {attestation:?}: {envelope}"
-        );
+        assert_ne!(result.is_error, Some(true), "{nonce:?}: {envelope}");
         assert!(
             envelope["data"]["paymentSignature"].is_string(),
-            "{nonce:?} {attestation:?}: {envelope}"
+            "{nonce:?}: {envelope}"
         );
         let (authorized, _) = x402_rows(&fixture.profile);
-        assert_eq!(authorized.len(), 1, "{nonce:?} {attestation:?}");
+        assert_eq!(authorized.len(), 1, "{nonce:?}");
         assert_eq!(authorized[0]["policy_decision"], "allow");
     }
 }
@@ -3293,7 +3306,6 @@ async fn call_on_chain(
                 .server
                 .call_stellar_x402_create_payment(X402CreatePaymentArgs {
                     approval_nonce: None,
-                    approval_attestation: None,
                     chain_id: chain_id.into(),
                     address: None,
                     payment_required: payment_required.to_owned(),
@@ -3308,7 +3320,6 @@ async fn call_on_chain(
                     chain_id: chain_id.into(),
                     address: None,
                     approval_nonce: None,
-                    approval_attestation: None,
                     home_domain: "merchant.example".into(),
                     payment_required: payment_required.to_owned(),
                     business_id: None,
@@ -4224,7 +4235,6 @@ async fn x402_chain_arguments_preserve_refusal_order() {
     let created = mainnet
         .call_stellar_x402_create_payment(X402CreatePaymentArgs {
             approval_nonce: None,
-            approval_attestation: None,
             chain_id: "stellar:pubnet".into(),
             address: None,
             payment_required: invalid.clone(),
@@ -4241,7 +4251,6 @@ async fn x402_chain_arguments_preserve_refusal_order() {
             chain_id: "stellar:pubnet".into(),
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
             home_domain: "merchant.example".into(),
             payment_required: invalid,
             business_id: None,
@@ -5072,7 +5081,6 @@ async fn pre_sep10_readiness_ledger_refuses_expired_testnet_authenticated_paymen
             chain_id: "stellar:testnet".into(),
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
             home_domain: "merchant.example".into(),
             payment_required: short_req,
             business_id: None,

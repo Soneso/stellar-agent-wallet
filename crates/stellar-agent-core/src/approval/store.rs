@@ -556,7 +556,7 @@ pub enum ApprovalKind {
         /// Validated at construction: non-empty, ≤ 64 bytes.
         network: String,
 
-        /// Asset code, uppercase, 1–12 alphanumeric ASCII characters.
+        /// Asset code in its exact case, 1–12 alphanumeric ASCII characters.
         code: String,
 
         /// Canonical issuer G-strkey (56 chars, `^G[A-Z2-7]{55}$`).
@@ -1256,7 +1256,7 @@ const RP_ID_IP_LITERAL_REASON: &str =
 const APPROVAL_ASSET_REASON: &str = "asset must be XLM or a 1-12 character ASCII alphanumeric code followed by a colon and a G-strkey; repair the pending approval record.";
 
 /// The refusal of a clawback approval code of any malformed shape.
-const CLAWBACK_CODE_REASON: &str = "code must contain 1-12 uppercase ASCII alphanumeric characters [A-Z0-9]; repair the pending approval record.";
+const CLAWBACK_CODE_REASON: &str = "code must contain 1-12 ASCII alphanumeric characters [A-Za-z0-9]; repair the pending approval record.";
 
 /// The refusal of a stored smart-account abbreviation of any malformed shape.
 const SMART_ACCOUNT_REDACTED_REASON: &str = "smart_account_redacted must match ^C[A-Z2-7]{4}\\.\\.\\.[A-Z2-7]{5}$; repair the pending approval record.";
@@ -3774,7 +3774,7 @@ impl PendingApproval {
     /// # Parameters
     ///
     /// - `network`: CAIP-2 chain id (non-empty, at most 64 bytes).
-    /// - `code`: asset code, uppercase, 1–12 alphanumeric ASCII characters.
+    /// - `code`: asset code in its exact case, 1–12 alphanumeric ASCII characters.
     /// - `issuer`: canonical G-strkey of the asset issuer.
     /// - `process_uid`: from `process_uid_for_attestation()`.
     /// - `ttl_ms`: time-to-live in milliseconds (use [`DEFAULT_TTL_MS`]).
@@ -4372,10 +4372,23 @@ impl PendingApproval {
         )
     }
 
-    fn decoded_attestation_blob(&self) -> Option<[u8; 32]> {
+    /// The recorded attestation bytes. `None` for an undecided entry and for a
+    /// stored string that is not unpadded base64url of 32 bytes.
+    #[must_use]
+    pub fn decoded_attestation_blob(&self) -> Option<[u8; 32]> {
         let encoded = self.attestation_blob_b64.as_deref()?;
         let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
         bytes.try_into().ok()
+    }
+
+    /// The attestation the owner hands to the agent. Only the commit of a rule
+    /// proposal takes it as an argument, so every other kind returns `None`.
+    #[must_use]
+    pub fn attestation_for_agent(&self) -> Option<String> {
+        match self.kind {
+            ApprovalKind::RuleProposalSimulated { .. } => self.attestation_blob_b64.clone(),
+            _ => None,
+        }
     }
 }
 
@@ -4627,7 +4640,7 @@ fn validate_toolset_first_invoke_gate_invariants(
 ///
 /// Validates:
 /// - `network`: CAIP-2 chain id, non-empty and at most 64 bytes.
-/// - `code`: 1–12 bytes, `[A-Z0-9]` uppercase alphanumeric charset.
+/// - `code`: 1–12 ASCII alphanumeric characters, in any case.
 /// - `issuer`: valid Stellar G-strkey (56 chars, `^G[A-Z2-7]{55}$`).
 fn validate_trustline_clawback_opt_in_invariants(
     network: &str,
@@ -4645,17 +4658,7 @@ fn validate_trustline_clawback_opt_in_invariants(
         ));
     }
 
-    // code: 1–12 bytes, uppercase ASCII alphanumeric [A-Z0-9].
-    // Stellar asset codes are uppercase (normalised at resolution time).
-    if code.is_empty() || code.len() > 12 {
-        return Err(CLAWBACK_CODE_REASON.to_owned());
-    }
-    if !code
-        .chars()
-        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-    {
-        return Err(CLAWBACK_CODE_REASON.to_owned());
-    }
+    crate::asset_id::validate_classic_code(code).map_err(|_| CLAWBACK_CODE_REASON.to_owned())?;
 
     // issuer: valid Stellar G-strkey (56 chars, G + 55 base32).
     if !strkey_shaped(issuer, b"G", STANDARD_STRKEY_LEN) {
@@ -4679,14 +4682,9 @@ fn validate_trustline_simulated_invariants(
             return Err(format!("trustline {label} must match ^G[A-Z2-7]{{55}}$"));
         }
     }
-    if asset_code.is_empty()
-        || asset_code.len() > 12
-        || !asset_code.bytes().all(|b| b.is_ascii_alphanumeric())
-    {
-        return Err(
-            "trustline asset code must be 1 to 12 ASCII alphanumeric characters".to_owned(),
-        );
-    }
+    crate::asset_id::validate_classic_code(asset_code).map_err(|_| {
+        "trustline asset code must be 1 to 12 ASCII alphanumeric characters".to_owned()
+    })?;
     if limit_stroops.is_some_and(|limit| limit < 0) {
         return Err("trustline limit must not be negative".to_owned());
     }
@@ -9754,7 +9752,7 @@ user_handle = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
             let entry = PendingApproval::new_trustline_clawback_opt_in_pending(
                 TESTNET_PASSPHRASE.to_owned(),
-                "USDC".to_owned(),
+                "yUSDC".to_owned(),
                 TESTNET_USDC_ISSUER.to_owned(),
                 "1000".to_owned(),
                 DEFAULT_TTL_MS,
@@ -9774,7 +9772,7 @@ user_handle = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
         } = &found.kind
         {
             assert_eq!(network, TESTNET_PASSPHRASE);
-            assert_eq!(code, "USDC");
+            assert_eq!(code, "yUSDC");
             assert_eq!(issuer, TESTNET_USDC_ISSUER);
         } else {
             panic!("expected TrustlineClawbackOptIn kind, got {:?}", found.kind);
@@ -9871,10 +9869,12 @@ user_handle = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
         );
 
         // Wrong (network, code, issuer) → digest differs → rejected.
-        assert!(
-            !read(&store, &real_key, "clawback-profile", "EURC"),
-            "a different asset code must not match the attested digest"
-        );
+        for other_code in ["EURC", "usdc"] {
+            assert!(
+                !read(&store, &real_key, "clawback-profile", other_code),
+                "{other_code}: a different asset code must not match the attested digest"
+            );
+        }
 
         // A blob forged with an attacker-held key (not the wallet keyring key)
         // fails verification (forged-consent defense). (The record API
@@ -10877,7 +10877,7 @@ amount_max_stroops = 1000000
     #[test]
     fn clawback_reasons_hold_no_refused_value() {
         let network = "stellar:testnet";
-        for code in ["CREDMARKER7CODE", "credmarker7"] {
+        for code in ["CREDMARKER7CODE", "credmarker-7"] {
             assert_reason_exact(
                 &validate_trustline_clawback_opt_in_invariants(network, code, VALID_SUMMARY_TO)
                     .unwrap_err(),
@@ -11137,9 +11137,9 @@ amount_max_stroops = 1000000
                 TESTNET_USDC_ISSUER,
             ),
             (
-                "lowercase code",
+                "code with a separator",
                 TESTNET_PASSPHRASE.to_owned(),
-                "usdc",
+                "US-DC",
                 TESTNET_USDC_ISSUER,
             ),
             (

@@ -97,9 +97,9 @@ pub(super) struct LookalikeEntry {
 /// - `GCMHT…HNFT`: on-chain `home_domain = world.lumenvaultx.org`
 /// - `GCPW5…CBSC`: on-chain `home_domain = xlmassets.org`
 ///
-/// Both are refused unconditionally.  EURAU is not pinnable (its live on-chain
-/// assets are lookalikes), so bare-code EURAU is also refused as an unpinned
-/// bare code by the resolver.
+/// Both are refused for every trustline change except a removal.  EURAU is not
+/// pinnable (its live on-chain assets are lookalikes), so bare-code EURAU is
+/// also refused as an unpinned bare code by the resolver.
 pub(super) const KNOWN_LOOKALIKES: &[LookalikeEntry] = &[
     LookalikeEntry {
         code: "EURAU",

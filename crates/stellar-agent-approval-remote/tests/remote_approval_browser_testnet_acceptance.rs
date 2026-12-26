@@ -47,11 +47,11 @@
 //!    ceremony, signing with the credential the /enroll ceremony just
 //!    created), navigate to `/inbox`, click the parked entry's link, land on
 //!    the detail page, click Approve (app.js's per-action ceremony).
-//! 7. Assertions: the rendered result surfaces the attestation blob (which
-//!    independently verifies against the attestation key); the audit log
-//!    carries an `ApprovalAttestedRemote` row with the correct operator
-//!    pseudonym; `stellar_pay_commit` with that attestation submits and
-//!    confirms on-chain, and the destination balance increases by exactly
+//! 7. Assertions: the rendered result names the owner's next step; the
+//!    recorded attestation independently verifies against the attestation key;
+//!    the audit log carries an `ApprovalAttestedRemote` row with the correct
+//!    operator pseudonym; `stellar_pay_commit` with the approval nonce submits
+//!    and confirms on-chain, and the destination balance increases by exactly
 //!    the committed amount.
 //!
 //! # Gate
@@ -443,41 +443,10 @@ fn evaluate_by_value(expression: &str) -> EvaluateParams {
         .expect("EvaluateParams must build")
 }
 
-/// Polls `page` for a non-empty attestation `<textarea>` value inside
-/// `#result`, or panics after `deadline`. There is no early-return-ok path:
-/// every branch either yields the value or a test-failing panic.
-async fn poll_attestation_textarea(page: &chromiumoxide::Page, deadline: Instant) -> String {
-    loop {
-        // Returns `''` (never `null`/`undefined`) when the textarea is
-        // absent: CDP's `RemoteObject` omits the `value` field entirely for
-        // `null`/`undefined` results even with `returnByValue: true`, which
-        // `EvaluationResult::into_value` cannot deserialise at all — an
-        // empty string always carries a real `value` field.
-        let value: String = page
-            .evaluate(evaluate_by_value(
-                "(function(){var ta = document.querySelector('#result textarea'); \
-                 return ta ? ta.value : '';})()",
-            ))
-            .await
-            .expect("evaluate must not error")
-            .into_value()
-            .expect("evaluate result must deserialise as String");
-        if !value.is_empty() {
-            return value;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "attestation textarea did not populate within the deadline — the approve ceremony \
-             did not complete through the real browser frontend"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 /// Polls the enrollment page's two result `<textarea>`s
 /// (`#cred-id-output`, `#pubkey-output`) until both populate, returning
 /// their values, or panics after `deadline`. Mirrors
-/// [`poll_attestation_textarea`]'s never-null-return discipline.
+/// [`poll_approved_message`]'s never-null-return discipline.
 async fn poll_enroll_output(page: &chromiumoxide::Page, deadline: Instant) -> (String, String) {
     loop {
         let cred_id: String = page
@@ -543,21 +512,30 @@ async fn wait_for_url_ending(page: &chromiumoxide::Page, suffix: &str, deadline:
     }
 }
 
-/// Reads the `#result` panel's status line, asserting it reports `attested`.
-async fn assert_result_status_attested(page: &chromiumoxide::Page) {
-    let status: String = page
-        .evaluate(evaluate_by_value(
-            "(function(){var r = document.getElementById('result'); \
-             var p = r ? r.querySelector('p') : null; return p ? p.innerText : '';})()",
-        ))
-        .await
-        .expect("evaluate must not error")
-        .into_value()
-        .expect("evaluate result must deserialise as String");
-    assert!(
-        status.contains("attested"),
-        "the rendered #result status line must report 'attested'; got: {status:?}"
-    );
+/// Polls `page` until the result line of `#result` shows the owner's next
+/// step, or panics after `deadline`. The page shows no attestation textarea.
+async fn poll_approved_message(page: &chromiumoxide::Page, deadline: Instant) {
+    loop {
+        let status: String = page
+            .evaluate(evaluate_by_value(
+                "(function(){var r = document.getElementById('result'); \
+                 var p = r ? r.querySelector('p') : null; \
+                 return p && !r.querySelector('textarea') ? p.innerText : '';})()",
+            ))
+            .await
+            .expect("evaluate must not error")
+            .into_value()
+            .expect("evaluate result must deserialise as String");
+        if status == stellar_agent_core::approval::APPROVED_MESSAGE {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the approve ceremony did not complete through the real browser frontend; the \
+             result line reads {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -567,8 +545,8 @@ async fn assert_result_status_attested(page: &chromiumoxide::Page) {
 /// Full remote-approval browser acceptance: park a real payment approval,
 /// serve it over the real TLS listener, drive the SHIPPED frontend
 /// (`/static/login.js`, `/static/app.js`) through a headless Chromium with a
-/// seeded CDP virtual authenticator, and commit the resulting attestation
-/// on-chain.
+/// seeded CDP virtual authenticator, and commit the approved
+/// payment on-chain.
 ///
 /// `flavor = "multi_thread"` is required so `tokio::task::block_in_place`
 /// (used by both RAII guards) is permitted.
@@ -826,19 +804,12 @@ async fn remote_approval_browser_drives_real_payment_commit() {
         .expect("approve button click must succeed");
 
     let ceremony_deadline = Instant::now() + Duration::from_secs(60);
-    let attestation_b64 = poll_attestation_textarea(&page, ceremony_deadline).await;
-    assert_result_status_attested(&page).await;
+    poll_approved_message(&page, ceremony_deadline).await;
 
-    // Independently verify the browser-surfaced blob against the attestation
-    // key — never trust the rendered DOM without cross-checking the crypto.
+    // Independently verify the recorded blob against the attestation key.
     let envelope_sha256 = stellar_agent_core::approval::envelope_sha256(envelope_xdr.as_bytes());
     let uid = stellar_agent_core::approval::process_uid_for_attestation()
         .expect("process uid on test host");
-    let attestation_bytes: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(&attestation_b64)
-        .expect("attestation decodes as base64")
-        .try_into()
-        .expect("attestation is 32 bytes");
     let stored = stellar_agent_core::approval::PendingApprovalStore::open(
         approval_dir
             .path()
@@ -848,6 +819,9 @@ async fn remote_approval_browser_drives_real_payment_commit() {
     .get(&approval_nonce)
     .expect("the approved request is persisted")
     .clone();
+    let attestation_bytes = stored
+        .decoded_attestation_blob()
+        .expect("the approval records its attestation");
     let scope = stored
         .attestation_scope()
         .expect("the approved request names a readable attestation layout");
@@ -864,7 +838,7 @@ async fn remote_approval_browser_drives_real_payment_commit() {
             &scope,
             &attestation_bytes,
         ),
-        "the browser-surfaced attestation must verify against the attestation key"
+        "the recorded attestation must verify against the attestation key"
     );
 
     // Stop browser requests and the audit writer before verifying the chain.
@@ -900,7 +874,7 @@ async fn remote_approval_browser_drives_real_payment_commit() {
          pseudonym {expected_pseudonym:?}; log entries:\n{audit_entries:?}"
     );
 
-    // ── 11. Commit on-chain with the browser-minted attestation ───────────────
+    // ── 11. Commit on-chain with the browser's approval ─────────────────────
     let commit = server
         .call_stellar_pay_commit(StellarPayCommitArgs {
             chain_id: TESTNET_CHAIN_ID.to_owned(),
@@ -917,7 +891,6 @@ async fn remote_approval_browser_drives_real_payment_commit() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: Some(approval_nonce),
-            approval_attestation: Some(attestation_b64),
             business_id: None,
         })
         .await

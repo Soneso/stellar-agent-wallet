@@ -3,7 +3,7 @@
 //! `stellar-agent` binary in every feature state.
 //!
 //! The test provisions an isolated data root with the signed V1 policy
-//! ceremony on testnet. The mock ledger serves the signer with one USDC
+//! ceremony on testnet. The mock ledger serves the signer with one
 //! trustline and 1.6 XLM, against a reserve of 1.5 XLM.
 
 #![allow(
@@ -27,22 +27,19 @@ const OWNER_SEED: [u8; 32] = [0x24; 32];
 /// The signer's native balance: 1.6 XLM.
 const BALANCE: i64 = 16_000_000;
 
-/// Removing the held USDC trustline at margin 0 needs the account's reserve
-/// of 1.5 XLM and the fee only, so it signs and sends once, also when the
-/// caller spells the code in lower case.
+/// Removing the held trustline at margin 0 needs the account's reserve of
+/// 1.5 XLM and the fee only, so it signs and sends once. A code in lower case
+/// names the line of exactly that code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removing_a_held_trustline_adds_no_reserve() {
-    for spelling in [
-        format!("USDC:{TESTNET_ISSUER}"),
-        format!("usdc:{TESTNET_ISSUER}"),
-    ] {
-        remove_held_trustline(&spelling).await;
+    for code in ["USDC", "usdc"] {
+        remove_held_trustline(code).await;
     }
 }
 
-/// Removes the held USDC trustline through the binary, with the asset
-/// spelled `spelling`, against a fresh ledger and isolated home.
-async fn remove_held_trustline(spelling: &str) {
+/// Removes the held trustline of `code` through the binary, against a fresh
+/// ledger and isolated home.
+async fn remove_held_trustline(code: &str) {
     let signer = Keypair::from_seed(SIGNER_SEED);
     let ledger = ClassicLedger::new(
         &[TESTNET_ISSUER],
@@ -52,8 +49,8 @@ async fn remove_held_trustline(spelling: &str) {
                 account_entry_xdr(signer.public(), BALANCE, 1),
             ),
             (
-                trustline_ledger_key_xdr(signer.public(), "USDC", TESTNET_ISSUER),
-                trustline_entry_xdr(signer.public(), "USDC", TESTNET_ISSUER, 0),
+                trustline_ledger_key_xdr(signer.public(), code, TESTNET_ISSUER),
+                trustline_entry_xdr(signer.public(), code, TESTNET_ISSUER, 0),
             ),
         ],
     );
@@ -82,7 +79,7 @@ async fn remove_held_trustline(spelling: &str) {
             "--from",
             signer.public(),
             "--asset",
-            spelling,
+            &format!("{code}:{TESTNET_ISSUER}"),
             "--limit-stroops",
             "0",
             "--profile",
@@ -93,8 +90,8 @@ async fn remove_held_trustline(spelling: &str) {
 
     assert_eq!(
         run.code, 0,
-        "{spelling}: {} stderr={}",
+        "{code}: {} stderr={}",
         run.envelope, run.stderr
     );
-    assert_eq!(ledger.sends(), 1, "{spelling}: the removal is sent once");
+    assert_eq!(ledger.sends(), 1, "{code}: the removal is sent once");
 }

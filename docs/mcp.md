@@ -451,8 +451,7 @@ signs and submits the payment. Its result carries `destination`, the complete
 G, M or C address the sent envelope pays, including the full muxed ID. When policy requires operator approval, the
 simulation response carries `approval_nonce` in its `approval` object. The
 operator runs `stellar-agent approve --id <approval_nonce> --profile <name>` as
-the same local user as the server. The commit request then carries that nonce
-and the `approval_attestation` the approval returned.
+the same local user as the server. The commit request then carries that nonce.
 
 For payment approvals, `approval.summary` describes the exact retained envelope,
 including its destination, asset, amount, fee, and sequence. Its additive
@@ -803,16 +802,17 @@ On a protected profile a repeated proof of a completed payment
 answers `policy.approval_required`; only a submission receipt or a proof of
 another operation answers `policy.approval_consumed`.
 
-On a protected profile a commit verifies the presented attestation against the wallet's
-durable approval record, never against the approval inbox. An approval
+On a protected profile a commit verifies the consent of the wallet's durable
+approval record, never of the approval inbox. An approval
 without a record uses `policy.approval_required`, also when the inbox holds a
 consent for it. Removing, locking or editing the inbox entry changes no
-outcome, except that a live rejection entry answers `policy.approval_rejected`.
+outcome, with one exception: a live rejection entry answers
+`policy.approval_rejected` while the approval still waits for consent, or when
+no durable record of it exists.
 A revoked approval returns the wallet error `approval.revoked` with
 `isError` set. A verified approval of another operation, such as a commit
 under another `business_id`, uses `policy.approval_consumed`. The inbox is
-read only to report a live rejection after the proof has failed, or for a nonce
-without its attestation.
+read only to report that rejection.
 If recording fails after authorization consumption, the wallet keeps the
 receipt and reports an unknown outcome. The same `business_id` returns the
 stored outcome. Reusing the approval under another `business_id` returns
@@ -1485,6 +1485,7 @@ Both trustline tools take `business_id` as described under
 
 `stellar_trustline_commit` reads the issuer again and verifies the stored
 clawback opt-in for that trustline. An absent issuer refuses `trustline.gate_refused`.
+A removal (limit 0) needs neither an existing issuer nor an opt-in.
 Both tools read the issuer under the same deadline as the holder. A timeout
 returns `network.endpoint_not_ready`. Other issuer read errors keep their own codes and scrubbed messages.
 Clawback without a current, verified opt-in refuses
@@ -1617,10 +1618,10 @@ All four signing tools require standard testnet. The two read-only tools remain 
 | --- | --- | --- |
 | `stellar_sep43_get_address` | Return the active wallet address. | Read-only. |
 | `stellar_sep43_get_network` | Return the active network name and passphrase. | Read-only. |
-| `stellar_sep43_sign_transaction` | Sign a `TransactionEnvelope` XDR; return `signedTxXdr` and `signerAddress`. | Signs; does not submit. Decides each payment under its payment tool's rule and charges the policy windows when it signs. Requires the audit chain key (refuses `audit.chain_key_unavailable` before signing) and records an `opaque_payload_signed` audit row with the allowed payment legs. An approval requirement returns `approval` first; the attested repeat with `approval_nonce` and `approval_attestation` signs and spends the approval. |
+| `stellar_sep43_sign_transaction` | Sign a `TransactionEnvelope` XDR; return `signedTxXdr` and `signerAddress`. | Signs; does not submit. Decides each payment under its payment tool's rule and charges the policy windows when it signs. Requires the audit chain key (refuses `audit.chain_key_unavailable` before signing) and records an `opaque_payload_signed` audit row with the allowed payment legs. An approval requirement returns `approval` first; the repeat with `approval_nonce` signs and spends the approval after the owner approves. |
 | `stellar_sep43_sign_auth_entry` | Sign the base64 `HashIdPreimage` of a Soroban authorization entry (envelope type 9, or type 10 bound to the signing key's account); return the raw signature as `signedAuthEntry` and `signerAddress`. | Signs; does not submit. Decides each token transfer the signing account authorizes under the `stellar_pay_commit` rule and charges the policy windows when it signs. Requires the audit chain key (refuses `audit.chain_key_unavailable` before signing) and records an `opaque_payload_signed` audit row with the allowed legs. An approval requirement refuses with `policy.approval_required_unsupported`. |
 | `stellar_sep43_sign_message` | Sign an arbitrary UTF-8 message via `SHA-256("Stellar Signed Message:\n" + message)` then ed25519; return `signedMessage` (base64) and `signerAddress`. | Signs; does not submit. Refuses an overlaid or out-of-scope signer. Requires the audit chain key (refuses `audit.chain_key_unavailable` before signing) and records an `opaque_payload_signed` audit row. |
-| `stellar_sep43_sign_and_submit_transaction` | Sign a `TransactionEnvelope` XDR, submit it, and poll until confirmed; return `signedTxXdr`, `txHash`, and `status`. | Signs and submits; policy gate. Decides each payment under its payment tool's rule and charges the policy windows before it signs; the pending row carries the allowed legs. An approval requirement returns `approval` first; the attested repeat with `approval_nonce` and `approval_attestation` submits, and the send spends the approval. |
+| `stellar_sep43_sign_and_submit_transaction` | Sign a `TransactionEnvelope` XDR, submit it, and poll until confirmed; return `signedTxXdr`, `txHash`, and `status`. | Signs and submits; policy gate. Decides each payment under its payment tool's rule and charges the policy windows before it signs; the pending row carries the allowed legs. An approval requirement returns `approval` first; the repeat with `approval_nonce` submits after the owner approves, and the send spends the approval. |
 
 These six tools use the standard `{ ok, data, request_id }` / `{ ok, error:
 { code, message }, request_id }` result envelope like every other tool. The
@@ -1643,16 +1644,19 @@ auth-entry and message tools always refuse it; the transaction tools refuse it
 for a transaction no approval surface shows.
 The transaction and auth-entry tools refuse XDR containing a muxed contract
 address (W) with `sep43.invalid_xdr` before key access or storing a request.
+The transaction tools refuse an envelope that already holds 20 signatures the
+same way.
 SEP-53 and x402 use the same standard envelope for every business error.
 
 #### SEP-43 transaction effects
 
 After the tool's own rule allows, both transaction tools decode what the
-signature authorizes. The order is: protected-profile refusal, address forms,
-own rule, caller `address`, caller `network_passphrase`, effects decision, RPC
-client of a submission, audit pre-flight, admission, signer, signature. A
-wrong caller value charges nothing. An `address` that is not the signer names
-the signer account only when that account is a G-strkey.
+signature authorizes. The order is: protected-profile refusal, address forms
+and the free place for a signature, own rule, caller `address`, caller
+`network_passphrase`, effects decision, RPC client of a submission, audit
+pre-flight, admission, signer, signature. A wrong caller value charges nothing.
+An `address` that is not the signer names the signer account only when that
+account is a G-strkey.
 
 - Each payment, path payment, claimable-balance claimant, account creation,
   trustline, claim and wallet-authorized token transfer is decided by the rule
@@ -1710,13 +1714,12 @@ pending approval.
    seed and admits no usage.
 2. The operator runs `stellar-agent approve --id <approval_nonce> --profile
    <profile>`.
-3. The repeat call passes the same `transaction_xdr` with `approval_nonce` and
-   `approval_attestation`. It runs admission, signs, and spends the approval.
+3. The repeat call passes the same `transaction_xdr` with `approval_nonce`. It
+   runs admission, signs, and spends the approval. Whoever sends the nonce
+   receives the signature, so it belongs to the agent alone.
 
-The shorter lifetime of the two requirements governs the approval. A proof for
-other envelope text, or half a proof, refuses with `policy.approval_required`.
-A nonce without its attestation refuses with `policy.approval_rejected` after a
-live rejection.
+The shorter lifetime of the two requirements governs the approval. A nonce that approves other envelope text
+refuses with `policy.approval_required`.
 A spent approval refuses with `policy.approval_consumed`. The submitting tool's
 send spends the approval. The sign-only tool spends it before it returns the
 signature: an unusable or full protected spent record refuses with
@@ -1742,8 +1745,8 @@ admission, signer, signature.
   preimage.
 - The address forms of the preimage are checked before the policy
   (`sep43.invalid_xdr`). The rest of the preimage is checked after it, for the
-  profile signer's G-key and before any account read: base64 and bounded XDR
-  (`sep43.invalid_xdr`), envelope type 9 or 10 (`sep43.malformed_auth_entry`),
+  profile signer's G-key and before any account read: base64 and bounded,
+  canonical XDR (`sep43.invalid_xdr`), envelope type 9 or 10 (`sep43.malformed_auth_entry`),
   the profile network (`sep43.invalid_network_passphrase`) and a type 10
   binding to that account (`sep43.invalid_address`).
 - A profile signer account that is not a G-strkey refuses with
@@ -1824,13 +1827,13 @@ Both x402 payment tools use the retained mainnet payment flow on protected testn
 On a protected profile, reuse the same `business_id` to resume a pending payment or retrieve its recorded outcome.
 
 These approval steps apply to protected profiles and standard testnet.
-Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
+Supply `approval_nonce` when the policy requires approval, on either network.
 On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
 When the policy requires approval, the tool queues the payment and returns
 `data.approval` with the approval nonce. Nothing is signed.
-The owner approves with `stellar-agent approve`. The repeated call with
-`approval_nonce` and `approval_attestation` pays.
+The owner approves with `stellar-agent approve`. The repeated call with `approval_nonce` pays.
+Whoever sends that nonce receives the payment, so it belongs to the agent alone.
 Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
@@ -1848,15 +1851,15 @@ On a protected profile, a submission receipt or a proof belonging to another ope
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
 
-On a protected profile, Allow without approval arguments pays in one call under policy authority.
+On a protected profile, Allow without `approval_nonce` pays in one call under policy authority.
 A supplied proof must verify, even under Allow.
-On standard testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
+On standard testnet, Allow pays without owner approval and ignores a supplied `approval_nonce` for valid terms.
 Owner approval is required only when the policy requires it.
 
-Before standard testnet dispatch, a complete approval pair answers `policy.approval_required` for invalid network,
+Before standard testnet dispatch, a call with `approval_nonce` answers `policy.approval_required` for invalid network,
 asset, amount, or payee terms, including a W payee on an unsupported protocol.
 A later protocol refusal keeps `x402.muxed_contract_protocol_unsupported`.
-On standard testnet, without approval arguments, an address mismatch under RequireApproval
+On standard testnet, without `approval_nonce`, an address mismatch under RequireApproval
 answers `policy.approval_required_unsupported`. Nothing is queued or signed.
 On a protected profile, an address mismatch refuses with `x402.invalid_payment_required`
 before the policy decision.
@@ -1976,14 +1979,14 @@ an oracle.
 #### Mainnet x402 calls
 
 On an admitted protected server, an x402 payment under Allow takes one call
-without approval arguments, and that call signs and pays. Under
+without `approval_nonce`, and that call signs and pays. Under
 RequireApproval it takes two calls: call 1 stores the pending approval, and
 call 2 presents it and pays. On a protected profile, call 2 reuses call 1's `business_id`
 for both tools, and a call 2 under another `business_id` refuses with
 `policy.approval_consumed`. The call that pays is the signing
 call. For the authenticated tool it also runs the SEP-10 exchange. Each
 authorization the signing call mints lasts at most 120 seconds. Both tools
-take the optional `approval_nonce` and `approval_attestation` arguments.
+take the optional `approval_nonce` argument.
 
 Each call opens the payment's operation record under its `business_id` once
 the requirements and the payer are known, so a retained payment answers with
@@ -2000,11 +2003,8 @@ If that write fails, the wallet withholds the signature, reports `release_record
 The record reads `sent_outcome_unknown` if the fallback write succeeds, `payload_released` if the release committed despite the error, or `sending` if neither write committed.
 Once both endpoints report a ledger past the signature expiration ledger, recovery can move an exposed `sending` record through `sent_outcome_unknown` to `expired` in one commit.
 
-`approval_nonce` is optional in the schema. Omit it with `approval_attestation`
-for the queueing call. Under RequireApproval, supply both for call 2, which
-requires the attestation of its approval alongside its approval nonce. Supplying
-only one approval argument returns `policy.approval_required`, or
-`policy.approval_rejected` for a live rejection without the attestation.
+`approval_nonce` is optional in the schema. Omit it for the queueing call.
+Under RequireApproval, supply it for call 2.
 
 Call 1 runs these checks. Under Allow it pays, and under RequireApproval it
 stores the pending approval:
@@ -2019,7 +2019,7 @@ stores the pending approval:
    answers its own `x402.*` code.
 3. `chain_id` must match the profile, or the call returns a JSON-RPC
    invalid-params error.
-4. The approval pair is checked. A call without either argument is call 1.
+4. A call without `approval_nonce` is call 1.
 5. The authenticated tool validates `home_domain` as a lowercase LDH name and
    refuses another with `identity.home_domain_invalid`. A malformed domain is
    never approved.
@@ -2054,18 +2054,18 @@ and a `Home domain:` line that reads `none` for the plain tool.
 The authenticated approval subject binds the payment intent digest and home
 domain. Changing the home domain requires a matching approval.
 
-The signing call runs these steps. Under Allow it is call 1 without approval
-arguments. Under RequireApproval it is call 2, which repeats the request with
-both approval arguments:
+The signing call runs these steps. Under Allow it is call 1 without
+`approval_nonce`. Under RequireApproval it is call 2, which repeats the request
+with it:
 
-1. The entry checks, the requirements, `chain_id`, the approval pair, and the
-   home domain run as in call 1.
+1. The entry checks, the requirements, `chain_id` and the home domain run as
+   in call 1.
 2. Startup freshness compares the current policy and enablement with the
    startup binding. A changed binding returns `network.protected_write_refused`
    with `enablement or policy changed, restart the server`.
 3. Enrollment and address and local policy evaluation run as in call 1.
-4. With approval arguments, the attestation and its bound subject are
-   verified, under Allow as under RequireApproval. A call without them skips
+4. With `approval_nonce`, the recorded attestation and its bound subject are
+   verified, under Allow as under RequireApproval. A call without it skips
    this step under Allow. A missing, invalid, or mismatched approval returns
    `policy.approval_required`. A live rejection returns
    `policy.approval_rejected`.

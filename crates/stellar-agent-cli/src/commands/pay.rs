@@ -5053,11 +5053,12 @@ pub(crate) mod tests {
     ///
     /// A fee below the network minimum refuses before the keyring too, also in
     /// an opaque envelope. The refusals of a protected profile, of a W in the
-    /// envelope and of a signed contract call precede it; the refusal of an
-    /// invalid footprint follows it.
+    /// envelope, of a full signature list and of a signed contract call precede
+    /// it; the refusal of an invalid footprint follows it.
     ///
     /// A verified transfer passes the stages: `--sign-only` signs it once, and
-    /// `--submit-only` sends the given text without a signer.
+    /// `--submit-only` sends the given text without a signer, also with a full
+    /// signature list.
     #[tokio::test]
     #[serial_test::serial]
     async fn contract_recipients_refuse_on_every_cli_stage() {
@@ -5065,7 +5066,8 @@ pub(crate) mod tests {
             ClassicRpc, last_rendered, methods, sent_envelopes, signers_resolved_by,
         };
         use stellar_agent_core::approval::IntentAsset;
-        use stellar_xdr::{LedgerKey, LedgerKeyAccount};
+        use stellar_agent_core::protocol_consts::MAX_TRANSACTION_SIGNATURES;
+        use stellar_xdr::{LedgerKey, LedgerKeyAccount, ReadXdr as _};
         const MEMO: &str = "validation.contract_payment_memo_unsupported";
         const INVALID: &str = "validation.contract_payment_invalid";
         const MUXED: &str = "validation.contract_payment_unavailable";
@@ -5117,7 +5119,7 @@ pub(crate) mod tests {
         };
         /// A case name, its change to the request, and the expected code.
         type Case<'a> = (&'a str, &'a dyn Fn(&mut PayArgs), &'a str);
-        let cases: [Case<'_>; 14] = [
+        let cases: [Case<'_>; 15] = [
             ("W", &|a| a.destination = muxed.clone(), MUXED),
             (
                 "W with a memo",
@@ -5175,6 +5177,18 @@ pub(crate) mod tests {
                 &|a| {
                     a.sign_only =
                         Some(stellar_agent_test_support::xdr_fixtures::muxed_contract_envelope());
+                },
+                "protocol.xdr_codec_failed",
+            ),
+            (
+                "low fee and a full signature list",
+                &|a| {
+                    a.sign_only = Some(low_fee_transfer(|transfer| {
+                        transfer.signatures =
+                            vec![Default::default(); MAX_TRANSACTION_SIGNATURES as usize]
+                                .try_into()
+                                .unwrap();
+                    }));
                 },
                 "protocol.xdr_codec_failed",
             ),
@@ -5331,10 +5345,22 @@ pub(crate) mod tests {
         let (code, again, signers) = stage(&|a| a.sign_only = Some(signed.clone())).await;
         assert_eq!((code, signers), (1, 0), "{again}");
         assert_eq!(again["error"]["code"], INVALID, "a second signature");
+        // An envelope that is only sent needs no free place for a signature.
+        let TransactionEnvelope::Tx(mut full) =
+            TransactionEnvelope::from_xdr_base64(&signed, Limits::none()).unwrap()
+        else {
+            panic!("the payment is a V1 envelope");
+        };
+        full.signatures = vec![full.signatures[0].clone(); MAX_TRANSACTION_SIGNATURES as usize]
+            .try_into()
+            .unwrap();
+        let full = TransactionEnvelope::Tx(full)
+            .to_xdr_base64(Limits::none())
+            .unwrap();
         // The transport receives the text of the caller, not a new encoding.
-        let (code, sent, signers) = stage(&|a| a.submit_only = Some(signed.clone())).await;
+        let (code, sent, signers) = stage(&|a| a.submit_only = Some(full.clone())).await;
         assert_eq!((code, signers), (0, 0), "{sent}");
-        assert_eq!(sent_envelopes(&server).await, [signed]);
+        assert_eq!(sent_envelopes(&server).await, [full]);
     }
 
     /// A standard testnet payment to a C address simulates once, signs once and

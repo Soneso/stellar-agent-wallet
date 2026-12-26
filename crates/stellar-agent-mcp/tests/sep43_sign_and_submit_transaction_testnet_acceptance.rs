@@ -243,7 +243,6 @@ async fn sign_and_submit_self_payment_succeeds() {
         network_passphrase: None,
         address: None,
         approval_nonce: None,
-        approval_attestation: None,
     };
 
     let result = server
@@ -336,7 +335,6 @@ async fn sign_and_submit_invalid_xdr_returns_sep43_error() {
         network_passphrase: None,
         address: None,
         approval_nonce: None,
-        approval_attestation: None,
     };
 
     let result = server
@@ -392,7 +390,6 @@ async fn sign_and_submit_passphrase_mismatch_returns_sep43_error() {
         network_passphrase: Some("Public Global Stellar Network ; September 2015".to_owned()),
         address: None,
         approval_nonce: None,
-        approval_attestation: None,
     };
 
     let result = server

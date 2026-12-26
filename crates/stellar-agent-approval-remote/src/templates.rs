@@ -195,7 +195,7 @@ pub(crate) fn render_detail_page(
     view: &PendingApprovalView,
     context: &stellar_agent_core::approval::ApprovalContext,
     csrf_hex: &str,
-    attestation_blob: Option<&str>,
+    consent: &stellar_agent_approval_ui::ConsentState,
     view_digest_hex: Option<&str>,
     identity: &PageIdentity,
 ) -> String {
@@ -203,7 +203,7 @@ pub(crate) fn render_detail_page(
         view,
         context,
         csrf_hex,
-        attestation_blob,
+        consent,
         view_digest_hex,
         identity,
         stellar_agent_approval_ui::DetailSurface::Remote,
@@ -224,10 +224,12 @@ mod tests {
     const USDC_ISSUER_G: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 
     use super::*;
-    use stellar_agent_approval_ui::{INCONSISTENT_NOTICE, kind_is_approvable, kind_pill};
+    use stellar_agent_approval_ui::{
+        ConsentState, INCONSISTENT_NOTICE, kind_is_approvable, kind_pill,
+    };
     use stellar_agent_core::approval::{
-        ApprovalKind, ApprovalSummaryView, DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore,
-        fixtures, process_uid_for_attestation,
+        APPROVED_MESSAGE, ApprovalKind, ApprovalSummaryView, DEFAULT_TTL_MS, PendingApproval,
+        PendingApprovalStore, fixtures, process_uid_for_attestation,
     };
     use tempfile::TempDir;
 
@@ -340,7 +342,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -424,7 +426,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -451,7 +453,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -462,7 +464,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn detail_page_attested_shows_blob() {
+    fn detail_page_attested_names_the_next_step() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -473,11 +475,11 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            Some("BLOB123"),
+            &ConsentState::Settled,
             None,
             &neutral(),
         );
-        assert!(html.contains("BLOB123"));
+        assert!(html.contains(APPROVED_MESSAGE), "{html}");
         assert!(!html.contains("id=\"approve-btn\""));
         assert!(html.contains(
             r#"<div class="notice">Already resolved &mdash; consent for this request is recorded.</div>"#
@@ -674,7 +676,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -695,7 +697,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -765,7 +767,7 @@ mod tests {
                     &view,
                     &test_context(),
                     &"c".repeat(64),
-                    None,
+                    &ConsentState::NotSettled,
                     None,
                     identity,
                 ),
@@ -890,7 +892,7 @@ mod tests {
                     &view,
                     &test_context(),
                     &csrf,
-                    None,
+                    &ConsentState::NotSettled,
                     None,
                     identity,
                 ))
@@ -994,7 +996,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1020,7 +1022,7 @@ mod tests {
             &payment_view(&dir, false, NOW_MS),
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1045,7 +1047,7 @@ mod tests {
             &payment_view(&dir, false, NOW_MS),
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1061,7 +1063,7 @@ mod tests {
             &payment_view(&dir, false, u64::MAX),
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1079,7 +1081,7 @@ mod tests {
             &payment_view(&dir, true, NOW_MS),
             &test_context(),
             &"c".repeat(64),
-            Some("BLOB123"),
+            &ConsentState::Settled,
             None,
             &neutral(),
         );
@@ -1097,7 +1099,7 @@ mod tests {
             &rejected_view(&dir),
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1126,7 +1128,7 @@ mod tests {
                 &view,
                 &test_context(),
                 &"c".repeat(64),
-                None,
+                &ConsentState::NotSettled,
                 None,
                 &neutral(),
             );
@@ -1154,7 +1156,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1181,7 +1183,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1272,7 +1274,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1309,7 +1311,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1335,7 +1337,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1371,7 +1373,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1407,7 +1409,14 @@ mod tests {
         context.chain_id = "stellar:mainnet".to_owned();
         context.endpoint_host = "https://context-rpc.example".to_owned();
         context.signer_account = Some("GSIGNER".to_owned());
-        let html = render_detail_page(view, &context, &"c".repeat(64), None, None, &neutral());
+        let html = render_detail_page(
+            view,
+            &context,
+            &"c".repeat(64),
+            &ConsentState::NotSettled,
+            None,
+            &neutral(),
+        );
         for row in [
             "<dt>Profile</dt><dd>treasury &lt;&amp;&quot;</dd>",
             "<dt>Network</dt><dd>stellar:mainnet</dd>",
@@ -1421,7 +1430,14 @@ mod tests {
             );
         }
         context.signer_account = None;
-        let html = render_detail_page(view, &context, "csrf", None, None, &neutral());
+        let html = render_detail_page(
+            view,
+            &context,
+            "csrf",
+            &ConsentState::NotSettled,
+            None,
+            &neutral(),
+        );
         assert!(html.contains("<dt>Signer</dt><dd>(not enrolled)</dd>"));
     }
 
@@ -1434,7 +1450,14 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let dir = TempDir::new().unwrap();
         let view = claim_view(&dir);
-        let html = render_detail_page(&view, &test_context(), "csrf", None, None, &neutral());
+        let html = render_detail_page(
+            &view,
+            &test_context(),
+            "csrf",
+            &ConsentState::NotSettled,
+            None,
+            &neutral(),
+        );
         assert!(
             html.contains(&format!("<dt>Source</dt><dd>{SOURCE_G}</dd>")),
             "{html}"
@@ -1442,7 +1465,14 @@ mod tests {
         assert!(!html.contains("stored summary"), "{html}");
         let dir = TempDir::new().unwrap();
         let view = payment_view(&dir, false, NOW_MS);
-        let html = render_detail_page(&view, &test_context(), "csrf", None, None, &neutral());
+        let html = render_detail_page(
+            &view,
+            &test_context(),
+            "csrf",
+            &ConsentState::NotSettled,
+            None,
+            &neutral(),
+        );
         assert!(
             html.contains(&format!("<dt>Source</dt><dd>{SOURCE_G}</dd>")),
             "{html}"
@@ -1486,7 +1516,14 @@ mod tests {
             entry.created_at_unix_ms,
         )
         .unwrap();
-        let html = render_detail_page(&view, &test_context(), "csrf", None, None, &neutral());
+        let html = render_detail_page(
+            &view,
+            &test_context(),
+            "csrf",
+            &ConsentState::NotSettled,
+            None,
+            &neutral(),
+        );
         for fact in [
             "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ",
             "<dt>Simulated fee (stroops)</dt><dd>500100</dd>",
@@ -1547,7 +1584,7 @@ mod tests {
                 &view,
                 &test_context(),
                 &"c".repeat(64),
-                None,
+                &ConsentState::NotSettled,
                 None,
                 &neutral(),
             );
@@ -1571,7 +1608,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1582,7 +1619,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1631,7 +1668,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1683,7 +1720,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1715,7 +1752,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );
@@ -1803,7 +1840,7 @@ mod tests {
                 &view,
                 &test_context(),
                 &"c".repeat(64),
-                None,
+                &ConsentState::NotSettled,
                 None,
                 &neutral(),
             );
@@ -1827,7 +1864,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         )
@@ -1933,7 +1970,7 @@ mod tests {
             &view,
             &test_context(),
             &"c".repeat(64),
-            None,
+            &ConsentState::NotSettled,
             None,
             &neutral(),
         );

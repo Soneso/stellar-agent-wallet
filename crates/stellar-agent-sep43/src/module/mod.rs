@@ -22,6 +22,7 @@ use stellar_agent_network::signing::Signer;
 
 use crate::address::validate_strkey;
 use crate::error::Sep43Error;
+use crate::signing::wallet_error_to_sep43;
 
 /// Refuses a profile whose protections are mainnet-equivalent, before the
 /// signer is asked for its key.
@@ -55,12 +56,7 @@ pub(super) async fn resolve_and_check_signer(
     if let Some(addr) = address {
         validate_strkey(addr)?;
     }
-    let signer_pubkey = signer
-        .public_key()
-        .await
-        .map_err(|e| Sep43Error::SignerUnavailable {
-            detail: format!("public_key fetch failed: {e}"),
-        })?;
+    let signer_pubkey = signer.public_key().await.map_err(wallet_error_to_sep43)?;
     let signer_address = signer_pubkey.to_string().to_string();
     if let Some(addr) = address
         && addr != signer_address
@@ -289,8 +285,10 @@ mod tests {
 
     use std::sync::Arc;
 
+    use stellar_agent_core::error::AuthError;
     use stellar_agent_core::profile::schema::Profile;
     use stellar_agent_network::signing::SoftwareSigningKey;
+    use stellar_agent_network::signing::test_doubles::CountingSigner;
 
     use super::*;
 
@@ -404,80 +402,22 @@ mod tests {
         );
     }
 
-    /// A signer whose every call fails, standing in for a key that cannot be
-    /// read.
-    struct KeylessSigner;
-
-    fn key_unavailable() -> stellar_agent_core::error::WalletError {
-        stellar_agent_core::error::WalletError::WalletState(
-            stellar_agent_core::error::WalletStateError::HardwareNotFound,
-        )
-    }
-
-    #[async_trait]
-    impl Signer for KeylessSigner {
-        async fn sign_tx_payload(
-            &self,
-            _: &stellar_agent_network::signing::TxSigningPayload,
-        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
-            Err(key_unavailable())
-        }
-
-        async fn sign_auth_digest(
-            &self,
-            _: &stellar_agent_network::signing::SmartAccountAuthDigest,
-        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
-            Err(key_unavailable())
-        }
-
-        async fn sign_soroban_address_auth_payload(
-            &self,
-            _: &stellar_agent_network::signing::SorobanAuthPayload,
-        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
-            Err(key_unavailable())
-        }
-
-        async fn sign_message(
-            &self,
-            _: &stellar_agent_network::signing::MessagePayload,
-        ) -> Result<[u8; 64], stellar_agent_core::error::WalletError> {
-            Err(key_unavailable())
-        }
-
-        async fn sign_webauthn_assertion(
-            &self,
-            _: &stellar_agent_network::signing::SmartAccountAuthDigest,
-            _: &[u8],
-        ) -> Result<
-            stellar_agent_network::signing::WebAuthnAssertion,
-            stellar_agent_core::error::WalletError,
-        > {
-            Err(key_unavailable())
-        }
-
-        async fn public_key(
-            &self,
-        ) -> Result<stellar_strkey::ed25519::PublicKey, stellar_agent_core::error::WalletError>
-        {
-            Err(key_unavailable())
-        }
-    }
-
     /// A signer that cannot return its key is refused as `SignerUnavailable`
     /// by the address and key check every signing method runs.
     #[tokio::test]
     async fn resolve_and_check_signer_refuses_an_unreadable_key_as_signer_unavailable() {
-        let err = resolve_and_check_signer(&KeylessSigner, None)
+        let err = resolve_and_check_signer(&CountingSigner::locked([7; 32]), None)
             .await
             .unwrap_err();
         assert!(
             matches!(
                 &err,
                 Sep43Error::SignerUnavailable { detail }
-                    if detail.starts_with("public_key fetch failed: ")
+                    if detail.contains(&AuthError::KeyringLocked.to_string())
             ),
             "got: {err:?}"
         );
+        assert_eq!(err.sep43_code(), -1);
     }
 
     #[tokio::test]

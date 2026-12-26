@@ -210,7 +210,6 @@ async fn create_account_commit_with_payment_xdr_returns_simulation_divergence() 
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -256,7 +255,6 @@ async fn create_account_commit_policy_engine_sees_xdr_destination_not_caller_des
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -316,7 +314,6 @@ async fn create_account_commit_policy_engine_sees_xdr_balance_not_caller_balance
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 

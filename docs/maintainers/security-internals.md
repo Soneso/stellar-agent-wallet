@@ -357,7 +357,7 @@ The attestation tag is keyed by the live `attestation_key_id` entry. Rotating th
 Four approval kinds bind extra fields by hashing them into the 32-byte slot that `compute_attestation` treats as `envelope_sha256`. Each uses a versioned domain-separation tag. A layout change bumps the tag, and digests under the previous tag do not verify.
 
 - `ToolsetFirstInvokeGate`: `compute_toolset_gate_digest` hashes `TOOLSET_GATE_DOMAIN_TAG` (`stellar-agent-toolset-grant:v2`) first. Length-prefixed `toolset_name`, `install_id`, `package_version`, `package_shasum`, `capability`, `destination`, and `asset` follow, then `amount_min_stroops` and `amount_max_stroops` as fixed-width big-endian `i64`. The destination is the stored text: a G, M, or C address for `sign-payment`, or a C-strkey for `sign-rule-create`. `verify_toolset_gate_attestation` recomputes this digest and feeds it through `verify_attestation`.
-- `TrustlineClawbackOptIn`: `compute_trustline_clawback_opt_in_digest` hashes `TRUSTLINE_CLAWBACK_OPT_IN_DOMAIN_TAG` (`stellar-agent-trustline-clawback-opt-in:v1`) followed by length-prefixed `network`, `code`, `issuer`.
+- `TrustlineClawbackOptIn`: `compute_trustline_clawback_opt_in_digest` hashes `TRUSTLINE_CLAWBACK_OPT_IN_DOMAIN_TAG` (`stellar-agent-trustline-clawback-opt-in:v1`) followed by length-prefixed `network`, `code`, `issuer`. The code is compared exactly, because asset codes are case-sensitive.
 
 - `RuleProposalSimulated`: `rule_proposal_digest` hashes `PROPOSAL_DIGEST_TAG` (`stellar-agent-rule-proposal:v2\0`) followed by account, network passphrase, chain id, summary line, snapshot version, context variant and payload, name, optional expiry, signers, policies, authorization rule ids, then override flags.
   Strings and byte values carry big-endian `u64` lengths; lists carry big-endian `u64` counts and preserve item order.
@@ -997,7 +997,8 @@ explicit mode selects sign, submit or auth entry. It runs:
    `security_profile()`. Mainnet
    refuses with `network.mainnet_write_forbidden`, protected testnet with
    `profile.protected_writes_unavailable`.
-2. Address forms, then `dispatch_gate` with the tool's own rule.
+2. Address forms and, for a transaction, the free place for a signature, then
+   `dispatch_gate` with the tool's own rule.
 3. `sep43_check_caller`: any `address` when the signer account is not a
    G-strkey, then a wrong `address`, then a wrong `network_passphrase`. The
    answer names the signer account only when it is a G-strkey.
@@ -1886,7 +1887,7 @@ Retained protection, passkey/publication evidence, v5/v6 layout or an intent sub
 On standard profiles it also reads the stored profile file and refuses with `approval.presence_required` once that file selects protection.
 Read errors and unavailable origin inspection refuse before key acquisition, consent rows or stored-blob responses.
 Unattested standard clawback retains its existing compatibility path.
-Protected decisions delegate persistence and completion to the shared consent owners before returning an attestation.
+Protected decisions delegate persistence and completion to the shared consent owners before they answer.
 Authenticated local revoke discards its challenge; failed browser authentication leaves challenges intact.
 Local rejection and eligible inbox revocation keep their existing operator authority.
 GC cannot collect protected or retained-protected value tombstones using only the ordinary spent floor.
@@ -1907,7 +1908,7 @@ The submit layer's check covers the bytes it sends, but the values in those byte
 - `--sign-only` checks only when it decodes the envelope and reads the accounts its gate needs. It makes no request for an envelope it cannot decode. A `pay` or `claim` envelope with a contract call that is not the verified payment is refused before any request, with `validation.contract_payment_invalid`, or with `validation.contract_payment_memo_unsupported` for a transfer with a memo.
 - A `pool init` resume makes no request when the profile already holds the pool or the checkpoint records its completion. Every other resume checks before its first read, whether or not it sends.
 
-Checks that need no request keep their place ahead of the endpoint check: argument, keyring, and profile validation, envelope decoding, the structural mainnet refusal, and the relayer refusal. The `pool init` audit pre-flight and the forced approval of a toolset-gated MCP pay commit without approval fields need no request either and come first. The payment asset and amount are validated before any request on the full CLI `pay` pipeline, on `stellar_pay`, and on every `stellar_pay_commit` route. On the full CLI `pay` pipeline, `--fee` is checked after the reconcile.
+Checks that need no request keep their place ahead of the endpoint check: argument, keyring, and profile validation, envelope decoding, the structural mainnet refusal, and the relayer refusal. The `pool init` audit pre-flight and the forced approval of a toolset-gated MCP pay commit without `approval_nonce` need no request either and come first. The payment asset and amount are validated before any request on the full CLI `pay` pipeline, on `stellar_pay`, and on every `stellar_pay_commit` route. On the full CLI `pay` pipeline, `--fee` is checked after the reconcile.
 
 Every refusal that follows a read comes after the endpoint check. Those are account and claim-entry errors, policy denial, approval refusal, rebuild divergence, the audit pre-flight, a malformed nonce, and the chain, fee, asset, and amount checks. The reservation reconcile and its settlement come after it too. A CLI `claim` or `trustline` refused at the early check carries no preview.
 
@@ -2401,6 +2402,9 @@ keyring access, policy evaluation and audit preparation. These paths identify
 the unsupported W address form. The MCP SEP-43 transaction and auth-entry tools
 answer `sep43.invalid_xdr`. Network-layer envelope signing and submission answer
 `protocol.xdr_codec_failed`.
+The MCP SEP-43 transaction tools and the staged `--sign-only` of pay and claim
+refuse an envelope with 20 signatures at the same place and with the same codes.
+`--submit-only` accepts it, because it adds no signature.
 x402 payee signing admits W only under an admission from an endpoint identity
 at protocol 30 or later; plain SEP-43 signing, envelope signing and submission
 keep refusing W.
@@ -3411,11 +3415,11 @@ Nonce, kind, subject, signed times, policy digest and receipt digest each
 have a distinct refusal. Receipt mismatches use `approval_receipt_mismatch`
 under `network.protected_authorization_refused`.
 
-The MCP protected commit gate admits a supplied proof from the durable record
+The MCP protected commit gate admits a supplied nonce from the durable record
 alone. A submission receipt holding the nonce refuses first, and an
 unreadable receipt store refuses before any record read. The gate then runs
-`verify_durable_approval` over the record's facts, the admitted operation ID
-and the presented attestation bytes. Its decision time is the protected authorization clock of
+`verify_durable_approval` over the record's facts, its recorded attestation and
+the admitted operation ID. Its decision time is the protected authorization clock of
 the resolver and the mint, raised to the consent evidence floor for a kind
 that enforces delivery. Expiry is decided at that time, so clock rollback can
 revive an observed expiry because no durable watermark is stored. The verified record
@@ -3628,12 +3632,12 @@ one nonce per operation. A queued consent row's outbox reference stays in the
 payload. A payload without one names its row `written` or `recovered`.
 
 The CLI grants approval authority only from the committed record. Before the
-inbox is released, the ceremony keeps the attestation the entry presented.
+inbox is released, the ceremony keeps the attestation of its entry.
 After the consent commit, a submission receipt that names the nonce refuses
 with `approval.consumed` before the verifier reads the record, unless its
 attempt is a checked non-inclusion of the admitted canonical operation. A
 receipt store that cannot be read refuses with `submission.record_unavailable`.
-The durable verifier receives the admitted operation ID and checks the presented attestation against the
+The durable verifier receives the admitted operation ID and checks that attestation against the
 record, the requested kind and its envelope or intent subject, the current
 policy and the time. For a kind that enforces delivery, the time is raised to the consent evidence floor. A canonical
 intent verifies under the fresh decision. A record of another operation
@@ -4214,13 +4218,13 @@ Smart-account audit constructors require their strkey and hash fields to be pre-
 ## x402 owner approval
 
 These approval steps apply to protected profiles and standard testnet.
-Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
+Supply `approval_nonce` when the policy requires approval, on either network.
 On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
 When the policy requires approval, the tool queues the payment and returns
 `data.approval` with the approval nonce. Nothing is signed.
-The owner approves with `stellar-agent approve`. The repeated call with
-`approval_nonce` and `approval_attestation` pays.
+The owner approves with `stellar-agent approve`. The repeated call with `approval_nonce` pays.
+Whoever sends that nonce receives the payment, so it belongs to the agent alone.
 Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
@@ -4238,15 +4242,15 @@ On a protected profile, if verification runs, a repeated proof of a completed pa
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
 
-On a protected profile, Allow without approval arguments pays in one call under policy authority.
+On a protected profile, Allow without `approval_nonce` pays in one call under policy authority.
 A supplied proof must verify, even under Allow.
-On standard testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
+On standard testnet, Allow pays without owner approval and ignores a supplied `approval_nonce` for valid terms.
 Owner approval is required only when the policy requires it.
 
-Before standard testnet dispatch, a complete approval pair answers `policy.approval_required` for invalid network,
+Before standard testnet dispatch, a call with `approval_nonce` answers `policy.approval_required` for invalid network,
 asset, amount, or payee terms, including a W payee on an unsupported protocol.
 A later protocol refusal keeps `x402.muxed_contract_protocol_unsupported`.
-On standard testnet, without approval arguments, an address mismatch under RequireApproval
+On standard testnet, without `approval_nonce`, an address mismatch under RequireApproval
 answers `policy.approval_required_unsupported`. Nothing is queued or signed.
 On a protected profile, an address mismatch refuses with `x402.invalid_payment_required`
 before the policy decision.

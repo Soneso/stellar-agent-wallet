@@ -90,9 +90,9 @@ async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_pol
     for forged in FORGED {
         let context = format!("{forged:?}");
         let (mut commit, entry) = queued(&run).await;
-        run.f.attest(&entry);
+        run.f.attest_unrecorded(&entry);
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = forge(&run.f, &entry.approval_nonce, forged).into();
+        forge(&run.f, &entry.approval_nonce, forged);
         let before = effects(&run);
         let result = run.commit_route(commit, true).await;
         assert_uniform(&context, &result);
@@ -103,7 +103,7 @@ async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_pol
 
     let (mut commit, entry) = queued(&run).await;
     commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     let sent = run.commit_route(commit.clone(), true).await;
     assert_eq!(sent["ok"], true, "{sent}");
     assert_eq!(run.control.sent().len(), 1);
@@ -114,7 +114,7 @@ async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_pol
 
     let (mut stale, entry) = queued(&run).await;
     stale["approval_nonce"] = entry.approval_nonce.clone().into();
-    stale["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     super::super::common::tests::mainnet::Fixture::write_policy(
         &run.f.raw.replace("sequence = 7", "sequence = 8"),
     );
@@ -179,7 +179,7 @@ async fn a_toolset_first_record_binds_the_stored_intent() {
     run.grant(args["destination"].as_str().unwrap());
     let mut commit = run.commit_args(args, &prepared);
     commit["approval_nonce"] = entries[0].approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entries[0]).into();
+    run.f.attest(&entries[0]);
     let sent = run.commit_route(commit, true).await;
     assert_eq!(sent["ok"], true, "{sent}");
     let sent = run.control.sent();
@@ -234,7 +234,7 @@ async fn a_toolset_approval_keeps_its_state_and_windows_across_restart() {
     assert_eq!(durable(&run, &nonce), waiting, "the waiting record");
 
     commit["approval_nonce"] = nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     let consented = durable(&run, &nonce);
     assert_eq!(consented.state, ApprovalState::Pending);
     assert_eq!(windows(&consented).0, waiting.waiting_expires_at_ms);
@@ -310,7 +310,7 @@ async fn a_revoked_approval_refuses_the_toolset_commit() {
     run.grant(run.f.envelope.destination());
     let (mut commit, entry) = queued(&run).await;
     commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     let record = durable(&run, &entry.approval_nonce);
     {
         let server = &run.f.server;
@@ -463,7 +463,7 @@ async fn a_consent_at_the_signed_origin_commits_the_toolset_payment() {
     run.restart();
     run.grant(run.f.envelope.destination());
     let (mut commit, entry) = queued(&run).await;
-    let blob = signed_origin_consent(&run.f, &entry);
+    signed_origin_consent(&run.f, &entry);
     let consents: Vec<_> = rows(&run, "approval_attested")
         .into_iter()
         .filter(|row| row["origin"] == "serve-remote")
@@ -475,7 +475,6 @@ async fn a_consent_at_the_signed_origin_commits_the_toolset_payment() {
             .starts_with(consents[0]["nonce_prefix"].as_str().unwrap())
     );
     commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = blob.into();
     let sent = run.commit_route(commit, true).await;
     assert_eq!(sent["ok"], true, "{sent}");
     assert_eq!(run.control.sent().len(), 1);
@@ -546,7 +545,7 @@ async fn the_toolset_commit_reports_its_operation_and_next_step() {
     assert_eq!(operation["approval"]["state"], "pending", "{waiting}");
 
     commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     let sent = run.commit_route(commit, true).await;
     assert_eq!(sent["error"]["code"], "submission.tx_timeout", "{sent}");
     let tx_hash = sent["error"]["details"]["tx_hash"].clone();

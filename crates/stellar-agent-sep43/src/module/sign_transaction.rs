@@ -52,9 +52,10 @@ use crate::signing::{refuse_mainnet, sign_classic_transaction};
 /// - [`Sep43Error::InvalidAddress`]: provided `address` is not a valid strkey
 ///   or does not match the signing key.
 /// - [`Sep43Error::InvalidXdr`]: `transaction_xdr` is not a valid base64
-///   `TransactionEnvelope`, or is a legacy `TxV0` envelope.
-/// - [`Sep43Error::UserRejected`]: the signer returned a user-rejection error.
-/// - [`Sep43Error::SignerUnavailable`]: the signer is in an unusable state.
+///   `TransactionEnvelope`, is a legacy `TxV0` envelope, or has no free place
+///   for a signature.
+/// - [`Sep43Error::UserRejected`]: the user declined on the hardware device.
+/// - [`Sep43Error::SignerUnavailable`]: the signer cannot use its key.
 ///
 /// # Panics
 ///

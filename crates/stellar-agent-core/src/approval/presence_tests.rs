@@ -779,8 +779,7 @@ fn protected_opt_in_verifies_consent_and_refuses_wrong_scope() {
         let fixture = ProtectedConsentFixture::on_chain("actual-opt-in", chain);
         let policy = fixture.current_policy();
         let entry = opt_in(chain.caip2_str());
-        let (store, blob) = fixture.consent(&entry);
-        assert!(blob.is_none());
+        let (store, _) = fixture.consent(&entry);
         assert!(!store.verify_attested_trustline_clawback_opt_in(
             &ATTESTATION_KEY,
             &fixture.binding(),
@@ -956,7 +955,7 @@ fn protected_testnet_refuses_genuine_standard_attestations() {
             fixture.payment(DEFAULT_TTL_MS),
             opt_in(fixture.binding().chain_id),
         ] {
-            let (store, surfaced) = fixture.standard_consent(&entry, &approver, surface);
+            let (store, recorded) = fixture.standard_consent(&entry, &approver, surface);
             assert_eq!(
                 store
                     .get(&entry.approval_nonce)
@@ -964,7 +963,7 @@ fn protected_testnet_refuses_genuine_standard_attestations() {
                     .attestation_version,
                 PENDING_ATTESTATION_VERSION
             );
-            if let Some(blob) = surfaced {
+            if matches!(entry.kind, ApprovalKind::PaymentSimulated { .. }) {
                 assert_eq!(
                     crate::approval::inspection::inspect_stored_approval(
                         crate::approval::inspection::InspectionEntry::Pending(
@@ -979,7 +978,11 @@ fn protected_testnet_refuses_genuine_standard_attestations() {
                     .reason,
                     crate::approval::inspection::InspectionReason::AttestationInvalid,
                 );
-                let blob = URL_SAFE_NO_PAD.decode(blob).unwrap().try_into().unwrap();
+                let blob = URL_SAFE_NO_PAD
+                    .decode(recorded.unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
                 let expected = ApprovalExpectation {
                     kind: ApprovedKind::Payment,
                     subject: presence_consent_subject(&entry, &fixture.binding()).unwrap(),
@@ -2641,7 +2644,7 @@ fn a_direct_mainnet_consent_needs_a_current_anchor() {
                 },
                 |_, _| panic!("no grant"),
             )
-            .map(|blob| assert!(blob.is_some()))
+            .map(|blob| assert!(blob.is_none()))
         };
         assert!(result.is_ok(), "confirmation={confirmation}: {result:?}");
         assert_eq!(consent_rows(&fixture.audit_path()).len(), 1);
@@ -2728,7 +2731,7 @@ fn unkeyed_outbox_refuses_strict_consent_and_allows_wrappers() {
                 },
                 |_, _| panic!("no grant"),
             )
-            .map(|blob| assert!(blob.is_some()))
+            .map(|blob| assert!(blob.is_none()))
         };
         assert_eq!(result.map_err(|error| error.code()), Ok(()));
         let bytes = std::fs::read(outbox.path()).unwrap();
@@ -2975,7 +2978,7 @@ fn a_standard_consent_succeeds_with_an_unkeyed_outbox() {
         |_, _| panic!("no grant"),
     )
     .unwrap();
-    assert!(blob.is_some());
+    assert!(blob.is_none());
     assert_eq!(reference, None);
 }
 
@@ -3017,10 +3020,7 @@ fn the_attester_returns_the_queued_reference_on_mainnet() {
             )
             .unwrap();
             assert_eq!(reference.is_some(), !direct, "{}", entry.kind.kind_name());
-            assert_eq!(
-                blob.is_some(),
-                !matches!(entry.kind, ApprovalKind::TrustlineClawbackOptIn { .. })
-            );
+            assert_eq!(blob, None);
             if let Some(reference) = reference {
                 let bytes = std::fs::read(outbox.path()).unwrap();
                 assert_eq!(
@@ -3965,8 +3965,7 @@ fn mainnet_opt_in_requires_signed_presence() {
     ));
 
     let presence_opt_in = opt_in(MAINNET_CHAIN_ID);
-    let (store, surfaced) = fixture.consent(&presence_opt_in);
-    assert!(surfaced.is_none(), "an opt-in surfaces no attestation");
+    let (store, _) = fixture.consent(&presence_opt_in);
     assert_eq!(
         store
             .get(&presence_opt_in.approval_nonce)
@@ -5623,7 +5622,7 @@ fn serve_remote_admits_only_signed_origin_receipts() {
     let policy = fixture.current_policy();
     let entry = fixture.payment(DEFAULT_TTL_MS);
     let presence = presence_for_site(&fixture, &entry, &policy);
-    let surfaced = attest_presence_with_writer(
+    attest_presence_with_writer(
         &fixture,
         &entry,
         presence,
@@ -5632,7 +5631,6 @@ fn serve_remote_admits_only_signed_origin_receipts() {
         Surface::ServeRemote,
         false,
     )
-    .unwrap()
     .unwrap();
 
     let store = PendingApprovalStore::open(fixture.store_path()).unwrap();
@@ -5644,12 +5642,7 @@ fn serve_remote_admits_only_signed_origin_receipts() {
         credential_id_b64url: receipt.credential_id_b64url(),
     };
     assert_eq!(stored.attested_approver.as_ref(), Some(&approver));
-    let blob: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(stored.attestation_blob_b64.as_ref().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    assert_eq!(URL_SAFE_NO_PAD.encode(blob), surfaced);
+    let blob = stored.decoded_attestation_blob().unwrap();
     let lifetime = entry.attested_lifetime();
     let scope = AttestationScope::pending(
         PROTECTED_ATTESTATION_VERSION,

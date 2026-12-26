@@ -651,7 +651,7 @@ impl Payment {
             .unwrap();
         let presence = self.f.presence(entry, &self.policy);
         let readiness = audit(&self.f);
-        let blob = attest_and_persist(
+        attest_and_persist(
             &mut inbox,
             entry,
             &ATTESTATION_KEY,
@@ -665,10 +665,10 @@ impl Payment {
             |_, _| Err("unexpected grant".to_owned()),
         )
         .unwrap();
-        let blob = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(blob.unwrap())
+        let blob = inbox
+            .get(&entry.approval_nonce)
             .unwrap()
-            .try_into()
+            .decoded_attestation_blob()
             .unwrap();
         self.now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         self.clock.set(self.now);

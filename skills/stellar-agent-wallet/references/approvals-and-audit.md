@@ -19,22 +19,26 @@ On testnet, single-shot CLI signing paths refuse approval decisions with
 creation, and trustline commands run the passkey ceremony for RequireApproval; see
 [CLI signing coverage](cli-reference.md#signing-and-approval-coverage).
 The SEP-43 transaction tools store a pending approval for a single payment,
-path payment, account creation or trustline change. The attested repeat signs.
+path payment, account creation or trustline change. The repeat with `approval_nonce` signs after the owner approves.
 The sign-only tool consumes the approval before it returns the signature, and
 its `opaque_payload_signed` row records `require_approval`.
 For MCP pay, create-account, trustline, and claim, simulation records pending
 approval when either tool in the pair requires it. The response returns an
 `approval_nonce`. The wallet owner runs
 `stellar-agent approve --id <nonce> --profile <name>` out-of-band in a trusted
-context, reads a wallet-controlled summary, and consents. The command records an HMAC attestation and returns `approval_attestation`.
+context, reads a wallet-controlled summary, and consents. The command records an HMAC attestation.
 It binds the profile, chain, nonce, subject digest, local user, approval kind, creation time, expiry, and approver.
-Mainnet attestations also bind the passkey presence receipt. The agent presents that blob to
-the matching `*_commit` tool, which constant-time-verifies it before executing.
+Mainnet attestations also bind the passkey presence receipt. The agent repeats the
+call with `approval_nonce`, and the tool verifies the recorded attestation in
+constant time before executing.
+The nonce belongs to the agent alone: whoever sends it can release the approved
+action once, and receives the signature of a SEP-43 call or the payload of an
+x402 payment.
 MPP prepare stops on a denial or error. Otherwise it records a request
 if approval is required for prepare or `stellar_mpp_charge_commit`.
 Its preview returns the nonce as
 `authorization.approval_id`. After the operator approves that nonce, charge
-commit reads the recorded attestation from the store; the agent passes none.
+commit reads the recorded attestation from the store.
 Transaction submissions, signed authorizations, approvals, and explicit
 key-management and lifecycle events enter a hash-chained audit log.
 MCP balance reads and payment simulations produce no automatic invocation row.
@@ -462,24 +466,23 @@ tools, with the operator's `approve` step in between:
 1. agent  -> *_build / *_simulate tool
               returns { ..., approval_nonce } and records a pending entry
 2. operator: stellar-agent approve --id <approval_nonce> --profile <name>
-              reads wallet-controlled summary, consents,
-              returns { ..., approval_attestation }
-   (operator relays approval_attestation to the agent over a trusted channel)
-3. agent  -> *_commit tool, with approval_attestation = <blob>
+              reads wallet-controlled summary, consents;
+              the wallet records the attestation
+3. agent  -> *_commit tool, with approval_nonce
               commit verifier recomputes + constant-time-compares, then executes
 ```
 
-Step 1 returns the nonce instead of executing. Step 3 presents the attestation
-blob as the `approval_attestation` argument of the matching `*_commit` tool.
-The attestation binds the specific envelope, so it authorizes exactly one
+Step 1 returns the nonce instead of executing. Step 3 repeats it. The recorded
+attestation binds the specific envelope, so it authorizes exactly one
 transaction.
 
 ### What `approve --id <nonce> --profile <name>` returns
 
-For a payment-style approval the response includes `approval_attestation`, the
-HMAC blob (URL-safe base64, no padding) the agent must present to `*_commit`.
-The field is omitted for approval kinds whose gate reads the recorded consent
-from the store directly (toolset first-invoke grants, trustline clawback opt-ins).
+For a smart account rule proposal the response includes `approval_attestation`,
+the HMAC blob (URL-safe base64, no padding) that `stellar_rule_create_commit`
+takes. Every other kind omits the field, because its gate reads the recorded
+consent, and prints
+`Approved. Repeat the request, or tell your agent to go on.` on stderr.
 
 The `approval_attested` row is written, or queued, before the approval is persisted. `audit`
 is `"written"` when the command wrote it to the log. It is `"queued"` when a
@@ -505,7 +508,7 @@ An enforced kind additionally requires exact Delivered evidence before use.
 For an enforced kind, recoverable delivery and evidence errors retry the existing grant without another ceremony.
 
 ```json
-{"ok":true,"data":{"approval_nonce":"ABCxyzNonce","attested":true,"process_uid":"501","expires_at_unix_ms":1717000000000,"approval_attestation":"q83vEjRWeJq83v...","audit":"written"},"request_id":"..."}
+{"ok":true,"data":{"approval_nonce":"ABCxyzNonce","attested":true,"process_uid":"501","expires_at_unix_ms":1717000000000,"audit":"written"},"request_id":"..."}
 ```
 
 ## The approval spine
@@ -558,12 +561,12 @@ Per kind:
 
 | Kind | What `approve` records |
 |---|---|
-| `PaymentSimulated` / `ClaimSimulated` / `TrustlineSimulated` | Refuses with `approval.entry_inconsistent`, before the consent row, unless the stored subject and envelope validate: a legacy subject binds the envelope hash; a canonical subject binds the stored intent digest. Then computes the HMAC attestation over that subject and persists it; returns `approval_attestation`. Each commit tool accepts its own approval kind. |
-| `TrustlineClawbackOptIn` | Computes a domain-separated HMAC over `(network, code, issuer)` and stores it; the trustline gate recomputes and verifies it. No `approval_attestation` returned. |
-| `ToolsetFirstInvokeGate` | Builds and persists a time-boxed toolset grant, then consumes (removes) the pending entry. Does not set an attestation blob on the entry. No `approval_attestation` returned. |
+| `PaymentSimulated` / `ClaimSimulated` / `TrustlineSimulated` | Refuses with `approval.entry_inconsistent`, before the consent row, unless the stored subject and envelope validate: a legacy subject binds the envelope hash; a canonical subject binds the stored intent digest. Then computes the HMAC attestation over that subject and persists it. Each commit tool accepts its own approval kind. |
+| `TrustlineClawbackOptIn` | Computes a domain-separated HMAC over `(network, code, issuer)` and stores it; the trustline gate recomputes and verifies it. |
+| `ToolsetFirstInvokeGate` | Builds and persists a time-boxed toolset grant, then consumes (removes) the pending entry. Does not set an attestation blob on the entry. |
 | `RuleProposalSimulated` | The shared HMAC binds the versioned proposal digest over the account, network, chain and the full displayed rule. Approval recomputes it and refuses inconsistent terms; otherwise it persists the attestation and returns `approval_attestation`. The rule commit gate verifies it. Before spending, the commit drains the audit outbox, loads the signer, builds the manager, and runs the local install checks without taking a rule lock (leaving the approval unspent on refusal). It then records the spent approval in the active keyring backend beside the attestation key before rule locks, deadline-bounded baseline reads, signing, and RPC calls start, so restoring the pending store does not re-arm it and any post-spend refusal leaves it spent. The envelope approval gate rejects this kind. |
-| `MppChargeSimulated` | Attests the prepared artifact hash under the profile and chain binding; returns `approval_attestation`. |
-| `X402Payment` | Verifies the stored payment subject, then computes the HMAC attestation over it and persists it; returns `approval_attestation`. The subject binds the intent digest, the root invocation, and the home domain of an authenticated payment. |
+| `MppChargeSimulated` | Attests the prepared artifact hash under the profile and chain binding. |
+| `X402Payment` | Verifies the stored payment subject, then computes the HMAC attestation over it and persists it. The subject binds the intent digest, the root invocation, and the home domain of an authenticated payment. |
 | `Consumed` | Already resolved; cannot be attested again. |
 
 `approve --id` and `approve serve` read the stored profile again before they ask for the key and before the consent row. Once it is protected, an ordinary approval refuses with `approval.presence_required`, also when its prompt or page was opened before.
@@ -745,9 +748,8 @@ stellar-agent approve gc --profile default --include-consumed
 ## Operator approval surfaces
 
 The agent's job is the same regardless of how the operator consents: present
-the `approval_nonce` from the simulate/build response, wait for the operator
-to produce an `approval_attestation`, then call the matching `*_commit` tool
-with it. Three surfaces exist for the operator side of that handshake:
+the `approval_nonce` from the simulate/build response, wait for the operator to
+approve, then repeat the call with that nonce. Three surfaces exist for the operator side of that handshake:
 
 - CLI, one at a time: `stellar-agent approve --id <NONCE> --profile <name>` (see the command reference), or
   `stellar-agent approve list` to enumerate every pending entry first
@@ -1417,13 +1419,13 @@ When an intent is open and the stored endpoint configuration cannot load, the in
 ### x402 owner approval
 
 These approval steps apply to protected profiles and standard testnet.
-Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
+Supply `approval_nonce` when the policy requires approval, on either network.
 On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
 When the policy requires approval, the tool queues the payment and returns
 `data.approval` with the approval nonce. Nothing is signed.
-The owner approves with `stellar-agent approve`. The repeated call with
-`approval_nonce` and `approval_attestation` pays.
+The owner approves with `stellar-agent approve`. The repeated call with `approval_nonce` pays.
+Whoever sends that nonce receives the payment, so it belongs to the agent alone.
 Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
@@ -1441,15 +1443,15 @@ On a protected profile, if verification runs, a repeated proof of a completed pa
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
 
-On a protected profile, Allow without approval arguments pays in one call under policy authority.
+On a protected profile, Allow without `approval_nonce` pays in one call under policy authority.
 A supplied proof must verify, even under Allow.
-On standard testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
+On standard testnet, Allow pays without owner approval and ignores a supplied `approval_nonce` for valid terms.
 Owner approval is required only when the policy requires it.
 
-Before standard testnet dispatch, a complete approval pair answers `policy.approval_required` for invalid network,
+Before standard testnet dispatch, a call with `approval_nonce` answers `policy.approval_required` for invalid network,
 asset, amount, or payee terms, including a W payee on an unsupported protocol.
 A later protocol refusal keeps `x402.muxed_contract_protocol_unsupported`.
-On standard testnet, without approval arguments, an address mismatch under RequireApproval
+On standard testnet, without `approval_nonce`, an address mismatch under RequireApproval
 answers `policy.approval_required_unsupported`. Nothing is queued or signed.
 On a protected profile, an address mismatch refuses with `x402.invalid_payment_required`
 before the policy decision.

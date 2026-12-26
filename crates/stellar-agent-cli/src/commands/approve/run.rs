@@ -48,9 +48,9 @@
 //! }
 //! ```
 //!
-//! `approval_attestation` is present only for payment-style approvals, where the
-//! commit step verifies a caller-presented attestation; it is omitted for toolset
-//! first-invoke grants and trustline clawback opt-ins.
+//! `approval_attestation` is present only for a rule proposal, whose commit
+//! takes it as an argument. Every other commit reads the recorded approval, so
+//! the command prints [`APPROVED_MESSAGE`] on stderr instead.
 //!
 //! # Exit codes
 //!
@@ -79,12 +79,13 @@ use serde::Serialize;
 use stellar_agent_core::amount::StellarAmount;
 use stellar_agent_core::approval::view::{PACKAGE_SHASUM_DISPLAY_LEN, format_trustline_limit};
 use stellar_agent_core::approval::{
-    ApprovalContext, ApprovalKind, ApproverIdentity, AttestedApprover, ConsentAuthorization,
-    ContextRuleProposalSnapshot, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, OperatorRowSink,
-    PendingApproval, PendingApprovalStore, PresenceApprovalAuthority, RuleProposalContextType,
-    RuleProposalSignerKind, Surface, ToolsetGrantRequest, attest::attest_and_persist_with_row,
-    classic_entry_summary, load_and_validate_entry, load_attestation_key, open_with_retry,
-    presence_consent_subject, process_uid_for_attestation, try_decode_spending_limit_params,
+    APPROVED_MESSAGE, ApprovalContext, ApprovalKind, ApproverIdentity, AttestedApprover,
+    ConsentAuthorization, ContextRuleProposalSnapshot, DEFAULT_RETRY_ATTEMPTS,
+    DEFAULT_RETRY_BACKOFF, OperatorRowSink, PendingApproval, PendingApprovalStore,
+    PresenceApprovalAuthority, RuleProposalContextType, RuleProposalSignerKind, Surface,
+    ToolsetGrantRequest, attest::attest_and_persist_with_row, classic_entry_summary,
+    load_and_validate_entry, load_attestation_key, open_with_retry, presence_consent_subject,
+    process_uid_for_attestation, try_decode_spending_limit_params,
 };
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::envelope_decode::ClassicOperation;
@@ -139,14 +140,9 @@ struct ApproveRunData {
     process_uid: String,
     /// Unix epoch timestamp (milliseconds) when the approval expires.
     expires_at_unix_ms: u64,
-    /// The HMAC-SHA256 attestation blob (URL-safe base64, no padding) that the
-    /// agent surface must present as `approval_attestation` when it calls the
-    /// matching `*_commit` tool for this approval.
-    ///
-    /// Present only for payment-style approvals whose commit step verifies a
-    /// caller-presented attestation. Absent for toolset first-invoke grants and
-    /// trustline clawback opt-ins, whose gates read the recorded consent from
-    /// the store directly and take no attestation argument.
+    /// The attestation of a rule proposal, which the owner hands to the agent
+    /// for `stellar_rule_create_commit`. Absent for every other kind, whose gate
+    /// reads the recorded approval from the store.
     #[serde(skip_serializing_if = "Option::is_none")]
     approval_attestation: Option<String>,
     /// Where the consent row went: `"written"` to the audit log, or `"queued"`
@@ -182,6 +178,15 @@ impl ApproveRunData {
             audit_code: audit.code(),
             presence,
         }
+    }
+}
+
+/// Tells the owner on stderr how the agent goes on. The attestation of a rule
+/// proposal stands in the JSON instead, because the owner hands it over.
+#[allow(clippy::print_stderr, reason = "CLI operator consent instructions")]
+fn print_approved_notice(attestation: Option<&str>) {
+    if attestation.is_none() {
+        eprintln!("{APPROVED_MESSAGE}");
     }
 }
 
@@ -318,6 +323,7 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
         {
             Ok(approved) => {
                 let request_id = approved.presence.request_id.clone();
+                print_approved_notice(approved.attestation.as_deref());
                 render::render_json(&Envelope::ok_with_request_id(
                     ApproveRunData::attested(
                         nonce,
@@ -399,6 +405,7 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
 
     // key_bytes is Zeroizing; erased on drop after this point.
 
+    print_approved_notice(approval_attestation.as_deref());
     render::render_json(&Envelope::ok(ApproveRunData::attested(
         nonce,
         our_uid,
@@ -1180,10 +1187,12 @@ pub(super) fn write_summary(
         (_, Some(Err(error))) => format!(
             "  Kind:              {}\n  \
              INCONSISTENT:      {}\n  \
-             {}",
+             {}\n  \
+             To reject it, run `stellar-agent approve serve --profile {}`.",
             entry.kind.kind_name(),
             esc(&error.message()),
             stellar_agent_approval_ui::INCONSISTENT_MESSAGE,
+            esc(&context.profile_name),
         ),
         (_, Some(Ok(summary))) => {
             let fee = summary.fee_stroops;
@@ -1851,7 +1860,7 @@ mod tests {
                 assert_eq!(after.subject, before.subject);
                 let consent = after.consent.unwrap();
                 let attested = stored(&fixture, &entry.approval_nonce);
-                let receipt = attested.mainnet_presence.unwrap();
+                let receipt = attested.mainnet_presence.clone().unwrap();
                 assert_eq!(consent.consent_at_ms, receipt.verified_at_unix_ms());
                 assert_eq!(
                     consent.execution_expires_at_ms,
@@ -1861,9 +1870,10 @@ mod tests {
                 assert_eq!(payload.receipt, receipt);
                 assert_eq!(payload.process_uid, attested.process_uid);
                 assert_eq!(
-                    URL_SAFE_NO_PAD.encode(payload.attestation),
-                    output["data"]["approval_attestation"]
+                    attested.decoded_attestation_blob(),
+                    Some(payload.attestation)
                 );
+                assert!(output["data"].get("approval_attestation").is_none());
                 assert_eq!(payload.row_provenance, Some(RowProvenance::Written));
                 assert_eq!(payload.outbox_row, None);
                 assert_eq!(consent_rows(fixture.profile()).len(), 1);
@@ -3281,21 +3291,17 @@ mod tests {
                 OpenMode::Private,
             )
             .await;
-            let (blob, presence) = if fail_audit {
+            let presence = if fail_audit {
                 assert!(approved.is_err(), "an unusable audit log refuses consent");
                 let store = PendingApprovalStore::open(fixture.approval_store_path()).unwrap();
                 assert_nothing_persisted(&store, nonce);
-                (
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0; 32]),
-                    None,
-                )
+                None
             } else {
                 let approved = approved.unwrap();
                 assert_eq!(approved.presence.method, "webauthn_uv");
-                (approved.attestation.unwrap(), Some(approved.presence))
+                Some(approved.presence)
             };
             args["approval_nonce"] = serde_json::json!(nonce);
-            args["approval_attestation"] = serde_json::json!(blob);
             for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
                 args[field] = data[field].clone();
             }
@@ -3438,7 +3444,7 @@ mod tests {
         let entry2 = store2.get(&nonce).unwrap().clone();
         let mut audit_writer =
             AuditWriter::open(dir.path().join("audit").join("audit.jsonl"), None).unwrap();
-        let surfaced = stellar_agent_core::approval::attest_and_persist(
+        let for_agent = stellar_agent_core::approval::attest_and_persist(
             &mut store2,
             &entry2,
             &key,
@@ -3449,8 +3455,10 @@ mod tests {
             |_req, _key| Err("must not be called for PaymentSimulated".to_owned()),
         )
         .unwrap();
-        let surfaced_blob = surfaced
-            .expect("PaymentSimulated approval must surface its attestation blob for the agent");
+        assert_eq!(
+            for_agent, None,
+            "the agent sends no attestation of a payment"
+        );
         drop(store2);
 
         // Re-open and verify attestation blob was set AND matches the expected
@@ -3488,23 +3496,6 @@ mod tests {
         assert_eq!(
             persisted_bytes, expected,
             "persisted attestation blob must equal independently-computed HMAC"
-        );
-
-        // The blob surfaced to the caller MUST be exactly the one the commit
-        // gate verifies: identical to the persisted blob and to the expected
-        // HMAC. This is the value the agent presents as `approval_attestation`.
-        assert_eq!(
-            surfaced_blob, *blob_b64,
-            "surfaced attestation must equal the persisted blob"
-        );
-        let surfaced_bytes: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(&surfaced_blob)
-            .expect("surfaced attestation must be valid base64")
-            .try_into()
-            .expect("surfaced attestation must be exactly 32 bytes");
-        assert_eq!(
-            surfaced_bytes, expected,
-            "surfaced attestation must equal the independently-computed HMAC the gate checks"
         );
     }
 
@@ -4253,7 +4244,7 @@ mod tests {
         let (attestation, audit) =
             approve_in_process("approve-free", &profile, &mut store, &entry).unwrap();
         assert_eq!(audit, ConsentRowOutcome::Written);
-        assert!(attestation.is_some());
+        assert_eq!(attestation, None, "a payment approval returns no string");
         assert_eq!(consent_rows(&profile).len(), 1);
         assert!(
             store
@@ -4328,7 +4319,15 @@ mod tests {
             &reference,
         );
         assert_eq!(audit, ConsentRowOutcome::Queued);
-        assert!(attestation.is_some(), "the approval is persisted");
+        assert_eq!(attestation, None, "a payment approval returns no string");
+        assert!(
+            store
+                .get(&entry.approval_nonce)
+                .unwrap()
+                .attestation_blob_b64
+                .is_some(),
+            "the approval is persisted"
+        );
         assert_eq!(inspect_outbox(&profile.audit_log_path).unwrap().pending, 1);
         assert!(consent_rows(&profile).is_empty(), "queued, not yet logged");
         assert!(
@@ -4514,7 +4513,15 @@ mod tests {
 
         let (attestation, audit) = result.unwrap();
         assert_eq!(audit, ConsentRowOutcome::Written);
-        assert!(attestation.is_some());
+        assert_eq!(attestation, None, "a payment approval returns no string");
+        assert!(
+            store
+                .get(&entry.approval_nonce)
+                .unwrap()
+                .attestation_blob_b64
+                .is_some(),
+            "the approval is persisted"
+        );
         assert_eq!(consent_rows(&profile).len(), 1);
     }
 
@@ -4978,6 +4985,13 @@ mod tests {
         assert!(text.contains("  INCONSISTENT:      "), "{text}");
         assert!(
             text.contains(stellar_agent_approval_ui::INCONSISTENT_MESSAGE),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "To reject it, run `stellar-agent approve serve --profile {}`.",
+                test_context().profile_name
+            )),
             "{text}"
         );
         assert!(!text.contains(OTHER_G), "{text}");

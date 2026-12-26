@@ -53,7 +53,7 @@ consent, the wallet records a pending approval. The CLI returns
 `mpp.approval_required`. After operator approval, it resumes the stored
 authorization and verifies consent before signing.
 CLI trustline clawback opt-in creates separate pending consent after policy
-allows the action.
+allows the action. A trustline removal needs no opt-in.
 Passkey registration creates a pending ceremony entry too.
 Every transaction-signing or submitting verb checks halt unless it refuses earlier.
 Smart-account writes and `pool init` refuse mainnet and protected testnet.
@@ -539,7 +539,9 @@ stellar-agent balances --account GABC...WXYZ \
 
 ## trustline
 
-`trustline [flags]`: creates or removes a classic trustline (`ChangeTrust`) behind an ordered trust gate. The steps run in this order: denomination resolution (USDT hard-refusal, a known-lookalike denylist, and pinned-issuer checks), the endpoint checks, a live issuer-flag fetch that fail-closes on error, and the source-account read. Fee resolution and the unsigned envelope build follow, then operator policy evaluation, the audit pre-flight, and the clawback gate with its typed preview. The witness, signing, and submission come last. Builds, signs, submits, waits atomically, with no staged pipeline. Network derives from the profile; there is no `--network` flag. USDT cannot be trusted.
+`trustline [flags]`: creates or removes a classic trustline (`ChangeTrust`) behind an ordered trust gate. The steps run in this order: the limit check, denomination resolution (USDT hard-refusal, a known-lookalike denylist, and pinned-issuer checks), the endpoint checks, a live issuer-flag fetch that fail-closes on error, and the source-account read. Fee resolution and the unsigned envelope build follow, then operator policy evaluation, the audit pre-flight, and the clawback gate with its typed preview. The witness, signing, and submission come last. Builds, signs, submits, waits atomically, with no staged pipeline. Network derives from the profile; there is no `--network` flag. A USDT line cannot be opened or changed, only removed.
+
+`--limit-stroops 0` with `CODE:ISSUER` removes a held line of any asset, including USDT, a known lookalike, and a line whose issuer account is gone. It needs no clawback opt-in. A bare `USDT` is refused also with limit 0. An explicit code keeps its case: `yUSDC` and `YUSDC` are different assets.
 
 The command resolves the fee and builds the envelope before policy evaluation,
 so the policy counts the fee. The fee cap applies after the preview gate on
@@ -547,7 +549,7 @@ testnet and before the audit pre-flight on mainnet. After the gate proceeds,
 the command obtains an unvalued witness of the source and issuer flags before
 loading the signer. Its default fee comes from `classic_fee_per_op_stroops`, or 100 when
 unset. Cap refusals distinguish the profile fee from the built-in default.
-Only an absent issuer produces `trustline.gate_refused`; other issuer read
+Only an absent issuer produces `trustline.gate_refused`, except for a removal; other issuer read
 errors retain their own codes and scrubbed messages.
 The issuer and source reads end at the readiness deadline and then refuse with
 `network.endpoint_not_ready`.
@@ -558,7 +560,8 @@ The profile's keyring signer must be the `--from` account. Any other key, such
 as an additional signer of the account, is refused: on standard testnet with
 `auth.signer_key_mismatch` when the signer loads, and on mainnet
 earlier with `auth.enrolled_identity_unusable`, before the confirmation.
-Mainnet reads the clawback opt-in again after the confirmation. When no valid
+For any change except a removal, mainnet reads the clawback opt-in again after
+the confirmation. When no valid
 opt-in is left, the command refuses with
 `trustline.clawback_opt_in_required` before it loads the signer.
 The JSON result includes `cross_check`; the pending row carries a passed
@@ -571,7 +574,7 @@ and the mainnet fee cap run before the gate and carry no preview.
 |---|---|---|
 | `--from <G_STRKEY>` (required) | Account that will hold the trustline | none |
 | `--asset <ASSET>` (required) | `USDC` (bare, pin table), `CODE:ISSUER`, or a `C...` SAC address (deferred, typed error) | none |
-| `--limit-stroops <I64>` | Explicit limit; `0` removes the trustline | unlimited (`i64::MAX`) |
+| `--limit-stroops <I64>` | Explicit limit; `0` removes the trustline, a negative value refuses with `trustline.invalid_limit` | unlimited (`i64::MAX`) |
 | `--profile <NAME>` | Profile to load | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--fee` | shared | profile `classic_fee_per_op_stroops`, else 100 |
 | `--timeout-seconds <SECONDS>` | Send and confirmation poll timeout | profile `submit_timeout_seconds`, else `60` |
@@ -1607,7 +1610,7 @@ With `--open-by-operator`, a signed-origin policy on either protected chain refu
 | `--profile <NAME>` | Profile whose attestation key + pending-approval store to use (resolves `--profile` → env → `default`) |
 | `--yes` | Non-interactive auto-approve on a standard testnet profile; the summary is still printed. Mainnet refuses with `approve.yes_refused_on_mainnet`; protected testnet refuses with `approval.presence_required`. Both refuse before store access. |
 
-On a protected profile the command prints the summary and reads no terminal input. When the verified policy configures `approval_origin`, it prints the signed-origin approval link to stderr, on mainnet and protected testnet alike. Otherwise it opens the local passkey page. On a standard-testnet profile it interactively prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. Exits `1` when the nonce is unknown, expired, already attested, created by a different local user, denied, or on I/O error. On a protected profile, a payment, claim, trustline, or x402 approval without an authenticated durable record refuses with `approval.not_found`. A revoked, spent, or expired durable record refuses with `approval.revoked`, `approval.consumed`, or `approval.expired`. For payment-style approvals the response returns `approval_attestation` (the HMAC blob the agent must pass as the `approval_attestation` argument to the matching `*_commit` tool); omitted for kinds whose gate reads recorded consent directly (toolset first-invoke grants, trustline clawback opt-ins).
+On a protected profile the command prints the summary and reads no terminal input. When the verified policy configures `approval_origin`, it prints the signed-origin approval link to stderr, on mainnet and protected testnet alike. Otherwise it opens the local passkey page. On a standard-testnet profile it interactively prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. Exits `1` when the nonce is unknown, expired, already attested, created by a different local user, denied, or on I/O error. On a protected profile, a payment, claim, trustline, or x402 approval without an authenticated durable record refuses with `approval.not_found`. A revoked, spent, or expired durable record refuses with `approval.revoked`, `approval.consumed`, or `approval.expired`. For a smart account rule proposal the response returns `approval_attestation`, which `stellar_rule_create_commit` takes. Every other approval prints `Approved. Repeat the request, or tell your agent to go on.` on stderr, and the agent repeats its call with the approval nonce alone.
 
 The `approval_attested` row is written, or queued, before the approval is persisted. `audit` is `"written"`, or `"queued"` when a running MCP server holds the audit writer. The server appends the queued row to the log before any process loads a signing key for the approved action, unless the drain defers the batch; a protected consumption then refuses. The command exits `1` and persists nothing beside a process that does not drain the outbox (`audit.chain_key_unavailable` with the sub-code `audit.writer_locked` in its message) and on any other audit failure.
 
@@ -1623,7 +1626,7 @@ An enforced kind additionally requires exact Delivered evidence before use.
 For an enforced kind, recoverable delivery and evidence errors retry the existing grant without another ceremony.
 
 ```json
-{"ok":true,"data":{"approval_nonce":"ABCxyzNonce","attested":true,"process_uid":"501","expires_at_unix_ms":1717000000000,"approval_attestation":"q83vEjRWeJq83v...","audit":"written"},"request_id":"..."}
+{"ok":true,"data":{"approval_nonce":"ABCxyzNonce","attested":true,"process_uid":"501","expires_at_unix_ms":1717000000000,"audit":"written"},"request_id":"..."}
 ```
 
 A mainnet success adds `presence` with `method: "webauthn_uv"`, `credential_fingerprint`, and the consent `request_id`.
@@ -2190,13 +2193,13 @@ See the x402 section of the [MCP tools reference](mcp-tools.md#x402).
 This section describes the MCP tool and the approval that releases it.
 
 These approval steps apply to protected profiles and standard testnet.
-Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
+Supply `approval_nonce` when the policy requires approval, on either network.
 On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
 When the policy requires approval, the tool queues the payment and returns
 `data.approval` with the approval nonce. Nothing is signed.
-The owner approves with `stellar-agent approve`. The repeated call with
-`approval_nonce` and `approval_attestation` pays.
+The owner approves with `stellar-agent approve`. The repeated call with `approval_nonce` pays.
+Whoever sends that nonce receives the payment, so it belongs to the agent alone.
 Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
@@ -2214,15 +2217,15 @@ On a protected profile, if verification runs, a repeated proof of a completed pa
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
 
-On a protected profile, Allow without approval arguments pays in one call under policy authority.
+On a protected profile, Allow without `approval_nonce` pays in one call under policy authority.
 A supplied proof must verify, even under Allow.
-On standard testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
+On standard testnet, Allow pays without owner approval and ignores a supplied `approval_nonce` for valid terms.
 Owner approval is required only when the policy requires it.
 
-Before standard testnet dispatch, a complete approval pair answers `policy.approval_required` for invalid network,
+Before standard testnet dispatch, a call with `approval_nonce` answers `policy.approval_required` for invalid network,
 asset, amount, or payee terms, including a W payee on an unsupported protocol.
 A later protocol refusal keeps `x402.muxed_contract_protocol_unsupported`.
-On standard testnet, without approval arguments, an address mismatch under RequireApproval
+On standard testnet, without `approval_nonce`, an address mismatch under RequireApproval
 answers `policy.approval_required_unsupported`. Nothing is queued or signed.
 On a protected profile, an address mismatch refuses with `x402.invalid_payment_required`
 before the policy decision.

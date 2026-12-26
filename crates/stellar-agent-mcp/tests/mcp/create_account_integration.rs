@@ -657,7 +657,6 @@ async fn mainnet_profile_commit_refuses_at_entry() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -709,7 +708,6 @@ async fn policy_v1_engine_allow_rule_passes_gate() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -757,7 +755,6 @@ async fn policy_v1_engine_no_matching_rule_emits_wire_code() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -802,7 +799,6 @@ async fn policy_v1_engine_explicit_deny_emits_wire_code() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -843,7 +839,6 @@ async fn commit_returns_nonce_expired_on_bad_nonce() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -883,7 +878,6 @@ async fn commit_returns_nonce_expired_on_wrong_length_nonce() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -1163,7 +1157,6 @@ async fn commit_handles_rpc_error_during_rebuild() {
         expires_at_unix_ms: Some(3_000_000_000_000),
         envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -1273,7 +1266,6 @@ async fn commit_indistinguishability_expired_vs_hmac_mismatch() {
         expires_at_unix_ms: Some(1), // far past → Expired
         envelope_xdr: Some(envelope_a.clone()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result_a = server
@@ -1323,7 +1315,6 @@ async fn commit_indistinguishability_expired_vs_hmac_mismatch() {
         expires_at_unix_ms: Some(expiry_b), // valid (far future) so expiry passes
         envelope_xdr: Some(envelope_b.to_owned()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result_b = server
@@ -1345,7 +1336,6 @@ async fn commit_indistinguishability_expired_vs_hmac_mismatch() {
         expires_at_unix_ms: Some(expiry_b), // valid; parse fails before expiry is read
         envelope_xdr: Some(envelope_a.clone()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result_c = server
@@ -1644,7 +1634,6 @@ async fn create_account_commit_full_round_trip_succeeds_with_string_encoded_amou
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let (commit_result, commit_clients) =
@@ -1803,7 +1792,6 @@ async fn create_account_two_phase_round_trip_succeeds_under_satisfied_minimum_re
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let commit_result = server
@@ -1874,7 +1862,6 @@ async fn create_account_commit_denies_under_unsatisfied_minimum_reserve_rule() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = server
@@ -2077,7 +2064,6 @@ async fn commit_endpoint_network_mismatch_refuses_without_burning_nonce() {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -2210,7 +2196,6 @@ async fn prepare_and_commit_send_the_primary_credential() {
                 .to_owned(),
         ),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let committed = server
@@ -2363,7 +2348,6 @@ async fn witness_create_case(amount: &str, mode: &str, expected: &str) {
         expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().unwrap()),
         envelope_xdr: Some(data["envelope_xdr"].as_str().unwrap().into()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     assert!(crate::common::received_methods(&oracle).await.is_empty());

@@ -138,7 +138,6 @@ fn fresh_commit_args(run: &ClassicRun) -> Value {
     run.commit_args_for(
         run.args["envelope_xdr"].as_str().unwrap(),
         &run.entry.approval_nonce,
-        run.args["approval_attestation"].as_str().unwrap(),
     )
 }
 
@@ -150,7 +149,7 @@ const BEFORE_LOOKUP: [&str; 1] = ["getNetwork"];
 /// `approval` is set.
 fn x402_args_under(
     f: &Fixture,
-    approval: Option<(&str, &str)>,
+    approval: Option<&str>,
     business_id: &str,
 ) -> crate::server::X402CreatePaymentArgs {
     let mut args = x402_args(f, approval);
@@ -160,7 +159,7 @@ fn x402_args_under(
 
 /// Runs the x402 preparation call under `business_id` and attests its
 /// pending approval.
-async fn x402_prepare_under(run: &X402Run, business_id: &str) -> (String, String) {
+async fn x402_prepare_under(run: &X402Run, business_id: &str) -> String {
     let prepared = run
         .pay_with(x402_args_under(&run.f, None, business_id))
         .await;
@@ -170,15 +169,15 @@ async fn x402_prepare_under(run: &X402Run, business_id: &str) -> (String, String
         .as_str()
         .unwrap()
         .to_owned();
-    let entry = stored_approval(&run.f, &nonce).unwrap();
-    (nonce, run.f.attest(&entry))
+    run.f.attest(&stored_approval(&run.f, &nonce).unwrap());
+    nonce
 }
 
 /// The authenticated x402 arguments of `run` for [`HOME`] under
 /// `business_id`.
 fn authenticated_args_under(
     run: &AuthenticatedRun,
-    approval: Option<(&str, &str)>,
+    approval: Option<&str>,
     business_id: &str,
 ) -> crate::server::X402AuthenticatedPaymentArgs {
     let mut args = run.args(HOME, approval);
@@ -188,10 +187,7 @@ fn authenticated_args_under(
 
 /// Runs the authenticated preparation call under `business_id` and attests
 /// its pending approval.
-async fn authenticated_prepare_under(
-    run: &AuthenticatedRun,
-    business_id: &str,
-) -> (String, String) {
+async fn authenticated_prepare_under(run: &AuthenticatedRun, business_id: &str) -> String {
     let prepared = run
         .call(authenticated_args_under(run, None, business_id))
         .await;
@@ -201,8 +197,8 @@ async fn authenticated_prepare_under(
         .as_str()
         .unwrap()
         .to_owned();
-    let entry = stored_approval(&run.f, &nonce).unwrap();
-    (nonce, run.f.attest(&entry))
+    run.f.attest(&stored_approval(&run.f, &nonce).unwrap());
+    nonce
 }
 
 /// The payment requirements of `f` for `amount` base units, as the tools
@@ -299,11 +295,7 @@ async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
     let id = fresh_business_id();
     let approval = x402_prepare_under(&run, &id).await;
     let paid = run
-        .pay_with(x402_args_under(
-            &run.f,
-            Some((&approval.0, &approval.1)),
-            &id,
-        ))
+        .pay_with(x402_args_under(&run.f, Some(&approval), &id))
         .await;
     assert_eq!(paid["ok"], true, "x402: {paid}");
     assert_eq!(paid["data"]["business_id"], id.as_str(), "x402: {paid}");
@@ -311,11 +303,7 @@ async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
     assert_eq!(stored["state"], "payload_released", "x402: {stored}");
     let before = Effects::of(&run.f);
     let retried = run
-        .pay_with(x402_args_under(
-            &run.f,
-            Some((&approval.0, &approval.1)),
-            &id,
-        ))
+        .pay_with(x402_args_under(&run.f, Some(&approval), &id))
         .await;
     assert_replay("x402", &retried, &id, &stored);
     assert_eq!(run.simulations(), 0, "x402: nothing is simulated");
@@ -325,11 +313,7 @@ async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
     let id = fresh_business_id();
     let approval = authenticated_prepare_under(&run, &id).await;
     let paid = run
-        .call(authenticated_args_under(
-            &run,
-            Some((&approval.0, &approval.1)),
-            &id,
-        ))
+        .call(authenticated_args_under(&run, Some(&approval), &id))
         .await;
     assert_eq!(paid["ok"], true, "authenticated x402: {paid}");
     assert_eq!(
@@ -343,11 +327,7 @@ async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
     let posts = run.double.posts().await;
     run.control.clear();
     let retried = run
-        .call(authenticated_args_under(
-            &run,
-            Some((&approval.0, &approval.1)),
-            &id,
-        ))
+        .call(authenticated_args_under(&run, Some(&approval), &id))
         .await;
     assert_replay("authenticated x402", &retried, &id, &stored);
     assert!(signings().is_empty(), "authenticated x402: nothing signs");
@@ -836,20 +816,16 @@ fn transition_rows(f: &Fixture, operation_id: &Value) -> Vec<Value> {
 }
 
 /// An x402 run prepared under `business_id`, with its approval.
-async fn x402_run_under(business_id: &str) -> (X402Run, (String, String)) {
+async fn x402_run_under(business_id: &str) -> (X402Run, String) {
     let run = X402Run::new().await;
     let approval = x402_prepare_under(&run, business_id).await;
     (run, approval)
 }
 
 /// The payment call of `run` under `business_id` with `approval`.
-async fn x402_pay_under(run: &X402Run, approval: &(String, String), business_id: &str) -> Value {
-    run.pay_with(x402_args_under(
-        &run.f,
-        Some((&approval.0, &approval.1)),
-        business_id,
-    ))
-    .await
+async fn x402_pay_under(run: &X402Run, approval: &str, business_id: &str) -> Value {
+    run.pay_with(x402_args_under(&run.f, Some(approval), business_id))
+        .await
 }
 
 /// The x402 attempt is committed as `Sending` after the intent mint and before
@@ -1004,7 +980,7 @@ async fn x402_payload_and_error_outcomes() {
         drop(run);
         let run = AuthenticatedRun::new().await;
         let approval = run.prepare().await;
-        let args = run.args(HOME, Some((&approval.0, &approval.1)));
+        let args = run.args(HOME, Some(&approval));
         let id = args.business_id.clone().unwrap();
         check_record_fault(&run.f.server, &id, expected, run.call(args)).await;
     }
@@ -1728,7 +1704,7 @@ async fn mainnet_call_without_business_id_refuses_for_every_kind() {
         (Some(""), "validation.business_id_required"),
         (Some("two words"), "validation.business_id_invalid"),
     ] {
-        let mut args = x402_args(&run.f, Some((&run.nonce, &run.attestation)));
+        let mut args = x402_args(&run.f, Some(&run.nonce));
         args.business_id = raw.map(str::to_owned);
         let result = run.pay_with(args).await;
         assert_eq!(result["error"]["code"], code, "x402 {raw:?}: {result}");
@@ -1736,7 +1712,7 @@ async fn mainnet_call_without_business_id_refuses_for_every_kind() {
         assert_eq!(Effects::of(&run.f), before, "x402 {raw:?}");
     }
     let invalid = |business_id: Option<String>| {
-        let mut args = x402_args(&run.f, Some((&run.nonce, &run.attestation)));
+        let mut args = x402_args(&run.f, Some(&run.nonce));
         args.payment_required = "{}".to_owned();
         args.business_id = business_id;
         args
@@ -1756,7 +1732,7 @@ async fn mainnet_call_without_business_id_refuses_for_every_kind() {
         (None, "validation.business_id_required"),
         (Some("two words"), "validation.business_id_invalid"),
     ] {
-        let mut args = run.args(HOME, Some((&approval.0, &approval.1)));
+        let mut args = run.args(HOME, Some(&approval));
         args.business_id = raw.map(str::to_owned);
         run.control.clear();
         let result = run.call(args).await;
@@ -1770,7 +1746,7 @@ async fn mainnet_call_without_business_id_refuses_for_every_kind() {
         assert_eq!(Effects::of(&run.f), before, "authenticated x402 {raw:?}");
     }
     let invalid = |business_id: Option<String>| {
-        let mut args = run.args(HOME, Some((&approval.0, &approval.1)));
+        let mut args = run.args(HOME, Some(&approval));
         args.payment_required = "{}".to_owned();
         args.business_id = business_id;
         args
@@ -1906,7 +1882,6 @@ async fn testnet_echoes_the_business_id_and_creates_no_record() {
                     chain_id: "stellar:testnet".to_owned(),
                     address: None,
                     approval_nonce: None,
-                    approval_attestation: None,
                     business_id: Some(raw.to_owned()),
                 })
                 .await
@@ -1921,7 +1896,6 @@ async fn testnet_echoes_the_business_id_and_creates_no_record() {
                         home_domain: HOME.to_owned(),
                         address: None,
                         approval_nonce: None,
-                        approval_attestation: None,
                         business_id: Some(raw.to_owned()),
                     },
                 )
@@ -2125,9 +2099,9 @@ async fn mcp_unready_recorded_operation_replays_without_readiness() {
         {
             let run = X402Run::new().await;
             let id = fresh_business_id();
-            let (nonce, attestation) = x402_prepare_under(&run, &id).await;
+            let nonce = x402_prepare_under(&run, &id).await;
             let first = run
-                .pay_with(x402_args_under(&run.f, Some((&nonce, &attestation)), &id))
+                .pay_with(x402_args_under(&run.f, Some(&nonce), &id))
                 .await;
             assert_eq!(first["ok"], true, "x402 create {mode}: {first}");
             let before = Effects::of(&run.f);
@@ -2141,7 +2115,7 @@ async fn mcp_unready_recorded_operation_replays_without_readiness() {
                 _ => unreachable!(),
             }
             let replayed = run
-                .pay_with(x402_args_under(&run.f, Some((&nonce, &attestation)), &id))
+                .pay_with(x402_args_under(&run.f, Some(&nonce), &id))
                 .await;
             assert_eq!(
                 replayed["ok"], true,
@@ -2163,13 +2137,9 @@ async fn mcp_unready_recorded_operation_replays_without_readiness() {
         {
             let run = AuthenticatedRun::new().await;
             let id = fresh_business_id();
-            let (nonce, attestation) = authenticated_prepare_under(&run, &id).await;
+            let nonce = authenticated_prepare_under(&run, &id).await;
             let first = run
-                .call(authenticated_args_under(
-                    &run,
-                    Some((&nonce, &attestation)),
-                    &id,
-                ))
+                .call(authenticated_args_under(&run, Some(&nonce), &id))
                 .await;
             assert_eq!(first["ok"], true, "x402 auth {mode}: {first}");
             let before = Effects::of(&run.f);
@@ -2183,11 +2153,7 @@ async fn mcp_unready_recorded_operation_replays_without_readiness() {
                 _ => unreachable!(),
             }
             let replayed = run
-                .call(authenticated_args_under(
-                    &run,
-                    Some((&nonce, &attestation)),
-                    &id,
-                ))
+                .call(authenticated_args_under(&run, Some(&nonce), &id))
                 .await;
             assert_eq!(replayed["ok"], true, "x402 auth {mode} replay: {replayed}");
             assert_eq!(

@@ -76,7 +76,9 @@ use crate::{
         PreparedSacPayment, build_sac_payment, check_sac_payment, check_verified_payment,
         decode_transaction, resequence_sac_payment,
     },
-    signing::envelope_signing::{attach_signature, check_envelope_address_forms},
+    signing::envelope_signing::{
+        attach_signature, check_envelope_address_forms, check_envelope_to_sign,
+    },
     submission_flow::{
         SubmitRecord, build_recorder, observe_and_refresh_intents, observe_intents,
         reconcile_open_reservations, settlement_oracle_in,
@@ -221,7 +223,8 @@ pub struct Trustline<'a> {
     pub resolve: Box<ResolveAsset<'a>>,
     /// Derive the policy arguments from the holder and the resolved asset.
     pub facts: fn(&str, &str) -> serde_json::Map<String, serde_json::Value>,
-    /// Decide on the clawback flags of the issuer after policy. The ordinary
+    /// Decide on the clawback flags of the issuer after policy; a removal needs
+    /// no opt-in. The ordinary
     /// path opens the audit writer later, so a consent that parks something
     /// opens it itself.
     pub consent: Box<Consent<'a>>,
@@ -1873,7 +1876,11 @@ impl PaymentSession<'_> {
                 }
                 Mode::Sign(xdr) | Mode::Submit(xdr) => {
                     let (staged, xdr) = xdr;
-                    check_envelope_address_forms(xdr)?;
+                    if matches!(mode, Mode::Sign(_)) {
+                        check_envelope_to_sign(xdr)?;
+                    } else {
+                        check_envelope_address_forms(xdr)?;
+                    }
                     let contract = contract_intake(
                         context.chain_id,
                         staged.asset().as_ref(),
@@ -2533,8 +2540,11 @@ pub type ServerPreview<'a, E> = dyn for<'c> Fn(
     + 'a;
 
 /// The wallet owns the approval inbox and any preview shown to the caller.
+///
+/// Receives the code, the issuer and the limit of the [`ChangeTrust`] that the
+/// workflow builds, then the issuer's flags. A limit of zero removes the line.
 pub type ServerConsent<'a, E> =
-    dyn Fn(&str, &str, Option<&AccountFlagsView>) -> Result<(), E> + Send + Sync + 'a;
+    dyn Fn(&str, &str, Option<i64>, Option<&AccountFlagsView>) -> Result<(), E> + Send + Sync + 'a;
 
 /// ChangeTrust terms and the consent required for them.
 pub struct ChangeTrust<'a, E> {
@@ -2544,7 +2554,7 @@ pub struct ChangeTrust<'a, E> {
     pub issuer: String,
     /// Zero removes the line. An omitted limit means unlimited.
     pub limit: Option<i64>,
-    /// Verify the opt-in for the observed issuer flags.
+    /// Verify the opt-in for the observed issuer flags, unless the line is removed.
     pub consent: Box<ServerConsent<'a, E>>,
 }
 
@@ -2576,6 +2586,7 @@ impl<E: From<PreparationError>> ChangeTrust<'_, E> {
         (self.consent)(
             &self.code,
             &self.issuer,
+            self.limit,
             view.as_ref().and_then(|v| v.account_flags.as_ref()),
         )?;
         Ok(IssuerObservation::from_view(&self.issuer, view.as_ref()))
@@ -3064,7 +3075,7 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
         };
         let (balance, binding) = match observed {
             Observed::Trustline(line, flags) => {
-                (line.consent)(&line.code, &line.issuer, flags.as_ref())?;
+                (line.consent)(&line.code, &line.issuer, line.limit, flags.as_ref())?;
                 source.check_native_spendable(debit_fee).map_err(Ledger)?;
                 (native_balance()?, Binding::Intent(line.payload()))
             }

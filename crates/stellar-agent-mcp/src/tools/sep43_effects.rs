@@ -2,8 +2,8 @@
 //! payment decision.
 //!
 //! [`WalletServer::sep43_sign_supplied`] runs, in order: protected-profile
-//! refusal, address forms, the tool's own rule, the caller's address and
-//! passphrase, the effects decision, the RPC client of a submission, audit
+//! refusal, address forms and the free place for a signature, the tool's own
+//! rule, the caller's address and passphrase, the effects decision, the RPC client of a submission, audit
 //! pre-flight, admission, signer, signature. Every protected profile, mainnet
 //! or testnet, is refused first, before any effect. The decoder in
 //! [`stellar_agent_core::policy::transaction_effects`] classifies every
@@ -20,7 +20,7 @@
 //! An approval requirement of the tool rule or of the payment rule is met in
 //! two calls for a transaction of one payment, path payment, account creation
 //! or trustline change. The first call stores a pending approval over the
-//! exact envelope text and signs nothing. The repeat with the attested proof
+//! exact envelope text and signs nothing. The repeat with the approval nonce
 //! signs, and the signature spends the approval. Every other shape refuses
 //! with `policy.approval_required_unsupported`.
 //!
@@ -62,7 +62,7 @@ use crate::policy_adapter::AccountViewAdapter;
 use crate::server::WalletServer;
 use crate::tools::common::{
     ApprovalOutcome, DispatchOutcome, GateSnapshot, GatedApprovalKind, LazyPrimaryClient,
-    SuppliedProof, ToolError, business_error_result, check_sep43_envelope_address_forms,
+    SuppliedProof, ToolError, business_error_result, check_sep43_envelope_to_sign,
     ledger_err_result, mainnet_signing_forbidden_result, policy_denial_error_result,
     rpc_client_failure, single_shot_require_approval_error, verify_attestation_gate,
     wallet_error_result,
@@ -415,7 +415,7 @@ impl WalletServer {
         };
         match call.mode {
             SuppliedMode::Sign(_) | SuppliedMode::Submit(_) => {
-                check_sep43_envelope_address_forms(call.xdr).map_err(ToolError::Business)?;
+                check_sep43_envelope_to_sign(call.xdr).map_err(ToolError::Business)?;
             }
             SuppliedMode::AuthEntry => {
                 stellar_agent_sep43::signing::check_preimage_address_forms(call.xdr)
@@ -598,7 +598,7 @@ impl WalletServer {
                 (Some((own, shape)), None) => (own, None, shape),
             };
         let now_ms = snapshot.now_ms();
-        if proof.nonce.is_none() && proof.attestation.is_none() {
+        if proof.is_absent() {
             return Err(ToolError::Business(self.sep43_pending_approval(
                 transaction_xdr,
                 shape,
@@ -625,7 +625,6 @@ impl WalletServer {
             kind,
             transaction_xdr,
             proof.nonce.as_deref(),
-            proof.attestation.as_deref(),
             tool,
         )
         .await
@@ -1066,10 +1065,9 @@ impl WalletServer {
             "chain_id": self.context.chain_id.caip2_str(),
             "expires_at_unix_ms": entry.expires_at_unix_ms,
             "reason": entry.reason,
-            "instructions": format!(
-                "Run {} in a terminal, then repeat this call with approval_nonce and \
-                 approval_attestation",
-                stellar_agent_core::approval::approve_hint(&entry.approval_nonce, &profile_name)
+            "instructions": crate::tools::common::approval_instructions(
+                &entry.approval_nonce,
+                &profile_name,
             ),
         });
         Ok(success(serde_json::json!({ "approval": approval })))
@@ -1131,6 +1129,7 @@ impl WalletServer {
         if entry.is_expired(now) {
             return Err(crate::tools::common::approval_required_indistinguishable(
                 &self.profile_name_for_approval(),
+                crate::tools::common::SENDS_NONCE,
             ));
         }
         if matches!(entry.kind, ApprovalKind::Rejected { .. }) {

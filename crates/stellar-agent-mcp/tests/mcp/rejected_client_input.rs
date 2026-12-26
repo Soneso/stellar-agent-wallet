@@ -686,6 +686,69 @@ async fn the_unknown_field_refusal_has_the_exact_text() {
     }
 }
 
+/// The tools that take `approval_nonce` refuse `approval_attestation` with the
+/// reason and open no approval store. A tool without a nonce refuses it as any
+/// unknown field, and `stellar_rule_create_commit` takes it.
+#[tokio::test]
+#[serial_test::serial]
+async fn only_the_rule_commit_takes_an_approval_attestation() {
+    const REASON: &str =
+        ". The wallet reads the recorded approval itself; send approval_nonce only.";
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    let mut server = testnet_server();
+    // Opening the store would create this directory.
+    let approvals = home.path().join("no-approvals");
+    server.set_approval_dir_for_test(approvals.clone());
+    let (answers, _) = answers_up_to_id_2(server.clone(), &after_initialize(b"")).await;
+    let mut taking_a_nonce = Vec::new();
+    for tool in answers.last().unwrap()["result"]["tools"]
+        .as_array()
+        .unwrap()
+    {
+        let name = tool["name"].as_str().unwrap();
+        let empty = serde_json::Map::new();
+        let fields = tool["inputSchema"]["properties"]
+            .as_object()
+            .unwrap_or(&empty);
+        let response = tool_response_on(
+            server.clone(),
+            name,
+            json!({ "approval_nonce": MARKER, "approval_attestation": MARKER }),
+        )
+        .await;
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        if fields.contains_key("approval_attestation") {
+            assert_eq!(name, "stellar_rule_create_commit");
+            assert!(text.contains("have a missing field"), "{text}");
+        } else if fields.contains_key("approval_nonce") {
+            taking_a_nonce.push(name);
+            assert!(
+                text.starts_with(&format!("{name}: unknown field \"approval_attestation\"; "))
+                    && text.ends_with(REASON),
+                "{text}"
+            );
+        } else {
+            assert!(!text.contains(REASON), "{text}");
+        }
+    }
+    taking_a_nonce.sort_unstable();
+    assert_eq!(
+        taking_a_nonce,
+        [
+            "stellar_claim_commit",
+            "stellar_create_account_commit",
+            "stellar_pay_commit",
+            "stellar_sep43_sign_and_submit_transaction",
+            "stellar_sep43_sign_transaction",
+            "stellar_trustline_commit",
+            "stellar_x402_authenticated_payment",
+            "stellar_x402_create_payment",
+        ]
+    );
+    assert!(!approvals.exists(), "no approval store is opened");
+}
+
 /// Off mainnet every classic commit requires its envelope, protocol nonce
 /// and nonce expiry. A commit that omits one answers the same fixed tool
 /// result on all four tools; a present empty envelope refuses

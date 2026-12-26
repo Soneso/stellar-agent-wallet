@@ -38,7 +38,8 @@ use stellar_agent_approval_ui::{
     operator_enroll::start_presence_approval_enroll, start_presence, start_serve,
 };
 use stellar_agent_core::approval::{
-    ApprovalContext, PendingApprovalStore, protected_fixtures::ProtectedConsentFixture,
+    APPROVED_MESSAGE, ApprovalContext, PendingApprovalStore,
+    protected_fixtures::ProtectedConsentFixture,
 };
 
 #[path = "common/trusted_browser.rs"]
@@ -322,7 +323,7 @@ async fn presence_page_drives_real_webauthn() {
         .unwrap();
     wait_ready_without_ceremony(&page).await;
     click(&page, "#presence-approve").await;
-    wait_text(&page, "presence-result", "Status: attested").await;
+    wait_text(&page, "presence-result", APPROVED_MESSAGE).await;
     let store = PendingApprovalStore::open(fixture.store_path()).unwrap();
     let record = store.get(&entry.approval_nonce).unwrap();
     assert!(record.mainnet_presence.is_some());
@@ -762,7 +763,7 @@ async fn signed_origin_browser_consent_and_foreign_origin_refusal() {
     .unwrap();
     wait_ready_without_ceremony(&page).await;
     click(&page, "#presence-approve").await;
-    wait_text(&page, "presence-result", "Status: attested").await;
+    wait_text(&page, "presence-result", APPROVED_MESSAGE).await;
     assert_eq!(
         eval_json(&page, "window.__presenceRpId").await,
         SIGNED_RP_ID
