@@ -1094,6 +1094,13 @@ async fn spent_approval_pays_nothing_again() {
                         .signed_entries_sha256[0],
                 )
             );
+            if resimulation != Resimulation::Ok {
+                let (authorized, withheld) = x402_rows(&approved.fixture.profile);
+                assert_eq!(withheld.len(), 1);
+                assert_eq!(withheld[0]["failure_stage"], "resimulation");
+                assert_eq!(withheld[0]["policy_decision"], "require_approval");
+                assert_eq!(withheld[0]["request_id"], authorized[0]["request_id"]);
+            }
             let retry = approved.pay(tool).await;
             assert_eq!(
                 result_json(&retry)["error"]["code"],

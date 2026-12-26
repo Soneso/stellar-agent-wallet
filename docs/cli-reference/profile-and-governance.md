@@ -830,7 +830,9 @@ An existing pin stays in place, including during nonce rotation.
 The ceremony records `mainnet_enablement_minted` through the
 strict audit writer, stores an installation nonce, then atomically rewrites
 the policy with the profile, the normalized endpoint host, the oracle host,
-and the nonce digest. The oracle host is the host of `oracle_provider_url`,
+and the nonce digest. The row and the result report `rotated` as `true` only when
+the ceremony replaced a stored nonce. With `--rotate` and no stored nonce they report `false`.
+The oracle host is the host of `oracle_provider_url`,
 normalized as the endpoint host is: lowercase, with a nondefault port. A bound
 policy carries `profile`, `endpoint_host`, and `oracle_host` in its
 `[protections]` or `[mainnet]` table.
@@ -1159,9 +1161,10 @@ lowercase hex characters) and a signature of 128 lowercase hex characters. The
 selected owner signs `window_reset_digest` over the profile, chain, store digest,
 generation pair, bounded recorded reason, request id and challenge. The store
 draws a new challenge of 32 bytes under its lock for every reset, so a
-signature authorizes one reset of one store. The recorded reason is bounded to
-50 Unicode characters before signing, and the signed and recorded bytes are
-identical.
+signature authorizes one reset of one store. The recorded reason is redacted
+and then bounded to 50 Unicode characters before signing, and the signed and
+recorded bytes are identical. A secret key in the reason becomes `[REDACTED]`.
+The result shows the redacted reason without that bound.
 An ownerless reset without the flag omits this field.
 The authenticated store retains one latest `reset_consent` record: request id,
 statement digest, owner key fingerprint, and store-clock consumption time.
@@ -1296,7 +1299,8 @@ that cannot be read refuses with `wallet.clock_error` before the keyring opens.
 
 Reset requires a usable audit log and writes `mpp_state_reset` with the
 profile, discarded generation, carried generation, stale flag, and reason before
-mutation. The result adds `carried_records`, `carried_generation` (null on a
+mutation. A secret key in the reason becomes `[REDACTED]` in the row and in the
+result. The result adds `carried_records`, `carried_generation` (null on a
 discard), `stale_carry`, and `warnings`. `discarded_generation` is null when the
 committed counter was absent or malformed. An inaccessible counter refuses
 before audit or mutation. A state file that authenticates while the committed
@@ -1345,7 +1349,7 @@ stellar-agent profile halt default --reason "agent sent unexpected payments"
 State-changing (writes the halt marker and one audit row; no network). The emergency stop: every action on the profile that signs or submits, and every MCP tool that is not read-only, refuses until `profile resume` runs. `stellar_toolset_invoke` applies the check to the tool its action routes to, so a read-only routed action answers. Operator-only.
 
 - `<NAME>` (positional) or `--profile <NAME>`: the profile to halt. Supply exactly one.
-- `--reason <REASON>`: optional, recorded in the marker, the refusal message, and the audit row. A blank reason refuses with `validation.reason_empty`; a reason over 128 characters or holding a control character refuses with `validation.reason_invalid`. Both refusals change nothing.
+- `--reason <REASON>`: optional, recorded in the marker, the refusal message, and the audit row. It is redacted first: a secret key becomes `[REDACTED]`. The limits apply to the reason as typed. A blank reason refuses with `validation.reason_empty`; a reason over 128 characters or holding a control character refuses with `validation.reason_invalid`. Both refusals change nothing.
 - `--output <FORMAT>`: `json` (default) or `table`.
 
 The command loads the profile first. A profile that does not load refuses with the profile's load or reconciliation code and writes no marker; the reason is examined only after the profile loads. It then writes `profiles/<name>.halt` in the data directory: a TOML file holding `halted_at` (RFC 3339 UTC, whole seconds) and the `reason`, written to a temporary file and renamed into place. Halting a halted profile rewrites the marker with the new time and reason. A marker write failure refuses with `io.halt_marker`.
@@ -2241,7 +2245,7 @@ A `pruned_prefix` warning reports `first_file`, the oldest file walked, and
 entry and is authenticated when an audit key is supplied. Verification checks
 every retained entry and bridge, and the warning leaves the verdict successful.
 
-`outbox_pending` counts complete queued consent, rejection, halt, and resume lines. With `--profile` and the profile's log path, verification checks the keyring commitment under the outbox lock after the chain walk. A missing or changed committed prefix, or a complete line past it, fails with `audit.outbox_rows_missing`; a held lock fails with `audit.outbox_busy`. Verification authenticates tagged rows, owner state, and both evidence files under the stored key. An unusable row fails with `audit.outbox_unusable`, and unusable evidence fails with `audit.outbox_evidence_unusable`. The outbox lock is taken through the carrier record, so the check also fails with `audit.carrier_replaced`, `audit.carriers_unbound`, or `audit.carrier_identity_unavailable`. It fails with `audit.outbox_rows_missing` when the retired generation's watched owner state or legacy commitment changed. Under owner state, a dropped tail of queued rows that carry no reference, such as halt and resume rows, passes this check. Without a profile, no commitment is checked. The separate count inspection can report `outbox_torn_tail`, `outbox_unparseable`, or `outbox_unreadable` warnings.
+`outbox_pending` counts complete queued consent, rejection, halt, and resume lines. With `--profile` and the profile's log path, verification checks the keyring commitment under the outbox lock after the chain walk. A missing or changed committed prefix, or a complete line past it, fails with `audit.outbox_rows_missing`; a held lock fails with `audit.outbox_busy`. Verification authenticates tagged rows, owner state, and both evidence files under the stored key. An unusable row, or an outbox that is not a regular file or is over the read limit, fails with `audit.outbox_unusable`, and unusable evidence fails with `audit.outbox_evidence_unusable`. The outbox lock is taken through the carrier record, so the check also fails with `audit.carrier_replaced`, `audit.carriers_unbound`, or `audit.carrier_identity_unavailable`. It fails with `audit.outbox_rows_missing` when the retired generation's watched owner state or legacy commitment changed. Under owner state, a dropped tail of queued rows that carry no reference, such as halt and resume rows, passes this check. Without a profile, no commitment is checked. The separate count inspection can report `outbox_torn_tail`, `outbox_unparseable`, or `outbox_unreadable` warnings.
 
 An `outbox_loss_acknowledged` warning names each loss acknowledgement's file, line, `expected_rows`, and `found_rows`. It leaves the chain verdict unchanged.
 

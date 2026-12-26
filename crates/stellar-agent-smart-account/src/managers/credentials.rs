@@ -4790,7 +4790,8 @@ registered_at_unix_ms = 1700000000000
     /// An override row that cannot be written is warned about without the
     /// rule id; signing goes on to the rule's baseline refusal, whose text
     /// holds no rule id either. The audit directory is read-only and every
-    /// append rotates, so the rotation's rename fails the append.
+    /// append to a file with a row rotates, so the rotation's rename fails the
+    /// append.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -4816,7 +4817,18 @@ registered_at_unix_ms = 1700000000000
         const RULE_ID: u32 = 3_735_928_559;
         let dir = TempDir::new().unwrap();
         let mgr = test_manager_readonly(&dir);
-        let (_arc_writer, sm) = test_signers_manager_with_writer(&dir);
+        let (arc_writer, sm) = test_signers_manager_with_writer(&dir);
+        arc_writer
+            .lock()
+            .unwrap()
+            .write_entry(AuditEntry::new_channel_pool_initialised(
+                "GFUND...FUNDR",
+                2,
+                "txhash...tail",
+                1,
+                "req-first-row",
+            ))
+            .unwrap();
         let _rotation = stellar_agent_core::audit_log::rotation::test_seam::set_rotation_threshold(
             &dir.path().join("audit.jsonl"),
             0,

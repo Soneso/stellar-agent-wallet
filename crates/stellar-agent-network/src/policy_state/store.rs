@@ -1783,7 +1783,7 @@ pub struct ResetRecord<'a> {
     pub profile_name: &'a str,
     /// The profile's CAIP-2 chain identifier.
     pub chain_id: &'a str,
-    /// The reset reason, bounded by the store to
+    /// The reset reason, redacted and then bounded by the store to
     /// [`WINDOW_RESET_REASON_MAX`](stellar_agent_core::audit_log::schema::WINDOW_RESET_REASON_MAX)
     /// characters.
     pub reason: &'a str,

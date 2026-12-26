@@ -39,7 +39,6 @@
 //! never stands in for it.
 
 use std::collections::HashSet;
-use std::fs::File;
 use std::io::{self, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -47,7 +46,10 @@ use std::path::{Path, PathBuf};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
+use super::carriers::entry_exists;
 use super::outbox::OutboxRowRef;
+use super::verify::open_regular_file_io;
+use crate::regular_file::FileAccess;
 
 /// The most records one owner scope holds: reservations, queued and
 /// delivered records, and migration pins together.
@@ -368,9 +370,9 @@ pub(super) fn slot_paths(log_path: &Path) -> [PathBuf; 2] {
 }
 
 /// Reads at most one byte more than a slot holds. A missing file reads as
-/// `None`.
+/// `None`, and an entry that is not a regular file fails without waiting.
 pub(super) fn read_slot(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match File::open(path) {
+    match open_regular_file_io(path, FileAccess::Read) {
         Ok(file) => {
             let mut bytes = Vec::new();
             file.take(SLOT_BYTES as u64 + 1).read_to_end(&mut bytes)?;
@@ -384,7 +386,7 @@ pub(super) fn read_slot(path: &Path) -> io::Result<Option<Vec<u8>>> {
 /// Whether either slot of the log at `log_path` exists.
 pub(super) fn any_slot_exists(log_path: &Path) -> io::Result<bool> {
     for path in slot_paths(log_path) {
-        if path.try_exists()? {
+        if entry_exists(&path)? {
             return Ok(true);
         }
     }

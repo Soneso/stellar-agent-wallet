@@ -1,0 +1,26 @@
+- An audit log without a tip anchor stays readable after a failed append. The next append first replays the file and chains from a row that had already landed. It refuses when the failed append left only part of its row.
+- An audit log whose last row lacks its newline gets that newline before the next append. The next row was written onto the same line, acknowledged, and unreadable.
+- A keyed audit log recovers from a rotation whose log rename failed. The chain-root sidecar moves back with the log. Every later use refused with `audit.rotation_bridge_unusable` before.
+- A keyed open removes the chain-root sidecar that an interrupted prune left behind when the authenticated prune marker proves the deletion. Every later open refused before.
+- The errors and warnings for a broken audit chain name only the position of the entry. They repeated the stored previous hash, which is whatever text the file holds.
+- `profile rotate-audit-key` and the first keyed open read audit archives within a fixed line length and refuse a link or any other file that is not regular. `profile rotate-audit-key` also accepts blank lines before the first entry, as `audit verify` does.
+- An audit log whose directory cannot be listed refuses to open. The checks for an interrupted rotation were skipped without a message.
+- A rotation that cannot create the new active audit file names the I/O failure and the recovery in its `audit.partial_rotation` message, and repeats both in every later refusal.
+- The first row of a new audit file is written only after the directory is synced, so a power failure no longer loses the file and its acknowledged rows.
+- An audit log that holds only blank lines opens as an empty log, and its size alone starts no rotation. The first keyed open stored an unusable tip anchor for it.
+- The audit writer, `audit verify`, and the readers of the log accept the same rows and skip the same blank lines. A row with whitespace around its JSON, or with a malformed timestamp, refuses with `audit.parse_error`. The writer refuses such a last row of the newest archive with `audit.rotation_bridge_unusable`. The writer anchored such a row, and the next open refused the log.
+- An audit log whose newest archive is present and cannot be opened refuses to open and names the cause. The writer started a new chain that `audit verify` refused.
+- The audit lock files are never opened through a link, and a FIFO in their place no longer stalls the wallet. A directory or a socket in their place is named as such. A link without a target in place of the chain-root sidecar or the audit queue counts as present.
+- A secret key in the reason of `profile halt`, `profile reset-window-state`, `profile reset-mpp-state`, or `audit acknowledge-outbox-loss` is recorded and shown as `[REDACTED]`. The audit log held the key, and so did the halt marker, every refusal and status that shows it, and the results of the first three commands. Rows and halt markers that are already written stay as they are.
+- A failed metadata read after an audit append or rotation handoff no longer leaves the writer's entry count ahead of its last hash.
+- `audit reanchor` reports a keyring read failure as such and a readable stored anchor as usable, from one read.
+- The `x402_authorization_withheld` audit row records the decision of its authorized row, and `mpp_authorization_withheld` records `allow`, or the policy's code when the policy refused the charge. They always recorded `allow` and `mpp.authorization_withheld`.
+- The `mainnet_enablement_minted` audit row and the result of `profile enable-protections` report `rotated: true` only when a stored nonce was replaced. `--rotate` alone set it before.
+- `audit verify` and every keyed use refuse an archive that does not end on its rotation handoff with `audit.rotation_gap`. An archive with an entry after its last handoff verified before.
+- `audit verify --profile` and the writer give the same answer for the part of a log that its tip anchor covers. The verification passed a log whose anchored entry did not end at the anchored offset, or whose entries up to it were not the anchored count, and the writer refused it.
+- The audit queue file is read only when it is a regular file, and at most up to the size of a full queue. A link, a directory, or a larger file refuses with `audit.outbox_unusable`. `audit verify --profile` on the profile's own log fails with that code, and `audit verify` without a profile adds an `outbox_unreadable` warning.
+- A queue file that appears while a row is being queued keeps its rows. The append refuses instead of writing into the file, and the next one reads it.
+- The audit queue's replacement file and the consent evidence files are never read or written through a link, and a FIFO in their place no longer stalls the wallet.
+- `audit verify` reports a link without a target in a log file's place with `audit.non_regular_file_log_path`. It reported the file as missing.
+- The readers of the audit log report a broken link between two entries as `previous_entry_hash_mismatch`, the spelling of `audit verify`. They reported `previous_entry_hash mismatch`.
+- The warning about a poisoned audit writer names the existing command `stellar-agent audit verify`, says that audit rows were lost, and asks for a restart of the process. It named a command that does not exist.

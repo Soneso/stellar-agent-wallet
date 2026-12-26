@@ -51,8 +51,8 @@
 //! Only genuinely ownerless state permits unsigned reset.
 //! Owner, pin and signature refusals write no row and change no store,
 //! generation or key. The row records the owner's signature over the profile,
-//! chain, store digest, generation pair, reason bounded to 50 Unicode
-//! characters, request id and the store's challenge.
+//! chain, store digest, generation pair, reason redacted and then bounded to 50
+//! Unicode characters, request id and the store's challenge.
 //!
 //! In either build, unverifiable state of a protected profile refuses with
 //! `policy.window_state_unverifiable`. A verifiable store on any network that
@@ -98,6 +98,7 @@ use clap::{ArgGroup, Args};
 use serde::Serialize;
 use stellar_agent_core::audit_log::BindingCheck;
 use stellar_agent_core::audit_log::KeyPurpose;
+use stellar_agent_core::audit_log::entry::redact_free_text;
 use stellar_agent_core::audit_log::schema::{WindowResetAuthorization, WipedAccrualRecord};
 use stellar_agent_core::audit_log::{AuditEntry, AuditWriter, WriterError, audit_writer_refusal};
 use stellar_agent_core::envelope::Envelope;
@@ -158,7 +159,7 @@ struct ResetWindowStateData {
     profile: String,
     /// Always `true` on success.
     reset: bool,
-    /// The operator-supplied reason, echoed back.
+    /// The operator-supplied reason, redacted. The audit row bounds it as well.
     reason: String,
     /// Live accrual recorded before the mutation.
     wiped: WipedAccrualRecord,
@@ -288,12 +289,13 @@ fn reset_with_owner(
             return 1;
         }
     }
+    let reason = redact_free_text(&args.reason);
     let request_id = Uuid::new_v4().to_string();
     let result = store.reset(
         profile,
         name,
         now_ms,
-        &args.reason,
+        &reason,
         &request_id,
         |record| Ok(sign_reset(record, key)),
         |record, consent| {
@@ -340,7 +342,7 @@ fn reset_with_owner(
     render::render_json(&Envelope::ok(ResetWindowStateData {
         profile: args.profile_name().to_owned(),
         reset: true,
-        reason: args.reason.clone(),
+        reason,
         wiped: outcome.accrual,
     }));
     0

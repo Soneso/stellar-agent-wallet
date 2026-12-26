@@ -117,7 +117,8 @@ pub(crate) struct HaltArgs {
     #[arg(long, value_name = "NAME", help = help::PROFILE_INSTEAD_OF_NAME)]
     profile: Option<String>,
 
-    /// Why you halt it, at most 128 characters. Every refusal repeats it.
+    /// Why you halt it, at most 128 characters. Every refusal repeats it; a secret
+    /// key in it is replaced with `[REDACTED]`.
     #[arg(long)]
     reason: Option<String>,
 
@@ -188,7 +189,7 @@ struct HaltCommandData {
     /// The marker's timestamp, after a halt.
     #[serde(skip_serializing_if = "Option::is_none")]
     halted_at: Option<String>,
-    /// The marker's reason, after a halt that gave one.
+    /// The marker's redacted reason, after a halt that gave one.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     /// Whether a marker existed before a resume.

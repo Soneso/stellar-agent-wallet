@@ -30,7 +30,7 @@ use stellar_xdr::{HostFunction, InvokeContractArgs, ScAddress, ScSymbol, ScVal, 
 use tracing::warn;
 
 use stellar_agent_core::audit_log::AuditWriter;
-use stellar_agent_core::audit_log::entry::{AuditEntry, redact_decision_reason};
+use stellar_agent_core::audit_log::entry::{AuditEntry, redact_free_text};
 use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
 use stellar_agent_core::policy::v1::PolicyEngineV1;
 use stellar_agent_core::policy::v1::bundle::{
@@ -2252,7 +2252,7 @@ struct SubmitDeniedRow {
 /// - Every other error writes a row at the phase of
 ///   `map_sa_error_to_multicall_phase` and becomes [`SaError::MulticallFailed`]
 ///   in that phase, with the reason `submit error: <wire code>: <message>`. The
-///   reason passes [`redact_decision_reason`]; the row holds no message.
+///   reason passes [`redact_free_text`]; the row holds no message.
 fn classify_submit_failure(sa_err: SaError) -> (Option<SubmitDeniedRow>, SaError) {
     match sa_err {
         SaError::AfterSignedRequest(source, ledger) => {
@@ -2282,7 +2282,7 @@ fn classify_submit_failure(sa_err: SaError) -> (Option<SubmitDeniedRow>, SaError
                 SaError::MulticallFailed { .. } => other,
                 _ => SaError::MulticallFailed {
                     phase,
-                    redacted_reason: redact_decision_reason(&format!(
+                    redacted_reason: redact_free_text(&format!(
                         "submit error: {}: {other}",
                         other.wire_code()
                     )),

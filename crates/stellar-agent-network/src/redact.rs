@@ -4,7 +4,7 @@
 //! Stellar RPC transport layer before those strings cross CLI, MCP, or SEP
 //! protocol wire boundaries.
 
-use stellar_agent_core::audit_log::entry::redact_decision_reason;
+use stellar_agent_core::audit_log::entry::redact_free_text;
 pub use stellar_agent_core::redact::{redact_url_authority, redact_url_userinfo};
 
 /// Redacts every URL in an RPC error display string to authority only.
@@ -156,9 +156,10 @@ pub fn escape_server_text(text: &str) -> String {
 
 /// Renders server-derived text for an error or a refusal reason.
 ///
-/// [`redact_decision_reason`] first shortens the strkeys it recognizes to their
-/// first and last five characters, and each 64-character lowercase hex hash to
-/// its first and last eight. The bound applies to the shortened text, so a cut
+/// [`redact_free_text`] first replaces each secret key and hash-x signer
+/// with `[REDACTED]`, and shortens the other strkeys it recognizes to their
+/// first and last five characters and each 64-character lowercase hex hash to
+/// its first and last eight. The bound applies to the redacted text, so a cut
 /// leaves no longer part of an address or a hash.
 ///
 /// The body is the one [`escape_server_text`] builds from that text, wrapped in
@@ -167,7 +168,7 @@ pub fn escape_server_text(text: &str) -> String {
 /// `""`.
 #[must_use]
 pub fn quote_server_text(text: &str) -> String {
-    let (body, cut) = render_server_text(&redact_decision_reason(text));
+    let (body, cut) = render_server_text(&redact_free_text(text));
     let mut out = String::with_capacity(body.len() + 2 + CUT_MARKER.len());
     out.push('"');
     out.push_str(&body);

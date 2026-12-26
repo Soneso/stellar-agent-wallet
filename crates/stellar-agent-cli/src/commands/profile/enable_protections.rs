@@ -690,7 +690,7 @@ pub(super) fn execute(
         profile: name.into(),
         endpoint_host: host.clone(),
         installation_nonce_sha256: digest.clone(),
-        rotated: args.rotate,
+        rotated: exists,
     };
     // The audit row precedes the nonce, and the nonce precedes the policy
     // rewrite. A rewrite that fails after the nonce write leaves a stored
@@ -714,7 +714,7 @@ pub(super) fn execute(
         "installation_nonce_sha256": digest,
         "policy_path": policy_path,
         "policy_needs_signature": true,
-        "rotated": args.rotate,
+        "rotated": exists,
         "next": next,
         "spending_summary": spending_summary,
     }))
@@ -3293,6 +3293,26 @@ mod tests {
         let rotated: Vec<_> = rows.iter().map(|row| row["rotated"].as_bool()).collect();
         assert_eq!(rotated, vec![Some(false), Some(true)], "{audit}");
         fixture.sign_rewritten_and_verify(2);
+    }
+    #[test]
+    #[serial]
+    fn rotate_without_a_stored_nonce_reports_no_rotation() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fixture = Fixture::new();
+        fixture.args.rotate = true;
+        assert!(get(&fixture.nonce_ref()).is_none());
+        let output = fixture.run().unwrap();
+        assert_eq!(output["rotated"], false, "{output}");
+        let audit = std::fs::read_to_string(fixture.dir.path().join("audit.jsonl")).unwrap();
+        let rows: Vec<serde_json::Value> = audit
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1, "{audit}");
+        assert_eq!(rows[0]["kind"], "mainnet_enablement_minted");
+        assert_eq!(rows[0]["rotated"], false);
     }
     #[test]
     #[serial]

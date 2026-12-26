@@ -132,6 +132,16 @@ pub struct AuthorizedCharge<'a> {
     pub value_effects: &'a ValueEffects,
 }
 
+/// Failure stage of a charge the wallet's policy refused.
+///
+/// The withheld row records the policy's code for this stage and the next one,
+/// and `allow` for every other, so the commit and the row share the names.
+const POLICY_REFUSAL_STAGE: &str = "policy_refusal";
+
+/// Failure stage of a charge the wallet's policy refused when the refusal could
+/// not be stored in the authorization's record.
+const POLICY_REFUSAL_PERSIST_FAILED_STAGE: &str = "policy_refusal_persist_failed";
+
 /// Non-secret context for a best-effort withheld-authorization audit event.
 pub struct WithheldCharge<'a> {
     /// Durable record after the safest available terminal transition, or the
@@ -509,9 +519,9 @@ where
             BeforeSignError::PolicyRefused(error) => {
                 let refused = state_store.mark_refused(authorization_id, now_unix);
                 let failure_stage = if refused.is_ok() {
-                    "policy_refusal"
+                    POLICY_REFUSAL_STAGE
                 } else {
-                    "policy_refusal_persist_failed"
+                    POLICY_REFUSAL_PERSIST_FAILED_STAGE
                 };
                 notify_withheld(
                     &record,
@@ -799,12 +809,24 @@ pub async fn commit_with_audit(
             )
         },
         |withheld| {
+            let policy_decision = match withheld.failure_stage {
+                POLICY_REFUSAL_STAGE | POLICY_REFUSAL_PERSIST_FAILED_STAGE => {
+                    // The caller still needs the refusal, so it stays in place.
+                    let code = wallet_refusal
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.as_ref().map(WalletError::code));
+                    PolicyDecision::Deny(code.unwrap_or(withheld.failure_stage).to_owned())
+                }
+                _ => PolicyDecision::Allow,
+            };
             let entry = AuditEntry::new_mpp_authorization_withheld(
                 authorization_id_hash(withheld.record.authorization_id()),
                 hex::encode(withheld.record.fingerprint()),
                 withheld.failure_stage,
                 withheld.key_access_began,
                 withheld.policy_budget_consumed,
+                policy_decision,
                 uuid::Uuid::new_v4().to_string(),
             );
             // The primary error is what the caller sees; a withheld row that
@@ -2060,6 +2082,9 @@ mod tests {
                         withheld.failure_stage,
                         withheld.key_access_began,
                         withheld.policy_budget_consumed,
+                        stellar_agent_core::audit_log::PolicyDecision::Deny(
+                            withheld.failure_stage.to_owned(),
+                        ),
                         "request",
                     );
                 row = Some(serde_json::to_value(entry).expect("audit row"));

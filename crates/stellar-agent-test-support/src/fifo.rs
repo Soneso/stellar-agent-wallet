@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
-/// The time [`read_planted_fifo`] gives a reader. A reader that does not wait
+/// The time [`run_without_waiting`] gives a call. A call that does not wait
 /// returns within milliseconds; the rest is for a loaded test host.
 const READ_LIMIT: Duration = Duration::from_secs(5);
 
@@ -65,23 +65,38 @@ pub fn read_planted_fifo<T: Send + 'static>(
     read: impl FnOnce() -> T + Send + 'static,
 ) -> T {
     make_fifo(path);
+    run_without_waiting(path, read)
+}
+
+/// Runs `call` on another thread and returns what it returned.
+///
+/// For a test that plants something other than a FIFO at `path`, or plants it
+/// only while `call` runs; [`read_planted_fifo`] serves the others.
+///
+/// # Panics
+///
+/// When `call` waits for a writer of a FIFO at `path`, or panics itself.
+pub fn run_without_waiting<T: Send + 'static>(
+    path: &Path,
+    call: impl FnOnce() -> T + Send + 'static,
+) -> T {
     let (done, returned) = channel();
-    let reader = std::thread::spawn(move || {
-        let _ = done.send(read());
+    let caller = std::thread::spawn(move || {
+        let _ = done.send(call());
     });
     match returned.recv_timeout(READ_LIMIT) {
         Ok(result) => {
-            reader.join().unwrap();
+            caller.join().unwrap();
             result
         }
         // The thread dropped its sender without sending: it panicked.
-        Err(RecvTimeoutError::Disconnected) => match reader.join() {
+        Err(RecvTimeoutError::Disconnected) => match caller.join() {
             Err(panic) => std::panic::resume_unwind(panic),
-            Ok(()) => panic!("the reader ended without reporting"),
+            Ok(()) => panic!("the call ended without reporting"),
         },
         Err(RecvTimeoutError::Timeout) => {
             release_fifo(path);
-            panic!("reading the FIFO at {} waited for a writer", path.display());
+            panic!("the call waited on the FIFO at {}", path.display());
         }
     }
 }

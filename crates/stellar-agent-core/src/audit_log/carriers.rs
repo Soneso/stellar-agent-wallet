@@ -58,7 +58,7 @@ fn retired_path(log: &Path, generation: u64, collision: u64) -> PathBuf {
 /// [`WriterError::Io`] when the directory cannot be read, or of kind
 /// `AlreadyExists` when every collision suffix is taken.
 pub(super) fn retired_name(log: &Path, generation: u64) -> Result<Option<String>, WriterError> {
-    if !outbox_path(log).try_exists()? {
+    if !entry_exists(&outbox_path(log))? {
         return Ok(None);
     }
     for collision in 0..=u64::MAX {
@@ -82,7 +82,7 @@ pub(super) fn retired_name(log: &Path, generation: u64) -> Result<Option<String>
 /// existing destination.
 pub(super) fn retire_to(log: &Path, name: &str) -> Result<bool, WriterError> {
     let outbox = outbox_path(log);
-    if !outbox.try_exists()? {
+    if !entry_exists(&outbox)? {
         return Ok(true);
     }
     match rename_no_replace(&outbox, &log.with_file_name(name)) {
@@ -192,7 +192,7 @@ fn retired_names_exhausted(generation: u64) -> WriterError {
 ///
 /// [`io::Error`] when the entry cannot be inspected for a reason other than
 /// its absence.
-fn entry_exists(path: &Path) -> io::Result<bool> {
+pub(super) fn entry_exists(path: &Path) -> io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -288,7 +288,7 @@ pub(super) fn finish(
     let outbox = outbox_path(log);
     if let Some(name) = retired {
         let retired = log.with_file_name(name);
-        if outbox.try_exists()? && !entry_exists(&retired)? {
+        if entry_exists(&outbox)? && !entry_exists(&retired)? {
             rename_no_replace(&outbox, &retired)?;
         }
     }
@@ -397,6 +397,34 @@ mod tests {
             );
         }
         test_seam::set_exclusive_rename_unsupported(false);
+    }
+
+    /// A link without a target at the outbox's name is an outbox that stands
+    /// there: it gets a retired name and moves to it, and nothing replaces it.
+    #[cfg(unix)]
+    #[test]
+    fn an_outbox_link_without_a_target_is_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("audit.jsonl");
+        let plant = || std::os::unix::fs::symlink("missing-target", outbox_path(&log)).unwrap();
+        let target = |path: &Path| std::fs::read_link(path).unwrap();
+        plant();
+        let name = retired_name(&log, 3).unwrap().unwrap();
+        assert!(retire_to(&log, &name).unwrap());
+        assert_eq!(
+            target(&log.with_file_name(&name)),
+            Path::new("missing-target")
+        );
+
+        plant();
+        let name = retired_name(&log, 3).unwrap().unwrap();
+        write_stage(&log, 4, b"staged\n").unwrap();
+        finish(&log, 4, Some(&name)).unwrap();
+        assert_eq!(
+            target(&log.with_file_name(&name)),
+            Path::new("missing-target")
+        );
+        assert_eq!(std::fs::read(outbox_path(&log)).unwrap(), b"staged\n");
     }
 
     /// Collision suffixes 0 through 1,000 of generation 3 are taken, and on

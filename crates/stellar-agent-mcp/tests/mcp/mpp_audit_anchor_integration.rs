@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serial_test::serial;
-use stellar_agent_core::profile::ownership::mpp_state_absent;
+use stellar_agent_core::profile::ownership::{mpp_state_absent, mpp_state_path};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_mcp::server::WalletServer;
 use stellar_agent_mpp::{ChallengeInput, HttpRequestContext};
@@ -604,10 +604,15 @@ async fn mpp_charge_commit_refuses_tip_anchor_mismatch_when_the_log_is_rolled_ba
     );
 }
 
+/// The MPP store lock a test holds, so a state transition cannot be saved.
+type HeldStoreLock = std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>;
+
 /// A sibling authorization reserves after evaluation and before accounting.
+/// With a lock path it also takes that lock at the accounting and keeps it.
 #[derive(Debug)]
 struct CompetingAuthorization(
     stellar_agent_core::policy::v1::criteria::per_period_cap::PerPeriodCapCriterion,
+    Option<(std::path::PathBuf, HeldStoreLock)>,
 );
 
 impl stellar_agent_core::policy::v1::criteria::Criterion for CompetingAuthorization {
@@ -636,6 +641,14 @@ impl stellar_agent_core::policy::v1::criteria::Criterion for CompetingAuthorizat
         stellar_agent_network::policy_state::PersistedWindowStore::for_profile(ctx.profile_name)
             .record_authorized(ctx.profile, &entries)
             .expect("the sibling authorization fits alone");
+        if let Some((path, held)) = &self.1 {
+            let lock = std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("the store lock file exists");
+            lock.try_lock().expect("the store lock is free");
+            *held.lock().unwrap() = Some(lock);
+        }
         Ok(entries)
     }
 }
@@ -644,7 +657,24 @@ impl stellar_agent_core::policy::v1::criteria::Criterion for CompetingAuthorizat
 #[tokio::test]
 #[serial]
 async fn mpp_accounting_cap_refusal_withholds_the_credential() {
-    const PROFILE: &str = "mpp-admission";
+    assert_cap_refusal_withholds("mpp-admission", [0x6d; 32], "policy_refusal").await;
+}
+
+/// The withheld row keeps the policy's code when the refusal cannot be saved.
+#[tokio::test]
+#[serial]
+async fn an_unsaved_mpp_policy_refusal_records_the_policy_code() {
+    assert_cap_refusal_withholds(
+        "mpp-admission-unsaved",
+        [0x7b; 32],
+        "policy_refusal_persist_failed",
+    )
+    .await;
+}
+
+/// Commits a charge that the cap refuses at its accounting and asserts the
+/// refusal and its withheld row at `stage`.
+async fn assert_cap_refusal_withholds(profile_name: &str, seed: [u8; 32], stage: &str) {
     use stellar_agent_core::policy::Decision;
     use stellar_agent_core::policy::v1::PolicyEngineV1;
     use stellar_agent_core::policy::v1::criteria::per_period_cap::{PerPeriodCapCriterion, Window};
@@ -661,13 +691,12 @@ async fn mpp_accounting_cap_refusal_withholds_the_credential() {
     let _home = StellarAgentHomeGuard::new(home.path());
     keyring_mock::install().unwrap();
     install_test_nonce_key(241);
-    let seed = [0x6d; 32];
     let payer = gstrkey_for_seed(seed);
     keyring_core::Entry::new(SIGNER_SERVICE, &payer)
         .unwrap()
         .set_password(&sstrkey_for_seed(seed))
         .unwrap();
-    crate::common::store_named_signer_identity(PROFILE, SIGNER_SERVICE, &payer, seed);
+    crate::common::store_named_signer_identity(profile_name, SIGNER_SERVICE, &payer, seed);
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(SponsoredSimulateResponder::new(payer_sc_address(&payer)))
@@ -676,12 +705,18 @@ async fn mpp_accounting_cap_refusal_withholds_the_credential() {
         .mount(&mock)
         .await;
     let mut profile =
-        Profile::builder_testnet_named(PROFILE, SIGNER_SERVICE, &payer, "n-svc", "n-acct")
+        Profile::builder_testnet_named(profile_name, SIGNER_SERVICE, &payer, "n-svc", "n-acct")
             .with_noop_engine()
             .build();
     profile.rpc_url = mock.uri();
     crate::common::install_test_audit_key(&mut profile);
     let mut server = WalletServer::new(profile.clone()).unwrap();
+    let held = HeldStoreLock::default();
+    let store_lock = (stage == "policy_refusal_persist_failed").then(|| {
+        let mut path = mpp_state_path(home.path(), profile_name).into_os_string();
+        path.push(".lock");
+        (std::path::PathBuf::from(path), held.clone())
+    });
     let engine = PolicyEngineV1::new(
         PolicyDocument {
             version: 1,
@@ -698,28 +733,32 @@ async fn mpp_accounting_cap_refusal_withholds_the_credential() {
                         Window::parse("1d").unwrap(),
                         15_000_000,
                     ),
+                    store_lock,
                 ))],
                 decision: Decision::Allow,
                 allow_opaque_signing: false,
             }],
         },
-        PROFILE.into(),
+        profile_name.into(),
     );
     server.set_policy_engine_for_test(std::sync::Arc::new(engine));
-    let result = prepare_and_commit(&server, PROFILE, 3).await;
+    let result = prepare_and_commit(&server, profile_name, 3).await;
     let (code, _, _) = crate::common::assert_business_envelope(&result);
     assert_eq!(code, "policy.deny.per_period_cap_exceeded");
     assert!(result_json(&result)["data"]["credential"].is_null());
+    let row = single_row(&profile, "mpp_authorization_withheld");
+    assert_eq!(row["failure_stage"], stage);
+    assert_eq!(row["policy_budget_consumed"], false);
     assert_eq!(
-        single_row(&profile, "mpp_authorization_withheld")["policy_budget_consumed"],
-        false
+        row["policy_decision"],
+        serde_json::json!({"deny": "policy.deny.per_period_cap_exceeded"})
     );
     let window = PolicyStateStore::new();
-    PersistedWindowStore::for_profile(PROFILE)
-        .load_into(PROFILE, &profile, &window)
+    PersistedWindowStore::for_profile(profile_name)
+        .load_into(profile_name, &profile, &window)
         .unwrap();
     let key = StateKey::new(
-        PROFILE,
+        profile_name,
         1,
         &stellar_agent_core::policy::v1::value::asset_normalise(CONTRACT),
         86_400,
@@ -789,6 +828,7 @@ async fn x402_accounting_cap_refusal_withholds_the_payment_signature() {
                         Window::parse("1d").unwrap(),
                         15_000_000,
                     ),
+                    None,
                 ))],
                 decision: Decision::Allow,
                 allow_opaque_signing: false,
@@ -942,6 +982,7 @@ fn assert_withheld_after_booking(
     assert_eq!(row["failure_stage"], stage);
     assert_eq!(row["key_access_began"], key_access_began);
     assert_eq!(row["policy_budget_consumed"], true);
+    assert_eq!(row["policy_decision"], "allow");
     assert_eq!(
         row["authorization_id_hash"],
         sha256_hex(

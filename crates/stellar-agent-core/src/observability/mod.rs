@@ -1299,7 +1299,7 @@ fn trim_escapes<'a>(
 /// replaced only when all its bytes are ASCII, so its end is a char boundary.
 ///
 /// Returns `(output, did_replace)`.
-fn redact_strkeys(input: &str) -> (String, bool) {
+pub(crate) fn redact_strkeys(input: &str) -> (String, bool) {
     let bytes = input.as_bytes();
     let len = bytes.len();
     if len < SENSITIVE_STRKEY_LEN {

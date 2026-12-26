@@ -20,7 +20,7 @@ use stellar_agent_core::policy::v1::criteria::state_store::{StateKey, WindowEntr
 use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile, generation_account};
 use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_agent_test_support::StellarAgentHomeGuard;
-use stellar_agent_test_support::rejected_value::assert_no_marker_in_text;
+use stellar_agent_test_support::rejected_value::{assert_no_marker_in_text, seed_marker};
 
 const HEADLESS_KEY: [u8; 32] = [0x4b; 32];
 const NAME: &str = "reset-ceremony";
@@ -286,8 +286,9 @@ fn lock(path: &Path) -> HeldFileLock {
 #[serial]
 fn reset_row_and_output_carry_the_wiped_accrual_and_chain() {
     let f = Fixture::new(true);
-    let output = f.run();
+    let output = f.run_owner(None, &format!("repair {}", seed_marker()));
     assert_eq!(output["ok"], true, "{output}");
+    assert_eq!(output["data"]["reason"], "repair [REDACTED]");
     let rows = verified_audit_entries_from_path(&f.profile.audit_log_path);
     let row = rows
         .iter()

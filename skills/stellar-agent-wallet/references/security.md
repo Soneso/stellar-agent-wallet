@@ -452,7 +452,7 @@ retained.
 
 Each entry carries a timestamp, the tool name, the chain id, the argument key
 names (`arg_keys`), the envelope hash, the nonce id, the policy decision
-(`allow` / `deny:<reason>` / `require_approval`), an optional decision reason, a
+(`allow` / `{"deny": "<code>"}` / `require_approval`), an optional decision reason, a
 request id, the event kind, and the previous entry's hash. Each entry is
 hash-chained to the one before it; each file carries a root-HMAC sidecar signed
 with the profile's audit key.

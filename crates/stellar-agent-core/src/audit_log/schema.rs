@@ -697,9 +697,14 @@ pub fn bound_recorded_str(s: &str) -> String {
 /// the retained count and the entry tag.
 pub const WINDOW_RESET_REASON_MAX: usize = 50;
 
-/// Bounds a reset reason before both signing and recording it.
+/// Redacts and then bounds a reset reason, before both signing and recording it:
+/// the owner signs the text the row holds. The bound is shorter than a secret
+/// key, so it must not run on text that can still hold one.
 pub fn bound_window_reset_reason(reason: &str) -> String {
-    reason.chars().take(WINDOW_RESET_REASON_MAX).collect()
+    super::entry::redact_free_text(reason)
+        .chars()
+        .take(WINDOW_RESET_REASON_MAX)
+        .collect()
 }
 
 /// The pinned owner's authorization of a window-state reset.
@@ -3781,7 +3786,8 @@ pub enum EventKind {
         approval_present: bool,
     },
 
-    /// An MPP credential was withheld after key access or construction.
+    /// An MPP credential was withheld, before or after key access. The policy
+    /// refused the charge, or another step failed; `failure_stage` names it.
     MppAuthorizationWithheld {
         /// SHA-256 authorization-id digest, hex encoded.
         authorization_id_hash: String,
@@ -3880,7 +3886,7 @@ pub enum EventKind {
     PolicyWindowStateReset {
         /// The profile whose window-state store was reset.
         profile: String,
-        /// Operator-supplied reason for the reset (bounded to
+        /// Operator-supplied reason for the reset (redacted, then bounded to
         /// [`WINDOW_RESET_REASON_MAX`] characters at construction).
         reason: String,
         /// Snapshot recorded before mutation; absent in older rows.
@@ -3926,7 +3932,7 @@ pub enum EventKind {
         /// the last committed one; absent when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stale_carry: bool,
-        /// Bounded operator reason.
+        /// Redacted and bounded operator reason.
         reason: String,
     },
 
@@ -3940,7 +3946,7 @@ pub enum EventKind {
         profile: String,
         /// The `halted_at` timestamp written into the marker.
         halted_at: String,
-        /// The operator's reason, when one was given (bounded to
+        /// The operator's reason, when one was given (redacted, then bounded to
         /// [`RECORDED_STR_MAX`] characters at construction).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -4011,7 +4017,7 @@ pub enum EventKind {
         expected_rows: u64,
         /// Number of complete lines found in the outbox.
         found_rows: u64,
-        /// Bounded operator-supplied reason.
+        /// Redacted and bounded operator-supplied reason.
         reason: String,
         /// Decided approvals removed from the approval inbox before this row.
         revoked_approvals: usize,
@@ -4072,14 +4078,16 @@ pub enum EventKind {
 ///   fixture list is one longer than the constant, and the test fails.
 /// - This constant bumped without adding a fixture: the fixture list is one
 ///   short, and the test fails.
-/// - Two variants mapped to the same wire tag: the uniqueness assertion fails.
+/// - Two fixtures with the same wire tag: the uniqueness assertion fails.
+/// - A wire tag that differs from the verifier test's label for its variant:
+///   the label assertion fails.
 ///
 /// What they do NOT catch: a variant added with its compiler-forced match arms
 /// and NEITHER a fixture NOR a bump. The counts still agree at the old value and
 /// the test stays green, leaving the new variant unpinned by any tag assertion.
 /// Closing that would need the count derived from the enum itself, which needs a
 /// derive macro this workspace does not carry.
-pub const EVENT_KIND_VARIANT_COUNT: usize = 84;
+pub const EVENT_KIND_VARIANT_COUNT: usize = 85;
 
 /// Why an [`EventKind::AuditTipAnchored`] row was written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

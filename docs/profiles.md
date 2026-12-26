@@ -920,6 +920,7 @@ reason = "agent sent unexpected payments"
 `halted_at` is an RFC 3339 UTC timestamp in whole seconds, naming a date that
 exists, from 1970 to 2099. `reason` is optional; when present, it must contain
 non-whitespace text, be at most 128 characters, and hold no control characters.
+`profile halt` replaces a secret key in it with `[REDACTED]`.
 No other key is accepted, and the file is at most 4096 bytes.
 
 After applicable structural, build, and endpoint refusals, every action that signs or submits refuses with

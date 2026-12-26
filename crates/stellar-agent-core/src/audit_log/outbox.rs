@@ -100,10 +100,14 @@
 //! An append admits at most [`MAX_OUTBOX_ROWS`] queued rows and refuses the
 //! next with [`WriterError::OutboxFull`]; it never evicts a queued row. It
 //! measures the row as a keyed writer appends it, entry tag included, and
-//! refuses a row over [`MAX_ROW_BYTES`](super::writer::MAX_ROW_BYTES) with
+//! refuses a row over [`MAX_ROW_BYTES`] with
 //! [`WriterError::OutboxRowTooLarge`]. Neither refusal appends the candidate
 //! row or stores its consent, and every admitted row fits the writer's byte
 //! cap. Both refuse before the first write, so the outbox stays as it was.
+//!
+//! Every reader of the queue opens a regular file only, without following a
+//! link, and reads no more than a full queue can hold. Any other entry at the
+//! path, and a larger file, refuse with [`WriterError::OutboxUnusable`].
 //!
 //! # Drain
 //!
@@ -278,7 +282,7 @@ use super::tip_anchor::{TipAnchorStore, TipAnchorStoreError};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -291,10 +295,12 @@ use super::consent_evidence::{
 use super::entry::AuditEntry;
 use super::lock::{AuditWriterLock, BoundCarrierLock, Carrier};
 use super::schema::EventKind;
+use super::verify::{open_regular_file_io, read_bounded};
 use super::writer::{
-    WriterError, basename_lossy_path as basename, sidecar_path, utf8_log_file_name,
+    MAX_ROW_BYTES, WriterError, basename_lossy_path as basename, sidecar_path, utf8_log_file_name,
 };
 use crate::error::{ApprovalFailure, WalletError};
+use crate::regular_file::{self, FileAccess, FinalLink, RegularFileError};
 
 /// Commitment to the complete lines queued in one outbox.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1142,7 +1148,9 @@ fn load_state(store: &dyn TipAnchorStore, generation: u64) -> Result<OutboxState
 ///   [`WriterError::RetiredOutboxChanged`] for changed retired watched state.
 /// - [`WriterError::TipAnchorStore`] when the commitment or the record cannot
 ///   be read.
-/// - [`WriterError::Io`] when the outbox cannot be read.
+/// - [`WriterError::Io`] when the outbox cannot be read, and
+///   [`WriterError::OutboxUnusable`] when it is not a regular file or is over
+///   the read limit.
 /// - [`WriterError::OutboxRowsMissing`] for a missing or changed committed
 ///   prefix, an untagged line past it, or a tagged row past it out of place.
 /// - [`WriterError::OutboxUnusable`] and [`WriterError::OutboxRowKindRefused`]
@@ -1722,7 +1730,8 @@ impl AuditOutbox {
     /// - [`WriterError::OutboxRowsMissing`], for an unkeyed outbox, when
     ///   committed rows are lost or changed, a missing file included, or when
     ///   a complete line follows them. The file is neither created nor changed.
-    /// - [`WriterError::OutboxUnusable`], for a keyed outbox, when the first
+    /// - [`WriterError::OutboxUnusable`] when the outbox is not a regular file or
+    ///   is over the read limit, and, for a keyed outbox, when the first
     ///   generation line does not parse, has no reloadable key, or does not
     ///   verify under the held or the reloaded key.
     /// - [`WriterError::OutboxFull`] when the outbox holds [`MAX_OUTBOX_ROWS`]
@@ -1786,7 +1795,7 @@ impl AuditOutbox {
             return self.prepare_keyed(lock, key);
         }
         let state = load_state(self.state.as_ref(), lock.generation())?;
-        let (file, bytes) = open_existing_outbox(&self.path)?;
+        let (file, bytes) = open_existing_outbox(&self.path, FileAccess::ReadWrite)?;
         if file.is_none() && state.pending > 0 {
             return Err(WriterError::OutboxRowsMissing {
                 recorded: state.pending,
@@ -1832,7 +1841,7 @@ impl AuditOutbox {
         lock: BoundCarrierLock,
         key: &Zeroizing<[u8; 32]>,
     ) -> Result<PreparedOutboxAppend<'_>, WriterError> {
-        let (file, bytes) = open_existing_outbox(&self.path)?;
+        let (file, bytes) = open_existing_outbox(&self.path, FileAccess::ReadWrite)?;
         lock.check_generation(self.state.as_ref())?;
         let lines = parse_lines(&bytes).lines;
         let header = first_generation(&lines)?;
@@ -2030,9 +2039,12 @@ impl PreparedOutboxAppend<'_> {
         let (mut file, created) = match self.file.take() {
             Some(file) => (file, false),
             None => {
-                let file = open_outbox_0600(&outbox.path)?;
+                let created = create_new_0600(&outbox.path);
                 // A handle opened here is checked as preparation checks its own.
+                // The check runs first for a failed creation too: a binding that
+                // started a new generation explains a queue that appeared.
                 self.lock.check_generation(outbox.state.as_ref())?;
+                let file = created.map_err(|e| queue_creation_refusal(&outbox.path, e))?;
                 (file, true)
             }
         };
@@ -2101,6 +2113,26 @@ fn roll_back(file: &File, path: &Path, len: u64) -> io::Result<()> {
 /// refuses with [`WriterError::OutboxFull`] and never evicts a queued row.
 pub const MAX_OUTBOX_ROWS: usize = 64;
 
+/// Length of the longest generation line, newline included: the one of the
+/// generation [`u64::MAX`], with its 20 digits.
+const MAX_GENERATION_LINE_BYTES: u64 = 110;
+
+/// Most bytes read from the queue file.
+///
+/// A full queue is one generation line and [`MAX_OUTBOX_ROWS`] rows, and
+/// [`refuse_undeliverable_row`] keeps every queued row within
+/// [`MAX_ROW_BYTES`]. The bound counts bytes and not rows: a queue of an older
+/// version can hold more rows, each far below that length.
+const OUTBOX_READ_CAP: u64 = MAX_OUTBOX_ROWS as u64 * MAX_ROW_BYTES + MAX_GENERATION_LINE_BYTES;
+
+/// [`WriterError::OutboxUnusable`] reason for a queue path that names a link, a
+/// directory, or any other entry that is not a regular file.
+const OUTBOX_NOT_REGULAR_REASON: &str = "queue that is not a regular file";
+
+/// [`WriterError::OutboxUnusable`] reason for a queue file longer than
+/// [`OUTBOX_READ_CAP`].
+const OUTBOX_TOO_LARGE_REASON: &str = "queue file over the read limit";
+
 // The v1 owner item must fit Windows Credential Manager's 2560-byte UTF-16 limit.
 const MAX_OWNER_V1_RECENT_DIGESTS: usize = 15;
 
@@ -2120,29 +2152,25 @@ fn refuse_undeliverable_row(entry: &AuditEntry) -> Result<(), WriterError> {
     }
 }
 
-/// Opens the outbox for reading and writing, creating it with mode `0600` on
-/// Unix. Never `O_APPEND`: an append seeks to the end itself, under the lock.
-fn open_outbox_0600(path: &Path) -> io::Result<File> {
+/// Creates the file at `path` for reading and writing, with mode `0600` on Unix.
+///
+/// The creation is exclusive: it follows no link, waits on no FIFO, and leaves
+/// whatever stands at the path untouched. The file is not opened for append,
+/// so a caller seeks to the end itself.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::AlreadyExists`] when an entry of any kind stands at the
+/// path, and the creation's own error otherwise.
+fn create_new_0600(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)
+        options.mode(crate::file_lock::OWNER_READ_WRITE_MODE);
     }
-    #[cfg(not(unix))]
-    {
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-    }
+    options.open(path)
 }
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {
@@ -2230,18 +2258,63 @@ fn repair_torn_tail(file: &File, path: &Path, extent: Extent) -> Result<(), Writ
     Ok(())
 }
 
-/// Opens an existing outbox for reading and writing and reads it.
+/// Opens the queue file at `path` with `access`, or returns `None` when no
+/// file is there.
+///
+/// The open follows no link and never waits; see
+/// [`regular_file::open_regular_file`].
+///
+/// # Errors
+///
+/// [`WriterError::OutboxUnusable`] with [`OUTBOX_NOT_REGULAR_REASON`] for a
+/// link, a directory, or any other entry that is not a regular file, and
+/// [`WriterError::Io`] when a regular file cannot be opened.
+fn open_outbox(path: &Path, access: FileAccess) -> Result<Option<File>, WriterError> {
+    match regular_file::open_regular_file(path, FinalLink::Refuse, access) {
+        Ok(file) => Ok(Some(file)),
+        Err(RegularFileError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(RegularFileError::Io(e)) => Err(WriterError::Io(e)),
+        Err(RegularFileError::NotRegular) => Err(tagged_refusal(1, OUTBOX_NOT_REGULAR_REASON)),
+    }
+}
+
+/// The refusal for a queue file whose creation failed with `error`.
+///
+/// A creation fails on every entry at the path, so the entry's type decides: one
+/// that is no regular file refuses with [`WriterError::OutboxUnusable`], and
+/// otherwise the error stands.
+fn queue_creation_refusal(path: &Path, error: io::Error) -> WriterError {
+    if fs::symlink_metadata(path).map_or(true, |entry| entry.is_file()) {
+        WriterError::Io(error)
+    } else {
+        tagged_refusal(1, OUTBOX_NOT_REGULAR_REASON)
+    }
+}
+
+/// Reads the queue file `file`, just opened, within [`OUTBOX_READ_CAP`].
+///
+/// # Errors
+///
+/// [`WriterError::OutboxUnusable`] with [`OUTBOX_TOO_LARGE_REASON`] for a
+/// larger file, and [`WriterError::Io`] when the read fails.
+fn read_outbox(file: &File) -> Result<Vec<u8>, WriterError> {
+    read_bounded(file, OUTBOX_READ_CAP)?.ok_or_else(|| tagged_refusal(1, OUTBOX_TOO_LARGE_REASON))
+}
+
+/// Opens an existing outbox with `access` and reads it.
 ///
 /// A missing file reads as no bytes and stays missing.
-fn open_existing_outbox(path: &Path) -> Result<(Option<File>, Vec<u8>), WriterError> {
-    match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(mut file) => {
-            let bytes = read_all(&mut file)?;
-            Ok((Some(file), bytes))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((None, Vec::new())),
-        Err(e) => Err(WriterError::Io(e)),
-    }
+///
+/// # Errors
+///
+/// The errors of [`open_outbox`] and [`read_outbox`].
+fn open_existing_outbox(
+    path: &Path,
+    access: FileAccess,
+) -> Result<(Option<File>, Vec<u8>), WriterError> {
+    let file = open_outbox(path, access)?;
+    let bytes = file.as_ref().map(read_outbox).transpose()?;
+    Ok((file, bytes.unwrap_or_default()))
 }
 
 /// Writes `line` at the end of the file, flushes, and syncs it.
@@ -2300,13 +2373,6 @@ fn truncate_in_place(file: &File, len: u64) -> io::Result<()> {
     file.sync_all()
 }
 
-fn read_all(file: &mut File) -> io::Result<Vec<u8>> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
 /// The outbox lock an [`OutboxBatch`] holds for its whole life.
 enum BatchGuard {
     /// The lock the batch took itself, checked against the carrier record.
@@ -2355,6 +2421,8 @@ impl OutboxBatch {
     ///   [`WriterError::CarrierGenerationChanged`] when a binding started a
     ///   new generation before the file opened.
     /// - [`WriterError::TipAnchorStore`] when the commitment cannot be read.
+    /// - [`WriterError::OutboxUnusable`] when the file is not a regular file or
+    ///   is over the read limit.
     /// - [`WriterError::Io`] when the file cannot be opened or read for a
     ///   reason other than its absence.
     pub(crate) fn read_locked(
@@ -2405,6 +2473,8 @@ impl OutboxBatch {
     /// # Errors
     ///
     /// - [`WriterError::TipAnchorStore`] when the commitment cannot be read.
+    /// - [`WriterError::OutboxUnusable`] when the file is not a regular file or
+    ///   is over the read limit.
     /// - [`WriterError::Io`] when the file cannot be opened or read for a
     ///   reason other than its absence.
     pub(super) fn read_for_recovery(
@@ -2426,6 +2496,8 @@ impl OutboxBatch {
     /// # Errors
     ///
     /// - [`WriterError::TipAnchorStore`] when the commitment cannot be read.
+    /// - [`WriterError::OutboxUnusable`] when the file is not a regular file or
+    ///   is over the read limit.
     /// - [`WriterError::Io`] when the file cannot be opened or read for a
     ///   reason other than its absence.
     pub(super) fn read_file_for_recovery(
@@ -2456,11 +2528,7 @@ impl OutboxBatch {
             .map(OutboxState::to_keyring_value)
             .unwrap_or_default();
         let state = stored.unwrap_or_default();
-        let mut file = match OpenOptions::new().read(true).write(true).open(&path) {
-            Ok(file) => Some(file),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(WriterError::Io(e)),
-        };
+        let file = open_outbox(&path, FileAccess::ReadWrite)?;
         // A binding can retire the generation between the lock and the open;
         // a matching generation after the open fixes which file the handle
         // holds.
@@ -2469,7 +2537,11 @@ impl OutboxBatch {
             BatchGuard::Retained(lock) => lock.check_generation(store)?,
             BatchGuard::Recovery { .. } => {}
         }
-        let bytes = file.as_mut().map(read_all).transpose()?.unwrap_or_default();
+        let bytes = file
+            .as_ref()
+            .map(read_outbox)
+            .transpose()?
+            .unwrap_or_default();
         Ok(Self {
             _guard: guard,
             generation,
@@ -3554,17 +3626,11 @@ fn store_owner_confirmed(
 /// directory are synced. Any other content refuses with nothing written.
 fn write_initial_slots(log_path: &Path, slot: &[u8]) -> Result<(), WriterError> {
     for (path, create) in initial_slots_pending(log_path, slot)? {
-        let mut options = OpenOptions::new();
-        options.write(true);
-        if create {
-            options.create_new(true);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&path)?;
+        let mut file = if create {
+            create_new_0600(&path)?
+        } else {
+            open_regular_file_io(&path, FileAccess::ReadWrite)?
+        };
         file.write_all(slot)?;
         sync_file(&file, &path)?;
         sync_parent_dir(&path)?;
@@ -3691,9 +3757,10 @@ fn select_owner_evidence(
     }))
 }
 
-/// Syncs a complete candidate before its owner store.
+/// Syncs a complete candidate before its owner store. Refuses a slot that is
+/// not a regular file.
 fn sync_evidence_slot(path: &Path) -> Result<(), WriterError> {
-    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let file = open_regular_file_io(path, FileAccess::ReadWrite)?;
     sync_file(&file, path)?;
     sync_parent_dir(path)?;
     Ok(())
@@ -4003,22 +4070,24 @@ fn replacement_path(outbox: &Path) -> PathBuf {
 
 /// Creates or opens `path` for writing, truncated, with mode `0600` on Unix.
 ///
-/// The creation mode does not apply to an existing file, so the mode is also
-/// set on the open file before the caller can write to it.
+/// An existing entry is opened without following a link or waiting on a FIFO,
+/// and is emptied only once the open handle proves to be a regular file. The
+/// creation mode does not apply to an existing file, so the mode is also set on
+/// the open file before the caller can write to it.
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be opened or truncated, or its mode
-/// cannot be set.
+/// Returns an error if the entry at `path` is not a regular file, with nothing
+/// changed, or if the file cannot be opened or truncated, or its mode cannot be
+/// set.
 pub fn create_truncated_0600(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(crate::file_lock::OWNER_READ_WRITE_MODE);
-    }
-    let file = options.open(path)?;
+    let file = match create_new_0600(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            open_regular_file_io(path, FileAccess::ReadWrite)?
+        }
+        created => created?,
+    };
+    file.set_len(0)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4096,16 +4165,19 @@ pub struct OutboxInspection {
 /// # Errors
 ///
 /// [`io::Error`] of kind [`io::ErrorKind::InvalidInput`] when `log_path` has
-/// no UTF-8 file name, or an I/O error when the outbox exists and cannot be
-/// read.
+/// no UTF-8 file name, of kind [`io::ErrorKind::InvalidData`] around the
+/// [`WriterError::OutboxUnusable`] of an outbox that is not a regular file or
+/// is larger than any queue the wallet writes, or an I/O error when the outbox
+/// exists and cannot be read.
 pub fn inspect_outbox(log_path: &Path) -> io::Result<OutboxInspection> {
     utf8_log_file_name(log_path)
         .map_err(|detail| io::Error::new(io::ErrorKind::InvalidInput, detail))?;
-    let bytes = match fs::read(outbox_path(log_path)) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(OutboxInspection::default()),
-        Err(e) => return Err(e),
-    };
+    let (_, bytes) = open_existing_outbox(&outbox_path(log_path), FileAccess::Read).map_err(
+        |error| match error {
+            WriterError::Io(e) => e,
+            refusal => io::Error::new(io::ErrorKind::InvalidData, refusal),
+        },
+    )?;
     let parsed = parse_lines(&bytes);
     let unparseable_lines = parsed
         .lines
@@ -4445,7 +4517,7 @@ pub mod test_seam {
         }
     }
 
-    pub(super) fn take_partial_write(path: &Path) -> Option<usize> {
+    pub(in crate::audit_log) fn take_partial_write(path: &Path) -> Option<usize> {
         let mut armed = PARTIAL_WRITES.lock().ok()?;
         let index = armed
             .iter()
@@ -6176,7 +6248,12 @@ mod tests {
         let outbox = outbox_path(path);
         let mut bytes = line.to_vec();
         bytes.push(b'\n');
-        write_line(&mut open_outbox_0600(&outbox).unwrap(), &outbox, &bytes).unwrap();
+        let mut queue = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&outbox)
+            .unwrap();
+        write_line(&mut queue, &outbox, &bytes).unwrap();
     }
 
     #[test]
@@ -13593,7 +13670,7 @@ mod tests {
                 let mut output = std::io::stdout();
                 writeln!(output, "loaded").unwrap();
                 output.flush().unwrap();
-                std::io::stdin().read_exact(&mut [0]).unwrap();
+                io::Read::read_exact(&mut io::stdin(), &mut [0]).unwrap();
             });
         } else if role == "b" {
             test_seam::on_contended(&outbox_lock_path(&path), || {
@@ -14041,6 +14118,197 @@ mod tests {
             assert_eq!(delivered(&path, "queued"), 0);
             assert_eq!(store.outbox_item_writes(), writes);
             assert_eq!(slots(&path), [Some(b"foreign evidence".to_vec()), None]);
+        }
+    }
+
+    #[test]
+    fn the_longest_generation_line_has_the_length_its_constant_states() {
+        assert_eq!(
+            encode_generation_line(&ROW_KEY, u64::MAX).len() as u64,
+            MAX_GENERATION_LINE_BYTES
+        );
+    }
+
+    /// An append with and without the key, a drain, and an inspection refuse a
+    /// queue file over the read limit and every entry that is not a regular
+    /// file. The entry stays as it is.
+    #[cfg(unix)]
+    #[test]
+    fn every_queue_reader_refuses_an_entry_that_cannot_be_the_queue() {
+        use std::os::unix::fs::symlink;
+        use stellar_agent_test_support::fifo::{make_fifo, run_without_waiting};
+
+        for (planted, expected) in [
+            ("large file", OUTBOX_TOO_LARGE_REASON),
+            ("link", OUTBOX_NOT_REGULAR_REASON),
+            ("link without a target", OUTBOX_NOT_REGULAR_REASON),
+            ("directory", OUTBOX_NOT_REGULAR_REASON),
+            ("fifo", OUTBOX_NOT_REGULAR_REASON),
+        ] {
+            let (dir, path, store, _writer) = keyed_fixture();
+            let queue = outbox_path(&path);
+            match planted {
+                "large file" => File::create(&queue)
+                    .unwrap()
+                    .set_len(OUTBOX_READ_CAP + 1)
+                    .unwrap(),
+                "link" => {
+                    let target = dir.path().join("target");
+                    fs::write(&target, b"").unwrap();
+                    symlink(target, &queue).unwrap();
+                }
+                "link without a target" => symlink(dir.path().join("absent"), &queue).unwrap(),
+                "directory" => fs::create_dir(&queue).unwrap(),
+                _ => make_fifo(&queue),
+            }
+            let entry = || {
+                let metadata = fs::symlink_metadata(&queue).unwrap();
+                (metadata.file_type(), metadata.len())
+            };
+            let before = entry();
+
+            let (refusals, inspected) = run_without_waiting(&queue, move || {
+                let refusals = [
+                    keyed_outbox(&path, &store).prepare_append().err(),
+                    AuditOutbox::for_log(&path, store.clone())
+                        .prepare_append()
+                        .err(),
+                    OutboxBatch::read_locked(&path, store.as_ref()).err(),
+                ];
+                (refusals, inspect_outbox(&path).unwrap_err())
+            });
+            for refusal in refusals {
+                assert!(
+                    matches!(
+                        refusal,
+                        Some(WriterError::OutboxUnusable { line: 1, column: 1, reason })
+                            if reason == expected
+                    ),
+                    "{planted}: {refusal:?}"
+                );
+            }
+            assert_eq!(inspected.kind(), io::ErrorKind::InvalidData, "{planted}");
+            assert!(inspected.to_string().contains(expected), "{inspected}");
+            assert_eq!(entry(), before, "{planted}");
+        }
+    }
+
+    /// An append that found no queue creates it only as a new file: a link or
+    /// a FIFO planted after its check refuses, and nothing is written through
+    /// the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_queue_is_not_created_through_a_planted_entry() {
+        use stellar_agent_test_support::fifo::{make_fifo, run_without_waiting};
+        for fifo in [false, true] {
+            let (dir, path, store, _writer) = keyed_fixture();
+            let queue = outbox_path(&path);
+            let target = dir.path().join("target");
+            let planted = (queue.clone(), target.clone());
+            let error = run_without_waiting(&queue, move || {
+                let (queue, target) = planted;
+                let outbox = keyed_outbox(&path, &store);
+                let prepared = outbox.prepare_append().unwrap();
+                assert!(!queue.exists());
+                if fifo {
+                    make_fifo(&queue);
+                } else {
+                    std::os::unix::fs::symlink(&target, &queue).unwrap();
+                }
+                prepared.append(&row("planted")).unwrap_err()
+            });
+            assert!(
+                matches!(
+                    error,
+                    WriterError::OutboxUnusable { line: 1, column: 1, reason }
+                        if reason == OUTBOX_NOT_REGULAR_REASON
+                ),
+                "fifo {fifo}: {error:?}"
+            );
+            assert!(!target.exists());
+        }
+    }
+
+    /// A queue file that appears after an append found none keeps its rows: the
+    /// append refuses, and the next one reads the file and appends after it.
+    #[test]
+    fn a_queue_that_appears_after_the_check_keeps_its_rows() {
+        let (_dir, path, store, _writer) = keyed_fixture();
+        let queue = outbox_path(&path);
+        let outbox = keyed_outbox(&path, &store);
+        outbox.append(&row("first")).unwrap();
+        let bytes = outbox_bytes(&path);
+        fs::remove_file(&queue).unwrap();
+
+        let prepared = outbox.prepare_append().unwrap();
+        fs::write(&queue, &bytes).unwrap();
+        let error = prepared.append(&row("refused")).unwrap_err();
+        assert!(
+            matches!(&error, WriterError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists),
+            "{error:?}"
+        );
+        assert_eq!(outbox_bytes(&path), bytes);
+
+        outbox.append(&row("second")).unwrap();
+        assert!(outbox_bytes(&path).starts_with(&bytes));
+        assert_eq!(inspect_outbox(&path).unwrap().pending, 2);
+
+        // A binding that started a new generation is named as the cause.
+        fs::remove_file(&queue).unwrap();
+        let prepared = outbox.prepare_append().unwrap();
+        fs::write(&queue, &bytes).unwrap();
+        let mut record = store.load_carrier_record().unwrap().unwrap();
+        record.generation += 1;
+        store.store_carrier_record(&record).unwrap();
+        let error = prepared.append(&row("refused")).unwrap_err();
+        assert!(
+            matches!(error, WriterError::CarrierGenerationChanged { .. }),
+            "{error:?}"
+        );
+        assert_eq!(outbox_bytes(&path), bytes);
+    }
+
+    /// The writes and reads of a sidecar file refuse a link and a FIFO at its
+    /// path. The link's target keeps its content and its mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_sidecar_file_is_not_opened_through_a_link_or_a_fifo() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use stellar_agent_test_support::fifo::{make_fifo, run_without_waiting};
+
+        type Call = fn(&Path) -> io::Result<()>;
+        let calls: [(&str, Call); 3] = [
+            ("create", |path| create_truncated_0600(path).map(drop)),
+            ("sync", |path| match sync_evidence_slot(path) {
+                Err(WriterError::Io(e)) => Err(e),
+                other => panic!("the sync did not refuse the entry: {other:?}"),
+            }),
+            ("read", |path| consent_evidence::read_slot(path).map(drop)),
+        ];
+        for (name, call) in calls {
+            for fifo in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let path = dir.path().join("planted");
+                let target = dir.path().join("target");
+                fs::write(&target, b"content").unwrap();
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+                if fifo {
+                    make_fifo(&path);
+                } else {
+                    std::os::unix::fs::symlink(&target, &path).unwrap();
+                }
+
+                let error = run_without_waiting(&path.clone(), move || call(&path)).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}: {error}");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("'planted' is not a regular file")
+                );
+                assert_eq!(fs::read(&target).unwrap(), b"content", "{name}");
+                let mode = fs::metadata(&target).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o644, "{name}");
+            }
         }
     }
 

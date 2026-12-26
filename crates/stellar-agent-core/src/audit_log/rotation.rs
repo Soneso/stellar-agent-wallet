@@ -26,13 +26,15 @@
 //!   that range therefore stalls pruning until it is removed; a sibling that
 //!   sorts after the newest archive is outside the chain, never counted, and
 //!   never deleted. The prune trusts the proof it just made, and a concurrent
-//!   writer of the audit directory is outside its guarantee. Each archive
-//!   holds one rotation handoff, its last entry: a retried rotation renames
+//!   writer of the audit directory is outside its guarantee. The rotation
+//!   handoff is each archive's last entry: a retried rotation renames
 //!   under its pending handoff and appends no second one, and no rename
 //!   replaces an existing file. The prune also stops with a
 //!   warning and keeps the excess archives on a marker that does not parse,
 //!   does not authenticate, or names neither boundary, a failed marker write,
-//!   or a failed deletion.
+//!   or a failed deletion. A sidecar that outlives its deleted archive is
+//!   logged, and the next keyed open removes it once the marker proves the
+//!   deletion.
 //!   Past `ROTATED_FILE_CHAIN_CAP` (21) rotated files, open and verify refuse
 //!   with `audit.too_many_rotated_files`.
 //!   A keyed writer authenticates the marker with HMAC-SHA256; an unkeyed
@@ -64,16 +66,23 @@ pub const ROTATION_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_ROTATED_FILES: usize = 10;
 
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{BufReader, Write as _};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::carriers::entry_exists;
 use super::chain::{ZERO_BLOCK_HASH, sign_chain_root, verify_chain_root};
 use super::entry::AuditEntry;
-use super::verify::{SIDECAR_READ_CAP, VerifyError, collect_file_chain, read_small_regular_file};
-use super::writer::{hmac_sidecar_path, prune_marker_path, utf8_log_file_name};
+use super::verify::{
+    SIDECAR_READ_CAP, VerifyError, collect_file_chain, open_regular_file, read_small_regular_file,
+};
+use super::writer::{
+    MAX_ROW_BYTES, hmac_sidecar_path, is_blank_line, parse_row, prune_marker_path,
+    read_line_within, utf8_log_file_name,
+};
 use crate::redact::describe_json_error;
+use crate::regular_file::FileAccess;
 
 /// Current schema version of the `<log>.pruned` retention marker.
 pub(super) const PRUNE_MARKER_VERSION: u32 = 1;
@@ -300,14 +309,20 @@ pub fn resign_chain_root_sidecars(
         collect_file_chain(log_path).map_err(|e| SidecarResignError::Discovery(e.to_string()))?;
     let mut resigned = 0usize;
     for file in chain {
-        if !file.exists() {
-            continue;
-        }
         let file_name = file
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_owned();
+        // A dangling link exists here, so it refuses below rather than passing
+        // for an absent file.
+        let exists = entry_exists(&file).map_err(|e| SidecarResignError::File {
+            file: file_name.clone(),
+            detail: format!("metadata: {e}"),
+        })?;
+        if !exists {
+            continue;
+        }
         let first_entry = read_first_entry(&file).map_err(|detail| SidecarResignError::File {
             file: file_name.clone(),
             detail,
@@ -350,15 +365,35 @@ pub fn resign_chain_root_sidecars(
     Ok(resigned)
 }
 
-/// Reads and parses the first entry of an audit-log file.
+/// Reads and parses the first entry of an audit-log file, past any blank lines
+/// before it, as verification reads it.
+///
+/// Only a regular file is opened. The blank lines and the entry together are
+/// read within [`MAX_ROW_BYTES`], the longest row the writer appends, so a
+/// planted file cannot make the re-sign read more than that.
 fn read_first_entry(file: &Path) -> Result<AuditEntry, String> {
-    let content = fs::read_to_string(file).map_err(|e| format!("read: {e}"))?;
-    let first_line = content
-        .lines()
-        .next()
-        .ok_or_else(|| "log file is empty".to_owned())?;
-    serde_json::from_str::<AuditEntry>(first_line)
-        .map_err(|e| format!("parse first entry: the entry {}", describe_json_error(&e)))
+    let mut reader = BufReader::new(
+        open_regular_file(file, FileAccess::Read).map_err(|e| format!("open: {e}"))?,
+    );
+    let mut line = Vec::new();
+    let mut left = MAX_ROW_BYTES;
+    loop {
+        let read = read_line_within(&mut reader, left, &mut line)
+            .map_err(|e| format!("read: {e}"))?
+            .ok_or_else(|| {
+                format!("the first entry does not end within the first {MAX_ROW_BYTES} bytes")
+            })?;
+        if read == 0 {
+            return Err("log file holds no entry".to_owned());
+        }
+        if !is_blank_line(&line) {
+            break;
+        }
+        left -= read as u64;
+    }
+    parse_row(&line)
+        .map(|(entry, _)| entry)
+        .map_err(|detail| format!("parse first entry: the entry {detail}"))
 }
 
 /// Atomically writes `bytes` to the sidecar via a sibling temp file plus rename,
@@ -624,6 +659,74 @@ mod tests {
         assert!(
             verify_log(&path, Some(&key2)).unwrap().hmac_verified,
             "re-run converges to a green new-key verification"
+        );
+    }
+
+    /// A link at an archive's name is never followed, also when it points at
+    /// nothing: the re-sign refuses and keeps the archive's sidecar.
+    #[cfg(unix)]
+    #[test]
+    fn resign_refuses_a_link_as_archive() {
+        for dangling in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let path = build_two_file_log(dir.path(), [0x11; 32]);
+            let archive = collect_file_chain(&path).unwrap()[0].clone();
+            let target = dir.path().join("elsewhere");
+            fs::rename(&archive, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &archive).unwrap();
+            if dangling {
+                fs::remove_file(&target).unwrap();
+            }
+            let sidecar = fs::read(hmac_sidecar_path(&archive)).unwrap();
+            let err = resign_chain_root_sidecars(&path, &[0x22; 32]).unwrap_err();
+            let name = archive.file_name().unwrap().to_str().unwrap();
+            assert!(
+                matches!(&err, SidecarResignError::File { file, detail }
+                    if file == name && detail.starts_with("open: ")),
+                "{err:?}"
+            );
+            assert_eq!(fs::read(hmac_sidecar_path(&archive)).unwrap(), sidecar);
+        }
+    }
+
+    /// The re-sign finds the first entry past blank lines, as verification does.
+    #[test]
+    fn resign_skips_blank_lines_before_the_first_entry() {
+        let dir = TempDir::new().unwrap();
+        let path = build_two_file_log(dir.path(), [0x11; 32]);
+        let mut content = b"\n  \r\n".to_vec();
+        content.extend_from_slice(&fs::read(&path).unwrap());
+        fs::write(&path, content).unwrap();
+        assert_eq!(resign_chain_root_sidecars(&path, &[0x22; 32]).unwrap(), 2);
+        assert!(verify_log(&path, Some(&[0x22; 32])).unwrap().hmac_verified);
+    }
+
+    /// The blank lines and the first entry are read within one row's bytes.
+    #[test]
+    fn the_first_entry_is_read_within_the_row_cap() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("first.jsonl");
+        let row = serde_json::to_string(&sample_entry("first")).unwrap();
+        let fields = row.strip_prefix('{').unwrap();
+        let cap = usize::try_from(MAX_ROW_BYTES).unwrap();
+        for blank in ["", "\n"] {
+            let padding = cap - blank.len() - row.len() - 1;
+            fs::write(&file, format!("{blank}{{{}{fields}\n", " ".repeat(padding))).unwrap();
+            read_first_entry(&file).unwrap();
+            fs::write(
+                &file,
+                format!("{blank}{{{}{fields}\n", " ".repeat(padding + 1)),
+            )
+            .unwrap();
+            assert_eq!(
+                read_first_entry(&file).unwrap_err(),
+                format!("the first entry does not end within the first {MAX_ROW_BYTES} bytes")
+            );
+        }
+        fs::write(&file, b"\n\n").unwrap();
+        assert_eq!(
+            read_first_entry(&file).unwrap_err(),
+            "log file holds no entry"
         );
     }
 
