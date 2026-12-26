@@ -17,6 +17,7 @@ use stellar_agent_network::policy_state::operations::OperationAudit;
 use stellar_agent_network::policy_state::{PersistedWindowStore, WindowStoreError};
 
 use crate::commands::smart_account::common::open_audit_writer;
+use crate::common::help;
 use crate::common::profile_access::{
     ProfileOrigin, load_profile_reconciled, profile_access_envelope,
 };
@@ -26,15 +27,11 @@ use crate::common::resolve_profile_name;
 /// Arguments for `approve revoke`.
 #[derive(Debug, Args)]
 pub(crate) struct RevokeArgs {
-    /// The existing approval's inbox nonce; a nonce may begin with `-`.
-    #[arg(long, value_name = "NONCE", allow_hyphen_values = true)]
+    #[arg(long, value_name = "NONCE", allow_hyphen_values = true, help = help::APPROVAL_ID)]
     pub(crate) id: String,
-    /// The profile name, resolved through the standard profile selection.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE)]
     pub(crate) profile: Option<String>,
-    /// Output format: `json` (default) or `table`, one `name: value` line per
-    /// field.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     pub(crate) output: OutputFormat,
 }
 

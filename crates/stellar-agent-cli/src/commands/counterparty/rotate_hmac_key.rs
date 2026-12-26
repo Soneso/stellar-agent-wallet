@@ -14,6 +14,7 @@ use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::keyring::init_platform_keyring_store;
 
 use crate::commands::profile::key_ops::rotate_counterparty_cache_key;
+use crate::common::help;
 use crate::common::profile_access::injected_profile_load;
 use crate::common::{render, resolve_profile_name};
 
@@ -21,11 +22,7 @@ use crate::common::{render, resolve_profile_name};
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct RotateHmacKeyArgs {
-    /// Profile name whose counterparty cache HMAC key should be rotated.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A profile with mainnet protections must be named with this flag.
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     pub(super) profile: Option<String>,
 }
 

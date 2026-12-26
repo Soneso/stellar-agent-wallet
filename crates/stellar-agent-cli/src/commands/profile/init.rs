@@ -292,10 +292,10 @@ const FINAL_ENROLLMENT_REFUSALS: [&str; 3] =
 /// The payment asset of a spending preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum PresetAssetArg {
-    /// USDC of the actual network's repository-pinned issuer.
+    /// USDC of the issuer that the wallet knows for the network.
     #[value(name = "USDC")]
     Usdc,
-    /// Native XLM.
+    /// The currency of the Stellar network itself.
     #[value(name = "XLM")]
     Xlm,
 }
@@ -310,12 +310,10 @@ impl PresetAssetArg {
     }
 }
 
-/// A yes or no choice.
+/// The answer of `--unlisted-budget` and `--total-budget`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum YesNo {
-    /// Yes.
     Yes,
-    /// No.
     No,
 }
 
@@ -323,89 +321,69 @@ enum YesNo {
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct InitArgs {
-    /// Name of the profile to create.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
+    /// Name of the profile to create. Default: `STELLAR_AGENT_PROFILE`, then `default`.
     #[arg(long = "profile", value_name = "NAME")]
     pub(super) profile: Option<String>,
 
-    /// Target network for the new profile.
+    /// Network of the profile: `testnet` or `mainnet`.
     #[arg(long, default_value_t = TargetNetwork::Testnet, value_name = "NETWORK")]
     network: TargetNetwork,
 
-    /// Protection level of the new profile: `standard` or `mainnet-equivalent`.
-    ///
-    /// A mainnet profile is always `mainnet-equivalent`. Testnet defaults to `standard`.
+    /// `mainnet-equivalent` makes a protected profile: it sends only with a confirmed signer, a
+    /// second RPC endpoint and protections switched on, and you approve with a passkey. `standard`
+    /// needs none of these and is for tests. Default: `standard` on testnet; mainnet is always
+    /// `mainnet-equivalent`.
     #[arg(long, value_name = "LEVEL")]
     protections: Option<ProtectionSetting>,
 
-    /// Soroban RPC endpoint for the new profile.
-    ///
-    /// Optional for testnet (defaults to the built-in testnet endpoint).
-    /// Required for `--network mainnet`, which has no default endpoint.
-    /// Protected profiles require an `https://` URL. Every chain accepts only
-    /// `http` and `https` URLs. URL credentials are refused.
+    /// RPC endpoint of the profile. Default on testnet: the public one. Mainnet needs this option,
+    /// and a protected profile needs `https`. It must not contain a user name or password.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     rpc_url: Option<String>,
 
-    /// Name of the environment variable that holds the signer S-strkey.
-    ///
-    /// The flag takes the variable NAME, never the secret itself. Without it, a
-    /// terminal asks for the secret key, and an empty answer leaves the signer
-    /// to `profile enroll-signer`.
+    /// Name of the environment variable that holds the signer's secret key, never the key itself.
+    /// Without it, a terminal asks; without a terminal, no signer is stored.
     #[arg(long, value_name = "VAR")]
     secret_env: Option<String>,
 
-    /// Policy engine for the new profile.
+    /// `v1` acts only within rules that the owner signed. `noop` checks no rules, and a protected
+    /// profile cannot send with it.
     #[arg(long, default_value_t = PolicyEngineKind::V1, value_name = "ENGINE")]
     engine: PolicyEngineKind,
 
-    /// Spending preset of the generated protected policy draft.
-    ///
-    /// Defaults to `api-day`. Each `-week` preset fits an agent left
-    /// unattended for a week. Applies to protected profiles with `--engine v1`
-    /// only, as do the six flags after it.
+    /// Ready set of spending rules to start from: `api`, `compute`, `shop` or `business` for what
+    /// the agent pays, then `-day`, `-week` or `-2weeks` for how long you leave it alone. Default:
+    /// `api-day`.
     #[arg(long, value_name = "NAME")]
     preset: Option<String>,
 
-    /// Payment asset of the preset. Defaults to USDC.
+    /// Asset that the agent pays with. Default: `USDC`.
     #[arg(long, value_enum, value_name = "USDC|XLM")]
     asset: Option<PresetAssetArg>,
 
-    /// Tolerated loss over the preset's unattended days, in XLM.
-    ///
-    /// No default: XLM requires it and asks for it at a terminal. A USDC
-    /// preset fixes it and refuses the flag.
+    /// XLM that you accept to lose during the time in the preset's name. Needed with `XLM`, where
+    /// a terminal asks; refused with `USDC`, where the preset fixes it.
     #[arg(long, value_name = "AMOUNT")]
     tolerated_loss: Option<String>,
 
-    /// Typical payment, in XLM.
-    ///
-    /// No default: XLM requires it and asks for it at a terminal. A USDC
-    /// preset fixes it and refuses the flag.
+    /// XLM of a usual payment. Needed with `XLM`, where a terminal asks; refused with `USDC`, where
+    /// the preset fixes it.
     #[arg(long, value_name = "AMOUNT")]
     typical_payment: Option<String>,
 
-    /// Whether the payment tools pay unlisted recipients from one shared
-    /// budget; api presets only.
-    ///
-    /// No default: an api preset asks at a terminal and refuses without
-    /// one. Other presets default to no. A payment beyond either budget bound
-    /// requests a per-payment approval.
+    /// With `yes`, the agent may also pay addresses that your rules do not list, up to a limit per
+    /// payment and per day that all payment tools share; above it, each payment needs your
+    /// approval. Needed with an `api` preset, where a terminal asks; the others refuse `yes`.
     #[arg(long, value_enum, value_name = "yes|no")]
     unlisted_budget: Option<YesNo>,
 
-    /// Whether the payment rules carry a total budget until the next policy
-    /// signature.
-    ///
-    /// Defaults to yes. Without the flag, a terminal asks, with yes as the
-    /// default answer.
+    /// With `yes`, all payments together stay within the tolerated loss. Each signature of the rules
+    /// starts a new count. A terminal asks. Default: `yes`.
     #[arg(long, value_enum, value_name = "yes|no")]
     total_budget: Option<YesNo>,
 
-    /// Format of the spending preview on stderr: `json` or `table`.
-    ///
-    /// Defaults to `json`. The envelope on stdout stays JSON.
+    /// Format of the preview on stderr: `json` or `table`. Default: `json`. The output on stdout is
+    /// always JSON.
     #[arg(long, value_name = "FORMAT")]
     output: Option<OutputFormat>,
 }

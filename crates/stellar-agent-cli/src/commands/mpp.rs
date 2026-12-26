@@ -42,14 +42,18 @@ use stellar_agent_network::{
 use crate::commands::{
     policy_engine::build_v1_policy_engine, value_audit::drain_consent_rows_before_signing,
 };
+use crate::common::help;
 use crate::common::profile_access::{
     ProfileAccessError, ensure_cli_write_supported, load_profile_reconciled,
     profile_access_envelope,
 };
 use crate::common::resolve_profile_name;
 
+// The help of `--input-stdin` and `--receipt-stdin` names this limit.
 const MAX_INPUT_BYTES: u64 = 128 * 1024;
+// The help of `--reason-stdin` names this limit.
 const MAX_REASON_BYTES: u64 = 4 * 1024;
+// The help of `--reference-stdin` names this limit.
 /// Upper bound on the settlement reference input: a Stellar transaction hash
 /// is 64 hex characters, and the bound leaves room for the surrounding
 /// whitespace the command trims.
@@ -65,15 +69,15 @@ pub(crate) struct MppArgs {
 
 #[derive(Debug, Subcommand)]
 enum MppCommand {
-    /// Sponsored charge authorization.
+    /// Authorize a payment that a service asks for.
     Charge(MppChargeArgs),
-    /// Authorization state inspection.
+    /// Look up authorized payments.
     Authorization(MppAuthorizationArgs),
-    /// Trusted-host receipt recording.
+    /// Record receipts from services.
     Receipt(MppReceiptGroupArgs),
-    /// Independent ledger settlement reconciliation.
+    /// Check payments on the chain.
     Settlement(MppSettlementArgs),
-    /// Durable MPP state maintenance.
+    /// Clean up stored authorizations.
     State(MppStateArgs),
 }
 
@@ -85,7 +89,27 @@ struct MppChargeArgs {
 
 #[derive(Debug, Subcommand)]
 enum MppChargeCommand {
-    /// Prepare and authorize, or resume one approved exact authorization.
+    /// Authorize one payment that a service asks for
+    ///
+    /// Works on standard testnet only. The answer holds an `authorization_id` and a `credential`:
+    /// send the credential to the service, which then collects the payment. The wallet itself sends
+    /// no transaction.
+    ///
+    /// When the rules ask for your approval, the answer has `ok: false`, exit code 1 and an
+    /// `approval_id`. Approve it, then run this command again with `--approval-id` instead of the
+    /// input.
+    ///
+    /// The input is JSON with `transport`, the payment requests of the service and the `context` of
+    /// your own request. `selected_challenge_id` picks one of several payment requests.
+    ///
+    /// - `"transport": "http"` has `www_authenticate`, a list of the header values. Its `context`
+    ///   has `origin`, `http_method`, `canonical_resource` and, if you have them, `content_digest`
+    ///   and `idempotency_key_hash`.
+    /// - `"transport": "mcp"` has `challenges`, the list from the error. Its `context` has
+    ///   `server_identity`, `operation` (`tool`, `resource` or `prompt`), `target` and
+    ///   `params_digest`, the hex SHA-256 of `{"present":true,"value":PARAMETERS}` as RFC 8785 JSON,
+    ///   or of `{"present":false}` when the request has no parameters.
+    #[command(verbatim_doc_comment)]
     Authorize(MppAuthorizeArgs),
 }
 
@@ -96,17 +120,21 @@ enum MppChargeCommand {
         .required(true)
         .args(["input_stdin", "input_file", "approval_id"])
 ))]
+#[command(
+    after_help = "Example:\n  stellar-agent mpp charge authorize --profile shop --input-file challenge.json"
+)]
 struct MppAuthorizeArgs {
-    /// Wallet profile (default: `STELLAR_AGENT_PROFILE` env var, then `"default"`).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     profile: Option<String>,
-    /// Read a tagged ChallengeInput JSON object from stdin.
+    /// Read the input from stdin, at most 128 KiB. Give this option, `--input-file` or
+    /// `--approval-id`.
     #[arg(long, conflicts_with_all = ["input_file", "approval_id"])]
     input_stdin: bool,
-    /// Read a tagged ChallengeInput JSON object from a bounded regular file.
+    /// Read the input from this file, with the same size limit. It must be a regular file, not a
+    /// link.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["input_stdin", "approval_id"])]
     input_file: Option<PathBuf>,
-    /// Resume only the exact stored authorization attached to this approval.
+    /// Finish the authorization that you approved under this id; no other input is needed.
     #[arg(long, value_name = "ID", allow_hyphen_values = true, conflicts_with_all = ["input_stdin", "input_file"])]
     approval_id: Option<String>,
 }
@@ -119,16 +147,15 @@ struct MppAuthorizationArgs {
 
 #[derive(Debug, Subcommand)]
 enum MppAuthorizationCommand {
-    /// Show redacted authorization state.
+    /// Show the state of one authorized payment, without its credential.
     Status(MppStatusArgs),
 }
 
 #[derive(Debug, Args)]
 struct MppStatusArgs {
-    /// Wallet profile (default: `STELLAR_AGENT_PROFILE` env var, then `"default"`).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     profile: Option<String>,
-    #[arg(long)]
+    #[arg(long, value_name = "ID", help = help::AUTHORIZATION_ID)]
     authorization_id: String,
 }
 
@@ -140,7 +167,10 @@ struct MppReceiptGroupArgs {
 
 #[derive(Debug, Subcommand)]
 enum MppReceiptCommand {
-    /// Record a trusted-host receipt without claiming settlement.
+    /// Store the receipt that a service sent for a payment.
+    ///
+    /// A receipt is only the word of the service. `mpp settlement reconcile` checks the payment
+    /// on the chain.
     Record(MppReceiptArgs),
 }
 
@@ -157,15 +187,20 @@ enum ReceiptTransport {
         .args(["receipt_stdin", "receipt_file"])
 ))]
 struct MppReceiptArgs {
-    /// Wallet profile (default: `STELLAR_AGENT_PROFILE` env var, then `"default"`).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     profile: Option<String>,
-    #[arg(long)]
+    #[arg(long, value_name = "ID", help = help::AUTHORIZATION_ID)]
     authorization_id: String,
+    /// How the service sent the receipt: as an HTTP header or in an MCP result.
     #[arg(long)]
     transport: ReceiptTransport,
+    /// Read the receipt from stdin, at most 128 KiB. Give this option or `--receipt-file`. For
+    /// `http` it is the value of the `Payment-Receipt` header, for `mcp` the JSON receipt
+    /// object.
     #[arg(long, conflicts_with = "receipt_file")]
     receipt_stdin: bool,
+    /// Read the receipt from this file, with the same size limit. It must be a regular file, not
+    /// a link.
     #[arg(long, value_name = "PATH", conflicts_with = "receipt_stdin")]
     receipt_file: Option<PathBuf>,
 }
@@ -178,7 +213,10 @@ struct MppSettlementArgs {
 
 #[derive(Debug, Subcommand)]
 enum MppSettlementCommand {
-    /// Verify a final transaction against a stored authorization.
+    /// Check on the chain that an authorized payment took place.
+    ///
+    /// The wallet looks up the transaction, compares it with the authorization and stores the
+    /// result.
     Reconcile(MppReconcileArgs),
 }
 
@@ -189,13 +227,16 @@ enum MppSettlementCommand {
         .args(["reference_stdin", "reference_file"])
 ))]
 struct MppReconcileArgs {
-    /// Wallet profile (default: `STELLAR_AGENT_PROFILE` env var, then `"default"`).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     profile: Option<String>,
-    #[arg(long)]
+    #[arg(long, value_name = "ID", help = help::AUTHORIZATION_ID)]
     authorization_id: String,
+    /// Read the transaction hash from stdin: 64 hex characters, at most 128 bytes with the
+    /// spaces around it. Give this option or `--reference-file`.
     #[arg(long, conflicts_with = "reference_file")]
     reference_stdin: bool,
+    /// Read the transaction hash from this file, with the same size limit. It must be a regular
+    /// file, not a link.
     #[arg(long, value_name = "PATH", conflicts_with = "reference_stdin")]
     reference_file: Option<PathBuf>,
 }
@@ -208,7 +249,10 @@ struct MppStateArgs {
 
 #[derive(Debug, Subcommand)]
 enum MppStateCommand {
-    /// Prune only old terminal records.
+    /// Delete finished authorizations that expired more than 30 days ago.
+    ///
+    /// An authorization with an unknown outcome stays. The audit log stores a hash of your
+    /// reason, not its text.
     Prune(MppPruneArgs),
 }
 
@@ -219,10 +263,14 @@ enum MppStateCommand {
         .args(["reason_stdin", "reason_file"])
 ))]
 struct MppPruneArgs {
-    #[arg(long)]
+    #[arg(long, help = help::PROFILE_REQUIRED)]
     profile: String,
+    /// Read your reason from stdin, at most 4 KiB and not empty. Give this option or
+    /// `--reason-file`.
     #[arg(long, conflicts_with = "reason_file")]
     reason_stdin: bool,
+    /// Read your reason from this file, with the same size limit. It must be a regular file, not
+    /// a link.
     #[arg(long, value_name = "PATH", conflicts_with = "reason_stdin")]
     reason_file: Option<PathBuf>,
 }

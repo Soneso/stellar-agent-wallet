@@ -56,6 +56,7 @@ use zeroize::Zeroizing;
 
 use super::pool_err_to_wallet_err;
 use crate::commands::submission_record::{SubmitRecord, build_recorder};
+use crate::common::help;
 use crate::common::network::check_endpoint_identity;
 use crate::common::profile_access::{ensure_cli_write_supported, load_profile_reconciled};
 use crate::common::{render::render_json, resolve_profile_name};
@@ -72,7 +73,7 @@ const BIP39_SEED_LEN: usize = 64;
 /// Arguments for sponsored pool creation and recovery.
 #[derive(Debug, Args)]
 pub(super) struct PoolInitArgs {
-    /// Number of channels to create (1..=19).
+    /// Number of accounts, 1 to 19. Required, except with `--resume`.
     #[arg(
         long,
         value_name = "N",
@@ -80,21 +81,20 @@ pub(super) struct PoolInitArgs {
         conflicts_with = "resume"
     )]
     size: Option<usize>,
-    /// Profile whose funder and pool seed are used.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE)]
     pub(super) profile: Option<String>,
-    /// Replace a completed pool; its funded channels lose their signing seed.
-    /// A pending initialization must be resumed before replacement.
+    /// Replace a finished pool. The old accounts lose their key, and the reserve paid for them
+    /// stays locked.
     #[arg(long, conflicts_with = "resume")]
     force: bool,
-    /// Complete an interrupted initialization using its persisted seed.
+    /// Finish an interrupted creation.
     #[arg(long)]
     resume: bool,
-    /// Deadline in seconds for the endpoint check and, separately, for
-    /// confirming the creation transaction.
+    /// Seconds to wait for the endpoint check, and again for the confirmation.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
     timeout_seconds: u64,
-    /// Output format.
+    // The command parses the option and never reads it.
+    /// Accepts `json` and `table`; the output is JSON with both.
     #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
     output: OutputFormat,
 }

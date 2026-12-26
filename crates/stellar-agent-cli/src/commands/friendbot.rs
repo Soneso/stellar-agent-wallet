@@ -30,6 +30,7 @@ use stellar_agent_network::{
     fund_with_friendbot_unchecked_development,
 };
 
+use crate::common::help;
 use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
 use crate::common::render::{escape_for_terminal, print_error, print_success};
 
@@ -88,61 +89,28 @@ impl std::fmt::Display for FriendbotNetwork {
 #[non_exhaustive]
 #[derive(Debug, Args)]
 pub(crate) struct FriendbotArgs {
-    /// The G-strkey account to fund.
+    /// G address to fund.
     #[arg(long, value_name = "G_STRKEY")]
     account: String,
 
-    /// Network to target.
-    ///
-    /// `testnet` (default) or `futurenet`. `mainnet` is accepted by the
-    /// parser but is structurally rejected at dispatch time with error
-    /// `network.friendbot_mainnet_forbidden`.
+    /// `testnet` or `futurenet`.
     #[arg(long, default_value_t = FriendbotNetwork::Testnet, value_name = "NETWORK")]
     network: FriendbotNetwork,
 
-    /// Override the Friendbot endpoint URL.
-    ///
-    /// When omitted, the default follows `--network`:
-    /// `https://friendbot.stellar.org` for testnet and
-    /// `https://friendbot-futurenet.stellar.org` for futurenet. The URL does
-    /// not change where the funded account is verified; `--rpc-url` does.
-    ///
-    /// The URL must be on the allow-list (`friendbot.stellar.org`,
-    /// `friendbot-futurenet.stellar.org`). `--friendbot-url-unchecked`
-    /// bypasses this check for development and test use.
+    /// Friendbot address. Default: the public Friendbot of `--network`.
     #[arg(long, value_name = "URL")]
     friendbot_url: Option<String>,
 
-    /// Bypass the Friendbot URL allow-list check (escape hatch).
-    ///
-    /// When set, `--friendbot-url` is used without host validation. This flag
-    /// exists for development and test use, such as a local server on
-    /// `http://127.0.0.1:PORT`.
-    ///
-    /// The MCP tool `stellar_friendbot` has no such flag and validates every
-    /// URL.
+    // The MCP tool `stellar_friendbot` has no such switch: it checks every URL.
+    /// Accept a `--friendbot-url` that is not a known Friendbot, for tests on your own network.
     #[arg(long, default_value_t = false)]
     friendbot_url_unchecked: bool,
 
-    /// RPC URL used to verify that Friendbot funding actually landed.
-    ///
-    /// After a successful Friendbot HTTP response, the command polls this RPC
-    /// endpoint until the funded account is queryable before reporting
-    /// success.
-    ///
-    /// When omitted, the default is derived from `--network` (the SDF testnet
-    /// or Futurenet RPC endpoint) so the verification always queries the
-    /// network the funding targeted. Supply an explicit URL for a private
-    /// network or a non-SDF RPC provider.
+    /// RPC endpoint that confirms the account. Default: the public endpoint of `--network`.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     rpc_url: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(
-        long,
-        default_value_t = OutputFormat::DEFAULT,
-        value_name = "FORMAT"
-    )]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     output: OutputFormat,
 }
 

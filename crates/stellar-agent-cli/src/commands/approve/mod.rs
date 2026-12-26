@@ -59,6 +59,7 @@ use clap::{Args, Subcommand};
 /// ignored when a subcommand is present.
 #[derive(Debug, Args)]
 #[non_exhaustive]
+#[command(after_help = "Example:\n  stellar-agent approve --id APPROVAL_ID --profile main")]
 pub(crate) struct ApproveArgs {
     /// Optional nested subcommand (`gc`, `list`, or `serve`).
     ///
@@ -78,40 +79,49 @@ pub(crate) struct ApproveArgs {
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 enum ApproveSubcommand {
-    /// Revoke an existing durable approval selected by its inbox nonce.
-    Revoke(revoke::RevokeArgs),
-    /// Garbage-collect expired pending approvals.
+    /// Take back an approval, so that nothing more happens under it.
     ///
-    /// Removes expired entries; consumed tombstones require durable evidence.
-    /// With `--include-consumed`, collects proven consumption before expiry.
-    /// On success prints a JSON envelope with the count of evicted entries.
+    /// Works on protected profiles only. A used approval can be taken back while its time window
+    /// is open; after that the command changes nothing. A transaction that was already sent is
+    /// not canceled.
+    ///
+    /// On standard testnet, reject a waiting approval in `approve serve`, or let it expire.
+    Revoke(revoke::RevokeArgs),
+    /// Delete expired approvals.
+    ///
+    /// A used approval stays until its use is on record.
     Gc(gc::GcArgs),
 
-    /// Enumerate pending approvals.
+    /// List the approvals that wait for you.
     ///
-    /// Read-only: opens the store, renders a redacted snapshot, and exits.
-    /// Performs no keyring access and no network calls.
+    /// The answer also names those that you approved and that are not used yet, and under
+    /// `resolved` the used and rejected ones. Reads only the local list: no key, no network.
     List(list::ListArgs),
 
-    /// Inspect one approval by its public nonce without consuming it.
+    /// Show one approval without using it.
     Status(status::StatusArgs),
 
-    /// Serve a local web UI for the pending-approval queue.
+    /// Show the waiting approvals in the browser and answer them there.
     ///
-    /// Binds a loopback HTTP server so the operator can review and
-    /// approve/reject pending approvals in a browser. Runs until Ctrl-C.
-    /// Mainnet and protected testnet use passkey consent on paired loopback
-    /// listeners in both builds; the page shows the actual chain.
-    /// Pass `--remote` to bind the TLS-protected, passkey-authenticated
-    /// remote-approval surface instead. A protected profile (mainnet or protected
-    /// testnet) requires a signed approval origin for `--remote`.
+    /// Without `--remote`, only this computer can open the page. Run the command as the same
+    /// system user as the MCP server. It prints text lines, and JSON only for an error or, with
+    /// `--open-by-operator`, at the end. It runs until you press Ctrl-C. A session on this
+    /// local page ends after 15 minutes without use, and after 8 hours at the latest. A
+    /// protected profile asks for your passkey.
+    ///
+    /// `--remote` makes the page reachable from other devices, over TLS and with a passkey. A
+    /// session there ends after 30 minutes, also when you use it. The profile needs a
+    /// `[remote_approval]` section with `enabled = true`, and a protected profile also needs an
+    /// approval address in its signed rules. `--port`, `--no-open`, `--notify` and `--bell`
+    /// have no effect then.
     Serve(serve::ServeArgs),
 
-    /// Manage operator-approval credentials for the remote-approval surface.
+    /// Manage passkeys for the remote approval page of a standard testnet profile.
+    ///
+    /// A protected profile uses the passkeys that its signed rules name instead.
     Operator(operator::OperatorArgs),
 
-    /// Manage the WebAuthn approval credentials of the owner-signed protected
-    /// policy.
+    /// Create passkeys that approve on a protected profile.
     Credential(credential::CredentialArgs),
 }
 

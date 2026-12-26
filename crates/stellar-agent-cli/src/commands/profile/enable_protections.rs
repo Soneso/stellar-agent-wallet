@@ -121,21 +121,20 @@ const INSTALLATION_NONCE_BYTES: usize = 32;
 /// Arguments for `profile enable-protections` (alias `enable-mainnet`).
 #[derive(Debug, Args)]
 pub(crate) struct EnableProtectionsArgs {
-    /// Explicit name of the nondefault protected profile.
+    /// Profile to protect; required, and not `default`. `STELLAR_AGENT_PROFILE` is not read.
     #[arg(long)]
     pub(super) profile: Option<String>,
-    /// Check all bindings and restrictions without changing persisted state.
+    /// Only check whether everything is ready; changes nothing.
     #[arg(long, conflicts_with = "rotate")]
     check: bool,
-    /// Inspect installation nonce presence without changing persisted state.
+    /// Only report whether the protections are on; changes nothing.
     #[arg(long, conflicts_with_all = ["check", "rotate"])]
     state: bool,
-    /// Replace the installation nonce and bind the policy to it.
-    /// Absence of any of `profile`, `endpoint_host` and `oracle_host`
-    /// causes full binding. Only legacy mainnet accepts a missing table;
-    /// protected testnet requires a table with its matching chain.
-    /// A table containing those three keys retains its hosts during rotation
-    /// and receives a new nonce digest.
+    // Absence of any of `profile`, `endpoint_host` and `oracle_host` causes full binding. Only
+    // legacy mainnet accepts a missing table; protected testnet requires a table with its
+    // matching chain.
+    /// Switch them on again with a new installation key. Complete rules keep their endpoints;
+    /// incomplete ones get those of the profile.
     #[arg(long)]
     rotate: bool,
 }

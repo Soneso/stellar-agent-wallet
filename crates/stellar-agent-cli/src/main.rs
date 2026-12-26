@@ -50,18 +50,28 @@ static VERSION: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// Stellar agent wallet command-line interface.
+/// Hold keys, set rules and move money on Stellar for your agent.
 ///
-/// A self-custodial, autonomous Stellar wallet that operates without a
-/// central server. Outputs JSON by default for scripting.
+/// A profile holds the network, the endpoints, the keys and the rules of one wallet. Create one
+/// with `profile init`. `--profile` selects it, else the variable `STELLAR_AGENT_PROFILE`, else the
+/// profile named `default`. A command that selects it in another way says so.
+///
+/// A protected profile is one on mainnet, or one on testnet that you gave the same protections.
+/// Every other profile is called standard testnet in this help.
+///
+/// On a protected profile, `pay`, `claim`, `trustline` and `accounts create` need `--profile` and
+/// `--business-id`. They act only within rules that the owner signed, and wait for your passkey when
+/// the rules ask for approval. They sign with the enrolled signer or, except `trustline`, with a
+/// Ledger, and refuse the options marked standard testnet only. On mainnet they also need a build
+/// that can write there; its `--version` ends with `MAINNET_WRITE=on`.
+///
+/// A command prints one line of JSON on stdout: `ok`, and `data` or an `error` with `code` and
+/// `message`. Exit code 0 means done, 1 means refused or failed. The help of a command names other
+/// output and, except for `mcp serve`, other exit codes: that command also uses 2 for wrong
+/// arguments and 3 for a second stop signal. Questions appear on stderr, previews there or in the
+/// output.
 #[derive(Debug, Parser)]
-#[command(
-    name = "stellar-agent",
-    author,
-    version = VERSION.as_str(),
-    about = "Self-custodial Stellar agent wallet CLI",
-    long_about = None,
-)]
+#[command(name = "stellar-agent", author, version = VERSION.as_str())]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -70,129 +80,71 @@ struct Cli {
 /// Top-level subcommands.
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the MCP stdio server.
+    /// Run the MCP server that gives an agent access to this wallet.
     Mcp(commands::mcp::McpArgs),
 
-    /// Approve a pending approval: a terminal prompt on standard testnet, a pinned passkey with mainnet protections.
+    /// Approve one waiting payment or action.
     ///
-    /// Provides:
-    /// - `approve --id <nonce> --profile <name>`: read a pending approval from the store,
-    ///   render a wallet-controlled summary, and record the approval. A standard
-    ///   testnet profile prompts y/n at the terminal. A mainnet or protected
-    ///   testnet profile approves with a passkey, in the local browser or at the
-    ///   signed approval origin.
-    /// - `approve --id <nonce> --profile <name> --yes`: approves without a prompt
-    ///   on standard testnet. Mainnet refuses it with
-    ///   `approve.yes_refused_on_mainnet`, and protected testnet with
-    ///   `approval.presence_required`.
-    /// - Subcommands: `revoke`, `gc`, `list`, `status`, `serve`, `operator`, and
-    ///   `credential`.
+    /// The wallet shows the action that `--id` names, then asks. On standard testnet you answer
+    /// y or n in the terminal, unless you pass `--yes`. A protected profile asks for your
+    /// passkey in the browser, or at the approval address that its signed rules name. Approving
+    /// sends nothing by itself: afterwards let the agent continue, or run the command that
+    /// asked again. When the result holds an `approval_attestation`, give it to the agent that
+    /// asked.
+    ///
+    /// `approve list` shows what is waiting, and `approve serve` shows it in the browser.
     Approve(commands::approve::ApproveArgs),
 
-    /// Submission-record subcommand group.
-    ///
-    /// Provides:
-    /// - `tx status <HASH>`: reconcile one submitted transaction against the
-    ///   chain and, for an ordinary testnet exposure, record a reported
-    ///   success. This is the way out of `submission.tx_timeout`.
-    /// - `tx receipt clear <ENVELOPE_HASH> --acknowledge`: close a submission
-    ///   record after reconciling it against the chain.
+    /// Look up sent transactions and close their records.
     Tx(commands::tx::TxArgs),
 
-    /// Audit-log management subcommand group.
-    ///
-    /// Provides:
-    /// - `audit verify <log-path>` — walk the hash-chained audit log at
-    ///   `<log-path>` and verify the chain integrity from the oldest rotated
-    ///   file to the current active file.
-    /// - `audit reanchor`, `audit acknowledge-outbox-loss`, and
-    ///   `audit bind-carriers`.
+    /// Check and repair the audit log, the wallet's record of its actions.
     Audit(commands::audit::AuditArgs),
 
-    /// Account-management subcommand group.
-    ///
-    /// Provides:
-    /// - `accounts create` — create a new Stellar account on-chain via
-    ///   sponsored `CreateAccount` op or Friendbot (standard testnet only).
-    /// - `accounts deploy-c` — deploy a new OZ smart-account (C-account)
-    ///   contract instance via Soroban `CreateContractV2`.
+    /// Create Stellar accounts and smart accounts.
     Accounts(commands::accounts::AccountsArgs),
 
-    /// Display native XLM and trustline balances for an account.
+    /// Show the XLM and asset balances of an account.
     ///
-    /// Uses the Stellar RPC endpoint (not Horizon).
+    /// Reads the public testnet unless `--rpc-url` names another endpoint. No profile is used.
+    /// An asset that the account does not hold a trustline for is left out of the answer.
     Balances(commands::balances::BalancesArgs),
 
-    /// Counterparty-resolution cache management.
-    ///
-    /// Provides:
-    /// - `counterparty list [--profile <name>]` — list cached stellar.toml
-    ///   bindings for the profile (home domain + expiry timestamps).
-    /// - `counterparty refresh <home-domain> [--profile <name>]` — force-fetch
-    ///   `https://<home-domain>/.well-known/stellar.toml`, HMAC-protect it, and
-    ///   write to the per-profile cache.
-    /// - `counterparty evict`, `counterparty warm-up`, and
-    ///   `counterparty rotate-hmac-key`.
+    /// Manage the stored identity files of the domains you pay.
     Counterparty(commands::counterparty::CounterpartyArgs),
 
-    /// Fund a testnet or futurenet account via the Stellar Friendbot endpoint.
+    /// Fund a test account with free XLM from Friendbot.
     ///
-    /// Structurally refuses mainnet (returns error
-    /// `network.friendbot_mainnet_forbidden` before any HTTP call is issued).
+    /// Works on testnet and futurenet and refuses mainnet. No profile is used. The command waits
+    /// until the account is visible at the RPC endpoint.
     Friendbot(commands::friendbot::FriendbotArgs),
 
-    /// Fee statistics and classic fee selection helpers.
+    /// Show what the network currently charges.
     Fees(commands::fees::FeesArgs),
 
-    /// Send a payment from source to destination.
+    /// Send XLM or another asset to an address.
     ///
-    /// Enforces SEP-29 memo-required destinations. With mainnet
-    /// protections only the full pipeline runs, under the checked authorization.
-    /// On mainnet the staged modes, and every run of a build without
-    /// `mainnet-write`, refuse with `network.mainnet_write_forbidden` before any
-    /// RPC call. Protected testnet
-    /// refuses the staged modes with `profile.protected_writes_unavailable`.
-    /// Supports three-stage pipeline: `--build-only`, `--sign-only <xdr>`,
-    /// `--submit-only <xdr>`. Default: build → sign → submit atomically.
+    /// Building and signing need `--source`. On standard testnet, signing also needs
+    /// `--secret-env` or `--sign-with-ledger`. The recipient must accept the asset, and a G
+    /// address that requires a memo is refused without one. A C address, which is a contract,
+    /// takes no memo, and the network adds a resource fee to `--fee`.
+    ///
+    /// A protected profile needs `--business-id` and signs with the enrolled signer unless you
+    /// choose the Ledger. When its rules ask for your approval, the command waits for your
+    /// passkey and then sends. On standard testnet it refuses such a payment: let the agent make
+    /// it.
+    ///
+    /// `--build-only`, `--sign-only` and `--submit-only` split the work into steps.
+    /// `DESTINATION` and `AMOUNT` stay required for each step.
     Pay(Box<commands::pay::PayArgs>),
 
-    /// Testnet-only sponsored Machine Payments Protocol charges.
+    /// Pay online services per request on testnet (Machine Payments Protocol).
     Mpp(commands::mpp::MppArgs),
 
-    /// Channel-account pool subcommand group.
-    ///
-    /// Provides:
-    /// - `pool init --size N [--profile P]` — fund N channel accounts via
-    ///   one CAP-33 sponsored-reserve sandwich. `--size` must be 1..=19.
-    /// - `pool list [--profile P]` — list channels and their on-chain sequence numbers.
-    /// - `pool status [--profile P]` — utilisation: free / in-flight / total.
+    /// Manage extra accounts that send transactions in parallel.
     Pool(commands::pool::PoolArgs),
 
-    /// Profile-management subcommand group.
-    ///
-    /// Provides:
-    /// - `profile list` — list known profile names.
-    /// - `profile init` — write a profile, create the keys only the wallet
-    ///   uses, and enroll the signer.
-    /// - `profile show <name>` — print a profile's resolved configuration.
-    /// - `profile migrate <name>` — migrate a profile schema to the current
-    ///   version.
-    /// - `profile enroll-signer` — import the MCP signer seed into the
-    ///   profile's keyring entry.
-    /// - `profile enroll-owner-key` — enroll the policy-file owner ed25519
-    ///   PUBLIC key into the profile's keyring entry.
-    /// - `profile sign-policy` — sign a V1 policy file with the owner key.
-    /// - `profile rotate-nonce-key <name>` — rotate the HMAC nonce key.
-    /// - `profile rotate-attestation-key <name>` — rotate the approval-spine
-    ///   attestation HMAC key.
-    /// - `profile rotate-audit-key <name>` — rotate the hash-chain audit-log
-    ///   chain-root HMAC key.
-    /// - `profile rotate-counterparty-key <name>` — rotate the stellar.toml
-    ///   cache-integrity HMAC key.
-    /// - `profile policy`, `policy-check`, `apply-fragment`,
-    ///   `bind-signer`, `enable-mainnet`, `enroll-rpc-credential`,
-    ///   `add-counterparty`, `rotate-policy-state-key`, `reset-window-state`,
-    ///   `reset-mpp-state`, `halt`, and `resume`.
+    /// Create, protect and maintain wallet profiles.
     Profile(commands::profile::ProfileArgs),
 
     /// WebAuthn passkey credential lifecycle.
@@ -208,56 +160,41 @@ enum Commands {
     ///   material).
     Credentials(commands::credentials::CredentialsArgs),
 
-    /// Deposit or withdraw from a DeFindex vault.
-    ///
-    /// Enforces the ordered trust gate: vault WASM-hash pin, role
-    /// disclosure, upgradable-flag check.  Signs and submits via the wallet's
-    /// smart-account. Standard testnet only. A mainnet profile refuses with
-    /// `network.mainnet_write_forbidden` and a protected testnet profile with
-    /// `profile.protected_writes_unavailable`, before any key access or RPC
-    /// request.
+    /// Deposit into a DeFindex vault or withdraw from it.
     Vault(commands::vault::VaultArgs),
 
-    /// Swap tokens via the Soroswap ROUTER-DIRECT path.
+    /// Swap one token for another on Soroswap.
     ///
-    /// Enforces the ordered trust gate: venue allowlist, router WASM-hash pin,
-    /// on-chain slippage re-verify.  Requires absolute `amount_out_min` (not a
-    /// percent). Signs via the wallet's smart account on standard testnet.
-    /// Mainnet returns `network.mainnet_write_forbidden` and protected testnet
-    /// returns `profile.protected_writes_unavailable` before key access or RPC.
+    /// Works on standard testnet only and spends from your smart account. Before it signs, the
+    /// wallet compares the exchange contract with the known one at two RPC endpoints and asks
+    /// for the current price. The swap fails when it would return less than `--amount-out-min`.
     Trade(commands::trade::TradeArgs),
 
-    /// Create or remove a Stellar classic trustline (`ChangeTrust`).
+    /// Add, change or remove the trustline for an asset.
     ///
-    /// Enforces the full ordered trust gate before signing:
-    /// operator policy evaluation, denomination resolver (USDT refusal +
-    /// known-lookalike denylist + pinned-issuer-mismatch + unpinned-bare-code),
-    /// live issuer-flag fetch (an issuer read error refuses),
-    /// wallet-controlled clawback opt-in check, and preview disclosure.
+    /// The account must be the enrolled signer, on every network. The wallet shows what the
+    /// issuer may do with the asset and refuses known imitations. When the issuer can take the
+    /// asset back, the wallet needs your approval for that. Without a current one, it asks for
+    /// it. If that works, it returns an approval id with `ok: true` and exit code 1: approve it
+    /// and run the command again. A limit of 0 removes the trustline; the balance must be 0 then.
+    ///
+    /// A protected profile also needs `--business-id`.
     Trustline(commands::trustline::TrustlineArgs),
 
-    /// Claim a Stellar claimable balance (`ClaimClaimableBalance`).
+    /// Claim a claimable balance into your account.
     ///
-    /// By default, build, sign and submit. Full and build modes prepare
-    /// a preview and evaluate policy before checking claimant membership,
-    /// predicate, trustline, fee cap and spendable XLM. Only standard testnet
-    /// accepts `--build-only`, `--sign-only <xdr>` and `--submit-only <xdr>`.
-    /// Mainnet stages and builds without `mainnet-write` on mainnet refuse
-    /// with `network.mainnet_write_forbidden`. Protected testnet refuses these stages with
-    /// `profile.protected_writes_unavailable`.
+    /// The account must be one of the claimants, the claim must be open at this time, and an
+    /// asset other than XLM needs a trustline first. On standard testnet, signing needs
+    /// `--secret-env` or `--sign-with-ledger`.
+    ///
+    /// A protected profile needs `--business-id` and signs with the enrolled signer unless you
+    /// choose the Ledger.
+    ///
+    /// `--build-only`, `--sign-only` and `--submit-only` split the work into steps.
+    /// `BALANCE_ID` and `--source` stay required for each step.
     Claim(Box<commands::claim::ClaimArgs>),
 
-    /// Toolset install, uninstall, list, and capability check (`toolsets run`).
-    ///
-    /// Provides:
-    /// - `toolsets install <pkg>@<version> --file <path> --shasum <hex>
-    ///   --signature <hex> --publisher <G-strkey> [--force] [--allow-downgrade]`
-    ///   — install a toolset from a signed `.tar.gz` package with cryptographic
-    ///   provenance verification (hash + ed25519 signature + trust set).
-    /// - `toolsets uninstall <pkg>` — remove an installed toolset.
-    /// - `toolsets list` and `toolsets run`.
-    ///
-    /// No MCP tool or capability registration at install time.
+    /// Install and manage signed toolsets for the agent.
     Toolsets(commands::toolsets::ToolsetsArgs),
 
     /// Smart-account administration (alias `sa`).

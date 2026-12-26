@@ -15,7 +15,11 @@ pub(crate) struct FeesArgs {
 /// Fee subcommands.
 #[derive(Debug, Subcommand)]
 enum FeesSubcommand {
-    /// Fetch Stellar RPC fee statistics.
+    /// Show recent transaction fees.
+    ///
+    /// The endpoint is `--rpc-url`, else the one of `--profile`, else the public testnet
+    /// endpoint. A protected profile refuses `--rpc-url`. Use the answer to choose `--fee` for a
+    /// payment.
     Stats(stats::FeesStatsArgs),
 }
 

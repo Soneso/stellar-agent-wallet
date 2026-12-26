@@ -171,6 +171,7 @@ use crate::commands::policy_engine::{
     reload_protected_policy_engine,
 };
 use crate::common::business_entry::print_replay;
+use crate::common::help;
 use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command, submit_timeout,
 };
@@ -360,132 +361,82 @@ impl PayArgs {
     group(ArgGroup::new("memo_group").args(["memo_text", "memo_id", "memo_hash_hex", "memo_return_hex"]).required(false)),
     group(ArgGroup::new("signer_group").args(["secret_env", "sign_with_ledger"]).required(false)),
 )]
+#[command(
+    after_help = "Example:\n  stellar-agent pay GRECIPIENT \"10 XLM\" --source GSOURCE --secret-env SOURCE_KEY"
+)]
 pub(crate) struct PayArgs {
-    /// Profile name to evaluate operator policy against.
-    ///
-    /// Resolution order: this flag, then `STELLAR_AGENT_PROFILE`, then the
-    /// literal `"default"`. When NO profile was named and no `default.toml`
-    /// file exists, an in-memory `Noop`-engine testnet profile is synthesized
-    /// so the command keeps working without an authored profile file; a named
-    /// profile with no file is refused. See
-    /// [`crate::common::profile_access::load_profile_or_synthesize_testnet`].
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE_OR_TESTNET)]
     pub(crate) profile: Option<String>,
 
-    /// Destination G, M or C address. A C address takes no memo. A W address is
-    /// refused.
-    ///
-    /// An M address keeps its mux ID in the payment. A C address is paid through
-    /// the asset's contract. A W address refuses with
-    /// `validation.contract_payment_unavailable`, and a memo with
-    /// `validation.contract_payment_memo_unsupported`. `--sign-only` and
-    /// `--submit-only` refuse an envelope with any other contract call with
-    /// `validation.contract_payment_invalid`. The protected mode and mainnet
-    /// feature refusals come first.
+    /// Recipient: a G, M or C address. An M address keeps its ID; a W address is refused.
     #[arg(value_name = "DESTINATION")]
     destination: String,
 
-    /// Amount to send with explicit units, e.g. `"10 XLM"` or `"10.0000000 XLM"`.
-    /// The unit is `XLM` for native and the asset code of `ASSET` for an issued
-    /// asset, for example `"10.5 USDC"` with `USDC:<issuer>`.
-    /// Raw stroop numeric strings are not accepted.
+    /// Amount with its unit, for example `"10 XLM"` or `"10.5 USDC"`.
     #[arg(value_name = "AMOUNT")]
     pub amount: String,
 
-    /// Asset descriptor: `native`, `XLM`, or `CODE:ISSUER_GSTRKEY`.
-    /// Defaults to `native`.
+    /// Asset to send: `native`, `XLM` or `CODE:ISSUER`.
     #[arg(value_name = "ASSET", default_value = "native")]
     asset: String,
 
-    /// Memo text (UTF-8, ≤28 bytes).
+    /// Text memo, at most 28 bytes.
     #[arg(long, value_name = "STRING", group = "memo_group")]
     pub memo_text: Option<String>,
 
-    /// Memo ID (u64 decimal).
+    /// Number memo.
     #[arg(long, value_name = "U64", group = "memo_group")]
     memo_id: Option<u64>,
 
-    /// Memo hash (64 hex characters → 32 bytes).
+    /// Hash memo: 64 hex characters.
     #[arg(long = "memo-hash", value_name = "64_HEX", group = "memo_group")]
     memo_hash_hex: Option<String>,
 
-    /// Memo return hash (64 hex characters → 32 bytes).
+    /// Return memo, the hash of the payment sent back: 64 hex characters.
     #[arg(long = "memo-return", value_name = "64_HEX", group = "memo_group")]
     memo_return_hex: Option<String>,
 
-    /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`. For a C
-    /// address this is the inclusion bid.
-    ///
-    /// Defaults to the profile's `classic_fee_per_op_stroops`, then 100 stroops.
-    #[arg(long, value_name = "STROOPS|auto[:pNN]")]
+    #[arg(long, value_name = "STROOPS|auto[:pNN]", help = help::FEE)]
     pub fee: Option<String>,
 
-    /// Source account G-strkey. Required for signing.
+    /// G address that pays. Required to build and to sign.
     #[arg(long, value_name = "G_STRKEY")]
     source: Option<String>,
 
-    /// Name of the environment variable that holds the S-strkey secret key.
-    /// The value is never logged. Protected profiles refuse this flag.
-    /// Without a Ledger they use the enrolled keyring signer.
-    #[arg(long, value_name = "VAR", group = "signer_group")]
+    #[arg(long, value_name = "VAR", group = "signer_group", help = help::SECRET_ENV)]
     pub secret_env: Option<String>,
 
-    /// Sign using the connected Ledger hardware wallet.
-    #[arg(long, group = "signer_group")]
+    #[arg(long, group = "signer_group", help = help::SIGN_WITH_LEDGER)]
     pub sign_with_ledger: bool,
 
-    /// Ledger BIP-44 account index (default 0).
-    #[arg(long, default_value_t = 0_u32, value_name = "INDEX")]
+    #[arg(long, default_value_t = 0_u32, value_name = "INDEX", help = help::LEDGER_ACCOUNT_INDEX)]
     account_index: u32,
 
-    /// Build only: emit unsigned envelope XDR and exit.
-    /// Protected profiles refuse this flag.
-    #[arg(long, group = "stage")]
+    #[arg(long, group = "stage", help = help::BUILD_ONLY)]
     build_only: bool,
 
-    /// Sign only: sign the given base64 XDR envelope and emit signed XDR.
-    /// Protected profiles refuse this flag.
-    #[arg(long, value_name = "BASE64_XDR", group = "stage")]
+    #[arg(long, value_name = "BASE64_XDR", group = "stage", help = help::SIGN_ONLY)]
     sign_only: Option<String>,
 
-    /// Submit only: submit the given signed base64 XDR envelope.
-    /// Protected profiles refuse this flag.
-    #[arg(long, value_name = "BASE64_XDR", group = "stage")]
+    #[arg(long, value_name = "BASE64_XDR", group = "stage", help = help::SUBMIT_ONLY)]
     submit_only: Option<String>,
 
-    /// The network comes from the profile when absent.
-    /// When supplied, this flag must equal the profile's chain.
-    #[arg(long, value_name = "NETWORK")]
+    #[arg(long, value_name = "NETWORK", help = help::NETWORK)]
     network: Option<TargetNetwork>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     pub output: OutputFormat,
 
-    /// Timeout in seconds for the send and the confirmation poll.
-    /// Default: the profile's `submit_timeout_seconds`, then 60.
-    /// The endpoint checks and the reads before the send run under a fixed
-    /// 30-second budget instead.
-    #[arg(long, value_name = "SECONDS")]
+    #[arg(long, value_name = "SECONDS", help = help::TIMEOUT)]
     timeout_seconds: Option<u64>,
 
-    /// The RPC endpoint comes from the profile when absent.
-    /// On standard testnet, this flag overrides the profile endpoint.
-    /// Protected profiles refuse this flag, including equal values.
-    /// URL credentials are refused.
-    #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
+    #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag, help = help::RPC_URL)]
     rpc_url: Option<String>,
 
-    /// Opt in to routing submission through a self-hosted OZ Relayer Channels
-    /// Plugin (AGPL-3.0); not implemented in this build — emits an AGPL-3.0
-    /// disclosure and declines the operation.
+    /// Not available: prints a license notice and refuses.
     #[arg(long, default_value_t = false)]
     use_oz_relayer: bool,
-    /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Protected payments require an id. A retry
-    /// resumes a waiting operation or returns its retained state.
-    /// Standard testnet validates and echoes a supplied id.
-    #[arg(long = "business-id", value_name = "ID")]
+    #[arg(long = "business-id", value_name = "ID", help = help::BUSINESS_ID)]
     pub business_id: Option<String>,
 }
 

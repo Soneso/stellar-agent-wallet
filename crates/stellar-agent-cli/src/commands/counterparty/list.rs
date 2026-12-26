@@ -25,6 +25,7 @@ use stellar_agent_core::timefmt::format_rfc3339_utc;
 use stellar_agent_network::counterparty::CounterpartyResolver as _;
 
 use crate::commands::counterparty::envelope::to_counterparty_envelope;
+use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::{render, resolve_profile_name};
 
@@ -32,18 +33,12 @@ use crate::common::{render, resolve_profile_name};
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct ListArgs {
-    /// Emit the canonical JSON envelope.
-    ///
-    /// JSON is the default and only output shape for this command.  The flag is
-    /// retained for explicit scripting compatibility and is therefore a no-op.
+    // Kept so that scripts that pass the flag still parse.
+    /// No effect: the output is always JSON.
     #[arg(long)]
     json: bool,
 
-    /// Profile name whose counterparty cache should be listed.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A profile with mainnet protections must be named with this flag.
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     pub(super) profile: Option<String>,
 }
 

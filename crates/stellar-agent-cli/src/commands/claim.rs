@@ -125,6 +125,7 @@ use std::io::Write;
 use crate::commands::pay::{PaymentFlags, payment_error, run_payment};
 use crate::commands::policy_engine::claim_policy_args;
 use crate::common::business_entry::write_replay;
+use crate::common::help;
 use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command, staged_mode_refusal,
 };
@@ -255,85 +256,54 @@ impl ClaimOutcome {
     group(ArgGroup::new("stage").args(["build_only", "sign_only", "submit_only"]).required(false)),
     group(ArgGroup::new("signer_group").args(["secret_env", "sign_with_ledger"]).required(false)),
 )]
+#[command(
+    after_help = "Example:\n  stellar-agent claim BALANCE_ID --source GACCOUNT --secret-env ACCOUNT_KEY"
+)]
 pub(crate) struct ClaimArgs {
-    /// Profile name to evaluate operator policy against.
-    ///
-    /// Resolution order: this flag, then `STELLAR_AGENT_PROFILE`, then the
-    /// literal `"default"`. When NO profile was named and no `default.toml`
-    /// file exists, an in-memory `Noop`-engine testnet profile is synthesized
-    /// so the command keeps working without an authored profile file; a named
-    /// profile with no file is refused. See
-    /// [`crate::common::profile_access::load_profile_or_synthesize_testnet`].
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE_OR_TESTNET)]
     pub(crate) profile: Option<String>,
 
-    /// Claimable-balance id: a `B...` strkey, canonical 72-hex id, or bare
-    /// 64-hex hash.
+    /// Id of the claimable balance: a `B...` address, or 72 or 64 hex characters.
     #[arg(value_name = "BALANCE_ID")]
     pub balance_id: String,
 
-    /// Claiming (source) account G-strkey. Also the transaction source.
+    /// G address that claims and pays the fee.
     #[arg(long, value_name = "G_STRKEY")]
     source: String,
 
-    /// Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`.
-    ///
-    /// Defaults to the profile's `classic_fee_per_op_stroops`, then 100 stroops.
-    #[arg(long, value_name = "STROOPS|auto[:pNN]")]
+    #[arg(long, value_name = "STROOPS|auto[:pNN]", help = help::FEE)]
     pub fee: Option<String>,
 
-    /// Name of the environment variable that holds the S-strkey secret key.
-    /// Protected profiles refuse this flag and can use the enrolled seed.
-    #[arg(long, value_name = "VAR", group = "signer_group")]
+    #[arg(long, value_name = "VAR", group = "signer_group", help = help::SECRET_ENV)]
     pub secret_env: Option<String>,
 
-    /// Sign using the connected Ledger hardware wallet.
-    #[arg(long, group = "signer_group")]
+    #[arg(long, group = "signer_group", help = help::SIGN_WITH_LEDGER)]
     sign_with_ledger: bool,
 
-    /// Ledger BIP-44 account index (default 0).
-    #[arg(long, default_value_t = 0_u32, value_name = "INDEX")]
+    #[arg(long, default_value_t = 0_u32, value_name = "INDEX", help = help::LEDGER_ACCOUNT_INDEX)]
     account_index: u32,
 
-    /// Emit unsigned envelope XDR and exit. Standard testnet only.
-    #[arg(long, group = "stage")]
+    #[arg(long, group = "stage", help = help::BUILD_ONLY)]
     build_only: bool,
 
-    /// Sign the supplied base64 XDR and emit signed XDR. Standard testnet only.
-    #[arg(long, value_name = "BASE64_XDR", group = "stage")]
+    #[arg(long, value_name = "BASE64_XDR", group = "stage", help = help::SIGN_ONLY)]
     sign_only: Option<String>,
 
-    /// Submit the supplied signed base64 XDR. Standard testnet only.
-    #[arg(long, value_name = "BASE64_XDR", group = "stage")]
+    #[arg(long, value_name = "BASE64_XDR", group = "stage", help = help::SUBMIT_ONLY)]
     submit_only: Option<String>,
 
-    /// The network comes from the profile when absent.
-    /// When supplied, this flag must equal the profile's chain.
-    #[arg(long, value_name = "NETWORK")]
+    #[arg(long, value_name = "NETWORK", help = help::NETWORK)]
     network: Option<TargetNetwork>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     pub output: OutputFormat,
 
-    /// Timeout in seconds for the send and the confirmation poll.
-    /// Default: the profile's `submit_timeout_seconds`, then 60.
-    /// The endpoint checks and the reads before the send run under a fixed
-    /// 30-second budget instead.
-    #[arg(long, value_name = "SECONDS")]
+    #[arg(long, value_name = "SECONDS", help = help::TIMEOUT)]
     timeout_seconds: Option<u64>,
 
-    /// The RPC endpoint comes from the profile when absent.
-    /// On standard testnet, this flag overrides the profile endpoint.
-    /// Protected profiles refuse this flag, including equal values.
-    /// URL credentials are refused.
-    #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
+    #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag, help = help::RPC_URL)]
     rpc_url: Option<String>,
-    /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Required on a protected profile, where a retry
-    /// with the same id prints the stored operation. Standard testnet
-    /// validates and echoes a supplied id.
-    #[arg(long = "business-id", value_name = "ID")]
+    #[arg(long = "business-id", value_name = "ID", help = help::BUSINESS_ID)]
     pub business_id: Option<String>,
 }
 

@@ -31,6 +31,7 @@ use stellar_agent_core::profile::{ResolvedProfileName, loader};
 use stellar_agent_network::keyring::init_platform_keyring_store;
 use uuid::Uuid;
 
+use crate::common::help;
 use crate::common::profile_access::injected_profile_load;
 use crate::common::render;
 
@@ -43,19 +44,10 @@ use super::profile_target;
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
 pub(crate) struct RotateNonceKeyArgs {
-    /// Profile name whose nonce key should be rotated, positional form.
-    ///
-    /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(value_name = "NAME")]
+    #[arg(value_name = "NAME", help = help::PROFILE_NAME)]
     pub(crate) name: Option<String>,
 
-    /// Profile name whose nonce key should be rotated, flag form; an
-    /// alternative to the positional `NAME`.
-    ///
-    /// Exactly one of the positional `NAME` or this `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_INSTEAD_OF_NAME)]
     pub(crate) profile: Option<String>,
 }
 

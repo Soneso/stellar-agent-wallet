@@ -102,6 +102,7 @@ use uuid::Uuid;
 
 use super::{key_ops::validate_nonblank_reason, profile_target};
 use crate::common::consent::{WriterHold, acquire_operator_row_sink};
+use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::{print_error, print_success, sanitize_for_table};
 
@@ -110,26 +111,17 @@ use crate::common::render::{print_error, print_success, sanitize_for_table};
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
 pub(crate) struct HaltArgs {
-    /// Profile to halt, positional form.
-    ///
-    /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(value_name = "NAME")]
+    #[arg(value_name = "NAME", help = help::PROFILE_NAME)]
     name: Option<String>,
 
-    /// Profile to halt, flag form; an alternative to the positional `NAME`.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_INSTEAD_OF_NAME)]
     profile: Option<String>,
 
-    /// Why the profile is halted, recorded in the marker and the audit row.
-    ///
-    /// At most 128 characters, no control characters. Every refusal while
-    /// the profile is halted repeats it. Examined after the profile loads.
+    /// Why you halt it, at most 128 characters. Every refusal repeats it.
     #[arg(long)]
     reason: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     output: OutputFormat,
 }
 
@@ -145,19 +137,13 @@ impl HaltArgs {
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
 pub(crate) struct ResumeArgs {
-    /// Profile to resume, positional form.
-    ///
-    /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(value_name = "NAME")]
+    #[arg(value_name = "NAME", help = help::PROFILE_NAME)]
     name: Option<String>,
 
-    /// Profile to resume, flag form; an alternative to the positional `NAME`.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_INSTEAD_OF_NAME)]
     profile: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     output: OutputFormat,
 }
 

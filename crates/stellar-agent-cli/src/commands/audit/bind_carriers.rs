@@ -11,6 +11,7 @@
 //! is kept under the retired name the result reports. An interrupted run
 //! leaves a staged generation that refuses every other open with
 //! `audit.carrier_binding_incomplete`, and a rerun finishes it.
+use crate::common::help;
 use crate::common::{profile_access::load_profile_reconciled, render};
 use clap::Args;
 use serde::Serialize;
@@ -27,9 +28,7 @@ use stellar_agent_network::keyring::{
 /// Arguments for `audit bind-carriers`.
 #[derive(Debug, Args)]
 pub(super) struct BindCarriersArgs {
-    /// Profile whose audit lock files are recorded. Stop every wallet process
-    /// first.
-    #[arg(long)]
+    #[arg(long, help = help::PROFILE_REQUIRED)]
     pub(super) profile: String,
 }
 

@@ -74,6 +74,7 @@ use super::sign_policy::{
     OwnerReadError, PreparedPolicy, PromptSignError, atomic_write_string, prepare_policy,
     read_owner_pubkey, render_with_signature, sign_with_seed_text, write_failure,
 };
+use crate::common::help;
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
@@ -105,16 +106,14 @@ type Signed = (String, [u8; 32], [u8; 64], [u8; 32]);
 /// Arguments for `stellar-agent profile policy add-counterparty`.
 #[derive(Debug, Args)]
 pub(super) struct AddCounterpartyArgs {
-    /// Profile whose policy gains the recipient.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_REQUIRED)]
     pub(super) profile: String,
 
-    /// The G, M, C, or W address to add.
+    /// Address to allow: G, M, C or W.
     #[arg(long, value_name = "ADDRESS")]
     recipient: String,
 
-    /// A payment tool whose rule gains the recipient. Repeat it for several
-    /// tools; without it every payment tool is selected.
+    /// Payment tool that may pay the address. Repeat the option for more. Default: all of them.
     #[arg(
         long = "tool",
         value_name = "TOOL",

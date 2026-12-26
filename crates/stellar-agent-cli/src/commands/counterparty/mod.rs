@@ -41,6 +41,7 @@ use stellar_agent_network::StellarTomlResolver;
 use stellar_agent_network::counterparty::cache::DEFAULT_TTL;
 
 use crate::commands::smart_account::common::ensure_keyring_store;
+use crate::common::help;
 
 /// Arguments for the `counterparty` subcommand group.
 #[derive(Debug, Args)]
@@ -55,51 +56,36 @@ pub(crate) struct CounterpartyArgs {
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 enum CounterpartySubcommand {
-    /// List live cached `stellar.toml` bindings for a profile.
+    /// List the domains with a valid stored `stellar.toml`.
     ///
-    /// Reads the per-profile cache directory, verifies each entry's HMAC,
-    /// skips expired entries, and prints a JSON envelope with the list of live
-    /// cached home domains and their expiry timestamps.  The command logs a
-    /// warning for an entry whose HMAC fails validation and skips it.
-    /// `stellar-agent counterparty refresh <domain>` rewrites the affected
-    /// entry.  `stellar-agent counterparty warm-up` refreshes only the
-    /// `HOME_DOMAIN` entries of the policy allowlist.
+    /// Rules can allow payments to a domain. The wallet then uses the addresses in the domain's
+    /// `stellar.toml`, which it keeps for one hour. Expired and altered files are not shown.
     List(list::ListArgs),
 
-    /// Force-refresh the cached `stellar.toml` for a home domain.
+    /// Fetch the `stellar.toml` of a domain and store it for one hour.
     ///
-    /// Fetches `https://<home-domain>/.well-known/stellar.toml`, parses it,
-    /// HMAC-protects the body with the per-profile cache key, and writes the
-    /// result to the local cache.  Existing cache entries for the domain are
-    /// replaced atomically.
-    ///
-    /// On success prints a JSON envelope with the refreshed binding.  On
-    /// failure (network error, invalid TOML, keyring unavailable) prints a
-    /// typed error envelope.
+    /// The wallet reads `https://DOMAIN/.well-known/stellar.toml`. Payments that your rules
+    /// allow by domain work only while this file is stored and valid.
     Refresh(refresh::RefreshArgs),
 
-    /// Delete a single cached `stellar.toml` binding.
+    /// Delete the stored `stellar.toml` of one domain.
     ///
-    /// Removes only the cache file for the requested home domain and leaves
-    /// other cached domains untouched.
+    /// Succeeds also when nothing is stored.
     Evict(evict::EvictArgs),
 
-    /// Refresh every HOME_DOMAIN entry currently configured in the policy
-    /// counterparty allowlist, skipping strkeys and CODE:ISSUER values.
+    /// Fetch the `stellar.toml` of every domain in your rules' recipient list.
     ///
-    /// A HOME_DOMAIN binding is evidence for one hour from its fetch; schedule
-    /// warm-up more often than hourly for policies that rely on it. Warm-up
-    /// covers only `counterparty_allowlist` criteria that contain HOME_DOMAIN.
-    /// A policy that uses `home_domain_resolved` keeps each domain it relies on
-    /// live with a scheduled `stellar-agent counterparty refresh <domain>`.
+    /// A stored file is valid for one hour, so schedule this more often than hourly. Domains
+    /// that the rules name in another place need `counterparty refresh`. When one domain fails,
+    /// the others are still stored, and the exit code is 1.
     #[command(name = "warm-up")]
     WarmUp(warm_up::WarmUpArgs),
 
-    /// Rotate the per-profile counterparty cache HMAC key.
-    ///
-    /// Existing cache files will fail HMAC verification after rotation and
-    /// must be refreshed.
-    #[command(name = "rotate-hmac-key")]
+    #[command(
+        name = "rotate-hmac-key",
+        about = help::ROTATE_COUNTERPARTY_KEY,
+        long_about = help::ROTATE_COUNTERPARTY_KEY_LONG
+    )]
     RotateHmacKey(rotate_hmac_key::RotateHmacKeyArgs),
 }
 

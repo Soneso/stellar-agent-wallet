@@ -34,6 +34,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::common::help;
 use crate::common::network::deployment_fee;
 use clap::{ArgGroup, Args};
 use rand_core::{OsRng, RngCore};
@@ -105,50 +106,25 @@ use crate::common::{resolve_profile_name, validate_path_component_ascii_safe};
     ),
 )]
 pub(super) struct DeployCArgs {
-    /// Initial signer G-strkey to install via `__constructor`.
-    ///
-    /// This G-strkey becomes the `Signer::Delegated(Address)` argument in the
-    /// OZ `__constructor(signers, policies)` call. Any funded ed25519 G-strkey
-    /// is accepted. Mutually exclusive with `--signer-webauthn`,
-    /// `--signer-ed25519`, and `--signer-external`.
+    /// G address that becomes the first signer.
     #[arg(long, value_name = "G_STRKEY", group = "genesis_signer_source")]
     initial_signer: Option<String>,
 
-    /// Credential name from the local passkeys registry to install as the
-    /// GENESIS signer.
-    ///
-    /// Encodes as OZ `Signer::External(verifier, key_data)`. The verifier
-    /// contract address resolves from the `VerifierRegistry` for the target
-    /// network (deploy one via `smart-account deploy-webauthn-verifier`).
-    /// Mutually exclusive with `--initial-signer`, `--signer-ed25519`, and
-    /// `--signer-external`. Implies the `--accept-no-delegated-fallback`
-    /// guard (see below) unless the fallback is otherwise satisfied — a
-    /// passkey-only genesis has no CLI secret-env signing path.
+    /// Name of a passkey from `credentials add-passkey` that becomes the first signer.
     #[arg(long, value_name = "CREDENTIAL_NAME", group = "genesis_signer_source")]
     signer_webauthn: Option<String>,
 
-    /// 64-hex-character raw Ed25519 public key of a first-class external
-    /// signer to install as the GENESIS signer.
-    ///
-    /// Encodes as OZ `Signer::External(verifier, key_data)` where `key_data`
-    /// is the raw 32-byte public key. The verifier resolves from `--verifier`
-    /// when supplied, else from the `VerifierRegistry`'s registered Ed25519
-    /// verifier for the target network. Mutually exclusive with
-    /// `--initial-signer`, `--signer-webauthn`, and `--signer-external`.
+    /// Public key that becomes the first signer: 64 hex characters.
     #[arg(long, value_name = "HEX_PUBKEY_64", group = "genesis_signer_source")]
     signer_ed25519: Option<String>,
 
-    /// Ed25519 verifier contract C-strkey override for `--signer-ed25519`.
-    ///
-    /// Only meaningful with `--signer-ed25519`.
+    /// C address of the contract that checks the `--signer-ed25519` key. Default: the one you
+    /// deployed with this wallet.
     #[arg(long, value_name = "C_STRKEY", requires = "signer_ed25519")]
     verifier: Option<String>,
 
-    /// C-strkey of the deployed verifier contract for a raw External genesis
-    /// signer (escape hatch).
-    ///
-    /// Must be paired with `--signer-key-data`. Mutually exclusive with
-    /// `--initial-signer`, `--signer-webauthn`, and `--signer-ed25519`.
+    /// C address of another verifier contract for the first signer; also needs
+    /// `--signer-key-data`.
     #[arg(
         long,
         value_name = "C_STRKEY",
@@ -157,104 +133,55 @@ pub(super) struct DeployCArgs {
     )]
     signer_external: Option<String>,
 
-    /// Hex-encoded raw key-data for the raw External genesis signer.
-    ///
-    /// Required when `--signer-external` is supplied.
+    /// Key data for the `--signer-external` contract, in hex.
     #[arg(long, value_name = "HEX", requires = "signer_external")]
     signer_key_data: Option<String>,
 
-    /// Acknowledge that the genesis signer has no delegated (ed25519)
-    /// fallback and the passkey/external authenticator is the sole signing
-    /// authority for the account's first rule.
-    ///
-    /// Required when `--signer-webauthn`, `--signer-ed25519`, or
-    /// `--signer-external` is chosen for the genesis signer (mirrors
-    /// `smart-account rules create`'s external-only refusal). If omitted, the
-    /// command is refused before any RPC or signing call.
+    /// Confirm that no G address can sign for the account: losing the passkey or the key then
+    /// means losing the account.
     #[arg(long)]
     accept_no_delegated_fallback: bool,
 
-    /// Name of the environment variable holding the deployer S-strkey.
-    ///
-    /// Mutually exclusive with `--sign-with-ledger`.
-    /// The deployer G-strkey is derived from the S-strkey; the deployer account
-    /// must be pre-funded.
-    #[arg(long, value_name = "VAR", group = "deployer_group")]
+    #[arg(long, value_name = "VAR", group = "deployer_group", help = help::SECRET_ENV)]
     deployer_secret_env: Option<String>,
 
-    /// Use the connected Ledger hardware wallet as the deployer.
-    ///
-    /// Mutually exclusive with `--deployer-secret-env`.
-    /// The Ledger device must have the Stellar app open.
-    #[arg(long, group = "deployer_group")]
+    #[arg(long, group = "deployer_group", help = help::SIGN_WITH_LEDGER)]
     sign_with_ledger: bool,
 
-    /// BIP-44 account index for Ledger derivation path (default 0).
-    #[arg(long, default_value_t = 0_u32, value_name = "INDEX")]
+    #[arg(long, default_value_t = 0_u32, value_name = "INDEX", help = help::LEDGER_ACCOUNT_INDEX)]
     account_index: u32,
 
-    /// 32-byte salt in 64-char lowercase hex. Mutually exclusive with `--salt-random`.
-    ///
-    /// Used to re-deploy at a known C-strkey (migration / recovery flows). Must be
-    /// exactly 64 hex characters (32 bytes).
+    /// Fixed salt for a known address: 64 lowercase hex characters.
     #[arg(long, value_name = "HEX64", group = "salt_group")]
     salt_hex: Option<String>,
 
-    /// Profile supplying the network, endpoints, and wallet controls.
-    /// The audit writer opens only when this flag is supplied.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_OR_TESTNET)]
     pub(super) profile: Option<String>,
 
-    /// Generate a fresh random 32-byte salt (default when `--salt-hex` is absent).
-    ///
-    /// Each invocation with `--salt-random` produces a distinct C-strkey. Mutually
-    /// exclusive with `--salt-hex`.
+    /// Use a random salt; this is the default.
     #[arg(long, group = "salt_group")]
     pub salt_random: bool,
 
-    /// The network comes from the profile when absent.
-    /// When supplied, this flag must equal the profile's chain.
-    #[arg(long, value_name = "NETWORK")]
+    #[arg(long, value_name = "NETWORK", help = help::NETWORK)]
     network: Option<TargetNetwork>,
 
-    /// The RPC endpoint comes from the profile when absent.
-    /// On testnet, this flag overrides the profile endpoint.
-    /// URL credentials are refused.
-    #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
+    #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag, help = help::RPC_URL)]
     rpc_url: Option<String>,
 
-    /// Base fee per operation in stroops, or `auto` / `auto:pNN` for `getFeeStats`
-    /// automatic selection.
-    ///
-    /// Accepts:
-    /// - `<integer>` — use that value as the explicit per-op fee in stroops.
-    /// - `auto` — fetch `getFeeStats` and use the p95 percentile.
-    /// - `auto:p50` / `auto:p75` / `auto:p95` / `auto:p99` — explicit percentile.
-    /// - absent uses the built-in default (100 stroops; Soroban resource fees
-    ///   are set by simulation and are additional to this base).
-    ///
-    /// The base fee is applied before simulation. `prepare_transaction` adds the
-    /// Soroban resource fee on top; the effective on-chain fee is always at least
-    /// the simulated resource fee regardless of this value.
+    /// Fee per operation: stroops, `auto` or `auto:pNN`. Default: 100. The network adds a
+    /// resource fee.
     #[arg(long, value_name = "STROOPS|auto[:pNN]")]
     fee: Option<String>,
 
-    /// Submission timeout in seconds. Default: 60.
+    /// Seconds to wait for the confirmation.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
     timeout_seconds: u64,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     output: OutputFormat,
 
-    /// Compute the derived C-strkey without any network access.
-    ///
-    /// Returns a JSON envelope with `smart_account`, `salt_hex`,
-    /// `deployer_pubkey`, `wasm_hash`, and `initial_signer` populated.
-    /// `tx_hash` and `ledger` are `null`. No signing, no RPC traffic.
-    ///
-    /// Primary interop-verification tool: the same deployer + salt re-derives
-    /// the same C-strkey.
+    /// Show the address of the new account without contacting the network. A signer is still
+    /// required.
     #[arg(long)]
     dry_run: bool,
 }

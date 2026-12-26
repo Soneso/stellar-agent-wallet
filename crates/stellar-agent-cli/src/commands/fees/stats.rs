@@ -8,6 +8,7 @@ use stellar_agent_network::{
     FeeReadCompositionError, FeeStatsView, ReadEndpoint, read_fee_statistics, validate_rpc_url,
 };
 
+use crate::common::help;
 use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
 use crate::common::profile_access::load_profile_reconciled;
 use crate::common::render::{exit_code_after_output, render_json, write_table_error};
@@ -16,16 +17,15 @@ use crate::render::table::render_fee_stats_table;
 /// Arguments for `stellar-agent fees stats`.
 #[derive(Debug, Args)]
 pub(super) struct FeesStatsArgs {
-    /// Profile name whose RPC URL should be used.
+    /// Profile whose endpoint is asked. `STELLAR_AGENT_PROFILE` is not read.
     #[arg(long, value_name = "NAME")]
     pub(super) profile: Option<String>,
 
-    /// Stellar RPC endpoint override.
+    /// RPC endpoint to ask. With `--profile` it replaces the profile's; standard testnet only.
     #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
     rpc_url: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     output: OutputFormat,
 }
 

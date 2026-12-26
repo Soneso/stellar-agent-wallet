@@ -65,6 +65,7 @@ use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_defi::adapter::DefiAdapterCtx;
 
 use super::submission_record::{DefiOperation, defi_entry, defi_rpcs};
+use crate::common::help;
 use crate::common::network::EndpointUrlFlag;
 use crate::common::profile_access::injected_profile_load;
 use crate::common::render::render_json;
@@ -82,6 +83,9 @@ use stellar_agent_network::init_platform_keyring_store;
 
 /// Top-level arguments for the `stellar-agent vault` subcommand.
 #[derive(Debug, Args)]
+#[command(
+    after_help = "Example:\n  stellar-agent vault deposit --vault CVAULT --from CACCOUNT --amounts-desired 10000000 --amounts-min 9900000"
+)]
 pub(crate) struct VaultArgs {
     /// Sub-action: deposit or withdraw.
     #[command(subcommand)]
@@ -91,88 +95,77 @@ pub(crate) struct VaultArgs {
 /// Sub-actions under `stellar-agent vault`.
 #[derive(Debug, Subcommand)]
 enum VaultAction {
-    /// Deposit assets into a DeFindex vault.
+    /// Deposit assets into a vault and receive shares.
+    ///
+    /// Works on standard testnet only and spends from your smart account. The wallet compares
+    /// the vault contract with the known one at two RPC endpoints. The answer names who
+    /// controls the vault.
     Deposit(VaultDepositCliArgs),
-    /// Withdraw assets from a DeFindex vault by redeeming shares.
+    /// Return shares to a vault and receive the assets.
+    ///
+    /// Works on standard testnet only and uses the shares of your smart account. The wallet
+    /// compares the vault contract with the known one at two RPC endpoints.
     Withdraw(VaultWithdrawCliArgs),
 }
 
 /// Arguments for `stellar-agent vault deposit`.
 #[derive(Debug, Args)]
 struct VaultDepositCliArgs {
-    /// Profile name to load (default: `STELLAR_AGENT_PROFILE` env var, then `"default"`).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     profile: Option<String>,
 
-    /// The DeFindex vault contract address (C-strkey).
-    #[arg(long)]
+    #[arg(long, help = help::VAULT)]
     vault: String,
 
-    /// The wallet smart-account address submitting the deposit (C-strkey).
-    #[arg(long)]
+    #[arg(long, help = help::VAULT_ACCOUNT)]
     from: String,
 
-    /// Desired deposit amounts per asset in declaration order (i128, one per
-    /// asset). None is negative, and one is positive.  Pass multiple values: `--amounts-desired 100 200`.
-    #[arg(long, num_args = 1..)]
+    /// Amount to deposit for each asset of the vault, in the vault's order and in the smallest
+    /// unit; required. At least one is above 0.
+    #[arg(long, num_args = 1.., value_name = "AMOUNT")]
     amounts_desired: Vec<i128>,
 
-    /// Minimum accepted amounts per asset (i128, same length as
-    /// `amounts_desired`).  Absence = structural pre-sign refuse.  Zero floor =
-    /// no slippage protection.
-    #[arg(long, num_args = 1..)]
+    /// Lowest amount to deposit for each asset, in the same order; required. 0 accepts any
+    /// amount.
+    #[arg(long, num_args = 1.., value_name = "AMOUNT")]
     amounts_min: Vec<i128>,
 
-    /// Auto-invest immediately after deposit.
+    /// Let the vault invest the deposit at once.
     #[arg(long, default_value_t = false)]
     invest: bool,
 
-    /// Override the upgradable-vault refusal.
-    ///
-    /// When set, the operation proceeds on an `upgradable:true` vault; the
-    /// submission logs one `vault.upgradable_override` warning.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, help = help::OVERRIDE_UPGRADABLE)]
     override_upgradable: bool,
 
-    /// The secondary endpoint comes from the profile when absent.
-    /// This flag overrides the profile endpoint.
-    /// URL credentials are refused.
-    #[arg(long, value_parser = EndpointUrlFlag)]
+    #[arg(long, value_parser = EndpointUrlFlag, value_name = "URL", help = help::SECONDARY_RPC_URL)]
     secondary_rpc_url: Option<String>,
 }
 
 /// Arguments for `stellar-agent vault withdraw`.
 #[derive(Debug, Args)]
 struct VaultWithdrawCliArgs {
-    /// Profile name to load (default: `STELLAR_AGENT_PROFILE` env var, then `"default"`).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     profile: Option<String>,
 
-    /// The DeFindex vault contract address (C-strkey).
-    #[arg(long)]
+    #[arg(long, help = help::VAULT)]
     vault: String,
 
-    /// The wallet smart-account address submitting the withdrawal (C-strkey).
-    #[arg(long)]
+    #[arg(long, help = help::VAULT_ACCOUNT)]
     from: String,
 
-    /// Number of vault shares to redeem (i128 raw on-chain value).
+    /// Number of vault shares to return, in the smallest unit.
     #[arg(long)]
     shares: i128,
 
-    /// Minimum amounts to receive per asset (i128, one per asset).
-    /// Absence = structural pre-sign refuse.
-    #[arg(long, num_args = 1..)]
+    /// Lowest amount to receive for each asset of the vault, in the vault's order; required. 0
+    /// accepts any amount.
+    #[arg(long, num_args = 1.., value_name = "AMOUNT")]
     min_amounts_out: Vec<i128>,
 
-    /// Override the upgradable-vault refusal.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, help = help::OVERRIDE_UPGRADABLE)]
     override_upgradable: bool,
 
-    /// The secondary endpoint comes from the profile when absent.
-    /// This flag overrides the profile endpoint.
-    /// URL credentials are refused.
-    #[arg(long, value_parser = EndpointUrlFlag)]
+    #[arg(long, value_parser = EndpointUrlFlag, value_name = "URL", help = help::SECONDARY_RPC_URL)]
     secondary_rpc_url: Option<String>,
 }
 

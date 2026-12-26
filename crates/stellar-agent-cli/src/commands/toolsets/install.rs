@@ -26,86 +26,62 @@ use stellar_agent_toolsets_install::{
 };
 use stellar_agent_toolsets_runtime::resolve_toolsets_root;
 
+use crate::common::help;
 use crate::common::render::render_json;
 
 /// Arguments for `toolsets install`.
 #[derive(Debug, Args)]
 pub(super) struct ToolsetInstallArgs {
-    /// Package specification in `<name>@<version>` format.
-    ///
-    /// Example: `my-toolset@1.0.0`
+    /// Name and version, for example `my-toolset@1.0.0`.
     #[arg(value_name = "PKG@VERSION")]
     pkg_at_version: String,
 
-    /// Path to the `.tar.gz` package file to install.
+    /// The `.tar.gz` package.
     #[arg(long, value_name = "PATH")]
     file: PathBuf,
 
-    /// Expected SHA-256 hex digest of the package file (64 lowercase hex chars).
+    /// Expected SHA-256 hash of the package: 64 hex characters.
     #[arg(long, value_name = "HEX")]
     shasum: String,
 
-    /// Publisher ed25519 signature over the canonical preimage (128 lowercase hex chars = 64 bytes).
+    /// Signature of the publisher: 128 hex characters.
     #[arg(long, value_name = "HEX")]
     signature: String,
 
-    /// Publisher ed25519 public key as a Stellar G-strkey.
+    /// G address of the publisher.
     #[arg(long, value_name = "G-STRKEY")]
     publisher: String,
 
-    /// Path to the trust-set file (default: `<toolsets_dir>/trust.txt`).
+    /// File with the publishers you trust. Default: `trust.txt` in the toolsets folder.
     #[arg(long, value_name = "PATH")]
     trust_set: Option<PathBuf>,
 
-    /// Override the toolsets root directory (default: OS-conventional toolsets dir).
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", help = help::TOOLSETS_DIR)]
     toolsets_dir: Option<PathBuf>,
 
-    /// Reinstall even if already installed.
-    ///
-    /// Also replaces a directory of the toolset's name that has no install
-    /// record.  A file or a link of that name is never replaced.
+    /// Install again when the toolset is already installed, or when a folder with its name has no
+    /// install record.
     #[arg(long)]
     force: bool,
 
-    /// Allow installing an older version over a newer one, or over an install
-    /// record that is malformed or does not verify.
-    ///
-    /// Only effective with `--force`.
+    /// Allow an older version than the installed one, or an install record that cannot be
+    /// verified; needs `--force`.
     #[arg(long)]
     allow_downgrade: bool,
 
-    /// Path to a JSON file containing a `ToolsetAttestation` (as produced by the
-    /// auditor tool).
-    ///
-    /// The file must contain a `ToolsetAttestation` serialised as JSON (hex-encoded
-    /// `auditor_pubkey` and `signature` fields, plus the full capability set the
-    /// auditor signed over).  The gate verifies the struct's `auditor_pubkey` against
-    /// the auditor trust set and runs `verify_strict` over the struct's `signature`.
-    ///
-    /// Required for toolsets that declare a key-touching capability (e.g. `sign-payment`),
-    /// unless `--override-attestation` is set.
+    /// Audit attestation as a JSON file. Required for a toolset that can sign, except with
+    /// `--override-attestation`.
     #[arg(long, value_name = "PATH")]
     attestation_file: Option<PathBuf>,
 
-    /// Path to the auditor trust-set file (default: `<toolsets_dir>/auditor-trust.txt`).
-    ///
-    /// Distinct from the publisher trust-set (`--trust-set` / `trust.txt`).
-    /// An absent or empty auditor trust set causes the attestation gate to fail
-    /// closed for key-touching toolsets.
+    /// File with the auditors you trust. Default: `auditor-trust.txt` in the toolsets folder.
     #[arg(long, value_name = "PATH")]
     auditor_trust_set: Option<PathBuf>,
 
-    /// Bypass the attestation gate for key-touching toolsets.
-    ///
-    /// When set for a key-touching toolset with no valid attestation, the gate is
-    /// skipped with a structured `warn!` audit line and the JSON outcome reports
-    /// `"attestation": "overridden"`.
-    ///
-    /// This is the ONLY sanctioned bypass — no other input skips the gate.
-    /// The toolset installs with its key-touching capability (`sign-payment` or
-    /// `sign-rule-create`) inert in the pin. The first-invoke and per-action
-    /// approval gates still fire at runtime.
+    // The only sanctioned bypass of the attestation gate. The signing capability is inert in the
+    // pin, and the first-use and per-action approvals still apply.
+    /// Install a toolset that can sign without an attestation. Its first use still needs your
+    /// approval.
     #[arg(long)]
     override_attestation: bool,
 }

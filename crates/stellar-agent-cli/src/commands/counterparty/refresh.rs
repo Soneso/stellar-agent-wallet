@@ -21,6 +21,7 @@ use stellar_agent_core::timefmt::format_rfc3339_utc;
 use stellar_agent_network::counterparty::CounterpartyResolver as _;
 
 use crate::commands::counterparty::envelope::to_counterparty_envelope;
+use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::{render, resolve_profile_name};
 
@@ -28,20 +29,10 @@ use crate::common::{render, resolve_profile_name};
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct RefreshArgs {
-    /// The home domain to refresh (e.g. `testanchor.stellar.org`).
-    ///
-    /// Must be lowercase LDH ASCII (letters, digits, hyphens, and dots), 1 to
-    /// 255 bytes, with each label 1 to 63 bytes. No leading or trailing dot, and
-    /// no label starts or ends with a hyphen. Homoglyph or IDN domains are
-    /// rejected to prevent counterparty-binding spoofing.
-    #[arg(value_name = "HOME_DOMAIN")]
+    #[arg(value_name = "HOME_DOMAIN", help = help::HOME_DOMAIN)]
     pub(super) home_domain: String,
 
-    /// Profile name whose counterparty cache should be updated.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A profile with mainnet protections must be named with this flag.
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     pub(super) profile: Option<String>,
 }
 

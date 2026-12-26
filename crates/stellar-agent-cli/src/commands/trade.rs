@@ -45,6 +45,7 @@ use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_defi::adapter::DefiAdapterCtx;
 
 use super::submission_record::{DefiOperation, defi_entry, defi_rpcs};
+use crate::common::help;
 use crate::common::network::EndpointUrlFlag;
 use crate::common::profile_access::injected_profile_load;
 use crate::common::render::render_json;
@@ -72,41 +73,36 @@ struct TradeResult {
 
 /// Arguments for the `stellar-agent trade` subcommand.
 #[derive(Debug, Args)]
+#[command(
+    after_help = "Example:\n  stellar-agent trade --from CACCOUNT --amount-in 10000000 --amount-out-min 900000 --path native --path USDC:GISSUER"
+)]
 pub(crate) struct TradeArgs {
-    /// Profile name to load (default: `STELLAR_AGENT_PROFILE` env var, then `"default"`).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     pub(crate) profile: Option<String>,
 
-    /// Wallet smart-account address submitting the swap (C-strkey).
+    /// C address of your smart account, which pays and receives.
     #[arg(long)]
     from: String,
 
-    /// Exact input token amount in the asset's native base unit (7-decimal i128).
-    #[arg(long)]
+    /// Amount to sell, in the smallest unit of the token (1 XLM is 10000000).
+    #[arg(long, value_name = "AMOUNT")]
     amount_in: i128,
 
-    /// Minimum output token amount (absolute floor; NOT a percent).
-    #[arg(long)]
+    /// Lowest amount to accept, in the smallest unit; 0 accepts any amount.
+    #[arg(long, value_name = "AMOUNT")]
     amount_out_min: i128,
 
-    /// Swap path (repeatable): first is the input token, last is the output token.
-    ///
-    /// Each value is a C-strkey, `native`, or `CODE:ISSUER` classic asset.
-    /// Supply 2 to 5 elements.
-    #[arg(long = "path", num_args = 1)]
+    /// Token on the way, 2 to 5 in order; required. The first is the one you sell, the last the
+    /// one you buy. Repeat the option for each: `native`, `CODE:ISSUER` or a C address.
+    #[arg(long = "path", num_args = 1, value_name = "ASSET")]
     path: Vec<String>,
 
-    /// Swap deadline as a Unix timestamp (seconds).
-    ///
-    /// Supply a time 1 to 3600 seconds ahead. After settling open reservations, the wallet defaults to 300 seconds ahead.
-    #[arg(long)]
+    /// Unix time in seconds after which the swap fails, at most one hour ahead. Default: 5
+    /// minutes ahead.
+    #[arg(long, value_name = "UNIX_SECONDS")]
     deadline: Option<u64>,
 
-    /// The secondary endpoint comes from the profile when absent.
-    /// Standard testnet requires a secondary on a different host.
-    /// Protected profiles refuse the operation before applying overrides.
-    /// URL credentials are refused.
-    #[arg(long, value_parser = EndpointUrlFlag)]
+    #[arg(long, value_parser = EndpointUrlFlag, value_name = "URL", help = help::SECONDARY_RPC_URL)]
     secondary_rpc_url: Option<String>,
 }
 

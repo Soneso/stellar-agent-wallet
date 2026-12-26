@@ -35,10 +35,11 @@ use crate::common::{interrupted, render};
 /// Arguments for deletion; the required name never resolves from an overlay or default.
 #[derive(Debug, Args)]
 pub(crate) struct DeleteArgs {
-    /// Profile whose keys and owned files should be removed.
+    /// Name of the profile. No default is used.
     #[arg(value_name = "NAME")]
     pub(crate) name: String,
-    /// Acknowledge deletion of a profile carrying mainnet protections.
+    /// Confirm that the profile is protected. Required for such a profile and refused for
+    /// others.
     #[arg(long)]
     pub(crate) protected: bool,
 }

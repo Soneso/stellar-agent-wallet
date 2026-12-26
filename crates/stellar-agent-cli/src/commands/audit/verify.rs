@@ -61,6 +61,7 @@
 //! - 1 on any integrity violation or I/O error, and when the output cannot be
 //!   written.
 
+use crate::common::help;
 use std::path::PathBuf;
 
 use base64::Engine as _;
@@ -97,29 +98,15 @@ use stellar_agent_core::audit_log::outbox::effective_parent;
 /// Arguments for the `audit verify` subcommand.
 #[derive(Debug, Args)]
 pub(super) struct VerifyArgs {
-    /// Path to the audit log file to verify.
-    ///
-    /// Typically `~/.local/share/stellar-agent/audit/<profile>.jsonl` on
-    /// Linux, `~/Library/Application Support/Soneso.stellar-agent/audit/<profile>.jsonl`
-    /// on macOS, or `%LOCALAPPDATA%\Soneso\stellar-agent\data\audit\<profile>.jsonl` on
-    /// Windows.
+    /// File to check. `profile show` prints it as `audit_log_path`.
     #[arg(value_name = "LOG_PATH")]
     log_path: PathBuf,
 
-    /// Profile whose audit-log HMAC key should verify chain-root sidecars.
-    ///
-    /// When omitted, only the hash chain is verified and `hmac_verified` is
-    /// reported as `false`.
+    /// Profile whose key checks the signatures. `STELLAR_AGENT_PROFILE` is not read.
     #[arg(long, value_name = "NAME")]
     pub(super) profile: Option<String>,
 
-    /// Output format: `json` (default) or `table`, one `name: value` line per
-    /// field.
-    #[arg(
-        long,
-        default_value_t = OutputFormat::DEFAULT,
-        value_name = "FORMAT"
-    )]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     output: OutputFormat,
 }
 

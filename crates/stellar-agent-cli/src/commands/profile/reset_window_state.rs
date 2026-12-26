@@ -118,6 +118,7 @@ use stellar_agent_network::policy_state::{
 };
 use uuid::Uuid;
 
+use crate::common::help;
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
@@ -130,30 +131,16 @@ use super::audit_emit::emit_keyring_key_written_with_writer;
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
 pub(crate) struct ResetWindowStateArgs {
-    /// Profile name whose policy-window-state store should be reset, positional
-    /// form.
-    ///
-    /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(value_name = "NAME")]
+    #[arg(value_name = "NAME", help = help::PROFILE_NAME)]
     name: Option<String>,
 
-    /// Profile name whose policy-window-state store should be reset, flag form;
-    /// an alternative to the positional `NAME`.
-    ///
-    /// Exactly one of the positional `NAME` or this `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_INSTEAD_OF_NAME)]
     profile: Option<String>,
 
-    /// Operator-supplied reason for the reset, recorded in the audit row
-    /// (e.g. `"clear verified window history"`).
-    #[arg(long)]
+    #[arg(long, help = help::AUDIT_REASON)]
     reason: String,
 
-    /// Environment variable containing the selected policy owner's S-strkey.
-    /// Supply the variable name, never the secret itself.
-    #[arg(long, value_name = "VAR")]
+    #[arg(long, value_name = "VAR", help = help::OWNER_SECRET_ENV)]
     owner_secret_env: Option<String>,
 }
 

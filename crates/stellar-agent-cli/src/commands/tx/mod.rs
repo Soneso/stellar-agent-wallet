@@ -29,32 +29,17 @@ pub(crate) struct TxArgs {
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 enum TxSubcommand {
-    /// Reconcile one submitted transaction against the chain.
+    /// Look up on the chain what became of a transaction.
     ///
-    /// Asks the endpoint what became of `<HASH>`. For an ordinary testnet
-    /// exposure it records a reported success on the receipt, unless the
-    /// receipt of an untimed hold already records another outcome. The
-    /// remaining reporting-only rules in this paragraph apply to ordinary
-    /// testnet; mainnet and protected testnet targets follow the recovery rule
-    /// below. A reported success writes no submitted row. A reported failure
-    /// preserves the existing receipt status, and so does a missing transaction
-    /// while the endpoint retains the submission's ledger. Beyond that
-    /// retention, a missing transaction marks a pending or ambiguous receipt
-    /// ambiguous. No reported answer releases the spending-window reservation.
-    /// The reservation ends with the outcome unknown once its accounting
-    /// horizon has passed, which owes one `submission_accounting_expired` audit
-    /// event.
+    /// Use it when a payment ended with an unknown outcome. Give the transaction hash, the
+    /// `--business-id` of the payment, or both. The wallet can update its own record with what
+    /// it finds; it never sends the transaction again.
     ///
-    /// For a managed mainnet or protected testnet attempt, `recovery` reports the typed recovery
-    /// result, retry class, earliest retry time and next action. The
-    /// default-off `--retry-recovery` flag starts one new bounded evidence run
-    /// for a stopped attempt with current protection and verified enablement; it never resubmits.
-    ///
-    /// Exits 0 when the lookup completes, whatever the chain reported; exits 1
-    /// when the record or the endpoint could not be reached.
+    /// Exit code 0 means that the lookup worked, also when the transaction failed or was not
+    /// found: read the result for the outcome.
     Status(status::StatusArgs),
 
-    /// Operator actions on a recorded submission.
+    /// Close the record of a sent transaction.
     Receipt(receipt::ReceiptArgs),
 }
 

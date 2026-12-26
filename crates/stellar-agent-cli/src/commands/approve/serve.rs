@@ -63,6 +63,7 @@ use stellar_agent_network::keyring::init_platform_keyring_store;
 
 use crate::commands::profile::policy_check::guard_consent_operator_open;
 use crate::common::consent::{WriterHold, acquire_operator_row_sink};
+use crate::common::help;
 use crate::common::presence::OpenMode;
 use crate::common::private_open;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
@@ -74,9 +75,9 @@ use stellar_agent_loopback_http::brand::PageIdentity;
 /// Whether the server attempts a best-effort OS toast when the queue grows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum NotifyMode {
-    /// Attempt an OS toast (rate-limited) on a count increase.
+    /// Show them.
     On,
-    /// Never attempt an OS toast.
+    /// Show none.
     Off,
 }
 
@@ -84,55 +85,40 @@ enum NotifyMode {
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct ServeArgs {
-    /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     pub(super) profile: Option<String>,
 
-    /// TCP port to bind on `127.0.0.1` (default: `0`, an OS-assigned port).
-    /// A protected profile binds it on `127.0.0.1` and `[::1]`, so it must be
-    /// free on both.
+    /// Port of the page; 0 takes a free one.
     #[arg(long = "port", default_value_t = 0, value_name = "PORT")]
     port: u16,
 
-    /// Do not open the bootstrap URL in a browser; only print it.
-    /// A protected local server refuses this flag; use `--open-by-operator` there.
+    /// Print the address instead of opening the browser; standard testnet only.
     #[arg(long = "no-open")]
     no_open: bool,
 
-    /// Print the local protected ceremony URL for the operator to open.
+    /// Print the address on stderr instead of opening the browser; protected profiles only.
     #[arg(long, conflicts_with_all = ["remote", "no_open"])]
     open_by_operator: bool,
 
-    /// OS toast notifications on queue growth: `on` (default) or `off`.
-    #[arg(long = "notify", value_enum, default_value_t = NotifyMode::On)]
+    /// Desktop notifications when more approvals wait than before, with a pause between two.
+    /// Linux and macOS only.
+    #[arg(long = "notify", value_enum, default_value_t = NotifyMode::On, value_name = "MODE")]
     notify: NotifyMode,
 
-    /// Emit a terminal bell with each queue-growth notice.
+    /// Ring the terminal bell when more approvals wait than before. No effect on a protected
+    /// profile.
     #[arg(long = "bell")]
     bell: bool,
 
-    /// Load the inbox with expired entries shown by default.
+    /// No effect: the page leaves out expired approvals.
     #[arg(long = "include-expired")]
     include_expired: bool,
 
-    /// Bind the network-exposed, TLS-protected remote-approval surface
-    /// instead of the loopback approval-inbox server.
-    ///
-    /// Refuses to start unless the profile has a `[remote_approval]` block
-    /// with `enabled = true` AND `--confirm-remote-exposure` is also passed.
-    /// A protected profile also requires a signed approval origin in the policy;
-    /// without one it refuses with `approval.presence_remote_unsupported`.
-    /// `--port` / `--no-open` / `--notify` / `--bell` / `--include-expired`
-    /// are ignored in this mode (the remote surface has its own bind address
-    /// from the profile config and no browser auto-launch).
+    /// Serve the page to other devices; also needs `--confirm-remote-exposure`.
     #[arg(long = "remote")]
     remote: bool,
 
-    /// Explicit consent to expose the approve/reject surface beyond
-    /// loopback. Required (together with the profile's `[remote_approval]`
-    /// block) for `--remote` to take effect; matches the `--confirm-*`
-    /// consent-flag pattern used for other risky-write exceptions elsewhere
-    /// in this CLI.
+    /// Confirm that other devices may reach the page.
     #[arg(long = "confirm-remote-exposure")]
     confirm_remote_exposure: bool,
 }

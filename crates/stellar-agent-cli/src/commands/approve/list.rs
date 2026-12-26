@@ -61,21 +61,20 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::WalletError;
 
 use super::common::{approval_now_unix_ms, open_profile_store, store_profile_name};
+use crate::common::help;
 use crate::common::render::{escape_for_terminal, print_success, print_table_error, render_json};
 
 /// Arguments for `stellar-agent approve list`.
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct ListArgs {
-    /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     pub(super) profile: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     output: OutputFormat,
 
-    /// Include already-expired entries in `pending` and `resolved` instead of omitting them.
+    /// Also list expired approvals.
     #[arg(long = "include-expired")]
     include_expired: bool,
 }

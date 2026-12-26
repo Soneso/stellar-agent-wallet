@@ -12,6 +12,7 @@ use stellar_agent_core::policy::v1::{
 };
 use stellar_agent_core::profile::{loader::default_policy_dir, schema::Profile};
 
+use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::render_json;
 use crate::common::resolve_profile_name;
@@ -29,10 +30,9 @@ const INVALID_BODY: &str = "The policy body fails unsigned validation.";
 /// Arguments for `profile policy-check`.
 #[derive(Debug, Args)]
 pub(crate) struct PolicyCheckArgs {
-    /// The persisted profile whose name and network govern validation.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_REQUIRED)]
     pub(super) profile: String,
-    /// Exit 3 when the valid body declares an approval origin.
+    /// Report by exit code 3 that the draft names an approval address.
     #[arg(long)]
     origin: bool,
 }

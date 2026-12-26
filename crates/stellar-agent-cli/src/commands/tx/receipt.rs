@@ -275,6 +275,7 @@ use stellar_agent_network::policy_state::{
 };
 
 use crate::commands::submission_record::RECONCILE_VERB;
+use crate::common::help;
 use crate::common::profile_access::load_profile_or_synthesize_testnet;
 use crate::common::render::{print_error, print_success, render_field_lines};
 use crate::common::{ResolvedProfileName, resolve_profile_name};
@@ -292,7 +293,19 @@ pub(crate) struct ReceiptArgs {
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 pub(crate) enum ReceiptSubcommand {
-    /// Close a submission record after reconciling it against the chain.
+    /// Close the record of a transaction whose outcome stays unknown.
+    ///
+    /// Run `tx status` first and stop the MCP server. The wallet checks the chain once more and
+    /// refuses when the transaction succeeded or its time limit has not passed. Closing the
+    /// record does not cancel the transaction, and what counts against your rules stays counted.
+    ///
+    /// There is one exception: a transaction without a time limit whose spending the wallet
+    /// still reserves. With both `--acknowledge` options its record can be closed even when the
+    /// chain reports success. The reserved spending may then no longer count against limits per
+    /// period, but limits on a total amount still count it.
+    ///
+    /// Without `--acknowledge` nothing is closed: the command says what it would close or why it
+    /// refuses, and exits with code 1.
     Clear(ClearArgs),
 }
 
@@ -300,38 +313,26 @@ pub(crate) enum ReceiptSubcommand {
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct ClearArgs {
-    /// Envelope hash of the submission to clear, 64 lowercase hex characters.
-    ///
-    /// `tx status` reports this as `record.envelope_hash`.
+    /// The `record.envelope_hash` that `tx status` shows, 64 lowercase hex characters.
     #[arg(value_name = "ENVELOPE_HASH")]
     pub(crate) envelope_hash: String,
 
-    /// Profile whose submission record and spending window are cleared.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_OR_TESTNET)]
     pub(crate) profile: Option<String>,
 
-    /// Record the operator's decision to clear, and reconcile before
-    /// clearing. Clearing establishes no chain outcome.
-    ///
-    /// Required. Without it the verb reports the receipt it would clear and
-    /// the next step, reconciles nothing, changes nothing, and exits 1.
+    /// Confirm that you want to close the record.
     #[arg(long)]
     pub(crate) acknowledge: bool,
 
-    /// Accept that this untimed transaction can still apply after its unlinked
-    /// untimed window entries stop counting against windowed limits. Bound
-    /// signed-intent legs and total-budget debits stay charged.
-    ///
-    /// Required on every network when the window records an untimed hold
-    /// or attempt, in any operation state. Without a window record, required
-    /// for a protected exposure with an untimed sent `pending`, `ambiguous`
-    /// or `failed` receipt. Both flags also finish a recorded unbounded clear.
+    // Bound signed-intent legs and total-budget debits stay charged after an unbounded clear;
+    // only the unlinked untimed window entries stop counting. Both flags also finish a recorded
+    // unbounded clear.
+    /// Also confirm that the transaction has no time limit and can still be applied later.
+    /// The wallet says when it needs this.
     #[arg(long)]
     pub(crate) acknowledge_unbounded: bool,
 
-    /// Output format: `json` (default) or `table`, one `name: value` line per
-    /// field.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     pub(crate) output: OutputFormat,
 }
 

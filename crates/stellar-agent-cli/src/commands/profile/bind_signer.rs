@@ -6,6 +6,7 @@ use super::{
     audit_emit::emit_signer_identity_enrolled,
     owner_seed::{OwnerSeedError, with_owner_seed_text},
 };
+use crate::common::help;
 use crate::common::{
     profile_access::{injected_profile_load, profile_access_envelope, reconcile_loaded_profile},
     render,
@@ -39,11 +40,9 @@ use zeroize::Zeroizing;
 /// Arguments for the owner-signed signer binding ceremony.
 #[derive(Debug, Args)]
 pub(crate) struct BindSignerArgs {
-    /// The protected profile whose signer serves this owner.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_REQUIRED)]
     pub(super) profile: String,
-    /// Environment variable containing the owner's S-strkey.
-    #[arg(long, value_name = "VAR")]
+    #[arg(long, value_name = "VAR", help = help::OWNER_SECRET_ENV)]
     owner_secret_env: String,
 }
 

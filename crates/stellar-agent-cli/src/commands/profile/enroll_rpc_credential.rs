@@ -73,6 +73,7 @@ use stellar_agent_network::keyring::{
 };
 use uuid::Uuid;
 
+use crate::common::help;
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
@@ -116,35 +117,31 @@ impl From<RoleArg> for ProviderRole {
 #[command(group(ArgGroup::new("placement").args(["header", "query", "path"])))]
 #[non_exhaustive]
 pub(crate) struct EnrollRpcCredentialArgs {
-    /// Profile whose provider credential is stored.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A profile with mainnet protections must be named with this flag.
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     pub(super) profile: Option<String>,
 
-    /// The RPC role: `primary`, `secondary`, or `oracle`.
+    /// Endpoint that the key is for.
     #[arg(long, value_enum)]
     role: RoleArg,
 
-    /// Send the credential as the value of this request header.
+    /// Send the key in this request header. Needed, or `--query` or `--path`, unless the
+    /// profile already says how to send it.
     #[arg(long, value_name = "NAME")]
     header: Option<String>,
 
-    /// Send the credential as this query parameter.
+    /// Send the key as this query parameter.
     #[arg(long, value_name = "NAME")]
     query: Option<String>,
 
-    /// Send the credential as the last segment of the URL path.
+    /// Send the key as the last part of the URL path.
     #[arg(long, default_value_t = false)]
     path: bool,
 
-    /// Read the credential from standard input instead of a hidden prompt.
+    /// Read the key from stdin instead of the hidden prompt.
     #[arg(long, default_value_t = false)]
     stdin: bool,
 
-    /// Replace a credential already stored at the entry.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, help = help::REPLACE_KEY)]
     force: bool,
 }
 

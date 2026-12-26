@@ -1,5 +1,6 @@
 //! Validated replacement of provisioning fields from standard input.
 
+use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::render_json;
 use clap::Args;
@@ -24,8 +25,7 @@ const IO_FAILED: (&str, &str) = (
 /// Arguments for `profile apply-fragment`.
 #[derive(Debug, Args)]
 pub(crate) struct ApplyFragmentArgs {
-    /// The persisted profile to update.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_REQUIRED)]
     pub(super) profile: String,
 }
 

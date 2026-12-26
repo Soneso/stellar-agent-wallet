@@ -153,6 +153,7 @@ use stellar_agent_network::submission_flow::{
     self, ReceiptStatusProjection, StatusFailure, StatusRequest, is_tx_hash,
 };
 
+use crate::common::help;
 use crate::common::profile_access::load_profile_or_synthesize_testnet;
 use crate::common::render::{print_error, print_success, render_field_lines};
 use crate::common::resolve_profile_name;
@@ -161,32 +162,21 @@ use crate::common::resolve_profile_name;
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct StatusArgs {
-    /// Transaction hash to reconcile, 64 lowercase hex characters.
-    ///
-    /// This is the `details.tx_hash` a `submission.tx_timeout` response
-    /// carries. Optional when `--business-id` is given.
+    /// Transaction hash, 64 lowercase hex characters. Optional with `--business-id`.
     #[arg(value_name = "HASH")]
     pub(crate) tx_hash: Option<String>,
 
-    /// Business id of the retained operation to report, on either network.
-    /// With HASH, both must name the same operation. An unknown id refuses
-    /// with `operation.unknown`.
+    /// The `--business-id` of the payment. With `HASH`, both must name the same one.
     #[arg(long = "business-id", value_name = "ID")]
     pub(crate) business_id: Option<String>,
 
-    /// Profile whose submission records and spending window are reconciled.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_OR_TESTNET)]
     pub(crate) profile: Option<String>,
 
-    /// Output format: `json` (default) or `table`, one `name: value` line per
-    /// field.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     pub output: OutputFormat,
 
-    /// Start one new bounded recovery run for this hash's stopped mainnet or
-    /// protected testnet attempt, also before its retry time or after its runs
-    /// are exhausted. Requires current protection and verified enablement.
-    /// The run collects evidence only and never sends a transaction.
+    /// Check a stopped payment of a protected profile once more, now. It sends no transaction.
     #[arg(long)]
     pub(crate) retry_recovery: bool,
 }

@@ -26,6 +26,7 @@ use stellar_agent_network::{
     AccountView, Asset, BalanceReadCompositionError, BalanceReadError, ReadEndpoint, read_balances,
 };
 
+use crate::common::help;
 use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
 use crate::common::render::{exit_code_after_output, write_envelope, write_table_error};
 use crate::render::table::render_balances_table;
@@ -33,22 +34,14 @@ use crate::render::table::render_balances_table;
 /// Arguments for the `balances` subcommand.
 #[derive(Debug, Args)]
 pub(crate) struct BalancesArgs {
-    /// Required G-strkey or M-strkey. Reads the G base; JSON echoes the full address.
+    /// G or M address to look up; for an M address, its G account.
     #[arg(long, required = true, value_name = "G_OR_M_STRKEY")]
     account: String,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(
-        long,
-        default_value_t = OutputFormat::DEFAULT,
-        value_name = "FORMAT"
-    )]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     output: OutputFormat,
 
-    /// Stellar RPC endpoint URL.
-    ///
-    /// Defaults to the Stellar testnet RPC.
-    /// No profile is consulted; the flag is the only source.
+    /// RPC endpoint of the network to read.
     #[arg(
         long,
         default_value = TESTNET_RPC_URL,
@@ -57,14 +50,7 @@ pub(crate) struct BalancesArgs {
     )]
     rpc_url: String,
 
-    /// Assets to query alongside the native XLM balance.
-    ///
-    /// Format: `CODE:ISSUER` (e.g. `USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN`).
-    /// At most 100 raw entries, including repeats and case-insensitive native/XLM aliases.
-    /// Native aliases use the account balance. Credit assets the account does not
-    /// currently trust are silently omitted from the output.
-    ///
-    /// Example: `--asset USDC:GA5Z...KZVN --asset EURC:GAQH...KSVN`
+    /// Asset to show next to XLM. Repeat the option for more, up to 100.
     #[arg(long = "asset", value_name = "CODE:ISSUER")]
     assets: Vec<String>,
 }

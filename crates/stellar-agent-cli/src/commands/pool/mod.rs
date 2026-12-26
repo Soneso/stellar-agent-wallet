@@ -36,29 +36,19 @@ pub(crate) struct PoolArgs {
 /// Pool subcommands.
 #[derive(Debug, Subcommand)]
 enum PoolSubcommand {
-    /// Initialise the channel-account pool.
+    /// Create the extra accounts that send transactions in parallel.
     ///
-    /// Funds N channel accounts on-chain via a single CAP-33
-    /// sponsored-reserve sandwich transaction.
-    ///
-    /// Channel accounts derive deterministically from the pool master seed
-    /// at `m/44'/148'/1'` through `m/44'/148'/N'`.
-    ///
-    /// Rejects `--size 0` and `--size > 19`: the funder plus N channel
-    /// signatures must fit the 20-signature cap on the sandwich envelope
-    /// (`ChannelPool::MAX_SIZE`).
+    /// Works on standard testnet only. The enrolled signer pays for the accounts in one
+    /// transaction. When the command is interrupted, run it again with `--resume`.
     Init(init::PoolInitArgs),
 
-    /// List all channels in the pool with their on-chain sequence numbers.
-    ///
-    /// Reads the pool configuration from the profile and displays each
-    /// channel's BIP-44 index, public key, and the sequence number the
-    /// profile's RPC endpoint reports.
+    /// List the accounts of the pool with their current sequence numbers.
     List(list::PoolListArgs),
 
-    /// Display pool utilisation (free / in-flight / total).
+    /// Show how many accounts the pool has.
     ///
-    /// Prints a summary of pool utilisation for the current profile.
+    /// This reads only the profile. It cannot see which accounts another process is using, so
+    /// all of them count as free.
     Status(status::PoolStatusArgs),
 }
 

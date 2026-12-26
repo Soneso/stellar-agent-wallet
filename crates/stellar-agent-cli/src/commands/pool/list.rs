@@ -20,6 +20,7 @@ use stellar_agent_network::fetch_account;
 use stellar_agent_pool::PoolError;
 
 use super::{pool_err_to_wallet_err, print_error};
+use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::render::{escape_for_terminal, print_success};
 use crate::common::resolve_profile_name;
@@ -27,15 +28,10 @@ use crate::common::resolve_profile_name;
 /// Arguments for `stellar-agent pool list`.
 #[derive(Debug, Args)]
 pub(super) struct PoolListArgs {
-    /// Profile name.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A profile with mainnet protections must be named with this flag.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE)]
     pub(super) profile: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     pub(super) output: OutputFormat,
 }
 

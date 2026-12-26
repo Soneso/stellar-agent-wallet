@@ -73,6 +73,7 @@ use stellar_agent_network::keyring::{init_platform_keyring_store, load_hmac_key_
 use stellar_agent_network::policy_state::{POLICY_STATE_KEY_FIELD, PersistedWindowStore};
 use uuid::Uuid;
 
+use crate::common::help;
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
@@ -87,20 +88,10 @@ use super::profile_target;
 #[non_exhaustive]
 #[command(group(ArgGroup::new("profile_target").args(["name", "profile"]).required(true)))]
 pub(crate) struct RotatePolicyStateKeyArgs {
-    /// Profile name whose policy-window-state key should be rotated, positional
-    /// form.
-    ///
-    /// Exactly one of this positional `NAME` or the `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(value_name = "NAME")]
+    #[arg(value_name = "NAME", help = help::PROFILE_NAME)]
     name: Option<String>,
 
-    /// Profile name whose policy-window-state key should be rotated, flag form;
-    /// an alternative to the positional `NAME`.
-    ///
-    /// Exactly one of the positional `NAME` or this `--profile <NAME>` flag is
-    /// required; supplying both, or neither, is a usage error.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help = help::PROFILE_INSTEAD_OF_NAME)]
     profile: Option<String>,
 }
 

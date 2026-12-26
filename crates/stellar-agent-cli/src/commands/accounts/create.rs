@@ -156,6 +156,7 @@ use zeroize::Zeroizing;
 
 use crate::commands::pay::{PaymentFlags, payment_error, run_payment};
 use crate::common::business_entry::{entry_business_id, print_replay};
+use crate::common::help;
 use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
 };
@@ -314,73 +315,48 @@ struct CreateAccountResult {
             .required(false)
     ),
 )]
+#[command(
+    after_help = "Example:\n  stellar-agent accounts create GNEW --sponsor GSPONSOR --starting-balance \"5 XLM\" --secret-env SPONSOR_KEY"
+)]
 pub struct CreateArgs {
-    /// Profile supplying the chain and endpoints for either funding mode.
-    ///
-    /// Resolution order: this flag, then `STELLAR_AGENT_PROFILE`, then the
-    /// literal `"default"`. When NO profile was named and no `default.toml`
-    /// file exists, an in-memory `Noop`-engine testnet profile is synthesized
-    /// so sponsored mode keeps working without an authored profile file; a
-    /// named profile with no file is refused. See
-    /// [`crate::common::profile_access::load_profile_or_synthesize_testnet`].
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE_OR_TESTNET)]
     pub(super) profile: Option<String>,
 
-    /// New account G-strkey. Mutually exclusive with `--generate`.
+    /// G address of the new account.
     #[arg(value_name = "NEW_G_STRKEY", group = "account_group")]
     new_account: Option<String>,
 
-    /// Generate a fresh ed25519 keypair in-process.
-    ///
-    /// Only the JSON output of a successful run returns the S-strkey.
-    /// Mutually exclusive with the positional `<new-G-strkey>` argument.
-    /// Protected profiles refuse this flag.
+    /// Make a new key; standard testnet only. Its secret key appears only once, in the JSON
+    /// output: store it. With `--output table` the secret key is lost.
     #[arg(long, group = "account_group")]
     generate: bool,
 
-    /// Starting balance for the new account (e.g. `"5 XLM"`).
-    ///
-    /// Required for sponsored mode. Bare numeric inputs are rejected; units
-    /// are mandatory. At least two base reserves (1 XLM).
+    /// First balance with its unit, for example `"5 XLM"`; at least 1 XLM. Required with
+    /// `--sponsor`.
     #[arg(long, value_name = "AMOUNT")]
     pub starting_balance: Option<String>,
 
-    /// Sponsor G-strkey — source account for the `CreateAccount` op.
-    ///
-    /// Required for sponsored mode. Mutually exclusive with
-    /// `--fund-with-friendbot`.
+    /// G address of the account that pays.
     #[arg(long, value_name = "G_STRKEY", group = "mode_group")]
     sponsor: Option<String>,
 
-    /// Name of the environment variable holding the sponsor's S-strkey.
-    ///
-    /// The value is never logged. Protected profiles refuse this flag. They
-    /// sign with the enrolled seed in the keyring, or with
-    /// `--sign-with-ledger`.
-    #[arg(long, value_name = "VAR", group = "signer_group")]
+    #[arg(long, value_name = "VAR", group = "signer_group", help = help::SECRET_ENV)]
     pub secret_env: Option<String>,
 
-    /// Sign using the connected Ledger hardware wallet.
-    #[arg(long, group = "signer_group")]
+    #[arg(long, group = "signer_group", help = help::SIGN_WITH_LEDGER)]
     sign_with_ledger: bool,
 
-    /// Ledger BIP-44 account index (default 0).
-    #[arg(long, default_value_t = 0_u32, value_name = "INDEX")]
+    #[arg(long, default_value_t = 0_u32, value_name = "INDEX", help = help::LEDGER_ACCOUNT_INDEX)]
     account_index: u32,
 
-    /// Fund using the Stellar Friendbot HTTP endpoint.
-    ///
-    /// Standard testnet only. Protected profiles refuse this flag.
-    /// Mutually exclusive with `--sponsor`.
+    /// Let Friendbot fund the account; standard testnet only.
     #[arg(long, group = "mode_group")]
     fund_with_friendbot: bool,
 
-    /// The network comes from the profile when absent.
-    /// When supplied, this flag must equal the profile's chain.
-    #[arg(long, value_name = "NETWORK")]
+    #[arg(long, value_name = "NETWORK", help = help::NETWORK)]
     network: Option<TargetNetwork>,
 
-    /// Friendbot endpoint URL. Checked against the Friendbot host allow-list.
+    /// Address of a known Friendbot.
     #[arg(
         long,
         default_value = DEFAULT_FRIENDBOT_URL,
@@ -388,35 +364,18 @@ pub struct CreateArgs {
     )]
     friendbot_url: String,
 
-    /// Classic fee per operation for sponsored mode: `<stroops>`, `auto`, or `auto:pNN`.
-    ///
-    /// Defaults to the profile's `classic_fee_per_op_stroops`, then 100 stroops.
-    #[arg(long, value_name = "STROOPS|auto[:pNN]")]
+    #[arg(long, value_name = "STROOPS|auto[:pNN]", help = help::FEE)]
     pub fee: Option<String>,
 
-    /// Output format: `json` (default) or `table`.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     pub output: OutputFormat,
 
-    /// Timeout in seconds for the send and the confirmation poll (sponsored
-    /// mode). Default: the profile's `submit_timeout_seconds`, then 60.
-    /// The endpoint checks and the reads before the send run under a fixed
-    /// 30-second budget instead.
-    #[arg(long, value_name = "SECONDS")]
+    #[arg(long, value_name = "SECONDS", help = help::TIMEOUT)]
     timeout_seconds: Option<u64>,
 
-    /// The RPC endpoint comes from the profile when absent.
-    /// On standard testnet, this flag overrides the profile endpoint.
-    /// Protected profiles refuse this flag, including equal values.
-    /// URL credentials are refused.
-    #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag)]
+    #[arg(long, value_name = "URL", value_parser = EndpointUrlFlag, help = help::RPC_URL)]
     rpc_url: Option<String>,
-    /// Business id naming this value operation: 1 to 64 printable ASCII
-    /// characters, no space. Sponsored creation on a protected profile
-    /// requires an id. A retry resumes an operation that can still go on, or
-    /// returns its stored state. Standard testnet validates and echoes a
-    /// supplied id.
-    #[arg(long = "business-id", value_name = "ID")]
+    #[arg(long = "business-id", value_name = "ID", help = help::BUSINESS_ID)]
     pub business_id: Option<String>,
 }
 

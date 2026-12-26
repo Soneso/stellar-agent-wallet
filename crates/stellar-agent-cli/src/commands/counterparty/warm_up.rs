@@ -25,6 +25,7 @@ use stellar_agent_network::counterparty::CounterpartyResolver as _;
 use toml_edit::{DocumentMut, Item, Value};
 
 use crate::commands::counterparty::envelope::to_counterparty_envelope;
+use crate::common::help;
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::{render, resolve_profile_name};
 
@@ -32,11 +33,7 @@ use crate::common::{render, resolve_profile_name};
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(super) struct WarmUpArgs {
-    /// Profile name whose counterparty allowlist should be refreshed.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A profile with mainnet protections must be named with this flag.
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     pub(super) profile: Option<String>,
 }
 

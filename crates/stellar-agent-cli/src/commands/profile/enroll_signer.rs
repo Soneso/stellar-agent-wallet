@@ -132,6 +132,7 @@ use stellar_agent_network::keyring::{
 };
 use uuid::Uuid;
 
+use crate::common::help;
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
@@ -182,17 +183,11 @@ const SIGNER_FIELD: &str = "mcp_signer_default";
 /// Arguments for `stellar-agent profile enroll-signer`.
 #[derive(Debug, Args)]
 struct RawEnrollSignerArgs {
-    /// Profile whose MCP signer entry should be enrolled.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A protected profile must be named with this flag.
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     profile: Option<String>,
 
-    /// Name of the environment variable that holds the signer S-strkey.
-    ///
-    /// The flag takes the variable NAME, never the secret itself. Required
-    /// unless `--repair-identity` is given.
+    /// Name of the environment variable that holds the secret key to store, never the key
+    /// itself.
     #[arg(
         long,
         value_name = "VAR",
@@ -201,25 +196,14 @@ struct RawEnrollSignerArgs {
     )]
     secret_env: Option<String>,
 
-    /// Expected signer public address (G-strkey).
-    ///
-    /// When set, enrollment refuses unless the seed derives to this address —
-    /// a guard against enrolling the wrong secret.
-    #[arg(long, value_name = "G_STRKEY")]
+    #[arg(long, value_name = "G_STRKEY", help = help::EXPECTED_ADDRESS)]
     expected_address: Option<String>,
 
-    /// Replace an already-enrolled entry.
-    ///
-    /// Without this flag, enrollment refuses when the keyring coordinate
-    /// already holds a value.
-    #[arg(long, default_value_t = false, conflicts_with = "repair_identity")]
+    #[arg(long, default_value_t = false, conflicts_with = "repair_identity", help = help::REPLACE_KEY)]
     force: bool,
 
-    /// Write only the signer identity record of an existing enrollment.
-    ///
-    /// Loads the enrolled seed, requires it to derive to the profile's pinned
-    /// signer address, and writes the identity record. The seed and the pin
-    /// are left as they are. Refuses when a different record is stored.
+    /// Repair an enrollment that stopped halfway. Uses the stored key and changes neither key
+    /// nor address.
     #[arg(long, default_value_t = false)]
     repair_identity: bool,
 }

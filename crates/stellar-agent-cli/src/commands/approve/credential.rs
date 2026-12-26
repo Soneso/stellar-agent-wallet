@@ -61,6 +61,7 @@ use super::operator::{
     CeremonyLog, DEFAULT_ENROLLMENT_TIMEOUT_SECONDS, EnrollCeremony, EnrollmentEnd as CeremonyEnd,
     confirm_registration, stop_enrollment,
 };
+use crate::common::help;
 use crate::common::private_open;
 use crate::common::profile_access::load_profile_reconciled;
 use crate::common::render::render_json;
@@ -130,14 +131,11 @@ pub(super) struct CredentialArgs {
 #[derive(Debug, Subcommand)]
 #[non_exhaustive]
 enum CredentialSubcommand {
-    /// Enroll a WebAuthn approval credential for the owner-signed protected
-    /// policy.
+    /// Create a passkey that approves payments of a protected profile.
     ///
-    /// Runs a local browser ceremony, or with `--origin-from` an HTTPS
-    /// ceremony at the signed approval origin. Prints the credential's entry
-    /// for the policy's approval_credentials after you type the code the page
-    /// shows. Writes nothing: the credential approves protected consent
-    /// only after the owner adds the entry and signs the policy.
+    /// You create the passkey in the browser and type the code that the page shows. The command
+    /// prints an entry and stores nothing. Add the entry to `approval_credentials` in the rules
+    /// and sign them with `profile sign-policy`; only then does the passkey approve anything.
     Enroll(EnrollApprovalCredentialArgs),
 }
 
@@ -145,17 +143,13 @@ enum CredentialSubcommand {
 #[derive(Debug, Args)]
 #[non_exhaustive]
 struct EnrollApprovalCredentialArgs {
-    /// Print the local ceremony URL for the operator to open.
+    /// Print the address of the page instead of opening it.
     #[arg(long)]
     open_by_operator: bool,
-    /// The persisted protected profile the credential is for.
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE_REQUIRED)]
     profile: String,
 
-    /// Enroll at the signed approval origin of this unsigned policy body,
-    /// installed or not, through the profile's `[remote_approval]` TLS
-    /// listener. The body supplies the origin, the RP and the certificate
-    /// pin.
+    /// Rules file, signed or not, whose approval address serves the page instead of `localhost`.
     #[arg(
         long = "origin-from",
         value_name = "PATH",
@@ -163,13 +157,11 @@ struct EnrollApprovalCredentialArgs {
     )]
     origin_from: Option<PathBuf>,
 
-    /// Optional pre-fill for the page's label field. The label stays on the
-    /// page and is absent from the printed policy entry.
+    /// Text to fill into the name field of the page. The printed entry does not contain it.
     #[arg(long = "label", value_name = "LABEL")]
     label: Option<String>,
 
-    /// Ceremony timeout in seconds, covering the browser registration and
-    /// the terminal confirmation (1 to 600).
+    /// Seconds to finish the steps in the browser and the terminal, 1 to 600.
     #[arg(
         long = "timeout-seconds",
         value_name = "SECS",

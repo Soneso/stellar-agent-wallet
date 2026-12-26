@@ -101,6 +101,7 @@ use stellar_agent_network::policy_state::{
 
 use super::common::approval_store_path;
 use crate::common::consent::{WriterHold, acquire_operator_row_sink};
+use crate::common::help;
 use crate::common::presence::{OpenMode, acquire_presence_with_mode};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
 use crate::common::{render, resolve_profile_name};
@@ -109,33 +110,18 @@ use crate::common::{render, resolve_profile_name};
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct RunArgs {
-    /// Print the local protected presence URL for the operator to open.
-    /// A standard profile or signed-origin selection refuses this flag.
+    /// Print the address of the approval page instead of opening it; protected profiles only.
     #[arg(long, conflicts_with = "yes")]
     pub(crate) open_by_operator: bool,
-    /// Approval nonce as printed in the MCP simulate response.
+    /// Id of the approval, as the payment command or the agent reported it. Required, except
+    /// with a subcommand.
     #[arg(long = "id", value_name = "NONCE", allow_hyphen_values = true)]
     pub(crate) id: Option<String>,
 
-    /// Profile name (default: `"default"` or `STELLAR_AGENT_PROFILE` env var).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     pub(crate) profile: Option<String>,
 
-    /// Non-interactive approval on standard testnet (for scripting and tests).
-    ///
-    /// Bypasses the tty prompt. Protected profiles refuse this flag.
-    /// In production, prefer the interactive form to get wallet-controlled
-    /// rendering before attesting.
-    ///
-    /// # Security implication
-    ///
-    /// With `--yes`, the command immediately approves without reading from
-    /// stdin.  The wallet-controlled summary is still printed to stderr so
-    /// there is a visible record (stdout stays reserved for the JSON envelope),
-    /// but no human confirmation is required.
-    /// This mode is intended for integration tests and CI pipelines operating
-    /// in a controlled, trusted environment. It is refused on a protected
-    /// profile.
+    /// Approve without asking; standard testnet only. For tests and scripts.
     #[arg(long = "yes")]
     pub(crate) yes: bool,
 }

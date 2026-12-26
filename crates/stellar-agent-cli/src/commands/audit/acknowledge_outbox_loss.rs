@@ -24,16 +24,15 @@ use stellar_agent_network::keyring::{
 
 use crate::commands::approve::{approval_store_dir, approval_store_open_error};
 use crate::commands::profile::audit_emit::load_audit_hmac_key;
+use crate::common::help;
 use crate::common::render;
 
 /// Arguments for acknowledging an outbox loss.
 #[derive(Debug, Args)]
 pub(super) struct AcknowledgeOutboxLossArgs {
-    /// Profile whose queued operator rows are lost or changed.
-    #[arg(long)]
+    #[arg(long, help = help::PROFILE_REQUIRED)]
     pub(super) profile: String,
-    /// Operator's explanation, recorded in the audit log.
-    #[arg(long, value_parser = nonempty_reason)]
+    #[arg(long, value_parser = nonempty_reason, help = help::AUDIT_REASON)]
     reason: String,
 }
 

@@ -1,0 +1,1 @@
+- The help of the command line says in plain words what each command does, what it needs and what it changes. `pay`, `claim`, `trustline`, `trade`, `vault`, `accounts create`, `approve` and `mpp charge authorize` show an example. The help of `smart-account`, `credentials`, and `mcp serve` is unchanged.

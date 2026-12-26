@@ -132,6 +132,7 @@ use stellar_agent_core::wallet::MlockRequired;
 #[cfg(test)]
 use tests::with_owner_seed;
 
+use crate::common::help;
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
@@ -141,32 +142,20 @@ use crate::common::{render, resolve_profile_name};
 #[derive(Debug, Args)]
 #[non_exhaustive]
 pub(crate) struct SignPolicyArgs {
-    /// Profile whose policy file should be signed.
-    ///
-    /// Defaults to the `STELLAR_AGENT_PROFILE` env var, then `"default"`.
-    /// A profile with mainnet protections must be named with this flag.
-    #[arg(long = "profile", value_name = "NAME")]
+    #[arg(long = "profile", value_name = "NAME", help = help::PROFILE)]
     pub(crate) profile: Option<String>,
 
-    /// Name of the environment variable that holds the owner `S...` strkey.
-    ///
-    /// The flag takes the variable NAME, never the secret itself.
-    #[arg(long, value_name = "VAR")]
+    #[arg(long, value_name = "VAR", help = help::OWNER_SECRET_ENV)]
     pub(crate) secret_env: String,
 
-    /// Name of the environment variable that holds the previous owner's
-    /// `S...` strkey. Signs an `[owner_rotation]` statement that hands the
-    /// policy to the owner in `--secret-env`.
+    /// Hand the rules to a new owner: name the variable with the secret key of the owner so far,
+    /// and give the new one in `--secret-env`.
     #[arg(long, value_name = "VAR")]
     pub(crate) previous_owner_secret_env: Option<String>,
 
-    /// Path to the policy file to sign.
-    ///
-    /// Defaults to the engine's expected location
-    /// `<state_dir>/policies/<profile>.toml`.  Use this to sign a policy file
-    /// at a non-default path while authoring; the engine only loads the default
-    /// location. The signature still advances an existing pin, so the
-    /// installed policy refuses until this file replaces it.
+    /// Rules file to sign. Default: the one of the profile, which is the only one the wallet
+    /// uses. Once the wallet has recorded the `sequence` of signed rules, signing another file
+    /// makes the installed rules invalid until that file replaces them.
     #[arg(long, value_name = "PATH")]
     pub(crate) file: Option<PathBuf>,
 }
