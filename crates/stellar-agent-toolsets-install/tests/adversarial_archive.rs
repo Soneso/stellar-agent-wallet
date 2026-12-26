@@ -477,20 +477,12 @@ fn over_count_archive_rejected() {
     let toolsets_root = tmp.path().join("toolsets");
     std::fs::create_dir_all(&toolsets_root).unwrap();
 
-    // Build a tar with > MAX_ENTRIES entries.
-    let mut ar_entries: Vec<(Vec<u8>, Vec<u8>, u8, Vec<u8>)> = Vec::new();
-    ar_entries.push((b"my-toolset/".to_vec(), b"".to_vec(), b'5', b"".to_vec()));
+    // Build a tar with > MAX_ENTRIES entries. Directories count like files, and
+    // the extraction syncs each file, so directories keep the test fast.
+    let mut ar = tar_header(b"my-toolset/", 0, b'5', b"").to_vec();
     for i in 0..=(MAX_ENTRIES + 4) {
-        let name = format!("my-toolset/file{i:05}.txt\0");
-        ar_entries.push((name.into_bytes(), b"x".to_vec(), b'0', b"".to_vec()));
-    }
-
-    let mut ar = Vec::new();
-    for (name, content, type_flag, link_name) in &ar_entries {
-        ar.extend_from_slice(&tar_header(name, content.len(), *type_flag, link_name));
-        if !content.is_empty() {
-            ar.extend_from_slice(&pad_to_512(content));
-        }
+        let name = format!("my-toolset/dir{i:05}/");
+        ar.extend_from_slice(&tar_header(name.as_bytes(), 0, b'5', b""));
     }
     ar.extend(vec![0u8; 1024]);
     let gz_bytes = gzip(&ar);
@@ -678,7 +670,7 @@ fn empty_trust_set_rejected() {
     .unwrap_err();
 
     assert!(
-        matches!(err, ToolsetInstallError::TrustSetEmpty),
+        matches!(err, ToolsetInstallError::TrustSetEmpty { .. }),
         "expected TrustSetEmpty, got: {err:?}"
     );
 }

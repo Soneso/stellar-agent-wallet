@@ -63,8 +63,8 @@ stellar-agent-soroban-auth = { workspace = true }
 # Core itself never registers a platform backend.
 keyring-core = { workspace = true }
 
-# `O_NOFOLLOW` and `O_NONBLOCK` for the audit log's regular-file open, so a
-# FIFO or symlink beside the log never blocks or redirects a read.
+# `O_NOFOLLOW` and `O_NONBLOCK` for the regular-file open, so a FIFO or
+# symlink at a path the wallet reads never blocks or redirects the read.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 rustix = { workspace = true }

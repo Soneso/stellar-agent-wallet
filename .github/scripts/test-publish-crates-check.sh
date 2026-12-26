@@ -65,19 +65,19 @@ check_case "the tiers match the workspace" pass "$SCRIPT" "$MATCH"
 
 label="the CLI must follow MCP"
 # shellcheck disable=SC2016 # sed matches the literal shell variable in the script.
-if mutate "$label" cli-with-mcp 's/^TIER6="stellar-agent-mcp"/TIER6="stellar-agent-mcp stellar-agent-cli"/; s/^TIER7="stellar-agent-cli"/TIER7=""/; /^ALL_TIERED=/s/ \$TIER7//'; then
+if mutate "$label" cli-with-mcp 's/^TIER7="stellar-agent-mcp"/TIER7="stellar-agent-mcp stellar-agent-cli"/; s/^TIER8="stellar-agent-cli"/TIER8=""/; /^ALL_TIERED=/s/ \$TIER8//'; then
   check_case "$label" refuse "$TMP/cli-with-mcp.sh" "stellar-agent-cli depends on stellar-agent-mcp"
 fi
 
-label="tier seven participates in completeness"
+label="tier eight participates in completeness"
 # shellcheck disable=SC2016 # sed matches the literal shell variable in the script.
-if mutate "$label" missing-completeness '/^ALL_TIERED=/s/ \$TIER7//'; then
+if mutate "$label" missing-completeness '/^ALL_TIERED=/s/ \$TIER8//'; then
   check_case "$label" refuse "$TMP/missing-completeness.sh" "$MISMATCH"
 fi
 
-label="tier seven participates in dependency ordering"
+label="tier eight participates in dependency ordering"
 # shellcheck disable=SC2016 # sed matches the literal shell variable in the script.
-if mutate "$label" missing-dependencies '/^if ! python3 - /s/ "\$TIER7"//'; then
+if mutate "$label" missing-dependencies '/^if ! python3 - /s/ "\$TIER8"//'; then
   check_case "$label" refuse "$TMP/missing-dependencies.sh" "Publish tier lists omit stellar-agent-cli"
 fi
 
@@ -120,7 +120,7 @@ label="every unpublished member in a tier"
 UNPUBLISHED_ALL=$(python3 -c "import json,sys; print(' '.join(p['name'] for p in json.load(open(sys.argv[1]))['packages'] if p['publish'] == []))" "$TMP/metadata.json")
 if ! grep -qw -- "$UNPUBLISHED" <<<"$UNPUBLISHED_ALL"; then
   fail "$label" "the stub metadata lacks $UNPUBLISHED"
-elif mutate "$label" tiered-unpublished "s/^TIER7=\"/TIER7=\"$UNPUBLISHED_ALL /"; then
+elif mutate "$label" tiered-unpublished "s/^TIER8=\"/TIER8=\"$UNPUBLISHED_ALL /"; then
   check_case "$label" refuse "$TMP/tiered-unpublished.sh" "$MISMATCH" stub
 fi
 
@@ -149,12 +149,12 @@ import json, pathlib, sys
 metadata = json.load(open(sys.argv[1]))
 case = sys.argv[4]
 entries = {
-    "same": '[dependencies]\nstellar-agent-network = "0.1"',
+    "same": '[dependencies]\nstellar-agent-pool = "0.1"',
     "later": '[dependencies]\nstellar-agent-sep43 = "0.1"',
-    "build": '[build-dependencies]\nstellar-agent-network = "0.1"',
-    "target": '[target.\'cfg(unix)\'.build-dependencies]\nstellar-agent-network = "0.1"',
-    "renamed": '[dependencies]\nnet = { package = "stellar-agent-network", version = "0.1", optional = true }',
-    "inherited": '[dependencies]\nstellar-agent-network = { workspace = true }',
+    "build": '[build-dependencies]\nstellar-agent-pool = "0.1"',
+    "target": '[target.\'cfg(unix)\'.build-dependencies]\nstellar-agent-pool = "0.1"',
+    "renamed": '[dependencies]\nnet = { package = "stellar-agent-pool", version = "0.1", optional = true }',
+    "inherited": '[dependencies]\nstellar-agent-pool = { workspace = true }',
     "dev": '[dev-dependencies]\nstellar-agent-mcp = "0.1"',
     "earlier": '[dependencies]\nstellar-agent-core = { workspace = true }',
 }
@@ -167,7 +167,7 @@ PYCASE
   case "$spec" in
     dev|earlier) check_case "$spec dependency allowed" pass "$SCRIPT" "$MATCH" stub ;;
     later) check_case "$spec dependency refused" refuse "$SCRIPT" "stellar-agent-toolsets-install depends on stellar-agent-sep43" stub ;;
-    *) check_case "$spec dependency refused" refuse "$SCRIPT" "stellar-agent-toolsets-install depends on stellar-agent-network" stub ;;
+    *) check_case "$spec dependency refused" refuse "$SCRIPT" "stellar-agent-toolsets-install depends on stellar-agent-pool" stub ;;
   esac
 done
 

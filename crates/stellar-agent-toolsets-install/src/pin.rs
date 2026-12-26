@@ -26,10 +26,11 @@
 //! ## Atomic write (temp+rename, same-FS)
 //!
 //! Pin records are written atomically: the content is written to a temporary
-//! file inside the toolsets root (same filesystem as the final location), then
-//! renamed over the target path.  If the rename fails, the temporary file is
-//! removed.  If a pin write fails after the toolset directory has been moved,
-//! the toolset directory is rolled back (removed).
+//! file inside the root the package lies in (same filesystem as the final
+//! location), synced to disk, then renamed over the target path, whose
+//! directory is synced too.  If the rename fails, the temporary file is
+//! removed.  An install writes the record into the staged package, so a failed
+//! write leaves the installed version as it was.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -39,16 +40,29 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use stellar_agent_core::hex::is_lower_hex;
 use stellar_agent_toolsets::CapabilitySet;
+use stellar_agent_toolsets::parse::MAX_FILE_BYTES;
 use zeroize::Zeroizing;
 
 use stellar_agent_core::approval::toolset_grant::{
     TOOLSET_INSTALL_ID_HEX_LEN, TOOLSET_PACKAGE_SHASUM_HEX_LEN,
 };
+use stellar_agent_core::audit_log::outbox::{sync_file, sync_parent_dir};
+use stellar_agent_core::regular_file::{FinalLink, RegularFileError, read_regular_file};
 
+use crate::error::PIN_RECORD_REMEDY;
 use crate::{MAX_PACKAGE_NAME_LEN, ToolsetInstallError, validate_package_name};
 
 /// File name for the pin record inside the toolset package directory.
 pub(crate) const PIN_FILE_NAME: &str = ".stellar-agent-toolset-pin.json";
+
+/// Maximum size of a stored pin record (2 MiB).
+///
+/// The one long field, `allowed_tools`, comes from a `TOOLSET.md` of at most
+/// [`MAX_FILE_BYTES`].  The stored JSON writes at most 7 bytes for each of its
+/// bytes: a one-character name and its separator are 2 bytes there and at most
+/// 14 here, escaped, quoted and indented on its own line.  The factor 8 leaves
+/// room for the short fields, so every record an install writes can be read.
+const MAX_PIN_RECORD_BYTES: u64 = 8 * MAX_FILE_BYTES;
 
 /// The record format version the tag authenticates.
 const PIN_RECORD_VERSION: u32 = 3;
@@ -333,14 +347,17 @@ fn encode_pin(record: &ToolsetPinRecord, key: &PinKey) -> Result<String, Toolset
 ///
 /// Steps:
 /// 1. Serialise `record` with its version and tag to JSON.
-/// 2. Write to a temp file inside `toolsets_root` (same FS → rename is atomic).
-/// 3. Rename temp → `record.pin_path(toolsets_root)`.
+/// 2. Write to a temp file inside `toolsets_root` (same FS → rename is atomic)
+///    and sync it.
+/// 3. Rename temp → `record.pin_path(toolsets_root)` and sync its directory.
+///
+/// An install passes its staging directory as `toolsets_root`.
 ///
 /// If the rename fails, the temp file is removed and the error is returned.
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::Io`]: serialisation, write, or rename fails.
+/// - [`ToolsetInstallError::Io`]: serialisation, write, sync, or rename fails.
 pub(crate) fn write_pin_atomic(
     record: &ToolsetPinRecord,
     toolsets_root: &Path,
@@ -360,14 +377,14 @@ pub(crate) fn write_pin_atomic(
             .map_err(ToolsetInstallError::from_io)?;
         writer.flush().map_err(ToolsetInstallError::from_io)?;
     }
+    sync_file(tmp.as_file(), &target_path).map_err(ToolsetInstallError::from_io)?;
 
     // Atomic rename.
     tmp.persist(&target_path).map_err(|e| {
         // persist returns a PersistError; extract the io::Error.
         ToolsetInstallError::from_io(e.error)
     })?;
-
-    Ok(())
+    sync_parent_dir(&target_path).map_err(ToolsetInstallError::from_io)
 }
 
 /// Writes `record` as an installed toolset's pin record, tagged under `key`,
@@ -463,7 +480,7 @@ pub fn write_toolset_for_test(
 /// - [`ToolsetInstallError::InvalidPackageName`]: `package` fails the
 ///   `[a-z0-9-]` charset validation.
 /// - [`ToolsetInstallError::PinRecordMalformed`]: the pin file exists but is
-///   not a pin record, names another package, or carries a malformed digest or
+///   no regular file, exceeds the size limit, is not a pin record, names another package, or carries a malformed digest or
 ///   install identity.
 /// - [`ToolsetInstallError::PinRecordUnverifiable`]: `key` is `None`, the
 ///   record is not version 3, its tag, digest or install identity is missing, or its tag does
@@ -480,16 +497,31 @@ pub fn read_pin(
 
     let pin_path = toolsets_root.join(package).join(PIN_FILE_NAME);
 
-    let content = match std::fs::read_to_string(&pin_path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(ToolsetInstallError::from_io(e)),
+    let malformed = |what: std::fmt::Arguments<'_>| ToolsetInstallError::PinRecordMalformed {
+        detail: format!("{what}; {PIN_RECORD_REMEDY}"),
     };
 
-    let stored: StoredPin =
-        serde_json::from_str(&content).map_err(|_| ToolsetInstallError::PinRecordMalformed {
-            detail: format!("pin record for '{package}' is not a valid pin record"),
-        })?;
+    let content = match read_regular_file(&pin_path, FinalLink::Refuse, MAX_PIN_RECORD_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return Err(malformed(format_args!(
+                "pin record for '{package}' exceeds {MAX_PIN_RECORD_BYTES} bytes"
+            )));
+        }
+        Err(RegularFileError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(RegularFileError::Io(e)) => return Err(ToolsetInstallError::from_io(e)),
+        Err(e @ RegularFileError::NotRegular) => {
+            return Err(malformed(format_args!("pin record for '{package}': {e}")));
+        }
+    };
+
+    let stored: StoredPin = serde_json::from_slice(&content).map_err(|_| {
+        malformed(format_args!(
+            "pin record for '{package}' is not a valid pin record"
+        ))
+    })?;
 
     let unverifiable = || ToolsetInstallError::PinRecordUnverifiable {
         package: package.to_owned(),
@@ -524,29 +556,24 @@ pub fn read_pin(
     mac.verify_slice(&tag).map_err(|_| unverifiable())?;
 
     if !is_lower_hex(&record.install_id, TOOLSET_INSTALL_ID_HEX_LEN) {
-        return Err(ToolsetInstallError::PinRecordMalformed {
-            detail: format!(
-                "pin record for '{package}' carries an install identity that is not 32 lowercase hex characters"
-            ),
-        });
+        return Err(malformed(format_args!(
+            "pin record for '{package}' carries an install identity that is not 32 lowercase hex \
+             characters"
+        )));
     }
 
     if record.package != package {
-        return Err(ToolsetInstallError::PinRecordMalformed {
-            detail: format!(
-                "pin record names package '{}', stored under '{package}'",
-                stellar_agent_toolsets::sanitise_display(&record.package, MAX_PACKAGE_NAME_LEN),
-            ),
-        });
+        return Err(malformed(format_args!(
+            "pin record names package '{}', stored under '{package}'",
+            stellar_agent_toolsets::sanitise_display(&record.package, MAX_PACKAGE_NAME_LEN),
+        )));
     }
 
     if !is_lower_hex(&record.toolset_md_shasum, TOOLSET_PACKAGE_SHASUM_HEX_LEN) {
-        return Err(ToolsetInstallError::PinRecordMalformed {
-            detail: format!(
-                "pin record for '{package}' carries a TOOLSET.md digest that is not \
-                 64 lowercase hex characters"
-            ),
-        });
+        return Err(malformed(format_args!(
+            "pin record for '{package}' carries a TOOLSET.md digest that is not 64 lowercase hex \
+             characters"
+        )));
     }
 
     Ok(Some(record))
@@ -619,6 +646,58 @@ mod tests {
                 .unwrap();
         assert_eq!(stored["v"], 3);
         assert_eq!(stored["tag"], tag_hex(&record, &key(1)));
+    }
+
+    /// The record is synced before the rename publishes it, its directory after.
+    #[cfg(unix)]
+    #[test]
+    fn a_pin_write_syncs_the_record_and_its_directory() {
+        use stellar_agent_core::audit_log::outbox::test_seam::{
+            SyncStep, record_syncs, take_syncs,
+        };
+        let dir = TempDir::new().unwrap();
+        let record = test_record();
+        let path = record.pin_path(dir.path());
+        record_syncs(&path);
+        write_pin_for_test(&record, dir.path(), &key(1)).unwrap();
+        assert_eq!(take_syncs(&path), [SyncStep::File, SyncStep::Directory]);
+    }
+
+    #[test]
+    fn an_oversized_pin_is_malformed() {
+        let dir = TempDir::new().unwrap();
+        let mut record = test_record();
+        record.allowed_tools = vec!["a".repeat(MAX_PIN_RECORD_BYTES as usize)];
+        write_pin_for_test(&record, dir.path(), &key(1)).unwrap();
+
+        let err = read_pin("my-toolset", dir.path(), Some(&key(1))).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "pin record malformed: pin record for 'my-toolset' exceeds 2097152 bytes; \
+                 {PIN_RECORD_REMEDY}"
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_as_pin_is_malformed_without_waiting() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        let path = test_record().pin_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let err = stellar_agent_test_support::fifo::read_planted_fifo(&path, move || {
+            read_pin("my-toolset", &root, Some(&key(1)))
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "pin record malformed: pin record for 'my-toolset': the path must name a regular \
+                 file; {PIN_RECORD_REMEDY}"
+            )
+        );
     }
 
     #[test]
@@ -854,7 +933,8 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "pin record malformed: pin record names package '{}…', stored under 'good-name'",
+                "pin record malformed: pin record names package '{}…', stored under 'good-name'; \
+                 {PIN_RECORD_REMEDY}",
                 "é".repeat(64)
             )
         );

@@ -92,6 +92,9 @@ pub mod error;
 /// Exclusive advisory file locks released when their guards drop.
 pub mod file_lock;
 
+/// Opens and reads regular files, and only those, without waiting.
+pub mod regular_file;
+
 /// Reads an HTTP response body up to a byte limit
 /// ([`http_body::read_capped`]) over a chunk source the caller supplies.
 pub mod http_body;

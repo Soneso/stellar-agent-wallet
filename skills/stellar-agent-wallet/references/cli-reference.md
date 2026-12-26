@@ -2115,11 +2115,11 @@ Installs a toolset from a signed local `.tar.gz`. The publisher key must be in t
 | `--attestation-file <PATH>` | JSON `ToolsetAttestation` from the auditor tool; required for key-touching toolsets unless overridden |
 | `--auditor-trust-set <PATH>` | Auditor trust-set file (default `<toolsets_dir>/auditor-trust.txt`); distinct from the publisher set; an absent/empty set fails closed for key-touching toolsets |
 | `--override-attestation` | Bypass the attestation gate for a key-touching toolset (the only sanctioned bypass); installs with the key-touching capability inert; reports `"attestation":"overridden"` |
-| `--force` | Reinstall even if already installed |
-| `--allow-downgrade` | Allow installing an older version over a newer one (only with `--force`) |
+| `--force` | Reinstall even if already installed; also replaces a directory of the toolset's name that has no pin record |
+| `--allow-downgrade` | Allow installing an older version over a newer one, or over a pin record that is malformed or does not verify (only with `--force`) |
 | `--toolsets-dir <PATH>` | Override toolsets root |
 
-On success `data` carries `package`, `version`, and `attestation` (`"attested"` / `"overridden"` / `"not-required"`: the actual gate decision, not an inference from flags). Refusals (attestation-required, auditor-untrusted with no partial install, or any other install failure) carry `error.code` `toolsets.install_failed`, with the distinguishing detail in `error.message`; a keyring failure carries its keyring code. `--force` over a record that does not verify also needs `--allow-downgrade`, because the recorded version cannot be trusted for the downgrade check; uninstalling first is the plain path.
+On success `data` carries `package`, `version`, and `attestation` (`"attested"` / `"overridden"` / `"not-required"`: the actual gate decision, not an inference from flags). Refusals (attestation-required, auditor-untrusted with no partial install, or any other install failure) carry `error.code` `toolsets.install_failed`, with the distinguishing detail in `error.message`; a keyring failure carries its keyring code. `--force` over a record that is malformed or does not verify also needs `--allow-downgrade`, because the recorded version cannot be trusted for the downgrade check; uninstalling first is the plain path. A refused install leaves an installed version as it was. A file or a link of the toolset's name is never replaced: the refusal names its path, and the operator moves it away.
 
 ```bash
 stellar-agent toolsets install my-toolset@1.0.0 --file ./my-toolset-1.0.0.tar.gz \
@@ -2128,7 +2128,7 @@ stellar-agent toolsets install my-toolset@1.0.0 --file ./my-toolset-1.0.0.tar.gz
 
 ### `toolsets list [--toolsets-dir PATH]`
 
-Read-only. The canonical scriptable enumeration of installed toolsets and their capability-derived action lists (not parsed from `--help`). Reports `data.toolsets`. A toolset whose pin record does not verify under the installation's pin key is skipped with a warning; before the first install the list is empty.
+Read-only. The canonical scriptable enumeration of installed toolsets and their capability-derived action lists (not parsed from `--help`). Reports `data.toolsets`. A toolset whose pin record does not verify under the installation's pin key is skipped with a warning; before the first install the list is empty. A toolsets directory that cannot be examined answers `toolsets.list_failed`.
 
 ### `toolsets run <TOOLSET-NAME> <ACTION> [--toolsets-dir PATH]`
 

@@ -281,6 +281,10 @@ mod tests {
         let second = lock_toolsets_shared(&root).unwrap().unwrap();
         let err = lock_toolsets(&root).unwrap_err();
         assert!(matches!(err, ToolsetInstallError::Busy), "{err:?}");
+        assert!(
+            err.to_string().contains("a toolset invocation holds"),
+            "the text must name the reader as a possible holder: {err}"
+        );
         drop(first);
         let err = lock_toolsets(&root).unwrap_err();
         assert!(matches!(err, ToolsetInstallError::Busy), "{err:?}");

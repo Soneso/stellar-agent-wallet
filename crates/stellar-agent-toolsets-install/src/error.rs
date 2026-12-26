@@ -11,10 +11,11 @@
 //! - Publisher public keys (G-strkeys) are redacted to first-5-last-5 in
 //!   `Display` output via [`stellar_agent_core::observability::redact::redact_strkey_first5_last5`].
 //! - Auditor public keys are redacted to first-5-last-5 (same rule).
-//! - I/O error details and paths run through
-//!   [`stellar_agent_toolsets::sanitise_display`] (length-cap
-//!   `MAX_IO_DETAIL_CHARS` + control/ANSI strip) before inclusion in `Display`
-//!   output.
+//! - I/O errors and paths run through
+//!   [`stellar_agent_toolsets::sanitise_display`] (length-cap + control/ANSI
+//!   strip) before inclusion in `Display` output.  The text of an I/O error is
+//!   capped at `MAX_IO_DETAIL_CHARS`; a path is capped at
+//!   `MAX_PATH_DISPLAY_CHARS`, so that the operator can find it again.
 //! - Attestation signature bytes NEVER appear in any error `Display` or `Debug`
 //!   output.
 //!
@@ -25,10 +26,16 @@
 
 use stellar_agent_toolsets::ToolsetFormatError;
 
-/// Maximum number of chars of an I/O error detail kept in
+use crate::AUDITOR_TRUST_SET_FILE_NAME;
+
+/// Maximum number of chars of an I/O error's text kept in
 /// [`ToolsetInstallError::Io`], the cap `stellar-agent-toolsets` uses for the
 /// details its own errors echo.
 const MAX_IO_DETAIL_CHARS: usize = 256;
+
+/// What replaces a toolset whose install record cannot be trusted.
+pub(crate) const PIN_RECORD_REMEDY: &str = "uninstall the toolset and install it again, or \
+     install it with --force --allow-downgrade";
 
 /// Typed closed-set error for toolset install and uninstall operations.
 ///
@@ -41,7 +48,7 @@ const MAX_IO_DETAIL_CHARS: usize = 256;
 /// | `HashMismatch` | SHA-256 of package bytes ≠ signed `shasum`. |
 /// | `SignatureInvalid` | ed25519 publisher signature fails `verify_strict`. |
 /// | `UntrustedPublisher` | Signer public key not in the publisher trust set. |
-/// | `TrustSetEmpty` | Trust-set file is absent or contains no entries (publisher or auditor). |
+/// | `TrustSetEmpty` | The publisher or auditor trust-set file is absent or contains no entries. |
 /// | `TrustSetMalformed` | Trust-set file contains a malformed or duplicate entry. |
 /// | `InvalidVersion` | Version string fails SemVer parse or length cap. |
 /// | `InvalidShasum` | `signed_shasum` argument is not exactly 64 lowercase hex chars. |
@@ -58,9 +65,10 @@ const MAX_IO_DETAIL_CHARS: usize = 256;
 /// | `ToolsetFormat` | `TOOLSET.md` parse/validation failed (wraps [`ToolsetFormatError`]). |
 /// | `IdentityMismatch` | Extracted `TOOLSET.md` `name` ≠ signed package `name`. Version is bound by signature. |
 /// | `AlreadyInstalled` | Toolset is already installed and `--force` was not supplied. |
+/// | `ToolsetPathOccupied` | The toolset's path holds a directory without an install record and `--force` was not supplied, or a file or a link. |
 /// | `VersionDowngrade` | `--force` reinstall would downgrade the version; requires `--allow-downgrade`. |
 /// | `NotInstalled` | Uninstall requested for a toolset that is not installed. |
-/// | `PinRecordMalformed` | Stored pin record does not parse, names another package, or carries a malformed digest; or the uninstall path escapes the root or is a symlink. |
+/// | `PinRecordMalformed` | Stored pin record is no regular file, is too large, does not parse, names another package, or carries a malformed digest; or the uninstall path escapes the root or is a symlink. |
 /// | `PinRecordUnverifiable` | Stored pin record carries no valid tag under the installation's pin key. |
 /// | `PinKeyBusy` | Another install holds the installation pin-key lock. |
 /// | `Busy` | Another process holds the toolsets directory lock. |
@@ -74,11 +82,13 @@ const MAX_IO_DETAIL_CHARS: usize = 256;
 pub enum ToolsetInstallError {
     /// OS-level I/O error.
     ///
-    /// The `detail` string is sanitised (length-capped at `MAX_IO_DETAIL_CHARS`
-    /// chars, control/ANSI stripped) to prevent log-injection.
+    /// The text of each I/O error in `detail` is capped at
+    /// `MAX_IO_DETAIL_CHARS` chars and stripped of control and ANSI characters
+    /// to prevent log-injection. A path in it has its own, longer cap, so it
+    /// stays whole.
     #[error("i/o error: {detail}")]
     Io {
-        /// Sanitised I/O error detail (std::io::Error Display, capped + stripped).
+        /// Sanitised I/O error detail.
         detail: String,
     },
 
@@ -118,9 +128,15 @@ pub enum ToolsetInstallError {
     ///
     /// An empty trust set means no toolset can be installed (fail-closed).
     #[error(
-        "trust set empty: no publisher keys configured; add at least one G-strkey to the trust set"
+        "trust set empty: no {role} keys configured; add at least one G-strkey to the {role} \
+         trust set ({file} unless another file is given)"
     )]
-    TrustSetEmpty,
+    TrustSetEmpty {
+        /// Whose keys the file holds: `"publisher"` or `"auditor"`.
+        role: &'static str,
+        /// The file's default name in the toolsets directory.
+        file: &'static str,
+    },
 
     /// Trust-set file contains a malformed or duplicate entry.
     ///
@@ -272,6 +288,20 @@ pub enum ToolsetInstallError {
         installed_version: String,
     },
 
+    /// The toolset's path in the toolsets directory holds something that is no
+    /// installed toolset.
+    ///
+    /// Without a record nothing says that the wallet wrote it. A directory is
+    /// replaced only with `--force`; a file or a link is never replaced.
+    #[error(
+        "toolset path occupied: '{path}' is not an installed toolset; --force replaces a \
+         directory, but a file or a link must be moved away first"
+    )]
+    ToolsetPathOccupied {
+        /// The sanitised path.
+        path: String,
+    },
+
     /// `--force` reinstall would downgrade the installed version.
     ///
     /// Downgrade (installing an older version over a newer one) is refused by
@@ -292,8 +322,8 @@ pub enum ToolsetInstallError {
 
     /// The stored pin record is invalid.
     ///
-    /// Triggered when the pin file is not a pin record (not JSON, or a field
-    /// this build does not know), when a verified record names a package other
+    /// Triggered when the pin file is not a pin record (no regular file, over
+    /// the size limit, not JSON, or a field this build does not know), when a verified record names a package other
     /// than the one it is stored under, or when its `TOOLSET.md` digest is not
     /// 64 lowercase hex characters; and during uninstall when the toolset
     /// directory path escapes the toolsets root or is a symlink.  NOT used for
@@ -310,11 +340,10 @@ pub enum ToolsetInstallError {
     /// The record has no tag, is of another format version, lacks its
     /// `TOOLSET.md` digest, was written under another key, was edited after
     /// the install, or no pin key is available.  Its contents are not
-    /// trusted, so the toolset is refused until it is uninstalled and
-    /// installed again.
+    /// trusted, so the toolset is refused until it is installed again.
     #[error(
         "pin record unverifiable: the install record of '{package}' does not verify; \
-         uninstall the toolset and install it again"
+         {PIN_RECORD_REMEDY}"
     )]
     PinRecordUnverifiable {
         /// Package name (validated `[a-z0-9-]`).
@@ -323,10 +352,12 @@ pub enum ToolsetInstallError {
 
     /// Another process holds the toolsets directory lock.
     ///
-    /// Install and uninstall take the lock for their whole run; the lock
-    /// stayed held through every retry.
+    /// Install and uninstall take the lock for their whole run, and a gated
+    /// toolset invocation shares it for as long as its grant is in use; the
+    /// lock stayed held through every retry.
     #[error(
-        "toolsets directory busy: another install or uninstall holds its lock; retry when it finishes"
+        "toolsets directory busy: an install, an uninstall or a toolset invocation holds its \
+         lock; retry when it finishes"
     )]
     Busy,
 
@@ -388,8 +419,8 @@ pub enum ToolsetInstallError {
     ///
     /// The refused key stays out of the error.
     #[error(
-        "auditor untrusted: the attestation auditor key must be in auditor-trust.txt; add the \
-         key to trust it"
+        "auditor untrusted: the attestation auditor key must be in {AUDITOR_TRUST_SET_FILE_NAME}; \
+         add the key to trust it"
     )]
     AuditorUntrusted,
 
@@ -414,6 +445,12 @@ pub enum ToolsetInstallError {
     },
 }
 
+/// The text of `error` as a [`ToolsetInstallError`] shows it: length-capped at
+/// `MAX_IO_DETAIL_CHARS` chars, control/ANSI stripped, to prevent log-injection.
+pub(crate) fn io_error_text(error: &std::io::Error) -> String {
+    stellar_agent_toolsets::sanitise_display(&error.to_string(), MAX_IO_DETAIL_CHARS)
+}
+
 impl ToolsetInstallError {
     /// Constructs an [`ToolsetInstallError::Io`] from a [`std::io::Error`].
     ///
@@ -433,12 +470,12 @@ impl ToolsetInstallError {
     #[must_use]
     // `err` is taken by value because this function is used as a `map_err`
     // callback (`map_err(ToolsetInstallError::from_io)`) which requires an
-    // owned argument.  The value is not further moved after `to_string()`,
-    // but changing to a reference would break the callback use site.
+    // owned argument.  The value is only borrowed here, but changing to a
+    // reference would break the callback use site.
     #[allow(clippy::needless_pass_by_value)]
     pub fn from_io(err: std::io::Error) -> Self {
         Self::Io {
-            detail: stellar_agent_toolsets::sanitise_display(&err.to_string(), MAX_IO_DETAIL_CHARS),
+            detail: io_error_text(&err),
         }
     }
 }

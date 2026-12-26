@@ -15,14 +15,14 @@ Shared dependency pins live in `[workspace.dependencies]` in the root `Cargo.tom
 
 The layers below order normal workspace dependencies, including optional and target-gated dependencies.
 Crate names omit the `stellar-agent-` prefix.
-A crate depends on lower layers; the listed composite exceptions depend on earlier members of their own layer.
+A crate depends on lower layers; the listed exceptions depend on earlier members of their own layer.
 The CLI package depends on the MCP library. No library depends on the CLI package.
 
 | Layer | Members and rules |
 | --- | --- |
-| Foundations | `xdr-limits`, `soroban-auth`, `sep5`, `windows-identity`, `loopback-http`, `toolsets`, `mcp-macros`, and `test-support` have no normal workspace dependencies. |
+| Foundations | `xdr-limits`, `soroban-auth`, `sep5`, `windows-identity`, `loopback-http`, `mcp-macros`, and `test-support` have no normal workspace dependencies. |
 | Core | `core` uses `xdr-limits`, `soroban-auth`, optional `test-support`, and `windows-identity` on Windows. `headless-keyring` uses `windows-identity` on Windows. |
-| Network and installation | `network` builds on `core`, `headless-keyring`, `soroban-auth`, `xdr-limits`, and optional `test-support`. `toolsets-install` uses `toolsets` and `core`. `sep45` uses `core`, `soroban-auth` and `xdr-limits`. |
+| Network and installation | `network` builds on `core`, `headless-keyring`, `soroban-auth`, `xdr-limits`, and optional `test-support`. `toolsets` uses `core`. `toolsets-install` uses `core` and, within this layer, `toolsets`. `sep45` uses `core`, `soroban-auth` and `xdr-limits`. |
 | Domain libraries | `nonce`, `pool`, `claimable`, `smart-account`, `defi`, `stablecoin`, `sep7`, `sep10`, `sep48`, `sep53`, `anchor`, and `toolsets-runtime` depend only on earlier layers. |
 | Composite libraries | `sep43`, `x402`, `x402-identity`, `mpp`, `dex`, `defindex`, `webauthn-bridge`, `approval-ui`, and `approval-remote`. Within this layer, `x402` and `mpp` depend on `sep43`; `approval-remote` depends on `approval-ui`. |
 | Server library and binary | `mcp` is a library over the layers above. `cli` builds the one executable and depends on `mcp`. |

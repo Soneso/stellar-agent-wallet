@@ -141,7 +141,7 @@ rmcp = { version = "=3.17.0", default-features = false, features = ["server", "m
 # tokio-util: codec framing for the bounded-line transport (FramedRead / FramedWrite).
 tokio-util = { version = "=0.7.18", default-features = false, features = ["codec"] }
 # libc: raw prctl(2) on Linux for process isolation in the MCP and CLI crates,
-# and the Unix open flags of the core crate's audit-log regular-file open.
+# and the Unix open flags of the core crate's regular-file open.
 libc = { version = "=0.2.186", default-features = false }
 # rustix: the exclusive rename of the core crate's retired outbox file, through
 # the safe `renameat_with` API.

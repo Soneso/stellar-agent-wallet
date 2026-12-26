@@ -20,7 +20,8 @@
 //!    `symlink_metadata` (no-follow); staging dir is FRESH via
 //!    `TempDir::new_in(toolsets_root)`; extractor creates ONLY directory
 //!    components it creates itself; files created with `create_new`.
-//! 6. **Size bounds**: gzip decoder OUTPUT wrapped in `Read::take(TOTAL_CAP+1)`;
+//! 6. **Size bounds**: gzip decoder OUTPUT wrapped in `LimitedOutput`, which
+//!    refuses the first byte past the total cap → `ArchiveTooLarge`;
 //!    per-entry cap on ACTUAL bytes read; entry-count cap.
 //!    Single-member gzip is enforced by using `flate2::bufread::GzDecoder`
 //!    over a `Cursor<&[u8]>` so the cursor position after first-member decode
@@ -29,14 +30,21 @@
 //! 7. **Top-level shape**: exactly one top-level DIRECTORY == `package`; a
 //!    top-level regular file or zero entries → `ArchiveBadTopLevel`.
 //!
-//! On full success: atomic `rename` staging→final.
+//! Every extracted file, and every directory that holds an extracted path, is
+//! synced to disk.
+//!
+//! On full success the caller receives the staging directory, whose package it
+//! moves into place, and the bytes of the package's `TOOLSET.md`.
 //! On ANY error: remove staging (no partial install).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use flate2::bufread::GzDecoder;
+use stellar_agent_core::audit_log::outbox::{sync_file, sync_parent_dir};
+use stellar_agent_toolsets::ToolsetFormatError;
+use stellar_agent_toolsets::parse::TOOLSET_MD_FILE_NAME;
 use tar::EntryType;
 use tempfile::TempDir;
 
@@ -45,10 +53,52 @@ use crate::{
     MAX_TOTAL_DECOMPRESSED, ToolsetInstallError,
 };
 
-/// Extracts `package_bytes` (a `.tar.gz` buffer) into `staging_dir`.
+/// The output of a gzip decoder, which fails with
+/// [`io::ErrorKind::FileTooLarge`] once it yields more than
+/// [`MAX_TOTAL_DECOMPRESSED`] bytes.
+///
+/// A plain `Read::take` would end the stream there, and the tar reader would
+/// report the cut as a damaged archive.
+struct LimitedOutput<R>(io::Take<R>);
+
+impl<R: Read> LimitedOutput<R> {
+    fn new(decoder: R) -> Self {
+        Self(decoder.take(MAX_TOTAL_DECOMPRESSED as u64 + 1))
+    }
+}
+
+impl<R: Read> Read for LimitedOutput<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.0.read(buf)?;
+        if self.0.limit() == 0 {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(read)
+    }
+}
+
+/// The refusal of a read from a [`LimitedOutput`] that failed: `ArchiveTooLarge`
+/// at the limit, otherwise what `damaged` makes of the error.
+fn archive_read_error(
+    error: io::Error,
+    damaged: impl FnOnce(io::Error) -> ToolsetInstallError,
+) -> ToolsetInstallError {
+    if error.kind() == io::ErrorKind::FileTooLarge {
+        ToolsetInstallError::ArchiveTooLarge {
+            cap: MAX_TOTAL_DECOMPRESSED,
+        }
+    } else {
+        damaged(error)
+    }
+}
+
+/// Extracts `package_bytes` (a `.tar.gz` buffer) into `staging_dir` and
+/// returns the bytes written as `<package_name>/TOOLSET.md`, or `None` when the
+/// archive holds no file with this exact name.
 ///
 /// The staging directory has been created by the caller inside the toolsets
-/// root.  On success, the package directory is `staging_dir/<package_name>`.
+/// root and is empty.  On success, the package directory is
+/// `staging_dir/<package_name>`.
 /// On failure, the caller is responsible for removing `staging_dir`.
 ///
 /// All seven extraction controls are applied in order for each entry.
@@ -60,7 +110,7 @@ fn extract_to_staging(
     package_bytes: &[u8],
     package_name: &str,
     staging_dir: &Path,
-) -> Result<(), ToolsetInstallError> {
+) -> Result<Option<Vec<u8>>, ToolsetInstallError> {
     // Use `flate2::bufread::GzDecoder` over a `Cursor<&[u8]>`.
     // `Cursor<&[u8]>` implements `BufRead`, which is required by the
     // `bufread::` variant.  After decoding the first member, `into_inner()`
@@ -68,23 +118,25 @@ fn extract_to_staging(
     // after the gzip footer, with no internal BufReader over-read.  This is the
     // critical property that makes the trailing-data check functional.
     //
-    // `Read::take(TOTAL_CAP + 1)` is applied to the GzDecoder OUTPUT so a
-    // decompression bomb trips mid-stream.
+    // The limit is applied to the GzDecoder OUTPUT so a decompression bomb
+    // trips mid-stream.
     let cursor = Cursor::new(package_bytes);
-    let gz_decoder = GzDecoder::new(cursor);
-    let limited_decoder = gz_decoder.take((MAX_TOTAL_DECOMPRESSED as u64) + 1);
+    let limited_decoder = LimitedOutput::new(GzDecoder::new(cursor));
 
     let mut archive = tar::Archive::new(limited_decoder);
 
     let mut seen_names: BTreeSet<String> = BTreeSet::new();
     let mut entry_count: usize = 0;
-    let mut total_bytes_read: usize = 0;
     let mut top_level_dir: Option<String> = None;
+    let mut toolset_md: Option<Vec<u8>> = None;
+    // Each directory that holds an extracted path, with one such path: the
+    // sync takes the path, and one sync covers all entries of the directory.
+    let mut held_paths: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
 
-    let entries = archive.entries().map_err(|_| invalid_tar_header())?;
+    let entries = archive.entries().map_err(invalid_tar_header)?;
 
     for entry_result in entries {
-        let entry = entry_result.map_err(|_| invalid_tar_header())?;
+        let entry = entry_result.map_err(|e| archive_read_error(e, invalid_tar_header))?;
 
         // ── Step 1: Type check FIRST ─────────────────────────────────────────
         let entry_type = entry.header().entry_type();
@@ -112,7 +164,7 @@ fn extract_to_staging(
 
         // Validate raw bytes for NUL and control characters BEFORE UTF-8 decode.
         for &b in path_bytes.as_ref() {
-            if b < 0x20 {
+            if b.is_ascii_control() {
                 return Err(ToolsetInstallError::ArchiveEntryNameInvalid {
                     detail: "entry name contains NUL or control byte".to_owned(),
                 });
@@ -195,11 +247,12 @@ fn extract_to_staging(
         }
 
         // ── Step 5: No-follow writes ──────────────────────────────────────────
+        // `create_dir_all` follows a link, but none can be on the way: the
+        // staging directory is new, and step 1 refuses every link entry.
         let dest_path = staging_dir.join(&normalised);
 
         match entry_type {
             EntryType::Directory => {
-                // Only create the directory; do not follow any existing symlink.
                 std::fs::create_dir_all(&dest_path).map_err(ToolsetInstallError::from_io)?;
             }
             EntryType::Regular => {
@@ -214,7 +267,7 @@ fn extract_to_staging(
                 let bytes_read = entry
                     .take((MAX_ENTRY_BYTES as u64) + 1)
                     .read_to_end(&mut entry_buf)
-                    .map_err(ToolsetInstallError::from_io)?;
+                    .map_err(|e| archive_read_error(e, ToolsetInstallError::from_io))?;
 
                 if bytes_read > MAX_ENTRY_BYTES {
                     return Err(ToolsetInstallError::ArchiveEntryTooLarge {
@@ -222,26 +275,31 @@ fn extract_to_staging(
                     });
                 }
 
-                total_bytes_read += bytes_read;
-                if total_bytes_read > MAX_TOTAL_DECOMPRESSED {
-                    return Err(ToolsetInstallError::ArchiveTooLarge {
-                        cap: MAX_TOTAL_DECOMPRESSED,
-                    });
-                }
-
                 // Create-new: refuse to overwrite existing files.
-                let file = std::fs::OpenOptions::new()
+                let mut file = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .open(&dest_path)
                     .map_err(ToolsetInstallError::from_io)?;
-                let mut writer = std::io::BufWriter::new(file);
-                writer
-                    .write_all(&entry_buf)
+                file.write_all(&entry_buf)
                     .map_err(ToolsetInstallError::from_io)?;
-                writer.flush().map_err(ToolsetInstallError::from_io)?;
+                sync_file(&file, &dest_path).map_err(ToolsetInstallError::from_io)?;
+
+                // The top-level component is the package name (checked above).
+                if matches!(components.as_slice(), [_, name] if name == TOOLSET_MD_FILE_NAME) {
+                    toolset_md = Some(entry_buf);
+                }
             }
             _ => unreachable!("type check at step 1 guarantees only Regular and Directory"),
+        }
+
+        for path in dest_path
+            .ancestors()
+            .take_while(|path| *path != staging_dir)
+        {
+            if let Some(holder) = path.parent() {
+                held_paths.insert(holder.to_owned(), path.to_owned());
+            }
         }
     }
 
@@ -268,28 +326,37 @@ fn extract_to_staging(
     // which are tolerated) must be empty.  Any non-zero byte
     // → `ArchiveTrailingData`.
     //
-    // The decompression-bomb limit is re-applied here to avoid re-expanding
-    // a bomb during the verification pass.
-    check_no_trailing_gzip_data(package_bytes)
+    // The limit applies again: this pass also decodes the data after the
+    // archive's end, which the tar reader never reads.
+    check_no_trailing_gzip_data(package_bytes)?;
+
+    for path in held_paths.values() {
+        sync_parent_dir(path).map_err(ToolsetInstallError::from_io)?;
+    }
+    Ok(toolset_md)
 }
 
-/// Performs the full extract-to-staging-then-rename flow atomically.
+/// Extracts `package_bytes` into a fresh staging directory inside
+/// `toolsets_root` (same FS, so the caller can move the package by rename) and
+/// returns it with the bytes of the package's `TOOLSET.md`.  The package is its
+/// `<package_name>` subdirectory.
 ///
-/// 1. Creates a temp staging dir inside `toolsets_root` (same FS → atomic rename).
-/// 2. Calls [`extract_to_staging`].
-/// 3. Renames staging-package-dir → final-package-dir.
-/// 4. On any failure, removes the staging dir.
+/// The bytes come from `package_bytes`, not from the written file, which
+/// another program can change.
 ///
-/// Returns the path to the final installed package directory.
+/// On any failure the staging directory is removed.
 ///
 /// # Errors
 ///
-/// Returns any [`ToolsetInstallError`] from extraction or filesystem operations.
+/// - [`ToolsetInstallError::ToolsetsRootInvalid`]: `toolsets_root` is a symlink.
+/// - [`ToolsetInstallError::ToolsetFormat`]: the package holds no `TOOLSET.md`
+///   with this exact spelling.
+/// - Any [`ToolsetInstallError`] from extraction or filesystem operations.
 pub(crate) fn extract_to_new_staging(
     package_bytes: &[u8],
     package_name: &str,
     toolsets_root: &Path,
-) -> Result<TempDir, ToolsetInstallError> {
+) -> Result<(TempDir, Vec<u8>), ToolsetInstallError> {
     // Verify toolsets_root leaf is not a symlink (no-follow discipline).
     // Ancestors may be symlinks (legitimate operator setup like ~/Library/...);
     // only the leaf is checked.
@@ -298,43 +365,48 @@ pub(crate) fn extract_to_new_staging(
     // Create staging dir INSIDE toolsets_root for same-FS atomic rename.
     let staging = TempDir::new_in(toolsets_root).map_err(ToolsetInstallError::from_io)?;
 
-    let result = extract_to_staging(package_bytes, package_name, staging.path());
-
-    match result {
-        Ok(()) => Ok(staging),
-        Err(e) => {
-            // Remove staging on any failure (no partial install).
-            // Best-effort; ignore cleanup error.
-            let _ = staging.close();
-            Err(e)
-        }
-    }
+    // Dropping `staging` on a failure removes it (no partial install).
+    let toolset_md =
+        extract_to_staging(package_bytes, package_name, staging.path())?.ok_or_else(|| {
+            ToolsetFormatError::Io {
+                detail: format!(
+                    "the package must contain the file '{package_name}/{TOOLSET_MD_FILE_NAME}', \
+                     spelled exactly like this"
+                ),
+            }
+        })?;
+    Ok((staging, toolset_md))
 }
 
 /// Checks that `path` is not a symlink (no-follow, leaf-only).
 ///
-/// Uses `symlink_metadata` which does not follow symlinks.
+/// `symlink_metadata` follows a link when the path ends with `/` or `/.`, as in
+/// a directory name that a shell completed.  The check therefore drops trailing
+/// separators and `.` components.
 ///
 /// Returns `ToolsetsRootInvalid` (not `PinRecordMalformed`) because this
 /// check fires at install time on the toolsets root directory, not on a
-/// stored pin record.  `PinRecordMalformed` is reserved for uninstall pin
-/// issues.
+/// stored pin record.  A missing `path` passes; one that cannot be examined
+/// is an `Io` error, because it could be a symlink.
 fn check_not_symlink_leaf(path: &Path) -> Result<(), ToolsetInstallError> {
-    match std::fs::symlink_metadata(path) {
+    let leaf: PathBuf = path.components().collect();
+    match std::fs::symlink_metadata(leaf) {
         Ok(meta) if meta.file_type().is_symlink() => {
             Err(ToolsetInstallError::ToolsetsRootInvalid {
                 detail: "the toolsets root must be a real directory; correct --toolsets-dir"
                     .to_owned(),
             })
         }
-        Ok(_) | Err(_) => Ok(()), // Non-existent or other error: fine, will be created/handled later.
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ToolsetInstallError::from_io(e)),
     }
 }
 
 /// The refusal of a header the tar reader cannot parse.
 ///
 /// The reader's own error quotes the header bytes, so it stays out.
-fn invalid_tar_header() -> ToolsetInstallError {
+fn invalid_tar_header(_: io::Error) -> ToolsetInstallError {
     ToolsetInstallError::Io {
         detail: "archive entry header must be a valid tar header".to_owned(),
     }
@@ -414,8 +486,8 @@ fn lexical_normalise_and_check(path_str: &str) -> Result<Vec<String>, ToolsetIns
 ///
 /// ## Decompression-bomb guard
 ///
-/// The decode pass is capped at `MAX_TOTAL_DECOMPRESSED + 1` so a bomb
-/// embedded in the trailing-data path cannot exhaust memory.
+/// The decode pass is capped at `MAX_TOTAL_DECOMPRESSED`, so data after the
+/// archive that exceeds it is `ArchiveTooLarge` rather than trailing data.
 fn check_no_trailing_gzip_data(data: &[u8]) -> Result<(), ToolsetInstallError> {
     // Create a fresh Cursor so this check is independent of the main decode
     // pass and does not re-use any shared reader state.
@@ -428,9 +500,8 @@ fn check_no_trailing_gzip_data(data: &[u8]) -> Result<(), ToolsetInstallError> {
 
     // Consume decompressed output up to the bomb limit (discard; we only
     // care about the cursor position afterwards).
-    let mut dev_null = io::sink();
-    let mut limited = (&mut decoder).take((MAX_TOTAL_DECOMPRESSED as u64) + 1);
-    io::copy(&mut limited, &mut dev_null).map_err(ToolsetInstallError::from_io)?;
+    io::copy(&mut LimitedOutput::new(&mut decoder), &mut io::sink())
+        .map_err(|e| archive_read_error(e, ToolsetInstallError::from_io))?;
 
     // Retrieve the cursor positioned exactly after the first member's footer.
     let cursor_after = decoder.into_inner();
@@ -479,11 +550,19 @@ mod tests {
         let symlink_path = dir.path().join("link");
         std::os::unix::fs::symlink(&real_target, &symlink_path).unwrap();
 
-        let err = check_not_symlink_leaf(&symlink_path).unwrap_err();
-        assert!(
-            matches!(err, ToolsetInstallError::ToolsetsRootInvalid { .. }),
-            "expected ToolsetsRootInvalid for symlink leaf, got: {err:?}"
-        );
+        // The path as it is, with a trailing `/`, and with a trailing `/.`.
+        for path in [
+            symlink_path.clone(),
+            symlink_path.join(""),
+            symlink_path.join("."),
+        ] {
+            let result = check_not_symlink_leaf(&path);
+            assert!(
+                matches!(result, Err(ToolsetInstallError::ToolsetsRootInvalid { .. })),
+                "expected ToolsetsRootInvalid for '{}', got: {result:?}",
+                path.display()
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -493,6 +572,35 @@ mod tests {
         let nonexistent = dir.path().join("does-not-exist");
         // Non-existent path → the Err branch → Ok (will be created later).
         check_not_symlink_leaf(&nonexistent).unwrap();
+    }
+
+    /// A path that cannot be examined could be a link.
+    #[cfg(unix)]
+    #[test]
+    #[allow(
+        clippy::print_stderr,
+        reason = "the skip notice tells the runner why the permission test asserted nothing"
+    )]
+    fn check_not_symlink_leaf_refuses_a_path_it_cannot_examine() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::TempDir::new().unwrap();
+        let locked = dir.path().join("locked");
+        let root = locked.join("toolsets");
+        std::fs::create_dir_all(&root).unwrap();
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A process with CAP_DAC_OVERRIDE searches the directory despite its mode.
+        let searchable = std::fs::metadata(&root).is_ok();
+        let result = check_not_symlink_leaf(&root);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if searchable {
+            eprintln!("skipped: the test runs with permission to search a mode 000 directory");
+            return;
+        }
+        assert!(
+            matches!(result, Err(ToolsetInstallError::Io { .. })),
+            "{result:?}"
+        );
     }
 
     // ── archive: entry type checks ────────────────────────────────────────────
@@ -533,7 +641,10 @@ mod tests {
         gz.finish().unwrap()
     }
 
-    fn extract_to_temp(bytes: &[u8], package_name: &str) -> Result<(), ToolsetInstallError> {
+    fn extract_to_temp(
+        bytes: &[u8],
+        package_name: &str,
+    ) -> Result<Option<Vec<u8>>, ToolsetInstallError> {
         let staging = tempfile::TempDir::new().unwrap();
         extract_to_staging(bytes, package_name, staging.path())
     }
@@ -618,14 +729,15 @@ mod tests {
 
     #[test]
     fn entry_name_with_control_byte_rejected() {
-        // Control byte (0x01) in entry name → ArchiveEntryNameInvalid.
-        let name_with_ctrl = b"my-toolset/fi\x01le.txt";
-        let gz = build_tar_gz_with_raw_entry_name("my-toolset", name_with_ctrl);
-        let err = extract_to_temp(&gz, "my-toolset").unwrap_err();
-        assert!(
-            matches!(err, ToolsetInstallError::ArchiveEntryNameInvalid { .. }),
-            "expected ArchiveEntryNameInvalid for control byte, got: {err:?}"
-        );
+        // Control bytes (0x01, DEL) in entry name → ArchiveEntryNameInvalid.
+        for name_with_ctrl in [b"my-toolset/fi\x01le.txt", b"my-toolset/fi\x7Fle.txt"] {
+            let gz = build_tar_gz_with_raw_entry_name("my-toolset", name_with_ctrl);
+            let err = extract_to_temp(&gz, "my-toolset").unwrap_err();
+            assert!(
+                matches!(err, ToolsetInstallError::ArchiveEntryNameInvalid { .. }),
+                "expected ArchiveEntryNameInvalid for control byte, got: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -753,6 +865,55 @@ mod tests {
         }
     }
 
+    // ── archive: TOOLSET.md ───────────────────────────────────────────────────
+
+    /// A file system that ignores case would open the file as `TOOLSET.md`.
+    #[test]
+    fn a_manifest_in_another_spelling_is_refused() {
+        let bytes = build_tar_gz_with_entry_type(
+            "my-toolset",
+            "my-toolset/toolset.md",
+            tar::EntryType::Regular,
+        );
+        let root = tempfile::TempDir::new().unwrap();
+        let err = extract_to_new_staging(&bytes, "my-toolset", root.path()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ToolsetInstallError::ToolsetFormat(ToolsetFormatError::Io { .. })
+            ),
+            "{err:?}"
+        );
+    }
+
+    // ── archive: sync to disk ─────────────────────────────────────────────────
+
+    /// The archive names no entry for the two directories above the file.
+    #[cfg(unix)]
+    #[test]
+    fn an_extracted_file_and_the_directories_above_it_are_synced() {
+        use stellar_agent_core::audit_log::outbox::test_seam::{
+            SyncStep, record_syncs, take_syncs,
+        };
+        let bytes = build_tar_gz_with_entry_type(
+            "my-toolset",
+            "my-toolset/references/notes/a.md",
+            tar::EntryType::Regular,
+        );
+        let staging = tempfile::TempDir::new().unwrap();
+        let references = staging.path().join("my-toolset").join("references");
+        let notes = references.join("notes");
+        let file = notes.join("a.md");
+        for path in [&references, &notes, &file] {
+            record_syncs(path);
+        }
+
+        extract_to_staging(&bytes, "my-toolset", staging.path()).unwrap();
+        assert_eq!(take_syncs(&file), [SyncStep::File, SyncStep::Directory]);
+        assert_eq!(take_syncs(&notes), [SyncStep::Directory]);
+        assert_eq!(take_syncs(&references), [SyncStep::Directory]);
+    }
+
     // ── archive: per-entry size cap ───────────────────────────────────────────
 
     #[test]
@@ -793,6 +954,48 @@ mod tests {
             matches!(err, ToolsetInstallError::ArchiveEntryTooLarge { .. }),
             "expected ArchiveEntryTooLarge, got: {err:?}"
         );
+    }
+
+    // ── archive: total size cap ───────────────────────────────────────────────
+
+    /// The limit can lie inside an entry, at an entry's header, or past the
+    /// archive's end; each is the same refusal.
+    #[test]
+    fn an_archive_past_the_total_limit_is_too_large() {
+        /// The size of a tar header block.
+        const BLOCK: usize = 512;
+        // Before the third file stand three headers: the directory's and two files'.
+        let fills_the_limit = MAX_TOTAL_DECOMPRESSED - MAX_ENTRY_BYTES - 3 * BLOCK;
+        for (case, sizes, after_the_archive) in [
+            ("in an entry", vec![MAX_ENTRY_BYTES, MAX_ENTRY_BYTES], 0),
+            ("at a header", vec![MAX_ENTRY_BYTES, fills_the_limit, 0], 0),
+            ("after the archive", vec![], MAX_TOTAL_DECOMPRESSED),
+        ] {
+            let gz = GzWriteEncoder::new(Vec::new(), Compression::fast());
+            let mut ar = tar::Builder::new(gz);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o755);
+            header.set_size(0);
+            ar.append_data(&mut header, "my-toolset/", io::empty())
+                .unwrap();
+            for (index, size) in sizes.into_iter().enumerate() {
+                let mut header = tar::Header::new_gnu();
+                header.set_mode(0o644);
+                header.set_size(size as u64);
+                let content = io::repeat(0).take(size as u64);
+                ar.append_data(&mut header, format!("my-toolset/{index}"), content)
+                    .unwrap();
+            }
+            let mut gz = ar.into_inner().unwrap();
+            io::copy(&mut io::repeat(0).take(after_the_archive as u64), &mut gz).unwrap();
+
+            let err = extract_to_temp(&gz.finish().unwrap(), "my-toolset").unwrap_err();
+            assert!(
+                matches!(err, ToolsetInstallError::ArchiveTooLarge { .. }),
+                "limit {case}: expected ArchiveTooLarge, got: {err:?}"
+            );
+        }
     }
 
     // ── lexical_normalise_and_check ───────────────────────────────────────────

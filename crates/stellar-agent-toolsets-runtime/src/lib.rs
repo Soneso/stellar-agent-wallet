@@ -90,6 +90,7 @@ use stellar_agent_core::approval::{
 };
 use stellar_agent_core::profile::ProtectionRequirements;
 use stellar_agent_core::profile::schema::{StateDirError, default_toolsets_dir};
+use stellar_agent_toolsets::parse::read_toolset_md;
 use stellar_agent_toolsets::{Capability, CapabilitySet, sanitise_display};
 pub use stellar_agent_toolsets_install::PinKey;
 use stellar_agent_toolsets_install::{
@@ -171,19 +172,19 @@ pub struct ToolsetListEntry {
 ///
 /// # Errors
 ///
-/// - [`ToolsetRuntimeError::Io`] if `toolsets_root` itself cannot be read.
+/// - [`ToolsetRuntimeError::Io`] if `toolsets_root` itself cannot be read; a
+///   missing one is an empty list.
 pub fn list_pinned_toolsets(
     toolsets_root: &Path,
     pin_key: Option<&PinKey>,
 ) -> Result<Vec<ToolsetListEntry>, ToolsetRuntimeError> {
-    // If the toolsets_root does not exist yet, return an empty list rather than
-    // an error: it's valid to have no toolsets installed.
-    if !toolsets_root.exists() {
-        return Ok(Vec::new());
-    }
-
-    let read_dir = std::fs::read_dir(toolsets_root)
-        .map_err(|e| ToolsetRuntimeError::Io(e.kind().to_string()))?;
+    let read_dir = match std::fs::read_dir(toolsets_root) {
+        Ok(read_dir) => read_dir,
+        // If the toolsets_root does not exist yet, return an empty list rather
+        // than an error: it's valid to have no toolsets installed.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(ToolsetRuntimeError::Io(e.kind().to_string())),
+    };
 
     let mut entries: Vec<ToolsetListEntry> = Vec::new();
 
@@ -366,7 +367,8 @@ pub fn resolve_toolset_and_check(
 ///
 /// Both digests are non-secret hex strings; plain string comparison is
 /// correct. A file that cannot be read refuses (fail-closed): the toolset is
-/// installed but its manifest is gone or unreadable.
+/// installed but its manifest is gone, unreadable, no regular file, or larger
+/// than an install accepts.
 ///
 /// # Errors
 ///
@@ -377,8 +379,7 @@ fn verify_manifest_digest(
     toolsets_root: &Path,
     pin: &ToolsetPinRecord,
 ) -> Result<(), ToolsetRuntimeError> {
-    let toolset_md_path = toolsets_root.join(toolset_name).join("TOOLSET.md");
-    let toolset_md_bytes = std::fs::read(&toolset_md_path).map_err(|_| {
+    let toolset_md_bytes = read_toolset_md(&toolsets_root.join(toolset_name)).map_err(|_| {
         ToolsetRuntimeError::ContentDigestMismatch {
             name: sanitise_display(toolset_name, MAX_NAME_DISPLAY_LEN),
         }
@@ -1890,6 +1891,72 @@ mod tests {
         );
     }
 
+    // ── TOOLSET.md that no install accepts → ContentDigestMismatch ──────────────
+
+    /// The record holds the digest of the oversized file, so only the size
+    /// refuses it.
+    #[test]
+    fn an_oversized_manifest_refuses_dispatch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut pin = write_toolset_fixture(
+            dir.path(),
+            "my-toolset",
+            "read-balance",
+            vec![],
+            "2026-06-12T00:00:00Z",
+        );
+        let content = minimal_toolset_md("my-toolset")
+            + &"x".repeat(stellar_agent_toolsets::parse::MAX_FILE_BYTES as usize);
+        write_toolset_md(dir.path(), "my-toolset", &content);
+        pin.toolset_md_shasum = stellar_agent_toolsets_install::sha256_hex_of(content.as_bytes());
+        write_pin(dir.path(), &pin);
+
+        let result = resolve_toolset_and_check(
+            "my-toolset",
+            "stellar_balances",
+            dir.path(),
+            Some(test_pin_key()),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(ToolsetRuntimeError::ContentDigestMismatch { .. })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_as_manifest_refuses_dispatch_without_waiting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        write_toolset_fixture(
+            &root,
+            "my-toolset",
+            "read-balance",
+            vec![],
+            "2026-06-12T00:00:00Z",
+        );
+        let manifest = root.join("my-toolset").join("TOOLSET.md");
+        std::fs::remove_file(&manifest).unwrap();
+        let result = stellar_agent_test_support::fifo::read_planted_fifo(&manifest, move || {
+            resolve_toolset_and_check(
+                "my-toolset",
+                "stellar_balances",
+                &root,
+                Some(test_pin_key()),
+            )
+        });
+        assert!(
+            matches!(
+                result,
+                Err(ToolsetRuntimeError::ContentDigestMismatch { .. })
+            ),
+            "{result:?}"
+        );
+    }
+
     // ── Authenticated pin: ungated resolver ───────────────────────────────────
 
     #[test]
@@ -2077,6 +2144,37 @@ mod tests {
         );
         assert!(!logs.contains("credmarker7"), "{logs}");
         assert!(!logs.contains("package="), "{logs}");
+    }
+
+    /// Only a missing toolsets directory is an empty one.
+    #[cfg(unix)]
+    #[test]
+    #[allow(
+        clippy::print_stderr,
+        reason = "the skip notice tells the runner why the permission test asserted nothing"
+    )]
+    fn list_refuses_a_toolsets_directory_it_cannot_examine() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(list_pinned_toolsets(&missing, None).unwrap().is_empty());
+
+        let locked = dir.path().join("locked");
+        let root = locked.join("toolsets");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A process with CAP_DAC_OVERRIDE searches the directory despite its mode.
+        let searchable = std::fs::metadata(&root).is_ok();
+        let result = list_pinned_toolsets(&root, None);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if searchable {
+            eprintln!("skipped: the test runs with permission to search a mode 000 directory");
+            return;
+        }
+        assert!(
+            matches!(result, Err(ToolsetRuntimeError::Io(_))),
+            "{result:?}"
+        );
     }
 
     #[test]

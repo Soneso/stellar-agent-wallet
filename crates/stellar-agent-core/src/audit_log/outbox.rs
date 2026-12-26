@@ -2258,15 +2258,19 @@ fn write_line(file: &mut File, path: &Path, line: &[u8]) -> Result<(), WriterErr
     }
     file.write_all(line)?;
     file.flush()?;
-    sync_outbox_file(file, path)?;
+    sync_file(file, path)?;
     Ok(())
 }
 
-/// Syncs the data of `file`, the outbox or its replacement at `path`.
+/// Syncs the data of `file`, which is at `path` or is about to be renamed to it.
 ///
 /// After the fault seam, the body is the system call and its test record,
 /// so a record of the step is also a record of the call.
-fn sync_outbox_file(file: &File, path: &Path) -> io::Result<()> {
+///
+/// # Errors
+///
+/// Returns an error if syncing the file fails.
+pub fn sync_file(file: &File, path: &Path) -> io::Result<()> {
     #[cfg(any(test, feature = "test-helpers"))]
     test_seam::check_sync(path, test_seam::SyncStep::File)?;
     file.sync_data()?;
@@ -3562,7 +3566,7 @@ fn write_initial_slots(log_path: &Path, slot: &[u8]) -> Result<(), WriterError> 
         }
         let mut file = options.open(&path)?;
         file.write_all(slot)?;
-        sync_outbox_file(&file, &path)?;
+        sync_file(&file, &path)?;
         sync_parent_dir(&path)?;
     }
     Ok(())
@@ -3690,7 +3694,7 @@ fn select_owner_evidence(
 /// Syncs a complete candidate before its owner store.
 fn sync_evidence_slot(path: &Path) -> Result<(), WriterError> {
     let file = OpenOptions::new().read(true).write(true).open(path)?;
-    sync_outbox_file(&file, path)?;
+    sync_file(&file, path)?;
     sync_parent_dir(path)?;
     Ok(())
 }
@@ -3706,7 +3710,7 @@ fn write_evidence_slot(path: &Path, bytes: &[u8]) -> Result<(), WriterError> {
         return Err(io::Error::other("test fault: partial evidence write").into());
     }
     file.write_all(bytes)?;
-    sync_outbox_file(&file, path)?;
+    sync_file(&file, path)?;
     sync_parent_dir(path)?;
     #[cfg(test)]
     test_seam::run_replacement_synced(path);
@@ -7781,7 +7785,7 @@ mod tests {
         test_seam::record_syncs(&path);
         let (reader, _writer) = io::pipe().unwrap();
         let pipe = File::from(OwnedFd::from(reader));
-        assert!(sync_outbox_file(&pipe, &path).is_err());
+        assert!(sync_file(&pipe, &path).is_err());
         assert!(sync_directory(&pipe, &path).is_err());
         assert!(test_seam::take_syncs(&path).is_empty());
     }

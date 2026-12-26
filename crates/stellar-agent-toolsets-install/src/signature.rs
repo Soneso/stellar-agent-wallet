@@ -40,13 +40,15 @@
 //! of truth for the layout specified above.
 
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::path::Path;
 
 use ed25519_dalek::{Signature, VerifyingKey};
+use stellar_agent_core::regular_file::{FinalLink, RegularFileError, read_regular_file};
 use stellar_strkey::ed25519::PublicKey as StrPublicKey;
 
-use crate::{MAX_TRUST_SET_BYTES, MAX_TRUST_SET_ENTRIES, ToolsetInstallError};
+use crate::{
+    MAX_TRUST_SET_BYTES, MAX_TRUST_SET_ENTRIES, PUBLISHER_TRUST_SET_FILE_NAME, ToolsetInstallError,
+};
 
 /// Domain tag for the toolset-package signature preimage (exact 28-byte constant).
 ///
@@ -137,9 +139,10 @@ pub fn verify_signature(
 
 /// Shared file-read prelude for all trust-set loaders.
 ///
-/// Opens `path`, reads at most `MAX_TRUST_SET_BYTES + 1` bytes through a capped
-/// reader, rejects if the content exceeds the cap, and parses the content
-/// with the file kind as its label.  Used by both [`load_trust_set`] and
+/// Reads the regular file at `path`, which the operator may give as a link,
+/// up to `MAX_TRUST_SET_BYTES`, and parses the content.  `role` names whose
+/// keys the file holds and `file` its default name; both appear only in
+/// errors and never select a file.  Used by both [`load_trust_set`] and
 /// `attestation::load_auditor_trust_set` so the size-cap and absent-file logic
 /// lives in one place.
 ///
@@ -148,31 +151,24 @@ pub fn verify_signature(
 /// Same contract as [`load_trust_set`].
 pub(crate) fn load_trust_set_file(
     path: &Path,
-    label: &str,
+    role: &'static str,
+    file: &'static str,
 ) -> Result<BTreeSet<[u8; 32]>, ToolsetInstallError> {
-    // Absent file → TrustSetEmpty (fail-closed).
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ToolsetInstallError::TrustSetEmpty);
-        }
-        Err(e) => return Err(ToolsetInstallError::from_io(e)),
+    let malformed = |rule: &str| ToolsetInstallError::TrustSetMalformed {
+        detail: format!("{role} trust-set file {rule}"),
     };
+    let bytes = match read_regular_file(path, FinalLink::Follow, MAX_TRUST_SET_BYTES as u64) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(malformed("exceeds size cap")),
+        // Absent file → TrustSetEmpty (fail-closed).
+        Err(RegularFileError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ToolsetInstallError::TrustSetEmpty { role, file });
+        }
+        Err(e) => return Err(ToolsetInstallError::from_io(e.into())),
+    };
+    let content = std::str::from_utf8(&bytes).map_err(|_| malformed("must be UTF-8 text"))?;
 
-    // Cap reading to prevent DoS on a huge trust-set file.
-    let mut limited = file.take((MAX_TRUST_SET_BYTES as u64) + 1);
-    let mut content = String::new();
-    limited
-        .read_to_string(&mut content)
-        .map_err(ToolsetInstallError::from_io)?;
-
-    if content.len() > MAX_TRUST_SET_BYTES {
-        return Err(ToolsetInstallError::TrustSetMalformed {
-            detail: format!("{label} trust-set file exceeds size cap"),
-        });
-    }
-
-    parse_trust_set_content_with_label(&content, label)
+    parse_trust_set_content(content, role, file)
 }
 
 /// Loads and parses the publisher trust-set file at `path`.
@@ -192,17 +188,19 @@ pub(crate) fn load_trust_set_file(
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::Io`]: trust-set file cannot be opened or read.
+/// - [`ToolsetInstallError::Io`]: trust-set file is no regular file, or cannot be
+///   opened or read.
 /// - [`ToolsetInstallError::TrustSetEmpty`]: file absent or has no entries.
 /// - [`ToolsetInstallError::TrustSetMalformed`]: any entry is malformed or
 ///   duplicate.
 pub fn load_trust_set(path: &Path) -> Result<BTreeSet<[u8; 32]>, ToolsetInstallError> {
-    load_trust_set_file(path, "publisher")
+    load_trust_set_file(path, "publisher", PUBLISHER_TRUST_SET_FILE_NAME)
 }
 
-fn parse_trust_set_content_with_label(
+fn parse_trust_set_content(
     content: &str,
-    label: &str,
+    role: &'static str,
+    file: &'static str,
 ) -> Result<BTreeSet<[u8; 32]>, ToolsetInstallError> {
     let mut keys: BTreeSet<[u8; 32]> = BTreeSet::new();
 
@@ -225,7 +223,7 @@ fn parse_trust_set_content_with_label(
         // Reject non-G-strkey inputs immediately (no panic on decode).
         let pubkey = StrPublicKey::from_string(line).map_err(|_| {
             ToolsetInstallError::TrustSetMalformed {
-                detail: format!("{label} trust set line {n}: not a G-strkey"),
+                detail: format!("{role} trust set line {n}: not a G-strkey"),
             }
         })?;
 
@@ -235,7 +233,7 @@ fn parse_trust_set_content_with_label(
         // 32 bytes are caught because we compare raw bytes, not the strkey string).
         if keys.contains(&raw_bytes) {
             return Err(ToolsetInstallError::TrustSetMalformed {
-                detail: format!("{label} trust set line {n}: duplicate key"),
+                detail: format!("{role} trust set line {n}: duplicate key"),
             });
         }
 
@@ -243,7 +241,7 @@ fn parse_trust_set_content_with_label(
     }
 
     if keys.is_empty() {
-        return Err(ToolsetInstallError::TrustSetEmpty);
+        return Err(ToolsetInstallError::TrustSetEmpty { role, file });
     }
 
     Ok(keys)
@@ -378,21 +376,44 @@ mod tests {
         StrPublicKey(*pk).to_string().as_str().to_owned()
     }
 
+    fn parse_publisher_set(content: &str) -> Result<BTreeSet<[u8; 32]>, ToolsetInstallError> {
+        parse_trust_set_content(content, "publisher", PUBLISHER_TRUST_SET_FILE_NAME)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_as_trust_set_is_refused_without_waiting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for (file, load) in [
+            ("publishers", load_trust_set as fn(&Path) -> _),
+            ("auditors", crate::attestation::load_auditor_trust_set),
+        ] {
+            let path = dir.path().join(file);
+            let given = path.clone();
+            let result: Result<BTreeSet<[u8; 32]>, _> =
+                stellar_agent_test_support::fifo::read_planted_fifo(&path, move || load(&given));
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "i/o error: the path must name a regular file"
+            );
+        }
+    }
+
     #[test]
     fn single_valid_key_parsed() {
         let (_sk, pk) = make_keypair();
         let strkey = make_g_strkey(&pk);
         let content = format!("{strkey}\n");
-        let set = parse_trust_set_content_with_label(&content, "publisher").unwrap();
+        let set = parse_publisher_set(&content).unwrap();
         assert_eq!(set.len(), 1);
         assert!(set.contains(&pk));
     }
 
     #[test]
     fn empty_content_returns_trust_set_empty() {
-        let err = parse_trust_set_content_with_label("", "publisher").unwrap_err();
+        let err = parse_publisher_set("").unwrap_err();
         assert!(
-            matches!(err, ToolsetInstallError::TrustSetEmpty),
+            matches!(err, ToolsetInstallError::TrustSetEmpty { .. }),
             "expected TrustSetEmpty, got: {err:?}"
         );
     }
@@ -402,13 +423,13 @@ mod tests {
         let (_sk, pk) = make_keypair();
         let strkey = make_g_strkey(&pk);
         let content = format!("# This is a comment\n\n{strkey}\n\n");
-        let set = parse_trust_set_content_with_label(&content, "publisher").unwrap();
+        let set = parse_publisher_set(&content).unwrap();
         assert_eq!(set.len(), 1);
     }
 
     #[test]
     fn malformed_entry_rejects_whole_file() {
-        let err = parse_trust_set_content_with_label("not-a-g-strkey", "publisher").unwrap_err();
+        let err = parse_publisher_set("not-a-g-strkey").unwrap_err();
         assert!(
             matches!(err, ToolsetInstallError::TrustSetMalformed { .. }),
             "expected TrustSetMalformed, got: {err:?}"
@@ -425,9 +446,9 @@ mod tests {
             })
             .collect();
         let at_cap = keys[..MAX_TRUST_SET_ENTRIES].join("\n");
-        let set = parse_trust_set_content_with_label(&at_cap, "publisher").unwrap();
+        let set = parse_publisher_set(&at_cap).unwrap();
         assert_eq!(set.len(), MAX_TRUST_SET_ENTRIES);
-        let err = parse_trust_set_content_with_label(&keys.join("\n"), "publisher").unwrap_err();
+        let err = parse_publisher_set(&keys.join("\n")).unwrap_err();
         assert_eq!(
             err.to_string(),
             "trust set malformed: trust-set exceeds 1024-entry cap"
@@ -439,7 +460,7 @@ mod tests {
         let (_sk, pk) = make_keypair();
         let strkey = make_g_strkey(&pk);
         let content = format!("{strkey}\n{strkey}\n");
-        let err = parse_trust_set_content_with_label(&content, "publisher").unwrap_err();
+        let err = parse_publisher_set(&content).unwrap_err();
         assert!(
             matches!(err, ToolsetInstallError::TrustSetMalformed { .. }),
             "expected TrustSetMalformed for duplicate, got: {err:?}"
@@ -486,8 +507,7 @@ mod tests {
     #[test]
     fn a_duplicate_trust_line_is_reported_by_number() {
         let key = stellar_strkey::ed25519::PublicKey([7; 32]).to_string();
-        let err = parse_trust_set_content_with_label(&format!("{key}\n{key}\n"), "publisher")
-            .unwrap_err();
+        let err = parse_publisher_set(&format!("{key}\n{key}\n")).unwrap_err();
         assert!(
             err.to_string()
                 .contains("publisher trust set line 2: duplicate key")

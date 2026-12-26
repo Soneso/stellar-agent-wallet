@@ -10,6 +10,7 @@
 
 use std::path::Path;
 
+use stellar_agent_toolsets::parse::parse_toolset_md;
 use stellar_agent_toolsets::{Capability, ToolsetFormatError, parse_toolset};
 
 fn fixture(rel: &str) -> std::path::PathBuf {
@@ -355,10 +356,31 @@ fn ac8_file_too_large_refused() {
     let big_content = vec![b'x'; 256 * 1024 + 1];
     f.write_all(&big_content).unwrap();
 
-    let err = parse_toolset(&toolset_dir).unwrap_err();
+    for (source, result) in [
+        ("directory", parse_toolset(&toolset_dir)),
+        ("bytes", parse_toolset_md(&big_content, "big-toolset")),
+    ] {
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, ToolsetFormatError::ToolsetFileTooLarge { .. }),
+            "{source}: expected ToolsetFileTooLarge, got {err:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_as_toolset_md_is_refused_without_waiting() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let path = dir.join("TOOLSET.md");
+    let err =
+        stellar_agent_test_support::fifo::read_planted_fifo(&path, move || parse_toolset(&dir))
+            .unwrap_err();
     assert!(
-        matches!(err, ToolsetFormatError::ToolsetFileTooLarge { .. }),
-        "expected ToolsetFileTooLarge, got {err:?}"
+        matches!(&err, ToolsetFormatError::Io { detail }
+            if detail == "the path must name a regular file"),
+        "{err:?}"
     );
 }
 
@@ -569,6 +591,44 @@ fn text_fields_refuse_lists_and_mappings() {
                 "{key}: {value} returned {result:?}"
             );
         }
+    }
+}
+
+/// A `metadata` value of another kind would lose the capabilities it declares.
+#[test]
+fn metadata_that_is_no_mapping_is_refused() {
+    for value in [
+        "read-balance",
+        "\"\"",
+        "''",
+        "!!str",
+        "[read-balance]",
+        "\n  - read-balance",
+        "|\n  stellar-agent-capabilities: read-balance",
+    ] {
+        let (_tmp, dir) = toolset_with("test-toolset", &format!("{HEAD}metadata: {value}\n"));
+        let result = parse_toolset(&dir);
+        assert!(
+            matches!(
+                &result,
+                Err(ToolsetFormatError::MalformedFrontmatter { detail })
+                    if detail == "metadata must be a mapping"
+            ),
+            "metadata: {value} returned {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_null_metadata_value_counts_as_absent() {
+    for value in ["", " ~", " null"] {
+        let (_tmp, dir) = toolset_with(
+            "test-toolset",
+            &format!("{HEAD}metadata:{value}\nlicense: MIT\n"),
+        );
+        let toolset = parse_toolset(&dir).unwrap();
+        assert!(toolset.metadata.is_empty(), "{value:?}");
+        assert_eq!(toolset.license.as_deref(), Some("MIT"), "{value:?}");
     }
 }
 

@@ -1,0 +1,17 @@
+- `toolsets install --force` keeps the installed version until the new one has passed every check. A missing attestation, a damaged archive, or a failed move no longer costs the installed toolset.
+- `toolsets install` no longer deletes a directory of the toolset's name that has no install record. It refuses with the path, and `--force` replaces the directory. A file or a link of that name is never replaced.
+- `toolsets install --force --allow-downgrade` also replaces a malformed install record. The error texts of malformed and unverifiable records name this way and the uninstallation.
+- `toolsets install --force` accepts a version that differs from the installed one only in build metadata, such as `1.0.0+a` over `1.0.0+b`.
+- The extracted files, the install record, and the toolsets directory are synced to disk before `toolsets install` reports success.
+- `toolsets install` takes the capabilities, the tools, and the digest of a toolset from the verified package bytes. A program that changes the unpacked `TOOLSET.md` during the install can no longer add capabilities to the install record. A manifest in another spelling, such as `toolset.md`, is refused on every file system.
+- `toolsets uninstall` moves the toolset out of place in one step before it removes the files. An interrupted removal no longer leaves a directory that is neither installed nor removable.
+- `toolsets install` also refuses a linked toolsets directory when `--toolsets-dir` ends with `/` or `/.`.
+- The self-attestation warning appears only when the auditor key signed the package itself, not for every trusted publisher.
+- Install errors name their real cause: an empty auditor trust set names the auditors and their file, a busy toolsets directory names a running invocation as a possible holder, and a package that unpacks to more than 64 MiB is reported as too large.
+- A `TOOLSET.md` whose `metadata` is a text or a list is refused. Such a toolset was installed without its capabilities.
+- `toolsets list` and the MCP tool `stellar_toolset_list` report a toolsets directory that cannot be examined instead of an empty list.
+- A named pipe in place of a package, an attestation file, a trust set, a `TOOLSET.md`, or an install record is refused at once instead of making the wallet wait. An oversized `TOOLSET.md` or install record is refused.
+- Texts from a toolset are shown without C1 control characters, bidirectional overrides, and leftovers of terminal title sequences. An archive entry name with a DEL character is refused.
+- Library callers: `ToolsetInstallError::TrustSetEmpty` has the fields `role` and `file`, and `ToolsetInstallError::ToolsetPathOccupied { path }` is new.
+- Library callers: `stellar_agent_core::regular_file` opens and reads a regular file without waiting, `stellar_agent_core::audit_log::outbox::sync_file` syncs a written file, and `stellar_agent_toolsets::parse` exports `read_toolset_md`, `parse_toolset_md`, `TOOLSET_MD_FILE_NAME`, and `MAX_FILE_BYTES`.
+- Library callers: `stellar_agent_toolsets_install` exports `PUBLISHER_TRUST_SET_FILE_NAME` and `AUDITOR_TRUST_SET_FILE_NAME`.

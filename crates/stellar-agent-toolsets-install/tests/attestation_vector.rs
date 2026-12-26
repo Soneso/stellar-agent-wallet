@@ -465,8 +465,13 @@ fn absent_auditor_trust_set_returns_trust_set_empty() {
     // File does not exist → TrustSetEmpty.
     let err = load_auditor_trust_set(&nonexistent).unwrap_err();
     assert!(
-        matches!(err, ToolsetInstallError::TrustSetEmpty),
+        matches!(err, ToolsetInstallError::TrustSetEmpty { .. }),
         "absent auditor trust set must return TrustSetEmpty; got: {err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "trust set empty: no auditor keys configured; add at least one G-strkey to the auditor \
+         trust set (auditor-trust.txt unless another file is given)"
     );
 }
 
@@ -479,7 +484,7 @@ fn empty_auditor_trust_set_returns_trust_set_empty() {
     std::fs::write(&trust_path, b"# no keys\n").unwrap();
     let err = load_auditor_trust_set(&trust_path).unwrap_err();
     assert!(
-        matches!(err, ToolsetInstallError::TrustSetEmpty),
+        matches!(err, ToolsetInstallError::TrustSetEmpty { .. }),
         "empty auditor trust set must return TrustSetEmpty; got: {err:?}"
     );
 }
@@ -1067,8 +1072,8 @@ fn membership_and_verify_use_same_key_bytes() {
 fn identity_confusion_attested_for_wrong_name_refused() {
     // A tarball whose TOOLSET.md declares name="other-toolset" (key-touching)
     // is presented as "sign-toolset" with an attestation for "sign-toolset".
-    // The identity cross-check fires first and returns IdentityMismatch.
-    // This proves the attestation gate runs AFTER the identity cross-check.
+    // The refusal comes from the name checks, which shows that the attestation
+    // gate runs AFTER them.
     let publisher_sk = SigningKey::from_bytes(&PUBLISHER_TEST_SEED);
     let publisher_pk = publisher_sk.verifying_key().to_bytes();
     let auditor_sk = SigningKey::from_bytes(&AUDITOR_TEST_SEED);
@@ -1080,7 +1085,7 @@ fn identity_confusion_attested_for_wrong_name_refused() {
     let (trust_path, auditor_trust_path) = write_trust_files(tmp.path(), publisher_pk, auditor_pk);
 
     // TOOLSET.md says name="other-toolset" but is signed+attested as "sign-toolset".
-    // parse_toolset checks the TOOLSET.md name against the staging directory name
+    // parse_toolset_md checks the TOOLSET.md name against the package name
     // ("sign-toolset"), so it returns NameDirMismatch (wrapped as ToolsetFormat)
     // before the identity cross-check at the identity verification step.  Either
     // ToolsetFormat or IdentityMismatch proves the install was refused before the
@@ -1135,10 +1140,9 @@ fn identity_confusion_attested_for_wrong_name_refused() {
 
 // ── Why a pure Step-9 IdentityMismatch is unconstructible ────────────────────
 //
-// The extractor, parse_toolset, and Step 9 all enforce the same invariant:
-// the top-level tar directory name EQUALS the package argument.  A tarball that
-// passes the extractor (Step 7) and parse_toolset (Step 8) therefore always
-// passes Step 9 as well — there is no constructible input that reaches Step 9
+// parse_toolset_md and Step 9 enforce the same invariant: the name in TOOLSET.md
+// EQUALS the package argument.  A tarball that passes parse_toolset_md (Step 8)
+// therefore always passes Step 9 as well: there is no constructible input that reaches Step 9
 // with a name mismatch via the public API.  The identity_confusion test above
 // (which hits Step-8 ToolsetFormat) is the strongest achievable proof that the
 // attestation gate fires AFTER identity is confirmed.

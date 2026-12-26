@@ -2002,7 +2002,7 @@ stellar-agent-approval-ui stellar-agent-claimable stellar-agent-cli stellar-agen
 stellar-agent-defindex stellar-agent-dex stellar-agent-headless-keyring stellar-agent-mcp stellar-agent-mpp \
 stellar-agent-network stellar-agent-nonce stellar-agent-pool stellar-agent-sep43 stellar-agent-sep48 \
 stellar-agent-sep7 stellar-agent-smart-account stellar-agent-smart-account-acceptance \
-stellar-agent-stablecoin stellar-agent-toolsets-install stellar-agent-toolsets-runtime stellar-agent-x402" \
+stellar-agent-stablecoin stellar-agent-toolsets stellar-agent-toolsets-install stellar-agent-toolsets-runtime stellar-agent-x402" \
     test-helpers,test-hooks,test-loopback,verifier-registry crates/stellar-agent-test-support/src/lib.rs
   expect_list "${ALWAYS[@]}" "${PACKAGE_GATES[@]}" proof-matrix proof-matrix:feature-on test-support-friendbot production-surface
 }

@@ -73,6 +73,8 @@ no flat "sign" capability. Signing is never grantable as a plain manifest token.
 
 `TOOLSET.md` is parsed as fully untrusted input, independent of any signature check:
 
+- `TOOLSET.md` must be a regular file; a link, a named pipe, or a device is refused
+  without waiting.
 - 256 KiB file-size cap before parse; non-UTF-8 is rejected, never a panic.
 - YAML anchors and aliases are refused at the event level before any tree is built
   (billion-laughs / alias-bomb defense).
@@ -80,7 +82,9 @@ no flat "sign" capability. Signing is never grantable as a plain manifest token.
   event pull loop; deeply nested compact block or flow documents are refused with
   bounded stack use.
 - Duplicate mapping keys are refused (viewer-vs-parser confusion defense).
-- A `metadata` value that is a list or mapping rather than a string is refused.
+- A `metadata` field that is a text or a list rather than a mapping is refused. A key
+  without a value, `~`, or `null` counts as absent.
+- A value inside `metadata` that is a list or mapping rather than a string is refused.
 - Any other `metadata` key beginning with the reserved prefix `stellar-agent-`
   (other than `stellar-agent-capabilities`) is refused.
 
@@ -179,13 +183,20 @@ The install pipeline:
    is the locally recomputed digest, not a caller-supplied value, which closes the
    hash-substitution attack.
 5. Safe-extract the tar into a staging directory: per-entry type checks, lexical
-   containment, no-follow writes, ASCII-only entry names, entry-count and size
+   containment, no-follow writes, printable ASCII entry names, entry-count and size
    bounds. The extractor never calls `tar::Archive::unpack`.
-6. Parse and validate `TOOLSET.md` from the staging directory; roll back on failure.
+6. Parse and validate the `TOOLSET.md` bytes of the verified package, not the file in
+   the staging directory; roll back on failure.
 7. Cross-check that the parsed `name` equals the package name.
 8. Run the attestation gate (below) for key-touching toolsets.
-9. Atomically rename staging into place and write the pin record, authenticated
-   under the installation's pin key.
+9. Write the pin record, authenticated under the installation's pin key, into the
+   staged package.
+10. Move an installed version aside, move the staged package into place, and remove the
+    old version.
+
+A refusal in steps 1 to 9 leaves an installed version as it was, also with `--force`.
+When the new version cannot move into place, the old one moves back. When that fails
+too, the old version is kept and the error names its path.
 
 The install holds the toolsets directory lock (`.toolsets.lock` in the toolsets
 directory) from before it reads the pin key until the record is written, and
@@ -208,8 +219,8 @@ merits, and signature verification is defense-in-depth layered before them.
 A toolset that declares a key-touching capability (`sign-payment` or `sign-rule-create`) requires
 a `ToolsetAttestation` signed by an auditor key in a **separate** auditor trust set
 (`auditor-trust.txt`), distinct from the publisher trust set (`trust.txt`). The
-gate fires after the `name == package` identity cross-check and before the atomic
-rename. It checks the attestation's `package`, `version`, `shasum`, and
+gate fires after the `name == package` identity cross-check and before the package
+moves into place. It checks the attestation's `package`, `version`, `shasum`, and
 `capabilities` against the verified package, confirms the auditor key is trusted,
 and `verify_strict`-checks the auditor signature over a domain-separated,
 length-prefixed preimage binding the capability tokens in canonical order. The
@@ -260,11 +271,12 @@ mints. It covers a domain tag and every field, each length-prefixed. A record is
 trusted only when its tag verifies, so a record that is edited after the install,
 written under another key, or carries no tag grants nothing: the runtime refuses it
 with `toolset.pin_unverifiable`. A record whose verified `package` differs from the
-directory it is stored under is refused as malformed.
+directory it is stored under is refused as malformed. So is a record that is no
+regular file or larger than 2 MiB.
 
 A record in another format carries no tag and is refused the same way. To use
 such a toolset again, uninstall it and install it from
-its signed package; the install verifies the publisher signature and the attestation
+its signed package, or install it with `--force --allow-downgrade`; the install verifies the publisher signature and the attestation
 again and writes an authenticated record.
 
 The capability-source invariant: the install gate and the attestation preimage read
@@ -275,7 +287,7 @@ whose on-disk `TOOLSET.md` is later edited to add `sign-payment` is still refuse
 the signing path, because the runtime reads the pin, not the file. As additional
 tamper-evidence, both the ungated and the gated resolver re-read the on-disk
 `TOOLSET.md` and recompute its digest. A digest that differs from the pinned one, or
-an unreadable file, refuses dispatch. CLI `toolsets run` answers
+a file that is unreadable, no regular file, or larger than 256 KiB, refuses dispatch. CLI `toolsets run` answers
 `toolset.content_digest_mismatch`. MCP `stellar_toolset_invoke` answers a JSON-RPC
 internal error whose message starts
 `toolset.enforcement_error: toolset.content_digest_mismatch:`.
@@ -543,8 +555,8 @@ Positional: `<PKG@VERSION>`: `<name>@<version>`, e.g. `balance-reporter@1.0.0`.
 | `--publisher <G-STRKEY>` | Publisher ed25519 public key as a Stellar G-strkey. | Required | none |
 | `--trust-set <PATH>` | Publisher trust-set file. | Optional | `<toolsets_dir>/trust.txt` |
 | `--toolsets-dir <PATH>` | Toolsets root override. | Optional | OS-conventional toolsets dir |
-| `--force` | Reinstall even if already installed. | Optional | `false` |
-| `--allow-downgrade` | Allow installing an older version (only effective with `--force`). | Optional | `false` |
+| `--force` | Reinstall even if already installed. Also replaces a directory of the toolset's name that has no pin record. | Optional | `false` |
+| `--allow-downgrade` | Allow installing an older version, or replacing a pin record that is malformed or does not verify (only effective with `--force`). | Optional | `false` |
 | `--attestation-file <PATH>` | JSON `ToolsetAttestation` file; required for key-touching toolsets unless overridden. | Optional | none |
 | `--auditor-trust-set <PATH>` | Auditor trust-set file (distinct from the publisher trust set). | Optional | `<toolsets_dir>/auditor-trust.txt` |
 | `--override-attestation` | Bypass the attestation gate for key-touching toolsets; the only sanctioned bypass. | Optional | `false` |
@@ -563,10 +575,20 @@ On success, `data` carries `package`, `version`, and `attestation` (`attested` /
 install-library failure); the distinguishing detail is in `error.message`. A
 keyring failure while reading or minting the pin key carries its keyring code.
 
-Without `--force`, an existing record that does not verify counts as installed.
-`--force` over such a record refuses unless `--allow-downgrade` is also set,
+Versions compare by SemVer precedence, so a version that differs only in its build
+metadata (`1.0.0+a` over `1.0.0+b`) is no downgrade.
+
+Without `--force`, an existing record that is malformed or does not verify counts as
+installed. `--force` over such a record refuses unless `--allow-downgrade` is also set,
 because the recorded version cannot be trusted for the downgrade check; the
-message names the unverifiable record. Uninstalling first is the plain path.
+message names the cause and both ways out. Uninstalling first is the plain path.
+
+A directory of the toolset's name without a pin record is not an installed toolset. The
+install refuses it and names its path; `--force` replaces it. A file or a link of that
+name is refused also with `--force`: move it away first.
+
+The package, the attestation file, and the trust sets must be regular files or links to
+one. A named pipe is refused without waiting.
 
 ### `toolsets list`
 
@@ -577,7 +599,8 @@ skipped with a warning; before the first install, when no pin key exists, the li
 is empty. Each entry reports `name`, `description` (always empty; the pin record stores no
 description), `capabilities`, `allowed_tools`, `version`, and `actions` (the tool names reachable
 through the ungated matrix; gated tools such as `stellar_pay_commit` are not listed
-here because they are reachable only through the gated path). A failed listing
+here because they are reachable only through the gated path). A toolsets directory that
+does not exist lists no toolset. One that cannot be examined is a failed listing, which
 answers `toolsets.list_failed`.
 
 | Flag | Meaning | Req/Opt | Default |

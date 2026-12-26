@@ -10158,7 +10158,7 @@ mod tests {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 // Releases a rotation blocked on a FIFO; never blocks itself.
                 #[cfg(unix)]
-                crate::audit_log::test_fifo::release_fifo(&planted[0]);
+                stellar_agent_test_support::fifo::release_fifo(&planted[0]);
                 panic!("the rotation did not return while pruning a planted sibling");
             }
         }
@@ -10169,7 +10169,7 @@ mod tests {
     #[test]
     fn a_fifo_sibling_never_blocks_the_rotation() {
         assert_a_planted_sibling_stalls_the_prune(|fifo, _| {
-            crate::audit_log::test_fifo::make_fifo(fifo);
+            stellar_agent_test_support::fifo::make_fifo(fifo);
         });
     }
 

@@ -4,7 +4,7 @@ use stellar_agent_test_support::rejected_value::{assert_refusal_text, capture_re
 use stellar_agent_toolsets_install::attestation::ToolsetAttestation;
 
 #[test]
-fn io_detail_is_capped_in_characters() {
+fn io_detail_is_capped_in_characters_and_holds_no_control_character() {
     for length in [255, 256, 257] {
         let error = stellar_agent_toolsets_install::ToolsetInstallError::from_io(
             std::io::Error::other("é".repeat(length)),
@@ -16,6 +16,10 @@ fn io_detail_is_capped_in_characters() {
         };
         assert_eq!(error.to_string(), format!("i/o error: {expected}"));
     }
+    let error = stellar_agent_toolsets_install::ToolsetInstallError::from_io(
+        std::io::Error::other("first\nsecond \x1b[31mred"),
+    );
+    assert_eq!(error.to_string(), "i/o error: first?second red");
 }
 
 #[test]

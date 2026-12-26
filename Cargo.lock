@@ -5363,6 +5363,8 @@ version = "0.2.0-alpha.2"
 dependencies = [
  "serde",
  "serde_json",
+ "stellar-agent-core",
+ "stellar-agent-test-support",
  "tempfile",
  "thiserror 2.0.21",
  "yaml-rust2",

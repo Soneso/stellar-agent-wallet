@@ -22,7 +22,7 @@ SEP-43 for authorization signing. x402 and MPP both build the transfer with
 argument encoding cannot diverge.
 
 The crate is publish tier 5. It is published after `stellar-agent-sep43`, before
-the tier 6 MCP library and the tier 7 CLI. Validate the complete DAG with:
+the tier 7 MCP library and the tier 8 CLI. Validate the complete DAG with:
 
 ```bash
 bash .github/scripts/publish-crates.sh --check
