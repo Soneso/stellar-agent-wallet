@@ -1045,6 +1045,47 @@ async fn mpp_commit_failure_at_the_send_records_resimulation() {
     );
 }
 
+/// The commit counts from the time after the policy gate and the key store
+/// calls. A challenge that expires while a key store call waits is refused and
+/// nothing is signed.
+#[tokio::test]
+#[serial(clock)]
+#[serial]
+async fn mpp_commit_refuses_a_challenge_that_expires_at_a_key_store_call() {
+    use stellar_agent_core::profile::schema::signer_identity_entry_ref;
+    use stellar_agent_test_support::keyring_mock::{ReadHook, hook_reads};
+
+    const NAME: &str = "mpp-slow-key-store";
+    let fixture = mpp_fixture(NAME, [0xab; 32], true, |r, _| r).await;
+    let data = prepare(&fixture.server, NAME, challenge(17)).await;
+    let clock = std::sync::Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
+        stellar_agent_network::clock::now_ms().expect("clock"),
+    ));
+    // The identity record is read between the first check and the commit.
+    let identity = signer_identity_entry_ref(&fixture.profile.mcp_signer_default);
+    let expiry_ms = data["authorization"]["expires_at_unix"]
+        .as_u64()
+        .expect("expiry")
+        * 1_000;
+    let _hooks = hook_reads(vec![ReadHook::new(
+        &identity.service,
+        &identity.account,
+        std::sync::Arc::new(move || clock.set(expiry_ms)),
+    )])
+    .expect("read hook");
+
+    let result = commit(&fixture.server, &data).await;
+    let (code, _, _) = crate::common::assert_business_envelope(&result);
+    assert_eq!(code, "mpp.challenge_expired");
+    assert_eq!(
+        fixture
+            .signed_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing signed reached the RPC"
+    );
+}
+
 /// A failure before the sign call records `pre_signing` with no key access.
 ///
 /// The charge was prepared for one payer and is committed by a server whose
@@ -1206,6 +1247,8 @@ async fn mpp_commit_without_the_attestation_key_names_no_argument() {
 /// While `approve` holds the approval store, the prepare and the commit name
 /// the lock. That commit spends its nonce and claims nothing, so preparing the
 /// same challenge again returns a nonce for the same approved authorization.
+/// The commit itself holds no store during the signed re-simulation, and has
+/// spent the approval before it.
 #[tokio::test]
 #[serial]
 async fn mpp_commit_drains_a_queued_consent_row_before_the_signed_resimulation() {
@@ -1217,18 +1260,26 @@ async fn mpp_commit_drains_a_queued_consent_row_before_the_signed_resimulation()
     const NAME: &str = "mpp-consent-drain";
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_in_handler = std::sync::Arc::clone(&seen);
+    let approvals = tempfile::tempdir().expect("approvals dir");
+    let store_path = approvals.path().join(format!("{NAME}.toml"));
+    let store_in_handler = store_path.clone();
     let mut fixture = mpp_fixture(NAME, [0xa7; 32], true, |r, profile| {
         let path = profile.audit_log_path.clone();
         r.on_signed(std::sync::Arc::new(move || {
             let log = std::fs::read_to_string(&path).unwrap_or_default();
-            seen_in_handler
-                .lock()
-                .unwrap()
-                .push(log.contains(r#""kind":"approval_attested""#));
+            let store = PendingApprovalStore::open(store_in_handler.clone())
+                .expect("the commit holds no approval store");
+            seen_in_handler.lock().unwrap().push((
+                log.contains(r#""kind":"approval_attested""#),
+                store
+                    .snapshot(0)
+                    .iter()
+                    .map(|view| view.kind_name)
+                    .collect::<Vec<_>>(),
+            ));
         }))
     })
     .await;
-    let approvals = tempfile::tempdir().expect("approvals dir");
     fixture
         .server
         .set_approval_dir_for_test(approvals.path().to_path_buf());
@@ -1246,7 +1297,6 @@ async fn mpp_commit_drains_a_queued_consent_row_before_the_signed_resimulation()
     .set_password(&URL_SAFE_NO_PAD.encode(attestation_key))
     .expect("seed attestation key");
 
-    let store_path = approvals.path().join(format!("{NAME}.toml"));
     let input = challenge(16);
     let held = PendingApprovalStore::open(store_path.clone()).expect("approval store");
     let refused = fixture
@@ -1315,7 +1365,7 @@ async fn mpp_commit_drains_a_queued_consent_row_before_the_signed_resimulation()
     assert_ne!(result.is_error, Some(true), "{}", result_json(&result));
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![true],
+        vec![(true, vec!["Consumed"])],
         "the consent row must be in the log when the signed entry reaches the RPC"
     );
 

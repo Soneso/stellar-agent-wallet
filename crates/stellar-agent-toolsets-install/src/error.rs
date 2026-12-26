@@ -34,7 +34,7 @@ use crate::AUDITOR_TRUST_SET_FILE_NAME;
 const MAX_IO_DETAIL_CHARS: usize = 256;
 
 /// What replaces a toolset whose install record cannot be trusted.
-pub(crate) const PIN_RECORD_REMEDY: &str = "uninstall the toolset and install it again, or \
+pub const PIN_RECORD_REMEDY: &str = "uninstall the toolset and install it again, or \
      install it with --force --allow-downgrade";
 
 /// Typed closed-set error for toolset install and uninstall operations.

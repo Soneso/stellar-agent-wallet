@@ -66,9 +66,22 @@ pub(crate) fn envelope_payload_hash(envelope: &str, passphrase: &str) -> [u8; 32
     transaction_payload_hash(&v1_envelope(envelope).tx, passphrase)
 }
 
-/// A challenge for `client_key` under `passphrase`, signed by the server key
-/// and by `extra_signatures` further keys with other hints.
-fn challenge_xdr(client_key: [u8; 32], passphrase: &str, extra_signatures: usize) -> String {
+/// The lifetime that SEP-10 recommends for a challenge.
+const CHALLENGE_LIFETIME_SECS: u64 = 900;
+
+/// How long before its fetch a challenge becomes valid. A test can set the
+/// clock back by less than this and still log in.
+pub(crate) const CHALLENGE_VALID_BEFORE_SECS: u64 = 60;
+
+/// A challenge for `client_key` under `passphrase` that expires after
+/// `lifetime_secs`, signed by the server key and by `extra_signatures` further
+/// keys with other hints.
+fn challenge_xdr(
+    client_key: [u8; 32],
+    passphrase: &str,
+    lifetime_secs: u64,
+    extra_signatures: usize,
+) -> String {
     use base64::Engine as _;
     let server = server_key();
     let now = std::time::SystemTime::now()
@@ -106,8 +119,8 @@ fn challenge_xdr(client_key: [u8; 32], passphrase: &str, extra_signatures: usize
         fee: 100,
         seq_num: SequenceNumber(0),
         cond: Preconditions::Time(TimeBounds {
-            min_time: TimePoint(now - 60),
-            max_time: TimePoint(now + 900),
+            min_time: TimePoint(now - CHALLENGE_VALID_BEFORE_SECS),
+            max_time: TimePoint(now + lifetime_secs),
         }),
         memo: Memo::None,
         operations,
@@ -152,6 +165,8 @@ pub(crate) struct Sep10Control {
     pub(crate) testnet: AtomicBool,
     /// Challenges name this account instead of the requested one.
     pub(crate) other_account: Mutex<Option<[u8; 32]>>,
+    /// Challenges expire after this time instead of [`CHALLENGE_LIFETIME_SECS`].
+    pub(crate) challenge_lifetime_secs: Mutex<Option<u64>>,
     /// Further decorated signatures beside the server's.
     pub(crate) extra_signatures: AtomicUsize,
     /// The POST answers 400 whatever it carries.
@@ -202,6 +217,11 @@ impl wiremock::Respond for ChallengeResponder {
         let envelope = challenge_xdr(
             client,
             passphrase,
+            self.0
+                .challenge_lifetime_secs
+                .lock()
+                .unwrap()
+                .unwrap_or(CHALLENGE_LIFETIME_SECS),
             self.0.extra_signatures.load(Ordering::SeqCst),
         );
         self.0.served.lock().unwrap().push(Served {

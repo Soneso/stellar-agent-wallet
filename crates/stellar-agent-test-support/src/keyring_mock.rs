@@ -258,9 +258,28 @@ pub fn install_with_read_hooks(hooks: Vec<ReadHook>) -> Result<(), keyring_core:
     Ok(())
 }
 
-/// The mock store with read hooks; see [`install_with_read_hooks`].
+/// Runs `hooks` before the secret reads of the installed store, as
+/// [`install_with_read_hooks`] does, and keeps the credentials already in it.
+/// A test calls this after its fixture setup.
+///
+/// Dropping the guard restores the store without the hooks.
+///
+/// # Errors
+///
+/// Returns [`keyring_core::Error::NoDefaultStore`] when no store is
+/// installed.
+pub fn hook_reads(hooks: Vec<ReadHook>) -> Result<DefaultStoreGuard, keyring_core::Error> {
+    let inner = keyring_core::get_default_store().ok_or(keyring_core::Error::NoDefaultStore)?;
+    Ok(DefaultStoreGuard::install(Arc::new(HookedStore {
+        inner,
+        hooks,
+    })))
+}
+
+/// The store with read hooks; see [`install_with_read_hooks`] and
+/// [`hook_reads`].
 struct HookedStore {
-    inner: Arc<keyring_core::mock::Store>,
+    inner: Arc<keyring_core::CredentialStore>,
     hooks: Vec<ReadHook>,
 }
 
@@ -278,7 +297,7 @@ impl keyring_core::api::CredentialStoreApi for HookedStore {
     }
 
     fn id(&self) -> String {
-        keyring_core::api::CredentialStoreApi::id(self.inner.as_ref())
+        self.inner.id()
     }
 
     fn build(
@@ -287,12 +306,7 @@ impl keyring_core::api::CredentialStoreApi for HookedStore {
         user: &str,
         modifiers: Option<&std::collections::HashMap<&str, &str>>,
     ) -> keyring_core::Result<keyring_core::Entry> {
-        let entry = keyring_core::api::CredentialStoreApi::build(
-            self.inner.as_ref(),
-            service,
-            user,
-            modifiers,
-        )?;
+        let entry = self.inner.build(service, user, modifiers)?;
         let hooks = self
             .hooks
             .iter()

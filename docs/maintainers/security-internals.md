@@ -2868,8 +2868,10 @@ stored outcome. Reusing the approval under another `business_id` returns
 signed bytes refuses with `submission.tx_already_submitted`.
 Authorization operations share `stellar_agent_network::clock::now_ms`. Clock failure reports
 `wallet.clock_error`. Every MPP command and tool, `profile reset-mpp-state`
-included, reads that clock once before its first effect. Every MPP check of the
-call uses that time; the MCP dispatch gate and the window store read their own.
+included, reads that clock before its first effect. Every MPP check of the call
+uses that time, except in a charge commit. The commit reads the clock again
+after its key store calls, and its last approval check, claim and signature
+count from there. The MCP dispatch gate and the window store read their own.
 A witness bound to another envelope or intent reports
 `network.witness_unavailable` with `WitnessUnavailableReason::EnvelopeMismatch { part }`.
 The message contains "cross-check refused: the transaction's {part} does not

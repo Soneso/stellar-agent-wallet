@@ -955,7 +955,7 @@ and `stellar_pay_commit` actions after setup; every other action refuses.
 | `toolset.capability_not_declared` | The toolset's manifest does not declare the capability needed to grant this action. | The toolset cannot perform this action. Report to the operator; do not retry. |
 | `toolset.tool_not_allowed` | The resolved tool is excluded by the toolset's `allowed_tools` narrowing. | The toolset is configured not to use that tool. Report to the operator. |
 | `toolset.not_installed` | The named toolset is not installed. | Verify the toolset name with `stellar_toolset_list`; install via the operator if missing. |
-| `toolset.pin_unverifiable` | The toolset's pin record does not verify under the installation's pin key: it was edited, written under another key, or carries no authentication tag. Nothing it states is trusted. | Not agent-recoverable. Ask the operator to uninstall the toolset and install it again from its signed package. |
+| `toolset.pin_unverifiable` | The toolset's pin record does not verify under the installation's pin key: it was edited, written under another key, or carries no authentication tag. Nothing it states is trusted. | Not agent-recoverable. Ask the operator to uninstall the toolset and install it again from its signed package, or to install it with `--force --allow-downgrade`. |
 | `toolset.content_digest_mismatch` | The toolset's `TOOLSET.md` on disk differs from the digest in its pin record, or cannot be read. Through MCP this refusal is an internal error whose message starts `toolset.enforcement_error: toolset.content_digest_mismatch`. | Not agent-recoverable. Report to the operator, who reinstalls the toolset. |
 | `toolset.gated_missing_envelope` | A toolset sign-payment route was called without `args.envelope_xdr`. | Run `stellar_pay` (simulate) first and pass its `envelope_xdr` into the gated invoke. |
 | `toolset.args_not_object` | `args` was not a JSON object. | Pass `args` as a JSON object. |
@@ -1250,8 +1250,11 @@ wrong. Correct it and retry. A malformed identifier answers this way on every
 store state, so it never reveals whether a profile has MPP state.
 
 `wallet.clock_error` from an MPP command or tool means the host clock cannot be
-read. The call refuses before it opens the store and changes no MPP state. Ask
-the operator to correct the host clock, then retry.
+read. The call refuses before it opens the store and changes no MPP state.
+`stellar-agent mpp charge authorize` and `stellar_mpp_charge_commit` read the
+clock again before they sign. A refusal there signs nothing and leaves the charge
+usable. Ask the operator to
+correct the host clock, then retry.
 
 The MPP verbs that write an audit row before returning (charge commit, record
 receipt, reconcile, prune) answer an audit-log problem under its own `audit.*`

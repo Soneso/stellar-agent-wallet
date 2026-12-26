@@ -666,6 +666,137 @@ mod tests {
         ));
     }
 
+    /// The server's second transaction for the charge of `envelope`.
+    async fn second_attempt(mut envelope: TransactionEnvelope) -> TransactionEnvelope {
+        let TransactionEnvelope::Tx(inner) = &mut envelope else {
+            panic!("fixture must be v1")
+        };
+        inner.tx.seq_num.0 += 1;
+        inner.signatures = Vec::new().try_into().expect("empty signatures");
+        server_signed(&encoded(&envelope)).await
+    }
+
+    /// A payee shows a failed transaction and settles with another. The record
+    /// then tells that the charge is paid, and keeps the failure.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_settlement_after_a_failed_transaction_replaces_the_failure() {
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        let (_directory, state, id, failed) = authorized_fixture("failed-then-settled").await;
+        let settled = second_attempt(failed.clone()).await;
+        let (failed_hash, settled_hash) = (hash_of(&failed), hash_of(&settled));
+        let failure = observation(TransactionStatus::Failed, failed);
+        let mut settlement = observation(TransactionStatus::Success, settled);
+        settlement.0.ledger = Some(1_240);
+        let view = || {
+            serde_json::to_value(
+                crate::authorization_status(&state, &id, NOW + 5).expect("status view"),
+            )
+            .expect("view JSON")
+        };
+
+        reconcile_transaction(&state, &id, &failed_hash, NOW + 2, &failure)
+            .await
+            .expect("the failure is recorded");
+        assert_eq!(view()["status"], "failed");
+        assert!(view().get("superseded_failure").is_none());
+
+        for now in [NOW + 3, NOW + 4] {
+            let result = reconcile_transaction(&state, &id, &settled_hash, now, &settlement)
+                .await
+                .expect("the settlement is recorded, also on a repeat");
+            assert_eq!(result.outcome, "settled");
+            let view = view();
+            assert_eq!(view["status"], "settled");
+            assert_eq!(view["updated_at_unix"], NOW + 3);
+            assert_eq!(
+                view["ledger_outcome"],
+                serde_json::json!({"outcome": "settled", "ledger": 1_240, "reconciled_at": NOW + 3})
+            );
+            assert_eq!(
+                view["superseded_failure"],
+                serde_json::json!({"outcome": "failed", "ledger": 1_234, "reconciled_at": NOW + 2})
+            );
+        }
+
+        let error = reconcile_transaction(&state, &id, &failed_hash, NOW + 5, &failure)
+            .await
+            .expect_err("a failure does not replace a settlement");
+        assert_eq!(error.code(), "mpp.receipt_conflict");
+        assert_eq!(view()["status"], "settled");
+    }
+
+    /// A charge that failed before it was signed stays failed, and a receipt
+    /// still binds the charge to its own transaction.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_settlement_replaces_no_unverified_failure_and_no_receipt() {
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        let (_directory, state, id, failed) = authorized_fixture("receipt-then-settled").await;
+        let settled = second_attempt(failed.clone()).await;
+        let (failed_hash, settled_hash) = (hash_of(&failed), hash_of(&settled));
+        let settlement = observation(TransactionStatus::Success, settled);
+
+        let unsigned_directory = TempDir::new().expect("tempdir");
+        let unsigned =
+            crate::store::tests::test_store(unsigned_directory.path().join("state"), [9; 32]);
+        let (prepared, _signer, _rpc) =
+            prepared_fixture_with_nonce(selected_challenge(NOW), SIMULATED_NONCE).await;
+        let unsigned_id = persist_prepared_authorization(
+            "failed-unsigned",
+            TESTNET_PASSPHRASE,
+            &prepared,
+            ApprovalDisposition::Allow,
+            "424242",
+            NOW,
+            &unsigned,
+            None,
+        )
+        .expect("persist")
+        .authorization_id;
+        unsigned.claim_ready(&unsigned_id, NOW + 1).expect("claim");
+        unsigned.mark_failed(&unsigned_id, NOW + 1).expect("failed");
+        let error =
+            reconcile_transaction(&unsigned, &unsigned_id, &settled_hash, NOW + 3, &settlement)
+                .await
+                .expect_err("the wallet never signed this charge");
+        assert_eq!(error.code(), "mpp.authorization_replayed");
+        assert_eq!(
+            unsigned.load(&unsigned_id).expect("state").status(),
+            AuthorizationStatus::Failed
+        );
+
+        let receipt = crate::parse_receipt(&crate::ReceiptInput::Mcp {
+            receipt: serde_json::json!({
+                "method": "stellar",
+                "reference": failed_hash,
+                "status": "success",
+                "timestamp": "2026-07-16T12:00:00Z"
+            }),
+        })
+        .expect("receipt");
+        state
+            .record_receipt(&id, &receipt, NOW + 2)
+            .expect("receipt");
+        reconcile_transaction(
+            &state,
+            &id,
+            &failed_hash,
+            NOW + 3,
+            &observation(TransactionStatus::Failed, failed),
+        )
+        .await
+        .expect("the failure of the receipt's transaction");
+        let error = reconcile_transaction(&state, &id, &settled_hash, NOW + 4, &settlement)
+            .await
+            .expect_err("the receipt names another transaction");
+        assert_eq!(error.code(), "mpp.reconciliation_unavailable");
+        assert_eq!(
+            state.load(&id).expect("state").status(),
+            AuthorizationStatus::Failed
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn not_found_does_not_mutate_authorization_state() {

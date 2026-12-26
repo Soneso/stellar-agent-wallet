@@ -731,8 +731,9 @@ ignored. Evicting zero entries is a success.
 markers and payment authorization state preserve replay protection outside
 the pending file. `gc` accepts a receipt marked submitted and
 approval-consumed, a protected nonce marker, authenticated durable Consumed state, or an
-MPP authorization that is Authorized, AuthorizedWithheld, ReceiptObserved or
-Settled. On standard testnet, it also accepts the protected time floor at or past the
+MPP authorization that is Authorized, ReceiptObserved or in a terminal state
+(Settled, Failed, Refused, ExpiredUnresolved, AuthorizedWithheld or
+Indeterminate). On standard testnet, it also accepts the protected time floor at or past the
 expiry of a consumed x402 payment, rule, payment or trustline approval.
 This shortcut requires authenticated absence of retained protected origin and no protected entry evidence. Every consumed tombstone without
 that evidence remains, even after expiry.
@@ -1038,6 +1039,12 @@ re-simulation. The x402 tombstone's `tx_hash` contains the lowercase
 final-envelope digest. The digest hashes the final envelope's base64 text,
 rather than a chain transaction. `approve list` shows it as
 `spent (X402Payment), payment digest <redacted digest>, outcome <outcome>`.
+
+For a consumed MPP approval, `tx_hash` holds the charge digest: the SHA-256 that the approval's attestation covers.
+It is not a transaction hash either. The commit writes it before it signs, so the outcome is `unknown`.
+Whether the charge is paid is in `mpp authorization status`.
+`approve list` shows it as
+`spent (MppChargeSimulated), charge digest <redacted digest>, outcome unknown`.
 
 For `audit.tip_anchor_unavailable`, restore keyring access and retry. A live
 writer repairs the anchor value it still owes; an honest same-generation tail

@@ -206,6 +206,9 @@ fn floor_refuses_replay(
     ) && spent.lapsed(entry.expires_at_unix_ms)
 }
 
+/// Lets the store collect an entry whose own record shows the approval as used:
+/// the protected approval state, or the MPP charge that no commit can claim
+/// again.
 fn allow_completed_authorizations(
     store: &mut stellar_agent_core::approval::PendingApprovalStore,
     protected: &std::collections::BTreeMap<
@@ -214,19 +217,12 @@ fn allow_completed_authorizations(
     >,
     mpp: &std::collections::BTreeMap<String, stellar_agent_mpp::AuthorizationStatus>,
 ) {
-    use stellar_agent_mpp::AuthorizationStatus;
     use stellar_agent_network::policy_state::approvals::ApprovalState;
     store.allow_collection_with(|entry| {
         protected.get(&entry.approval_nonce) == Some(&ApprovalState::Consumed)
-            || matches!(
-                mpp.get(&entry.approval_nonce),
-                Some(
-                    AuthorizationStatus::Authorized
-                        | AuthorizationStatus::AuthorizedWithheld
-                        | AuthorizationStatus::ReceiptObserved
-                        | AuthorizationStatus::Settled
-                )
-            )
+            || mpp
+                .get(&entry.approval_nonce)
+                .is_some_and(|status| status.allows_approval_collection())
     });
 }
 
@@ -410,10 +406,10 @@ mod tests {
     mpp_join!(join_mpp_withheld, AuthorizedWithheld, true);
     mpp_join!(join_mpp_receipt, ReceiptObserved, true);
     mpp_join!(join_mpp_settled, Settled, true);
-    mpp_join!(join_mpp_failed, Failed, false);
-    mpp_join!(join_mpp_refused, Refused, false);
-    mpp_join!(join_mpp_expired, ExpiredUnresolved, false);
-    mpp_join!(join_mpp_indeterminate, Indeterminate, false);
+    mpp_join!(join_mpp_failed, Failed, true);
+    mpp_join!(join_mpp_refused, Refused, true);
+    mpp_join!(join_mpp_expired, ExpiredUnresolved, true);
+    mpp_join!(join_mpp_indeterminate, Indeterminate, true);
 
     // ── Helpers ──────────────────────────────────────────────────────────────
 

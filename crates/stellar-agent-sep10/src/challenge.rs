@@ -100,7 +100,8 @@ pub(crate) fn signature_payload_hash(
 ///
 /// Constructed exclusively via [`Challenge::parse_and_validate`], which
 /// performs all 13 validation steps before returning. Every field reflects
-/// the validated, canonical state, so callers do not need to re-validate.
+/// the validated, canonical state. Only the time bounds can stop holding later;
+/// [`Challenge::check_time`] checks them again.
 #[derive(Debug, Clone)]
 pub struct Challenge {
     /// The raw XDR base64 of the validated challenge envelope.
@@ -126,6 +127,12 @@ pub struct Challenge {
 
     /// The memo of the challenge transaction, as the server set it.
     pub(super) memo: stellar_xdr::Memo,
+
+    /// The first second at which the challenge is valid (Unix seconds).
+    pub(super) min_time: u64,
+
+    /// The second from which the challenge is expired (Unix seconds).
+    pub(super) max_time: u64,
 }
 
 impl Challenge {
@@ -234,18 +241,7 @@ impl Challenge {
         // Step 4: Verify time bounds set and `min_time <= now_unix < max_time`.
         // SEP-10 recommends a 15-minute window.
         let (min_time, max_time) = extract_time_bounds(tx)?;
-        if now_unix < min_time {
-            return Err(Sep10Error::ChallengeNotYetValid {
-                min_unix: min_time,
-                now_unix,
-            });
-        }
-        if now_unix >= max_time {
-            return Err(Sep10Error::ChallengeExpired {
-                exp_unix: max_time,
-                now_unix,
-            });
-        }
+        check_time_bounds(min_time, max_time, now_unix)?;
 
         // Step 5: Verify source account = expected_server_signing_key.
         // The transaction source must be the Server Account.
@@ -358,7 +354,23 @@ impl Challenge {
             web_auth_domain,
             client_account: client_account_strkey,
             memo: tx.memo.clone(),
+            min_time,
+            max_time,
         })
+    }
+
+    /// Checks the time bounds of the validated challenge again at `now_unix`.
+    ///
+    /// A caller that waits between the fetch and the signature calls this
+    /// before it signs, because the server chooses how long the challenge
+    /// lives. The interval is the one [`Self::parse_and_validate`] enforces.
+    ///
+    /// # Errors
+    ///
+    /// - [`Sep10Error::ChallengeExpired`]: `now_unix >= max_time`.
+    /// - [`Sep10Error::ChallengeNotYetValid`]: `now_unix < min_time`.
+    pub fn check_time(&self, now_unix: u64) -> Result<(), Sep10Error> {
+        check_time_bounds(self.min_time, self.max_time, now_unix)
     }
 }
 
@@ -384,6 +396,23 @@ fn extract_time_bounds(tx: &stellar_xdr::Transaction) -> Result<(u64, u64), Sep1
             detail: "challenge transaction has no time bounds (Preconditions::None)".to_owned(),
         }),
     }
+}
+
+/// Refuses unless `min_time <= now_unix < max_time`.
+fn check_time_bounds(min_time: u64, max_time: u64, now_unix: u64) -> Result<(), Sep10Error> {
+    if now_unix < min_time {
+        return Err(Sep10Error::ChallengeNotYetValid {
+            min_unix: min_time,
+            now_unix,
+        });
+    }
+    if now_unix >= max_time {
+        return Err(Sep10Error::ChallengeExpired {
+            exp_unix: max_time,
+            now_unix,
+        });
+    }
+    Ok(())
 }
 
 /// Parses the expected server signing key from a G-strkey string.

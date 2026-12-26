@@ -1751,7 +1751,7 @@ State-changing. Opens the pending-approval store and collects expired pending, a
 - `--include-consumed`: also collects consumed payloads before expiry. Every consumed tombstone requires independent durable consumption evidence, even after expiry.
 
 `evicted_count` counts each removed entry once, so an expired consumed entry counts one.
-Submission receipts, protected spent markers and payment authorization state preserve replay protection independently of collected payloads. `gc` accepts a receipt marked submitted and approval-consumed, a protected nonce marker, authenticated durable Consumed state, or an MPP authorization that is Authorized, AuthorizedWithheld, ReceiptObserved or Settled. On standard testnet, it also accepts the protected time floor at or past the expiry of a consumed x402 payment, rule, payment or trustline approval. This shortcut requires authenticated absence of retained protected origin and no protected entry evidence. Consumed tombstones without such evidence remain, even after expiry. Expired pending, attested and rejected payloads are collected without evidence.
+Submission receipts, protected spent markers and payment authorization state preserve replay protection independently of collected payloads. `gc` accepts a receipt marked submitted and approval-consumed, a protected nonce marker, authenticated durable Consumed state, or an MPP authorization that is Authorized, ReceiptObserved or in a terminal state (Settled, Failed, Refused, ExpiredUnresolved, AuthorizedWithheld or Indeterminate). On standard testnet, it also accepts the protected time floor at or past the expiry of a consumed x402 payment, rule, payment or trustline approval. This shortcut requires authenticated absence of retained protected origin and no protected entry evidence. Consumed tombstones without such evidence remain, even after expiry. Expired pending, attested and rejected payloads are collected without evidence.
 
 When the `gc` subcommand is present, any `--id` is ignored. Evicting zero entries is a success.
 The report names `profile` only when the name resolves to a saved profile.
@@ -1813,6 +1813,12 @@ It is not a chain transaction hash. Protected payments hash the final envelope's
 Standard testnet hashes the signed authorization entries' XDR vector. JSON reports it redacted in `summary.tx_hash_redacted`.
 Its table row reads
 `spent (X402Payment), payment digest <redacted digest>, outcome <outcome>`.
+
+For a consumed MPP approval, `tx_hash` holds the charge digest: the SHA-256 that the approval's attestation covers.
+It is not a transaction hash either. The commit writes it before it signs, so the outcome is `unknown`.
+Whether the charge is paid is in `mpp authorization status`.
+Its table row reads
+`spent (MppChargeSimulated), charge digest <redacted digest>, outcome unknown`.
 
 ### `approve serve`
 

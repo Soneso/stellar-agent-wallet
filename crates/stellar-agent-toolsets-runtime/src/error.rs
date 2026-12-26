@@ -4,6 +4,7 @@
 //! enforcement check. No variant leaks filesystem paths, private keys, or
 //! internal implementation details.
 
+use stellar_agent_toolsets_install::PIN_RECORD_REMEDY;
 use thiserror::Error;
 
 /// Typed refusal errors for toolset capability enforcement.
@@ -131,12 +132,12 @@ pub enum ToolsetRuntimeError {
     ///
     /// ## Recovery
     ///
-    /// Uninstall the toolset (uninstall reads no record) and install it again
-    /// from the signed package, which re-verifies the publisher signature and
-    /// the attestation.
+    /// [`PIN_RECORD_REMEDY`] names the two ways. The uninstall reads no record.
+    /// Both install from the signed package, which re-verifies the publisher
+    /// signature and the attestation.
     #[error(
         "toolset.pin_unverifiable: the install record of '{name}' does not verify; \
-         uninstall the toolset and install it again"
+         {PIN_RECORD_REMEDY}"
     )]
     PinUnverifiable {
         /// Sanitised toolset package name.
@@ -302,7 +303,8 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "toolset.pin_unverifiable: the install record of 'my-distinct-toolset' does not \
-             verify; uninstall the toolset and install it again"
+             verify; uninstall the toolset and install it again, or install it with --force \
+             --allow-downgrade"
         );
 
         let e = ToolsetRuntimeError::GrantStoreError {

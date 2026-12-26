@@ -832,11 +832,11 @@ pub enum ApprovalKind {
         original_kind_name: String,
         /// The value the approval was spent on, 64 lowercase hex characters.
         /// A submission records its transaction hash. Other kinds record a
-        /// kind-specific digest: an x402 payment its final-envelope digest,
-        /// a rule proposal the proposal digest the operator attested.
+        /// kind-specific digest, which [`PendingApprovalStore::consume`] lists.
         tx_hash: String,
-        /// The first reported transaction outcome. Rule-proposal callers
-        /// supply `unknown` before installation; the store retains that value.
+        /// The first reported transaction outcome. A caller that spends the
+        /// approval before it sends anything supplies `unknown`; the store
+        /// retains that value.
         outcome: ConsumedOutcome,
     },
 }
@@ -5581,9 +5581,14 @@ impl PendingApprovalStore {
     /// entry's `kind_name()`, the value it was spent on, and what is known
     /// about the outcome; the entry's summary data (destination, amount,
     /// asset, and so on) does not survive. The value is the transaction hash
-    /// for a submission and a kind-specific digest otherwise: the
-    /// final-envelope digest of a protected x402 payment, or its
-    /// signed-authorization digest on standard testnet. Rule proposals carry their proposal digest.
+    /// for a submission and a kind-specific digest otherwise:
+    ///
+    /// - A protected x402 payment carries its final-envelope digest, and one on
+    ///   standard testnet its signed-authorization digest.
+    /// - A rule proposal carries its proposal digest.
+    /// - An MPP charge carries the subject digest of its approval
+    ///   ([`super::mpp::approval_subject`]), written before the charge is signed.
+    ///
     /// Those callers supply `unknown`; the store retains the first supplied outcome.
     ///
     /// The entry keeps its `attestation_blob_b64` and its original

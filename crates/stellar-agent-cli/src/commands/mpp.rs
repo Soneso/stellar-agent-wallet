@@ -12,7 +12,10 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::{
-    approval::{store::PendingApprovalStore, user_id::process_uid_for_attestation},
+    approval::{
+        DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
+        store::PendingApprovalStore, user_id::process_uid_for_attestation,
+    },
     audit_log::{
         AuditEntry, BindingCheck, NewToolInvocation, PolicyDecision, verify::read_bounded,
     },
@@ -31,7 +34,10 @@ use stellar_agent_mpp::{
     absent_state_approval_lookup_error, absent_state_lookup_error, authorization_status,
     mpp_value_effects, parse_receipt, persist_prepared_authorization, prepare_sponsored,
     reconcile_transaction, select_and_validate,
-    service::{CommitError, commit_with_audit, write_receipt_row, write_settlement_row},
+    service::{
+        ApprovalStoreOpener, CommitError, commit_with_audit, write_receipt_row,
+        write_settlement_row,
+    },
     verify_pending_approval,
 };
 use stellar_agent_network::{
@@ -334,7 +340,7 @@ async fn authorize(args: MppAuthorizeArgs) -> i32 {
             Ok(record) => record,
             Err(error) => return render_error(&error),
         };
-        return commit_cli(&context, &profile_name, &profile, &state, &record, now_ms).await;
+        return commit_cli(&context, &profile_name, &profile, &state, &record).await;
     }
     // First-use key material is created only after validation, successful simulation, and the prepare and commit rules.
     prepare_and_authorize_without_state(&context, &args, &profile_name, &profile, now_ms).await
@@ -441,19 +447,28 @@ async fn prepare_and_authorize_without_state(
         Ok(record) => record,
         Err(error) => return render_error(&error),
     };
-    commit_cli(context, profile_name, profile, &state, &record, now_ms).await
+    commit_cli(context, profile_name, profile, &state, &record).await
 }
 
+/// Commits `record` and prints its credential.
+///
+/// The checks use the time after the observation of open submissions, which
+/// waits for the network. The commit reads the clock again right before it
+/// starts, because a key store call can wait for a person. An older time would
+/// let an expired approval pass and the signature outlive the challenge.
 async fn commit_cli(
     context: &NetworkContext,
     profile_name: &str,
     profile: &Profile,
     state: &MppAuthorizationStore,
     record: &stellar_agent_mpp::AuthorizationRecord,
-    now_ms: u64,
 ) -> i32 {
-    let now_unix = (now_ms / 1_000).cast_signed();
     crate::commands::submission_record::observe_intents(profile, profile_name).await;
+    let now_ms = match stellar_agent_network::clock::now_ms() {
+        Ok(now) => now,
+        Err(error) => return render_wallet_error(&error),
+    };
+    let now_unix = (now_ms / 1_000).cast_signed();
     let engine =
         match build_v1_policy_engine("mpp charge", &profile.policy.engine, profile, profile_name) {
             Ok(engine) => engine,
@@ -477,29 +492,35 @@ async fn commit_cli(
     if disposition == ApprovalDisposition::RequireApproval && record.approval_nonce().is_none() {
         return render_error(&MppError::approval_invalid());
     }
-    let mut approvals = None;
+    let open_store = || approval_store(profile_name);
+    let mut open_approvals: Option<&ApprovalStoreOpener<'_>> = None;
     let mut approval_key = None;
     if record.approval_nonce().is_some() {
-        approvals = match approval_store(profile_name) {
-            Ok(store) => Some(store),
-            Err(error) => return render_error(&error),
-        };
+        open_approvals = Some(&open_store);
         approval_key = match load_mpp_attestation_key(profile, profile_name) {
             Ok(key) => Some(key),
             Err(_) => return render_error(&MppError::approval_invalid()),
         };
     }
-    if let Err(error) = verify_pending_approval(
-        state,
-        approvals.as_ref(),
-        approval_key.as_deref(),
-        &stellar_agent_core::approval::AttestationBinding::new(
-            profile_name,
-            context.chain_id.caip2_str(),
-        ),
-        record.authorization_id(),
-        now_unix,
-    ) {
+    let binding = stellar_agent_core::approval::AttestationBinding::new(
+        profile_name,
+        context.chain_id.caip2_str(),
+    );
+    // The store closes after this check, before any further key or network read.
+    let verified = open_approvals
+        .map(|open| open())
+        .transpose()
+        .and_then(|approvals| {
+            verify_pending_approval(
+                state,
+                approvals.as_ref(),
+                approval_key.as_deref(),
+                &binding,
+                record.authorization_id(),
+                now_unix,
+            )
+        });
+    if let Err(error) = verified {
         return render_error(&error);
     }
     // The approval has been read. Acquiring the keyed writer drains the audit
@@ -528,16 +549,17 @@ async fn commit_cli(
         Err(error) => return render_error(&error),
     };
     let descriptor = policy_descriptor(context, "stellar_mpp_charge_commit");
+    let commit_ms = match stellar_agent_network::clock::now_ms() {
+        Ok(now) => now,
+        Err(error) => return render_wallet_error(&error),
+    };
     match commit_with_audit(
         state,
-        approvals.as_ref(),
+        open_approvals,
         approval_key.as_deref(),
-        &stellar_agent_core::approval::AttestationBinding::new(
-            profile_name,
-            context.chain_id.caip2_str(),
-        ),
+        &binding,
         record.authorization_id(),
-        now_unix,
+        (commit_ms / 1_000).cast_signed(),
         context.network_passphrase(),
         &signer,
         &rpc,
@@ -877,8 +899,12 @@ fn render_profile_error(error: &MppProfileError) -> i32 {
 
 fn approval_store(profile_name: &str) -> Result<PendingApprovalStore, MppError> {
     let root = default_approval_dir().map_err(|_| MppError::state_unavailable())?;
-    PendingApprovalStore::open(root.join(format!("{profile_name}.toml")))
-        .map_err(|error| MppError::approval_store_refusal(&error, MppError::state_unavailable()))
+    open_with_retry(
+        &root.join(format!("{profile_name}.toml")),
+        DEFAULT_RETRY_ATTEMPTS,
+        DEFAULT_RETRY_BACKOFF,
+    )
+    .map_err(|error| MppError::approval_store_refusal(&error, MppError::state_unavailable()))
 }
 
 fn read_authorize_input(args: &MppAuthorizeArgs) -> Result<ChallengeInput, MppError> {
@@ -1469,7 +1495,10 @@ pub(in crate::commands) mod tests {
     const TRANSACTION_DATA: &str = "AAAAAAAAAAIAAAAGAAAAAcwD/nT9D7Dc2LxRdab+2vEUF8B+XoN7mQW21oxPT8ALAAAAFAAAAAEAAAAHy8vNUZ8vyZ2ybPHW0XbSrRtP7gEWsJ6zDzcfY9P8z88AAAABAAAABgAAAAHMA/50/Q+w3Ni8UXWm/trxFBfAfl6De5kFttaMT0/ACwAAABAAAAABAAAAAgAAAA8AAAAHQ291bnRlcgAAAAASAAAAAAAAAAAg4dbAxsGAGICfBG3iT2cKGYQ6hK4sJWzZ6or1C5v6GAAAAAEAHfKyAAAFiAAAAIgAAAAAAAAAAw==";
     const SIGNER_SERVICE: &str = "cli-mpp-stage-svc";
 
-    /// Endpoint for the sponsored charge: the latest ledger is 1000, the
+    /// The latest ledger that [`Simulate`] reports.
+    const LATEST_LEDGER: u32 = 1_000;
+
+    /// Endpoint for the sponsored charge: it reports [`LATEST_LEDGER`], the
     /// unsigned simulate is answered with the payer's authorization entry, the
     /// signed one by `on_signed` and then, unless `fail_signed`, with no
     /// entries.
@@ -1488,7 +1517,7 @@ pub(in crate::commands) mod tests {
             if body["method"] == "getLatestLedger" {
                 return wiremock::ResponseTemplate::new(200).set_body_json(json!({
                     "jsonrpc": "2.0", "id": id,
-                    "result": {"id": "ab".repeat(32), "protocolVersion": 27, "sequence": 1000},
+                    "result": {"id": "ab".repeat(32), "protocolVersion": 27, "sequence": LATEST_LEDGER},
                 }));
             }
             let envelope = TransactionEnvelope::from_xdr_base64(
@@ -1532,7 +1561,7 @@ pub(in crate::commands) mod tests {
                 if self.fail_signed {
                     return wiremock::ResponseTemplate::new(200).set_body_json(json!({
                         "jsonrpc": "2.0", "id": id,
-                        "result": {"error": "re-simulation trapped", "latestLedger": 1000},
+                        "result": {"error": "re-simulation trapped", "latestLedger": LATEST_LEDGER},
                     }));
                 }
                 Vec::new()
@@ -1546,7 +1575,7 @@ pub(in crate::commands) mod tests {
                         "auth": auth,
                         "xdr": ScVal::Void.to_xdr_base64(Limits::none()).expect("void"),
                     }],
-                    "latestLedger": 1000,
+                    "latestLedger": LATEST_LEDGER,
                 },
             }))
         }
@@ -1569,6 +1598,10 @@ pub(in crate::commands) mod tests {
         ))))
     }
 
+    /// The lifetime of [`sponsored_challenge`]: long enough that no test run
+    /// expires it, and below the six minutes that the wallet accepts.
+    const CHALLENGE_LIFETIME_SECS: u64 = 300;
+
     fn sponsored_challenge(round: u8) -> ChallengeInput {
         let request = json!({
             "amount": "10000000",
@@ -1578,7 +1611,8 @@ pub(in crate::commands) mod tests {
         });
         let encoded = URL_SAFE_NO_PAD
             .encode(stellar_agent_mpp::json::canonical_json(&request).expect("canonical request"));
-        let expires_unix = stellar_agent_network::clock::now_ms().expect("clock") / 1_000 + 300;
+        let expires_unix = stellar_agent_network::clock::now_ms().expect("clock") / 1_000
+            + CHALLENGE_LIFETIME_SECS;
         let expires = stellar_agent_core::timefmt::format_rfc3339_utc(
             std::time::UNIX_EPOCH + std::time::Duration::from_secs(expires_unix),
         );
@@ -1748,8 +1782,7 @@ pub(in crate::commands) mod tests {
         record: &stellar_agent_mpp::AuthorizationRecord,
     ) -> i32 {
         let context = testnet_context(profile).ok().expect("context");
-        let now_ms = stellar_agent_network::clock::now_ms().expect("clock");
-        commit_cli(&context, name, profile, state, record, now_ms).await
+        commit_cli(&context, name, profile, state, record).await
     }
 
     struct StageCase {
@@ -1927,6 +1960,90 @@ pub(in crate::commands) mod tests {
         assert_withheld_after_booking(&case.profile, &record, "pre_signing", false);
     }
 
+    /// The commit after a slow preparation counts from its own clock reading, so
+    /// the signed entry does not outlive the challenge.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_slow_preparation_does_not_extend_the_signature() {
+        use stellar_agent_core::protocol_consts::ESTIMATED_LEDGER_CLOSE_SECONDS;
+
+        /// The preparation began this long ago: several ledgers, and short enough
+        /// that the challenge still passes the check against the older time.
+        const PREPARATION_MS: u64 = 30_000;
+        const NAME: &str = "cli-slow-prepare";
+
+        let case = stage_case(NAME, [0x6b; 32], true, |_, _| {}).await;
+        let context = testnet_context(&case.profile).ok().expect("context");
+        let args = challenge_args(case._home.path(), &sponsored_challenge(13));
+        let began_ms = stellar_agent_network::clock::now_ms().expect("clock") - PREPARATION_MS;
+        let code =
+            prepare_and_authorize_without_state(&context, &args, NAME, &case.profile, began_ms)
+                .await;
+        assert_eq!(code, 0);
+
+        // The last request is the re-simulation, which carries the signed entry.
+        let requests = case._mock.received_requests().await.expect("requests");
+        let body: serde_json::Value =
+            serde_json::from_slice(&requests.last().expect("request").body).expect("JSON-RPC body");
+        let TransactionEnvelope::Tx(envelope) = TransactionEnvelope::from_xdr_base64(
+            body["params"]["transaction"].as_str().expect("envelope"),
+            Limits::none(),
+        )
+        .expect("decodable envelope") else {
+            unreachable!("v1 envelope");
+        };
+        let OperationBody::InvokeHostFunction(host) = &envelope.tx.operations[0].body else {
+            unreachable!("contract invocation");
+        };
+        let SorobanCredentials::Address(credentials) = &host.auth[0].credentials else {
+            unreachable!("address credentials");
+        };
+        let signed_ledgers = u64::from(credentials.signature_expiration_ledger - LATEST_LEDGER);
+        assert!(
+            signed_ledgers * u64::from(ESTIMATED_LEDGER_CLOSE_SECONDS) <= CHALLENGE_LIFETIME_SECS,
+            "the entry lives {signed_ledgers} ledgers"
+        );
+    }
+
+    /// The commit counts from the time after the key store calls. A challenge that
+    /// expires while a key store call waits is refused and nothing is signed.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_challenge_that_expires_at_a_key_store_call_signs_nothing() {
+        use stellar_agent_core::profile::schema::signer_identity_entry_ref;
+        use stellar_agent_test_support::keyring_mock::{ReadHook, hook_reads};
+
+        const NAME: &str = "cli-slow-key-store";
+        let case = stage_case(NAME, [0x6e; 32], true, |_, _| {}).await;
+        let (state, record) = prepare_charge(&case.profile, NAME, 14, None).await;
+        let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
+            stellar_agent_network::clock::now_ms().expect("clock"),
+        ));
+        // The identity record is read between the first check and the commit.
+        let identity = signer_identity_entry_ref(&case.profile.mcp_signer_default);
+        let expiry_ms =
+            stellar_agent_mpp::service::unix_secs_to_ms(record.expires_at()).expect("expiry");
+        let _hooks = hook_reads(vec![ReadHook::new(
+            &identity.service,
+            &identity.account,
+            Arc::new(move || clock.set(expiry_ms)),
+        )])
+        .expect("read hook");
+
+        assert_eq!(commit(&case.profile, NAME, &state, &record).await, 1);
+        assert_eq!(last_rendered()["error"]["code"], "mpp.challenge_expired");
+        assert_eq!(case.signed.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            state
+                .load(record.authorization_id())
+                .expect("record")
+                .status(),
+            stellar_agent_mpp::AuthorizationStatus::Ready
+        );
+    }
+
     /// A case whose anchored audit log is cut off when the signed entry reaches
     /// the RPC. `fail_signed` decides the answer to that entry.
     async fn log_cut_off_at_the_send(name: &str, seed: [u8; 32], fail_signed: bool) -> StageCase {
@@ -2011,7 +2128,8 @@ pub(in crate::commands) mod tests {
 
     /// A consent row queued while this process held the writer is in the log
     /// when the signed entry reaches the RPC. While the approval store is held,
-    /// the commit names the lock.
+    /// the commit names the lock. The commit itself holds no store during that
+    /// request, and has spent the approval before it.
     #[tokio::test]
     #[serial_test::serial]
     async fn cli_commit_drains_a_queued_consent_row_before_the_signed_resimulation() {
@@ -2026,11 +2144,17 @@ pub(in crate::commands) mod tests {
         let case = stage_case(NAME, [0x66; 32], true, |simulate, log| {
             let log = log.to_path_buf();
             simulate.on_signed = Some(Arc::new(move || {
-                seen_in_handler.lock().expect("seen").push(
+                let approvals = approval_store(NAME).expect("the commit holds no approval store");
+                seen_in_handler.lock().expect("seen").push((
                     fs::read_to_string(&log)
                         .unwrap_or_default()
                         .contains(r#""kind":"approval_attested""#),
-                );
+                    approvals
+                        .snapshot(0)
+                        .iter()
+                        .map(|view| view.kind_name)
+                        .collect::<Vec<_>>(),
+                ));
             }));
         })
         .await;
@@ -2095,7 +2219,7 @@ pub(in crate::commands) mod tests {
         assert_eq!(code, 0, "the commit succeeds");
         assert_eq!(
             *seen.lock().expect("seen"),
-            vec![true],
+            vec![(true, vec!["Consumed"])],
             "the consent row must be in the log when the signed entry reaches the RPC"
         );
         let authorized = single_row(&case.profile, "mpp_charge_authorized");
@@ -2309,15 +2433,7 @@ pub(in crate::commands) mod tests {
                 let before = state.bytes();
                 RENDERED.with(|rendered| rendered.borrow_mut().clear());
                 let code = if let Some((authorization, record)) = &stored {
-                    commit_cli(
-                        &context,
-                        name,
-                        &case.profile,
-                        authorization,
-                        record,
-                        stellar_agent_network::clock::now_ms().expect("clock"),
-                    )
-                    .await
+                    commit_cli(&context, name, &case.profile, authorization, record).await
                 } else {
                     let args = challenge_args(case._home.path(), &sponsored_challenge(12));
                     prepare_and_authorize_without_state(

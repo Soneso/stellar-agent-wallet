@@ -1,0 +1,3 @@
+- `toolsets install` refuses a linked toolsets directory before it creates the lock file. Before, it left `.toolsets.lock` in the target of the link.
+- The error `toolset.pin_unverifiable` and the warning of `toolsets list` also name `--force --allow-downgrade` as a way to repair the install record.
+- Library callers: `stellar_agent_toolsets_install` exports `PIN_RECORD_REMEDY` and `check_not_symlink_leaf`.

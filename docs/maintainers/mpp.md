@@ -61,7 +61,7 @@ A denial or evaluation error stops preparation before the wallet opens MPP
 state or the approval store.
 
 The CLI and MCP check commit policy and approval before draining the audit
-log or opening the signer. The approval store stays locked through commit.
+log or opening the signer. They close the approval store after that check.
 `commit_authorization` checks the testnet passphrase first. It then verifies
 the attestation for pending charges and ready charges with a nonce. It compares
 the displayed transport, authority, target and simulated fee with the prepared
@@ -76,8 +76,29 @@ through `ready` to `authorizing` in one update.
 
 Before the claim, commit checks the remaining lifetime and then reads the latest
 ledger. An expired challenge sends no request. A failed read returns
-`mpp.simulation_failed`, claims nothing and books nothing. The signature counts
-its lifetime from the later of this ledger and the ledger of the preparation.
+`mpp.simulation_failed`, claims nothing and books nothing.
+
+The approval store is closed during the ledger read, so the owner can still
+reject the charge. After the read, commit opens the store and verifies the
+approval a second time. The second check, the claim and the lifetime of the
+signature use one time: the start time plus the seconds the read took. The CLI
+and the MCP tool read this start time directly before `commit_with_audit`. The
+policy gate and the key store calls before it can wait, for example for a person.
+The checks before it keep the time from the start of the commit. A
+challenge that comes too close to its expiry during the read returns
+`mpp.challenge_expired`. A rejected or expired approval returns
+`mpp.approval_invalid`, and a store that another process holds returns
+`mpp.state_unavailable`. Each of these leaves the charge unclaimed.
+
+The claim spends the approval under the same store lock, before the policy
+books the charge. The `Consumed` entry holds the approval's subject digest with
+the outcome `unknown`, because nothing is signed yet. The store then closes, so
+no request runs under its lock. An approval that cannot be saved as spent ends
+the charge as `failed` with `mpp.state_unavailable`, and its withheld row records
+`approval_spend`. A policy refusal after the claim leaves the approval spent.
+
+The signature counts its lifetime from the later of the ledger read before the
+claim and the ledger of the preparation.
 The lifetime is at most `MAX_CHALLENGE_LIFETIME_SECS`, also when the clock was
 set back after the preparation.
 
@@ -110,6 +131,13 @@ ledger 0 do the same.
 The outcome `failed` speaks about the named transaction, not about the charge. A
 failed transaction does not use up the nonce of the signed entry. The server can
 settle the same charge with another transaction until the signature expires.
+A verified settlement therefore replaces a verified failure. The record becomes
+`settled` and keeps the failure as `superseded_failure`, which the status shows.
+A charge that failed before it was signed has no verified failure and stays
+`failed`. A receipt still binds the charge to its own transaction. A failure
+after a settlement, and a second failure in another ledger, return
+`mpp.receipt_conflict`. Older binaries drop `superseded_failure` on their next
+write.
 
 Of the typed calls the wallet makes through `stellar-rpc-client 30.0.0`, only
 `sendTransaction` decodes XDR inside the client, for its error result, bounded
@@ -350,9 +378,12 @@ prepared ----------------------> ready
 ready -> approval_pending                 (either rule requires approval)
 authorized -> receipt_observed
 authorized|receipt_observed -> settled|failed|expired_unresolved
+failed -> settled                         (a settlement replaces a verified ledger failure)
 prepared|approval_pending|ready -> expired_unresolved
 authorizing -> refused|failed|indeterminate
 delivery_pending -> authorized_withheld
+authorizing (expired) -> indeterminate
+delivery_pending (expired) -> authorized_withheld
 ```
 
 CLI and MCP preparation record a pending approval if either
@@ -364,11 +395,16 @@ current state and can still deny an approved request. An exhausted cap returns
 for the server's lifetime.
 
 Terminal states are `settled`, `failed`, `refused`, `expired_unresolved`,
-`authorized_withheld`, and `indeterminate`. No terminal state transitions or
-signs again. Status derives expiry without mutating state. Explicit audited
-prune persists eligible expiry markers and removes terminal records only after
-30 days; it never removes `indeterminate`. Prune retains the largest removed
-expiry as `pruned_through`. A challenge with no identity match and an expiry at
+`authorized_withheld`, and `indeterminate`. No terminal state signs again. Only
+`failed -> settled` leaves one, during reconciliation.
+
+A process that ends after the claim leaves the charge `authorizing` or
+`delivery_pending`. Its signature cannot be used after the challenge expires.
+`AuthorizationRecord::expired_status` names the status that an expired charge
+gets, also for these two. Status shows it without mutating state. Explicit
+audited prune persists it, and then the spent approval of the charge can be
+collected. Prune removes terminal records only after 30 days; it never removes
+`indeterminate`. Prune retains the largest removed expiry as `pruned_through`. A challenge with no identity match and an expiry at
 or below this watermark refuses with `mpp.challenge_expired`, and the refusal
 names the replay horizon and asks for a fresh challenge. An advanced prune clock
 alone does not raise the watermark past the removed records' own expiries. A
@@ -388,9 +424,11 @@ becomes `indeterminate`, a credential encoding failure included. A final-gate
 failure after `delivery_pending` becomes `authorized_withheld`. Policy accounting ambiguity is also conservative:
 budget is treated as consumed and signing does not proceed. A typed policy
 refusal writes no window usage: the authorization becomes `refused`, and its
-withheld row records `policy_refusal` with the budget unconsumed. When the
-refusal itself cannot be persisted, the authorization stays `authorizing`, the
-withheld row records `policy_refusal_persist_failed` with the budget
+withheld row records `policy_refusal` with the budget unconsumed. A failed
+approval spend records `approval_spend` without key access and with the budget
+unconsumed. When the
+refusal itself cannot be persisted, the authorization stays `authorizing` until
+a prune after its expiry, the withheld row records `policy_refusal_persist_failed` with the budget
 unconsumed, and the refusal is returned. Every failure after the claim reports
 one withheld charge. It carries the record its terminal transition returns, or
 the record in hand when that transition fails. The failed transition is logged

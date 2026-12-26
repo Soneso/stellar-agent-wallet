@@ -1686,7 +1686,7 @@ Unreadable authenticated state refuses with `submission.record_unavailable`.
 
 State-changing. Collects expired pending, attested and rejected payloads without evidence and reports `evicted_count`. When `gc` is present, `--id` is ignored. Collecting zero is a success. `--profile <NAME>` selects the store.
 
-`--include-consumed` also collects consumed payloads before expiry. Every consumed tombstone requires independent durable evidence: a receipt marked submitted and approval-consumed, a protected nonce marker, authenticated durable Consumed state, or an MPP authorization that is Authorized, AuthorizedWithheld, ReceiptObserved or Settled. On standard testnet, the protected time floor at or past the expiry of a consumed x402 payment, rule, payment or trustline approval is also evidence. This shortcut requires authenticated absence of retained protected origin and no protected entry evidence. Expired pending, attested and rejected payloads are collected without evidence. `evicted_count` counts each removed payload once.
+`--include-consumed` also collects consumed payloads before expiry. Every consumed tombstone requires independent durable evidence: a receipt marked submitted and approval-consumed, a protected nonce marker, authenticated durable Consumed state, or an MPP authorization that is Authorized, ReceiptObserved or in a terminal state (Settled, Failed, Refused, ExpiredUnresolved, AuthorizedWithheld or Indeterminate). On standard testnet, the protected time floor at or past the expiry of a consumed x402 payment, rule, payment or trustline approval is also evidence. This shortcut requires authenticated absence of retained protected origin and no protected entry evidence. Expired pending, attested and rejected payloads are collected without evidence. `evicted_count` counts each removed payload once.
 
 ```bash
 stellar-agent approve gc --profile default
@@ -1710,6 +1710,8 @@ when any are listed. No keyring access, no network calls.
 `data.profile` is present only when the name resolves to a saved profile, in `approve list` and `approve gc` alike. `data.expired_count` always reports the number of expired entries regardless of `--include-expired`, so the operator can tell whether `approve gc` is due even when expired entries are hidden.
 
 For a consumed x402 approval, the tombstone's `tx_hash` holds the payment digest. It is not a chain transaction hash. Protected payments hash the final envelope's base64 text. Standard testnet hashes the signed authorization entries' XDR vector. JSON reports it redacted in `summary.tx_hash_redacted`. Its table row reads `spent (X402Payment), payment digest <redacted digest>, outcome <outcome>`.
+
+For a consumed MPP approval, `tx_hash` holds the charge digest: the SHA-256 that the approval's attestation covers. It is not a transaction hash either. The commit writes it before it signs, so the outcome is `unknown`. Whether the charge is paid is in `mpp authorization status`. Its table row reads `spent (MppChargeSimulated), charge digest <redacted digest>, outcome unknown`.
 
 `attested` is `true` only for a request entry that holds unspent consent, and a `Consumed` entry reports `false`. To see that an approval was attested, read `approve status`, whose `state` is `attested` while the consent is unspent, or the `approval_attested` audit row.
 

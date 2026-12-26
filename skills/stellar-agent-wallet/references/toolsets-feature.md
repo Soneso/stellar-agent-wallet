@@ -549,7 +549,7 @@ stellar-agent toolsets uninstall balance-reporter
 | Code | Cause |
 |---|---|
 | `toolset.not_installed` | Named toolset has no pin record. |
-| `toolset.pin_unverifiable` | The pin record does not verify under the installation's pin key (edited, written under another key, or carrying no authentication tag), or no pin key exists. Uninstall the toolset and install it again. |
+| `toolset.pin_unverifiable` | The pin record does not verify under the installation's pin key (edited, written under another key, or carrying no authentication tag), or no pin key exists. Uninstall the toolset and install it again, or install it with `--force --allow-downgrade`. |
 | `toolset.content_digest_mismatch` | The on-disk `TOOLSET.md` differs from the digest in the pin record, or cannot be read. Through MCP it arrives inside a `toolset.enforcement_error:` internal error. Reinstall the toolset. |
 | `toolset.unknown_action` | Action does not resolve through the matrix (includes any signing tool named directly other than the two gated tools). |
 | `toolset.capability_not_declared` | Resolved tool's capability is not in the toolset's declared set. |

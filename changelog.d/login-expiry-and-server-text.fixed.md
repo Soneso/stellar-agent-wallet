@@ -1,0 +1,3 @@
+- A SEP-10 login checks the expiry of the challenge again before it signs, with `sep10.challenge_expired`. On a protected profile, `stellar_x402_authenticated_payment` also checks it before it uses the approval, so the approval stays usable. The error text asks to start the login again.
+- The error for a session token of another account shows the server's text quoted and escaped. Before, a library caller received control characters of the server unchanged.
+- Library callers: `Challenge::check_time` and `PreparedEphemeralAuth::check_time` of `stellar_agent_sep10` are new.

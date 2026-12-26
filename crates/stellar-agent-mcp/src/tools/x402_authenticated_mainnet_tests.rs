@@ -48,7 +48,8 @@ use crate::tools::common::tests::mainnet::{HookGuard, ReadOnlyDir};
 use crate::tools::common::{GatedApprovalKind, verify_attestation_subject_gate, x402_value_leg};
 pub(super) use crate::tools::sep10_double::HOME;
 use crate::tools::sep10_double::{
-    Sep10Double, WEB_AUTH_DOMAIN, envelope_payload_hash, server_key, strkey,
+    CHALLENGE_VALID_BEFORE_SECS, Sep10Double, WEB_AUTH_DOMAIN, envelope_payload_hash, server_key,
+    strkey,
 };
 
 const TOOL: &str = "stellar_x402_authenticated_payment";
@@ -1544,6 +1545,35 @@ async fn a_refused_challenge_spends_no_approval() {
     assert_eq!(used_message_record(&run.f)["state"], "used");
 }
 
+/// A challenge that expires between its fetch and the mint writes no record,
+/// so the approval stays unspent and a following call 2 accepts.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn a_challenge_expired_before_the_mint_spends_no_approval() {
+    const LIFETIME_SECS: u64 = 60;
+    let run = Run::new().await;
+    let approval = run.prepare().await;
+    *run.double.control.challenge_lifetime_secs.lock().unwrap() = Some(LIFETIME_SECS);
+    // The fetch reads the system clock, and the mint reads this one.
+    let clock = stellar_agent_network::clock::set_now_ms_for_test(
+        stellar_agent_core::timefmt::now_unix_ms().unwrap() + 2 * LIFETIME_SECS * 1_000,
+    );
+    let result = run.pay(HOME, &approval).await;
+    drop(clock);
+    assert_eq!(
+        result["error"]["code"], "identity.sep10_auth_failed",
+        "{result}"
+    );
+    assert_eq!(run.double.posts().await, 0);
+    assert!(authorizations(&run.f).is_empty());
+    assert!(signings().is_empty());
+    *run.double.control.challenge_lifetime_secs.lock().unwrap() = None;
+    let accepted = run.pay(HOME, &approval).await;
+    assert_accepted(&run, &approval, &accepted).await;
+}
+
 /// A SEP-10 failure after the Message consume keeps the record used, mints
 /// no intent and releases nothing.
 #[tokio::test]
@@ -2173,8 +2203,10 @@ async fn the_sibling_refuses_a_corrupted_signature() {
 async fn the_identity_gate_refuses_a_future_created_approval() {
     let b = Boundary::new().await;
     let (entry, approval) = b.approval().await;
+    // The challenge stays valid at half of its time before the fetch, so only
+    // the approval is from the future.
     let _clock = stellar_agent_network::clock::set_now_ms_for_test(
-        entry.created_at_unix_ms - 8 * 24 * 60 * 60 * 1000,
+        entry.created_at_unix_ms - CHALLENGE_VALID_BEFORE_SECS * 1_000 / 2,
     );
     let guard =
         b.f.server

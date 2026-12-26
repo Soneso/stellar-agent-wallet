@@ -358,6 +358,15 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
         } if original_kind_name == "RuleProposalSimulated" => format!(
             "spent ({original_kind_name}), proposal digest {tx_hash_redacted}, outcome {outcome}"
         ),
+        // An MPP tombstone holds the subject digest of the approval, written
+        // before the charge is signed.
+        ApprovalSummaryView::Consumed {
+            original_kind_name,
+            tx_hash_redacted,
+            outcome,
+        } if original_kind_name == "MppChargeSimulated" => format!(
+            "spent ({original_kind_name}), charge digest {tx_hash_redacted}, outcome {outcome}"
+        ),
         ApprovalSummaryView::Consumed {
             original_kind_name,
             tx_hash_redacted,
@@ -1283,6 +1292,16 @@ mod tests {
         assert_eq!(
             render_summary_line(&view),
             format!("spent (RuleProposalSimulated), proposal digest {redacted}, outcome confirmed")
+        );
+    }
+
+    /// A consumed MPP approval names its value as the charge digest.
+    #[test]
+    fn a_consumed_mpp_approval_names_the_charge_digest() {
+        let (view, redacted) = consumed_view(stellar_agent_core::approval::fixtures::mpp_pending());
+        assert_eq!(
+            render_summary_line(&view),
+            format!("spent (MppChargeSimulated), charge digest {redacted}, outcome confirmed")
         );
     }
 

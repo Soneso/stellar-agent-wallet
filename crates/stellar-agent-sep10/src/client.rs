@@ -669,7 +669,7 @@ fn parse_answer<T: serde::de::DeserializeOwned>(
 ///
 /// - [`Sep10Error::HttpError`] if `SystemTime::now()` predates the Unix epoch
 ///   (impossible on any real OS; included for type completeness).
-fn system_time_unix_secs() -> Result<u64, Sep10Error> {
+pub(crate) fn system_time_unix_secs() -> Result<u64, Sep10Error> {
     now_unix_ms().map(|ms| ms / 1_000).map_err(|err| match err {
         WalletLifecycleError::ClockError {
             source: Some(source),

@@ -126,9 +126,11 @@ printf '%s' '<lowercase-transaction-hash>' | \
     --authorization-id <authorization-id> --reference-stdin
 ```
 
-State maintenance is explicit and audited. It retains live replay markers and
-all indeterminate records, and removes only expired terminal records after the
-30-day retention window:
+State maintenance is explicit and audited. It closes expired charges, also one
+that a stopped process left in `authorizing` or `delivery_pending`. After that,
+`approve gc` can collect the spent approval of the charge. It retains live replay
+markers and all indeterminate records, and removes only expired terminal records
+after the 30-day retention window:
 
 ```bash
 printf '%s' 'scheduled retention cleanup' | \
@@ -207,11 +209,15 @@ These are three separate facts:
    of the inner transaction. `failed` speaks about the transaction you named, not
    about the charge. A failed transaction does not use up the nonce of the signed
    entry. The server can settle the same charge with another transaction until
-   the signature expires.
+   the signature expires. Reconcile that transaction too: its settlement
+   replaces the failure. The status then reads `settled` and keeps the failure
+   as `superseded_failure`.
 
 `authorized_withheld` and `indeterminate` are no-fallback states. The former
 means a credential was constructed but a final delivery gate failed; the latter
 means key access or accounting may have begun and safe replay cannot be proven.
+The status also shows them after the expiry of a charge whose commit was
+interrupted.
 In both cases, inspect status and audit records and reconcile any known
 transaction. Never sign again for the same charge.
 
@@ -232,6 +238,10 @@ live, matching attestation at every commit attempt, even if its status is `ready
 A missing, expired, rejected or replaced approval returns `mpp.approval_invalid`.
 The same code covers a transport, authority, target or simulated fee that
 differs from the prepared charge.
+
+A commit spends its approval before it signs. `approve list` then shows the row
+as `spent`, and `approve status` reports the state `consumed`. A rejection that arrives while the
+commit reads the ledger still stops the charge with `mpp.approval_invalid`.
 
 A commit reads the latest ledger before it claims the authorization. If that
 read fails, the commit returns `mpp.simulation_failed`, books no budget and
@@ -271,8 +281,11 @@ every store state, including a profile with no MPP state, so the answer never
 reveals whether a profile has one.
 
 `wallet.clock_error` means the host clock cannot be read. Every MPP command and
-tool reads it once, before it opens the store, and the refusal changes no MPP
-state. Correct the host clock and retry.
+tool reads it before it opens the store, and that refusal changes no MPP state.
+`mpp charge authorize` and `stellar_mpp_charge_commit` read it again before they
+sign. A refusal there signs nothing and leaves the charge usable. Correct the
+host clock and retry. Over MCP the nonce of that commit is spent, so prepare the
+same challenge again.
 
 Verified version 1 MPP history, which carries no generation, is adopted once on
 open, with an audit row naming the profile and generation. An invalid file or a

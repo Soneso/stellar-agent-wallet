@@ -912,7 +912,8 @@ impl MppAuthorizationStore {
         self.transition(authorization_id, AuthorizationStatus::Authorized, now_unix)
     }
 
-    /// Marks an ambiguous post-key-access failure that must never be retried.
+    /// Marks a failure after the policy budget may have been booked or key access
+    /// began, which must never be retried.
     ///
     /// # Errors
     ///
@@ -929,7 +930,8 @@ impl MppAuthorizationStore {
         )
     }
 
-    /// Marks a claimed authorization as failed before signer access.
+    /// Marks a claimed authorization as failed before policy accounting and
+    /// signer access.
     ///
     /// # Errors
     ///
@@ -1028,8 +1030,9 @@ impl MppAuthorizationStore {
     /// # Errors
     ///
     /// Returns `mpp.reconciliation_unavailable` when a recorded receipt names
-    /// another transaction, and a conflict when a contradictory verified
-    /// outcome already exists.
+    /// another transaction, and `mpp.receipt_conflict` when a contradictory
+    /// verified outcome already exists. A settlement does not contradict a
+    /// verified failure: it replaces the failure, and the record keeps both.
     pub fn record_ledger_outcome(
         &self,
         authorization_id: &str,
@@ -1060,10 +1063,7 @@ impl MppAuthorizationStore {
                 if same {
                     return Ok(());
                 }
-                return Err(MppError::new(
-                    MppErrorCode::ReceiptConflict,
-                    "ledger outcome conflicts with the recorded result",
-                ));
+                return record.supersede_failure(outcome, now_unix);
             }
             let next = match outcome {
                 LedgerOutcome::Unknown => return Ok(()),
@@ -1075,8 +1075,9 @@ impl MppAuthorizationStore {
         })
     }
 
-    /// Prunes only expired terminal records older than the retention window.
-    /// Indeterminate records are retained for operator diagnosis.
+    /// Closes every expired record that is still open, then removes the terminal
+    /// records older than the retention window. Indeterminate records are
+    /// retained for operator diagnosis.
     ///
     /// # Errors
     ///
@@ -1087,8 +1088,8 @@ impl MppAuthorizationStore {
             .ok_or_else(MppError::state_unavailable)?;
         self.mutate(|wire| {
             for record in &mut wire.records {
-                if record.is_expired_unresolved(now_unix) {
-                    record.transition(AuthorizationStatus::ExpiredUnresolved, now_unix)?;
+                if let Some(status) = record.expired_status(now_unix) {
+                    record.transition(status, now_unix)?;
                 }
             }
             let before = wire.records.len();

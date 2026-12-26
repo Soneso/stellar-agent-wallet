@@ -31,8 +31,8 @@ pub use reconcile::{
     TransactionStatus, reconcile_transaction,
 };
 pub use service::{
-    ApprovalDisposition, AuthorizationPreview, AuthorizationStatusView, AuthorizedCharge,
-    BeforeSignError, WithheldCharge, authorization_status, commit_authorization,
+    ApprovalDisposition, ApprovalStoreOpener, AuthorizationPreview, AuthorizationStatusView,
+    AuthorizedCharge, BeforeSignError, WithheldCharge, authorization_status, commit_authorization,
     persist_prepared_authorization, verify_pending_approval,
 };
 pub use sponsored::{

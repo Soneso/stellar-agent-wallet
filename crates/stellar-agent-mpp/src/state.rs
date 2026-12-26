@@ -52,19 +52,23 @@ pub enum AuthorizationStatus {
     DeliveryPending,
     /// Credential delivery gates cleared and one-shot return was attempted.
     Authorized,
-    /// A delivery gate failed after credential construction.
+    /// A delivery gate failed after credential construction, or the process
+    /// ended before the gates cleared.
     AuthorizedWithheld,
     /// A receipt was reported by the trusted host.
     ReceiptObserved,
     /// Ledger reconciliation verified successful settlement.
     Settled,
-    /// Ledger reconciliation verified failure.
+    /// Ledger reconciliation verified a failure, or the commit stopped after the
+    /// claim because the approval could not be saved as spent. Only the first
+    /// kind has a ledger outcome.
     Failed,
     /// Policy refused admission before window accounting or credential construction.
     Refused,
     /// Authorization expired without a verified outcome.
     ExpiredUnresolved,
-    /// Key access began and the result cannot safely be retried.
+    /// The commit stopped, or its process ended, after the policy budget may have
+    /// been booked or key access began, so it cannot safely be retried.
     Indeterminate,
 }
 
@@ -81,6 +85,14 @@ impl AuthorizationStatus {
                 | Self::AuthorizedWithheld
                 | Self::Indeterminate
         )
+    }
+
+    /// Returns whether the pending store may drop a spent approval of a charge
+    /// in this state. No commit can claim the charge again, so the record
+    /// refuses a restored copy of the approval.
+    #[must_use]
+    pub const fn allows_approval_collection(self) -> bool {
+        self.is_terminal() || matches!(self, Self::Authorized | Self::ReceiptObserved)
     }
 
     const fn allows(self, next: Self) -> bool {
@@ -163,6 +175,9 @@ pub struct AuthorizationRecord {
     credential_digest: Option<[u8; 32]>,
     host_observation: Option<HostObservation>,
     ledger_outcome: LedgerOutcome,
+    /// The verified failure that a later settlement replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    superseded_failure: Option<LedgerOutcome>,
     policy_accounted: bool,
 }
 
@@ -198,6 +213,7 @@ impl AuthorizationRecord {
             credential_digest: None,
             host_observation: None,
             ledger_outcome: LedgerOutcome::Unknown,
+            superseded_failure: None,
             policy_accounted: false,
         })
     }
@@ -246,10 +262,24 @@ impl AuthorizationRecord {
         self.status
     }
 
-    /// Returns whether this record has reached or passed expiry while still in
-    /// a status that transitions to [`AuthorizationStatus::ExpiredUnresolved`].
-    pub(crate) const fn is_expired_unresolved(&self, now_unix: i64) -> bool {
-        self.expires_at <= now_unix && self.status.allows(AuthorizationStatus::ExpiredUnresolved)
+    /// Returns the status that closes this record at `now_unix`. It is `None`
+    /// before the expiry and for a status that the expiry does not change.
+    ///
+    /// A claimed record is one whose process ended during the commit. After the
+    /// expiry no signature of the charge can be used, so it is closed as the
+    /// commit closes a failure at the same step.
+    pub(crate) const fn expired_status(&self, now_unix: i64) -> Option<AuthorizationStatus> {
+        if self.expires_at > now_unix {
+            return None;
+        }
+        match self.status {
+            AuthorizationStatus::Authorizing => Some(AuthorizationStatus::Indeterminate),
+            AuthorizationStatus::DeliveryPending => Some(AuthorizationStatus::AuthorizedWithheld),
+            status if status.allows(AuthorizationStatus::ExpiredUnresolved) => {
+                Some(AuthorizationStatus::ExpiredUnresolved)
+            }
+            _ => None,
+        }
     }
 
     /// Returns the effective challenge expiry.
@@ -292,6 +322,12 @@ impl AuthorizationRecord {
     #[must_use]
     pub const fn ledger_outcome(&self) -> &LedgerOutcome {
         &self.ledger_outcome
+    }
+
+    /// Returns the verified ledger failure that a later settlement replaced.
+    #[must_use]
+    pub const fn superseded_failure(&self) -> Option<&LedgerOutcome> {
+        self.superseded_failure.as_ref()
     }
 
     /// Reconstructs and revalidates the prepared transaction artifact.
@@ -382,6 +418,11 @@ impl AuthorizationRecord {
             }
             (LedgerOutcome::Unknown, _) => {}
         }
+        match (&self.superseded_failure, self.status) {
+            (None, _)
+            | (Some(LedgerOutcome::Failed { ledger: 1.., .. }), AuthorizationStatus::Settled) => {}
+            _ => return Err(MppError::state_unavailable()),
+        }
         let prepared = self.prepared_charge()?;
         if prepared.selected().effective_expires_at() != self.expires_at {
             return Err(MppError::state_unavailable());
@@ -437,6 +478,40 @@ impl AuthorizationRecord {
     pub(crate) fn set_ledger_outcome(&mut self, outcome: LedgerOutcome) {
         self.ledger_outcome = outcome;
     }
+
+    /// Replaces a verified ledger failure with the verified settlement
+    /// `outcome` and keeps the failure.
+    ///
+    /// A failed transaction does not use up the nonce of the signed entry, so
+    /// the server can settle the charge with another transaction. A record that
+    /// failed before signing has no ledger outcome and stays failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `mpp.receipt_conflict` unless the record holds a verified ledger
+    /// failure and `outcome` is a settlement, both in a ledger above 0.
+    pub(crate) fn supersede_failure(
+        &mut self,
+        outcome: LedgerOutcome,
+        now_unix: i64,
+    ) -> Result<(), MppError> {
+        if self.status != AuthorizationStatus::Failed
+            || !matches!(
+                self.ledger_outcome,
+                LedgerOutcome::Failed { ledger: 1.., .. }
+            )
+            || !matches!(outcome, LedgerOutcome::Settled { ledger: 1.., .. })
+        {
+            return Err(MppError::new(
+                MppErrorCode::ReceiptConflict,
+                "ledger outcome conflicts with the recorded result",
+            ));
+        }
+        self.superseded_failure = Some(std::mem::replace(&mut self.ledger_outcome, outcome));
+        self.status = AuthorizationStatus::Settled;
+        self.updated_at = self.updated_at.max(now_unix);
+        Ok(())
+    }
 }
 
 impl fmt::Debug for AuthorizationRecord {
@@ -459,6 +534,7 @@ impl fmt::Debug for AuthorizationRecord {
             )
             .field("host_observation", &self.host_observation)
             .field("ledger_outcome", &self.ledger_outcome)
+            .field("superseded_failure", &self.superseded_failure)
             .field("policy_accounted", &self.policy_accounted)
             .finish()
     }
@@ -743,6 +819,78 @@ mod tests {
         let mut record = base.clone();
         record.expires_at += 1;
         assert_invalid(&record);
+
+        // A replaced failure stands only beside a settlement.
+        let failure = |ledger| LedgerOutcome::Failed {
+            ledger,
+            reconciled_at: now,
+        };
+        let settlement = |ledger| LedgerOutcome::Settled {
+            ledger,
+            reconciled_at: now,
+        };
+        let mut settled = base.clone();
+        settled.status = AuthorizationStatus::Settled;
+        settled.credential_digest = Some([1; 32]);
+        settled.ledger_outcome = settlement(2);
+        settled.superseded_failure = Some(failure(1));
+        settled.validate().expect("settlement after a failure");
+        for superseded in [failure(0), settlement(1), LedgerOutcome::Unknown] {
+            let mut record = settled.clone();
+            record.superseded_failure = Some(superseded);
+            assert_invalid(&record);
+        }
+        for (status, outcome) in [
+            (AuthorizationStatus::Authorized, LedgerOutcome::Unknown),
+            (
+                AuthorizationStatus::AuthorizedWithheld,
+                LedgerOutcome::Unknown,
+            ),
+            (AuthorizationStatus::ReceiptObserved, LedgerOutcome::Unknown),
+            (AuthorizationStatus::Failed, LedgerOutcome::Unknown),
+            (AuthorizationStatus::Failed, failure(2)),
+            (
+                AuthorizationStatus::ExpiredUnresolved,
+                LedgerOutcome::Unknown,
+            ),
+            (AuthorizationStatus::Indeterminate, LedgerOutcome::Unknown),
+        ] {
+            let mut record = settled.clone();
+            record.status = status;
+            record.ledger_outcome = outcome;
+            record.superseded_failure = None;
+            record.validate().expect("valid without a replaced failure");
+            record.superseded_failure = Some(failure(1));
+            assert_invalid(&record);
+        }
+
+        // Only a settlement replaces a verified failure, both in a real ledger.
+        let mut failed = settled.clone();
+        failed.status = AuthorizationStatus::Failed;
+        failed.ledger_outcome = failure(1);
+        failed.superseded_failure = None;
+        for outcome in [settlement(0), failure(2), LedgerOutcome::Unknown] {
+            let error = failed
+                .clone()
+                .supersede_failure(outcome, now)
+                .expect_err("no settlement");
+            assert_eq!(error.code(), "mpp.receipt_conflict");
+        }
+        let mut without_ledger = failed.clone();
+        without_ledger.ledger_outcome = failure(0);
+        assert_eq!(
+            without_ledger
+                .supersede_failure(settlement(2), now)
+                .expect_err("no real failure")
+                .code(),
+            "mpp.receipt_conflict"
+        );
+        failed
+            .supersede_failure(settlement(2), now)
+            .expect("the settlement replaces the failure");
+        assert_eq!(failed.status(), settled.status());
+        assert_eq!(failed.ledger_outcome(), settled.ledger_outcome());
+        assert_eq!(failed.superseded_failure(), Some(&failure(1)));
 
         let mut serialized = serde_json::to_value(&base).expect("serialize record");
         serialized["prepared"]["payer"] = Value::String("invalid".to_owned());

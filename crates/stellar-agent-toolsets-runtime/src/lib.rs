@@ -94,8 +94,8 @@ use stellar_agent_toolsets::parse::read_toolset_md;
 use stellar_agent_toolsets::{Capability, CapabilitySet, sanitise_display};
 pub use stellar_agent_toolsets_install::PinKey;
 use stellar_agent_toolsets_install::{
-    TOOLSETS_LOCK_FILE_NAME, ToolsetInstallError, ToolsetPinRecord, ToolsetsReadLock,
-    lock_existing_toolsets_shared, lock_toolsets_shared,
+    PIN_RECORD_REMEDY, TOOLSETS_LOCK_FILE_NAME, ToolsetInstallError, ToolsetPinRecord,
+    ToolsetsReadLock, lock_existing_toolsets_shared, lock_toolsets_shared,
 };
 use tracing::debug;
 
@@ -220,7 +220,7 @@ pub fn list_pinned_toolsets(
             Err(ToolsetInstallError::PinRecordUnverifiable { .. }) => {
                 tracing::warn!(
                     package = %pkg_name,
-                    "pin record does not verify; skipping (uninstall and install the toolset again)"
+                    "pin record does not verify; skipping ({PIN_RECORD_REMEDY})"
                 );
                 continue;
             }
@@ -2056,9 +2056,25 @@ mod tests {
         }
         add_stored_capability(toolsets_root, "beta-toolset", "propose-transaction");
 
+        let (capture, _guard) = stellar_agent_test_support::WarningCapture::capture(Some(
+            "stellar_agent_toolsets_runtime",
+        ));
         let list = list_pinned_toolsets(toolsets_root, Some(test_pin_key())).unwrap();
         let names: Vec<&str> = list.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, vec!["alpha-toolset"]);
+        assert_eq!(
+            capture.seen(),
+            [[
+                ("package".to_owned(), "beta-toolset".to_owned()),
+                (
+                    "message".to_owned(),
+                    "pin record does not verify; skipping (uninstall the toolset and install it \
+                     again, or install it with --force --allow-downgrade)"
+                        .to_owned()
+                ),
+            ]
+            .into()]
+        );
         assert!(
             list_pinned_toolsets(toolsets_root, None)
                 .unwrap()

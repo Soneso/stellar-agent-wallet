@@ -6,7 +6,8 @@ use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::{
     approval::{
-        AttestationBinding,
+        AttestationBinding, ConsumedOutcome,
+        mpp::approval_subject,
         store::{PendingApproval, PendingApprovalStore},
     },
     audit_log::{AuditEntry, BindingCheck, PolicyDecision, ValueLegRecord},
@@ -120,6 +121,9 @@ pub struct AuthorizationStatusView {
     pub receipt_observed: bool,
     /// Independently verified ledger outcome.
     pub ledger_outcome: crate::LedgerOutcome,
+    /// Verified ledger failure that the settlement in `ledger_outcome` replaced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_failure: Option<crate::LedgerOutcome>,
 }
 
 /// Non-secret data passed to the mandatory pre-delivery audit gate.
@@ -152,7 +156,7 @@ pub struct WithheldCharge<'a> {
     /// A failure inside the sponsored commit is `pre_signing` before the sign
     /// call, `signing` from the sign call to just before the signed
     /// re-simulation send, and `resimulation` at or after that send. The
-    /// other labels name the gate that refused: `policy_refusal`,
+    /// other labels name the gate that refused: `approval_spend`, `policy_refusal`,
     /// `policy_refusal_persist_failed`, `policy_accounting`, `policy_state`,
     /// `credential_encoding`, `delivery_state`, `authorization_audit`, and
     /// `final_state`.
@@ -180,6 +184,9 @@ impl std::fmt::Debug for AuthorizedCharge<'_> {
 /// The caller must evaluate policy from [`crate::mpp_value_effects`] before
 /// invoking this function with a validated challenge.
 ///
+/// The insert into `approval_store` also removes the expired spent approvals of
+/// charges that no commit can claim again.
+///
 /// # Errors
 ///
 /// Returns `mpp.network_forbidden` for any passphrase other than testnet.
@@ -202,6 +209,14 @@ pub fn persist_prepared_authorization(
     crate::sponsored::require_testnet(network_passphrase)?;
     let mut record =
         AuthorizationRecord::new(profile_name, network_passphrase, prepared, now_unix)?;
+    if let Some(approvals) = approval_store.as_deref_mut() {
+        let states = state_store.states_by_approval_nonce()?;
+        approvals.allow_collection_with(|entry| {
+            states
+                .get(&entry.approval_nonce)
+                .is_some_and(|status| status.allows_approval_collection())
+        });
+    }
 
     if let Some(existing) = state_store.find_for_prepare(&record, now_unix)? {
         if disposition == ApprovalDisposition::RequireApproval
@@ -393,11 +408,9 @@ pub fn authorization_status(
     now_unix: i64,
 ) -> Result<AuthorizationStatusView, MppError> {
     let record = state_store.load(authorization_id)?;
-    let status = if record.is_expired_unresolved(now_unix) {
-        AuthorizationStatus::ExpiredUnresolved
-    } else {
-        record.status()
-    };
+    let status = record
+        .expired_status(now_unix)
+        .unwrap_or_else(|| record.status());
     Ok(AuthorizationStatusView {
         authorization_id: record.authorization_id().to_owned(),
         status,
@@ -408,6 +421,7 @@ pub fn authorization_status(
         credential_constructed: record.credential_constructed(),
         receipt_observed: record.host_observation().is_some(),
         ledger_outcome: record.ledger_outcome().clone(),
+        superseded_failure: record.superseded_failure().cloned(),
     })
 }
 
@@ -447,7 +461,23 @@ pub fn accounting_error(
     }
 }
 
+/// Opens the pending-approval store of the profile for one step of a commit.
+///
+/// The commit drops the store before it sends a request, so that `approve` and
+/// `approve serve` can use it meanwhile.
+pub type ApprovalStoreOpener<'a> =
+    dyn Fn() -> Result<PendingApprovalStore, MppError> + Send + Sync + 'a;
+
 /// Claims, accounts, signs, audits, and releases one credential.
+///
+/// `open_approvals` is `None` when the charge carries no approval. The approval
+/// is verified before the ledger read and again after it, together with the
+/// claim, so that a rejection or an expiry during the read wins. The approval
+/// is spent right after the claim, before `before_sign` runs.
+///
+/// The second check, the claim and the lifetime of the signature use the time
+/// after the ledger read: `now_unix` plus the seconds the read took. No other
+/// wait is counted, so the caller reads `now_unix` directly before the call.
 ///
 /// `before_sign` must re-evaluate policy and durably record window usage for
 /// the supplied exact `ValueEffects`. `before_delivery` is the mandatory audit
@@ -460,7 +490,10 @@ pub fn accounting_error(
 ///
 /// Returns `mpp.network_forbidden` for any passphrase other than testnet.
 /// Returns the refusals of a challenge too close to its expiry and of a failed
-/// ledger read before the claim, which leaves the authorization usable.
+/// ledger read before the claim, which leaves the authorization usable. The
+/// error of `open_approvals` and an approval that became invalid during the
+/// ledger read also leave the charge unclaimed. An approval that cannot be
+/// saved as spent ends the charge as failed with `mpp.state_unavailable`.
 /// Fails closed on missing/invalid approval, replay, policy/accounting gate,
 /// signing/re-simulation, state persistence, or delivery-audit failure. The
 /// error is the one that stopped the commit: a transition that fails while
@@ -471,7 +504,7 @@ pub fn accounting_error(
 )]
 pub async fn commit_authorization<BeforeSign, BeforeDelivery, OnWithheld>(
     state_store: &MppAuthorizationStore,
-    approval_store: Option<&PendingApprovalStore>,
+    open_approvals: Option<&ApprovalStoreOpener<'_>>,
     approval_key: Option<&[u8; 32]>,
     binding: &stellar_agent_core::approval::AttestationBinding<'_>,
     authorization_id: &str,
@@ -493,26 +526,51 @@ where
     OnWithheld: FnMut(&WithheldCharge<'_>),
 {
     crate::sponsored::require_testnet(network_passphrase)?;
-    let checked = verify_pending_approval(
-        state_store,
-        approval_store,
-        approval_key,
-        binding,
-        authorization_id,
-        now_unix,
-    )?;
+    let open = || open_approvals.map(|open| open()).transpose();
+    let verify = |approvals: Option<&PendingApprovalStore>, now_unix| {
+        verify_pending_approval(
+            state_store,
+            approvals,
+            approval_key,
+            binding,
+            authorization_id,
+            now_unix,
+        )
+    };
+    // The store closes with this statement: no request runs under its lock.
+    let checked = verify(open()?.as_ref(), now_unix)?;
 
     let prepared = checked.prepared_charge()?;
     // The read precedes the claim, so a failed request leaves the
     // authorization usable and books nothing.
-    let (latest_ledger, remaining_secs) =
-        crate::sponsored::latest_ledger_for_commit(&prepared, now_unix, rpc).await?;
+    let read = crate::sponsored::latest_ledger_for_commit(&prepared, now_unix, rpc).await?;
     let payer = prepared.payer().to_owned();
+    // The owner can reject the approval during the read, so it is verified
+    // again, and one open store covers this check, the claim and the spending.
+    let approvals = open()?;
+    let checked = verify(approvals.as_ref(), read.finished_unix)?;
     let mut record = state_store.claim(
         authorization_id,
-        now_unix,
+        read.finished_unix,
         Some((&checked, prepared.artifact_hash())),
     )?;
+    let spent = approvals
+        .zip(record.approval_nonce())
+        .is_none_or(|(approvals, nonce)| {
+            let subject = approval_subject(record.fingerprint(), prepared.artifact_hash());
+            spend_approval(approvals, nonce, &subject)
+        });
+    if !spent {
+        notify_withheld(
+            &record,
+            state_store.mark_failed(authorization_id, now_unix),
+            "approval_spend",
+            false,
+            false,
+            &mut on_withheld,
+        );
+        return Err(MppError::state_unavailable());
+    }
     let effects = crate::mpp_value_effects(prepared.selected());
     if let Err(error) = before_sign(&record, &prepared, &effects) {
         return match error {
@@ -566,8 +624,7 @@ where
     // the sign call to just before the send, and `resimulation` at or after it.
     let (credential, request) = match crate::sponsored::commit_sponsored_staged(
         prepared,
-        latest_ledger,
-        remaining_secs,
+        read,
         network_passphrase,
         signer,
         rpc,
@@ -653,6 +710,22 @@ where
     })
 }
 
+/// Saves the approval of a claimed charge as spent on `subject`, closes the
+/// store, and returns whether the spent entry was saved.
+fn spend_approval(mut approvals: PendingApprovalStore, nonce: &str, subject: &[u8; 32]) -> bool {
+    match approvals.consume(nonce, &hex::encode(subject), ConsumedOutcome::Unknown) {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::warn!("mpp: the approval of a claimed charge is absent or already spent");
+            false
+        }
+        Err(error) => {
+            tracing::warn!(%error, "mpp: the approval of a claimed charge was not saved as spent");
+            false
+        }
+    }
+}
+
 /// Reports a withheld charge once, with the record its terminal `transition`
 /// returned. A failed transition is logged, and `held` is reported instead.
 fn notify_withheld<OnWithheld>(
@@ -726,6 +799,9 @@ fn authorization_id_hash(authorization_id: &str) -> String {
 /// - `audit_binding` is [`BindingCheck::Enforce`] for a persisted profile and
 ///   [`BindingCheck::CheckOnly`] for a synthesized one.
 ///
+/// The caller reads `now_unix` directly before the call, as
+/// [`commit_authorization`] requires.
+///
 /// The caller drains the audit outbox before the call, so that a queued consent
 /// row is in the log before the signing key is used, unless the drain defers
 /// the batch.
@@ -743,7 +819,7 @@ fn authorization_id_hash(authorization_id: &str) -> String {
 )]
 pub async fn commit_with_audit(
     state_store: &MppAuthorizationStore,
-    approval_store: Option<&PendingApprovalStore>,
+    open_approvals: Option<&ApprovalStoreOpener<'_>>,
     approval_key: Option<&[u8; 32]>,
     binding: &AttestationBinding<'_>,
     authorization_id: &str,
@@ -764,7 +840,7 @@ pub async fn commit_with_audit(
     let wallet_refusal: Mutex<Option<WalletError>> = Mutex::new(None);
     commit_authorization(
         state_store,
-        approval_store,
+        open_approvals,
         approval_key,
         binding,
         authorization_id,
@@ -999,12 +1075,17 @@ mod tests {
         reason = "test fixtures use expect for concise setup"
     )]
 
-    use std::sync::{Arc, Barrier};
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, Barrier},
+    };
 
     use serde_json::json;
     use stellar_agent_core::{
+        approval::store::MPP_APPROVAL_MAX_TTL_MS,
         policy::{McpToolRegistration, NoopPolicyEngine, ToolValueKind},
         profile::{ProtectionSetting, caip2::TESTNET_PASSPHRASE},
+        protocol_consts::ESTIMATED_LEDGER_CLOSE_SECONDS,
     };
     use tempfile::TempDir;
 
@@ -1012,7 +1093,7 @@ mod tests {
     use crate::{
         CredentialOutput, ReceiptInput,
         challenge::tests::{mcp_challenge, mcp_input, request},
-        limits::MAX_CHALLENGE_LIFETIME_SECS,
+        limits::{MAX_CHALLENGE_LIFETIME_SECS, MIN_CHALLENGE_LIFETIME_SECS},
         parse_receipt, select_and_validate,
         sponsored::tests::{
             PREPARED_LEDGER, prepared_fixture, prepared_fixture_expiring,
@@ -1023,8 +1104,461 @@ mod tests {
 
     const NOW: i64 = 1_700_000_000;
 
+    /// The lifetime of an approval, also used for challenges that end with it.
+    const APPROVAL_TTL_SECS: i64 = (MPP_APPROVAL_MAX_TTL_MS / 1_000).cast_signed();
+
+    /// The wait of a slow ledger answer. It is just over one second, because a
+    /// commit counts the wait in whole seconds.
+    const SLOW_READ: std::time::Duration = std::time::Duration::from_millis(1_050);
+
     fn store(directory: &TempDir) -> MppAuthorizationStore {
         crate::store::tests::test_store(directory.path().join("mpp.state"), [7; 32])
+    }
+
+    /// The key that attests the approvals of these tests.
+    const ATTESTATION_KEY: [u8; 32] = [0x42; 32];
+
+    fn binding() -> AttestationBinding<'static> {
+        AttestationBinding::new("mpp-profile", "stellar:testnet")
+    }
+
+    fn open_approvals(path: &Path) -> Result<PendingApprovalStore, MppError> {
+        PendingApprovalStore::open(path.to_path_buf())
+            .map_err(|error| MppError::approval_store_refusal(&error, MppError::approval_invalid()))
+    }
+
+    /// Attests the pending approval `nonce` in the store at `path` as
+    /// `stellar-agent approve` does.
+    fn attest(path: &Path, nonce: &str) {
+        use stellar_agent_core::approval::{
+            AttestedApprover, ConsentAudit, ConsentAuthorization, Surface, attest_and_persist,
+        };
+        let mut approvals = open_approvals(path).expect("approval store");
+        let entry = approvals.get(nonce).expect("pending entry").clone();
+        let mut audit_writer = stellar_agent_core::audit_log::AuditWriter::open(
+            path.with_file_name("audit").join("audit.jsonl"),
+            None,
+        )
+        .expect("audit writer");
+        attest_and_persist(
+            &mut approvals,
+            &entry,
+            &ATTESTATION_KEY,
+            &binding(),
+            Surface::Cli,
+            ConsentAudit::Writer(&mut audit_writer),
+            ConsentAuthorization::Standard(&AttestedApprover::Local),
+            |_, _| Err("MPP cannot persist a toolset grant".to_owned()),
+        )
+        .expect("attest MPP entry");
+    }
+
+    /// A charge prepared at `now` under an attested approval.
+    struct ApprovedCharge {
+        _directory: TempDir,
+        approvals: PathBuf,
+        state: MppAuthorizationStore,
+        signer: stellar_agent_network::signing::SoftwareSigningKey,
+        rpc: crate::sponsored::tests::DeterministicRpc,
+        preview: AuthorizationPreview,
+        nonce: String,
+        now: i64,
+    }
+
+    impl ApprovedCharge {
+        /// A charge whose challenge expires `lifetime_secs` after the
+        /// preparation.
+        async fn new(lifetime_secs: i64) -> Self {
+            let now =
+                i64::try_from(stellar_agent_core::timefmt::now_unix_ms().expect("clock") / 1_000)
+                    .expect("timestamp fits i64");
+            let directory = TempDir::new().expect("tempdir");
+            let state = store(&directory);
+            let approvals = directory.path().join("approvals.toml");
+            let (prepared, signer, rpc) = prepared_fixture_expiring(now, now + lifetime_secs).await;
+            let preview = persist_prepared_authorization(
+                "mpp-profile",
+                TESTNET_PASSPHRASE,
+                &prepared,
+                ApprovalDisposition::RequireApproval,
+                "424242",
+                now,
+                &state,
+                Some(&mut open_approvals(&approvals).expect("approval store")),
+            )
+            .expect("persist pending approval");
+            let nonce = preview.approval_id.clone().expect("approval nonce");
+            attest(&approvals, &nonce);
+            Self {
+                _directory: directory,
+                approvals,
+                state,
+                signer,
+                rpc,
+                preview,
+                nonce,
+                now,
+            }
+        }
+
+        fn status(&self) -> AuthorizationStatus {
+            self.state
+                .load(&self.preview.authorization_id)
+                .expect("record")
+                .status()
+        }
+
+        fn entry(&self) -> PendingApproval {
+            open_approvals(&self.approvals)
+                .expect("approval store")
+                .get(&self.nonce)
+                .expect("approval entry")
+                .clone()
+        }
+
+        /// Prepares another charge at `at`, which collects the spent approvals,
+        /// and returns whether the approval of this one remains.
+        async fn approval_remains_after_a_prepare(&self, at: i64) -> bool {
+            let (prepared, _, _) = prepared_fixture_expiring(at, at + APPROVAL_TTL_SECS).await;
+            let mut approvals = open_approvals(&self.approvals).expect("approval store");
+            persist_prepared_authorization(
+                "mpp-profile",
+                TESTNET_PASSPHRASE,
+                &prepared,
+                ApprovalDisposition::RequireApproval,
+                "424242",
+                at,
+                &self.state,
+                Some(&mut approvals),
+            )
+            .expect("persist pending approval");
+            approvals.get(&self.nonce).is_some()
+        }
+
+        /// Commits at `at` over `rpc`. Returns the withheld events beside the
+        /// result, and fails the test when the policy books a refused commit.
+        async fn commit(
+            &self,
+            binding: &AttestationBinding<'_>,
+            at: i64,
+            rpc: &(dyn crate::SponsoredRpc + Send + Sync),
+        ) -> (Result<CredentialOutput, MppError>, Vec<WithheldEvent>) {
+            let open = || open_approvals(&self.approvals);
+            let mut booked = false;
+            let mut events = Vec::new();
+            let result = commit_authorization(
+                &self.state,
+                Some(&open),
+                Some(&ATTESTATION_KEY),
+                binding,
+                &self.preview.authorization_id,
+                at,
+                TESTNET_PASSPHRASE,
+                &self.signer,
+                rpc,
+                |_, _, _| {
+                    booked = true;
+                    Ok(())
+                },
+                |_| Ok(()),
+                |event| {
+                    open().expect("the store is closed before the withheld row is written");
+                    events.push((
+                        event.failure_stage,
+                        event.key_access_began,
+                        event.policy_budget_consumed,
+                    ));
+                },
+            )
+            .await;
+            assert_eq!(booked, result.is_ok(), "only a signed charge books budget");
+            (result, events)
+        }
+    }
+
+    /// The stage, key access and budget flags of one withheld event.
+    type WithheldEvent = (&'static str, bool, bool);
+
+    /// Runs a step inside each request of a commit and answers as `inner`.
+    struct SteppedRpc<'a> {
+        inner: &'a crate::sponsored::tests::DeterministicRpc,
+        on_ledger_read: &'a (dyn Fn() + Send + Sync),
+        on_simulation: &'a (dyn Fn() + Send + Sync),
+    }
+
+    #[async_trait::async_trait]
+    impl crate::SponsoredRpc for SteppedRpc<'_> {
+        async fn simulate(
+            &self,
+            envelope: &stellar_xdr::TransactionEnvelope,
+        ) -> Result<stellar_rpc_client::SimulateTransactionResponse, MppError> {
+            (self.on_simulation)();
+            self.inner.simulate(envelope).await
+        }
+
+        async fn latest_ledger(&self) -> Result<u32, MppError> {
+            (self.on_ledger_read)();
+            self.inner.latest_ledger().await
+        }
+    }
+
+    /// The approval store is free during both requests of a commit. The
+    /// approval is spent on its subject digest before the charge is signed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_commit_spends_its_approval_and_locks_no_store_during_a_request() {
+        use stellar_agent_core::approval::ApprovalKind;
+
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        let charge = ApprovedCharge::new(APPROVAL_TTL_SECS).await;
+        let seen = Mutex::new(Vec::new());
+        let look = || {
+            seen.lock()
+                .expect("seen")
+                .push(charge.entry().kind.kind_name());
+        };
+        let rpc = SteppedRpc {
+            inner: &charge.rpc,
+            on_ledger_read: &look,
+            on_simulation: &look,
+        };
+        let (result, events) = charge.commit(&binding(), charge.now + 1, &rpc).await;
+        result.expect("the approved charge commits");
+        assert!(events.is_empty());
+        assert_eq!(
+            *seen.lock().expect("seen"),
+            ["MppChargeSimulated", "Consumed"]
+        );
+        assert_eq!(charge.status(), AuthorizationStatus::Authorized);
+        let record = charge
+            .state
+            .load(&charge.preview.authorization_id)
+            .expect("record");
+        let subject = approval_subject(
+            record.fingerprint(),
+            record.prepared_charge().expect("charge").artifact_hash(),
+        );
+        assert_eq!(
+            charge.entry().kind,
+            ApprovalKind::Consumed {
+                original_kind_name: "MppChargeSimulated".to_owned(),
+                tx_hash: hex::encode(subject),
+                outcome: ConsumedOutcome::Unknown,
+            }
+        );
+    }
+
+    /// A change of the approval store during the ledger read is seen before the
+    /// claim: nothing is signed and the charge stays unclaimed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_commit_checks_the_approval_again_after_the_ledger_read() {
+        const INVALID: &str = "MPP approval is missing, invalid, or expired";
+        const LOCKED: &str = "The MPP state or the approval store is locked";
+
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        for (change, code, message) in [
+            ("rejected", "mpp.approval_invalid", INVALID),
+            ("expired", "mpp.approval_invalid", INVALID),
+            ("busy", "mpp.state_unavailable", LOCKED),
+        ] {
+            // The challenge outlives the approval.
+            let charge = ApprovedCharge::new(MAX_CHALLENGE_LIFETIME_SECS).await;
+            let held = Mutex::new(None);
+            let on_ledger_read = || {
+                if change == "expired" {
+                    std::thread::sleep(SLOW_READ);
+                    return;
+                }
+                let mut approvals = open_approvals(&charge.approvals).expect("the store is free");
+                if change == "rejected" {
+                    let now_ms = unix_secs_to_ms(charge.now).expect("clock");
+                    assert!(
+                        approvals
+                            .reject(&charge.nonce, now_ms, MPP_APPROVAL_MAX_TTL_MS)
+                            .expect("reject")
+                    );
+                } else {
+                    *held.lock().expect("held") = Some(approvals);
+                }
+            };
+            let rpc = SteppedRpc {
+                inner: &charge.rpc,
+                on_ledger_read: &on_ledger_read,
+                on_simulation: &|| unreachable!("nothing is signed"),
+            };
+            let at = if change == "expired" {
+                charge.now + APPROVAL_TTL_SECS - 1
+            } else {
+                charge.now + 1
+            };
+            let (result, events) = charge.commit(&binding(), at, &rpc).await;
+            let error = result.expect_err(change);
+            assert_eq!(error.code(), code, "{change}");
+            assert_eq!(error.message(), message, "{change}");
+            assert!(events.is_empty(), "{change}: nothing was claimed");
+            assert_eq!(
+                charge.status(),
+                AuthorizationStatus::ApprovalPending,
+                "{change}"
+            );
+        }
+    }
+
+    /// The signed entry does not outlive the challenge when the ledger answer is
+    /// slow: its lifetime counts from the time after the answer.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_slow_ledger_answer_does_not_extend_the_signature() {
+        /// The commit starts this many ledgers before the challenge expires. The
+        /// number is whole, so a wait of one second already costs a ledger.
+        const REMAINING_LEDGERS: u32 = 12;
+
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        let charge = ApprovedCharge::new(APPROVAL_TTL_SECS).await;
+        let rpc = SteppedRpc {
+            inner: &charge.rpc,
+            on_ledger_read: &|| std::thread::sleep(SLOW_READ),
+            on_simulation: &|| {},
+        };
+        let remaining_secs = i64::from(REMAINING_LEDGERS * ESTIMATED_LEDGER_CLOSE_SECONDS);
+        let at = charge.now + APPROVAL_TTL_SECS - remaining_secs;
+        let (result, _) = charge.commit(&binding(), at, &rpc).await;
+        let CredentialOutput::Http { authorization } = result.expect("commit") else {
+            unreachable!("HTTP challenge must produce HTTP credential")
+        };
+        let signed_ledgers = signed_expiration(&authorization) - PREPARED_LEDGER;
+        assert!(
+            signed_ledgers < REMAINING_LEDGERS,
+            "the entry lives {signed_ledgers} ledgers after the read"
+        );
+    }
+
+    /// A challenge that comes too close to its expiry during the ledger read
+    /// stops the commit before the claim. The approval ends during the read too,
+    /// so the code shows that the challenge is checked first.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_challenge_that_runs_out_during_the_ledger_read_signs_nothing() {
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        // The last second in which both the approval and the challenge pass.
+        let last_second = APPROVAL_TTL_SECS - 1;
+        let charge = ApprovedCharge::new(last_second + MIN_CHALLENGE_LIFETIME_SECS).await;
+        let rpc = SteppedRpc {
+            inner: &charge.rpc,
+            on_ledger_read: &|| std::thread::sleep(SLOW_READ),
+            on_simulation: &|| unreachable!("nothing is signed"),
+        };
+        let (result, events) = charge
+            .commit(&binding(), charge.now + last_second, &rpc)
+            .await;
+        assert_eq!(
+            result.expect_err("the challenge ran out").code(),
+            "mpp.challenge_expired"
+        );
+        assert!(events.is_empty(), "nothing was claimed");
+        assert_eq!(charge.status(), AuthorizationStatus::ApprovalPending);
+    }
+
+    /// An approval that is not saved as spent ends the claimed charge before
+    /// the policy books it and before the key is used.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_approval_that_cannot_be_spent_signs_nothing() {
+        use stellar_agent_core::approval::store::persist_test_seam::{PersistCall, fail_call};
+
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        let charge = ApprovedCharge::new(APPROVAL_TTL_SECS).await;
+        fail_call(
+            &charge.approvals,
+            PersistCall::CreateTemp,
+            std::io::ErrorKind::PermissionDenied,
+        );
+        let calls = charge.rpc.call_count();
+        let (result, events) = charge.commit(&binding(), charge.now + 1, &charge.rpc).await;
+        assert_eq!(
+            result.expect_err("the approval stays unspent").code(),
+            "mpp.state_unavailable"
+        );
+        assert_eq!(events, [("approval_spend", false, false)]);
+        assert_eq!(charge.rpc.call_count(), calls, "nothing was sent");
+        assert_eq!(charge.status(), AuthorizationStatus::Failed);
+
+        // An absent entry is a `consume` that returns `false`, which ends the
+        // commit in the same way.
+        let approvals = open_approvals(&charge.approvals).expect("approval store");
+        assert!(!spend_approval(
+            approvals,
+            "absent_nonce_value_123",
+            &[1; 32]
+        ));
+    }
+
+    /// Preparing a charge removes the expired spent approval of an earlier one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_prepare_collects_an_expired_spent_approval() {
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        let charge = ApprovedCharge::new(APPROVAL_TTL_SECS).await;
+        let (result, _) = charge.commit(&binding(), charge.now + 1, &charge.rpc).await;
+        result.expect("the approved charge commits");
+        let expiry = charge.now + APPROVAL_TTL_SECS;
+        for (later, remains) in [(expiry - 1, true), (expiry, false)] {
+            assert_eq!(
+                charge.approval_remains_after_a_prepare(later).await,
+                remains
+            );
+        }
+    }
+
+    /// A process that ended during a commit leaves a claimed charge. The status
+    /// view and the prune close it at the expiry of the challenge and not
+    /// before, and then its spent approval is collected.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_claim_left_behind_is_closed_at_the_expiry() {
+        use AuthorizationStatus::{
+            AuthorizedWithheld, Authorizing, DeliveryPending, Indeterminate,
+        };
+
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        for (left, closed) in [
+            (Authorizing, Indeterminate),
+            (DeliveryPending, AuthorizedWithheld),
+        ] {
+            let charge = ApprovedCharge::new(APPROVAL_TTL_SECS).await;
+            let id = &charge.preview.authorization_id;
+            let record = charge.state.load(id).expect("record");
+            let artifact_hash = *record.prepared_charge().expect("charge").artifact_hash();
+            charge
+                .state
+                .claim(id, charge.now, Some((&record, &artifact_hash)))
+                .expect("claim");
+            assert!(spend_approval(
+                open_approvals(&charge.approvals).expect("approval store"),
+                &charge.nonce,
+                &approval_subject(record.fingerprint(), &artifact_hash),
+            ));
+            if left == DeliveryPending {
+                charge
+                    .state
+                    .mark_delivery_pending(id, [1; 32], charge.now)
+                    .expect("credential built");
+            }
+
+            let expiry = charge.now + APPROVAL_TTL_SECS;
+            for (at, status, remains) in [(expiry - 1, left, true), (expiry, closed, false)] {
+                let view = authorization_status(&charge.state, id, at).expect("status");
+                assert_eq!(view.status, status);
+                assert_eq!(charge.state.prune(at).expect("prune"), 0);
+                assert_eq!(charge.status(), status);
+                assert_eq!(
+                    charge.approval_remains_after_a_prepare(at).await,
+                    remains,
+                    "{status:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1090,94 +1624,37 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn approval_service_paths_require_the_attested_binding() {
-        use stellar_agent_core::approval::{AttestationBinding, Surface, attest_and_persist};
-
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
-        let binding = AttestationBinding::new("mpp-profile", "stellar:testnet");
+        let binding = binding();
         let other = AttestationBinding::new("other", "stellar:testnet");
-        let key = [0x42; 32];
-        let now = i64::try_from(stellar_agent_core::timefmt::now_unix_ms().expect("clock") / 1_000)
-            .expect("timestamp fits i64");
         for commit in [false, true] {
-            let directory = TempDir::new().expect("tempdir");
-            let state = store(&directory);
-            let (prepared, signer, rpc) = prepared_fixture_expiring(now, now + 300).await;
-            let path = directory.path().join("approvals.toml");
-            let mut approvals = PendingApprovalStore::open(path.clone()).expect("approval store");
-            let preview = persist_prepared_authorization(
-                "mpp-profile",
-                TESTNET_PASSPHRASE,
-                &prepared,
-                ApprovalDisposition::RequireApproval,
-                "424242",
-                now,
-                &state,
-                Some(&mut approvals),
-            )
-            .expect("persist pending approval");
-            let nonce = preview.approval_id.expect("approval nonce");
-            let entry = approvals.get(&nonce).expect("pending entry").clone();
-            let mut audit_writer = stellar_agent_core::audit_log::AuditWriter::open(
-                directory.path().join("audit").join("audit.jsonl"),
-                None,
-            )
-            .expect("audit writer");
-            attest_and_persist(
-                &mut approvals,
-                &entry,
-                &key,
-                &binding,
-                Surface::Cli,
-                stellar_agent_core::approval::ConsentAudit::Writer(&mut audit_writer),
-                stellar_agent_core::approval::ConsentAuthorization::Standard(
-                    &stellar_agent_core::approval::AttestedApprover::Local,
-                ),
-                |_, _| Err("MPP cannot persist a toolset grant".to_owned()),
-            )
-            .expect("attest MPP entry");
-            let commit_at =
-                async |store: &PendingApprovalStore, binding: &AttestationBinding<'_>, at| {
-                    commit_authorization(
-                        &state,
-                        Some(store),
-                        Some(&key),
-                        binding,
-                        &preview.authorization_id,
-                        at,
-                        TESTNET_PASSPHRASE,
-                        &signer,
-                        &rpc,
-                        |_, _, _| Ok(()),
-                        |_| Ok(()),
-                        |_| {},
-                    )
-                    .await
-                };
-            let snapshot = std::fs::read(&path).expect("attested entry");
+            let charge = ApprovedCharge::new(APPROVAL_TTL_SECS).await;
+            let (now, state, rpc, path) =
+                (charge.now, &charge.state, &charge.rpc, &charge.approvals);
+            let id = &charge.preview.authorization_id;
+            let commit_at = async |binding: &AttestationBinding<'_>, at| {
+                charge.commit(binding, at, rpc).await.0
+            };
+            let snapshot = std::fs::read(path).expect("attested entry");
             if commit {
                 for (who, at, code) in [
                     (&other, now + 1, "mpp.approval_invalid"),
                     (
                         &binding,
-                        preview.expires_at_unix - 20,
+                        charge.preview.expires_at_unix - 20,
                         "mpp.challenge_expired",
                     ),
                 ] {
-                    let error = commit_at(&approvals, who, at).await.expect_err(code);
+                    let error = commit_at(who, at).await.expect_err(code);
                     assert_eq!(error.code(), code);
-                    assert_eq!(
-                        state
-                            .load(&preview.authorization_id)
-                            .expect("pending state")
-                            .status(),
-                        AuthorizationStatus::ApprovalPending
-                    );
+                    assert_eq!(charge.status(), AuthorizationStatus::ApprovalPending);
                 }
                 assert_eq!(rpc.ledger_read_count(), 0, "both refusals send no request");
-                commit_at(&approvals, &binding, now + 1)
+                commit_at(&binding, now + 1)
                     .await
                     .expect("commit must accept the attested binding");
                 let calls = rpc.call_count();
+                let mut approvals = open_approvals(path).expect("reopen");
                 approvals.allow_collection_with(|entry| {
                     state
                         .load_by_approval_nonce(&entry.approval_nonce)
@@ -1187,74 +1664,68 @@ mod tests {
                 drop(approvals);
                 for payload_state in ["collected", "deleted", "restored"] {
                     if payload_state == "deleted" {
-                        std::fs::remove_file(&path).expect("delete pending file");
+                        std::fs::remove_file(path).expect("delete pending file");
                     } else if payload_state == "restored" {
-                        std::fs::write(&path, &snapshot).expect("restore pending file");
+                        std::fs::write(path, &snapshot).expect("restore pending file");
                     }
-                    let restored = PendingApprovalStore::open(path.clone()).expect("reopen");
-                    let error = commit_at(&restored, &binding, now + 1)
+                    let error = commit_at(&binding, now + 1)
                         .await
                         .expect_err("collected or restored consent remains consumed");
                     assert_eq!(error.code(), "mpp.authorization_replayed");
                     assert_eq!(rpc.call_count(), calls);
                 }
             } else {
-                let error = verify_pending_approval(
-                    &state,
-                    Some(&approvals),
-                    Some(&key),
-                    &other,
-                    &preview.authorization_id,
-                    now + 1,
-                )
-                .expect_err("pending verification must refuse another profile");
+                let approvals = open_approvals(path).expect("approval store");
+                let verify = |binding, at| {
+                    verify_pending_approval(
+                        state,
+                        Some(&approvals),
+                        Some(&ATTESTATION_KEY),
+                        binding,
+                        id,
+                        at,
+                    )
+                };
+                let error = verify(&other, now + 1)
+                    .expect_err("pending verification must refuse another profile");
                 assert_eq!(error.code(), "mpp.approval_invalid");
-                let error = verify_pending_approval(
-                    &state,
-                    Some(&approvals),
-                    Some(&key),
-                    &binding,
-                    &preview.authorization_id,
-                    i64::MAX,
-                )
-                .expect_err("a time past the millisecond range must refuse");
+                let error = verify(&binding, i64::MAX)
+                    .expect_err("a time past the millisecond range must refuse");
                 assert_eq!(error.code(), "mpp.state_unavailable");
-                let verified = verify_pending_approval(
-                    &state,
-                    Some(&approvals),
-                    Some(&key),
-                    &binding,
-                    &preview.authorization_id,
-                    now + 1,
-                )
-                .expect("pending verification must accept the attested binding");
+                let verified = verify(&binding, now + 1)
+                    .expect("pending verification must accept the attested binding");
                 assert_eq!(verified.status(), AuthorizationStatus::ApprovalPending);
-                let id = verified.authorization_id();
-                assert_eq!(state.load(id).expect("stored").status(), verified.status());
+                drop(approvals);
+                assert_eq!(charge.status(), verified.status());
                 state.mark_ready(id, now + 1).expect("previously verified");
-                let expired = i64::try_from(entry.expires_at_unix_ms / 1000).expect("expiry") + 1;
+                let expired =
+                    i64::try_from(charge.entry().expires_at_unix_ms / 1000).expect("expiry") + 1;
                 for change in ["expired", "rejected", "removed"] {
+                    let mut approvals = open_approvals(path).expect("approval store");
                     if change == "rejected" {
                         assert!(
                             approvals
-                                .reject(&nonce, unix_secs_to_ms(now).expect("clock"), 60_000)
+                                .reject(
+                                    &charge.nonce,
+                                    unix_secs_to_ms(now).expect("clock"),
+                                    MPP_APPROVAL_MAX_TTL_MS
+                                )
                                 .expect("reject")
                         );
                     } else if change == "removed" {
-                        assert!(approvals.remove(&nonce).expect("remove"));
+                        assert!(approvals.remove(&charge.nonce).expect("remove"));
                     }
+                    drop(approvals);
                     let at = if change == "expired" {
                         expired
                     } else {
                         now + 1
                     };
-                    let error = commit_at(&approvals, &binding, at).await.expect_err(change);
+                    let error = commit_at(&binding, at).await.expect_err(change);
                     assert_eq!(error.code(), "mpp.approval_invalid", "{change}");
                 }
-                drop(approvals);
-                std::fs::write(&path, snapshot).expect("restore live approval");
-                let restored = PendingApprovalStore::open(path).expect("reopen");
-                commit_at(&restored, &binding, now + 1)
+                std::fs::write(path, snapshot).expect("restore live approval");
+                commit_at(&binding, now + 1)
                     .await
                     .expect("ready with live approval");
             }
@@ -1266,11 +1737,8 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn commit_refuses_an_entry_that_shows_another_request_context() {
-        use stellar_agent_core::approval::{AttestationBinding, Surface, attest_and_persist};
-
         stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
-        let binding = AttestationBinding::new("mpp-profile", "stellar:testnet");
-        let key = [0x42; 32];
+        let binding = binding();
         let now = i64::try_from(stellar_agent_core::timefmt::now_unix_ms().expect("clock") / 1_000)
             .expect("timestamp fits i64");
         for (field, commit) in [
@@ -1316,32 +1784,15 @@ mod tests {
             )
             .expect("edit approval file");
 
-            let mut approvals = PendingApprovalStore::open(approvals_path).expect("reopen");
-            let entry = approvals.get(&nonce).expect("pending entry").clone();
-            let mut audit_writer = stellar_agent_core::audit_log::AuditWriter::open(
-                directory.path().join("audit").join("audit.jsonl"),
-                None,
-            )
-            .expect("audit writer");
-            attest_and_persist(
-                &mut approvals,
-                &entry,
-                &key,
-                &binding,
-                Surface::Cli,
-                stellar_agent_core::approval::ConsentAudit::Writer(&mut audit_writer),
-                stellar_agent_core::approval::ConsentAuthorization::Standard(
-                    &stellar_agent_core::approval::AttestedApprover::Local,
-                ),
-                |_, _| Err("MPP cannot persist a toolset grant".to_owned()),
-            )
-            .expect("the fingerprint does not cover the edited field");
+            // The fingerprint does not cover the edited field.
+            attest(&approvals_path, &nonce);
+            let open = || open_approvals(&approvals_path);
 
             let error = if commit {
                 commit_authorization(
                     &state,
-                    Some(&approvals),
-                    Some(&key),
+                    Some(&open),
+                    Some(&ATTESTATION_KEY),
                     &binding,
                     &preview.authorization_id,
                     now + 1,
@@ -1357,8 +1808,8 @@ mod tests {
             } else {
                 verify_pending_approval(
                     &state,
-                    Some(&approvals),
-                    Some(&key),
+                    Some(&open().expect("approval store")),
+                    Some(&ATTESTATION_KEY),
                     &binding,
                     &preview.authorization_id,
                     now + 1,

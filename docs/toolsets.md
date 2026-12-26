@@ -198,6 +198,9 @@ A refusal in steps 1 to 9 leaves an installed version as it was, also with `--fo
 When the new version cannot move into place, the old one moves back. When that fails
 too, the old version is kept and the error names its path.
 
+An install refuses a toolsets directory that is itself a link, before it creates
+anything in the target. `toolsets uninstall` accepts such a directory.
+
 The install holds the toolsets directory lock (`.toolsets.lock` in the toolsets
 directory) from before it reads the pin key until the record is written, and
 uninstall holds the same lock. The pin-key read-or-mint holds a separate lock at
@@ -411,7 +414,9 @@ add `--include-consumed` to also collect consumed payloads before expiry.
 Consumed tombstones require independent durable consumption evidence.
 For `approve gc`, that is a receipt marked submitted and approval-consumed, a
 protected nonce marker, authenticated durable Consumed state, or an MPP authorization that
-is Authorized, AuthorizedWithheld, ReceiptObserved or Settled.
+is Authorized, ReceiptObserved or in a terminal state (Settled, Failed, Refused,
+ExpiredUnresolved, AuthorizedWithheld or Indeterminate).
+Preparing an MPP charge under an approval collects expired rows on the same MPP evidence.
 On standard testnet, it is also the protected time floor at or past the expiry of a
 consumed x402 payment, rule, payment or trustline approval.
 This shortcut requires authenticated absence of retained protected origin and no protected entry evidence.
