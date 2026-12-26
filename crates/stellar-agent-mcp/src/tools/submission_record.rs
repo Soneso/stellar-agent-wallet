@@ -405,6 +405,8 @@ fn sign_failure_stage(
 /// runs after every check here that needs no signature and before the
 /// authorization or the signature, so an earlier refusal leaves the nonce
 /// usable. The enrollment is then read again, since the replay store can wait.
+/// The resolver reads the clock after the spend for the same reason: a deadline
+/// that passed during the wait refuses.
 /// A caller without a nonce to spend here passes `None` and has one read.
 /// The mint repeats the authority, policy and ledger checks later.
 #[allow(

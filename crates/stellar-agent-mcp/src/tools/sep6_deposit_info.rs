@@ -266,7 +266,7 @@ fn serialize_asset_map(
 // Error mapping shared with sep24_interactive_url
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Maps [`AnchorError`] to a wire-safe (dotted code, detail) pair.
+/// Maps `AnchorError` to a wire-safe (dotted code, detail) pair.
 ///
 /// The code is in the `anchor.*` namespace, matching the dotted wire-code
 /// taxonomy every other normalised tool uses. URLs are redacted to

@@ -1885,6 +1885,14 @@ impl WalletServer {
         };
 
         let memo_json = memo_json(&memo);
+
+        // Read before the approval is stored, so a clock failure stores none.
+        let now_ms = match now_unix_ms() {
+            Ok(now_ms) => now_ms,
+            Err(error) => return Ok(super::common::policy_clock_result(&error)),
+        };
+        let expiry_unix_ms = now_ms.saturating_add(DEFAULT_NONCE_TTL_MS);
+
         let approval_block =
             if let DispatchOutcome::RequireApproval(ref approval) = dispatch_outcome {
                 let (created_at_ms, expires_at_ms) = match dispatch_outcome.captured_interval() {
@@ -1926,12 +1934,6 @@ impl WalletServer {
             } else {
                 None
             };
-
-        let now_ms = match now_unix_ms() {
-            Ok(now_ms) => now_ms,
-            Err(error) => return Ok(super::common::policy_clock_result(&error)),
-        };
-        let expiry_unix_ms = now_ms.saturating_add(DEFAULT_NONCE_TTL_MS);
 
         let subject = match self
             .payment_nonce_subject(&envelope_xdr, contract.map(|prepared| &prepared.payment))
@@ -3042,6 +3044,12 @@ pub(crate) mod tests {
             let memo = Memo::Id(45);
             let server = support::server(true);
             let preparation = preparation(&server, &source, &destination, &asset, &memo);
+            let exhausted = preparation.assemble(i64::MAX, 137, None, None);
+            assert_eq!(
+                exhausted.map_err(protocol).unwrap_err().message,
+                "envelope_build_error: XDR codec operation failed: the source account's sequence \
+                 has no successor"
+            );
             let bad = PayPreparation {
                 source: "invalid",
                 ..preparation
@@ -4764,9 +4772,10 @@ pub(crate) mod tests {
         reason = "test fixtures and assertions"
     )]
     async fn pay_explicit_fee_above_cap_names_mcp_fee_argument() {
-        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture =
+            stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture::new(
+                "pay-fee",
+            );
 
         let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x21; 32]);
         let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x22; 32]);
@@ -4836,8 +4845,10 @@ pub(crate) mod tests {
         .rpc_url(rpc.uri())
         .classic_max_fee_per_op_stroops(Some(150))
         .build();
-        let server = WalletServer::new(profile).unwrap();
-        let args: StellarPayArgs = serde_json::from_value(json!({
+        let nonce_key = &profile.mcp_nonce_key_alias;
+        stellar_agent_network::keyring::load_or_mint_secret_32(nonce_key).unwrap();
+        let mut server = WalletServer::new(profile).unwrap();
+        let mut args: StellarPayArgs = serde_json::from_value(json!({
             "chain_id": "stellar:testnet",
             "source": source,
             "destination": dest,
@@ -4847,7 +4858,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
 
-        let result = server.call_stellar_pay(args).await.unwrap();
+        let result = server.call_stellar_pay(args.clone()).await.unwrap();
         let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
         assert_eq!(code, "fees.percentile_exceeds_cap");
         assert_eq!(
@@ -4882,6 +4893,38 @@ pub(crate) mod tests {
                 json!([stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr(&account)])
             );
         }
+
+        // Within the cap, only a failed clock refuses, and no such refusal
+        // leaves an approval request behind.
+        args.classic_base = Some("100".to_owned());
+        server.set_policy_engine_for_test(std::sync::Arc::new(
+            crate::tools::common::tests::MockPolicyEngine::returns(Ok(
+                stellar_agent_core::policy::Decision::RequireApproval(
+                    stellar_agent_core::policy::ApprovalRequest::new("nonce".into(), 600),
+                ),
+            )),
+        ));
+        server.set_payment_recovery_policy_for_test(fixture.current_policy());
+        let stored = || {
+            server
+                .open_payment_approval_store(&server.profile_name_for_approval())
+                .unwrap()
+                .len()
+        };
+        let paid = crate::tools::common::tests::after_each_clock_failure(async || {
+            let result = server.call_stellar_pay(args.clone()).await.unwrap();
+            if result.is_error == Some(true) {
+                assert_eq!(stored(), 0);
+            }
+            result
+        })
+        .await;
+        let paid = crate::tools::x402_create_payment::approval_tests::value(&paid);
+        assert!(
+            paid["data"]["approval"]["approval_nonce"].is_string(),
+            "{paid}"
+        );
+        assert_eq!(stored(), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]

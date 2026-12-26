@@ -2467,7 +2467,7 @@ async fn mainnet_payment_clock_failures_are_business_results() {
 
 /// Each admitted mainnet clock boundary returns the complete wallet clock
 /// envelope and leaves the effects captured at the failed read unchanged.
-/// C1 may retain staging and C2 may retain an approval written before it.
+/// C1, C2 and C9 may retain staging; none of them retains an approval.
 /// C5 is excluded by mainnet rule-proposal admission; C8 is off-mainnet only.
 async fn assert_clock_boundary(label: &str, routed: &str, stage: u8, failing: usize) {
     #[derive(Debug, PartialEq, Eq)]
@@ -2629,7 +2629,7 @@ clock_case!(
     "C9 direct preparation insertion",
     "require_approval",
     0,
-    12
+    13
 );
 
 clock_case!(
@@ -2637,7 +2637,7 @@ clock_case!(
     "C2 direct nonce mint",
     "require_approval",
     0,
-    18
+    12
 );
 
 clock_case!(
@@ -2661,7 +2661,7 @@ clock_case!(
     "C9 toolset preparation insertion",
     "require_approval",
     1,
-    12
+    13
 );
 
 clock_case!(
@@ -2669,7 +2669,7 @@ clock_case!(
     "C2 toolset nonce mint",
     "require_approval",
     1,
-    18
+    12
 );
 
 clock_case!(

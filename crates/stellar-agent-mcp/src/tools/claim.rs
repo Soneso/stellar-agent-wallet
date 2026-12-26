@@ -23,6 +23,7 @@ use crate::tools::common::{
 use stellar_agent_claimable::error::ClaimError;
 use stellar_agent_claimable::id::BalanceId;
 use stellar_agent_claimable::preview::ClaimPreview;
+use stellar_agent_core::approval::ApprovalError;
 use stellar_agent_core::approval::store::PendingApproval;
 use stellar_agent_core::approval::user_id::process_uid_for_attestation;
 use stellar_agent_core::envelope_decode::decode_authoritative_args;
@@ -165,12 +166,7 @@ pub(super) fn claim_preview(
     display: Option<&OnceLock<(u64, ClaimPreview)>>,
 ) -> Box<stellar_agent_network::payment::ServerPreview<'_, ToolError>> {
     Box::new(move |source, client, record| {
-        let now = now_unix_ms().map_err(|e| {
-            ToolError::Protocol(rmcp::ErrorData::internal_error(
-                format!("clock_error: {e}"),
-                None,
-            ))
-        })?;
+        let now = now_unix_ms().map_err(|e| super::common::policy_clock_result(&e))?;
         let observed = std::time::Duration::from_millis(now);
         let preview = ClaimPreview::build(record, source, observed.as_secs())
             .map_err(|e| claim_error_result(&e))?;
@@ -201,14 +197,13 @@ fn preview_asset_string(preview: &ClaimPreview) -> String {
 
 impl WalletServer {
     /// Builds the unattested `ClaimSimulated` entry of a `stellar_claim`
-    /// simulate call from the claim summary and stages its canonical
-    /// `intent`. [`WalletServer::insert_classic_pending`] stores it.
+    /// simulate call from the claim summary.
+    /// [`WalletServer::built_classic_pending_approval`] stages and stores it.
     ///
     /// # Errors
     ///
-    /// Returns a string error description when the process UID is
-    /// unavailable or the entry fails validation or staging. The caller maps this to an
-    /// `internal_error` MCP response.
+    /// Returns an [`ApprovalError`] when the process UID or the clock is
+    /// unavailable or the entry fails validation.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn claim_pending_entry(
         envelope_xdr: &str,
@@ -220,9 +215,8 @@ impl WalletServer {
         simulated_fee_stroops: u32,
         simulated_seq_num: i64,
         request: &stellar_agent_core::policy::ApprovalRequest,
-    ) -> Result<PendingApproval, String> {
-        let uid =
-            process_uid_for_attestation().map_err(|e| format!("process UID unavailable: {e}"))?;
+    ) -> Result<PendingApproval, ApprovalError> {
+        let uid = process_uid_for_attestation()?;
         let entry = PendingApproval::new_claim_pending(
             envelope_xdr.to_owned(),
             envelope_xdr.as_bytes(),
@@ -235,8 +229,7 @@ impl WalletServer {
             simulated_seq_num,
             uid,
             APPROVAL_TTL_MS,
-        )
-        .map_err(|e| format!("PendingApproval::new_claim_pending failed: {e}"))?;
+        )?;
 
         Ok(entry.with_policy_request(request))
     }
@@ -857,16 +850,9 @@ pub(crate) mod tests {
             support::signature(expected(), &protected).await;
             drop(clock);
             let _failure = stellar_agent_network::clock::set_clock_error_for_test();
-            let error = preparation
-                .assemble(91, 137, None, None)
-                .map_err(protocol)
-                .unwrap_err();
-            assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
-            assert!(
-                error.message.starts_with("envelope_build_error:"),
-                "{error:?}"
-            );
-            assert!(error.message.contains("clock"), "{error:?}");
+            let error = ToolError::from(preparation.assemble(91, 137, None, None).unwrap_err());
+            assert!(matches!(error, ToolError::Business(_)), "{error:?}");
+            assert_eq!(error.code(), "wallet.clock_error");
         }
 
         #[test]

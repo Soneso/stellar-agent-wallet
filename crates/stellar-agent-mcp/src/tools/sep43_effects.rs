@@ -32,7 +32,8 @@
 
 use std::collections::HashMap;
 
-use rmcp::model::{CallToolResult, ErrorData};
+use rmcp::model::CallToolResult;
+use stellar_agent_core::approval::witness::ApprovedKind;
 use stellar_agent_core::audit_log::PolicyDecision;
 use stellar_agent_core::audit_log::schema::ValueLegRecord;
 use stellar_agent_core::envelope_decode::{
@@ -60,6 +61,7 @@ use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
 
 use crate::policy_adapter::AccountViewAdapter;
 use crate::server::WalletServer;
+use crate::tools::business_entry::{entry_refusal, store_error};
 use crate::tools::common::{
     ApprovalOutcome, DispatchOutcome, GateSnapshot, GatedApprovalKind, LazyPrimaryClient,
     SuppliedProof, ToolError, business_error_result, check_sep43_envelope_to_sign,
@@ -194,13 +196,6 @@ type Requirement = (ApprovalRequest, u64);
 /// A payment rule's approval requirement, its returned effects and the
 /// approvable shape it applies to.
 type OperationRequirement<'shape> = (Requirement, Option<ValueEffects>, &'shape Approvable);
-
-fn store_error(detail: impl std::fmt::Display) -> ToolError {
-    ToolError::Protocol(ErrorData::internal_error(
-        format!("approval.store_error: {detail}"),
-        None,
-    ))
-}
 
 fn sep43_refusal(error: &Sep43Error) -> ToolError {
     ToolError::Business(business_error_result(error.wire_code(), error.to_string()))
@@ -995,7 +990,8 @@ impl WalletServer {
     }
 
     /// Stores the pending approval of an approvable transaction and returns
-    /// the approval response. The summary values come from the envelope.
+    /// the approval response. The summary values come from the envelope. An
+    /// unreadable clock refuses with `wallet.clock_error` and stores nothing.
     fn sep43_pending_approval(
         &self,
         transaction_xdr: &str,
@@ -1005,6 +1001,16 @@ impl WalletServer {
         governing_ttl_ms: u64,
     ) -> Result<CallToolResult, ToolError> {
         let profile_name = self.profile_name_for_approval();
+        // Protected profiles refuse at entry, so no operation record exists.
+        let store_built = |kind, entry| {
+            self.built_classic_pending_approval(
+                None,
+                kind,
+                PolicyDecision::RequireApproval,
+                governing_ttl_ms,
+                entry,
+            )
+        };
         let entry = match shape {
             Approvable::Send {
                 destination,
@@ -1012,18 +1018,18 @@ impl WalletServer {
                 amount_stroops,
                 fee_stroops,
                 seq_num,
-            } => self
-                .persist_send_pending_approval(
+            } => store_built(
+                ApprovedKind::Payment,
+                Self::send_pending_entry(
                     transaction_xdr,
                     destination,
                     asset,
                     *amount_stroops,
                     *fee_stroops,
                     *seq_num,
-                    &profile_name,
                     request,
-                )
-                .map_err(store_error)?,
+                ),
+            )?,
             Approvable::Payment => {
                 let expires_at_ms = created_at_ms
                     .checked_add(governing_ttl_ms)
@@ -1040,7 +1046,7 @@ impl WalletServer {
                 .map_err(|error| {
                     match crate::tools::common::payment_recovery_wire_error(&error, &profile_name) {
                         Some(result) => ToolError::Business(result),
-                        None => store_error(error),
+                        None => entry_refusal(&error),
                     }
                 })?
             }
@@ -1051,8 +1057,9 @@ impl WalletServer {
                 limit_stroops,
                 fee_stroops,
                 seq_num,
-            } => self
-                .persist_trustline_pending_approval(
+            } => store_built(
+                ApprovedKind::Trustline,
+                Self::trustline_pending_entry(
                     transaction_xdr,
                     holder,
                     asset_code,
@@ -1060,11 +1067,9 @@ impl WalletServer {
                     *limit_stroops,
                     *fee_stroops,
                     *seq_num,
-                    &profile_name,
                     request,
-                    None,
-                )
-                .map_err(store_error)?,
+                ),
+            )?,
         };
         let approval = serde_json::json!({
             "approval_nonce": entry.approval_nonce,

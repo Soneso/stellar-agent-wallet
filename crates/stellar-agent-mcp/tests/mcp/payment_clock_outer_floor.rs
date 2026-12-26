@@ -817,11 +817,11 @@ impl Run {
     }
 
     /// The failures of a stopped run that must have changed nothing after
-    /// its failed read: no approval write unless `persisted`, and no send.
-    fn effect_failures(&self, label: &str, persisted: bool) -> Vec<String> {
+    /// its failed read: no approval write and no send.
+    fn effect_failures(&self, label: &str) -> Vec<String> {
         let mut failures = Vec::new();
         let (before, after) = self.pending;
-        if after != before + usize::from(persisted) {
+        if after != before {
             failures.push(format!(
                 "{}: inbox entries {before} then {after}",
                 self.label(label)
@@ -891,22 +891,13 @@ async fn stopping_reads(h: &Harness, stage: Stage) -> Vec<Run> {
     panic!("{stage:?}: the stage never completed");
 }
 
-/// The last stopped run before the nonce key, with the runs after it.
-fn last_before_the_nonce_key(mut runs: Vec<Run>) -> (Run, Vec<Run>) {
-    let at = runs
-        .iter()
-        .rposition(|run| !run.nonce_read)
-        .expect("a stopped run precedes the nonce key");
-    let after = runs.split_off(at + 1);
-    (runs.pop().unwrap(), after)
-}
-
 /// Owned payment clock reads return the typed `wallet.clock_error` business
 /// result on the public routes and stop the stage:
 ///
-/// - C2, the nonce-mint clock of a direct and a toolset preparation, is the
-///   last wall-clock read before the nonce key; an approval persisted before
-///   it stays.
+/// - C2, the nonce-mint clock of a direct and a toolset preparation, precedes
+///   the approval write and the nonce key, so no failed read of a preparation
+///   leaves an approval. The last read before the nonce key is C2, or C9 when
+///   the policy requires approval.
 /// - C3, the envelope commit clock, precedes the grant lease, the signer and
 ///   the nonce key.
 /// - C9, the approval-insertion clock of a direct and a toolset preparation,
@@ -917,7 +908,7 @@ fn last_before_the_nonce_key(mut runs: Vec<Run>) -> (Run, Vec<Run>) {
 #[serial]
 async fn payment_clock_failures_are_business_results() {
     let mut failures = Vec::new();
-    // C2 under an allowing policy, and after a persisted approval.
+    // C2 under an allowing policy, and before an approval is stored.
     for (routed, toolset) in [
         ("allow", false),
         ("allow", true),
@@ -931,9 +922,14 @@ async fn payment_clock_failures_are_business_results() {
         )
         .await;
         let runs = stopping_reads(&h, Stage::Prepare { toolset }).await;
-        let (c2, _) = last_before_the_nonce_key(runs);
-        failures.extend(clock_result_failure(&c2.label(&label), &c2.answer));
-        failures.extend(c2.effect_failures(&label, routed == "require_approval"));
+        let last = runs
+            .iter()
+            .rfind(|run| !run.nonce_read)
+            .expect("a stopped run precedes the nonce key");
+        failures.extend(clock_result_failure(&last.label(&label), &last.answer));
+        for run in &runs {
+            failures.extend(run.effect_failures(&label));
+        }
     }
 
     // C3 and C6 on both envelope commit routes. Every stopped run, by the
@@ -958,7 +954,7 @@ async fn payment_clock_failures_are_business_results() {
         let recorder_read = c6_read - 2;
         for run in runs.iter().filter(|run| run.failing >= c3_read) {
             let label = format!("{label} nonce key={}", run.nonce_read);
-            failures.extend(run.effect_failures(&label, false));
+            failures.extend(run.effect_failures(&label));
             if run.failing == recorder_read {
                 let answer = run.answer.as_ref().unwrap();
                 let (code, _, text) = crate::common::assert_business_envelope(answer);

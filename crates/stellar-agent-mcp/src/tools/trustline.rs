@@ -23,6 +23,7 @@ use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
 use super::common::ToolError;
+use stellar_agent_core::approval::ApprovalError;
 use stellar_agent_core::approval::retry::{
     DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
 };
@@ -246,21 +247,19 @@ impl WalletServer {
         )
     }
 
-    /// Builds the unattested entry of a `stellar_trustline` simulate call,
-    /// which [`WalletServer::insert_classic_pending`] stores.
+    /// Builds the unattested entry of a trustline change, which
+    /// [`WalletServer::built_classic_pending_approval`] stores.
     ///
     /// Records the holder, asset issuer, and optional limit as a trustline change.
     /// A missing or `i64::MAX` limit is stored as unlimited; zero removes the trustline.
     ///
-    /// It also stages the canonical `intent`.
-    ///
     /// # Errors
     ///
-    /// Returns a string error when the process UID is unavailable, on a
-    /// trustline-field validation failure from
-    /// [`PendingApproval::new_trustline_pending`], or when staging fails.
+    /// Returns an [`ApprovalError`] when the process UID or the clock is
+    /// unavailable, or on a trustline-field validation failure from
+    /// [`PendingApproval::new_trustline_pending`].
     #[allow(clippy::too_many_arguments)]
-    fn trustline_pending_entry(
+    pub(super) fn trustline_pending_entry(
         envelope_xdr: &str,
         from_account: &str,
         summary_asset_code: &str,
@@ -269,10 +268,8 @@ impl WalletServer {
         summary_simulated_total_stroops: u32,
         summary_simulated_seq_num: i64,
         request: &stellar_agent_core::policy::ApprovalRequest,
-        intent: Option<&stellar_agent_core::approval::ClassicIntent>,
-    ) -> Result<PendingApproval, String> {
-        let uid =
-            process_uid_for_attestation().map_err(|e| format!("process UID unavailable: {e}"))?;
+    ) -> Result<PendingApproval, ApprovalError> {
+        let uid = process_uid_for_attestation()?;
 
         let entry = PendingApproval::new_trustline_pending(
             envelope_xdr.to_owned(),
@@ -285,18 +282,9 @@ impl WalletServer {
             summary_simulated_seq_num,
             uid,
             APPROVAL_TTL_MS,
-        )
-        .map_err(|e| format!("PendingApproval::new_trustline_pending failed: {e}"))?;
+        )?;
 
-        let mut entry = entry.with_policy_request(request);
-        stellar_agent_network::operation_entry::stage_pending(
-            &mut entry,
-            intent,
-            u64::from(request.ttl_seconds) * 1000,
-        )
-        .map_err(|error| error.to_string())?;
-
-        Ok(entry)
+        Ok(entry.with_policy_request(request))
     }
 
     fn trustline_preview(
@@ -306,8 +294,7 @@ impl WalletServer {
         issuer_flags: Option<&AccountFlagsView>,
         chain: &str,
     ) -> Result<(u64, TrustlinePreview), ToolError> {
-        let now_ms = now_unix_ms()
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
+        let now_ms = now_unix_ms().map_err(|e| super::common::policy_clock_result(&e))?;
         let network_key = self.context.chain_id.caip2_str();
         let opt_in_present = !change.removes()
             && self.verified_clawback_opt_in(&resolved.code, &resolved.issuer, now_ms);
@@ -354,12 +341,7 @@ impl WalletServer {
                         }
                     })?;
 
-                let now_ms = now_unix_ms().map_err(|e| {
-                    rmcp::ErrorData::internal_error(
-                        format!("approval.store_error: current time unavailable: {e}"),
-                        None,
-                    )
-                })?;
+                let now_ms = now_unix_ms().map_err(|e| super::common::policy_clock_result(&e))?;
                 let (opt_in_nonce, opt_in_expires) = store
                     .request_trustline_clawback_opt_in(
                         network_key,
@@ -420,8 +402,7 @@ impl WalletServer {
         let change = TrustlineChange::from_limit(limit_stroops).map_err(|e| {
             super::common::business_error_result("trustline.gate_refused", e.to_string())
         })?;
-        let now = now_unix_ms()
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
+        let now = now_unix_ms().map_err(|e| super::common::policy_clock_result(&e))?;
         let opt_in_present = !change.removes() && self.verified_clawback_opt_in(code, issuer, now);
         match clawback_gate(change, flags, opt_in_present) {
             GateDecision::Proceed => Ok(()),
@@ -437,60 +418,6 @@ impl WalletServer {
             )
             .into()),
         }
-    }
-
-    /// Persists a [`PendingApproval`] entry for a trustline change.
-    ///
-    /// Opens (or creates) the profile-scoped approval store, constructs an
-    /// unattested entry through [`Self::trustline_pending_entry`], inserts it,
-    /// and returns the entry for nonce/expiry extraction by the caller.
-    ///
-    /// # Errors
-    ///
-    /// Returns a string error on any I/O, store-lock, clock, or trustline-field
-    /// validation failure from [`PendingApproval::new_trustline_pending`].
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn persist_trustline_pending_approval(
-        &self,
-        envelope_xdr: &str,
-        from_account: &str,
-        summary_asset_code: &str,
-        summary_asset_issuer: &str,
-        summary_limit_stroops: Option<i64>,
-        summary_simulated_total_stroops: u32,
-        summary_simulated_seq_num: i64,
-        profile_name: &str,
-        request: &stellar_agent_core::policy::ApprovalRequest,
-        intent: Option<&stellar_agent_core::approval::ClassicIntent>,
-    ) -> Result<PendingApproval, String> {
-        let approvals_dir = self
-            .resolve_approval_dir()
-            .map_err(|e| format!("approval dir resolution failed: {e}"))?;
-        std::fs::create_dir_all(&approvals_dir)
-            .map_err(|e| format!("approval dir create_all failed: {e}"))?;
-        let store_path = approvals_dir.join(format!("{profile_name}.toml"));
-        let mut store = open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
-            .map_err(|e| format!("approval store open failed: {e}"))?;
-
-        let entry = Self::trustline_pending_entry(
-            envelope_xdr,
-            from_account,
-            summary_asset_code,
-            summary_asset_issuer,
-            summary_limit_stroops,
-            summary_simulated_total_stroops,
-            summary_simulated_seq_num,
-            request,
-            intent,
-        )?;
-
-        let now_ms = now_unix_ms()
-            .map_err(|e| format!("approval store insert: current time unavailable: {e}"))?;
-        store
-            .insert(entry.clone(), now_ms)
-            .map_err(|e| format!("approval store insert failed: {e}"))?;
-
-        Ok(entry)
     }
 }
 
@@ -711,7 +638,6 @@ impl WalletServer {
                         total_fee_stroops,
                         source_sequence.saturating_add(1),
                         &approval.request,
-                        None,
                     ),
                 ) {
                     Ok(entry) => {
@@ -1260,16 +1186,9 @@ pub(crate) mod tests {
             support::signature(expected(), &protected).await;
             drop(clock);
             let _failure = stellar_agent_network::clock::set_clock_error_for_test();
-            let error = preparation
-                .assemble(91, 137, None, None)
-                .map_err(protocol)
-                .unwrap_err();
-            assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
-            assert!(
-                error.message.starts_with("envelope_build_error:"),
-                "{error:?}"
-            );
-            assert!(error.message.contains("clock"), "{error:?}");
+            let error = ToolError::from(preparation.assemble(91, 137, None, None).unwrap_err());
+            assert!(matches!(error, ToolError::Business(_)), "{error:?}");
+            assert_eq!(error.code(), "wallet.clock_error");
         }
 
         #[test]
@@ -1399,6 +1318,21 @@ pub(crate) mod tests {
             ),
         )?;
         assert!(!server.verified_clawback_opt_in("USDC", issuer, now));
+        let _clock = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(|| {
+                Err(
+                    stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                        detail: "clock unavailable".into(),
+                        source: None,
+                    },
+                )
+            }),
+        ));
+        let refused = server.commit_clawback_gate("USDC", issuer, None, None);
+        assert_eq!(
+            refused.err().map(|e| e.code()).as_deref(),
+            Some("wallet.clock_error")
+        );
         Ok(())
     }
 
@@ -1412,7 +1346,7 @@ pub(crate) mod tests {
         reason = "test fixtures and assertions"
     )]
     async fn clawback_refuse_with_warning_uses_approval_dir_override() {
-        use crate::tools::common::tests::repeated_opt_in_request;
+        use crate::tools::common::tests::{after_each_clock_failure, repeated_opt_in_request};
         use crate::tools::x402_create_payment::approval_tests::value;
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         use stellar_agent_core::approval::{
@@ -1533,7 +1467,7 @@ pub(crate) mod tests {
         .unwrap();
 
         let call = async || server.call_stellar_trustline(args.clone()).await.unwrap();
-        let (first, second) = (call().await, call().await);
+        let (first, second) = (after_each_clock_failure(&call).await, call().await);
         let name = server.profile_name_for_approval();
         let override_store_path = override_dir.join(format!("{name}.toml"));
         assert!(

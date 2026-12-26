@@ -16,11 +16,15 @@ use crate::error::ValidationError;
 pub(crate) const CLASSIC_ASSET_CODE_SHORT_MAX_LEN: usize = 4;
 
 /// Maximum byte length of a classic Stellar asset code (`stellar_xdr::AssetCode12`).
-pub(crate) const MAX_CLASSIC_ASSET_CODE_LEN: usize = 12;
+pub const MAX_CLASSIC_ASSET_CODE_LEN: usize = 12;
 
-/// Packed classic alphanumeric XDR payload shared by `Asset` and `TrustLineAsset`.
-pub(crate) enum ClassicAssetPayload {
+/// Packed classic alphanumeric XDR payload shared by `Asset`, `TrustLineAsset`
+/// and `ChangeTrustAsset`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClassicAssetPayload {
+    /// A code of at most 4 bytes.
     AlphaNum4(AlphaNum4),
+    /// A code of 5 to 12 bytes.
     AlphaNum12(AlphaNum12),
 }
 
@@ -50,8 +54,16 @@ fn parse_canonical_issuer(
     Ok(key)
 }
 
-/// Zero-pads a validated classic asset code into its `AlphaNum4` or `AlphaNum12` payload.
-pub(crate) fn pack_classic_asset(code: &str, issuer: AccountId) -> ClassicAssetPayload {
+/// Zero-pads a classic asset code into its `AlphaNum4` or `AlphaNum12` payload.
+///
+/// The bytes of `code` stay as written, in their case. The caller has checked
+/// the code, as [`validate_classic_code`] does.
+///
+/// # Panics
+///
+/// Panics if `code` is longer than [`MAX_CLASSIC_ASSET_CODE_LEN`] bytes.
+#[must_use]
+pub fn pack_classic_asset(code: &str, issuer: AccountId) -> ClassicAssetPayload {
     if code.len() <= CLASSIC_ASSET_CODE_SHORT_MAX_LEN {
         let mut bytes = [0; CLASSIC_ASSET_CODE_SHORT_MAX_LEN];
         bytes[..code.len()].copy_from_slice(code.as_bytes());

@@ -264,6 +264,15 @@ impl ApprovalError {
         }
     }
 
+    /// The clock error that caused this error, when the time could not be read.
+    #[must_use]
+    pub fn clock_cause(&self) -> Option<&crate::wallet::WalletLifecycleError> {
+        let Self::Io { source, .. } = self else {
+            return None;
+        };
+        source.get_ref()?.downcast_ref()
+    }
+
     /// Constructs a [`ApprovalError::DuplicateNonce`] with the nonce redacted.
     ///
     /// Redaction rule: if `nonce.chars().count() > 10` (more than ten Unicode

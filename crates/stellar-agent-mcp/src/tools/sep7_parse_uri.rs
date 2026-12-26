@@ -197,7 +197,7 @@ impl WalletServer {
 // Error mapping
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Maps a [`Sep7Error`] to a wire-safe (dotted code, detail) pair.
+/// Maps a `Sep7Error` to a wire-safe (dotted code, detail) pair.
 ///
 /// The code is in the `sep7.*` namespace, matching the dotted wire-code
 /// taxonomy every other normalised tool uses. The `detail` field never leaks

@@ -4,7 +4,7 @@
 //! The MCP server is long-lived and serves every dispatch for a given source
 //! account from the same process. Each CONFIRMED submit already knows the
 //! sequence number the transaction consumed (the account's pre-submit
-//! sequence plus one); [`SequenceFloorTracker`] remembers the highest such
+//! sequence plus one); `SequenceFloorTracker` remembers the highest such
 //! value per source account so a build-time `fetch_account` call that
 //! observes a STALE sequence (the RPC node has not yet caught up with a
 //! submit this same process just confirmed) can wait it out instead of
@@ -28,11 +28,11 @@
 //!
 //! # DeFi adapter submit paths
 //!
-//! The classic verbs pass [`hook`] to the payment workflow.
+//! The classic verbs pass `hook` to the payment workflow.
 //! The DeFi adapter submit paths (`stellar_dex_trade`,
 //! `stellar_defindex_vault_*`) delegate build and submit to their adapter
 //! crates via `DefiAdapterCtx`, which never sees this tracker's concrete
-//! type. Those call sites thread [`hook`]'s
+//! type. Those call sites thread `hook`'s
 //! `stellar_agent_network::SequenceFloorHook` object into
 //! `DefiAdapterCtx::sequence_floor`, which reaches the adapter's own
 //! `submit_signed_invoke` call through `SubmitInvokeArgs::sequence_floor`.

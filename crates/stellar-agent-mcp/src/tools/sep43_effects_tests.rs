@@ -788,13 +788,7 @@ async fn a_payment_over_the_pay_cap_denies_through_both_tools() {
 #[serial_test::serial]
 async fn each_route_is_decided_by_its_own_tool_rule() {
     let routes = [
-        (
-            "stellar_create_account_commit",
-            OperationBody::CreateAccount(stellar_xdr::CreateAccountOp {
-                destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(B))),
-                starting_balance: 2 * XLM,
-            }),
-        ),
+        ("stellar_create_account_commit", create_account()),
         (
             "stellar_trustline_commit",
             OperationBody::ChangeTrust(stellar_xdr::ChangeTrustOp {
@@ -3092,13 +3086,21 @@ async fn effects_share_the_tool_gate_snapshot() {
 }
 
 /// A failed policy clock refuses with `wallet.clock_error` before any
-/// account read.
+/// account read. A clock that fails later, up to the insertion of a payment,
+/// an account creation or a trustline approval, refuses the same way and
+/// stores nothing.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
 async fn effects_clock_failure_refuses() {
-    let fx = Fixture::new(pay_rule(vec![])).await;
-    let _broken =
+    let fx = Fixture::approving(vec![
+        rule(SIGN, vec![], false),
+        approval_rule(PAY, 600),
+        approval_rule("stellar_create_account_commit", 600),
+        approval_rule("stellar_trustline_commit", 600),
+    ])
+    .await;
+    let broken =
         stellar_agent_core::policy::v1::criteria::state_store::set_policy_clock_error_for_test();
     assert_eq!(
         refused(&fx.sign(fx.tx(vec![payment(muxed(A, None), XLM)])).await).0,
@@ -3106,6 +3108,26 @@ async fn effects_clock_failure_refuses() {
     );
     assert_eq!(fx.reads(fx.key), 0);
     assert_eq!(fx.reads(A), 0);
+    drop(broken);
+
+    let shapes = [
+        payment(muxed(A, None), XLM),
+        create_account(),
+        usdc_trustline(XLM),
+    ];
+    for (stored, operation) in shapes.into_iter().enumerate() {
+        let xdr = fx.tx(vec![operation]);
+        let parked = crate::tools::common::tests::after_each_clock_failure(async || {
+            let result = fx.sign(xdr.clone()).await;
+            if result.is_error == Some(true) {
+                assert_eq!(fx.store().len(), stored);
+            }
+            result
+        })
+        .await;
+        fx.entry(&nonce_of(&pending(&parked)));
+        assert_eq!(fx.store().len(), stored + 1);
+    }
 }
 
 // ─── Approval ────────────────────────────────────────────────────────────────
@@ -3139,6 +3161,14 @@ fn approval_rule(tool: &str, ttl_seconds: u32) -> PolicyRule {
     let mut rule = rule(tool, vec![], false);
     rule.decision = Decision::RequireApproval(ApprovalRequest::new("rule".into(), ttl_seconds));
     rule
+}
+
+/// The creation of the account `B` with 2 XLM.
+fn create_account() -> OperationBody {
+    OperationBody::CreateAccount(stellar_xdr::CreateAccountOp {
+        destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(B))),
+        starting_balance: 2 * XLM,
+    })
 }
 
 /// A trustline on `USDC` issued by `OTHER`.
@@ -3645,10 +3675,7 @@ async fn each_approvable_kind_persists_its_own_summary() {
         dest_min: 11 * XLM,
         path: Default::default(),
     });
-    let create = OperationBody::CreateAccount(stellar_xdr::CreateAccountOp {
-        destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(B))),
-        starting_balance: 2 * XLM,
-    });
+    let create = create_account();
     // Each send needs its own sequence number.
     let at = |seq, body| {
         let mut tx = tx(fx.key, 100, Memo::None, vec![op(body)]);
@@ -3901,10 +3928,7 @@ async fn an_unwritable_approval_store_is_a_protocol_error() {
     std::fs::write(&blocker, b"file").unwrap();
     fx.server
         .set_approval_dir_for_test(blocker.join("approvals"));
-    let create = OperationBody::CreateAccount(stellar_xdr::CreateAccountOp {
-        destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(B))),
-        starting_balance: 2 * XLM,
-    });
+    let create = create_account();
     for xdr in [
         fx.tx(vec![create.clone()]),
         fx.tx(vec![usdc_trustline(XLM)]),

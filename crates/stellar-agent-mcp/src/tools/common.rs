@@ -298,8 +298,8 @@ fn policy_clock_refusal(error: &WalletLifecycleError) -> ToolError {
     ToolError::Business(policy_clock_result(error))
 }
 
-/// The tool result of [`policy_clock_refusal`]. The owned payment and
-/// toolset clock reads return it for an unreadable core clock.
+/// The tool result of [`policy_clock_refusal`]. The clock reads of the
+/// classic operations and the toolsets return it for an unreadable core clock.
 pub(super) fn policy_clock_result(error: &WalletLifecycleError) -> rmcp::model::CallToolResult {
     ledger_err_result(&WalletError::WalletState(WalletStateError::clock_error(
         error,
@@ -317,7 +317,7 @@ pub(super) fn policy_clock_result(error: &WalletLifecycleError) -> rmcp::model::
 ///   is expected to branch on (`policy.deny.<reason>`, `policy.engine_required`,
 ///   `nonce.*`, …). These surface through the documented result envelope
 ///   (`is_error = true`, `ok: false`, `error.code`) like every other business
-///   error, carried here as a ready-to-return [`CallToolResult`].
+///   error, carried here as a ready-to-return `CallToolResult`.
 /// - **Protocol**: a genuine protocol fault or internal invariant (malformed
 ///   arguments via the dangerous-key guard, `tool.registry_missing`,
 ///   `chain_id mismatch`, a `spawn_blocking` join failure). These stay JSON-RPC
@@ -1991,11 +1991,11 @@ pub(crate) fn assert_mainnet_write_forbidden(result: &rmcp::model::CallToolResul
 ///
 /// Redacted variants:
 ///
-/// - [`NetworkError::AccountNotFound`]: `account_id` field is a full G-strkey;
+/// - `NetworkError::AccountNotFound`: `account_id` field is a full G-strkey;
 ///   redacted to first-5-last-5.
-/// - [`LedgerError::TrustlineMissing`]: `account` field is a full G-strkey;
+/// - `LedgerError::TrustlineMissing`: `account` field is a full G-strkey;
 ///   redacted to first-5-last-5.  `asset` is preserved verbatim (non-secret).
-/// - [`LedgerError::DestinationInvalid`]: `destination` field may be a full
+/// - `LedgerError::DestinationInvalid`: `destination` field may be a full
 ///   G-strkey; redacted to first-5-last-5.
 /// - [`ValidationError::MemoRequired`]: `destination` field is a full
 ///   G-strkey; redacted to first-5-last-5.
@@ -2132,7 +2132,7 @@ pub(super) fn decode_payment_required_input(
 // x402 value-descriptor helpers (shared by both x402 payment tools)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Builds the single x402-payment [`ValueLeg`] from `requirements` and the
+/// Builds the single x402-payment `ValueLeg` from `requirements` and the
 /// `amount` that [`stellar_agent_x402::exact::validate_requirements`] returned
 /// for them.
 ///
@@ -2959,7 +2959,7 @@ impl WalletServer {
     /// it to [`PolicyEngine::evaluate_with_value`](stellar_agent_core::policy::PolicyEngine::evaluate_with_value)
     /// so the value criteria size the exact effect that will be signed. A
     /// `MovesValue` tool that reaches this gate MUST supply
-    /// [`ValueClass::Value`]; supplying `ReadOnly`/`Opaque` makes the value
+    /// `ValueClass::Value`; supplying `ReadOnly`/`Opaque` makes the value
     /// criteria deny fail-closed (`policy.deny.unsizable_value_effect`).
     ///
     /// # Errors
@@ -4466,9 +4466,9 @@ impl SuppliedProof {
 ///
 /// # Errors
 ///
-/// [`AuthorityRefusal::ApprovalRequired`] for an approval requirement without
-/// a proof, [`AuthorityRefusal::Gate`] with the gate's refusal, and
-/// [`AuthorityRefusal::Internal`] for an outcome without a `ProtectedDecision`
+/// `AuthorityRefusal::ApprovalRequired` for an approval requirement without
+/// a proof, `AuthorityRefusal::Gate` with the gate's refusal, and
+/// `AuthorityRefusal::Internal` for an outcome without a `ProtectedDecision`
 /// or a decision that gives no authority.
 #[allow(
     clippy::result_large_err,
@@ -11031,6 +11031,40 @@ pub(crate) mod tests {
     pub(crate) fn window_state(path: &std::path::Path) -> Option<Value> {
         let bytes = std::fs::read(path).ok()?;
         Some(serde_json::from_slice(&bytes[32..]).unwrap())
+    }
+
+    /// Repeats `call` with a clock that fails from its first read on, then from
+    /// its second, and so on. Each failure is `wallet.clock_error`; the first
+    /// call that meets no failure returns its result.
+    pub(crate) async fn after_each_clock_failure(
+        call: impl AsyncFn() -> rmcp::model::CallToolResult,
+    ) -> rmcp::model::CallToolResult {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use stellar_agent_core::timefmt::{MockClock, now_unix_ms, test_clock};
+        let now = now_unix_ms().unwrap();
+        let mut readable = 0;
+        loop {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&reads);
+            let _clock = test_clock::install(Arc::new(MockClock::new(move || {
+                if counted.fetch_add(1, Ordering::SeqCst) < readable {
+                    return Ok(now);
+                }
+                Err(
+                    stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                        detail: "clock unavailable".into(),
+                        source: None,
+                    },
+                )
+            })));
+            let result = call().await;
+            if reads.load(Ordering::SeqCst) <= readable {
+                return result;
+            }
+            let (code, message, _) = assert_business_envelope(&result);
+            assert_eq!(code, "wallet.clock_error", "{readable} readable: {message}");
+            readable += 1;
+        }
     }
 
     /// The one clawback opt-in request in the approval store of `server`, whose
@@ -18988,11 +19022,18 @@ pub(crate) mod tests {
         /// surfaces `wallet.clock_error` across all four MCP classic prepares,
         /// all four MCP classic commits (both routes), and both MCP x402 tools,
         /// without collapsing to `endpoint_not_ready` or `payment_build_failed`.
+        /// A clock that fails only after readiness, at the first account read,
+        /// surfaces the same code from the prepares and the commits.
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn public_readiness_clock_failure_matrix() {
+            let clock_failures = || {
+                ["getLedgers", "getLedgerEntries"]
+                    .into_iter()
+                    .flat_map(|trigger| Tool::ALL.into_iter().map(move |tool| (tool, trigger)))
+            };
             let install_armed_clock = |flag: Arc<AtomicBool>| {
                 let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
                 stellar_agent_core::timefmt::test_clock::install(Arc::new(
@@ -19012,28 +19053,30 @@ pub(crate) mod tests {
             };
 
             // 1. All four classic prepares.
-            for tool in Tool::ALL {
+            for (tool, trigger) in clock_failures() {
                 let (f, control, _primary) = routed_prepare_fixture(|raw| raw).await;
                 let flag = Arc::new(AtomicBool::new(false));
                 let arm = Arc::clone(&flag);
                 control.on_request(move |method| {
-                    if method == "getLedgers" {
+                    if method == trigger {
                         arm.store(true, Ordering::SeqCst);
                     }
                 });
                 let _clock = install_armed_clock(Arc::clone(&flag));
                 let args = tool.prepare_args(&f);
                 let res = wire(&tool.prepare(&f.server, &args).await);
-                assert_eq!(res["ok"], false, "prepare {tool:?} clock: {res}");
+                assert_eq!(res["ok"], false, "prepare {tool:?} {trigger} clock: {res}");
                 assert_eq!(
                     res["error"]["code"], "wallet.clock_error",
-                    "prepare {tool:?} clock: {res}"
+                    "prepare {tool:?} {trigger} clock: {res}"
                 );
-                assert_eq!(control.count("getLedgerEntries"), 0);
+                if trigger == "getLedgers" {
+                    assert_eq!(control.count("getLedgerEntries"), 0);
+                }
             }
 
             // 2. All four classic commits (envelope & canonical).
-            for tool in Tool::ALL {
+            for (tool, trigger) in clock_failures() {
                 for route in ["envelope", "canonical"] {
                     let run = if route == "envelope" {
                         ClassicRun::new(tool).await.envelope_route()
@@ -19044,7 +19087,7 @@ pub(crate) mod tests {
                     let flag = Arc::new(AtomicBool::new(false));
                     let arm = Arc::clone(&flag);
                     run.control.on_request(move |method| {
-                        if method == "getLedgers" {
+                        if method == trigger {
                             arm.store(true, Ordering::SeqCst);
                         }
                     });
@@ -19058,10 +19101,13 @@ pub(crate) mod tests {
                         }
                         run.commit_with(args).await
                     };
-                    assert_eq!(res["ok"], false, "commit {tool:?} {route} clock: {res}");
+                    assert_eq!(
+                        res["ok"], false,
+                        "commit {tool:?} {route} {trigger} clock: {res}"
+                    );
                     assert_eq!(
                         res["error"]["code"], "wallet.clock_error",
-                        "commit {tool:?} {route} clock: {res}"
+                        "commit {tool:?} {route} {trigger} clock: {res}"
                     );
                     assert_eq!(run.seed_reads(), 0);
                     assert_eq!(run.control.count("sendTransaction"), 0);

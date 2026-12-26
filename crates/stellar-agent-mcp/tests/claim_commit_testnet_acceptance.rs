@@ -27,9 +27,9 @@
 //! # Approval-store note
 //!
 //! The happy path sets no approval directory override, so `stellar_claim`, the
-//! recorded approval, and the commit gate all use `default_approval_dir()`.
-//! `StellarAgentHomeGuard` places that directory in the test's `StateSandbox`,
-//! so no state reaches the operator's approval directory.
+//! recorded approval, and the commit gate all use `default_approval_dir()`,
+//! which `StellarAgentHomeGuard` places in the test's `StateSandbox`. The commit
+//! leaves a consumed approval record there, and the sandbox removes it on drop.
 //!
 //! Gated behind the `testnet-acceptance` feature flag:
 //!

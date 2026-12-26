@@ -174,6 +174,38 @@ async fn init_pool_signers_len_mismatch_returns_init_failed() {
     }
 }
 
+/// A funder sequence without a successor → `InitFailed` that names the cause.
+#[tokio::test]
+async fn init_pool_highest_funder_sequence_returns_init_failed() {
+    let client = StellarRpcClient::new("http://127.0.0.1:1").expect("URL parses");
+    let funder_key = SoftwareSigningKey::new_from_bytes(FUNDER_SEED);
+    let recording = crate::common::RecorderFixture::new();
+
+    let params = InitParams {
+        attempt: 0,
+        timeout: TEST_SUBMIT_TIMEOUT,
+
+        recorder: &recording.recorder(),
+        funder_strkey: FUNDER_KEY.as_str(),
+        funder_sequence: i64::MAX,
+        funder_signer: &funder_key as &dyn Signer,
+        channel_strkeys: vec![CHANNEL_KEY_1.clone()],
+        channel_signers: vec![SoftwareSigningKey::new_from_bytes(CHANNEL_SEED_1)],
+        channel_indices: vec![1],
+        network_passphrase: TESTNET_PASSPHRASE,
+        fee_per_op: FEE_PER_OP,
+    };
+
+    match init_pool(&client, params).await {
+        Err(PoolError::InitFailed { detail }) => assert!(
+            detail.contains("the source account's sequence has no successor"),
+            "{detail}"
+        ),
+        Err(e) => panic!("expected InitFailed for the highest sequence, got Err: {e}"),
+        Ok(_) => panic!("expected InitFailed for the highest sequence, got Ok"),
+    }
+}
+
 /// `channel_indices.len()` != `channel_strkeys.len()` → `InitFailed`.
 #[tokio::test]
 async fn init_pool_indices_len_mismatch_returns_init_failed() {

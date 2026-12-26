@@ -1,8 +1,8 @@
 //! Stellar RPC access, account queries, transaction assembly, signing, and
 //! submission for the Stellar agent wallet.
 //!
-//! Uses `stellar-rpc-client` for JSON-RPC transport and `stellar-baselib` for
-//! classic-operation XDR.
+//! Uses `stellar-rpc-client` for JSON-RPC transport, and `stellar-baselib` and
+//! `stellar_xdr` for classic-operation XDR.
 //!
 //! # API catalog
 //!

@@ -1,7 +1,7 @@
 //! `stellar_x402_parse_receipt` MCP tool: x402 `PAYMENT-RESPONSE` receipt decode.
 //!
 //! Decodes a base64-encoded `PAYMENT-RESPONSE` header (or raw JSON) into a
-//! [`SettleResponse`] and returns a structured receipt object.  This tool is
+//! `SettleResponse` and returns a structured receipt object.  This tool is
 //! **read-only**, and it does not interact with the keyring or the network.
 //!
 //! # Input

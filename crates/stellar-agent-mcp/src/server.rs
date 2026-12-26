@@ -501,7 +501,7 @@ fn fetch_owner_pubkey_from_keyring(
 /// Derives the profile name from `profile.policy_owner_key_id.service` by
 /// stripping the [`OWNER_KEY_SERVICE_PREFIX`].
 ///
-/// [`KeyringEntryRef::default_owner_key(name)`] sets:
+/// `KeyringEntryRef::default_owner_key(name)` sets:
 ///
 /// - `service = "stellar-agent-owner-<name>"`
 /// - `account = "default"` (literal, not the profile name)

@@ -6784,9 +6784,7 @@ fn open_or_create_0600(path: &Path) -> io::Result<File> {
 
 /// Returns the current Unix time in milliseconds.
 fn approval_now_unix_ms() -> Result<u64, ApprovalError> {
-    crate::timefmt::now_unix_ms().map_err(|e| {
-        ApprovalError::from_io_detail(io::ErrorKind::Other, format!("system clock error: {e}"))
-    })
+    crate::timefmt::now_unix_ms().map_err(|e| ApprovalError::from_io(io::Error::other(e)))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
