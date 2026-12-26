@@ -1,0 +1,5 @@
+- Replace only the home folder itself with `<HOME>` in error messages, and find it on Windows. A folder whose name starts with the name of the home folder, such as `/home/alice` beside `/home/al`, was previously changed as well.
+- Write `null` for a number in a JSON log line that is not finite. The line was previously not valid JSON.
+- Log the warning about a masked value once for each event or span, also for secret keys in formatted values and errors, and no longer for a shortened public key. A secret recorded in a span after its start no longer stops the process.
+- Print the message of a panic on stderr when the log filter drops it, for example with `STELLAR_AGENT_LOG=off`; the command previously ended without a word.
+- Treat an empty `STELLAR_AGENT_LOG` or `RUST_LOG` as unset, so that the default level `info` applies; an empty value previously turned off all log output.

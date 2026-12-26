@@ -212,7 +212,8 @@ Do not switch networks. A retry requires fresh preparation and fresh approval.
 The operator reads the failed check in the `precondition` field of the warn-level
 log entry `protected authorization refused`. Its `path` identifies the consumer.
 The stable snake-case precondition labels are not additional wire codes.
-`STELLAR_AGENT_LOG` overrides `RUST_LOG`; the default is `info` on stderr.
+`STELLAR_AGENT_LOG` overrides `RUST_LOG`; the default is `info` on stderr. An
+empty value of either counts as unset.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
 Stale policy or enablement reports `network.protected_write_refused` with

@@ -3919,10 +3919,11 @@ release refusal logs `authorization cleanup refused; primary failure retained`
 with the path, the precondition, the invalidation stage, a `settled` flag, and
 the error code. The tool still returns its primary refusal.
 
-`STELLAR_AGENT_LOG` takes precedence over `RUST_LOG`. The default level is
-`info`, and output goes to stderr. Report refusal to the operator without
-switching networks. A retry needs fresh preparation and approval. Unknown
-submission outcomes require reconciliation instead.
+`STELLAR_AGENT_LOG` takes precedence over `RUST_LOG`, and an empty value of
+either counts as unset. The default level is `info`, and output goes to stderr.
+Report refusal to the operator without switching networks. A retry needs fresh
+preparation and approval. Unknown submission outcomes require reconciliation
+instead.
 
 The checked-chain `FloorSource::checked_floor`, `CheckedFloor::for_mint`, restriction binding and `invalidate_unconsumed` checks are available in both builds.
 Classic resolution, pending authority, atomic canonical begin and header assembly support checked protected Testnet in both builds, and so do Soroban intent resolution, intent consumption, submission derivation, payload release and the preimage check. The Soroban intent resolver reads the endpoint identity, the payer account and, under a floor rule, the payer's `FloorSource` on the checked chain, and evaluates the policy under the checked chain. Mainnet context construction still requires `mainnet-write`. Message resolution, consumption, receipt validation and authorized SEP-10 completion support the same checked chains.

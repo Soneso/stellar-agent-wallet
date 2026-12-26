@@ -1,11 +1,15 @@
 //! URL redaction helpers for errors and operator-facing displays.
 
+/// The text that replaces a URL the helpers cannot redact.
+const INVALID_URL: &str = "<invalid-url>";
+
 /// Redacts a URL to authority-only form for storage in typed network errors.
 ///
 /// The returned string is `scheme://host[:port]`. Credentials, path, query, and
 /// fragment are stripped so URLs such as
 /// `https://user:token@rpc.example.com/path?q=1` become
-/// `https://rpc.example.com`. Malformed URLs return `"<invalid-url>"`.
+/// `https://rpc.example.com`. A URL without a host shows `<unknown-host>` in its
+/// place. Malformed URLs return `"<invalid-url>"`.
 ///
 /// For operator-facing URL display where the full URL (minus credentials)
 /// must stay readable, use [`redact_url_userinfo`] instead. It strips only
@@ -21,15 +25,15 @@ pub fn redact_url_authority(url: &str) -> String {
                 None => format!("{}://{}", u.scheme(), host),
             }
         })
-        .unwrap_or_else(|| "<invalid-url>".to_owned())
+        .unwrap_or_else(|| INVALID_URL.to_owned())
 }
 
 /// Strips userinfo (credentials) from a URL string before it enters an error
 /// message or operator-facing display.
 ///
 /// This is defense-in-depth for code paths where URL validation may be bypassed
-/// (for example `--friendbot-url-unchecked` on the CLI).  If the URL cannot be parsed,
-/// the original string is returned unchanged. This function never panics.
+/// (for example `--friendbot-url-unchecked` on the CLI). This function never
+/// panics.
 ///
 /// Unlike [`redact_url_authority`], the host, port, path, and query are
 /// preserved: this variant is for operator-facing display where the URL must
@@ -38,8 +42,10 @@ pub fn redact_url_authority(url: &str) -> String {
 ///
 /// # Returns
 ///
-/// A `String` with the username and password components removed, or the original
-/// string if the URL could not be parsed.
+/// A `String` with the username and password components removed, or
+/// `"<invalid-url>"` for text from which they cannot be removed: text that does
+/// not parse, and a URL that cannot carry them, because it has no host or uses
+/// the `file` scheme. `u:p@h` parses as such a URL, with the scheme `u`.
 ///
 /// # Examples
 ///
@@ -54,23 +60,18 @@ pub fn redact_url_authority(url: &str) -> String {
 ///     redact_url_userinfo("https://friendbot.stellar.org"),
 ///     "https://friendbot.stellar.org/",
 /// );
-/// // Malformed URLs are returned unchanged (never panics).
-/// assert_eq!(redact_url_userinfo("not-a-url"), "not-a-url");
+/// assert_eq!(redact_url_userinfo("not-a-url"), "<invalid-url>");
 /// ```
 #[must_use]
 pub fn redact_url_userinfo(url: &str) -> String {
     url::Url::parse(url)
         .ok()
-        .map(|mut u| {
-            if !u.username().is_empty() || u.password().is_some() {
-                // Schemes without credential support retain their serialization
-                // when the userinfo setters return an error.
-                let _ = u.set_username("");
-                let _ = u.set_password(None);
-            }
-            u.to_string()
+        .and_then(|mut u| {
+            u.set_username("").ok()?;
+            u.set_password(None).ok()?;
+            Some(u.to_string())
         })
-        .unwrap_or_else(|| url.to_string())
+        .unwrap_or_else(|| INVALID_URL.to_owned())
 }
 
 /// The refusal text for an RPC URL input that carries a username or a
@@ -143,15 +144,20 @@ mod tests {
         let result = redact_url_userinfo("https://friendbot.stellar.org");
         assert_eq!(
             result, "https://friendbot.stellar.org/",
-            "clean URL without userinfo must pass through (normalised)"
+            "clean URL without userinfo must pass through (normalized)"
         );
     }
 
     #[test]
-    fn redact_url_userinfo_passes_malformed_url_unchanged_string() {
-        // Defensive: malformed input must never panic; returns original string.
-        let input = "not-a-url";
-        let result = redact_url_userinfo(input);
-        assert_eq!(result, input, "malformed URL must be returned unchanged");
+    fn redact_url_userinfo_replaces_a_url_it_cannot_redact() {
+        for input in [
+            "not-a-url",
+            "https://u:p@",
+            "https://u:p@h:99999/",
+            "u:p@h",
+            "file://h/x",
+        ] {
+            assert_eq!(redact_url_userinfo(input), "<invalid-url>", "{input}");
+        }
     }
 }

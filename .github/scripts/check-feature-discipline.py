@@ -103,6 +103,10 @@ Rules:
       stellar-agent or Soneso.stellar-agent component literals in join,
       PathBuf::from and Path::new calls outside production resolvers and
       documentation; live grants and marker ownership retain their boundaries.
+      The production resolvers are production_data_root in the core profile
+      schema, canonical_data_root in the headless keyring, and account_home in
+      the core observability module, which finds the folder that log masking
+      replaces.
 """
 import argparse
 import ast
@@ -1859,6 +1863,11 @@ class Checker:
         network = 'crates/stellar-agent-network/src/keyring.rs'
         core = 'crates/stellar-agent-core/src/profile/schema.rs'
         headless = 'crates/stellar-agent-headless-keyring/src/lib.rs'
+        production_resolvers = {
+            core: 'production_data_root',
+            headless: 'canonical_data_root',
+            'crates/stellar-agent-core/src/observability/mod.rs': 'account_home',
+        }
         roundtrip = 'crates/stellar-agent-network/tests/keyring_platform.rs'
         acceptance = {
             'crates/stellar-agent-cli/src/main.rs',
@@ -1937,8 +1946,8 @@ class Checker:
                         self.fail('D15', f'{relative}: native factory call outside its entry points')
             if relative == 'crates/stellar-agent-cli/src/main.rs':
                 regions[live] = body('live_acceptance_entry')
-            if relative in (core, headless):
-                regions[resolver] = body('production_data_root' if relative == core else 'canonical_data_root')
+            if relative in production_resolvers:
+                regions[resolver] = body(production_resolvers[relative])
             for start, _, literal in strings:
                 component = literal in ('stellar-agent', 'Soneso.stellar-agent') and re.search(
                     r'(?:\.\s*join|PathBuf\s*::\s*from|Path\s*::\s*new)\s*\(\s*$', bare[:start])
