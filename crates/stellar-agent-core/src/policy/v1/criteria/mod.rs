@@ -740,6 +740,19 @@ mod tests {
         assert_eq!(per_period.kind(), "per_period_cap");
         assert_eq!(rate.kind(), "rate_limit");
         assert_eq!(min_reserve.kind(), "minimum_reserve");
+
+        for (criterion, kind) in [
+            (
+                &ApprovalAboveCriterion::new("native".into(), 1) as &dyn Criterion,
+                "approval_above",
+            ),
+            (&BalanceFloorCriterion::new(1), "balance_floor"),
+            (&HomeDomainResolvedCriterion::new(), "home_domain_resolved"),
+            (&MemoBindingCriterion::new(Vec::new()), "memo_binding"),
+            (&QuorumSatisfiedCriterion::new(), "quorum_satisfied"),
+        ] {
+            assert_eq!(criterion.kind(), kind);
+        }
     }
 
     // ── Bundle-level kind tags are correct ────────────────────────────────────

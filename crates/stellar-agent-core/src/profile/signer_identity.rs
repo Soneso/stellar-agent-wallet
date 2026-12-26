@@ -414,6 +414,15 @@ mod tests {
     }
 
     #[test]
+    fn an_unsigned_record_renders_its_exact_stored_form() {
+        let record = SignerIdentityRecord::agent([0; 32], "v", Caip2::Mainnet);
+        assert_eq!(
+            record.render().unwrap(),
+            r#"{"v":2,"public_key":"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF","role":"agent","profile":"v","chain":"stellar:mainnet"}"#
+        );
+    }
+
+    #[test]
     fn a_v1_record_parses_as_unbound() {
         let raw = format!(r#"{{"v":1,"public_key":"{}","role":"agent"}}"#, key(1));
         let record = SignerIdentityRecord::parse(&raw).unwrap();

@@ -2501,6 +2501,14 @@ mod tests {
         assert_eq!(input.holds_trustline("USDC:G", passphrase), Some(true));
     }
 
+    #[test]
+    fn account_reserve_lookup_error_text_holds_the_detail() {
+        let error = AccountReserveLookupError {
+            detail: "no native balance entry".to_owned(),
+        };
+        assert!(error.to_string().contains("no native balance entry"));
+    }
+
     impl AccountReservesView for ReserveOnlyView {
         fn unspendable_native_stroops(
             &self,

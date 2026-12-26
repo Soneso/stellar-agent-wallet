@@ -304,6 +304,28 @@ mod tests {
         assert_eq!(max, 25, "variant count changed; update parity test + doc");
     }
 
+    /// Each variant with a free text renders it as one line without an ESC byte.
+    #[test]
+    fn details_render_sanitised() {
+        let detail = || "\x1b[31mbad\ndetail\x1b[0m".to_owned();
+        for (error, rendered) in [
+            (
+                ToolsetFormatError::Io { detail: detail() },
+                "I/O error reading TOOLSET.md: bad?detail",
+            ),
+            (
+                ToolsetFormatError::MalformedFrontmatter { detail: detail() },
+                "TOOLSET.md frontmatter is malformed YAML: bad?detail",
+            ),
+            (
+                ToolsetFormatError::CapabilityManifestMalformed { detail: detail() },
+                "stellar-agent-capabilities metadata value is malformed: bad?detail",
+            ),
+        ] {
+            assert_eq!(error.to_string(), rendered);
+        }
+    }
+
     /// The BareSignTransactionForbidden Display message must describe the refusal
     /// in user-facing terms without referencing internal development artefacts.
     #[test]

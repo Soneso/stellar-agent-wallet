@@ -2694,6 +2694,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unlisted_bound_labels_are_stable() {
+        assert_eq!(UnlistedBound::PerTx.as_str(), "per_tx");
+        assert_eq!(
+            serde_json::to_string(&UnlistedBound::PerPeriod).unwrap(),
+            r#""per_period""#
+        );
+    }
+
+    #[test]
+    fn tool_value_kind_defaults_to_read_only() {
+        assert_eq!(ToolValueKind::default(), ToolValueKind::ReadOnly);
+    }
+
     /// Every policy `DenyReason` variant's full wire code is its `code()`
     /// under the `policy.deny.` prefix, and every account variant's wire code
     /// is its `code()` unprefixed, so a surface that reports a denial through a
