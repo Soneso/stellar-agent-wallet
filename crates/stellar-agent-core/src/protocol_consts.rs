@@ -20,10 +20,17 @@ pub use crate::amount::STROOPS_PER_XLM;
 /// is currently fixed at 0.5 XLM = 5_000_000 stroops; the Stellar Foundation
 /// can adjust it via a ledger upgrade (Protocol 19+).
 ///
-/// The minimum reserve is `(2 + subentry_count + num_sponsoring - num_sponsored) * BASE_RESERVE_STROOPS`.
+/// The minimum reserve is
+/// `(ACCOUNT_BASE_RESERVE_ENTRIES + subentry_count + num_sponsoring - num_sponsored) * BASE_RESERVE_STROOPS`.
 /// Spendable XLM excludes this reserve and selling liabilities.
 ///
 pub const BASE_RESERVE_STROOPS: i64 = 5_000_000;
+
+/// The entries an account counts toward its own reserve before any subentry.
+///
+/// The protocol charges the account entry itself two base reserves, so an
+/// account without subentries or sponsorship holds at least 1 XLM.
+pub const ACCOUNT_BASE_RESERVE_ENTRIES: i64 = 2;
 
 /// The subentries a liquidity pool share trustline counts toward its
 /// account's reserve under

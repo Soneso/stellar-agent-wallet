@@ -4203,8 +4203,9 @@ pub enum LedgerError {
     /// operation plus the base reserve.
     ///
     /// `asset` holds the asset code (e.g. `"XLM"`, `"USDC:GA…"`).
-    /// `have` holds the available balance string.  `need` holds the
-    /// required balance string.
+    /// `have` holds the available and `need` the required balance, each as a
+    /// decimal amount in the unit of the asset, or `"unknown"` for a result
+    /// code of the ledger, which names no amount.
     #[error("insufficient balance: have {have} {asset}, need {need} {asset}")]
     InsufficientBalance {
         /// The asset code or descriptor for the asset with insufficient balance.

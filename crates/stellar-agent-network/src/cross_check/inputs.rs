@@ -19,6 +19,11 @@ pub struct AccountObservation {
     pub native_balance: i64,
     /// Number of subentries used in reserve calculations.
     pub subentry_count: u32,
+    /// Entries the account sponsors for others minus its own entries that
+    /// others sponsor, the count its reserve adds to the subentries.
+    pub net_sponsoring: i64,
+    /// Selling liabilities of the native balance in stroops.
+    pub selling_liabilities: i64,
     /// Projected authorization flags.
     pub flags: Option<AccountFlagsView>,
 }
@@ -27,14 +32,17 @@ impl AccountObservation {
     /// Copies the account view used by the primary decision.
     ///
     /// # Errors
-    /// Refuses a missing or unparseable native balance.
+    /// Refuses a missing native balance, and an unparseable or negative amount
+    /// of it.
     pub fn from_view(view: &AccountView) -> Result<Self, WalletError> {
-        let native = view.balances.first().ok_or_else(invalid_observation)?;
+        let native = view.native_balance()?;
         Ok(Self {
             account_id: view.account_id.clone(),
             sequence: view.sequence_number,
             native_balance: native.balance_stroops()?,
             subentry_count: view.subentry_count,
+            net_sponsoring: view.net_sponsoring,
+            selling_liabilities: native.selling_liabilities_stroops()?,
             flags: view.account_flags.clone(),
         })
     }

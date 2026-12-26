@@ -313,10 +313,29 @@ pub(super) fn append_window_entry(
     Ok(entry.into_iter().collect())
 }
 
+/// Adds the `amount` of one debit leg to `sum`, or returns `Ok(None)` when the
+/// sum overflows, which each criterion refuses in its own way.
+///
+/// # Errors
+///
+/// Returns [`PolicyError::AccountingInvalid`] for a negative amount, which
+/// would make room for another debit under a cap.
+pub(super) fn add_debit(sum: i128, amount: i128) -> Result<Option<i128>, PolicyError> {
+    if amount < 0 {
+        return Err(PolicyError::AccountingInvalid);
+    }
+    Ok(sum.checked_add(amount))
+}
+
 /// Sums matching debit legs of `ctx.value` for `asset` without mutating state.
 ///
 /// Returns `Ok(None)` when `ctx.value` has no effects or no debit leg matches
 /// `asset` with a resolved amount.
+///
+/// # Errors
+///
+/// Returns [`PolicyError::CriterionEvaluationFailed`] when the sum overflows
+/// and [`PolicyError::AccountingInvalid`] for a negative matching debit.
 pub(super) fn size_matching_debit(
     ctx: &EvalContext<'_>,
     asset: &str,
@@ -345,11 +364,9 @@ pub(super) fn size_matching_debit(
             continue;
         };
         matched = true;
-        sum = sum
-            .checked_add(amount)
-            .ok_or_else(|| PolicyError::CriterionEvaluationFailed {
-                detail: format!("{criterion}: sum overflows"),
-            })?;
+        sum = add_debit(sum, amount)?.ok_or_else(|| PolicyError::CriterionEvaluationFailed {
+            detail: format!("{criterion}: sum overflows"),
+        })?;
     }
     Ok(matched.then_some(sum))
 }
@@ -516,7 +533,9 @@ mod tests {
         reason = "test-only"
     )]
 
-    use super::test_fixtures::{make_base_ctx, make_profile, make_tool, make_tool_with_kind};
+    use super::test_fixtures::{
+        make_base_ctx, make_profile, make_tool, make_tool_with_kind, two_native_payment_legs,
+    };
     use super::*;
     use crate::policy::ToolValueKind;
     use crate::policy::v1::criteria::inner_invocation_count_cap::{
@@ -759,6 +778,53 @@ mod tests {
         assert_eq!(bpp.kind(), "bundle_per_period_cap");
         assert_eq!(bpt.kind(), "bundle_per_tx_cap");
         assert_eq!(brl.kind(), "bundle_rate_limit");
+    }
+
+    /// A negative leg lowers no sum: each criterion that sums debits refuses
+    /// it, and the two that record a debit refuse to size it.
+    #[test]
+    #[serial_test::serial]
+    fn a_negative_debit_refuses_under_every_cap() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let tool = make_tool_with_kind("stellar_pay", ToolValueKind::MovesValue);
+        let args = serde_json::Value::Null;
+        let profile = make_profile();
+        let store = PolicyStateStore::new();
+        let period = per_period_cap::PerPeriodCapCriterion::new(
+            "native".into(),
+            per_period_cap::Window::parse("1d").unwrap(),
+            100,
+        );
+        let budget = total_budget::TotalBudgetCriterion::new("native".into(), 100);
+        let per_tx = per_tx_cap::PerTxCapCriterion::new("native".into(), 100);
+        let approval = approval_above::ApprovalAboveCriterion::new("native".into(), 100);
+        for legs in [
+            two_native_payment_legs(150, -100),
+            two_native_payment_legs(-100, 150),
+        ] {
+            let ctx = make_base_ctx(&tool, &profile, &args, &store)
+                .with_policy_digest([5; 32])
+                .with_value(legs);
+            for criterion in [&per_tx as &dyn Criterion, &period, &budget, &approval] {
+                assert!(
+                    matches!(
+                        criterion.evaluate(&ctx),
+                        Err(PolicyError::AccountingInvalid)
+                    ),
+                    "{}",
+                    criterion.kind()
+                );
+            }
+            for criterion in [&period as &dyn Criterion, &budget] {
+                assert!(
+                    matches!(criterion.size(&ctx, 1), Err(PolicyError::AccountingInvalid)),
+                    "{}",
+                    criterion.kind()
+                );
+            }
+        }
     }
 
     // ── Criterion trait object: Send + Sync ───────────────────────────────────

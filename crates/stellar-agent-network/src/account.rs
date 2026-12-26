@@ -24,12 +24,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 pub use stellar_agent_core::BASE_RESERVE_STROOPS;
-use stellar_agent_core::amount::StellarAmount;
+use stellar_agent_core::amount::{StellarAmount, format_amount};
 use stellar_agent_core::error::{
     LedgerError, NetworkError, ProtocolError, ValidationError, WalletError,
 };
 pub(crate) use stellar_agent_core::observability::redact_strkey_first5_last5 as redact_account_id;
 use stellar_agent_core::policy::v1::ObservedAccount;
+use stellar_agent_core::protocol_consts::ACCOUNT_BASE_RESERVE_ENTRIES;
 use stellar_rpc_client::Error as RpcError;
 use stellar_xdr::{
     AccountEntry, AccountId, LedgerEntryData, LedgerKey, LedgerKeyAccount, LedgerKeyData,
@@ -372,56 +373,80 @@ impl AccountView {
         }
     }
 
-    /// Computes the reserve before sponsorship as `(2 + subentry_count) * base_reserve`.
-    /// [`Self::check_native_spendable`] also accounts for reserves this account
-    /// sponsors and those other accounts sponsor for it.
-    /// The base reserve is a protocol-level constant; the `base_reserve_stroops`
-    /// parameter exists so callers can pass a future operator-configured value
-    /// without requiring a new method.  Pass [`BASE_RESERVE_STROOPS`] for the
-    /// protocol default.
+    /// The account's reserve in stroops, sponsorship included:
+    /// `(ACCOUNT_BASE_RESERVE_ENTRIES + subentry_count + net_sponsoring) * base_reserve_stroops`.
     ///
-    /// Multiplication uses [`i64::saturating_mul`] to guard against adversarial
-    /// input.  In practice `subentry_count` is bounded by the Stellar protocol
-    /// at 1000; the product cannot overflow a real `i64` at that scale.
+    /// Refuses a negative number of entries, which an answer gives that reports
+    /// more sponsored entries than the account has, and a negative base
+    /// reserve. Their product could hide either sign.
+    fn native_reserve_stroops(&self, base_reserve_stroops: i64) -> Result<i64, WalletError> {
+        i64::from(self.subentry_count)
+            .checked_add(ACCOUNT_BASE_RESERVE_ENTRIES)
+            .and_then(|entries| entries.checked_add(self.net_sponsoring))
+            .filter(|entries| *entries >= 0 && base_reserve_stroops >= 0)
+            .and_then(|entries| entries.checked_mul(base_reserve_stroops))
+            .ok_or_else(|| {
+                account_malformed(
+                    "the account's entries and the base reserve give no valid reserve",
+                )
+            })
+    }
+
+    /// The native entry, which an account answer lists first.
+    pub(crate) fn native_balance(&self) -> Result<&BalanceView, WalletError> {
+        self.balances
+            .first()
+            .filter(|b| b.asset.asset_type == AssetType::Native)
+            .ok_or_else(|| account_malformed("no native balance entry"))
+    }
+
+    /// The part of the native balance the network does not let the account
+    /// spend, in stroops: its reserve, sponsorship included, plus its selling
+    /// liabilities. Pass [`BASE_RESERVE_STROOPS`] for the protocol's base
+    /// reserve.
+    ///
+    /// # Errors
+    ///
+    /// `network.rpc_response_malformed` for an account answer without a
+    /// native balance or whose entries give no valid reserve with
+    /// `base_reserve_stroops`, and the refusals of
+    /// [`BalanceView::unspendable_stroops`].
     ///
     /// # Examples
     ///
     /// ```
     /// use stellar_agent_network::{
-    ///     AccountView, AssetView, BalanceView, ThresholdsView, BASE_RESERVE_STROOPS,
+    ///     AccountView, AssetView, BASE_RESERVE_STROOPS, BalanceView, ThresholdsView,
     /// };
     ///
     /// let view = AccountView::new(
     ///     "GABC".to_owned(),
     ///     1,
-    ///     3,   // three subentries
+    ///     3,
     ///     vec![BalanceView::new(
     ///         AssetView::native(),
     ///         "100.0000000".to_owned(),
     ///         None,
     ///         "0.0000000".to_owned(),
-    ///         "0.0000000".to_owned(),
+    ///         "1.0000000".to_owned(),
     ///     )],
     ///     ThresholdsView::new(1, 0, 0, 0),
     ///     vec![],
     ///     None,
     ///     None,
     /// );
-    /// // (2 + 3) * 5_000_000 = 25_000_000 stroops
-    /// assert_eq!(view.reserves_stroops(BASE_RESERVE_STROOPS), 25_000_000);
+    /// // (2 + 3) * 5_000_000 + 10_000_000 of selling liabilities
+    /// assert_eq!(
+    ///     view.unspendable_native_stroops(BASE_RESERVE_STROOPS).unwrap(),
+    ///     35_000_000
+    /// );
     /// ```
-    ///
-    /// # Behaviour with negative input
-    ///
-    /// Negative `base_reserve_stroops` is a caller-error; the function does not
-    /// assert against it.  Pass [`BASE_RESERVE_STROOPS`] for protocol-default
-    /// behaviour.  Future profile-driven base_reserve overrides will validate
-    /// non-negativity at the validation boundary.
-    ///
-    #[must_use]
-    pub fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        // i64::from(u32) is always safe; no `as` cast.
-        (i64::from(self.subentry_count).saturating_add(2)).saturating_mul(base_reserve_stroops)
+    pub fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, WalletError> {
+        let reserves = self.native_reserve_stroops(base_reserve_stroops)?;
+        self.native_balance()?.unspendable_stroops(reserves)
     }
 
     /// Refuses unless the native balance minus its selling liabilities and
@@ -433,17 +458,8 @@ impl AccountView {
     /// `network.rpc_response_malformed` for an account answer without a
     /// native balance or whose amounts give no valid reserve or balance.
     pub fn check_native_spendable(&self, need_stroops: i64) -> Result<(), WalletError> {
-        let reserves = self
-            .net_sponsoring
-            .checked_mul(BASE_RESERVE_STROOPS)
-            .and_then(|sponsored| {
-                sponsored.checked_add(self.reserves_stroops(BASE_RESERVE_STROOPS))
-            })
-            .ok_or_else(|| account_malformed("the sponsorship counts give no valid reserve"))?;
-        self.balances
-            .first()
-            .filter(|b| b.asset.asset_type == AssetType::Native)
-            .ok_or_else(|| account_malformed("no native balance entry"))?
+        let reserves = self.native_reserve_stroops(BASE_RESERVE_STROOPS)?;
+        self.native_balance()?
             .check_spendable(reserves, need_stroops)
     }
 }
@@ -544,38 +560,51 @@ impl BalanceView {
         reported_stroops(&self.balance)
     }
 
+    /// The selling liabilities in stroops, under the refusals of
+    /// [`Self::balance_stroops`].
+    pub(crate) fn selling_liabilities_stroops(&self) -> Result<i64, WalletError> {
+        reported_stroops(&self.selling_liabilities)
+    }
+
+    /// The part of the balance the network does not let the account spend, in
+    /// stroops: `reserves_stroops` plus the selling liabilities. Pass zero
+    /// for credit since reserves are in XLM.
+    ///
+    /// # Errors
+    ///
+    /// `network.rpc_response_malformed` for a negative reserve, checked before
+    /// liabilities could hide it, and the refusals of
+    /// [`Self::balance_stroops`] for the liabilities.
+    pub fn unspendable_stroops(&self, reserves_stroops: i64) -> Result<i128, WalletError> {
+        if reserves_stroops < 0 {
+            return Err(account_malformed("negative reserve"));
+        }
+        Ok(i128::from(reserves_stroops) + i128::from(self.selling_liabilities_stroops()?))
+    }
+
     /// Refuses unless the balance minus selling liabilities and reserves
     /// covers `need_stroops`. Pass zero for credit since reserves are in XLM.
     ///
     /// # Errors
     ///
-    /// `ledger.insufficient_balance` below `need_stroops`,
-    /// `network.rpc_response_malformed` for a negative reserve or overflow, and
-    /// the refusals of [`Self::balance_stroops`] for either amount.
+    /// `ledger.insufficient_balance` below `need_stroops`, with both amounts
+    /// in the unit of the asset, `network.rpc_response_malformed` for a
+    /// negative reserve, and the refusals of [`Self::balance_stroops`] for
+    /// either amount.
     pub fn check_spendable(
         &self,
         reserves_stroops: i64,
         need_stroops: i64,
     ) -> Result<(), WalletError> {
-        if reserves_stroops < 0 {
-            return Err(account_malformed("negative reserve"));
-        }
-        let overflow = || account_malformed("the balance and its liabilities overflow");
-        let available = self
-            .balance_stroops()?
-            .checked_sub(reported_stroops(&self.selling_liabilities)?)
-            .ok_or_else(overflow)?;
-        if reserves_stroops
-            .checked_add(need_stroops)
-            .is_none_or(|required| available < required)
-        {
-            let spendable = available
-                .checked_sub(reserves_stroops)
-                .ok_or_else(overflow)?;
+        let unspendable = self.unspendable_stroops(reserves_stroops)?;
+        let spendable = i128::from(self.balance_stroops()?) - unspendable;
+        if spendable < i128::from(need_stroops) {
             return Err(WalletError::Ledger(LedgerError::InsufficientBalance {
                 asset: self.asset.code.clone().unwrap_or_else(|| "XLM".to_owned()),
-                have: spendable.to_string(),
-                need: need_stroops.to_string(),
+                // A negative amount means that the balance is below the reserve
+                // plus the selling liabilities, so nothing can be spent.
+                have: format_amount(spendable.max(0)),
+                need: format_amount(i128::from(need_stroops)),
             }));
         }
         Ok(())
@@ -2954,7 +2983,7 @@ mod tests {
         assert_eq!(redact_account_id("GABC"), "G...?");
     }
 
-    // ─── AccountView::reserves unit tests ────────────────────────────────────
+    // ─── AccountView reserve unit tests ─────────────────────────────────────
 
     fn make_view_with_subentries(subentry_count: u32) -> AccountView {
         AccountView::new(
@@ -2975,43 +3004,37 @@ mod tests {
         )
     }
 
-    /// Zero subentries: (2 + 0) * 5_000_000 = 10_000_000 stroops.
+    /// The reserve counts the account itself twice and each subentry once, up
+    /// to more subentries than the protocol's 1000. A base reserve whose
+    /// product does not fit is refused, and so is a negative number of entries
+    /// or a negative base reserve whose product is zero.
     #[test]
-    fn reserves_zero_subentries() {
-        let view = make_view_with_subentries(0);
-        assert_eq!(view.reserves_stroops(BASE_RESERVE_STROOPS), 10_000_000);
-    }
-
-    /// 1 subentry: (2 + 1) * 5_000_000 = 15_000_000 stroops.
-    #[test]
-    fn reserves_one_subentry() {
-        let view = make_view_with_subentries(1);
-        assert_eq!(view.reserves_stroops(BASE_RESERVE_STROOPS), 15_000_000);
-    }
-
-    /// 5 subentries: (2 + 5) * 5_000_000 = 35_000_000 stroops.
-    #[test]
-    fn reserves_five_subentries() {
-        let view = make_view_with_subentries(5);
-        assert_eq!(view.reserves_stroops(BASE_RESERVE_STROOPS), 35_000_000);
-    }
-
-    /// 25 subentries: (2 + 25) * 5_000_000 = 135_000_000 stroops.
-    #[test]
-    fn reserves_twenty_five_subentries() {
-        let view = make_view_with_subentries(25);
-        assert_eq!(view.reserves_stroops(BASE_RESERVE_STROOPS), 135_000_000);
-    }
-
-    /// Protocol maximum 1000 subentries: (2 + 1000) * 5_000_000 = 5_010_000_000.
-    /// Must not overflow i64 (max ~9.2 * 10^18; 5 * 10^9 is well within bounds).
-    #[test]
-    fn reserves_max_protocol_subentries() {
-        let view = make_view_with_subentries(1000);
-        assert_eq!(
-            view.reserves_stroops(BASE_RESERVE_STROOPS),
-            5_010_000_000_i64
-        );
+    fn unspendable_native_counts_subentries() {
+        for (subentries, expected) in [
+            (0, 10_000_000),
+            (1, 15_000_000),
+            (1000, 5_010_000_000),
+            (u32::MAX, 21_474_836_485_000_000),
+        ] {
+            let view = make_view_with_subentries(subentries);
+            assert_eq!(
+                view.unspendable_native_stroops(BASE_RESERVE_STROOPS)
+                    .unwrap(),
+                expected
+            );
+        }
+        for (net_sponsoring, base_reserve) in [(0, i64::MAX), (-3, 0), (-2, -1)] {
+            let mut view = make_view_with_subentries(0);
+            view.net_sponsoring = net_sponsoring;
+            let error = view.unspendable_native_stroops(base_reserve).unwrap_err();
+            assert_eq!(error.code(), "network.rpc_response_malformed");
+            assert!(
+                error
+                    .to_string()
+                    .contains("the account's entries and the base reserve give no valid reserve"),
+                "{net_sponsoring} at {base_reserve}: {error}"
+            );
+        }
     }
 
     /// `subentry_count` field returns the value set at construction.
@@ -3019,32 +3042,6 @@ mod tests {
     fn subentry_count_field() {
         let view = make_view_with_subentries(7);
         assert_eq!(view.subentry_count, 7);
-    }
-
-    /// `reserves()` with u32::MAX subentries does not overflow and does not panic.
-    ///
-    /// `i64::from(u32::MAX)` is `4_294_967_295`; `saturating_add(2)` gives
-    /// `4_294_967_297`; multiplied by `5_000_000` gives `21_474_836_485_000_000`.
-    /// That value fits inside `i64::MAX` so `saturating_mul` returns the exact
-    /// product.  A second call with `base_reserve_stroops = i64::MAX` exercises
-    /// the saturation path and must return `i64::MAX` without panicking.
-    #[test]
-    fn reserves_u32_max_subentries_no_panic() {
-        let view = make_view_with_subentries(u32::MAX);
-        // (2 + 4_294_967_295) * 5_000_000 = 21_474_836_485_000_000 fits i64.
-        let result = view.reserves_stroops(BASE_RESERVE_STROOPS);
-        assert_eq!(
-            result, 21_474_836_485_000_000_i64,
-            "reserves with u32::MAX subentries must fit i64 exactly"
-        );
-        // Confirm saturating_mul handles a deliberately huge base_reserve without
-        // panicking (adversarial caller; real value is always BASE_RESERVE_STROOPS).
-        let clamped = view.reserves_stroops(i64::MAX);
-        assert_eq!(
-            clamped,
-            i64::MAX,
-            "saturating_mul with i64::MAX base_reserve must return i64::MAX"
-        );
     }
 
     #[test]
@@ -3235,7 +3232,9 @@ mod tests {
     }
 
     /// The spendable balance subtracts selling liabilities and a reserve that
-    /// counts sponsorship; equality passes and one stroop more refuses.
+    /// counts sponsorship; equality passes and one stroop more refuses. The
+    /// refusal names both amounts in the unit of the asset, and zero for a
+    /// balance below the reserve.
     #[test]
     fn native_spendable_subtracts_liabilities_and_sponsored_reserves() {
         use stellar_xdr::{
@@ -3269,12 +3268,12 @@ mod tests {
             project_account_entry(OWNER, &entry).unwrap()
         };
         // One subentry: a reserve of 15_000_000 without sponsorship.
-        for (selling, sponsored, sponsoring, spendable) in [
-            (0, 0, 0, 85_000_000),
-            (7, 0, 0, 84_999_993),
-            (0, 0, 2, 75_000_000),
-            (0, 1, 0, 90_000_000),
-            (7, 3, 0, 99_999_993),
+        for (selling, sponsored, sponsoring, spendable, have, need) in [
+            (0, 0, 0, 85_000_000, "8.5", "8.5000001"),
+            (7, 0, 0, 84_999_993, "8.4999993", "8.4999994"),
+            (0, 0, 2, 75_000_000, "7.5", "7.5000001"),
+            (0, 1, 0, 90_000_000, "9", "9.0000001"),
+            (7, 3, 0, 99_999_993, "9.9999993", "9.9999994"),
         ] {
             let view = view(100_000_000, selling, sponsored, sponsoring);
             view.check_native_spendable(spendable).unwrap();
@@ -3282,10 +3281,27 @@ mod tests {
                 view.check_native_spendable(spendable + 1)
                     .unwrap_err()
                     .to_string(),
-                format!(
-                    "insufficient balance: have {spendable} XLM, need {} XLM",
-                    spendable + 1
-                )
+                format!("insufficient balance: have {have} XLM, need {need} XLM")
+            );
+        }
+        for (balance, need, message) in [
+            (
+                35_000_000,
+                25_000_000,
+                "insufficient balance: have 2 XLM, need 2.5 XLM",
+            ),
+            (
+                14_999_999,
+                5_000_000,
+                "insufficient balance: have 0 XLM, need 0.5 XLM",
+            ),
+        ] {
+            assert_eq!(
+                view(balance, 0, 0, 0)
+                    .check_native_spendable(need)
+                    .unwrap_err()
+                    .to_string(),
+                message
             );
         }
         assert_eq!(
@@ -3297,7 +3313,7 @@ mod tests {
         );
         for (view, code) in [
             (view(14_999_999, 0, 0, 0), "ledger.insufficient_balance"),
-            (view(0, i64::MAX, 0, 0), "network.rpc_response_malformed"),
+            (view(0, i64::MAX, 0, 0), "ledger.insufficient_balance"),
             (view(100, 0, 4, 0), "network.rpc_response_malformed"),
             (view(100, -1, 0, 0), "validation.amount_out_of_range"),
         ] {
@@ -3326,7 +3342,7 @@ mod tests {
                 .check_spendable(0, 40_000_001)
                 .unwrap_err()
                 .to_string(),
-            "insufficient balance: have 40000000 USDC, need 40000001 USDC"
+            "insufficient balance: have 4 USDC, need 4.0000001 USDC"
         );
     }
 

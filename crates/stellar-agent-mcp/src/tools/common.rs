@@ -6464,8 +6464,11 @@ pub(crate) mod tests {
     }
 
     impl stellar_agent_core::policy::v1::AccountReservesView for ObservedSource {
-        fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-            2 * base_reserve_stroops
+        fn unspendable_native_stroops(
+            &self,
+            base_reserve_stroops: i64,
+        ) -> Result<i128, stellar_agent_core::policy::v1::AccountReserveLookupError> {
+            Ok(i128::from(2 * base_reserve_stroops))
         }
 
         fn balance_stroops(
@@ -8217,6 +8220,8 @@ pub(crate) mod tests {
                         sequence: 1,
                         native_balance: 1,
                         subentry_count: 0,
+                        net_sponsoring: 0,
+                        selling_liabilities: 0,
                         flags: None,
                     },
                 },
@@ -19101,8 +19106,12 @@ pub(crate) mod tests {
         async fn mainnet_gate_keeps_accounting_codes() {
             struct Funded;
             impl stellar_agent_core::policy::v1::AccountReservesView for Funded {
-                fn reserves_stroops(&self, _: i64) -> i64 {
-                    0
+                fn unspendable_native_stroops(
+                    &self,
+                    _: i64,
+                ) -> Result<i128, stellar_agent_core::policy::v1::AccountReserveLookupError>
+                {
+                    Ok(0)
                 }
                 fn balance_stroops(
                     &self,

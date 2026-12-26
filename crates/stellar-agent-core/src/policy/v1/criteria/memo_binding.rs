@@ -25,15 +25,13 @@
 //! [`DenyReason::MemoBindingMismatch`], which names the required kind only.
 //! Unbound and contract destinations pass.
 
-use stellar_strkey::{
-    Contract,
-    ed25519::{MuxedAccount, PublicKey},
-};
+use stellar_strkey::ed25519::PublicKey;
 
 use crate::envelope_decode::ClassicMemo;
 use crate::hex::decode_lower_hex32;
 use crate::policy::v1::EvalContext;
 use crate::policy::v1::criteria::Criterion;
+use crate::policy::v1::criteria::counterparty_allowlist::{CounterpartyKind, destination_form};
 use crate::policy::v1::value::{ValueGate, classify_value};
 use crate::policy::{DenyReason, PolicyError};
 
@@ -155,10 +153,10 @@ impl MemoBinding {
     /// # Errors
     ///
     /// Returns a non-secret description when `destination` is not a G-strkey;
-    /// a muxed or contract address is refused.
+    /// every other form is refused.
     pub fn new(destination: &str, requirement: MemoRequirement) -> Result<Self, &'static str> {
         PublicKey::from_string(destination)
-            .map_err(|_| "`destination` must be a G-strkey; M and C addresses are refused")?;
+            .map_err(|_| "`destination` must be a G-strkey; every other form is refused")?;
         Ok(Self {
             destination: destination.to_owned(),
             requirement,
@@ -226,7 +224,7 @@ impl Criterion for MemoBindingCriterion {
     /// # Errors
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] when a debit leg's
-    /// destination is missing or is not a G, M, or C strkey.
+    /// destination is missing or is not a G, M, C, or W strkey.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let effects = match classify_value(ctx) {
             ValueGate::NotApplicable => return Ok(None),
@@ -245,20 +243,19 @@ impl Criterion for MemoBindingCriterion {
                     ),
                 }
             })?;
-            let base = if PublicKey::from_string(destination).is_ok() {
-                destination.to_owned()
-            } else if let Ok(muxed) = MuxedAccount::from_string(destination) {
-                format!("{}", PublicKey(muxed.ed25519))
-            } else if Contract::from_string(destination).is_ok() {
-                continue;
-            } else {
-                return Err(PolicyError::CriterionEvaluationFailed {
-                    detail: format!(
-                        "memo_binding: a debit leg of tool '{}' carries a destination that is \
-                         not a G, M, or C strkey",
-                        ctx.tool.name
-                    ),
-                });
+            let base = match destination_form(destination) {
+                Some((CounterpartyKind::GAccount, base)) => base,
+                // A contract address, C or W, names no bound G account.
+                Some(_) => continue,
+                None => {
+                    return Err(PolicyError::CriterionEvaluationFailed {
+                        detail: format!(
+                            "memo_binding: a debit leg of tool '{}' carries a destination that \
+                             is not a G, M, C, or W strkey",
+                            ctx.tool.name
+                        ),
+                    });
+                }
             };
             let Some(binding) = self.bindings.iter().find(|b| b.destination == base) else {
                 continue;

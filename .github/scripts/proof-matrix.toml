@@ -1456,7 +1456,7 @@ tests = [
 claim = "sizing.reserve_refuses"
 rows = ["mcp.create_account_commit"]
 tests = [
-  { package = "stellar-agent-mcp", target = "test:mcp", name = "create_account_integration::create_account_commit_denies_under_unsatisfied_minimum_reserve_rule" },
+  { package = "stellar-agent-mcp", target = "test:mcp", name = "create_account_integration::create_account_denies_under_unsatisfied_minimum_reserve_rule" },
 ]
 
 [[cell]]

@@ -64,8 +64,11 @@ struct MockAccountView {
 }
 
 impl AccountReservesView for MockAccountView {
-    fn reserves_stroops(&self, base_reserve: i64) -> i64 {
-        (2 + self.subentries).saturating_mul(base_reserve)
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve: i64,
+    ) -> Result<i128, AccountReserveLookupError> {
+        Ok(i128::from((2 + self.subentries) * base_reserve))
     }
     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
         Ok(self.balance)

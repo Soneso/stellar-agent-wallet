@@ -344,18 +344,15 @@ pub fn evaluate(
             }
         }
     }
-    let rules: Vec<&dyn TableLike> = super::schema::indexed_tables(doc.get("rules"))
-        .into_iter()
-        .map(|(_, table)| table)
-        .collect();
+    let rules = super::schema::indexed_tables(doc.get("rules"));
     findings.body(
         Requirement::RulesEmpty,
         rules
             .is_empty()
             .then(|| "the policy has no rules".to_owned()),
     );
-    for (index, rule) in rules.iter().enumerate() {
-        evaluate_rule(&mut findings, index, *rule, profile);
+    for &(index, rule) in &rules {
+        evaluate_rule(&mut findings, index, rule, profile);
     }
     findings.into_outcomes(!rules.is_empty())
 }
@@ -541,6 +538,8 @@ pub fn validate(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, reason = "test assertions")]
+
     use super::*;
     use crate::policy::v1::approval_origin::{
         REQUIREMENT_ORIGIN_WITHOUT_PIN, REQUIREMENT_PIN_WITHOUT_ORIGIN,
@@ -557,6 +556,31 @@ mod tests {
         assert_eq!(
             REQUIREMENTS.get(Requirement::OriginWithoutCertPin as usize),
             Some(&REQUIREMENT_ORIGIN_WITHOUT_PIN)
+        );
+    }
+
+    /// A finding names the index of its rule in the file, also after an entry
+    /// of `rules` that is no table.
+    #[test]
+    #[serial_test::serial]
+    fn findings_keep_the_index_of_the_rule_in_the_file() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let body: DocumentMut = "version = 2\nrules = [1, { match = { tool = \"stellar_pay\", \
+                                 chain = \"stellar:testnet\" }, criteria = [], \
+                                 decision = \"allow\" }]\n"
+            .parse()
+            .unwrap();
+        let profile =
+            Profile::builder_mainnet_named("operator", "https://rpc.example", "s", "a", "n", "a")
+                .build();
+        let outcomes = evaluate(&body, &profile, "operator");
+        assert_eq!(
+            outcomes[Requirement::Chain as usize].status,
+            RequirementStatus::Failed {
+                rules: vec![1],
+                detail: "rule 1".to_owned(),
+            }
         );
     }
 }

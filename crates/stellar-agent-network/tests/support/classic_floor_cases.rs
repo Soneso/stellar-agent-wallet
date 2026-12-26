@@ -209,7 +209,10 @@ impl Fixture {
 
     pub async fn assert_source(&self, floor: &FloorSource) {
         assert_eq!(floor.balance_stroops().unwrap(), 40_000_000);
-        assert_eq!(floor.reserves_stroops(5_000_000), 10_000_000);
+        assert_eq!(
+            floor.unspendable_native_stroops(5_000_000).unwrap(),
+            10_000_000
+        );
         assert_eq!(
             floor.effective_native_reservations_stroops(),
             Some(3_000_000)

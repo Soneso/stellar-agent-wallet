@@ -187,7 +187,7 @@ pub fn validate_bootstrap(
         table,
         super::schema::PROTECTIONS_KEYS,
         None,
-        "the table of the mainnet protections",
+        super::schema::PROTECTIONS_CONTAINER,
     )?;
     let (origin, pin) = parse_fields(table)?;
     validate_pair(origin.is_some(), pin.is_some())?;

@@ -1425,6 +1425,8 @@ mod tests {
             sequence: 42,
             native_balance: 100_000_000_000,
             subentry_count: 0,
+            net_sponsoring: 0,
+            selling_liabilities: 0,
             flags: None,
         };
         let (outcome, logs) = log_capture::capture_logs(

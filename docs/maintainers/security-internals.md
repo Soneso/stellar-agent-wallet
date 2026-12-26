@@ -1031,7 +1031,8 @@ explicit mode selects sign, submit or auth entry. It runs:
 7. Evaluate each payment leg in operation order with
    `evaluate_policy_in_snapshot` under the outer dispatch's frame. The
    evaluation copy carries a zero fee, and the account view subtracts the
-   wallet fee and earlier classic native debits.
+   wallet fee and earlier native debits, classic or through the native asset
+   contract.
 8. Retain the returned effects of each Allow and each approval requirement
    for admission and audit.
 9. Collect the approval requirements: the own rule's `RequireApproval`
@@ -2046,8 +2047,9 @@ profile threshold can only lower. Opaque staged envelopes and the SEP-43
 signing tools remain uncovered.
 
 The source comparison covers existence, sequence, native balance, subentry count,
-and four authorization flags. Sequence and native balance require exact equality;
-a change between reads refuses and requires retrying the action. A trustline
+net sponsoring, selling liabilities, and four authorization flags. Net sponsoring
+is the entries the account sponsors minus its own sponsored entries. Every field
+requires exact equality; a change between reads refuses and requires retrying the action. A trustline
 comparison covers existence, balance, limit, and raw flags. Only an absent
 destination account counts as absent at the pay sites. Trustline issuer reads
 also distinguish absence from errors; any other failed read

@@ -1815,27 +1815,27 @@ async fn create_account_two_phase_round_trip_succeeds_under_satisfied_minimum_re
     );
 }
 
-/// `stellar_create_account_commit` denies under a `minimum_reserve` rule when
-/// the source account's real (mocked, low) on-chain balance breaches the
-/// reserve floor — `policy.deny.minimum_reserve_breached`, not
-/// `policy.criterion_evaluation_failed` (which would indicate a missing
-/// `account_view`) and not any RPC-error envelope.
+/// `stellar_create_account` and `stellar_create_account_commit` deny under a
+/// `minimum_reserve` rule when only the fee brings the source below its
+/// reserve and the margin. The code is `policy.deny.minimum_reserve_breached`,
+/// not `policy.criterion_evaluation_failed`, which a missing `account_view`
+/// would give.
 #[tokio::test]
 #[serial]
-async fn create_account_commit_denies_under_unsatisfied_minimum_reserve_rule() {
+async fn create_account_denies_under_unsatisfied_minimum_reserve_rule() {
     let _data_root = crate::common::isolated_data_root();
     keyring_mock::install().expect("mock keyring store init");
 
-    let account_key_xdr = account_ledger_key_xdr(SOURCE_G);
-    // 2 XLM: below the ~1.5 XLM base reserve plus the 5 XLM margin configured
-    // below — the rule must deny, not fail closed on a missing view.
-    let account_xdr = account_entry_xdr_with_balance(SOURCE_G, 20_000_000);
+    const MARGIN: i64 = 50_000_000;
+    // The starting balance of 1 XLM, the reserve of an account without
+    // subentries, and the margin: the 100 stroops of the fee lack one.
+    let balance = 10_000_000 + 10_000_000 + MARGIN + 99;
 
     let mock_server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(CreateAccountSubmitSuccessRpcResponder {
-            account_key_xdr,
-            account_xdr,
+            account_key_xdr: account_ledger_key_xdr(SOURCE_G),
+            account_xdr: account_entry_xdr_with_balance(SOURCE_G, balance),
             network: crate::common::EndpointNetwork::testnet(),
         })
         .mount(&mock_server)
@@ -1846,34 +1846,46 @@ async fn create_account_commit_denies_under_unsatisfied_minimum_reserve_rule() {
     server.set_policy_engine_for_test(std::sync::Arc::new(
         crate::common::v1_engine_mock::minimum_reserve_engine(
             &["stellar_create_account", "stellar_create_account_commit"],
-            5_0000000, // 5 XLM margin — the mocked 2 XLM balance cannot satisfy it.
+            MARGIN,
         ),
     ));
 
-    // Commit is reached directly: the gate denies before nonce parsing, so an
-    // arbitrary nonce/envelope pair (not minted by a prior simulate call) is
-    // sufficient — nonce verification is never reached.
-    let args = StellarCreateAccountCommitArgs {
-        chain_id: "stellar:testnet".to_owned(),
-        source: SOURCE_G.to_owned(),
-        destination: DEST_G.to_owned(),
-        starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
-        nonce: Some("dGVzdA".to_owned()),
-        expires_at_unix_ms: Some(u64::MAX),
-        envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
-        approval_nonce: None,
-        business_id: None,
-    };
-    let result = server
-        .call_stellar_create_account_commit(args)
+    let prepared = server
+        .call_stellar_create_account(StellarCreateAccountArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            source: SOURCE_G.to_owned(),
+            destination: DEST_G.to_owned(),
+            starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
+            classic_base: None,
+            business_id: None,
+        })
         .await
-        .expect("unsatisfied minimum_reserve rule must return Ok(is_error) envelope");
-    let (code, _message, _text) = crate::common::assert_business_envelope(&result);
-    assert_eq!(
-        code, "policy.deny.minimum_reserve_breached",
-        "commit under an unsatisfied minimum_reserve rule must deny with \
-         minimum_reserve_breached, not fail closed on a missing account_view; got: {code}"
-    );
+        .expect("a policy denial returns an Ok(is_error) envelope");
+
+    // The commit is called directly: the gate denies before it reads the
+    // nonce, so a nonce that no preparation issued is enough.
+    let committed = server
+        .call_stellar_create_account_commit(StellarCreateAccountCommitArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            source: SOURCE_G.to_owned(),
+            destination: DEST_G.to_owned(),
+            starting_balance: serde_json::from_str(r#""1 XLM""#).unwrap(),
+            nonce: Some("dGVzdA".to_owned()),
+            expires_at_unix_ms: Some(u64::MAX),
+            envelope_xdr: Some(valid_create_account_envelope_b64(SOURCE_G)),
+            approval_nonce: None,
+            business_id: None,
+        })
+        .await
+        .expect("a policy denial returns an Ok(is_error) envelope");
+
+    for (phase, result) in [("prepare", &prepared), ("commit", &committed)] {
+        let (code, message, _text) = crate::common::assert_business_envelope(result);
+        assert_eq!(
+            code, "policy.deny.minimum_reserve_breached",
+            "{phase}: {message}"
+        );
+    }
 }
 
 // ── Envelope-shape regression guard: nonce.mint_failed ───────────────────────

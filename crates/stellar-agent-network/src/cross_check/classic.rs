@@ -252,6 +252,12 @@ fn compare(
             }
             check!(NativeBalance, primary.native_balance, oracle.native_balance);
             check!(SubentryCount, primary.subentry_count, oracle.subentry_count);
+            check!(NetSponsoring, primary.net_sponsoring, oracle.net_sponsoring);
+            check!(
+                SellingLiabilities,
+                primary.selling_liabilities,
+                oracle.selling_liabilities
+            );
             check!(Flags, primary.flags, oracle.flags);
         }
         Observed::Trustline(primary) => {
@@ -362,6 +368,18 @@ mod tests {
             signers: vec![].try_into().unwrap(),
             ext: AccountEntryExt::V0,
         }
+    }
+    /// Gives `raw` sponsorship counts and native selling liabilities.
+    fn encumber(raw: &mut AccountEntry, num_sponsored: u32, num_sponsoring: u32, selling: i64) {
+        raw.ext = AccountEntryExt::V1(AccountEntryExtensionV1 {
+            liabilities: Liabilities { buying: 0, selling },
+            ext: AccountEntryExtensionV1Ext::V2(AccountEntryExtensionV2 {
+                num_sponsored,
+                num_sponsoring,
+                signer_sponsoring_i_ds: vec![].try_into().unwrap(),
+                ext: AccountEntryExtensionV2Ext::V0,
+            }),
+        });
     }
     fn address(n: u8) -> String {
         stellar_strkey::ed25519::PublicKey([n; 32])
@@ -528,30 +546,38 @@ mod tests {
             ),
             _ => panic!("account kind"),
         };
-        let mut raw = account(n);
-        match field {
-            WitnessField::Sequence => raw.seq_num.0 += 1,
-            WitnessField::NativeBalance => raw.balance += 1,
-            WitnessField::SubentryCount => raw.num_sub_entries += 1,
-            WitnessField::Flags => raw.flags ^= 8,
-            WitnessField::HomeDomain => {
-                raw.home_domain = b"other.example".to_vec().try_into().unwrap()
+        let edits: &[fn(&mut AccountEntry)] = match field {
+            WitnessField::Sequence => &[|raw| raw.seq_num.0 += 1],
+            WitnessField::NativeBalance => &[|raw| raw.balance += 1],
+            WitnessField::SubentryCount => &[|raw| raw.num_sub_entries += 1],
+            // Each of the two counts differs alone.
+            WitnessField::NetSponsoring => {
+                &[|raw| encumber(raw, 1, 0, 0), |raw| encumber(raw, 0, 1, 0)]
             }
-            WitnessField::Existence => {}
+            WitnessField::SellingLiabilities => &[|raw| encumber(raw, 0, 0, 1)],
+            WitnessField::Flags => &[|raw| raw.flags ^= 8],
+            WitnessField::HomeDomain => {
+                &[|raw| raw.home_domain = b"other.example".to_vec().try_into().unwrap()]
+            }
+            WitnessField::Existence => &[|_| {}],
             _ => panic!("account field"),
-        }
-        let mut entries = if n == 8 {
-            vec![account_answer(7)]
-        } else {
-            vec![]
         };
-        if field != WitnessField::Existence {
-            entries.push(entry(
-                &account_key(&address(n)).unwrap(),
-                LedgerEntryData::Account(raw),
-            ));
+        for edit in edits {
+            let mut raw = account(n);
+            edit(&mut raw);
+            let mut entries = if n == 8 {
+                vec![account_answer(7)]
+            } else {
+                vec![]
+            };
+            if field != WitnessField::Existence {
+                entries.push(entry(
+                    &account_key(&address(n)).unwrap(),
+                    LedgerEntryData::Account(raw),
+                ));
+            }
+            disagrees(inputs.clone(), answer(entries), kind, field).await;
         }
-        disagrees(inputs, answer(entries), kind, field).await;
     }
 
     #[tokio::test]
@@ -565,6 +591,11 @@ mod tests {
             (WitnessEntry::SourceAccount, WitnessField::Sequence),
             (WitnessEntry::SourceAccount, WitnessField::NativeBalance),
             (WitnessEntry::SourceAccount, WitnessField::SubentryCount),
+            (WitnessEntry::SourceAccount, WitnessField::NetSponsoring),
+            (
+                WitnessEntry::SourceAccount,
+                WitnessField::SellingLiabilities,
+            ),
             (WitnessEntry::SourceAccount, WitnessField::Flags),
             (WitnessEntry::DestinationAccount, WitnessField::Existence),
             (WitnessEntry::DestinationAccount, WitnessField::HomeDomain),
@@ -574,6 +605,11 @@ mod tests {
             (WitnessEntry::FunderAccount, WitnessField::Sequence),
             (WitnessEntry::FunderAccount, WitnessField::NativeBalance),
             (WitnessEntry::FunderAccount, WitnessField::SubentryCount),
+            (WitnessEntry::FunderAccount, WitnessField::NetSponsoring),
+            (
+                WitnessEntry::FunderAccount,
+                WitnessField::SellingLiabilities,
+            ),
             (WitnessEntry::FunderAccount, WitnessField::Flags),
         ] {
             account_disagrees(kind, field).await;
@@ -1249,13 +1285,22 @@ mod tests {
         }
         assert!(logs.contains("invalid_answer"), "{logs}");
     }
+    /// The source has three sponsored entries and five stroops of selling
+    /// liabilities, so an exchange of the two fields or a lost sign changes the
+    /// digest. The expected value follows from the layout in the digest module
+    /// documentation, computed outside the crate.
     #[test]
     fn witness_digest_known_answer() {
-        let inputs: ClassicInputs = CreateAccountWitnessInputs { source: source(7) }.into();
+        let mut raw = account(7);
+        encumber(&mut raw, 3, 0, 5);
+        let view = project_account_entry(&address(7), &raw).unwrap();
+        let source = AccountObservation::from_view(&view).unwrap();
+        assert_eq!((source.net_sponsoring, source.selling_liabilities), (-3, 5));
+        let inputs: ClassicInputs = CreateAccountWitnessInputs { source }.into();
         let digest = digest::inputs_digest(&inputs.observations().unwrap(), None).unwrap();
         assert_eq!(
             crate::submit::bytes_to_hex(&digest),
-            "4599cc6feafbb83a1786f61d603f4e2d5358f4ecf8b4fbe9d74e20de3fc17f91"
+            "1bf8327d81696290d960c156e50648fabfb165c7fc27f0abc69b9bd41d5b6b3d"
         );
     }
 
@@ -1267,7 +1312,7 @@ mod tests {
         let digest = digest::inputs_digest(&pay().observations().unwrap(), None).unwrap();
         assert_eq!(
             crate::submit::bytes_to_hex(&digest),
-            "208b05ecf07b830903869e9bb6d77acf0d9d241d02284a9bae131b415432d06f"
+            "489f00cf98a56176037bc683162a97c0c7ff516c92581b8350ef827221f214cd"
         );
     }
 
@@ -1276,7 +1321,7 @@ mod tests {
         let inputs: ClassicInputs = CreateAccountWitnessInputs { source: source(7) }.into();
         let observations = inputs.observations().unwrap();
         let base = digest::inputs_digest(&observations, None).unwrap();
-        for field in 0..9 {
+        for field in 0..11 {
             let mut changed = observations.clone();
             let Observed::Account(value) = &mut changed[0].value else {
                 panic!("account")
@@ -1290,6 +1335,8 @@ mod tests {
                 5 => value.flags.as_mut().unwrap().auth_revocable = true,
                 6 => value.flags.as_mut().unwrap().auth_immutable = true,
                 7 => value.flags.as_mut().unwrap().auth_clawback_enabled = true,
+                8 => value.net_sponsoring += 1,
+                9 => value.selling_liabilities += 1,
                 _ => changed[0].key = account_key(&address(8)).unwrap(),
             }
             assert_ne!(

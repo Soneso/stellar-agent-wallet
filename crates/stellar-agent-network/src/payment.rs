@@ -25,6 +25,7 @@ use stellar_agent_core::{
         schema::PolicyEngineKind,
     },
     protected::verified_policy::VerifiedPolicy,
+    protocol_consts::ACCOUNT_BASE_RESERVE_ENTRIES,
     sac_payment::{
         SacPaymentContext, SacPaymentError, VerifiedSacPayment, is_canonical_contract,
         refuse_contract_destination, verify_contract_call,
@@ -2501,12 +2502,13 @@ pub fn creation_payload(destination: &str, starting_balance: StellarAmount) -> I
     }
 }
 
-/// Refuses an ordinary creation that cannot hold two base reserves.
+/// Refuses an ordinary creation that cannot hold the reserve of an account
+/// without subentries.
 ///
 /// # Errors
 /// Returns `validation.starting_balance_below_reserve` with the minimum.
 pub fn check_starting_balance(balance: StellarAmount) -> Result<(), WalletError> {
-    let minimum = StellarAmount::from_stroops(2 * BASE_RESERVE_STROOPS);
+    let minimum = StellarAmount::from_stroops(ACCOUNT_BASE_RESERVE_ENTRIES * BASE_RESERVE_STROOPS);
     if balance < minimum {
         return Err(ValidationError::StartingBalanceBelowReserve { minimum }.into());
     }

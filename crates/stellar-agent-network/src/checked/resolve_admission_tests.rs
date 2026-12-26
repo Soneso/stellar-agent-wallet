@@ -605,8 +605,8 @@ fn resolver_policy_decisions_and_observed_floor_keep_their_refusals() {
     };
     struct Unobserved;
     impl AccountReservesView for Unobserved {
-        fn reserves_stroops(&self, _: i64) -> i64 {
-            0
+        fn unspendable_native_stroops(&self, _: i64) -> Result<i128, AccountReserveLookupError> {
+            Ok(0)
         }
         fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
             Ok(0)
@@ -1157,8 +1157,8 @@ async fn resolver_observed_floor_precedes_permitting_decisions() {
     // These views remove evidence from a real read; neither fabricates observation or exposure.
     struct Missing<'a>(&'a FloorSource, bool);
     impl AccountReservesView for Missing<'_> {
-        fn reserves_stroops(&self, base: i64) -> i64 {
-            self.0.reserves_stroops(base)
+        fn unspendable_native_stroops(&self, base: i64) -> Result<i128, AccountReserveLookupError> {
+            self.0.unspendable_native_stroops(base)
         }
         fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
             self.0.balance_stroops()

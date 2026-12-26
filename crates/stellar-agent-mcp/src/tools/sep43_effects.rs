@@ -320,10 +320,18 @@ struct SpentAccountView<'a> {
 }
 
 impl AccountReservesView for SpentAccountView<'_> {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, AccountReserveLookupError> {
         self.inner
-            .reserves_stroops(base_reserve_stroops)
-            .saturating_add(self.opened_subentries.saturating_mul(base_reserve_stroops))
+            .unspendable_native_stroops(base_reserve_stroops)?
+            .checked_add(i128::from(self.opened_subentries) * i128::from(base_reserve_stroops))
+            .ok_or_else(|| AccountReserveLookupError {
+                detail: "the unspendable native balance after earlier operations is not \
+                         representable"
+                    .to_owned(),
+            })
     }
 
     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
@@ -333,7 +341,9 @@ impl AccountReservesView for SpentAccountView<'_> {
         let balance = i128::from(self.inner.balance_stroops()?)
             .checked_sub(self.spent_stroops)
             .ok_or_else(unrepresentable)?;
-        i64::try_from(balance.max(0)).map_err(|_| unrepresentable())
+        // A balance below zero stays below zero: an account without a reserve
+        // of its own would pass at zero.
+        i64::try_from(balance).map_err(|_| unrepresentable())
     }
 
     fn observation(&self) -> Option<AccountObservation> {
@@ -971,12 +981,9 @@ impl WalletServer {
             }
             for leg in value.legs() {
                 gated.legs.push(ValueLegRecord::from(leg));
-                if let Some(amount) = leg.amount.filter(|_| leg.is_native_debit()) {
-                    spent_stroops = spent_stroops.checked_add(amount).ok_or_else(|| {
-                        unsizable(
-                            "the native debits of the transaction exceed the representable amount",
-                        )
-                    })?;
+                if let Some(amount) = leg.amount.filter(|_| leg.is_native_debit(passphrase)) {
+                    // No balance covers a saturated sum: the view refuses it.
+                    spent_stroops = spent_stroops.saturating_add(amount);
                 }
             }
             gated.admissions.push((

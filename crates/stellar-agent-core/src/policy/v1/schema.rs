@@ -58,6 +58,10 @@ pub(super) const PROTECTIONS_KEYS: &[&str] = &[
     "approval_cert_spki_sha256",
 ];
 
+/// The protections table as a refusal names it: the document may carry it
+/// under either name.
+pub(super) const PROTECTIONS_CONTAINER: &str = "the [protections] or [mainnet] table";
+
 /// Returns the key name of the protections table present in `doc`, or `None`
 /// when neither `[protections]` nor `[mainnet]` is present.
 ///
@@ -265,12 +269,7 @@ pub fn validate_policy_keys(doc: &DocumentMut) -> Result<(), PolicyError> {
     reject_unknown_keys(doc.as_table(), root, None, "the policy file")?;
     signed_engine(doc)?;
     if let Some(mainnet) = protections_item(doc)?.and_then(Item::as_table_like) {
-        reject_unknown_keys(
-            mainnet,
-            PROTECTIONS_KEYS,
-            None,
-            "the table of the mainnet protections",
-        )?;
+        reject_unknown_keys(mainnet, PROTECTIONS_KEYS, None, PROTECTIONS_CONTAINER)?;
         super::approval_credentials::reject_unknown_fields(mainnet.get("approval_credentials"))?;
         if let Some(thresholds) = mainnet
             .get("cross_check_thresholds")
@@ -568,7 +567,7 @@ decision = "allow"
         )
         .unwrap();
         let expected_table_detail = format!(
-            "unknown key; the table of the mainnet protections accepts {}",
+            "unknown key; the [protections] or [mainnet] table accepts {}",
             PROTECTIONS_KEYS.join(", ")
         );
         let err = validate_policy_keys(&unknown_in_table).unwrap_err();

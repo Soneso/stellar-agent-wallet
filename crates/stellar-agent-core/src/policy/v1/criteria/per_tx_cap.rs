@@ -122,7 +122,8 @@ impl Criterion for PerTxCapCriterion {
     /// # Errors
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] when a debit leg
-    /// lacks `asset` or when a matching debit leg lacks `amount`.
+    /// lacks `asset` or when a matching debit leg lacks `amount`, and
+    /// [`PolicyError::AccountingInvalid`] when a matching amount is negative.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let overflow = DenyReason::PerTxCapOverflow {
             asset: self.asset.clone(),
@@ -158,8 +159,9 @@ pub(super) enum AssetDebitSum {
 ///
 /// # Errors
 ///
-/// Returns sizing errors for missing assets or amounts. Overflow returns
-/// the caller's governing-limit denial without inventing a debit total.
+/// Returns sizing errors for missing assets or amounts and
+/// [`PolicyError::AccountingInvalid`] for a negative matching amount. Overflow
+/// returns the caller's governing-limit denial without inventing a debit total.
 pub(super) fn checked_asset_debit_sum(
     ctx: &EvalContext<'_>,
     asset: &str,
@@ -204,7 +206,7 @@ pub(super) fn checked_asset_debit_sum(
                 ),
             })?;
         matched = true;
-        let Some(next) = sum.checked_add(amount) else {
+        let Some(next) = super::add_debit(sum, amount)? else {
             return Ok(AssetDebitSum::Deny(overflow.clone()));
         };
         sum = next;

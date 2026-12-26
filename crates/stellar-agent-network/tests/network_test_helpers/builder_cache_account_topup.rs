@@ -6,7 +6,7 @@
 //! - `fetch_data_entry` empty responses, 64-byte keys, wrong entry variants,
 //!   and unreachable RPC errors.
 //! - `BalanceView::balance_stroops`, `AccountFlagsView`, `ThresholdsView`,
-//!   `SignerView`, and `AccountView::reserves_stroops`.
+//!   and `SignerView`.
 //! - `StellarTomlResolver` wrong-length keyring keys, `list_cached` skipping
 //!   non-`.toml.cache` files, and `read_cache_entry` truncation and epoch-zero
 //!   cases.
@@ -27,7 +27,7 @@ use stellar_agent_network::counterparty::CounterpartyError;
 use stellar_agent_network::counterparty::CounterpartyResolver as _;
 use stellar_agent_network::counterparty::cache::{StellarTomlResolver, read_cache_entry};
 use stellar_agent_network::{
-    AssetView, BASE_RESERVE_STROOPS, BalanceView, StellarRpcClient, ThresholdsView, fetch_account,
+    AssetView, BalanceView, StellarRpcClient, ThresholdsView, fetch_account,
 };
 use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
 use stellar_agent_test_support::{EchoIdResponder, keyring_mock};
@@ -581,67 +581,6 @@ fn signer_view_new_field_accessors() {
     assert_eq!(s.key, "GABC");
     assert_eq!(s.weight, 5);
     assert_eq!(s.signer_type, "ed25519");
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// account.rs: AccountView::reserves_stroops with base_reserve_stroops = 0
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `reserves_stroops(0)` always returns 0 regardless of subentry count,
-/// because the formula is `(2 + subentry_count) * 0`.
-#[test]
-fn reserves_stroops_zero_base_reserve_returns_zero() {
-    use stellar_agent_network::AccountView;
-    let view = AccountView::new(
-        "GABC".to_owned(),
-        1,
-        10,
-        vec![BalanceView::new(
-            AssetView::native(),
-            "100.0000000".to_owned(),
-            None,
-            "0.0000000".to_owned(),
-            "0.0000000".to_owned(),
-        )],
-        ThresholdsView::new(1, 0, 0, 0),
-        vec![],
-        None,
-        None,
-    );
-    assert_eq!(
-        view.reserves_stroops(0),
-        0,
-        "reserves with base_reserve_stroops=0 must always be 0"
-    );
-}
-
-/// `reserves_stroops` returns the correct value when called with the protocol
-/// default `BASE_RESERVE_STROOPS` (5_000_000 stroops).
-#[test]
-fn reserves_stroops_protocol_default_base_reserve() {
-    use stellar_agent_network::AccountView;
-    let view = AccountView::new(
-        "GABC".to_owned(),
-        1,
-        3,
-        vec![BalanceView::new(
-            AssetView::native(),
-            "100.0000000".to_owned(),
-            None,
-            "0.0000000".to_owned(),
-            "0.0000000".to_owned(),
-        )],
-        ThresholdsView::new(1, 0, 0, 0),
-        vec![],
-        None,
-        None,
-    );
-    // (2 + 3) * 5_000_000 = 25_000_000 stroops.
-    assert_eq!(
-        view.reserves_stroops(BASE_RESERVE_STROOPS),
-        25_000_000,
-        "3 subentries: (2+3)*5_000_000 must be 25_000_000 stroops"
-    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
