@@ -1,12 +1,9 @@
 //! What an RPC endpoint reports about itself, and the protocol rule the wallet
 //! applies to that report.
 //!
-//! Client probes ask the endpoint `getNetwork` and return an [`EndpointIdentity`]
-//! after shared passphrase and protocol validation. The requirements-aware
-//! [`StellarRpcClient::probe_endpoint`](crate::StellarRpcClient::probe_endpoint)
-//! enforces the supported range on protected testnet and mainnet.
-//! The legacy passphrase probe warns outside the range on matching non-mainnet networks.
-//! Holding a value means its probe's checks passed through the client it names.
+//! The network an endpoint serves is a fact of the endpoint, not of the caller's
+//! configuration. An [`EndpointIdentity`] is evidence of it: outside tests, one
+//! exists only after its checks passed through the client it names.
 
 use std::ops::RangeInclusive;
 
@@ -65,7 +62,7 @@ pub struct MuxedContractAdmission {
 /// fn inspect(p: &EndpointIdentity) { let _ = &p.client_id; }
 /// ```
 ///
-/// No test constructor exists:
+/// No public test constructor exists:
 ///
 /// ```compile_fail,E0599
 /// use stellar_agent_network::EndpointIdentity;
@@ -137,8 +134,8 @@ impl EndpointIdentity {
 
     /// The fact digest under `stellar-agent-authz-fact:endpoint:v1`.
     ///
-    /// Fields, in order: the optional chain as its CAIP-2 text
-    /// (`lp(chain)`), `u32be(protocol_version)`, `lp(authority)`, and
+    /// Fields, in order: one presence byte for the chain, its CAIP-2 text when
+    /// present (`lp(chain)`), `u32be(protocol_version)`, `lp(authority)`, and
     /// `u64be(client_id)`.
     #[must_use]
     pub fn fact_digest(&self) -> [u8; 32] {
@@ -181,8 +178,8 @@ impl EndpointIdentity {
             .then_some(MuxedContractAdmission { _private: () })
     }
 
-    /// The endpoint's scheme, host, and port, the form every RPC error
-    /// carries. It never holds userinfo, a path, or a query.
+    /// The endpoint's scheme, host, and port. It never holds userinfo, a path, or
+    /// a query.
     #[must_use]
     pub fn authority(&self) -> &str {
         &self.authority
@@ -193,15 +190,9 @@ impl EndpointIdentity {
 /// identity the observation carries.
 ///
 /// [`PreparedSigningLedgerRead::read`](crate::PreparedSigningLedgerRead::read)
-/// is the only constructor outside this crate's tests.
-/// [`StellarRpcClient::prepare_signing_ledger_observation`](crate::StellarRpcClient::prepare_signing_ledger_observation)
-/// runs
-/// [`StellarRpcClient::endpoint_identity`](crate::StellarRpcClient::endpoint_identity)
-/// once, and each read asks `getLatestLedger` through the same client under
-/// the same deadline. Holding a value means the height came from an endpoint
-/// that passed the identity checks. The height itself is the endpoint's
-/// claim; a signing path compares it with another endpoint's observation
-/// before it relies on it.
+/// is the only constructor outside this crate's tests. The height itself is the
+/// endpoint's claim: a signing path compares it with another endpoint's
+/// observation before it relies on it.
 ///
 /// ```compile_fail,E0639
 /// use stellar_agent_network::SigningLedgerObservation;
@@ -235,8 +226,6 @@ pub struct SigningLedgerObservation {
 }
 
 impl SigningLedgerObservation {
-    /// Builds the observation of a height read through the client `identity`
-    /// names, at `observed_at`.
     pub(crate) fn checked(
         identity: EndpointIdentity,
         ledger: u32,
@@ -287,13 +276,12 @@ pub(crate) const MAINNET_REQUIREMENTS: stellar_agent_core::profile::ProtectionRe
 /// requirements it was checked under and passed their protocol rule.
 ///
 /// It is a read view: it grants no write, signing or submission authority.
-/// [`ReadOracle::verify`] is the only public constructor, and the crate's
-/// single-request form of it is the only other one. Both ask the endpoint
-/// `getNetwork` through the client. Mainnet requires the mainnet passphrase
-/// and a supported protocol in both builds. Testnet refuses an endpoint that
-/// reports mainnet or another passphrase; a protected testnet requirement
-/// also refuses an unsupported protocol. The view proves the endpoint's chain
-/// only, not a signed oracle host or an independent provider.
+/// [`ReadOracle::verify`] is its only public constructor. Mainnet requires the
+/// mainnet passphrase and a supported protocol, also in a build without
+/// `mainnet-write`. Testnet refuses an endpoint that reports mainnet or another
+/// passphrase; a protected testnet requirement also refuses an unsupported
+/// protocol. The view proves the endpoint's chain only, not a signed oracle
+/// host or an independent provider.
 ///
 /// ```compile_fail,E0451
 /// use stellar_agent_core::profile::ProtectionRequirements;
@@ -340,13 +328,14 @@ impl<'a> ReadOracle<'a> {
         })
     }
 
-    /// [`Self::verify`] with exactly one `getNetwork` request and no retry,
-    /// for a caller that charges every request it sends against an
-    /// allowance.
+    /// [`Self::verify`] with at most one `getNetwork` request and no retry, for a
+    /// caller that charges every request it sends against an allowance.
     ///
     /// # Errors
     ///
-    /// As [`Self::verify`].
+    /// A failed request, a timeout and an HTTP 401 or 403 included, keeps its raw
+    /// error in [`RecoveryReadError::Rpc`](crate::client::RecoveryReadError::Rpc).
+    /// A refused identity is mapped as [`Self::verify`] maps it.
     pub(crate) async fn verify_once(
         client: &'a crate::StellarRpcClient,
         requirements: stellar_agent_core::profile::ProtectionRequirements,
@@ -548,7 +537,8 @@ impl<'a> SubmitOracle<'a> {
     }
 }
 
-/// Applies the protocol verdict to actual-chain evidence and profile protection.
+/// Refuses an unsupported protocol version under protection, and logs a warning
+/// otherwise.
 pub(crate) fn check_protocol_version_for_protection(
     chain: Option<Caip2>,
     version: u32,

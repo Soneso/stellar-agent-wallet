@@ -1,11 +1,11 @@
-//! The one security selection that the status lookup, the dispatch-time
-//! reconciliation pass and the operator clear share.
+//! Decides which settlement steps a status lookup, a dispatch pass or an
+//! operator clear may run.
 //!
-//! Each caller names its subject. The selection reads the authenticated
-//! window: a selected target's normalized opening provenance, and for an
-//! exposure the [`ExposureOrigin`] classification. It never reads the current
-//! protection setting in place of stored provenance. Current protection gates
-//! recovery; retained facts select its obligations. The selection sends no request.
+//! The decision uses the protection that authenticated records show for the
+//! time when the operation opened. The profile's current protection never
+//! replaces it. So a switch of the profile to standard protection does not let
+//! the primary endpoint alone settle a protected operation. Current protection
+//! only decides whether checked recovery may run now.
 
 use stellar_agent_core::profile::ProtectionRequirements;
 use stellar_agent_core::profile::caip2::Caip2;
@@ -16,48 +16,44 @@ use crate::policy_state::{
     StatusTarget, WindowStoreError,
 };
 
-/// What one selection is asked about.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::submission_flow) enum Subject<'a> {
-    /// A status target the surfaces resolved, before settlement readiness.
+    /// A status target before its settlement readiness is known.
     Target(&'a StatusTarget),
-    /// One status lookup's transaction hash and its receipt or hold identity.
+    /// The transaction of one status lookup.
     Transaction {
-        /// The validated transaction hash.
         tx_hash: &'a str,
-        /// The envelope named by the receipt or authenticated hold, if present.
+        /// The envelope that the receipt or the authenticated hold names, if
+        /// either exists.
         envelope_hash: Option<&'a str>,
     },
-    /// The exposure an operator clear names by envelope.
+    /// The exposure that an operator clear names.
     Exposure {
-        /// The transaction hash of the receipt or hold.
         tx_hash: &'a str,
-        /// The envelope hash the clear names.
         envelope_hash: &'a str,
     },
-    /// A dispatch pass for an invocation naming `business_id`.
+    /// A dispatch pass for an invocation that names this business id, if any.
     Dispatch(Option<&'a str>),
 }
 
-/// The settlement steps one subject admits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::submission_flow) struct Selection {
-    /// The opening requirements of the subject, or of the profile's chain
-    /// for an ambiguous exposure.
+    /// The protection the subject opened under, or the chain's default while it
+    /// is ambiguous.
     requirements: ProtectionRequirements,
-    /// The exposure's opening setting is unknown: neither settled nor
-    /// cleared.
+    /// The protection at opening is unknown, so the exposure may be neither
+    /// settled on the primary's answer nor cleared.
     ambiguous: bool,
-    /// Retained protected or ambiguous obligations select checked recovery
-    /// while the profile is protected. A stored business id skips dispatch recovery.
+    /// Checked recovery runs. Always `false` while the profile is not
+    /// protected.
     pub(in crate::submission_flow) recovery: bool,
-    /// Only authenticated records answer for the hash: the cached recovery
-    /// projection runs, and the primary endpoint is never asked.
+    /// Only authenticated records and checked recovery answer for the hash. The
+    /// primary endpoint's own status does not count.
     pub(in crate::submission_flow) managed: bool,
-    /// Whether the cached recovery projection, progress and checked receipt
-    /// repair run for the hash.
+    /// The cached recovery results, the progress and the checked receipt repair
+    /// apply to the hash.
     pub(in crate::submission_flow) cached: bool,
-    /// The hash selects a compacted tombstone.
+    /// The hash names a compacted record, which keeps no attempt to recover.
     pub(in crate::submission_flow) tombstone: bool,
 }
 
@@ -75,26 +71,22 @@ pub fn settlement_selections_for_test() -> usize {
     SELECTIONS.get()
 }
 
-/// Selects the settlement steps `subject` admits under `profile`.
+/// Selects the settlement steps that `subject` admits.
 ///
-/// - A status target takes its normalized stored provenance or detached
-///   recovery requirements; an unrecorded hash takes the profile's chain.
-/// - A status hash on mainnet runs the recovery driver and is managed when a
-///   receipt, a hold or authenticated wallet material records it. On testnet
-///   it is managed when the operation or tombstone it selects opened under
-///   protected provenance, or detached material has protected or ambiguous
-///   origin. Those subjects reach checked recovery while the profile is protected.
-/// - An exposure takes its [`ExposureOrigin`]. An ambiguous exposure establishes
-///   no opening requirements; the selection keeps the chain's default
-///   requirements and sets `ambiguous`.
-/// - A dispatch pass recovers retained protected or ambiguous obligations,
-///   while the profile is protected, unless its business id is already stored.
+/// Recovery also needs a profile that is protected now.
+///
+/// - On mainnet every transaction hash is recovered. The hash is managed when a
+///   receipt, a hold or authenticated wallet material records it.
+/// - On testnet a transaction hash is managed and recovered when it opened
+///   under protection or its origin is ambiguous.
+/// - A dispatch pass recovers when retained obligations need it and its
+///   business id is not stored yet. A stored id replays or conflicts, so it
+///   builds nothing.
 ///
 /// # Errors
 ///
-/// The verified window's integrity, keyring, clock and I/O error. A
-/// dispatch pass whose stored-id read fails returns that error; the caller
-/// runs the legacy stage alone.
+/// The refusal of the verified window read. A dispatch pass whose stored-id
+/// read fails returns it too, and the caller then runs the legacy stage alone.
 pub(in crate::submission_flow) fn settlement_selection(
     profile: &Profile,
     window: &PersistedWindowStore,
@@ -190,15 +182,14 @@ pub(in crate::submission_flow) fn settlement_selection(
     Ok(selection)
 }
 
-/// The requirements of a testnet subject that no retained operation names.
 const TESTNET_STANDARD: ProtectionRequirements =
     match ProtectionRequirements::derive(Caip2::Testnet, None) {
         Ok(requirements) => requirements,
         Err(_) => panic!("testnet derives standard requirements"),
     };
 
-/// The target's stored provenance or detached recovery requirements,
-/// falling back to `chain_default` for an unrecorded hash.
+/// The protection of a target from its stored provenance, then from detached
+/// recovery material, then from the chain's default.
 fn target_requirements(
     status: &OperationStatus<'_>,
     target: &StatusTarget,
@@ -219,16 +210,17 @@ fn target_requirements(
     }
 }
 
-/// The opening requirements whose settlement readiness a selected status
-/// target needs before its lookup may settle: its normalized stored
-/// provenance or detached recovery requirements, or the profile's chain
-/// for an unrecorded hash. Protected requirements need the protected
-/// enablement; a target that opened protected keeps them after the profile is switched to
-/// standard. The answer reads authenticated storage and sends no request.
+/// The protection whose settlement readiness a status target needs before its
+/// lookup may settle anything.
+///
+/// A target that opened protected keeps its requirements after the profile is
+/// switched to standard. The answer comes from authenticated storage and sends
+/// no request. The caller must verify the protected enablement when the
+/// requirements are protected.
 ///
 /// # Errors
 ///
-/// Invalid stored provenance or an authenticated window read failure.
+/// Invalid stored provenance, or a refusal of the verified window read.
 pub fn status_requirements(
     profile: &Profile,
     window: &PersistedWindowStore,
@@ -238,27 +230,29 @@ pub fn status_requirements(
         .map(|selection| selection.requirements)
 }
 
-/// What the shared selection establishes about the exposure an operator
-/// clear names. It grants no signing, submission or release authority.
+/// What authenticated storage establishes about the exposure an operator clear
+/// names.
+///
+/// It grants no authority to sign, submit or release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClearSelection {
-    /// The exposure's opening requirements. For an ambiguous exposure these
-    /// are the chain's own, standard on testnet, under which only a clear
-    /// the audit history already records may finish.
+    /// The protection the exposure opened under. For an ambiguous exposure this
+    /// is the chain's default, standard on testnet, and the caller must check
+    /// `ambiguous`.
     pub requirements: ProtectionRequirements,
-    /// No operation links the testnet exposure, and the profile, its stored
-    /// file, the window or the hold's witness anchor shows protection, so
-    /// its opening setting is unknown. Such an exposure is not the
-    /// operator's to clear.
+    /// The protection at opening is unknown. The operator may not clear such an
+    /// exposure. Only a clear that the audit history already records may
+    /// finish.
     pub ambiguous: bool,
 }
 
-/// Selects the exposure an operator clear names: the receipt or hold of
-/// `tx_hash` under the envelope `envelope_hash`.
+/// Classifies the exposure an operator clear names: the receipt or hold of
+/// `tx_hash` under `envelope_hash`.
 ///
 /// # Errors
 ///
-/// The verified window's integrity, chain-scope, keyring and I/O error.
+/// The integrity, chain-scope, keyring or I/O refusal of the verified window
+/// read.
 pub fn clear_requirements(
     profile: &Profile,
     window: &PersistedWindowStore,

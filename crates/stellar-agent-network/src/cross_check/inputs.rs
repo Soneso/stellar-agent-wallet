@@ -1,4 +1,8 @@
-//! Observations supplied by each classic transaction path.
+//! The observations each classic transaction path hands to the witness.
+//!
+//! The caller copies them from the primary answers its decision used. Only what
+//! the inputs hold is compared: an optional observation left out is not checked
+//! with the oracle.
 
 use crate::account::{AccountFlagsView, AccountView, project_trustline_entry};
 use crate::sac_payment::PreparedSacPayment;
@@ -32,8 +36,8 @@ impl AccountObservation {
     /// Copies the account view used by the primary decision.
     ///
     /// # Errors
-    /// Refuses a missing native balance, and an unparseable or negative amount
-    /// of it.
+    /// Refuses a view that does not list the native balance first, and an
+    /// unparseable or negative native balance or selling liability.
     pub fn from_view(view: &AccountView) -> Result<Self, WalletError> {
         let native = view.native_balance()?;
         Ok(Self {
@@ -95,7 +99,7 @@ impl IssuerObservation {
     }
 }
 
-/// Trustline presence and the fields a comparison covers.
+/// Trustline presence, balance, limit, and authorization flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustlineObservation {
     /// Trustline owner.
@@ -185,8 +189,8 @@ pub struct ClaimableBalanceObservation {
 /// Whether the primary read the SEP-29 flag for a memo-less envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoObservation {
-    /// The flag was not read: the envelope carries a memo, or pays a muxed
-    /// destination whose id carries it.
+    /// The flag was not read, so it is not compared: the envelope carries a memo,
+    /// or pays a muxed destination whose id carries it.
     NotRead,
     /// Normalized primary flag.
     Read(bool),
@@ -243,9 +247,10 @@ pub struct TrustlineWitnessInputs {
 pub struct ClaimWitnessInputs {
     /// Transaction source.
     pub source: AccountObservation,
-    /// Trustline read by a full claim stage.
+    /// The source's trustline for an issued claim asset, built with
+    /// [`super::claim_trustline_observation`]. `None` is not compared.
     pub trustline: Option<TrustlineObservation>,
-    /// Claim record read by the stage.
+    /// The claim record the stage read. `None` is not compared.
     pub balance: Option<ClaimableBalanceObservation>,
 }
 
@@ -295,7 +300,6 @@ impl From<SacPayWitnessInputs> for ClassicInputs {
 }
 
 impl ClassicInputs {
-    /// The transaction source, or the pool's funder.
     pub(super) fn source(&self) -> &AccountObservation {
         match self {
             Self::Pay(v) => &v.source,
@@ -307,7 +311,6 @@ impl ClassicInputs {
         }
     }
 
-    /// The source's trustline, where the operation needs one.
     pub(super) fn trustline(&self) -> Option<&TrustlineObservation> {
         match self {
             Self::Pay(v) => v.trustline.as_ref(),

@@ -1,9 +1,4 @@
-//! Software ed25519 signing with a zeroize-on-drop seed home.
-//!
-//! Keyring and fixture constructors use `secrecy::SecretBox`. Wallet signers
-//! take ownership of a `LockedSeed` containing both seed and signing key and
-//! sign with that key in its stable page. Boxed homes build an unlocked key per
-//! call. Both homes zeroize before freeing; a locked home unlocks after zeroizing.
+//! Software ed25519 signing key that erases its seed on drop.
 
 use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretBox};
@@ -16,34 +11,14 @@ use crate::signing::{
     WebAuthnAssertion,
 };
 
-/// A zeroize-on-drop wrapper around a 32-byte ed25519 secret seed.
+/// An ed25519 signing key held in process memory and erased on drop.
 ///
-/// Holds either a boxed secret or the locked home transferred by a wallet.
-/// Callers pass `&SoftwareSigningKey` or `&dyn Signer` to signing functions.
+/// A key from a wallet keeps the wallet's memory page, with its lock if it has
+/// one, and signs with the key stored there. Any other key lies in unlocked heap
+/// memory and builds a temporary signing key for each call.
 ///
-/// See the [module-level documentation](crate::signing::software) for the
-/// `Drop` and `Zeroizing` discipline.
-///
-/// # Secret-material policy
-///
-/// Boxed homes build temporary keys for signing and public-key derivation.
-/// Locked homes use their in-page key directly.
-///
-/// This type implements neither `Debug`, `Display`, `Clone`, nor `Serialize`.
-/// Callers cannot format, clone, or serialize it through those traits.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_network::SoftwareSigningKey;
-///
-/// // Fixture seed for constructing a boxed signing key.
-/// let raw = zeroize::Zeroizing::new([0u8; 32]);
-/// let key = SoftwareSigningKey::new_from_zeroizing(raw);
-/// drop(key); // inner bytes zeroed by SecretBox::drop
-/// ```
-///
-/// The private seed home keeps construction behind the named constructors.
+/// The type implements none of `Debug`, `Display`, `Clone`, and `Serialize`, so
+/// the seed cannot leave through a log line, a copy, or a serialized value.
 ///
 /// The raw signing primitive is crate-private:
 ///
@@ -70,28 +45,16 @@ fn record_key_address(key: &ed25519_dalek::SigningKey) {
 }
 
 impl SoftwareSigningKey {
-    /// Constructs a `SoftwareSigningKey` from a `Zeroizing<[u8; 32]>` container.
+    /// Builds a key from seed bytes that erase themselves.
     ///
-    /// Copies into a heap-allocated `SecretBox`. The `raw` parameter zeroizes
-    /// when this function returns; the box zeroizes when the signing key drops.
-    /// Wallet signers transfer their locked home through `signer_from_wallet`.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use stellar_agent_network::SoftwareSigningKey;
-    /// use zeroize::Zeroizing;
-    ///
-    /// let raw = Zeroizing::new([0u8; 32]);
-    /// let key = SoftwareSigningKey::new_from_zeroizing(raw);
-    /// ```
+    /// The seed is copied into an unlocked heap box. `raw` is erased when this
+    /// function returns.
     #[must_use]
     #[allow(
         clippy::needless_pass_by_value,
         reason = "the owned Zeroizing parameter zeroizes on return"
     )]
     pub fn new_from_zeroizing(raw: Zeroizing<[u8; 32]>) -> Self {
-        // Initialize the boxed seed in place from the zeroizing input.
         Self(SeedHome::Boxed(SecretBox::init_with_mut(
             |dst: &mut [u8; 32]| {
                 dst.copy_from_slice(&*raw);
@@ -99,33 +62,20 @@ impl SoftwareSigningKey {
         )))
     }
 
-    /// Constructs a `SoftwareSigningKey` from 32 raw bytes.
+    /// Builds a key from plain seed bytes, for tests and fixtures only.
     ///
-    /// **Test and fixture use only.** The caller is responsible for zeroing
-    /// the source bytes after this call. Production code uses
-    /// [`SoftwareSigningKey::new_from_zeroizing`] or transfers a locked wallet home.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use stellar_agent_network::SoftwareSigningKey;
-    ///
-    /// let raw = [0u8; 32];
-    /// let key = SoftwareSigningKey::new_from_bytes(raw);
-    /// drop(key); // inner bytes zeroed by SecretBox::drop
-    /// ```
+    /// The caller erases its own copy of `bytes`. Production code uses
+    /// [`SoftwareSigningKey::new_from_zeroizing`] or
+    /// [`signer_from_wallet`](crate::signing::wallet::signer_from_wallet).
     #[must_use]
     pub fn new_from_bytes(bytes: [u8; 32]) -> Self {
         Self(SeedHome::Boxed(SecretBox::new(Box::new(bytes))))
     }
 
-    /// Take ownership of a wallet's stable seed home without copying its bytes.
     pub(in crate::signing) fn from_locked_seed(seed: LockedSeed) -> Self {
         Self(SeedHome::Locked(seed))
     }
 
-    /// Exposes the seed bytes of either home. Production signing calls it for
-    /// a boxed home, to build a temporary key.
     pub(in crate::signing) fn expose_secret_for_signing(&self) -> &[u8; 32] {
         match &self.0 {
             SeedHome::Boxed(seed) => seed.expose_secret(),
@@ -133,12 +83,9 @@ impl SoftwareSigningKey {
         }
     }
 
-    /// Signs 32 bytes with the ed25519 secret seed: the primitive under every
-    /// typed signing method.
+    /// Signs any 32 bytes, without an authorization check.
     ///
-    /// Uses the locked home's key directly. A boxed home builds a temporary
-    /// dalek key, which zeroizes at the end of the call. Crate-private: outside
-    /// this crate a signature is made only over a typed payload.
+    /// Crate-private so that code outside this crate signs typed payloads only.
     pub(crate) fn sign_raw(&self, bytes: &[u8; 32]) -> [u8; 64] {
         use ed25519_dalek::{Signer as DalekSigner, SigningKey};
 
@@ -156,7 +103,6 @@ impl SoftwareSigningKey {
         }
     }
 
-    /// Returns the ed25519 public key derived synchronously from the secret seed.
     pub(crate) fn public_key_sync(&self) -> stellar_strkey::ed25519::PublicKey {
         use ed25519_dalek::SigningKey;
 
@@ -178,26 +124,12 @@ impl SoftwareSigningKey {
 
 #[async_trait]
 impl Signer for SoftwareSigningKey {
-    /// Signs a SEP-23 transaction payload with the ed25519 secret seed.
-    ///
-    /// # Errors
-    ///
-    /// `network.protected_authorization_refused` when the mainnet binding
-    /// names another signer key or its authorization is outside its validity
-    /// interval before key access.
     async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
         payload.check_authorization_interval()?;
         payload.check_authorized_signer(self).await?;
         Ok(self.sign_raw(payload.as_bytes()))
     }
 
-    /// Signs a smart-account auth digest with the ed25519 secret seed.
-    ///
-    /// # Errors
-    ///
-    /// This implementation does not return errors under normal use; the seed
-    /// is always 32 bytes (enforced by type), so dalek construction cannot fail.
-    /// The error type is `WalletError` for trait uniformity.
     async fn sign_auth_digest(
         &self,
         digest: &SmartAccountAuthDigest,
@@ -205,13 +137,6 @@ impl Signer for SoftwareSigningKey {
         Ok(self.sign_raw(digest.as_bytes()))
     }
 
-    /// Signs a Soroban address-credentials auth-entry payload with the
-    /// ed25519 secret seed.
-    ///
-    /// # Errors
-    ///
-    /// `network.protected_authorization_refused` when the mainnet binding
-    /// names another signer key or its authorization interval is invalid.
     async fn sign_soroban_address_auth_payload(
         &self,
         payload: &SorobanAuthPayload,
@@ -221,22 +146,10 @@ impl Signer for SoftwareSigningKey {
         Ok(self.sign_raw(payload.as_bytes()))
     }
 
-    /// Signs a SEP-53 message digest with the ed25519 secret seed.
-    ///
-    /// # Errors
-    ///
-    /// This implementation does not return errors under normal use.
     async fn sign_message(&self, payload: &MessagePayload) -> Result<[u8; 64], WalletError> {
         Ok(self.sign_raw(payload.as_bytes()))
     }
 
-    /// Software ed25519 signers cannot produce WebAuthn assertions; passkey
-    /// signing requires a dedicated `PasskeySignHandle`.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`WalletError::Auth`] wrapping
-    /// [`AuthError::SignerKindMismatch`] with `signer_kind = "software"`.
     async fn sign_webauthn_assertion(
         &self,
         _auth_digest: &SmartAccountAuthDigest,
@@ -248,20 +161,10 @@ impl Signer for SoftwareSigningKey {
         }))
     }
 
-    /// Returns the ed25519 public key derived from the secret seed.
-    ///
-    /// # Errors
-    ///
-    /// This implementation does not return errors; the public key is derived
-    /// deterministically from the seed, which is always 32 bytes.
     async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
         Ok(self.public_key_sync())
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[allow(

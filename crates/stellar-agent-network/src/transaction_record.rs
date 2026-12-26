@@ -1,23 +1,18 @@
 //! A `getTransaction` answer read as received, with XDR decoded on demand.
 //!
-//! [`TransactionRecord`] owns the endpoint's raw `getTransaction` response.
-//! The fields every reader consumes (`status`, `ledger`, `createdAt`,
-//! `txHash`) are plain JSON values and are read as received, except that a
-//! ledger of 0 reads as absent. The XDR fields
-//! are decoded only by the accessor that needs them, under
-//! [`untrusted_decode_limits`], and a field that does not decode is a typed
-//! error naming that field. The result meta is never decoded: no reader needs
-//! it, so a meta the current XDR cannot decode does not affect a status read.
+//! An accessor decodes only its own field, under [`untrusted_decode_limits`].
+//! The result meta is never decoded, so a meta that the current XDR cannot
+//! decode does not affect a status read.
 
 use stellar_agent_core::error::NetworkError;
 use stellar_agent_xdr_limits::untrusted_decode_limits;
 use stellar_rpc_client::GetTransactionResponseRaw;
 use stellar_xdr::{ContractEvent, ReadXdr, TransactionEnvelope, TransactionResult};
 
-/// The JSON-RPC method a [`TransactionRecord`] answers.
 const METHOD: &str = "getTransaction";
 
-/// One endpoint's `getTransaction` answer.
+/// One endpoint's `getTransaction` answer, which no check has compared with the
+/// requested transaction.
 ///
 /// Built by [`crate::StellarRpcClient::get_transaction_raw`].
 #[derive(Debug, Clone)]
@@ -26,13 +21,12 @@ pub struct TransactionRecord {
 }
 
 impl TransactionRecord {
-    /// Wraps a raw `getTransaction` response.
     pub(crate) fn from_raw(raw: GetTransactionResponseRaw) -> Self {
         Self { raw }
     }
 
-    /// The `getTransaction` status string as received: `SUCCESS`, `FAILED`
-    /// or `NOT_FOUND`, or any other string the endpoint sent.
+    /// The status as received: `SUCCESS`, `FAILED`, `NOT_FOUND`, or any other
+    /// string the endpoint sent.
     #[must_use]
     pub fn status(&self) -> &str {
         &self.raw.status
@@ -45,8 +39,8 @@ impl TransactionRecord {
         self.raw.ledger.filter(|ledger| *ledger > 0)
     }
 
-    /// The close time of that ledger in Unix seconds, when the endpoint
-    /// reports one.
+    /// The close time of that ledger in Unix seconds, when the endpoint reports
+    /// one.
     #[must_use]
     pub fn created_at(&self) -> Option<i64> {
         self.raw.created_at
@@ -65,13 +59,6 @@ impl TransactionRecord {
         &self.raw
     }
 
-    /// Decodes `resultXdr`, when present.
-    ///
-    /// # Errors
-    ///
-    /// [`NetworkError::RpcResponseMalformed`] naming `resultXdr` when the
-    /// field does not decode under the untrusted-decode limits; no other
-    /// error is returned.
     pub(crate) fn result(&self) -> Result<Option<TransactionResult>, NetworkError> {
         self.raw
             .result_xdr
@@ -106,16 +93,14 @@ impl TransactionRecord {
             .transpose()
     }
 
-    /// Decodes `events.contractEventsXdr`: the contract events of each
-    /// operation, outer index per operation.
+    /// Decodes the contract events, one inner list per operation.
     ///
-    /// The events are read from the `events` field and do not depend on the
-    /// result meta. A response without the field has no events.
+    /// A response without `events.contractEventsXdr` has no events.
     ///
     /// # Errors
     ///
-    /// [`NetworkError::RpcResponseMalformed`] naming the position of the
-    /// first event that does not decode under the untrusted-decode limits.
+    /// [`NetworkError::RpcResponseMalformed`] naming the position of the first
+    /// event that does not decode under the untrusted-decode limits.
     pub fn contract_events(&self) -> Result<Vec<Vec<ContractEvent>>, NetworkError> {
         let Some(per_op) = self
             .raw
@@ -142,7 +127,6 @@ impl TransactionRecord {
     }
 }
 
-/// Decodes one base64 XDR field of the response.
 fn decode_field<T: ReadXdr>(field: &str, b64: &str) -> Result<T, NetworkError> {
     T::from_xdr_base64(b64, untrusted_decode_limits(b64.len())).map_err(|e| malformed(field, &e))
 }

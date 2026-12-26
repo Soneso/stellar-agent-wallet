@@ -1,11 +1,12 @@
-//! The business-id entry of the value tools.
+//! The business id of a value call and the operation record behind it.
 //!
-//! A protected value call names itself with a business id. The preparation
-//! looks the id up before it builds anything. A matching operation answers
-//! with its stored state, and a waiting record answers with its stored
-//! envelope. An unknown id builds and opens a record. The commit looks the
-//! id up before its gates and continues the record its preparation opened.
-//! On a standard profile a supplied id is validated and echoed, and no record exists.
+//! A protected value call names its work with a business id, so a repeated
+//! call answers with the stored state instead of paying again. A preparation
+//! looks the id up before it builds anything. A commit looks it up before its
+//! gates and continues the record that the preparation opened.
+//!
+//! A standard profile keeps no such record. It validates and echoes a
+//! supplied id, and a repeated call is new work.
 
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::Value;
@@ -37,31 +38,26 @@ use crate::tools::common::{ToolError, policy_clock_result};
 #[cfg(test)]
 use stellar_agent_core::approval::ApprovalKind;
 
-/// A classic preparation under a business id.
+/// A classic preparation under a business id. The caller must pass it to
+/// [`WalletServer::stage_canonical`] after the policy gate; without that no
+/// record opens.
 #[derive(Debug)]
 pub(super) struct ClassicOperation {
     business_id: BusinessId,
-    /// The binding the record opens with. A canonical preparation learns its
-    /// payload and decision only after the account reads and the policy
-    /// gate, so [`WalletServer::stage_canonical`] transitions it from
-    /// [`ClassicPreparation::Unstaged`] to [`ClassicPreparation::Staged`]
-    /// before the open.
     preparation: ClassicPreparation,
     resume: Option<OperationHandle>,
 }
 
-/// The staging state of a [`ClassicOperation`].
+/// The payload and the policy decision of a canonical intent exist only after
+/// the account reads and the gate, so the record cannot open at the lookup.
 #[derive(Debug)]
 enum ClassicPreparation {
-    /// Base facts captured at lookup before [`WalletServer::stage_canonical`]
-    /// builds the lasting canonical intent.
     Unstaged(CanonicalBase),
-    /// The staged preparation ready to open a durable record.
     Staged(Preparation),
 }
 
-/// The source, fee choice and memo of a canonical preparation, with the
-/// digest and fee caps of the policy its admission verified.
+/// What a canonical preparation fixes at its lookup, with the digest and fee
+/// caps of the policy that admitted it.
 #[derive(Debug)]
 struct CanonicalBase {
     source: String,
@@ -72,8 +68,7 @@ struct CanonicalBase {
     contract_fee_cap: Option<u32>,
 }
 
-/// The envelope, protocol nonce and nonce expiry a classic commit presents,
-/// each `None` when the call omits it.
+/// The fields of a classic commit's envelope route, `None` when omitted.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct EnvelopeFields<'a> {
     pub(super) envelope_xdr: Option<&'a str>,
@@ -81,11 +76,10 @@ pub(super) struct EnvelopeFields<'a> {
     pub(super) expires_at_unix_ms: Option<u64>,
 }
 
-/// How a classic commit proceeds; see [`WalletServer::commit_route`].
+/// How a classic commit proceeds. See [`WalletServer::commit_route`].
 pub(super) enum CommitRoute<'a, 'g> {
-    /// The id names a protected canonical record.
+    /// The id names a canonical record.
     Canonical(&'a crate::server::ClassicWriteGuard<'g>, BusinessId),
-    /// The envelope route, with the fields the call presents.
     Envelope {
         envelope_xdr: &'a str,
         nonce: &'a str,
@@ -95,32 +89,29 @@ pub(super) enum CommitRoute<'a, 'g> {
     Answer(super::common::ToolError),
 }
 
-/// The envelope a classic preparation returns under its business id.
+/// The envelope a classic preparation returns.
 #[derive(Debug)]
 pub(super) struct PreparedEnvelope {
-    /// The unsigned envelope in base64.
     pub(super) xdr: String,
-    /// Whether the envelope is the one a record holds instead of the one the
-    /// call just built.
+    /// Whether the envelope comes from the record instead of this call's build.
     pub(super) stored: bool,
-    /// The retained operation's waiting deadline, when an operation exists.
+    /// End of the operation's waiting interval, in unix milliseconds.
     pub(super) waiting_end: Option<u64>,
-    /// The ID of the winning retained operation.
     pub(super) operation_id: Option<[u8; 16]>,
-    /// The retained operation that owns this envelope and its approval.
     pub(super) handle: Option<OperationHandle>,
 }
 
 impl ClassicOperation {
-    /// Whether this call builds or resumes a canonical intent.
+    /// Whether this call works on a canonical intent, which an older envelope
+    /// record under the same id does not hold.
     pub(super) fn is_canonical_candidate(&self) -> bool {
         self.resume
             .as_ref()
             .is_none_or(|handle| handle.intent().kind() == SlotKind::Canonical)
     }
 
-    /// The envelope a waiting record holds, which the preparation returns
-    /// in place of a new build.
+    /// The envelope of a waiting record, which the preparation returns in
+    /// place of a new build.
     pub(super) fn stored_envelope(&self) -> Option<&str> {
         self.resume.as_ref().and_then(OperationHandle::envelope_xdr)
     }
@@ -131,7 +122,6 @@ thread_local! {
     pub(super) static AFTER_STATUS: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
-/// The successful answer to a call under a retained business id.
 fn replay_result(view: &stellar_agent_network::policy_state::OperationView) -> CallToolResult {
     let envelope = stellar_agent_core::envelope::Envelope::ok(operation_entry::replay_json(view));
     let json = envelope
@@ -140,15 +130,12 @@ fn replay_result(view: &stellar_agent_network::policy_state::OperationView) -> C
     CallToolResult::success(vec![ContentBlock::text(json)])
 }
 
-/// Adds `business_id` to a result's data when the call names one, on every
-/// network; without an id the data stays as it is.
 pub(super) fn echo_business_id(view: &mut Value, business_id: Option<&BusinessId>) {
     if let Some(business_id) = business_id {
         view["business_id"] = Value::String(business_id.as_str().to_owned());
     }
 }
 
-/// The refusal result of a wallet error.
 fn refusal(error: &WalletError) -> CallToolResult {
     crate::tools::common::ledger_err_result(error)
 }
@@ -187,7 +174,6 @@ fn classic_refusal(error: &WalletError, payment: bool) -> CallToolResult {
     refusal(error)
 }
 
-/// Delegates the MCP's bounded producer wait to the shared inbox guard.
 fn producer_lock(path: &std::path::Path) -> Result<operation_entry::ApprovalProducer, WalletError> {
     operation_entry::ApprovalProducer::acquire(path, operation_entry::ProducerWait::Bounded)
 }
@@ -205,25 +191,24 @@ fn open_inbox(path: &std::path::Path) -> Result<PendingApprovalStore, WalletErro
         .map_err(|error| record_error(&error))
 }
 
-/// How a durable producer treats an inbox entry that no durable record names.
+/// What a durable producer does with an inbox entry that no durable record
+/// names.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Unlinked {
-    /// Disposable unbound entries of the caller's kind and exact subject may
-    /// be removed before insertion and after a refused open without a record.
+    /// Removes unbound entries of the same kind and subject before the insert
+    /// and after a refused open.
     Replace,
-    /// The entry is recoverable work under its recovery binding. It stays
-    /// whenever the open's outcome is unresolved, and the entry the producer
-    /// returns passes the linked check after its open.
+    /// Keeps the entry while the open's outcome is unknown, because it is work
+    /// that can be recovered.
     Recover,
 }
 
-/// The inbox write of a durable producer: the entry it builds and how the
-/// inbox stores it.
+/// How a producer builds an approval entry and stores it in the inbox.
 pub(crate) trait InboxWrite {
-    /// The producer's inbox refusal.
     type Error;
 
-    /// Reads exact retained work before a published approval is built.
+    /// Returns an entry of the same work that the inbox already holds, which
+    /// then replaces the build.
     fn select(
         &self,
         _path: &std::path::Path,
@@ -232,18 +217,15 @@ pub(crate) trait InboxWrite {
         Ok(None)
     }
 
-    /// Builds the entry without storing it. `intent` is the operation's
-    /// validated stored canonical intent, when it has one.
+    /// Builds the entry and stores nothing. `intent` is the operation's
+    /// canonical intent, when it has one.
     fn build(
         &self,
         intent: Option<&stellar_agent_core::approval::ClassicIntent>,
     ) -> Result<PendingApproval, Self::Error>;
 
-    /// Stores `entry`, which [`Self::build`] returned.
     fn insert(&self, entry: PendingApproval) -> Result<PendingApproval, Self::Error>;
 
-    /// Builds and stores the entry: the write of a standard producer
-    /// (see [`WalletServer::start_approval`]).
     fn persist(
         &self,
         intent: Option<&stellar_agent_core::approval::ClassicIntent>,
@@ -251,7 +233,8 @@ pub(crate) trait InboxWrite {
         self.persist_candidate(intent, &mut None)
     }
 
-    /// Keeps the staged candidate available if its insertion fails.
+    /// Fills `candidate` before the insert, so that a failed insert leaves the
+    /// caller the entry to look for.
     fn persist_candidate(
         &self,
         intent: Option<&stellar_agent_core::approval::ClassicIntent>,
@@ -263,11 +246,8 @@ pub(crate) trait InboxWrite {
     }
 }
 
-/// An [`InboxWrite`] from its build and insert steps.
 pub(super) struct Staged<B, I> {
-    /// Builds the entry.
     pub(super) build: B,
-    /// Stores the built entry.
     pub(super) insert: I,
 }
 
@@ -290,14 +270,14 @@ where
     }
 }
 
-/// Pre-insert inbox failures keep the insertion protocol's error channel.
+/// `Inbox` and `Candidate` keep an inbox error apart from a wallet refusal,
+/// because the tools answer the two on different channels.
 enum ProducerError {
     Inbox(ApprovalError),
     Candidate(ApprovalError),
     Durable(WalletError),
 }
 
-/// The protocol error of a failed approval store.
 pub(super) fn store_error(detail: impl std::fmt::Display) -> ToolError {
     ToolError::Protocol(rmcp::ErrorData::internal_error(
         format!("approval.store_error: {detail}"),
@@ -305,8 +285,6 @@ pub(super) fn store_error(detail: impl std::fmt::Display) -> ToolError {
     ))
 }
 
-/// The refusal of an approval entry that was not built or stored:
-/// `wallet.clock_error` for an unreadable clock, else [`store_error`].
 pub(super) fn entry_refusal(error: &ApprovalError) -> ToolError {
     match error.clock_cause() {
         Some(clock) => ToolError::Business(policy_clock_result(clock)),
@@ -314,8 +292,6 @@ pub(super) fn entry_refusal(error: &ApprovalError) -> ToolError {
     }
 }
 
-/// Failure modes when opening a profile's approval store after ensuring its
-/// directory exists.
 pub(super) enum ApprovalStoreOpenError {
     DirResolution(stellar_agent_core::profile::schema::StateDirError),
     CreateDir(std::io::Error),
@@ -363,9 +339,10 @@ impl WalletServer {
         .map_err(|error| format!("{error:?}"))
     }
 
-    /// Reuses or opens the durable approval for an x402 operation.
-    /// `subject` comes from the request, including its protocol and home domain;
-    /// the operation's intent digest cannot reconstruct it.
+    /// Returns the approval entry of an x402 operation, linked or new.
+    ///
+    /// `subject` comes from the request. It covers the protocol and home
+    /// domain, which the operation's intent digest does not hold.
     pub(super) fn x402_pending_approval<W: InboxWrite<Error = WalletError>>(
         &self,
         handle: Option<&OperationHandle>,
@@ -401,10 +378,12 @@ impl WalletServer {
         })?
     }
 
-    /// Reuses the linked approval or stages and stores the already built candidate.
-    /// Construction precedes the insertion clock so a new entry's start is not later.
-    /// Inbox insertion retains the tool's protocol-error format. An unreadable
-    /// clock and durable recorder refusals use the wallet error envelope.
+    /// Returns the linked approval of a classic operation, or stores `entry`.
+    ///
+    /// An inbox that fails its initial open or does not take the entry is a
+    /// protocol error. An inbox that fails to open again for a linked entry, an
+    /// unreadable clock, a linked entry that cannot be used and a refusal of the
+    /// durable record are tool results.
     pub(super) fn built_classic_pending_approval(
         &self,
         handle: Option<&OperationHandle>,
@@ -427,7 +406,8 @@ impl WalletServer {
         })
     }
 
-    /// Captures the classic insertion clock before the durable producer flow.
+    /// As [`Self::built_classic_pending_approval`], for an entry that `write`
+    /// builds under the producer lock.
     pub(crate) fn classic_pending_approval<W: InboxWrite<Error = String>>(
         &self,
         handle: Option<&OperationHandle>,
@@ -459,18 +439,16 @@ impl WalletServer {
         .map_err(store_error)
     }
 
-    /// Reuses the linked payment approval, or recovers the entry that
-    /// `write` produces and opens its durable record for `handle`.
+    /// Returns the linked approval of a payment, or stores the one that
+    /// `write` selects or builds.
     ///
-    /// `interval` is this call's captured approval interval. A linked entry
-    /// returns only while both its signed interval and `interval` hold now.
+    /// A linked entry returns only while its own interval and `interval`, the
+    /// one this call captured, both hold.
     ///
     /// # Errors
     ///
-    /// The outer error is a durable or lock refusal, or the typed wallet
-    /// clock error when the insertion clock cannot be read before any
-    /// approval work, for the wallet error envelope. The inner error is an
-    /// inbox refusal for the payment recovery mapping.
+    /// The outer error is a clock, lock or durable refusal. The inner error is
+    /// an inbox refusal, which the caller maps as a payment recovery.
     pub(super) fn payment_pending_approval<W: InboxWrite<Error = ApprovalError>>(
         &self,
         handle: Option<&OperationHandle>,
@@ -512,7 +490,7 @@ impl WalletServer {
         }
     }
 
-    /// Validates the retained winner under one inbox lock, preserving payment's error channels.
+    /// Checks the entry that a durable record names before it is returned.
     #[allow(
         clippy::too_many_arguments,
         reason = "the winner uses the producer's captured insertion time"
@@ -554,15 +532,14 @@ impl WalletServer {
         }
     }
 
-    /// Runs the durable producer flow for `handle` under the producer lock.
-    /// `linked` reads the entry a durable record names for `handle`;
-    /// `write` stores the entry this call opens a record for.
+    /// Creates or finds the approval entry of an operation.
     ///
-    /// For a kind whose consent is published, every returned entry holds an
-    /// evidence reservation: an existing record validates its payload before
-    /// reacquiring its slot. Revoked, consumed, expired and ended-link records refuse
-    /// before evidence effects. A new entry is stored only after its record opens
-    /// and reserves (see [`Self::admit_approval`]).
+    /// On a standard profile it only stores the entry. A protected one runs
+    /// under the producer lock and opens the durable record of the entry.
+    ///
+    /// For a kind with published consent, a returned entry holds a reserved
+    /// place for its evidence, so that the later consent can be recorded. The
+    /// record is therefore opened and reserved before a new entry is stored.
     #[allow(
         clippy::too_many_arguments,
         reason = "caller subject and producer mode are explicit"
@@ -597,8 +574,8 @@ impl WalletServer {
             })
         })?;
         let path = directory.join(format!("{name}.toml"));
-        // Opening the inbox establishes its private directory before the
-        // producer lock is created; this initial guard writes no entry.
+        // Opening the inbox creates its private directory, which the producer
+        // lock needs.
         drop(
             open_with_retry(&path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
                 .map_err(ProducerError::Inbox)?,
@@ -620,7 +597,6 @@ impl WalletServer {
             } else {
                 stellar_agent_core::approval::subject::SubjectKind::EnvelopeText
             };
-            // An empty inbox needs no cleanup clock; insertion uses the time captured before admission.
             if inbox.is_empty() {
                 return Ok(inbox);
             }
@@ -758,8 +734,6 @@ impl WalletServer {
         Ok(Ok(entry))
     }
 
-    /// The facts of the record `entry` opens for `handle`: the entry's signed
-    /// interval and its subject under this server's binding.
     fn approval_facts(
         &self,
         entry: &PendingApproval,
@@ -786,7 +760,6 @@ impl WalletServer {
         ))
     }
 
-    /// The keyed outbox that holds this profile's consent evidence.
     fn consent_outbox(&self) -> Result<AuditOutbox, WalletError> {
         stellar_agent_network::policy_state::approvals::consent_evidence_outbox(
             self.security_profile(),
@@ -795,8 +768,6 @@ impl WalletServer {
         )
     }
 
-    /// Acquires and locks the value audit writer, running `step` with the
-    /// security profile and locked writer.
     fn with_value_audit_writer<T>(
         &self,
         record: &str,
@@ -821,8 +792,8 @@ impl WalletServer {
         step(profile, &mut guard)
     }
 
-    /// Reacquires the evidence slot of the record `view` with its
-    /// authenticated facts, without an audit writer or the window lock.
+    /// Reserves the evidence place of an existing record again. It takes
+    /// neither the audit writer nor the window lock.
     fn reacquire_reservation(&self, view: &ApprovalView) -> Result<(), WalletError> {
         ConsentAdmission::reacquire(
             &self.window_store,
@@ -834,7 +805,8 @@ impl WalletServer {
         .map(drop)
     }
 
-    /// Opens and reserves a published record before fresh inbox insertion.
+    /// Opens the record and reserves its evidence place. Call it before the
+    /// entry is stored: an entry without a place could not record its consent.
     fn admit_approval(
         &self,
         handle: &OperationHandle,
@@ -867,8 +839,6 @@ impl WalletServer {
         })
     }
 
-    /// Opens the approval store for `profile_name`, creating the approval
-    /// directory if it does not exist.
     pub(super) fn open_approval_store(
         &self,
         profile_name: &str,
@@ -882,12 +852,6 @@ impl WalletServer {
             .map_err(ApprovalStoreOpenError::Open)
     }
 
-    /// Stores a built classic value `entry` in the approval store of
-    /// `profile_name`, creating its directory, and returns it.
-    ///
-    /// # Errors
-    ///
-    /// Returns a string error description on any I/O or store-lock failure.
     pub(crate) fn insert_classic_pending(
         &self,
         profile_name: &str,
@@ -913,14 +877,12 @@ impl WalletServer {
 
     /// The business id a value tool enters with.
     ///
-    /// The check runs only for a call on the profile's own chain, so a call
-    /// naming another chain keeps the gate's chain refusal. A protected call
-    /// requires an id. A standard call validates a supplied one.
+    /// A protected call must name one. A call for another chain passes with
+    /// `None`, so that it gets the policy gate's chain refusal.
     ///
     /// # Errors
     ///
-    /// `validation.business_id_required` and
-    /// `validation.business_id_invalid`, as a tool result.
+    /// `validation.business_id_required` and `validation.business_id_invalid`.
     pub(super) fn entry_business_id(
         &self,
         chain_id: &str,
@@ -933,8 +895,8 @@ impl WalletServer {
             .map_err(|error| refusal(&error))
     }
 
-    /// Runs `step` with an operation recorder over the server's window and
-    /// its keyed audit writer, the writer lock taken first.
+    /// Runs `step` with an operation recorder. The audit writer is locked
+    /// before the window; every recorder must keep that order.
     pub(crate) fn operation_step<T>(
         &self,
         step: impl FnOnce(&mut OperationRecorder<'_>) -> Result<T, WalletError>,
@@ -947,8 +909,8 @@ impl WalletServer {
         })
     }
 
-    /// Runs one approval step with the value audit writer acquired before
-    /// the window lock. The caller holds no inbox lock during the step.
+    /// Runs `step` with an approval recorder, in the lock order of
+    /// [`Self::operation_step`]. Hold no inbox lock when you call it.
     pub(crate) fn approval_step<T>(
         &self,
         step: impl FnOnce(&mut ApprovalRecorder<'_>) -> Result<T, WalletError>,
@@ -963,8 +925,6 @@ impl WalletServer {
         })
     }
 
-    /// Runs `step` as [`Self::operation_step`] does, a refusal rendered as
-    /// the call's result.
     fn with_operation_recorder<T>(
         &self,
         step: impl FnOnce(&mut OperationRecorder<'_>) -> Result<T, WalletError>,
@@ -972,22 +932,18 @@ impl WalletServer {
         self.operation_step(step).map_err(|error| refusal(&error))
     }
 
-    /// Looks up `business_id` before a classic preparation of a lasting
-    /// canonical intent does any work, with the canonical lookup of the
-    /// request's `facts` under the verified mainnet policy.
+    /// Looks up `business_id` before a classic preparation does any work.
     ///
-    /// A record of the same intent resumes or replays. An envelope record of
-    /// the same identity keeps its stored envelope. The returned preparation
-    /// opens a canonical record only after [`Self::stage_canonical`].
+    /// A record of the same intent resumes or replays. An older envelope
+    /// record of the same terms keeps its envelope.
     ///
     /// # Errors
     ///
-    /// The call's whole answer as a tool result:
+    /// The call's whole answer:
     ///
-    /// - the replay of a retained operation;
-    /// - `operation.business_id_conflict` for an id bound to another intent;
-    /// - the admission refusal of a server without mainnet authority;
-    /// - the store's refusals.
+    /// - the replay of an operation that is already done;
+    /// - `operation.business_id_conflict` for an id of another intent;
+    /// - the refusals of [`WalletServer::write_admission`] and of the store.
     pub(super) fn canonical_prepare_entry(
         &self,
         business_id: BusinessId,
@@ -1031,15 +987,15 @@ impl WalletServer {
         })
     }
 
-    /// Completes the canonical binding of `operation` with the full lasting
-    /// `payload` and the preparation's governing `outcome`, whose decision the
-    /// record keeps. A required approval gives the record the outcome's
-    /// lifetime as its waiting interval. A call without an operation or a
-    /// binding already staged stays as it is.
+    /// Completes a canonical preparation with its `payload` and the policy
+    /// decision in `outcome`.
+    ///
+    /// A required approval makes the rule's lifetime the waiting interval. A
+    /// call without an operation, or one already staged, stays as it is.
     ///
     /// # Errors
     ///
-    /// The intent constructor's refusals, as a tool result.
+    /// The refusals of [`operation_entry::classic_intent`].
     pub(super) fn stage_canonical(
         &self,
         operation: Option<&mut ClassicOperation>,
@@ -1077,20 +1033,18 @@ impl WalletServer {
         Ok(())
     }
 
-    /// The envelope a classic preparation under `operation` returns.
+    /// Opens the record of a preparation and returns the envelope that the
+    /// tool must answer with.
     ///
-    /// `candidate` is the stored envelope of a waiting record or the envelope
-    /// the call just built. A stored envelope returns marked as stored, and a
-    /// built one returns once the record that binds it is open. A record
-    /// another call opened between the lookup and this open answers as the
-    /// lookup would have. Without an operation `candidate` returns as it is.
+    /// `candidate` is the envelope the call built or took from the record.
+    /// Another call can open the record first. Then its envelope returns in
+    /// place of `candidate`, so two calls never lead to two envelopes.
     ///
     /// # Errors
     ///
-    /// The call's whole answer as a tool result: the replay of a retained
-    /// operation, `operation.business_id_conflict`, `operation.capacity`,
-    /// the store's refusals, and an internal error for a canonical
-    /// preparation that [`Self::stage_canonical`] has not staged.
+    /// The call's whole answer: the replay of an operation that is already
+    /// done, `operation.business_id_conflict`, `operation.capacity`, and the
+    /// store's refusals.
     pub(super) fn prepared_envelope(
         &self,
         operation: Option<&ClassicOperation>,
@@ -1121,8 +1075,6 @@ impl WalletServer {
         {
             return Ok(envelope(candidate, true, handle.clone()));
         }
-        // An operation without its binding opens no record, so no envelope
-        // returns for it.
         let ClassicPreparation::Staged(preparation) = &operation.preparation else {
             return Err(refusal(&WalletError::Internal(
                 InternalError::UnexpectedState {
@@ -1150,24 +1102,24 @@ impl WalletServer {
         }
     }
 
-    /// Looks up `business_id` before a classic commit of `envelope_xdr`
-    /// verifies its approval, rebuilds its envelope or consumes its nonce.
+    /// Looks up a classic commit's `business_id` before the commit checks its
+    /// approval, rebuilds its envelope or uses its nonce.
     ///
-    /// The read writes nothing. A replay must pass `check_replay` against the
-    /// caller's terms. A compacted operation must also match the envelope
-    /// identity for `kind` under the verified policy.
-    /// A record that continues gives its operation id, which the approval gate
-    /// compares with the approval's record. A window the read cannot read
-    /// gives `Ok(None)`, and the commit's gates refuse it. On a standard profile there is
-    /// no record and the call proceeds with `Ok(None)`.
+    /// The read takes no lock and writes nothing, so
+    /// [`Self::classic_commit_entry`] must decide again. `Some` is the operation
+    /// that the approval must belong to. `None` means a standard profile or a
+    /// window that could not be read. It says nothing about the id, even when a
+    /// later read succeeds.
     ///
     /// # Errors
     ///
-    /// The call's whole answer as a tool result. It is the replay of a
-    /// retained operation or `operation.business_id_mismatch` for an id other
-    /// than the preparation's. It is `operation.business_id_conflict` for an id
-    /// bound to another intent. A failed caller comparison in `check_replay`
-    /// returns `simulation.divergence`.
+    /// The call's whole answer:
+    ///
+    /// - the replay of an operation that is already done, once `check_replay`
+    ///   accepts the call's terms, and otherwise the refusal it returns;
+    /// - `operation.business_id_mismatch` for an id other than the
+    ///   preparation's;
+    /// - `operation.business_id_conflict` for an id of another intent.
     pub(super) fn classic_commit_lookup(
         &self,
         policy: Option<&VerifiedPolicy>,
@@ -1201,17 +1153,13 @@ impl WalletServer {
         }
     }
 
-    /// The record a classic commit of `envelope_xdr` under `business_id`
-    /// continues; `None` for a call without an operation record. `policy` is
-    /// the commit's verified mainnet policy, under which the envelope's
-    /// identity as an operation of `kind` must match a tombstone under the id.
+    /// The record that a classic commit continues, decided under the audit
+    /// writer. `None` on a standard profile.
     ///
     /// # Errors
     ///
-    /// The call's whole answer as a tool result. It is the replay of a
-    /// retained operation or `operation.business_id_mismatch` for an id other
-    /// than the preparation's. It is also `operation.business_id_conflict`
-    /// for an id bound to another intent, or a refusal of the store.
+    /// The refusals of [`Self::classic_commit_lookup`] without `check_replay`,
+    /// and those of the store.
     pub(super) fn classic_commit_entry(
         &self,
         policy: Option<&VerifiedPolicy>,
@@ -1242,17 +1190,15 @@ impl WalletServer {
         }
     }
 
-    /// A protected commit checks the chain before reading any record,
-    /// even when the business id is missing or malformed.
+    /// Chooses the route of a classic commit.
     ///
-    /// Under the protected `guard`, an id whose record holds a canonical intent
-    /// takes the canonical route; the read takes no lock and writes nothing.
-    /// Every other commit presenting `fields` takes the envelope route with
-    /// them, unchanged. A commit that omits one of them answers with the fixed
-    /// argument refusal of `tool`, except that a protected commit first resolves
-    /// its business id: a missing or malformed id and an id without a record
-    /// refuse with their own codes, and a window that cannot be read with the
-    /// refusal the envelope route's policy gate gives for it.
+    /// A protected call for another chain is refused before any record is
+    /// read. An id with a canonical record takes the canonical route. Every
+    /// other commit needs all of `fields`.
+    ///
+    /// When a field is missing, a protected commit first gets the refusal of its
+    /// business id: a missing or malformed id, or one without a record. The
+    /// agent then learns what to correct first.
     pub(super) fn commit_route<'a, 'g>(
         &self,
         tool: &str,
@@ -1305,16 +1251,12 @@ impl WalletServer {
         }
     }
 
-    /// Admits a commit of the unsigned `envelope_xdr` for the canonical
-    /// record under `business_id` only when that record binds the envelope,
-    /// read without a lock. A preparation of the record binds the envelope it
-    /// built for the stored intent, so an envelope that only other records
-    /// bind, or none, belongs to another intent.
+    /// Refuses an envelope that the canonical record under `business_id` does
+    /// not bind, because it belongs to another intent.
     ///
     /// # Errors
     ///
-    /// `operation.business_id_conflict` for an envelope the record does not
-    /// bind, and for a window the read cannot read.
+    /// `operation.business_id_conflict`, also for a window that cannot be read.
     pub(super) fn canonical_envelope(
         &self,
         business_id: &BusinessId,
@@ -1341,22 +1283,22 @@ impl WalletServer {
         }
     }
 
-    /// The canonical operation a protected commit under `business_id`
-    /// continues, looked up under the recorder, with its stored intent
-    /// validated under `policy`, the commit's verified mainnet policy.
+    /// The canonical operation that a protected commit continues, with its
+    /// stored intent validated under `policy`.
     ///
-    /// `matches` compares the commit's lasting arguments, of the account
-    /// `source`, with the stored intent. A record that does no further work
-    /// answers with its stored state when its retained intent matches; a
-    /// compacted record answers only if `matches_compacted` accepts its digest.
+    /// `matches` compares the call's terms with the stored intent. A
+    /// compacted record keeps only a digest, which `matches_compacted`
+    /// compares.
     ///
     /// # Errors
     ///
-    /// The call's whole answer as a tool result: the replay of a retained
-    /// operation; `operation.business_id_mismatch` for an id whose record is
-    /// gone; `operation.business_id_conflict` for lasting arguments other than
-    /// the stored intent's or a stored intent that does not validate; and the
-    /// store's refusals.
+    /// The call's whole answer:
+    ///
+    /// - the replay of an operation that is already done and matches;
+    /// - `operation.business_id_mismatch` for an id without a record;
+    /// - `operation.business_id_conflict` for other terms, or for a stored
+    ///   intent that does not validate;
+    /// - the store's refusals.
     pub(super) fn canonical_commit_target(
         &self,
         policy: &VerifiedPolicy,
@@ -1436,17 +1378,15 @@ impl WalletServer {
         })
     }
 
-    /// Opens the x402 record of a payment under its business id, with the
-    /// intent digest the x402 crate computes. The caller has already checked
-    /// the chain.
+    /// Opens the record of an x402 payment under its business id. The caller
+    /// must have checked the call's chain.
     ///
     /// # Errors
     ///
-    /// The call's whole answer as a tool result. It is a business-id
-    /// refusal, the replay of a retained operation, or
-    /// `operation.business_id_conflict` for an id bound to another intent,
-    /// tool or home domain. It is also `operation.capacity` or a refusal of
-    /// the store.
+    /// The call's whole answer: a refusal of the id, the replay of an
+    /// operation that is already done, `operation.business_id_conflict` for an
+    /// id of another intent, tool or home domain, `operation.capacity`, and the
+    /// store's refusals.
     pub(super) fn x402_entry(
         &self,
         raw: Option<&str>,
@@ -1484,13 +1424,12 @@ impl WalletServer {
     }
 }
 
-/// The operation steps of one authorized x402 payment.
+/// The record of one protected x402 payment, step by step.
 ///
-/// The attempt is committed as `Sending` after the mint and before the
-/// signature, and its exposure after the intent consumption and before the
-/// signed re-simulation. Release requires a confirmed `PayloadReleased` write.
-/// On failure the wallet tries to record `SentOutcomeUnknown` after exposure
-/// and `NotSent` before it.
+/// The attempt is stored as `Sending` before the signature, and its exposure
+/// before the signed payment first reaches an endpoint. The payload returns
+/// only after `PayloadReleased` is stored. A crash therefore leaves a record
+/// that says whether the signature can be in foreign hands.
 pub(super) struct X402Steps<'s> {
     server: &'s WalletServer,
     handle: OperationHandle,
@@ -1508,7 +1447,6 @@ impl std::fmt::Debug for X402Steps<'_> {
 }
 
 impl<'s> X402Steps<'s> {
-    /// The steps of a payment under `handle`.
     pub(super) fn new(server: &'s WalletServer, handle: OperationHandle) -> Self {
         Self {
             server,
@@ -1519,7 +1457,7 @@ impl<'s> X402Steps<'s> {
         }
     }
 
-    /// The link the intent authorization's mint carries.
+    /// Ties the mint of the authorization to this operation's next attempt.
     pub(super) fn link(&self) -> stellar_agent_network::policy_state::OperationLink {
         operation_entry::next_attempt_link(&self.handle)
     }
@@ -1531,8 +1469,8 @@ impl<'s> X402Steps<'s> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Keeps `error` for [`Self::refusal_result`] and returns the gate
-    /// refusal the x402 crate passes through.
+    /// Keeps `error` for [`Self::refusal_result`], because the x402 crate
+    /// passes on only the fact of a refusal.
     fn refuse(&self, error: WalletError) -> stellar_agent_x402::X402Error {
         let detail = format!("operation record refused: {}", error.code());
         *self
@@ -1542,8 +1480,8 @@ impl<'s> X402Steps<'s> {
         stellar_agent_x402::X402Error::TransmitGateRefused { detail }
     }
 
-    /// Records the `Sending` attempt with the final authorization-capped
-    /// `send_by_ms` before the payment entry is signed.
+    /// Stores the attempt as `Sending`. It must run before the payment is
+    /// signed, with the last moment the authorization allows a send.
     pub(super) fn before_sign_with_bound(
         &self,
         send_by_ms: u64,
@@ -1577,7 +1515,7 @@ impl<'s> X402Steps<'s> {
         Ok(Some(attempt))
     }
 
-    /// Returns the exposure callback for `X402CheckedProofs::create_payment_with_timeout`.
+    /// The callback that must run before the signed payment leaves the wallet.
     pub(super) fn expose_hook(&self) -> stellar_agent_x402::exact::BeforeExposure<'_> {
         Box::new(move |transmit| self.expose(transmit))
     }
@@ -1609,7 +1547,8 @@ impl<'s> X402Steps<'s> {
         Ok(())
     }
 
-    /// The refusal a step kept, as the call's result.
+    /// The refusal that a step kept. `signed_in` marks a call that has already
+    /// sent a signed sign-in request.
     pub(super) fn refusal_result(&self, signed_in: bool) -> Option<CallToolResult> {
         use super::common::{envelope_error_result, redacted_wallet_error_envelope};
         let error = self
@@ -1627,7 +1566,8 @@ impl<'s> X402Steps<'s> {
         )))
     }
 
-    /// Ends the attempt as `PayloadReleased` before returning the payload.
+    /// Stores `PayloadReleased`. On an error the caller must withhold the
+    /// payload.
     pub(super) fn released(&self) -> Result<(), WalletError> {
         self.end(
             stellar_agent_network::policy_state::OperationState::PayloadReleased,
@@ -1635,9 +1575,9 @@ impl<'s> X402Steps<'s> {
         )
     }
 
-    /// Ends the attempt as `SentOutcomeUnknown` when the built payload is
-    /// withheld: a built payload follows the committed exposure, and the
-    /// signed entries already reached the endpoint in the re-simulation.
+    /// Tries to end the attempt of a payload that is built but withheld. Its outcome
+    /// is unknown, because the re-simulation already sent the signed payment
+    /// to the endpoint.
     pub(super) fn withheld(&self) {
         let _ = self.end(
             stellar_agent_network::policy_state::OperationState::SentOutcomeUnknown,
@@ -1645,9 +1585,8 @@ impl<'s> X402Steps<'s> {
         );
     }
 
-    /// Ends the attempt after a failure with wire code `code`:
-    /// `SentOutcomeUnknown` once the signed entries were exposed, `NotSent`
-    /// before.
+    /// Tries to end the attempt after a failure with wire code `code`: as
+    /// `NotSent` before the exposure, and with an unknown outcome after it.
     pub(super) fn failed(&self, code: &str) {
         use stellar_agent_network::policy_state::OperationState;
         if self.exposed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1657,6 +1596,8 @@ impl<'s> X402Steps<'s> {
         }
     }
 
+    /// Without an attempt there is nothing to end, and the call succeeds. A
+    /// failed write is also logged, because only [`Self::released`] passes it on.
     fn end(
         &self,
         to: stellar_agent_network::policy_state::OperationState,

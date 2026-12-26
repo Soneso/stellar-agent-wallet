@@ -1,44 +1,17 @@
-//! In-process per-source-account confirmed-sequence floor, which the bounded
-//! catch-up poll of `stellar_agent_network::sequence_floor` reads.
+//! Per-account sequence floors, which prompt a build to read the account again
+//! when its sequence is older than this process's own confirmed submissions.
 //!
-//! The MCP server is long-lived and serves every dispatch for a given source
-//! account from the same process. Each CONFIRMED submit already knows the
-//! sequence number the transaction consumed (the account's pre-submit
-//! sequence plus one); `SequenceFloorTracker` remembers the highest such
-//! value per source account so a build-time `fetch_account` call that
-//! observes a STALE sequence (the RPC node has not yet caught up with a
-//! submit this same process just confirmed) can wait it out instead of
-//! immediately handing a stale sequence to the transaction builder.
-//!
-//! This is a read-side latency optimisation, not a correctness mechanism:
+//! An RPC node can still report the old sequence shortly after a submission
+//! confirms. The [`hook`] lets
 //! [`fetch_account_with_sequence_catchup_within`](stellar_agent_network::sequence_floor::fetch_account_with_sequence_catchup_within)
-//! never fabricates a sequence number
-//! and never blocks indefinitely. If the node has not caught up within the
-//! bounded window, the caller proceeds with the fetched value exactly as it
-//! would without this module, and the eventual submit fails with
-//! `SubmissionError::SequenceNumberStale`. The mitigation only removes
-//! AVOIDABLE staleness from ordinary
-//! read-after-write propagation lag between the node that served the confirm
-//! and the node that serves the next build.
+//! wait a bounded time for the node to catch up.
 //!
-//! CLI processes are short-lived (one process per invocation) and hold no
-//! history to track against, so this tracker is MCP-server-only; the CLI is
-//! out of scope by design (see the module's own single-process lifetime
-//! discussion in `stellar_agent_network::policy_state`).
+//! The floor saves a refused submission and is no safety check. When the wait
+//! ends first, the build uses the reported sequence and the network can
+//! refuse the transaction.
 //!
-//! # DeFi adapter submit paths
-//!
-//! The classic verbs pass `hook` to the payment workflow.
-//! The DeFi adapter submit paths (`stellar_dex_trade`,
-//! `stellar_defindex_vault_*`) delegate build and submit to their adapter
-//! crates via `DefiAdapterCtx`, which never sees this tracker's concrete
-//! type. Those call sites thread `hook`'s
-//! `stellar_agent_network::SequenceFloorHook` object into
-//! `DefiAdapterCtx::sequence_floor`, which reaches the adapter's own
-//! `submit_signed_invoke` call through `SubmitInvokeArgs::sequence_floor`.
-//! Both paths read and write the SAME tracker; a confirmed classic-verb
-//! submit and a confirmed DeFi submit for the same source account advance
-//! one shared floor.
+//! The payment workflow and the DeFi submissions share one tracker, so either
+//! advances the floor the other reads.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -46,31 +19,19 @@ use tokio::sync::Mutex as TokioMutex;
 
 /// Maximum distinct source accounts tracked at once.
 ///
-/// Eviction policy: FIFO by first-insertion order (not LRU; an account's
-/// position in the eviction queue does not move on update, only on first
-/// insertion). This tracker is advisory: evicting a still-active account
-/// costs at most one avoidable extra poll on its next build, never a wrong
-/// sequence, so the simpler FIFO policy is preferred over the bookkeeping an
-/// LRU would add for no correctness benefit.
+/// The account inserted first leaves first, however recently it was updated.
+/// Builds for an evicted account skip the wait. Its next confirmed submission
+/// sets a floor again.
 const MAX_TRACKED_ACCOUNTS: usize = 4_096;
 
-/// Tracks, per source account (G-strkey), the highest sequence number known
-/// to have been consumed by a CONFIRMED submit in this process's lifetime.
-///
-/// # Concurrency
-///
-/// Shared across concurrent dispatches behind [`TokioMutex`] (see
-/// `WalletServer::sequence_floor`), matching the discipline
-/// `WalletServer::replay_window` uses for its own shared in-memory state: the
-/// lock is held only for a brief, non-blocking map read or write, never
-/// across an `.await` on network I/O.
+/// The highest sequence number a confirmed submission of this process
+/// consumed, per source account (G-strkey).
 pub(crate) struct SequenceFloorTracker {
     floors: HashMap<String, i64>,
     insertion_order: VecDeque<String>,
 }
 
 impl SequenceFloorTracker {
-    /// Creates a new, empty tracker.
     pub(crate) fn new() -> Self {
         Self {
             floors: HashMap::new(),
@@ -78,11 +39,9 @@ impl SequenceFloorTracker {
         }
     }
 
-    /// Records that a submit for `account_id` was confirmed consuming
-    /// `consumed_sequence`.
+    /// Raises the account's floor to `consumed_sequence`.
     ///
-    /// Only ever advances the floor: an out-of-order or duplicate record can
-    /// never regress a higher value already recorded for the same account.
+    /// Confirmations can arrive out of order, so a lower value changes nothing.
     fn record_confirmed(&mut self, account_id: &str, consumed_sequence: i64) {
         if let Some(existing) = self.floors.get_mut(account_id) {
             if consumed_sequence > *existing {
@@ -99,8 +58,6 @@ impl SequenceFloorTracker {
         self.insertion_order.push_back(account_id.to_owned());
     }
 
-    /// Returns the tracked floor for `account_id`, if this process has
-    /// recorded a confirmed submit for it.
     fn floor(&self, account_id: &str) -> Option<i64> {
         self.floors.get(account_id).copied()
     }
@@ -112,13 +69,7 @@ impl SequenceFloorTracker {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// TrackerHook: SequenceFloorHook adapter for DefiAdapterCtx threading
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Local newtype satisfying Rust's orphan rules for implementing the shared
-/// `stellar_agent_network::SequenceFloorHook` trait over this crate's
-/// `TokioMutex`-guarded [`SequenceFloorTracker`].
+/// Holds the tracker lock only for the map access, never across an await.
 struct TrackerHook<'a>(&'a TokioMutex<SequenceFloorTracker>);
 
 #[async_trait::async_trait]
@@ -135,9 +86,7 @@ impl stellar_agent_network::SequenceFloorHook for TrackerHook<'_> {
     }
 }
 
-/// Builds a [`SequenceFloorHook`](stellar_agent_network::SequenceFloorHook)
-/// borrowing `tracker`, for threading into `DefiAdapterCtx::sequence_floor`
-/// in the shared DeFi submission step.
+/// The hook a payment or DeFi submission reads and advances `tracker` through.
 pub(crate) fn hook(
     tracker: &TokioMutex<SequenceFloorTracker>,
 ) -> impl stellar_agent_network::SequenceFloorHook + '_ {

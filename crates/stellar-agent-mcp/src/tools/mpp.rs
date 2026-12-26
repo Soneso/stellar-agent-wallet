@@ -1,5 +1,7 @@
-//! Sponsored MPP writes require standard testnet. Status accepts any testnet
-//! profile. Commit rechecks the approval even on a retry.
+//! MCP tools for sponsored MPP charges.
+//!
+//! The tools that write require a standard testnet profile. Status accepts
+//! any testnet profile. Commit checks the approval again, also on a retry.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -319,8 +321,9 @@ impl WalletServer {
         };
         let now_unix = (now_ms / 1_000).cast_signed();
         // Only a holder of a valid nonce learns the state of a charge. The nonce
-        // is recorded directly before the claim, so a commit refused before
-        // then can be repeated with it, for example after the approval.
+        // is recorded before entering the commit service, so a commit refused
+        // before then can be repeated with it, for example after the approval. A
+        // later refusal, such as a failed ledger read, needs a fresh preparation.
         if let Err(error) = verify_nonce_hmac(
             &self.nonce_mint,
             &nonce,
@@ -399,13 +402,11 @@ impl WalletServer {
         ) {
             return Ok(mpp_error_result(&error));
         }
-        // The approval has been read. Acquiring the keyed writer drains the
-        // audit outbox at open or on the cache hit, so a consent row
-        // `stellar-agent approve` queued for this charge is in the log before
-        // the signing key loads, unless the drain defers the batch. Fail
-        // closed: a refused drain stops the signing. It follows the profile,
-        // nonce signature, dispatch, and approval checks, so their codes keep
-        // precedence. The nonce is recorded later.
+        // Acquiring the keyed writer drains the audit outbox, so the consent row
+        // of this charge is in the log before the signing key loads, unless the
+        // drain defers the batch. A refused drain stops the signing. The profile,
+        // nonce signature, dispatch and approval checks come first and keep their
+        // codes. The nonce is recorded later.
         if let Err(error) = crate::tools::value_audit::require_value_audit_writer(
             &self.profile,
             &profile_name,
@@ -413,8 +414,8 @@ impl WalletServer {
         ) {
             return Ok(business_error_result(error.code(), error.to_string()));
         }
-        // The identity record must serve this profile before the lazy handle
-        // can read the seed at the signing call.
+        // The lazy handle reads the seed at the signing call, so the identity
+        // record is checked against this profile before the handle exists.
         if let Err(error) = stellar_agent_network::keyring::read_and_check_signer_binding(
             &profile_name,
             &self.profile,
@@ -497,6 +498,9 @@ impl WalletServer {
     }
 
     /// Records a trusted-host receipt without claiming ledger settlement.
+    ///
+    /// The observation is stored before its audit row. After a failed row the
+    /// caller can repeat the call: the store accepts the same receipt again.
     #[mcp_tool_item(
         name = "stellar_mpp_record_receipt",
         destructive_hint = false,
@@ -573,6 +577,9 @@ impl WalletServer {
     }
 
     /// Reconciles a final transaction against the exact prepared charge.
+    ///
+    /// The outcome is stored before its audit row, so an audit refusal does not
+    /// mean that nothing was recorded.
     #[mcp_tool_item(
         name = "stellar_mpp_reconcile_transaction",
         destructive_hint = false,
@@ -803,10 +810,10 @@ fn mpp_state_error() -> CallToolResult {
     mpp_error_result(&MppError::state_unavailable())
 }
 
-/// The identifier-lookup refusal for a profile with no MPP state, rendered
-/// from the shared classifier so this surface cannot drift from the store's own
-/// not-found arms or from the CLI, including on a malformed identifier, which
-/// must classify the same way whether or not the profile has ever minted state.
+/// The refusal for an identifier of a profile that has never prepared a charge.
+///
+/// It comes from the store's shared classifier, so a malformed or unknown
+/// identifier gets the same code whether or not the profile holds MPP state.
 fn mpp_absent_state_lookup_error(authorization_id: &str) -> CallToolResult {
     mpp_error_result(&stellar_agent_mpp::absent_state_lookup_error(
         authorization_id,

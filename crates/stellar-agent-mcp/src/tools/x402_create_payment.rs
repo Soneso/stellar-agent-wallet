@@ -1,65 +1,19 @@
-//! `stellar_x402_create_payment` MCP tool: x402 Exact Stellar payment construction.
+//! `stellar_x402_create_payment` MCP tool, and the x402 payment that it shares
+//! with `stellar_x402_authenticated_payment`.
 //!
-//! Constructs and signs a x402 v2 `PAYMENT-SIGNATURE` payload for the Exact
-//! Stellar scheme.  The wallet is a **payer** (consumer); the MCP host
-//! performs the actual HTTP request/retry to the facilitator.
+//! The wallet is the payer. It returns a signed `PAYMENT-SIGNATURE` value, and
+//! the host makes the HTTP request that uses it.
 //!
-//! # Protocol reference (x402 v2)
-//!
-//! - `PAYMENT-REQUIRED` header (base64) → `PaymentRequirements` (accepts[] element).
-//! - `PAYMENT-SIGNATURE` header (base64) → `PaymentPayload` (this tool's output).
-//!
-//! # Input
-//!
-//! `payment_required` may be supplied in two forms:
-//!
-//! 1. **Base64-encoded JSON**: a standard-base64 (RFC 4648 §4) encoded
-//!    `PaymentRequirements` JSON object, as it appears in the raw
-//!    `PAYMENT-REQUIRED` HTTP header value.
-//! 2. **Raw JSON string**: the `PaymentRequirements` JSON object directly,
-//!    without base64 wrapping.
-//!
-//! The handler tries base64-decode first; if that fails or yields non-UTF-8
-//! bytes, it attempts to parse the input directly as JSON.  The caller should
-//! pass ONE selected `PaymentRequirements` element (the `accepts[]` element the
-//! host already chose), NOT a full 402-response envelope with a top-level
-//! `accepts[]` array.
-//!
-//! # Security
-//!
-//! - RPC URL is resolved from the **active profile** (operator-controlled);
-//!   it is NEVER accepted from the `payment_required` input.
-//! - Network passphrase is taken from the active profile; a mismatch between
-//!   the x402 `network` field and the profile passphrase is a hard error.
-//! - The payment requirements are validated in full before the dispatch gate,
-//!   so invalid requirements never reach the spending window.
-//! - One lazily built RPC client serves the entire payment (W-payee check,
-//!   payer reads, entry readiness, and library requests). Its preparation work
-//!   uses the shared 30-second pre-send readiness budget (never the profile's
-//!   `submit_timeout_seconds`); the profile's `submit_timeout_seconds` bounds
-//!   signed re-simulation alongside the fixed send-by bound.
-//! - Before signing, the cross-check rule decides from the
-//!   transfer amount, in the asset's atomic units, and the profile's
-//!   thresholds and oracle whether the payment needs the independent-RPC
-//!   witness. When it does, a second client to the profile's
-//!   `oracle_provider_url` simulates the same unsigned transfer before the
-//!   payer signs, and a disagreement refuses.
-//! - Signer is loaded from the platform keyring at call time; the keypair is
-//!   never held in memory between calls.
-//!
-//! # Output
-//!
-//! Returns `{ paymentSignature, payer, asset, amount, payTo, network,
-//! cross_check }`:
-//!
-//! - `paymentSignature`: standard-base64 `PAYMENT-SIGNATURE` header value.
-//! - `payer`: payer address (G-strkey), redacted in telemetry.
-//! - `asset`: SAC contract address (C-strkey).
-//! - `amount`: atomic-unit amount string from `PaymentRequirements`.
-//! - `payTo`: recipient address from `PaymentRequirements`.
-//! - `network`: x402 CAIP-2 network string from `PaymentRequirements`.
-//! - `cross_check`: the witness outcome, which is `passed` with the oracle and
-//!   its ledger, `skipped` with the reason, or `not_required`.
+//! - The endpoint and the network passphrase come from the profile, never from
+//!   the payment requirements, so a server cannot steer the wallet to an
+//!   endpoint of its own.
+//! - The requirements are validated in full before the policy gate, so invalid
+//!   ones cost no usage.
+//! - The cross-check rule decides from the transfer amount whether a second
+//!   endpoint must simulate the same unsigned transfer. A disagreement refuses
+//!   before the payer signs.
+//! - Preparation has a fixed 30-second budget. The profile's submit timeout
+//!   bounds the signed simulation only, together with the send-by bound.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -88,25 +42,7 @@ use crate::tools::value_audit::{
 };
 use stellar_agent_network::{CheckedChain, CheckedWriteContext};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_x402_create_payment` MCP tool.
-///
-/// # Schema
-///
-/// - `payment_required` — base64-encoded `PAYMENT-REQUIRED` header value OR
-///   raw JSON `PaymentRequirements` object.  The tool accepts both forms and
-///   tries base64-decode first.
-/// - `chain_id`: the wallet's CAIP-2 chain identifier, `"stellar:testnet"`
-///   or `"stellar:mainnet"`; validated against the active profile after the
-///   payment requirements are validated.
-/// - `address` — optional signer address (G-strkey); when provided must match
-///   the active signer enrolled in the profile.
-/// - `approval_nonce`: the owner approval of the queueing call. It is absent
-///   for the queueing call and present for the payment.
-/// - `business_id`: names the value operation; required on protected profiles.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct X402CreatePaymentArgs {
@@ -126,91 +62,24 @@ pub struct X402CreatePaymentArgs {
     pub business_id: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Constructs and signs an x402 v2 `PAYMENT-SIGNATURE` payload.
+/// Router of the `stellar_x402_create_payment` tool.
 ///
-/// Accepts a `PaymentRequirements` object (as the base64-encoded
-/// `PAYMENT-REQUIRED` header value OR raw JSON), performs the
-/// validate → build-SAC-transfer → simulate → cross-check witness →
-/// sign-auth-entry → re-simulate → serialize flow, and returns the
-/// standard-base64 `PAYMENT-SIGNATURE` value ready for the
-/// `PAYMENT-SIGNATURE` HTTP header.
-///
-/// The wallet is the payment **payer**.  The MCP host is responsible for
-/// the actual HTTP-402 request/retry cycle; this tool only produces the
-/// signed payload.
-///
-/// Returns `{ paymentSignature, payer, asset, amount, payTo, network,
-/// cross_check }` (plus `business_id` when supplied) on payment, or
-/// `{ approval }` (plus `business_id` when supplied) when policy requires
-/// approval without a presented proof. A completed protected payment replays
-/// its operation status without a signature. Errors return the standard
-/// business-error envelope `{ ok: false, error: { code, message },
-/// request_id }` with `isError = true`; `error.code` is the per-variant
-/// `x402.<reason>` or the underlying wallet error code.
-///
-/// # Tool annotations
-///
-/// - `readOnlyHint = false`: constructs a signed artifact (accesses keyring).
-/// - `destructiveHint = false`: produces a signed payload only; the HOST
-///   submits to the network.  The wallet does NOT submit.
-///
-/// # Security reference
-///
-/// RPC URL and passphrase come from the active profile (NEVER from input).
+/// The tool sends no transaction. An approval requirement without a proof
+/// answers with the pending approval, and a completed protected payment replays
+/// its status without a signature.
 ///
 /// # Errors
 ///
-/// Returns `isError = true` with the business-error envelope (per-variant
-/// `x402.<reason>` `error.code`) when:
-/// - `payment_required` is not valid base64+JSON or raw JSON `PaymentRequirements`.
-/// - The requirements fail validation. It runs before the dispatch gate, the
-///   audit pre-flight, and the signer load, and consumes no spending window:
-///   - the `scheme` is not `"exact"`;
-///   - the `network` is not `"stellar:pubnet"` or `"stellar:testnet"`, or
-///     does not match the profile passphrase;
-///   - the `asset` is not a C-strkey;
-///   - `extra.areFeesSponsored` is not `true`;
-///   - the `amount` is not a positive `i128`;
-///   - the `payTo` is not a G-, C-, M-, or W-strkey;
-///   - `maxTimeoutSeconds` is zero.
-/// - The keyring entry for the signer cannot be loaded.
-/// - A Soroban RPC simulation, its answer, the health read, or the ledger and
-///   fee bounds fail.
-/// - The auth-entry signing step fails.
+/// A `chain_id` other than the profile's is a JSON-RPC error. Invalid
+/// requirements answer a field-specific `x402.*` code before the policy gate,
+/// the audit pre-flight and the signer load. On a standard profile, a call that
+/// presents an approval answers invalid approved terms with
+/// `policy.approval_required`.
 ///
-/// The cross-check witness refuses with its own code before the payer signs.
-/// Credential failures keep `network.rpc_credential_refused` or the oracle
-/// credential read's keyring code (`auth.keyring_*`). Disagreement returns
-/// `simulation.divergence`. Other failures to obtain the witness or build
-/// the oracle client return `network.witness_unavailable`.
-///
-/// A `chain_id` that does not match the active profile returns a JSON-RPC
-/// `ErrorData` before policy evaluation. The endpoint identity refusals carry
-/// their `network.*` code: `network.endpoint_network_mismatch`,
-/// `network.endpoint_identity_unavailable`, `network.mainnet_write_forbidden`,
-/// and `network.rpc_credential_refused` for an HTTP 401 or 403 answer. A
-/// client that cannot be built refuses with `network.rpc_unreachable`, with
-/// `network.rpc_credential_refused` for a stored provider credential the
-/// wallet refuses or cannot send, or with the keyring code of the credential
-/// read: `auth.keyring_not_found`, `auth.keyring_platform_error`,
-/// `auth.keyring_interactive_session_required`, or
-/// `auth.keyring_config_invalid`. The audit
-/// refusals carry their `audit.*` code: the pre-flight before the signer load,
-/// and the `x402_payment_authorized` row the transmit gate writes before the
-/// signed authorization leaves the wallet.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "payment_required": "<base64-encoded PaymentRequirements>"
-/// }
-/// ```
+/// Endpoint, credential, clock, witness, policy, approval and audit refusals
+/// keep their own codes. Disagreement of the witness is
+/// `simulation.divergence`. Every other build failure answers the `x402.*` code
+/// of its kind.
 #[mcp_tool_router]
 #[tool_router(router = x402_create_payment_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -247,8 +116,8 @@ impl WalletServer {
     }
 }
 
-/// Selects the MCP tool name from `home_domain` so both standard and protected
-/// x402 paths bind it to the same choice.
+/// The tool name of a payment. Both the standard and the protected path choose it
+/// by `home_domain`.
 fn x402_tool_name(home_domain: Option<&str>) -> &'static str {
     if home_domain.is_some() {
         "stellar_x402_authenticated_payment"
@@ -258,9 +127,8 @@ fn x402_tool_name(home_domain: Option<&str>) -> &'static str {
 }
 
 impl WalletServer {
-    /// Runs an x402 payment on a standard testnet profile for both payment
-    /// tools. With a `home_domain`, the payment validates the domain and runs
-    /// the SEP-10 counterparty-identity gate before spending-window admission.
+    /// Runs the payment of both x402 tools on a standard testnet profile. A
+    /// `home_domain` is validated and signed in to before usage is admitted.
     pub(super) async fn ordinary_x402_payment(
         &self,
         args: X402CreatePaymentArgs,
@@ -280,13 +148,9 @@ impl WalletServer {
 
         let tool = x402_tool_name(home_domain.as_deref());
 
-        // ── Decode and validate payment_required after entry admission ────────
-        // The dispatch gate needs the value-carrying descriptor, which is
-        // derived from this single decode: the gate runs before any signing
-        // and after the decode it sizes. The requirements are validated in
-        // full before the gate, so invalid requirements answer their own
-        // `x402.*` code, run no SEP-10 session, and never reach the spending
-        // window.
+        // The value that policy sizes comes from this one decode, and the
+        // payment is built from the same object. Full validation precedes the
+        // gate, so invalid requirements start no sign-in and cost no usage.
         let requirements = match decode_payment_required_input(&args.payment_required) {
             Ok(r) => r,
             Err(ref err) => return Ok(x402_error_to_tool_result(err)),
@@ -322,18 +186,12 @@ impl WalletServer {
             Err(result) => return Ok(result),
         };
 
-        // ── Build the value-carrying leg from the SAME decode ────────────────
-        // The amount is the one the validator parsed from this immutable
-        // requirements object, which `create_payment` validates again and
-        // builds the transfer from.
         let value_leg = x402_value_leg(&requirements, amount);
 
-        // Capture the gate-derived leg as an audit record before it moves into
-        // the value descriptor, so the row carries exactly what the gate sized.
+        // The audit row must carry exactly what the gate sized.
         let audit_leg = ValueLegRecord::from(&value_leg);
         let value_leg_for_record = value_leg.clone();
 
-        // ── Telemetry preamble (redaction) ───────────────────────────────────
         let args_value = match &home_domain {
             Some(domain) => json!({
                 "chain_id": &args.chain_id,
@@ -346,10 +204,8 @@ impl WalletServer {
             }),
         };
 
-        // The gate performs registry lookup, chain validation, and policy evaluation.
-        // Value criteria use the supplied value_leg.
-        // Approval requirements queue an intent or verify the presented proof.
-        // Account-reserve and account-identity criteria fail closed without views.
+        // The gate has no account views here, so an account-reserve or
+        // account-identity criterion refuses.
         let dispatch_outcome = match self
             .dispatch_gate_with_value(
                 tool,
@@ -465,15 +321,11 @@ impl WalletServer {
         }
         let approval_refusal = std::sync::Mutex::new(None);
 
-        // ── Audit pre-flight (fail-closed) ────────────────────────────────────
-        // Runs AFTER the dispatch gate: a policy denial or approval escalation
-        // authorizes no payment and needs no audit setup, so it must surface
-        // its own code rather than audit.chain_key_unavailable. The pre-flight
-        // precedes the SEP-10 identity gate and the signer load, so a log that
-        // cannot take a row refuses before any key is touched. It keeps no
-        // handle: the transmit gate writes the `x402_payment_authorized` row
-        // through its own registry acquisition, which reruns the anchor check
-        // immediately before the signed authorization is sent.
+        // After the policy gate, so a denial keeps its own code. Before the
+        // sign-in and the signer load, so a log that cannot take a row refuses
+        // before the payer key is read. No handle is kept: the transmit gate
+        // acquires the writer again and reruns the anchor check just before the
+        // signed authorization is sent.
         if let Err(err) = crate::tools::value_audit::require_value_audit_writer(
             &self.profile,
             &self.profile_name_for_approval(),
@@ -486,12 +338,13 @@ impl WalletServer {
             tool,
             chain_id = %args.chain_id,
             payment_required_len = args.payment_required.len(),
-            // Unvalidated home_domain is omitted until validate_home_domain succeeds.
+            // The home domain is omitted, because an allowed call has not
+            // validated it yet.
             "x402 payment: dispatch gate passed",
         );
 
-        // Validate home_domain locally before cross-check preparation, signer
-        // load, entry readiness, and SEP-10.
+        // A malformed domain refuses before the signer load and before any
+        // request of the sign-in.
         if let Some(domain) = &home_domain
             && let Err(err) = authenticated::validate_home_domain_for_x402(domain)
         {
@@ -502,17 +355,14 @@ impl WalletServer {
             return Ok(authenticated::identity_error_to_tool_result(&err));
         }
 
-        // ── Validate optional address arg matches profile signer ──────────────
         let account = self.profile.mcp_signer_default.account.as_str();
         if let Some(result) = x402_address_mismatch(args.address.as_deref(), account) {
             return Ok(result);
         }
 
-        // ── Cross-check requirement, before the signer is read ───────────────
-        // The value is the transfer amount in the asset's atomic units, under
-        // the asset's canonical contract identity. A required witness builds
-        // its oracle client here, without a request.
-        // A construction failure refuses before the signer entry is read.
+        // The value is the transfer amount in the asset's atomic units. A
+        // required witness builds its oracle client here, without a request, so
+        // a construction failure refuses before the signer entry is read.
         let asset = match x402_canonical_asset(&requirements) {
             Ok(asset) => asset,
             Err(refusal) => return Ok(refusal),
@@ -530,7 +380,8 @@ impl WalletServer {
             Err(err) => return Ok(crate::tools::common::wallet_error_result(&err)),
         };
 
-        // ── Load signer from keyring ──────────────────────────────────────────
+        // The signer is loaded for this call only, so no payer key stays in
+        // memory between calls. An approved payment loads its key at signing.
         let signer_result = if approval_proof.is_some() {
             stellar_agent_network::keyring::lazy_signer_from_keyring(
                 &self.profile.mcp_signer_default,
@@ -552,8 +403,8 @@ impl WalletServer {
                     return Ok(business_error_result(err.code(), err.to_string()));
                 }
 
-                // Static detail, matching the signer-load refusal wording on
-                // the other signing tools; never trace keyring error details.
+                // The log text is fixed, because a keyring error can name details
+                // that must not reach a log.
                 tracing::debug!(
                     tool,
                     error_code = %err.code(),
@@ -566,19 +417,16 @@ impl WalletServer {
             }
         };
 
-        // ── One RPC client for the payment, from the active profile ──────────
-        // Reuses the client built for a W-payee probe (if any) or constructs it
-        // lazily here after local/oracle/signer checks. Every primary RPC of
-        // this payment goes through this client.
+        // Every primary request of this payment uses this one client. A W-payee
+        // check may have built it already.
         let client = match primary.get() {
             Ok(client) => client,
             Err(err) => return Ok(crate::tools::common::wallet_error_result(&err)),
         };
 
-        // Enforce primary identity, W-payee protocol, and operational readiness
-        // BEFORE SEP-10 and BEFORE shared-window admission so an unready or
-        // incompatible endpoint records no authorization and spends no window
-        // budget.
+        // Endpoint identity, the W-payee protocol and readiness are checked
+        // before the sign-in and before admission, so an unusable endpoint
+        // costs no usage and leaves no authorization.
         let entry_deadline = early_deadline.get();
         let entry_report = match crate::tools::common::check_x402_entry_ready(
             self,
@@ -592,8 +440,7 @@ impl WalletServer {
             Err(result) => return Ok(result),
         };
 
-        // SEP-10 counterparty-identity gate for authenticated payments
-        // (aborts on failure before window admission and before create_payment).
+        // A failed sign-in stops the call before admission and signing.
         let session = match &home_domain {
             Some(domain) => {
                 let session = match self
@@ -602,9 +449,8 @@ impl WalletServer {
                 {
                     Ok(s) => s,
                     Err(ref err) => {
-                        // The event carries the wire code only: the home domain
-                        // is the refused argument when the identity gate rejects
-                        // its form, and error details may name URL paths.
+                        // Only the code is logged. The home domain can be the
+                        // refused argument, and the details can name URL paths.
                         tracing::warn!(
                             error_code = %err.wire_code(),
                             "x402_authenticated_payment: identity gate aborted before payment",
@@ -614,7 +460,7 @@ impl WalletServer {
                 };
                 tracing::debug!(
                     home_domain = %domain,
-                    // NEVER log session.jwt here (JWT redaction).
+                    // The session's token must never reach a log.
                     "x402_authenticated_payment: identity gate passed; proceeding to payment",
                 );
                 Some(session)
@@ -625,7 +471,6 @@ impl WalletServer {
 
         let payer_address = account.to_owned();
 
-        // ── Dispatch to stellar_agent_x402::create_payment_with_pre_sign_and_timeout ─
         let signer: Arc<dyn stellar_agent_network::signing::Signer + Send + Sync> =
             Arc::new(X402CheckedSigner {
                 inner: signer_handle,
@@ -634,9 +479,9 @@ impl WalletServer {
                 refusal: &approval_refusal,
             });
 
-        // Shared-window admission follows entry readiness (and SEP-10 sign-in)
-        // and precedes signing and the signed RPC re-simulation. A failure
-        // after admission keeps the admitted spend.
+        // Usage is admitted before the signature and the signed simulation. A
+        // later failure keeps it, because the signed authorization may have left
+        // the wallet.
         if let Err(refusal) = record_x402_authorization(self, tool, &value_for_record) {
             return Ok(if signed_in {
                 signed_result(refusal, &SignedRequest::default())
@@ -645,9 +490,8 @@ impl WalletServer {
             });
         }
 
-        // The transmit gate writes `x402_payment_authorized` before the signed
-        // authorization leaves the wallet in the re-simulation. Both rows of
-        // this payment share the request id minted here.
+        // The audit row precedes the signed simulation, in which the
+        // authorization leaves the wallet for the first time.
         let mut audit = X402AuthorizationAudit::new(self, tool, args.chain_id.as_str(), audit_leg);
         if let Some(proof) = &approval_proof {
             audit = audit
@@ -658,8 +502,7 @@ impl WalletServer {
                     governing_ttl_ms: proof.governing_ttl_ms,
                 });
         }
-        // Preparation uses the fixed 30-second readiness budget (never the
-        // profile submit timeout); `submit_timeout` bounds the post-sign phase.
+        // The profile's submit timeout bounds only the phase after signing.
         let prep_deadline = stellar_agent_network::operational::readiness_deadline();
         let submit_timeout = self.profile.submit_timeout();
         let created = create_payment_with_pre_sign_and_timeout(
@@ -678,7 +521,8 @@ impl WalletServer {
         let created = match created {
             Ok(created) => created,
             Err(ref err) => {
-                // Log error code and class without secret bleed.
+                // Only the code and class are logged. The full text can hold
+                // addresses that the caller supplied.
                 tracing::warn!(
                     tool,
                     chain_id = %args.chain_id,
@@ -720,15 +564,14 @@ impl WalletServer {
                 network = %requirements.network,
                 home_domain = %domain,
                 "x402_authenticated_payment: payment payload constructed",
-                // NEVER log session.jwt.
+                // The session's token must never reach a log.
             );
         }
 
         Ok(response)
     }
 
-    /// Admits a payment on a protected profile and runs it on its chain. With
-    /// a `home_domain` the payment signs in to that counterparty first.
+    /// Admits a payment on a protected profile and runs it on the profile's chain.
     pub(super) async fn protected_x402_payment(
         &self,
         args: X402CreatePaymentArgs,
@@ -761,13 +604,14 @@ impl WalletServer {
         }
     }
 
-    /// The payment of both x402 tools on a protected profile, in one call
-    /// under an `Allow` rule and in two calls under a `RequireApproval` rule.
+    /// Runs the payment of both x402 tools on a protected profile, in one call
+    /// under an `Allow` rule and in two under a `RequireApproval` rule.
     ///
     /// The approval, the operation record, the policy scope and the message
-    /// authorization of an authenticated payment name its `home_domain`. Its
-    /// sign-in runs after the authority is verified and before the payment
-    /// authorization, which continues the receipt of the sign-in.
+    /// authorization all name the `home_domain` of an authenticated payment. An
+    /// approval for one counterparty therefore cannot pay through another. The
+    /// sign-in runs after the authority is verified, and the payment
+    /// authorization continues its receipt.
     async fn checked_x402_payment<C: CheckedChain>(
         &self,
         args: X402CreatePaymentArgs,
@@ -775,7 +619,8 @@ impl WalletServer {
         consumer: CheckedConsumer,
         guard: crate::server::ProtectedWriteGuard<'_, CheckedWriteContext<C>>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Initial calls can open an operation before the later authority checkpoint.
+        // The first call of an approval can open an operation record, so the
+        // startup proofs are checked here and not only at the authority.
         if let Err(result) = self.verify_protected_freshness(&guard) {
             return Ok(result);
         }
@@ -819,8 +664,7 @@ impl WalletServer {
         )
         .map_err(|error| rmcp::ErrorData::invalid_params(error.to_string(), None))?;
         let call_two = args.approval_nonce.is_some();
-        // The home domain is validated before the approval names it, so a
-        // malformed domain is never approved.
+        // Validated before an approval can name it.
         if let Some(domain) = &home_domain
             && let Err(error) = authenticated::validate_home_domain_for_x402(domain)
         {
@@ -837,8 +681,7 @@ impl WalletServer {
             .to_string()
             .as_str()
             .to_owned();
-        // The address check precedes the sign-in, so a mismatching address
-        // spends no approval.
+        // Checked before the sign-in, so a wrong address spends no approval.
         if let Some(result) = Self::x402_enrolled_address_mismatch(args.address.as_deref(), &payer)
         {
             return Ok(result);
@@ -873,8 +716,8 @@ impl WalletServer {
                 json!({"chain_id": args.chain_id}),
             ),
         };
-        // The payment names its operation; a retained one answers here with
-        // its stored state, and an unknown id opens its record.
+        // A retained operation answers here with its stored state. An unknown id
+        // opens its record.
         let entry = match self.x402_entry(
             args.business_id.as_deref(),
             operation,
@@ -919,9 +762,9 @@ impl WalletServer {
             Ok(outcome) => outcome,
             Err(error) => return error.into_result(),
         };
-        // An `Allow` without a proof pays in this call under policy
-        // authority. An approval requirement without a proof writes the
-        // pending approval and returns it. A proof verifies through the gate.
+        // Three outcomes: `Allow` pays in this call under policy authority, a
+        // requirement without a proof stores and returns a pending approval, and
+        // a proof is verified.
         let mut witness: Option<stellar_agent_core::approval::witness::ApprovalWitness> = None;
         let authority = match crate::tools::common::protected_authority(
             self,
@@ -983,8 +826,8 @@ impl WalletServer {
                 ));
             }
         };
-        // Policy authority pays in this call, so the startup proofs are
-        // checked here, before any preparation.
+        // Policy authority pays in this call, so the startup proofs are checked
+        // again before any preparation.
         if matches!(authority, ProtectedAuthority::Policy(_))
             && let Err(result) = self.verify_protected_freshness(&guard)
         {
@@ -993,9 +836,8 @@ impl WalletServer {
         let store = self.window_store.clone();
         let signed_in = match &home_domain {
             Some(domain) => {
-                // A log that cannot take a row, or a primary endpoint that is
-                // not ready, refuses before the sign-in spends the approval
-                // and sends a request.
+                // An audit log that cannot take a row, or an endpoint that is
+                // not ready, refuses before the sign-in spends the approval.
                 if let Err(error) = crate::tools::value_audit::require_value_audit_writer(
                     self.security_profile(),
                     &self.profile_name_for_approval(),
@@ -1044,8 +886,8 @@ impl WalletServer {
                     Ok(verified) => verified,
                     Err(result) => return Ok(result),
                 };
-                // The sign-in waits for a foreign server, so the startup
-                // proofs are checked again before the payment is authorized.
+                // The sign-in waits for a foreign server, so the startup proofs
+                // are checked again before the payment is authorized.
                 if let Err(result) = self.verify_protected_freshness(&guard) {
                     return Ok(signed_result(result, &SignedRequest::default()));
                 }
@@ -1105,8 +947,8 @@ impl WalletServer {
                 )));
             }
         };
-        // The resolver refuses the consumer of an authenticated payment without
-        // the receipt, so a payment that lacks its sign-in is never signed.
+        // The resolver refuses an authenticated payment without its sign-in
+        // receipt, so such a payment is never signed.
         let (session, deadline) = match signed_in {
             Some(((session, receipt), latest_ledger)) => {
                 proofs = proofs
@@ -1160,10 +1002,17 @@ impl WalletServer {
         ))
     }
 
-    /// Runs the protected x402 release: encodes the
-    /// response, checks the send-by bound, consumes the child submit
-    /// authorization, tombstones any approval, checks the send-by bound again,
-    /// and marks the operation attempt released.
+    /// Releases a built protected payment, or withholds it.
+    ///
+    /// In order: encode the response, check the send-by bound, consume the
+    /// submit authorization, spend the approval, check the bound again, record
+    /// the release. A failure at any step returns no payload. After the
+    /// authorization is consumed, a failure leaves it spent, and so is an
+    /// approval that was consumed.
+    ///
+    /// The caller must pass the error renderers of its own tool. The
+    /// authenticated tool reports most failures under one payment code, which
+    /// the renderers of the other tool would not give.
     #[allow(
         clippy::too_many_arguments,
         reason = "shared release pipeline over payment, authority, audit, and error renderers"
@@ -1192,7 +1041,6 @@ impl WalletServer {
     ) -> CallToolResult {
         use stellar_agent_network::checked::authority::ProtectedAuthority;
 
-        // Copy the fixed wall-clock send-by bound before moving authorization.
         let send_by_ms = created.send_by_ms;
         let id = created.authorization.id();
         let request = audit.signed_request(false);
@@ -1215,7 +1063,6 @@ impl WalletServer {
                 return render_release_error(&error, withheld, transmitted);
             }
         };
-        // Wall-clock release check #1 (before child consumption; no ledger RPC).
         if let Err(result) = Self::enforce_x402_release_send_by(
             send_by_ms,
             ReleaseFailure::DeadlineBeforeConsume,
@@ -1235,7 +1082,7 @@ impl WalletServer {
             let error = stellar_agent_x402::X402Error::CheckedAuthorization(error);
             return render_release_error(&error, withheld, transmitted);
         }
-        // Only an approval is spent; policy authority holds no approval.
+        // Policy authority holds no approval to spend.
         if let ProtectedAuthority::Approval(approval) = authority {
             let digest = stellar_agent_core::hex::encode(
                 &stellar_agent_core::approval::subject::approval_subject_classic(envelope),
@@ -1254,8 +1101,8 @@ impl WalletServer {
                 return render_terminal_error(&error, withheld, transmitted);
             }
         }
-        // Wall-clock release check #2 (final handoff after terminal approval;
-        // child is already consumed, so no child invalidation and no ledger RPC).
+        // The two writes above take time, so the bound is checked again before
+        // the payload leaves.
         if let Err(result) = Self::enforce_x402_release_send_by(
             send_by_ms,
             ReleaseFailure::DeadlineAfterConsume,
@@ -1285,11 +1132,12 @@ impl WalletServer {
         response
     }
 
-    /// Checks the fixed wall-clock `send_by_ms` bound before payload release
-    /// without issuing any ledger RPC.
+    /// Withholds the payload once the wall clock reaches `send_by_ms` or cannot
+    /// be read. It sends no request.
     ///
-    /// On a wallet-clock error or once `now_ms >= send_by_ms`, runs
-    /// `withhold(failure)` and renders the withheld response via `render`.
+    /// # Errors
+    ///
+    /// The response of `render`, after `withhold(failure)` ran.
     pub(super) fn enforce_x402_release_send_by(
         send_by_ms: u64,
         failure: ReleaseFailure,
@@ -1312,8 +1160,7 @@ impl WalletServer {
         Ok(())
     }
 
-    /// Refuses a protected payment whose optional `address` argument differs
-    /// from the enrolled `payer`, for both x402 payment tools.
+    /// Refuses an `address` argument other than the enrolled `payer`.
     pub(super) fn x402_enrolled_address_mismatch(
         address: Option<&str>,
         payer: &str,
@@ -1327,7 +1174,7 @@ impl WalletServer {
 }
 
 impl WalletServer {
-    /// Opens the locked approval store for this profile.
+    /// Opens and locks the approval store of this profile.
     pub(super) fn x402_approval_store(
         &self,
     ) -> Result<stellar_agent_core::approval::PendingApprovalStore, stellar_agent_core::WalletError>
@@ -1348,7 +1195,7 @@ impl WalletServer {
 }
 
 impl WalletServer {
-    /// Writes the pending approval of an x402 payment intent.
+    /// Stores the pending approval of an x402 payment intent.
     fn write_x402_pending_approval(
         &self,
         root: &stellar_xdr::SorobanAuthorizedInvocation,
@@ -1361,8 +1208,7 @@ impl WalletServer {
         self.insert_x402_pending(entry, now_ms)
     }
 
-    /// Builds the pending approval of an x402 payment intent without storing
-    /// it.
+    /// Builds the pending approval of an x402 payment intent without storing it.
     pub(super) fn x402_pending_entry(
         &self,
         root: &stellar_xdr::SorobanAuthorizedInvocation,
@@ -1387,7 +1233,6 @@ impl WalletServer {
         .with_policy_request(&approval.request))
     }
 
-    /// Stores a built x402 `entry` at the clock `now_ms` reads.
     pub(super) fn insert_x402_pending(
         &self,
         entry: stellar_agent_core::approval::PendingApproval,
@@ -1404,7 +1249,10 @@ impl WalletServer {
     }
 }
 
-/// Returns the live attested entry without modifying it.
+/// Returns the unexpired x402 entry of `nonce` that carries an attestation.
+///
+/// It only checks that an attestation is present. A caller that relies on the
+/// approval must have it verified by [`x402_pre_sign_guard`].
 fn live_attested_x402_entry(
     store: &stellar_agent_core::approval::PendingApprovalStore,
     nonce: &str,
@@ -1433,7 +1281,11 @@ fn live_attested_x402_entry(
     }
 }
 
-/// Spends one live approval before its signed authorization leaves the wallet.
+/// Spends the approval `nonce` before its signed authorization leaves the
+/// wallet, so one approval releases at most one authorization.
+///
+/// The spend precedes the audit row and the signed simulation. A failure of
+/// either leaves the approval spent.
 fn spend_x402_approval(
     server: &WalletServer,
     nonce: &str,
@@ -1495,7 +1347,7 @@ struct X402ApprovalSpend<'a> {
     governing_ttl_ms: u64,
 }
 
-/// The approval revalidated before signing.
+/// The approval that is checked again before the payer signs.
 #[derive(Clone)]
 struct X402ApprovalProof {
     nonce: String,
@@ -1519,9 +1371,10 @@ pub(super) fn transmit_gate_entries_on_this_thread() -> u64 {
     TRANSMIT_GATE_ENTRIES.with(std::cell::Cell::get)
 }
 
-/// Checks the recorded approval in the locked approval store, after its own
-/// read of the attestation key. The signer calls it once the payer's key is
-/// loaded and keeps the returned store locked until the signature exists.
+/// Verifies the recorded approval and returns its store, still locked.
+///
+/// The signer must keep the store until the signature exists. A rejection or a
+/// second spend cannot then fall between the check and the signature.
 fn x402_pre_sign_guard(
     server: &WalletServer,
     proof: &X402ApprovalProof,
@@ -1571,7 +1424,8 @@ fn x402_pre_sign_guard(
     Ok(store)
 }
 
-/// Revalidates the proof after payment preparation without spending it.
+/// Verifies the approval after preparation, without spending it or keeping the
+/// store locked.
 fn x402_pre_sign_check(
     server: &WalletServer,
     proof: &X402ApprovalProof,
@@ -1581,7 +1435,10 @@ fn x402_pre_sign_check(
     x402_pre_sign_guard(server, proof).map(|_| ())
 }
 
-/// Retains the exact approval proof through the payer's final key read.
+/// A payer that verifies the approval again when it signs.
+///
+/// Only `sign_soroban_address_auth_payload` checks the proof, because an x402
+/// payment signs nothing else.
 struct X402CheckedSigner<'a> {
     inner: stellar_agent_network::keyring::KeyringSignHandle,
     server: &'a WalletServer,
@@ -1634,7 +1491,8 @@ impl stellar_agent_network::signing::Signer for X402CheckedSigner<'_> {
         let Some(proof) = self.proof else {
             return self.inner.sign_soroban_address_auth_payload(payload).await;
         };
-        // Approval preparation precedes both enrollment and signing key reads.
+        // The enrolled key is loaded first and the approval is verified last, so
+        // no slow keyring read falls between that check and the signature.
         let signer = stellar_agent_network::keyring::enrolled_keyring_signer(
             &self.server.profile_name_for_approval(),
             &self.server.profile,
@@ -1660,7 +1518,7 @@ impl stellar_agent_network::signing::Signer for X402CheckedSigner<'_> {
     }
 }
 
-/// Builds the preparation callback only for an approved payment.
+/// The check that runs before the payer signs, for an approved payment only.
 fn x402_approval_callback<'a>(
     server: &'a WalletServer,
     proof: &'a Option<X402ApprovalProof>,
@@ -1680,7 +1538,11 @@ fn x402_approval_callback<'a>(
     })
 }
 
-/// Refuses invalid payment terms before ordinary non-term validation.
+/// Answers `policy.approval_required` for invalid terms of a call that presents
+/// an approval, so the answer does not tell whether the approval exists.
+///
+/// Scheme, sponsorship and timeout are no approved terms. Their failures keep
+/// their own codes in the ordinary validation that follows.
 fn presented_x402_terms_refusal(
     server: &WalletServer,
     requirements: &stellar_agent_x402::wire::PaymentRequirements,
@@ -1702,7 +1564,8 @@ fn presented_x402_terms_refusal(
     })
 }
 
-/// Maps unsupported W protocols uniformly when the call presents an approval.
+/// Gives a W payee that the endpoint cannot pay the same answer as
+/// [`presented_x402_terms_refusal`] when the call presents an approval.
 fn x402_protocol_refusal(
     server: &WalletServer,
     result: CallToolResult,
@@ -1744,11 +1607,11 @@ struct ApprovalView<'a> {
     business_id: Option<&'a stellar_agent_network::policy_state::BusinessId>,
 }
 
-/// The preparation call's result: the success envelope whose `data.approval`
-/// names the pending approval, as the classic preparation tools return it.
-/// It adds the enabled endpoint host, the enrolled signer and the approval
-/// instructions. `data.business_id` names the operation. It carries no
-/// payment payload.
+/// The result of a call whose payment waits for approval.
+///
+/// `data.approval` has the form of the classic preparation tools, with the
+/// signer and the instructions added. A protected profile also adds the endpoint
+/// host. It carries no payment payload.
 fn approval_response(view: &ApprovalView<'_>) -> CallToolResult {
     let mut approval = json!({
         "approval_nonce": view.entry.approval_nonce,
@@ -1798,8 +1661,7 @@ pub(super) enum ReleaseFailure {
     ReleaseRecord,
 }
 
-/// What the handler does for a [`ReleaseFailure`]; it returns no payload in
-/// every case.
+/// What the handler does for a [`ReleaseFailure`]. It never returns the payload.
 #[derive(Debug)]
 pub(super) struct ReleaseDecision {
     /// The invalidation stage of the child authorization, or `None` when the
@@ -1811,12 +1673,10 @@ pub(super) struct ReleaseDecision {
     pub(super) withheld_at: &'static str,
 }
 
-/// Selects the cleanup, the withheld row, and the message for a release
-/// failure.
+/// Selects the cleanup, the withheld row and the message of a release failure.
 ///
-/// Before the child is consumed the handler owns its cleanup and invalidates
-/// it at the payload release stage. After the child is consumed nothing is
-/// invalidated. The payment authorization and any consumed approval stay spent.
+/// Only an authorization that is not yet consumed is invalidated. After that
+/// point the authorization and any consumed approval stay spent.
 pub(super) fn release_decision(failure: ReleaseFailure) -> ReleaseDecision {
     use stellar_agent_network::checked::resolve::InvalidationStage;
     match failure {
@@ -1858,7 +1718,8 @@ pub(super) fn require_terminal_consumption(
     }
 }
 
-/// Adds signed-request advice to payment failures, keeping the authorization's validity notice.
+/// Adds signed-request advice to a payment failure, with the notice of how long
+/// a transmitted authorization stays valid.
 pub(super) fn payment_error_result(
     code: &str,
     message: String,
@@ -1877,7 +1738,8 @@ pub(super) fn payment_error_result(
     super::common::envelope_error_result(&envelope)
 }
 
-/// Some gates already return a complete, redacted MCP error. Keep its code, details and request ID.
+/// Adds the same advice to a complete tool error of a gate, keeping its code,
+/// details and request id.
 fn signed_result(result: CallToolResult, request: &SignedRequest) -> CallToolResult {
     let Some(envelope) = result
         .content
@@ -1890,7 +1752,8 @@ fn signed_result(result: CallToolResult, request: &SignedRequest) -> CallToolRes
     super::common::envelope_error_result(&envelope.after_signed_request(Some(request)))
 }
 
-/// Names the ledger only after the signed simulation started.
+/// The notice of the ledger until which a transmitted authorization is valid.
+/// It is empty before the signed simulation started.
 pub(super) fn transmitted_authorization(signature_expiration_ledger: Option<u32>) -> String {
     signature_expiration_ledger.map_or_else(String::new, |ledger| {
         format!(
@@ -1908,10 +1771,8 @@ type PaymentErrorText =
 type TerminalErrorText =
     fn(&stellar_agent_core::WalletError, &'static str, Option<&SignedRequest>) -> CallToolResult;
 
-/// Renders an approval or release record failure after consumption
-/// under the error's own code, with a message that starts with
-/// "payment withheld" followed by `withheld` and ends with the sentence of
-/// [`transmitted_authorization`] for `transmitted`.
+/// Renders an approval or release record failure after consumption, under the
+/// error's own code. The message says where the payment was withheld.
 fn terminal_approval_error<C: CheckedChain>(
     error: &stellar_agent_core::WalletError,
     withheld: &str,
@@ -1937,11 +1798,10 @@ fn terminal_approval_error<C: CheckedChain>(
     )
 }
 
-/// Renders a protected payment failure under its own code, with a message that
-/// starts with "payment withheld" followed by `withheld`, which says where.
+/// Renders a protected payment failure under its own code. The message says
+/// where the payment was withheld.
 ///
-/// A posted challenge adds retry advice. A signed simulation also names the
-/// payment authorization's expiration ledger.
+/// `transmitted` adds the advice for a request that already left the wallet.
 pub(super) fn protected_x402_error<C: CheckedChain>(
     error: &stellar_agent_x402::X402Error,
     withheld: &str,
@@ -1976,10 +1836,10 @@ pub(super) fn protected_x402_error<C: CheckedChain>(
     )
 }
 
-/// The success result of a payment: the `PAYMENT-SIGNATURE` value, the
-/// payment's display fields and the witness outcome. A verified `session`
-/// adds its `Bearer` token, its home domain and the payTo-anchoring signal.
-/// The token goes to the MCP host only and never to a log.
+/// The success result of a payment.
+///
+/// A verified `session` adds its token, its home domain and the payTo signal.
+/// The token goes to the host only and must never reach a log.
 fn payment_response(
     created: &stellar_agent_x402::exact::CreatedPayment,
     payer: &str,
@@ -2007,8 +1867,7 @@ fn payment_response(
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
-/// A failure after `create_payment` was called, as the withheld-row stage
-/// helper classifies it.
+/// A failure after `create_payment` was called.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum X402Failure<'a> {
     /// `create_payment` returned this error.
@@ -2025,25 +1884,22 @@ pub(super) enum X402Failure<'a> {
     ReleaseRecord,
 }
 
-/// Returns the `x402_authorization_withheld` stage for `failure`, or `None`
-/// when the transmit gate never returned `Ok`.
+/// The `x402_authorization_withheld` stage of `failure`, or `None` when the
+/// transmit gate never returned `Ok`.
 ///
-/// Before the gate returns `Ok` the signed authorization has not left the
-/// wallet, and no withheld row is written here: a gate that refused before its
-/// authorized row wrote no row, and one that refused after it already paired
-/// that row with an `anchor_unavailable` row. After the gate returns `Ok` the
-/// stage is one of six:
+/// Without that `Ok` the signed authorization has not left the wallet. The gate
+/// then wrote no authorized row, or already paired it with an
+/// `anchor_unavailable` row. Otherwise the stage is one of six:
 ///
-/// - `resimulation`: an RPC simulate error, which is the re-simulation itself.
-/// - `response_processing`: every other `create_payment` error. Either the
-///   RPC answered the re-simulation and its answer could not be processed, or,
-///   on a protected profile, intent consumption or the exposure write failed
-///   before the signed request left the wallet.
-/// - `encoding`: the built payload could not be encoded.
-/// - `payload_release`: a send-by check or child consumption failed.
-/// - `terminal_approval`: the pending approval could not be
-///   tombstoned after the child authorization was consumed.
-/// - `release_record`: the wallet could not confirm the release write.
+/// - `resimulation`: the signed simulation itself failed.
+/// - `response_processing`: any other `create_payment` error. The answer could
+///   not be processed, or, on a protected profile, intent consumption or the
+///   exposure write failed before the request left the wallet.
+/// - `encoding`: the payload could not be encoded.
+/// - `payload_release`: a send-by check or the child consumption failed.
+/// - `terminal_approval`: the approval could not be spent after the child
+///   authorization was consumed.
+/// - `release_record`: the release write could not be confirmed.
 pub(super) fn x402_withheld_stage(
     gate_passed: bool,
     failure: X402Failure<'_>,
@@ -2063,18 +1919,13 @@ pub(super) fn x402_withheld_stage(
     })
 }
 
-/// The transmit gate both x402 tools pass to `create_payment`, and what it
+/// The transmit gate that both x402 tools pass to `create_payment`, and what it
 /// observed.
 ///
-/// The gate writes the `x402_payment_authorized` row through
-/// [`emit_anchored_value_audit_row_strict`], which acquires the writer through
-/// the registry, reruns the anchor check, and requires a current tip anchor
-/// before and after the row, so the row is durable and anchored before the
-/// signed authorization is sent. When the anchor fails after the row, the gate
-/// pairs it with an `anchor_unavailable` withheld row through the writer it
-/// still holds. A write that refuses keeps its wallet error here, and the
-/// handler answers with that error's own code. The withheld row of a later
-/// failure carries the same request id as the authorized row.
+/// The gate writes the `x402_payment_authorized` row and needs a current tip
+/// anchor before and after it. The row is therefore durable and anchored before
+/// the signed authorization is sent. The withheld row of a later failure carries
+/// the same request id.
 struct X402AuthorizationAudit<'a> {
     profile: &'a stellar_agent_core::profile::schema::Profile,
     profile_name: String,
@@ -2085,11 +1936,12 @@ struct X402AuthorizationAudit<'a> {
     request_id: String,
     network: String,
     scheme: String,
-    /// The gate provides a handle before the signed RPC starts.
+    /// The transmission the gate observed. The signed simulation starts only
+    /// after it exists.
     transmission: Option<std::sync::Arc<stellar_agent_x402::exact::PaymentTransmission>>,
     decision: PolicyDecision,
-    /// The provenance of the governing protected decision, which the
-    /// authorized row records; `None` for standard payments.
+    /// The provenance of the governing protected decision, for the authorized
+    /// row. A standard payment has none.
     provenance: Option<stellar_agent_core::protected::decision::ProtectedProvenance>,
     refusal: Option<stellar_agent_core::error::WalletError>,
     spend: Option<X402ApprovalSpend<'a>>,
@@ -2097,7 +1949,7 @@ struct X402AuthorizationAudit<'a> {
 }
 
 impl<'a> X402AuthorizationAudit<'a> {
-    /// Mints the request id both rows of this payment share.
+    /// Mints the request id that both audit rows of this payment share.
     fn new(
         server: &'a WalletServer,
         tool: &'static str,
@@ -2148,8 +2000,9 @@ impl<'a> X402AuthorizationAudit<'a> {
             .or_else(|| signed_in.then(SignedRequest::default))
     }
 
-    /// Approval and audit gates have their own error codes. For other build
-    /// failures only the authenticated tool uses a single payment error code.
+    /// The response of a failed payment. Approval and audit refusals keep their
+    /// codes. Of the other failures, the authenticated tool reports most under
+    /// one payment code.
     fn payment_failure(
         &mut self,
         error: &stellar_agent_x402::X402Error,
@@ -2239,13 +2092,14 @@ impl<'a> X402AuthorizationAudit<'a> {
         render(error, withheld, request.as_ref())
     }
 
-    /// The transmit gate: writes the authorized row, or refuses.
+    /// Runs the transmit gate: spends the approval, then writes the authorized
+    /// row.
     ///
     /// # Errors
     ///
-    /// [`stellar_agent_x402::X402Error::TransmitGateRefused`] when the row
-    /// or its tip anchor cannot be written. The wallet error that refused is
-    /// kept for the payment error response.
+    /// [`stellar_agent_x402::X402Error::TransmitGateRefused`] when the approval
+    /// cannot be spent, or when the row or its tip anchor cannot be written.
+    /// The refusal behind it is kept for the payment error response.
     fn before_transmit(
         &mut self,
         authorization: &stellar_agent_x402::exact::AuthorizationToTransmit<'_>,
@@ -2328,11 +2182,10 @@ impl<'a> X402AuthorizationAudit<'a> {
         }
     }
 
-    /// Writes the `x402_authorization_withheld` row for `failure` when the gate
-    /// wrote the authorized row.
+    /// Writes the withheld row for `failure` when the gate returned `Ok`.
     ///
-    /// The caller returns its primary error unchanged whatever happens here; a
-    /// row that cannot be written is logged at `error` with its code.
+    /// The caller returns its primary error whatever happens here. A row that
+    /// cannot be written is logged at `error` with its code.
     fn record_withheld(&self, failure: X402Failure<'_>) {
         let Some(stage) = x402_withheld_stage(self.transmission.is_some(), failure) else {
             return;
@@ -2348,14 +2201,12 @@ impl<'a> X402AuthorizationAudit<'a> {
     }
 
     /// Pairs an authorized row whose tip anchor could not be written with an
-    /// `anchor_unavailable` withheld row, through the writer the gate holds.
+    /// `anchor_unavailable` withheld row.
     ///
-    /// The gate reaches this only after the authorized row is durable, and the
-    /// signed authorization has not left the wallet. A fresh acquisition would
-    /// rerun the anchor repair and refuse while the keyring is still failing,
-    /// so the row goes through the held writer, whose append stays best-effort
-    /// for its own anchor. A row that cannot be written is logged at `error`
-    /// with its code.
+    /// The authorized row is durable, and the signed authorization has not left
+    /// the wallet. The row goes through the writer the gate still holds: a fresh
+    /// acquisition would rerun the anchor repair and refuse while the keyring
+    /// fails. A row that cannot be written is logged at `error` with its code.
     fn pair_unanchored_authorization(&self, writer: &mut AuditWriter) {
         let stage = "anchor_unavailable";
         if let Err(error) = writer.write_entry(self.withheld_row(stage)) {
@@ -2364,8 +2215,6 @@ impl<'a> X402AuthorizationAudit<'a> {
         }
     }
 
-    /// The `x402_authorization_withheld` row for `stage`, carrying this
-    /// payment's request id and policy decision.
     fn withheld_row(&self, stage: &str) -> AuditEntry {
         AuditEntry::new_x402_authorization_withheld(
             self.tool,
@@ -2378,7 +2227,6 @@ impl<'a> X402AuthorizationAudit<'a> {
         )
     }
 
-    /// Logs a withheld row that could not be written, with its stage and code.
     fn log_withheld_row_not_written(
         &self,
         stage: &str,
@@ -2395,7 +2243,12 @@ impl<'a> X402AuthorizationAudit<'a> {
     }
 }
 
-/// Accounts for an external payment while its credential can still be withheld.
+/// Admits the payment's usage while its credential can still be withheld.
+///
+/// # Errors
+///
+/// The policy denial, the window store's own refusal, or
+/// `policy.engine_required` when nothing can account for the payment.
 fn record_x402_authorization(
     server: &WalletServer,
     tool: &str,
@@ -2426,11 +2279,8 @@ fn record_x402_authorization(
     })
 }
 
-/// Returns a stable telemetry class string for an [`stellar_agent_x402::X402Error`].
-///
-/// Safe to log: no secret material.  Used in `tracing::warn!` calls to emit a
-/// machine-readable error class without interpolating the full Display (which
-/// may include user-supplied addresses in some variants).
+/// The class of an x402 error for a log. The full text can hold addresses that
+/// the caller supplied.
 fn classify_x402_error(err: &stellar_agent_x402::X402Error) -> &'static str {
     use stellar_agent_x402::X402Error;
     match err {

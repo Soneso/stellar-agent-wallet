@@ -1,56 +1,34 @@
 //! The chain-bound authorization ledger inside the window-state store.
 //!
-//! An authorization on either supported Stellar chain is recorded in the same
-//! HMAC-protected, generation-committed file as the window's spend, so its holds and the
-//! window's records are admitted under one lock against one total.
+//! An authorization is recorded in the same authenticated, generation-committed
+//! file as the window's spend, so its holds and the window's records are
+//! admitted under one lock against one total.
 //!
 //! # Records and holds
 //!
-//! Each authorization has one record: its identity, profile, chain, domain,
-//! consuming verb, content digest, the typed facts of its domain, its state,
-//! its mint, expiry, and settlement times, the policy and approval it was
-//! minted under, its aggregate bindings digest, its holds digest, and, when
-//! it holds entries, its reservation, whose identity is the authorization's.
-//! An open authorization of a holding domain owns one hold per window entry,
-//! keyed by `(authorization id, ordinal)` and kept outside the window's
+//! An open or claimed authorization of a holding domain owns one hold per window
+//! entry, keyed by `(authorization id, ordinal)` and kept outside the window's
 //! bucket records. A hold counts against the window from the mint until the
-//! authorization is consumed or expires. Invalidation releases only unclaimed holds,
-//! and with them the native reservation of an authorization that no committed
-//! exposure names and no live operation links.
-//! An expired claim retains its spend as confirmed records dated at the claim.
-//!
-//! Every hold belongs to exactly one open or claimed authorization; a hold of a settled
-//! or unknown authorization, a duplicate identity or ordinal, a reservation
-//! other than the authorization's own, a hold kind other than the domain's,
-//! or authorization history in a snapshot below version 4 refuses the read.
+//! authorization is consumed, invalidated or expires. Invalidation takes only an
+//! unclaimed authorization, because a claimed one may already be signed. It also
+//! frees the native reservation, unless a committed exposure names the
+//! authorization or a live operation links it. An expired claim keeps its spend,
+//! as confirmed records dated at the claim, because it may be signed too.
 //!
 //! # Freshness
 //!
-//! Every transition reads the shared clock, [`crate::clock::now_ms`],
-//! itself; no caller supplies the time a transition is checked against. Under
-//! the lock, a transition sweeps expired authorizations outside live operations;
-//! live operations apply their own expiry edges. Claimed holds become
-//! confirmed spend; unclaimed holds are released.
-//! The spend admission of the window's own writers does the same before it
-//! counts. One transaction is one lock and one generation commit.
+//! A transition reads [`crate::clock::now_ms`] itself; no caller supplies the
+//! time it is checked against. Under the lock it first sweeps expired
+//! authorizations, except those a live operation links, which that operation's
+//! own step expires with an audit row.
 //!
 //! # The sealing boundary
 //!
-//! The ledger's mint transition is public and yields a [`MintedRecord`]
-//! with an optional [`WindowReservation`] proof; claim, consumption
-//! (yielding [`ConsumeReceipt`]s), and invalidation are crate-internal.
-//! None of them yields signing authority. Only this crate's authorization
-//! header can assemble a mainnet authorization, and only from the proofs its
+//! The mint is public and yields a [`MintedRecord`] with an optional
+//! [`WindowReservation`] proof. Claim, consumption and invalidation are
+//! crate-internal. None of them yields signing authority: only this crate's
+//! authorization header assembles a mainnet authorization, from the proofs its
 //! producers return.
-//!
-//! # Settlement isolation
-//!
-//! The store retains authorizations and their holds, submission records,
-//! signed-intent legs and total sums. Transaction consumption replaces its
-//! holds with pending submission records, which settle from network evidence.
-//! Hydration includes submission rows, signed-intent legs, total sums and
-//! eligible total holds. Ordinary authorization holds count in durable admission;
-//! hydration includes their rows after consumption or claimed expiry.
 
 use serde::{Deserialize, Serialize};
 use stellar_agent_core::policy::pin::{self, PinError, PinScope};
@@ -107,8 +85,9 @@ pub mod mint_test_seam {
     }
 }
 
-/// The open-authorization cap for non-exempt admission.
-/// Successor attempts can bypass it through `MintOptions::exempt_cap`.
+/// The most open authorizations one window holds, so that an abandoning caller
+/// cannot fill it. A successor attempt is exempt
+/// ([`MintOptions::exempt_cap`]), because the attempt limit already bounds it.
 pub(crate) const MAX_OPEN_AUTHORIZATIONS: usize = 16;
 
 /// The longest invalidation reason a record keeps, in characters.
@@ -158,12 +137,8 @@ pub(super) mod opt_hex32 {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Domain facts and consumption bindings
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The facts of one domain an authorization is minted over, stored with its
-/// record and compared at consumption.
+/// The facts of one domain an authorization is minted over. Consumption compares
+/// them with the facts of what is about to be sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum DomainBinding {
@@ -180,7 +155,8 @@ pub enum DomainBinding {
         source: String,
         /// The sequence the transaction consumes.
         sequence: i64,
-        /// The final envelope execution bound, absent in legacy authorizations.
+        /// `TimeBounds.maxTime` in Unix seconds; absent when an older build
+        /// minted the authorization.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_time: Option<u64>,
     },
@@ -315,13 +291,12 @@ pub struct FeeBumpFacts {
     pub(crate) max_fee: i64,
 }
 
-/// The submission a consumed transaction authorization's holds become, as
-/// the recorder derives it from the final envelope and the endpoint's
-/// observations.
+/// The submission a consumed transaction authorization's holds become, derived
+/// from the final envelope and the endpoint's observations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmissionBinding {
-    /// Display provenance carried into consumption records and receipt reconstruction.
+    /// Payment destinations for display. They authorize nothing.
     #[serde(
         default,
         skip_serializing_if = "super::store::StoredDestinations::is_missing"
@@ -474,23 +449,18 @@ pub enum ConsumptionBinding {
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Wire records
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Where an authorization is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AuthorizationState {
-    /// Minted and neither used, invalidated, nor expired.
+    /// Minted; neither claimed, used, invalidated nor expired.
     Open,
-    /// Its signature is being or was produced; its holds stay until settlement.
+    /// Its signature was requested and may exist, so its holds stay until it
+    /// is consumed or expires.
     Claimed,
-    /// Consumed once.
     Used,
     /// Its expiry passed before it was used.
     Expired,
-    /// Abandoned by its holder before use.
+    /// Abandoned by its holder before a claim.
     Invalidated,
 }
 
@@ -500,7 +470,6 @@ impl AuthorizationState {
     }
 }
 
-/// Which entries a hold carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum HoldKind {
@@ -520,11 +489,11 @@ impl HoldKind {
     }
 }
 
-/// One authorization record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WireAuthorization {
-    /// Mint acquired the classic pair before returning signing authority.
+    /// Whether the mint ran the pair check, so this record owns its source and
+    /// sequence until a pair release.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) pair_owned: bool,
     pub(super) id: AuthorizationId,
@@ -567,16 +536,13 @@ pub(super) struct WireAuthorization {
     pub(super) consumption: Option<ConsumptionBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) invalidation: Option<String>,
-    /// The operation attempt the authorization was minted for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) operation: Option<OperationLink>,
-    /// The canonical intent checked for this envelope.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hex32")]
     pub(super) intent_digest: Option<[u8; 32]>,
     /// The authorization of the operation's previous attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) predecessor: Option<AuthorizationId>,
-    /// How the authorization ended: used once, or ended unused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) disposition: Option<Disposition>,
     /// The release row of the authorization's native reservation.
@@ -588,12 +554,11 @@ pub(super) struct WireAuthorization {
     pub(super) native_reservation: Option<NativeReservation>,
 }
 
-/// The native amounts one authorization reserves against the account
-/// balance, counted once per authorization whatever its buckets and epochs.
+/// The native amounts one authorization reserves against the account balance.
+/// They count once per authorization, whatever its buckets and epochs.
 ///
-/// Both amounts come from the authenticated action facts. The debit is the
-/// action's native amount, zero for a non-native action. The fee is the
-/// envelope's fee cap, zero for an x402 authorization.
+/// The debit is the action's native amount, zero for a non-native action. The
+/// fee is the envelope's fee cap, zero for an x402 authorization.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeReservation {
@@ -620,9 +585,8 @@ impl WireAuthorization {
     ///
     /// # Errors
     ///
-    /// [`WindowStoreError::Invalid`] with the `WireAuthorizationShape`
-    /// detail unless the record carries exactly an approval nonce with its
-    /// expiry, or exactly a policy authority.
+    /// [`WindowStoreError::Invalid`] with the `WireAuthorizationShape` detail
+    /// unless the record carries exactly one authority.
     pub(super) fn authority(&self) -> Result<MintAuthority, WindowStoreError> {
         match (
             &self.approval_nonce,
@@ -640,17 +604,14 @@ impl WireAuthorization {
         }
     }
 
-    /// The end of the record's authority in Unix milliseconds: the
-    /// approval's expiry or the policy authority's governing end. A record
-    /// without a single authority has none and keeps nothing alive.
+    /// The end of the record's authority in Unix milliseconds. A record without
+    /// exactly one authority ends at zero, so it keeps nothing alive.
     pub(super) fn authority_end_ms(&self) -> u64 {
         self.authority()
             .map_or(0, |authority| authority.expires_at_ms())
     }
 }
 
-/// The wire fields of `authority`: the approval nonce and expiry, or the
-/// policy authority, each in its own optional field.
 fn wire_authority(
     authority: &MintAuthority,
 ) -> (
@@ -667,8 +628,6 @@ fn wire_authority(
     }
 }
 
-/// The detail of a record whose authority fields do not hold exactly one
-/// authority: an approval nonce with its expiry, or a policy authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WireAuthorizationShape;
 
@@ -681,10 +640,8 @@ impl std::fmt::Display for WireAuthorizationShape {
     }
 }
 
-/// The persisted policy authority of a record.
-///
-/// Every field is required and an unknown field refuses the read; the digest
-/// is 64 lowercase hex characters.
+/// The stored policy authority of a record. Every field is required and an
+/// unknown field refuses the read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WirePolicyAuthorityBinding {
@@ -703,7 +660,7 @@ pub(super) struct WirePolicyAuthorityBinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum WireAuthorityScope {
-    /// A write whose authority binds to its own transaction. A struct
+    /// A write whose authority binds to its own transaction. It is a struct
     /// variant, so an unknown field beside the tag refuses.
     Classic {},
     /// An authenticated x402 payment for one home domain by one tool.
@@ -746,7 +703,6 @@ impl From<WirePolicyAuthorityBinding> for PolicyAuthorityBinding {
     }
 }
 
-/// One hold an open authorization owns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WireAuthorizationHold {
@@ -759,13 +715,18 @@ pub(super) struct WireAuthorizationHold {
     pub(super) ts_ms: u64,
     #[serde(with = "i128_decimal_str")]
     pub(super) amount: i128,
-    /// The policy digest a total-budget hold counts against. Only a hold of
-    /// a total bucket carries one.
+    /// The policy digest a total-budget hold counts against; absent for a hold
+    /// of any other bucket.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hex32")]
     pub(super) epoch: Option<[u8; 32]>,
 }
 
 /// Validates the authorization history of one snapshot.
+///
+/// It refuses a hold without its open or claimed authorization, a repeated
+/// identity or ordinal, a reservation other than the authorization's own, and a
+/// hold of another kind than its domain's. Any of those would let spend leave the
+/// total or count twice.
 ///
 /// # Errors
 ///
@@ -879,7 +840,6 @@ pub(super) fn validate(wire: &WireFile) -> Result<(), WindowStoreError> {
     Ok(())
 }
 
-/// What one expiry sweep changed.
 #[derive(Debug, Default)]
 pub(super) struct SweepOutcome {
     /// Whether any authorization expired or any invalidated one was released.
@@ -888,12 +848,11 @@ pub(super) struct SweepOutcome {
     pub(super) adopted: Vec<OperationId>,
 }
 
-/// Expires open and claimed authorizations for a writer that keeps no
-/// operation audit, under a fresh commit identifier. An authorization that
-/// links a retained operation which has not ended stays untouched, holds
-/// included, until an operation step sweeps it; see [`sweep_expired_with`].
-/// Also releases stored invalidated authorizations; see
-/// [`release_invalidated`]. Returns whether it changed anything.
+/// Expires authorizations for a writer that keeps no operation audit. An
+/// authorization that links a live operation stays as it is, holds included,
+/// because adopting that operation needs an audit row.
+///
+/// It also runs [`release_invalidated`]. Returns whether `wire` changed.
 pub(super) fn sweep_expired(wire: &mut WireFile, now_ms: u64) -> bool {
     sweep(
         wire,
@@ -904,18 +863,15 @@ pub(super) fn sweep_expired(wire: &mut WireFile, now_ms: u64) -> bool {
     .swept
 }
 
-/// Expires open and claimed authorizations. Claimed or exposed holds become
-/// confirmed spend, preserving each hold's epoch. Claimed spend uses the
-/// claim time; exposed but unclaimed spend uses the mint time.
-/// Ordinary windows age converted spend out. Total-budget spend stays counted
-/// until checked failure or non-inclusion releases that authorization's debits.
+/// Expires open and claimed authorizations past their lifetime.
 ///
-/// An unclaimed, unexposed authorization first adopts its linked waiting
-/// operation into `Authorized`. It expires with disposition `unused` and an
-/// `Always` release row of class `proved_unspent` under `commit`.
-/// Claimed or exposed authorizations receive neither disposition nor release
-/// from this sweep. It also releases stored invalidated authorizations; see
-/// [`release_invalidated`]. All changes belong to the caller's commit.
+/// A signature may exist for a claimed authorization and for one a committed
+/// exposure names. Their holds become confirmed spend with their epochs, dated
+/// at the claim, or at the mint without one, and they get no release. Any other
+/// authorization adopts its waiting operation and is released as
+/// `proved_unspent`.
+///
+/// It also runs [`release_invalidated`].
 pub(super) fn sweep_expired_with(
     wire: &mut WireFile,
     now_ms: u64,
@@ -924,21 +880,18 @@ pub(super) fn sweep_expired_with(
     sweep(wire, now_ms, commit, SweepScope::All)
 }
 
-/// Which expired authorizations one sweep settles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SweepScope {
-    /// Every expired authorization; the operation step that runs it audits
-    /// each adoption.
+    /// Every expired authorization. The caller audits each adoption.
     All,
-    /// Every expired authorization except those linking a retained
-    /// operation that has not ended.
+    /// Every expired authorization except those that link a live operation.
     OutsideLiveOperations,
 }
 
-/// Whether no signature can spend `auth` and no live operation still has to
-/// end it: it was never claimed, no authorization in `exposed` is it, and it
-/// links no operation in `live`. A release row makes a record prunable, and a
-/// live `Sending` attempt needs its authorization's record to end.
+/// Whether no signature can spend `auth` and no live operation still has to end it.
+///
+/// A release row makes a record prunable, and a live `Sending` attempt needs its
+/// authorization's record to end.
 fn releasable(auth: &WireAuthorization, exposed: &[AuthorizationId], live: &[OperationId]) -> bool {
     auth.claimed_ms.is_none()
         && !exposed.contains(&auth.id)
@@ -947,10 +900,9 @@ fn releasable(auth: &WireAuthorization, exposed: &[AuthorizationId], live: &[Ope
             .is_some_and(|link| live.contains(&link.operation_id))
 }
 
-/// Releases every stored invalidated authorization that is [`releasable`],
-/// has no release row and records its native amounts: it gets disposition
-/// `unused` and an `Always` row of class `proved_unspent` under `commit`.
-/// Returns whether it released any.
+/// Releases the native reservation of each stored invalidated authorization that is
+/// [`releasable`], as `proved_unspent` under `commit`. Returns whether it released
+/// any.
 ///
 /// A record without amounts keeps counting. A build that does not record a
 /// signing claim records no amounts either, so such a record cannot show that
@@ -1050,9 +1002,9 @@ fn retain_hold(entries: &mut Vec<WireBucket>, hold: &WireAuthorizationHold, reco
     find_or_insert_bucket(entries, &key).records.push(record);
 }
 
-/// Whether settled history ages out: settled before `cutoff`, with an
-/// authority that ends at or before `now_ms`. Open and claimed records never
-/// do.
+/// Whether `auth` is settled history that may leave: settled before `cutoff`,
+/// under an authority that ended at or before `now_ms`. While the authority can
+/// still be presented, the record is what refuses its second use.
 pub(super) fn prunable(auth: &WireAuthorization, cutoff: u64, now_ms: u64) -> bool {
     !(auth.state.holds()
         || auth.authority_end_ms() > now_ms
@@ -1067,12 +1019,10 @@ fn unresolved_classic_ids(wire: &WireFile) -> Vec<AuthorizationId> {
         .collect()
 }
 
-/// Drops settled authorization history older than `cutoff` whose authority
-/// ends at or before `now_ms`: the approval's expiry, or a policy authority's
-/// governing end. Open and claimed records stay whatever their age, and so
-/// does an unresolved protected classic authorization, an authorization an
-/// operation links, or one of a value-holding or fee-holding domain until it
-/// has a release row. The removal raises the window's admissible floors.
+/// Drops the settled history [`prunable`] admits. An authorization an operation
+/// links, one of a value-holding or fee-holding domain without a release row, and
+/// an unresolved protected classic one stay, because each may still owe
+/// something.
 pub(super) fn prune_history(wire: &mut WireFile, cutoff: u64, now_ms: u64) {
     let unresolved = unresolved_classic_ids(wire);
     operations::remove_authorizations(wire, |auth| {
@@ -1083,23 +1033,24 @@ pub(super) fn prune_history(wire: &mut WireFile, cutoff: u64, now_ms: u64) {
     });
 }
 
-/// The authorization records a window state reset keeps. It keeps every
-/// record whose authority can still be presented at `now_ms`, by the
-/// approval's expiry or a policy authority's governing end, every unresolved
-/// protected classic authorization, and every record
-/// without a release row that an operation links. It keeps every
-/// value-holding or fee-holding record without a release row, except an
-/// unused one that no operation links and that was never claimed. It first
-/// releases stored invalidated records; see [`release_invalidated`]. The other
-/// records leave `wire` through
-/// [`operations::remove_authorizations`], so their release bounds raise its
-/// admissible floors. Removing such an unused record clears the native
-/// coverage marker. The
-/// successor holds no holds, so a kept record that holds capacity becomes
-/// expired at `now_ms`; a kept one that was never claimed and that no
-/// committed exposure names also becomes unused with an `Always` release row.
-/// A record linking a retained operation that has not ended stays as it is,
-/// since the reset keeps no operation audit.
+/// The authorization records a window reset keeps, after [`release_invalidated`].
+///
+/// It keeps a record when any of these holds:
+///
+/// - It links a live operation.
+/// - Its authority can still be presented at `now_ms`, so its nonce stays used.
+/// - It is an unresolved protected classic authorization.
+/// - An operation links it and it has no release row.
+/// - It is a value-holding or fee-holding record without a release row, unless it
+///   is still open and no committed exposure names it.
+///
+/// The others leave `wire` through [`operations::remove_authorizations`], which
+/// raises the floors or clears the native coverage marker.
+///
+/// The successor carries no holds, so a kept record that held capacity becomes
+/// expired. One that was never claimed or exposed is also released as unused. A
+/// record that links a live operation stays as it is, since the reset writes no
+/// operation audit row.
 pub(super) fn reset_survivors(wire: &mut WireFile, now_ms: u64) -> Vec<WireAuthorization> {
     let commit = CommitId::random();
     release_invalidated(wire, commit);
@@ -1141,15 +1092,14 @@ pub(super) fn reset_survivors(wire: &mut WireFile, now_ms: u64) -> Vec<WireAutho
         .collect()
 }
 
-/// Releases the total-budget debits of authorization `auth_id`, whose
-/// transaction a checked recovery decision proves failed or never included.
+/// Releases the total-budget debits of authorization `auth_id`, after a checked
+/// recovery decision proved its transaction failed or never included.
 ///
-/// Every counted total row the authorization wrote becomes `proved_unspent`
-/// and keeps its amount for audit. An authorization that still holds is
-/// settled as expired at `now_ms`: its total holds become `proved_unspent`
-/// rows, and its other holds become confirmed spend dated at the claim, as an
-/// expiry retains them. Rows and holds of every other authorization stay. A
-/// repeated call changes nothing.
+/// Its counted total rows become `proved_unspent` and keep their amount for
+/// audit. An authorization that still holds is settled as expired: its total
+/// holds become `proved_unspent` rows, and its other holds become confirmed
+/// spend dated at the claim. Other authorizations stay charged. A repeated call
+/// changes nothing.
 pub(super) fn release_total_debits(wire: &mut WireFile, auth_id: AuthorizationId, now_ms: u64) {
     let holding = wire
         .authorizations
@@ -1218,12 +1168,13 @@ pub(super) fn release_total_debits(wire: &mut WireFile, auth_id: AuthorizationId
     }
 }
 
-/// Converts each total-budget hold of `original` into the reset successor's
-/// `entries` once. A hold of a claimed authorization, or of one a committed
-/// exposure names, becomes counted spend dated at the claim, or at the mint
-/// when no claim is recorded. An unclaimed, unexposed hold is released. The
-/// conversion reads the holds of `original`, so an authorization the reset
-/// drops still keeps its counted spend.
+/// Converts each total-budget hold of `original` into a row of the reset
+/// successor's `entries`, so a reset cannot refund a total budget.
+///
+/// A hold of a claimed or exposed authorization becomes counted spend, dated at
+/// the claim, or at the mint without one. Any other hold is released. The holds
+/// come from `original`, so an authorization the reset drops still keeps its
+/// spend.
 pub(super) fn retain_total_holds_on_reset(original: &WireFile, entries: &mut Vec<WireBucket>) {
     let exposed = operations::exposed_authorizations(original);
     for hold in original.holds.iter().filter(|hold| is_total_hold(hold)) {
@@ -1252,8 +1203,8 @@ pub(super) fn retain_total_holds_on_reset(original: &WireFile, entries: &mut Vec
     }
 }
 
-/// Every retained authorization a consumption without a transaction used.
-/// Its counted total rows are retained authorized spend.
+/// Every retained authorization a consumption without a transaction used. No
+/// chain outcome can return its total rows, so they are final.
 pub(super) fn retained_spend(wire: &WireFile) -> Vec<AuthorizationId> {
     wire.authorizations
         .iter()
@@ -1273,7 +1224,6 @@ pub(super) fn effective(auth: &WireAuthorization, now_ms: u64) -> bool {
     auth.state.holds() && auth.minted_ms <= now_ms && now_ms < auth.expires_ms
 }
 
-/// The number of effective open authorizations in `wire` at `now_ms`.
 pub(super) fn effective_open_count(wire: &WireFile, now_ms: u64) -> usize {
     wire.authorizations
         .iter()
@@ -1281,14 +1231,11 @@ pub(super) fn effective_open_count(wire: &WireFile, now_ms: u64) -> usize {
         .count()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Transition inputs and results
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// What a mint records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MintRequest {
-    /// Whether admission requires checked unresolved-pair exclusion.
+    /// Whether admission refuses while another unresolved submission may use the
+    /// same source and sequence.
     pub pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy,
     /// The chain the authorization is for: the profile's actual Stellar chain.
     pub chain: Caip2,
@@ -1311,7 +1258,8 @@ pub struct MintRequest {
     pub restriction_end_ms: Option<u64>,
     /// The authorization's lifetime, in milliseconds.
     pub authorization_ttl_ms: u64,
-    /// Per-proof fact digests. The reservation must be absent; mint computes it.
+    /// Per-proof fact digests. The reservation digest must be absent, because
+    /// the mint allocates that reservation and adds it.
     pub bindings: BindingFacts,
     /// The window entries the authorization holds: the value entries of a
     /// transaction, an inner fee bump, or a Soroban intent, and the fee
@@ -1330,19 +1278,20 @@ pub struct MintRequest {
     /// The authorization of that operation's latest attempt, if any.
     pub predecessor: Option<AuthorizationId>,
     /// The operation whose approval a mint without an operation link consumes.
-    /// This identity is not stored as the authorization's operation link.
+    /// It is not stored as the authorization's link. Setting both refuses.
     pub approval_operation: Option<OperationId>,
     /// The native amounts the authorization reserves, stored with the
     /// record whether or not it holds window entries.
     pub native_reservation: Option<NativeReservation>,
-    /// Checked observed facts for a signed balance floor, rechecked against
-    /// the locked image. The resolver sets it whenever a participating first
-    /// rule carries a floor, composing routed and restricted outer minima.
+    /// Observed facts for a signed balance floor, rechecked against the locked
+    /// image. The resolver sets it whenever a first matching rule carries a
+    /// floor.
     pub floor: Option<super::accounting::CheckedFloor>,
 }
 
 impl MintRequest {
-    /// Refuses a half-set restriction, including when no balance floor applies.
+    /// Refuses a restriction digest without its end, and an end without its
+    /// digest.
     pub(crate) fn check_restriction_coherence(&self) -> Result<(), WindowStoreError> {
         if self.bindings.restriction.is_some() != self.restriction_end_ms.is_some() {
             return Err(WindowStoreError::PolicyDenied {
@@ -1352,7 +1301,7 @@ impl MintRequest {
         Ok(())
     }
 
-    /// Resolves the approval identity before any mint reads retained state.
+    /// The one operation whose approval this mint consumes. Naming two refuses.
     pub(super) fn approval_identity(&self) -> Result<Option<OperationId>, WindowStoreError> {
         if self.operation.is_some() && self.approval_operation.is_some() {
             return Err(WindowStoreError::UnexpectedState {
@@ -1366,23 +1315,22 @@ impl MintRequest {
     }
 }
 
-/// How a mint inside an operation step relaxes the stand-alone rules.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct MintOptions {
     /// A successor attempt's mint does not count against
     /// [`MAX_OPEN_AUTHORIZATIONS`].
     pub(super) exempt_cap: bool,
-    /// The operation whose earlier authorizations may carry the same
-    /// approval nonce: an unused one, or one whose attempt ended in a
-    /// checked non-inclusion.
+    /// The operation whose earlier authorizations may carry the same approval
+    /// nonce: one that ended unused, or one whose attempt ended in a checked
+    /// non-inclusion.
     pub(super) lineage: Option<OperationId>,
 }
 
-/// The policy authority a record is minted under: the decision that allowed
-/// the action without an approval, and the end of the authority it grants.
+/// The policy authority a record is minted under: the decision that allowed the
+/// action without an approval, and the end of the authority it grants.
 ///
-/// Its digest, the policy authority digest that [`crate::checked::digest`] lays out, binds the
-/// record's authority into the header's bindings and its expectations.
+/// [`crate::checked::digest`] lays out its digest, which binds it into the
+/// authorization header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyAuthorityBinding {
     /// The BLAKE3 digest of the verified policy's canonical bytes.
@@ -1423,8 +1371,6 @@ pub enum MintAuthority {
 }
 
 impl MintAuthority {
-    /// The end of the authority in Unix milliseconds: the approval's expiry
-    /// or the policy authority's governing end.
     #[must_use]
     fn expires_at_ms(&self) -> u64 {
         match self {
@@ -1434,17 +1380,17 @@ impl MintAuthority {
     }
 }
 
-/// Whether the retained record of the approval `auth` was minted under is
-/// revoked on `wire`. A policy authorization names no approval.
+/// Whether the approval `auth` was minted under has been revoked. A policy
+/// authorization names no approval.
 fn approval_revoked(wire: &WireFile, auth: &WireAuthorization) -> bool {
     auth.approval_nonce
         .as_deref()
         .is_some_and(|nonce| super::approvals::is_revoked(wire, nonce))
 }
 
-/// Compares the authority a transition presents with the one the record was
-/// minted under: an approval by nonce and then expiry, a policy authority by
-/// its digest. Two authorities of different variants never match.
+/// Compares the authority a transition presents with the recorded one: an
+/// approval by nonce and expiry, a policy authority by its digest. An approval
+/// never matches a policy authority.
 fn compare_authority(
     recorded: &MintAuthority,
     expected: &MintAuthority,
@@ -1590,7 +1536,7 @@ impl WindowReservation {
     }
 }
 
-/// What a mint recorded.
+/// What a mint recorded, for the caller that builds the authorization.
 #[derive(Debug)]
 pub struct MintedRecord {
     /// The aggregate over the supplied proofs and the minted reservation.
@@ -1599,16 +1545,16 @@ pub struct MintedRecord {
     pub id: AuthorizationId,
     /// When the store issued it, in Unix milliseconds on its clock.
     pub(crate) issued_at_ms: u64,
-    /// When it expires: the earliest of the issue time plus the lifetime, the
-    /// end of its authority, any retained approval cap, the envelope's on-chain
-    /// deadline, and the original restriction end.
+    /// When it expires: the earliest of its lifetime, its authority's end, the
+    /// retained approval cap, the envelope's on-chain deadline and the original
+    /// restriction end.
     pub expires_at_ms: u64,
     /// The window reservation of its holds; absent when it holds nothing.
     pub(crate) reservation: Option<WindowReservation>,
 }
 
-/// The sealed header facts a signing claim must match.
-/// Only the authorization header assembles this expectation.
+/// The header facts a signing claim must match. Only the authorization header
+/// assembles it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClaimExpect {
     pub(crate) domain: AuthorizationDomain,
@@ -1622,11 +1568,8 @@ pub(crate) struct ClaimExpect {
     pub(crate) predecessor: Option<AuthorizationId>,
 }
 
-/// The expectation a consumption is compared against: an authorization's
-/// bound facts with the consumer's recomputed digests and fresh audit facts.
-///
-/// Built by an authorization's `consume_expect`; its fields are private.
-/// Constructing or cloning this expectation does not grant signing authority.
+/// The bound facts of an authorization with the consumer's recomputed digests
+/// and fresh audit facts, compared at consumption. It grants no authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsumeExpect {
     profile: String,
@@ -1646,9 +1589,8 @@ pub struct ConsumeExpect {
 }
 
 impl ConsumeExpect {
-    /// Assembles an expectation from an authorization's bound facts and the
-    /// consumer's recomputed ones. The domain is the binding's. Construction
-    /// is inert and grants no authorization, including when the expectation is cloned.
+    /// Assembles the expectation. The domain is taken from `binding`, so the two
+    /// cannot disagree.
     #[allow(
         clippy::too_many_arguments,
         reason = "every compared fact is a separate input"
@@ -1714,10 +1656,6 @@ pub struct OpenAuthorization {
     /// When it expires, in Unix milliseconds.
     pub expires_at_ms: u64,
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Transitions
-// ─────────────────────────────────────────────────────────────────────────────
 
 pub(super) fn pin_refusal(error: PinError) -> WindowStoreError {
     match error {
@@ -1793,8 +1731,8 @@ fn compare_expectation(
     )
 }
 
-/// Checks that `binding` consumes `auth`, and for an x402 submission that its
-/// parent is a used Soroban intent of the same profile and chain.
+/// Checks that `binding` consumes `auth`. For an x402 submission, the parent it
+/// names must be a used Soroban intent of the same profile and chain.
 fn check_consumption(
     wire: &WireFile,
     auth: &WireAuthorization,
@@ -2026,9 +1964,8 @@ fn apply_consumption(
                 authorization_id: Some(id),
                 ..WireRecord::confirmed_defaults()
             },
-            // Retained authorized spend: confirmed at the moment the store
-            // released it, as an authorized external settlement is. No
-            // supported release returns it, so its total charge is final.
+            // The payload leaves the wallet now, so its spend is confirmed at
+            // this moment. No supported release returns it.
             _ => WireRecord {
                 ts_ms: now,
                 amount: hold.amount,
@@ -2055,7 +1992,9 @@ fn apply_consumption(
     Ok(())
 }
 
-/// Binds every surviving hold and swept row to the signed identity proved by recovery.
+/// Binds an authorization's holds and swept rows to the signed identity a
+/// recovery proof names. A claim that crashed before its consumption has no
+/// submission record of its own, so the decision's accounting would find no row.
 pub(super) fn bind_recovered_claim(
     wire: &mut WireFile,
     id: AuthorizationId,
@@ -2121,7 +2060,9 @@ pub(super) fn bind_recovered_claim(
     Ok(())
 }
 
-/// Durable provenance written only by a checked recovery commit.
+/// The checked release of one source and sequence pair for one envelope
+/// identity. A checked recovery commit writes it, or the backfill from such a
+/// commit's retained proof.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PairRelease {
@@ -2191,7 +2132,7 @@ pub(super) fn validate_pair_releases(wire: &WireFile) -> Result<(), WindowStoreE
     Ok(())
 }
 
-/// A read of an already authenticated image while its window lock is held.
+/// Pair-release answers from an authenticated image, read under its window lock.
 pub(super) struct PairReleases<'a> {
     pub(super) wire: &'a WireFile,
     pub(super) chain: super::store::ChainScope,
@@ -2244,8 +2185,9 @@ impl stellar_agent_core::profile::receipt::SequenceReleases for PairReleases<'_>
     }
 }
 
-/// Claimed or exposed protected or ambiguous classic authority keeps recovery
-/// material until a checked outcome pair release is recorded.
+/// Whether `auth` is a claimed or exposed classic authorization of protected or
+/// unknown origin without a checked outcome release of its pair. Its record is
+/// what recovery works from, so it must stay.
 pub(super) fn unresolved_classic(auth: &WireAuthorization, wire: &WireFile) -> bool {
     if !auth.pair_owned
         && auth
@@ -2281,6 +2223,10 @@ pub(super) fn unresolved_classic(auth: &WireAuthorization, wire: &WireFile) -> b
         })
 }
 
+/// Refuses a transaction whose source and sequence an unresolved submission still
+/// owns, in the window, the receipts or the detached recovery subjects. Two signed
+/// transactions at one sequence could otherwise both count on being applied. An
+/// ordinary pair policy skips the check.
 fn check_pair_admission(
     wire: &WireFile,
     profile: &Profile,
@@ -2397,28 +2343,31 @@ fn check_pair_admission(
 }
 
 /// Records a checked mint in `wire`: the authorization, its holds and its
-/// reservation, expiring at `expires`, on the store clock `now`.
+/// reservation.
 ///
-/// No open authorization may name the same domain and content; a
-/// continuation must continue a used parent of the same profile, chain,
-/// consumer, policy and authority that has no child yet; every other request
-/// under an approval carries a nonce that appears on no record within
-/// retention, except on earlier unused records of `options.lineage`'s
-/// operation; at most [`MAX_OPEN_AUTHORIZATIONS`] may be open unless
-/// `options.exempt_cap`; a link must name a retained, open operation; and
-/// the holds must be admitted against the window.
+/// It refuses, in this order:
+///
+/// 1. an open authorization of the same domain and content;
+/// 2. an unresolved owner of the same source and sequence;
+/// 3. a continuation whose used parent does not match or already has a child;
+/// 4. a reused approval nonce;
+/// 5. a link to an operation that is not retained and open;
+/// 6. an authorization past the cap on open ones;
+/// 7. holds the window cannot admit;
+/// 8. a balance floor that the locked image breaks.
+///
+/// An approval authority admits holds beyond the unlisted allowance. Any other limit
+/// applies to both authorities.
 ///
 /// # Errors
 ///
-/// [`WindowStoreError::AuthorizationRefused`] naming the broken
-/// precondition, [`WindowStoreError::DuplicateSequence`] when checked pair
-/// admission finds an unresolved owner on the same source and sequence after
-/// the `DuplicateOpen` check, [`WindowStoreError::PolicyDenied`] when the
-/// window cannot admit the holds, [`WindowStoreError::UnlistedApprovalRequired`]
-/// when a policy authority finds the unlisted allowance spent, and
-/// [`WindowStoreError::UnexpectedState`] for a link to an operation the
-/// window does not hold open. An approval authority admits holds beyond the
-/// unlisted allowance; every other limit applies to both authorities.
+/// - [`WindowStoreError::AuthorizationRefused`] naming the broken precondition.
+/// - [`WindowStoreError::DuplicateSequence`] for an unresolved pair owner.
+/// - [`WindowStoreError::PolicyDenied`] when the window cannot admit the holds.
+/// - [`WindowStoreError::UnlistedApprovalRequired`] when a policy authority finds
+///   the unlisted allowance spent.
+/// - [`WindowStoreError::UnexpectedState`] for a link to an operation the window
+///   does not hold open.
 pub(super) fn mint_into(
     wire: &mut WireFile,
     profile: &Profile,
@@ -2430,9 +2379,9 @@ pub(super) fn mint_into(
 ) -> Result<MintedRecord, WindowStoreError> {
     let approval_identity = request.approval_identity()?;
     use CheckedPrecondition as P;
-    // Both public mint entries ran `check_total_shape` before their lock.
-    // The mint's prechecks compared `policy_digest` with the pin under the
-    // lock, so a total hold binds to the pin through it.
+    // `check_total_shape` ran before the lock. The prechecks compared
+    // `policy_digest` with the pin under it, so a total hold is bound to the
+    // pinned policy.
     if request
         .holds
         .iter()
@@ -2482,9 +2431,7 @@ pub(super) fn mint_into(
         None => {
             if let MintAuthority::Approval { nonce, .. } = &request.authority {
                 let exposed = operations::exposed_authorizations(wire);
-                // This check alone refuses a second mint under one approval
-                // nonce; `tests::an_approval_nonce_is_single_use_within_retention`
-                // pins it.
+                // No other check refuses a second mint under one approval nonce.
                 check(
                     !wire.authorizations.iter().any(|auth| {
                         auth.approval_nonce.as_ref() == Some(nonce)
@@ -2516,8 +2463,6 @@ pub(super) fn mint_into(
                 < MAX_OPEN_AUTHORIZATIONS,
         P::TooManyOpen,
     )?;
-    // The authority was verified above: a fresh approval's nonce was checked
-    // and consumed, and a child's authority equals its used parent's.
     let mode = match request.authority {
         MintAuthority::Approval { .. } => Admission::Approved,
         MintAuthority::Policy(_) => Admission::Policy,
@@ -2615,9 +2560,8 @@ pub(super) fn mint_into(
     })
 }
 
-/// The time the lifetime of `auth` is checked at on the authenticated
-/// `wire`: [`super::approvals::decision_time`] under an approval authority,
-/// and `now` under a policy authority.
+/// The time the lifetime of `auth` is checked at: the approval's
+/// [`super::approvals::decision_time`], or `now` under a policy authority.
 fn expiry_time(
     wire: &WireFile,
     profile: &Profile,
@@ -2630,9 +2574,8 @@ fn expiry_time(
     }
 }
 
-/// Whether `auth` is an earlier authorization of `lineage`'s operation that
-/// ended unused: never claimed, with disposition `unused`, and named by no
-/// committed exposure, so no transaction was signed under it and its
+/// Whether `auth` is an earlier authorization of `lineage`'s operation that was
+/// never claimed or exposed and ended unused. Nothing was signed under it, so its
 /// approval nonce may carry a remint of the same operation.
 fn earlier_unused_carrier(
     auth: &WireAuthorization,
@@ -2657,9 +2600,12 @@ thread_local! {
 }
 
 impl PersistedWindowStore {
-    /// Takes the window lock for one ledger transition, retrying contention
-    /// with bounded waits. A caller reads the clock after this returns, so its
-    /// deadlines include the wait.
+    /// Takes the window lock for one ledger transition, retrying contention with
+    /// bounded waits. A lock that stays held refuses with
+    /// [`WindowStoreError::WriterLocked`].
+    ///
+    /// The caller reads the clock after this returns. An authorization whose lifetime
+    /// ended during the wait then refuses.
     fn ledger_lock(&self, profile: &Profile) -> Result<WindowStoreLock, WindowStoreError> {
         super::store::ChainScope::for_profile(profile)?;
         self.ensure_parent_dir()?;
@@ -2669,57 +2615,38 @@ impl PersistedWindowStore {
         )?)
     }
 
-    /// Mints an authorization on the profile's chain: records it, its holds, and its
-    /// reservation, under the store's lock.
+    /// Mints an authorization on the profile's chain and records it with its holds
+    /// and its reservation, under the store's lock.
     ///
-    /// The chain must match the profile, and bindings must carry no reservation
-    /// digest. A Soroban intent requires an x402 consumer. Domains without
-    /// holds refuse entries. Holds cannot exceed the store clock plus
-    /// `CLOCK_SKEW_TOLERANCE_MS`.
+    /// The checks run in this order, and a refusal writes no store file:
     ///
-    /// [`MintRequest::parent`] defines continuations: an x402 submission names
-    /// its used Soroban parent; an authenticated x402 intent names its used
-    /// Message parent. Other requests have no parent.
+    /// 1. Before the lock: the operation identity and the shape of the total-budget
+    ///    entries.
+    /// 2. Under the lock, before a window key is created: the retained approval,
+    ///    then the bindings, consumer, holds, authority, lifetime and policy pin. An
+    ///    approval without a durable record refuses `ApprovalNotFound`.
+    /// 3. On the swept image: duplicates, the parent, the approval nonce, the
+    ///    open-authorization cap and the window's limits, which count recorded spend
+    ///    and the holds of other authorizations.
     ///
-    /// Policy authority and the present policy pin must match the request's
-    /// policy. Lifetime is capped by `authorization_ttl_ms`, authority end,
-    /// retained approval bound, envelope deadline and original restriction end.
-    /// A zero, overflowing or elapsed lifetime refuses. These prechecks precede
-    /// the window key, so their refusals mint no key.
+    /// A request whose link or approval operation names an operation with a
+    /// canonical intent refuses `IntentMismatch`: only that operation's attempt
+    /// begin mints its authorization.
     ///
-    /// After expiry sweeping, another open authorization with the same domain
-    /// and content refuses regardless of authority. A continuation requires a
-    /// childless used parent matching profile, chain, consumer, policy and authority.
-    /// Other approval requests require a nonce absent from retained records.
-    /// Admission enforces `MAX_OPEN_AUTHORIZATIONS` and counts window spend,
-    /// pending records and other holds against the requested holds.
-    ///
-    /// A request whose link or approval operation names an operation that
-    /// holds a canonical intent refuses `IntentMismatch` and writes nothing:
-    /// only the operation's attempt begin mints that authorization.
-    ///
-    /// Conflicting operation identities refuse before every store read.
-    /// Retained approvals are checked after the chain and before the other
-    /// prechecks, using a non-minting read under the lock. An approval without
-    /// a durable record, including one in a store without a file, refuses
-    /// `ApprovalNotFound`. A record's consent bound
-    /// also caps the authorization, including a continuation under a used parent.
-    /// An envelope approval additionally caps it at the signed pending expiry.
-    ///
-    /// A record holding entries adds its allocated reservation's fact digest
-    /// to the bindings. The aggregate digest is stored on the record and
-    /// returned in `MintedRecord::bindings_digest`.
+    /// A domain without holds refuses entries. The holds' time may lead the store
+    /// clock by at most `CLOCK_SKEW_TOLERANCE_MS`.
     ///
     /// # Errors
     ///
-    /// - [`WindowStoreError::AuthorizationRefused`] naming the broken
-    ///   precondition; the store file is not written.
-    /// - [`WindowStoreError::PolicyDenied`] when the window cannot admit the
-    ///   holds or the restriction binding and end disagree in presence.
-    /// - [`WindowStoreError::ChainMismatch`] or [`WindowStoreError::ChainUnverifiable`]
-    ///   when the profile's chain and canonical passphrase disagree or cannot
-    ///   be verified. Profile validation precedes filesystem and key effects.
-    /// - Every integrity, keyring, lock, and I/O error of the store.
+    /// - [`WindowStoreError::AuthorizationRefused`] naming the broken precondition.
+    /// - [`WindowStoreError::PolicyDenied`] when the window cannot admit the holds,
+    ///   or the restriction binding and its end do not come together.
+    /// - [`WindowStoreError::DuplicateSequence`] when an unresolved submission owns
+    ///   the source and sequence.
+    /// - [`WindowStoreError::ChainMismatch`] or
+    ///   [`WindowStoreError::ChainUnverifiable`] when the profile's canonical
+    ///   passphrase disagrees with its chain, before any filesystem or key effect.
+    /// - Every integrity, keyring, lock and I/O error of the store.
     pub fn mint_authorization(
         &self,
         profile: &Profile,
@@ -2747,9 +2674,8 @@ impl PersistedWindowStore {
             hook();
         }
         let mut wire = self.retired_successor(&lock, profile, &original)?;
-        // A canonical operation's authorization is minted only inside its
-        // attempt's begin, which commits the mint with the attempt; the
-        // operation may be named by the link or by the approval identity.
+        // The attempt begin commits this mint together with the attempt, so a
+        // mint outside it could leave an authority no attempt accounts for.
         check(
             !operations::links_canonical(&wire, approval_identity),
             CheckedPrecondition::IntentMismatch,
@@ -2770,13 +2696,13 @@ impl PersistedWindowStore {
         Ok(minted)
     }
 
-    /// Checks the chain and retained approval under the caller's window lock.
-    /// Inspection authenticates existing state without creating a window key.
-    /// The approval check refreshes its time under that lock, as
-    /// [`super::approvals::decision_time`] states, so both mint entries
-    /// decide on a floor read after any earlier validation. A continuation
-    /// mint under a parent refuses when its record is revoked or the record
-    /// cap is at or below it.
+    /// Checks a mint's retained approval under the caller's window lock, and
+    /// returns the execution cap its consent sets. The read creates no window key.
+    ///
+    /// The approval time is read again under the lock
+    /// ([`super::approvals::decision_time`]), so an evidence floor raised after an
+    /// earlier check counts. A continuation under a parent refuses when its record
+    /// is revoked or its cap has passed.
     pub(super) fn mint_record_checks(
         &self,
         profile: &Profile,
@@ -2791,8 +2717,8 @@ impl PersistedWindowStore {
         let MintAuthority::Approval { nonce, .. } = &request.authority else {
             return Ok(None);
         };
-        // A store without a file holds no record, so the approval refuses
-        // before the window key exists.
+        // A store without a file holds no record. Refusing here keeps the
+        // window key from being created.
         let Some(wire) = self.read_for_inspection(profile)? else {
             return Err(refused(CheckedPrecondition::ApprovalNotFound));
         };
@@ -2810,20 +2736,20 @@ impl PersistedWindowStore {
         }
     }
 
-    /// The mint checks that precede the window key, on the store clock
-    /// `now`, under `lock`: the bindings, the consumer, the holds,
-    /// the parent, the policy authority, the lifetime and the policy pin.
-    /// Restriction binding and end must both be present or both absent,
-    /// including when no balance floor applies.
-    /// Returns the authorization's expiry: the earliest of `now` plus the
-    /// lifetime, the end of the authority, the retained approval cap, the
-    /// envelope's on-chain deadline, and the original restriction end.
+    /// The mint checks that precede the window key, at `now` under `lock`: the
+    /// bindings, the consumer, the holds, the parent, the policy authority, the
+    /// lifetime and the policy pin.
+    ///
+    /// Returns the authorization's expiry: the earliest of `now` plus the lifetime,
+    /// the end of the authority, the retained approval cap `cap`, the envelope's
+    /// on-chain deadline and the original restriction end.
     ///
     /// # Errors
     ///
-    /// [`WindowStoreError::AuthorizationRefused`] naming the broken
-    /// precondition, and the pin's keyring and integrity errors.
-    /// [`WindowStoreError::PolicyDenied`] with `account.unread` for a half-set restriction.
+    /// - [`WindowStoreError::AuthorizationRefused`] naming the broken precondition.
+    /// - [`WindowStoreError::PolicyDenied`] with `account.unread` for a half-set
+    ///   restriction.
+    /// - The pin's keyring and integrity errors.
     pub(super) fn mint_prechecks(
         &self,
         lock: &WindowStoreLock,
@@ -2934,19 +2860,18 @@ impl PersistedWindowStore {
         self.claim_authorization(profile, minted.id, &expect)
     }
 
-    /// Durably claims an open authorization before its signature is requested.
-    /// The claim retains its holds and commits under the window-state lock.
-    /// The lock is released before this method returns. Operation identity must
-    /// match even when no canonical intent digest is present.
-    /// Testnet and Mainnet use the same storage transition in both builds.
+    /// Durably claims an open authorization. The caller requests its signature only
+    /// after this succeeded, so a crash cannot leave a signature whose holds the
+    /// next sweep would release.
+    ///
+    /// The holds stay. The operation identity must match even without a canonical
+    /// intent digest.
     ///
     /// # Errors
     ///
-    /// Refuses a missing, non-open, or stale record, mismatched header facts,
-    /// a changed policy pin, or a revoked approval. Store integrity, keyring,
-    /// lock, and I/O errors also refuse the claim. An invalid profile
-    /// passphrase keeps the store's
-    /// `ChainMismatch` or `ChainUnverifiable` error.
+    /// Refuses a missing, settled, claimed or expired record, other header facts, a
+    /// changed policy pin and a revoked approval. The store's integrity, keyring,
+    /// lock and I/O errors also refuse the claim.
     pub(crate) fn claim_authorization(
         &self,
         profile: &Profile,
@@ -2959,9 +2884,8 @@ impl PersistedWindowStore {
         let (key, _mint) = self.load_or_mint_key(profile)?;
         let gen_entry = generation_entry_ref(profile);
         let original = self.read_verified(profile, &key, &gen_entry)?;
-        // State and lifetime are checked on the record as read, before the
-        // sweep marks an expired record `Expired`, so an expired record
-        // reports `Expired`.
+        // Checked on the record as read. The sweep would mark an expired record
+        // `Expired`, and the refusal would then name its state, not its expiry.
         let as_read = original
             .authorizations
             .iter()
@@ -3042,28 +2966,24 @@ impl PersistedWindowStore {
         })
     }
 
-    /// Consumes one authorization for the recorder about to send a
-    /// transaction's bytes, as [`Self::consume_authorization`] does, and when
-    /// `exposure` is given commits the exposure of the operation attempt it
-    /// serves in the same generation commit.
+    /// Consumes one authorization for the recorder about to send a transaction's
+    /// bytes. With `exposure`, it also commits the exposure of the operation attempt
+    /// in the same generation.
     ///
-    /// When `exposure` is given, the exposure follows the consumption under
-    /// the same lock, with the checks of
+    /// The exposure runs the checks of
     /// [`super::operations::OperationRecorder::expose`], and its audit row is
-    /// appended through `exposure.audit` before the window write. A refused
-    /// exposure or append commits neither.
+    /// appended before the window write. A refused exposure or append commits
+    /// neither.
     ///
-    /// A transaction binding also returns the capability of the reservation
-    /// its holds became, named by the binding's envelope hash. Only the
-    /// recorder that holds it before the bytes leave can release that
-    /// reservation's total-budget debits.
+    /// A transaction binding also returns the capability of the reservation its
+    /// holds became. Only the recorder that holds it before the bytes leave can
+    /// release that reservation's total-budget debits.
     ///
     /// # Errors
     ///
-    /// The errors of [`Self::consume_authorizations`];
-    /// `internal.unexpected_state` for an exposure the attempt does not
-    /// admit; [`WindowStoreError::AuditAppendFailed`] when the row cannot be
-    /// appended.
+    /// The errors of [`Self::consume_authorizations`]; `internal.unexpected_state`
+    /// for an exposure the attempt does not admit;
+    /// [`WindowStoreError::AuditAppendFailed`] when the row cannot be appended.
     pub(crate) fn consume_authorization_unsent(
         &self,
         profile: &Profile,
@@ -3088,40 +3008,33 @@ impl PersistedWindowStore {
         Ok((receipt, unsent))
     }
 
-    /// Consumes every listed authorization in one transaction, all or
+    /// Consumes every listed authorization in one generation commit, all or
     /// nothing.
     ///
-    /// Under one lock, the store sweeps expired authorizations on its clock.
-    /// The duplicate check runs first. A transaction envelope held by a reservation
-    /// or named by an earlier consumption refuses with a distinct cause, so the
-    /// caller can preserve a reserved submission's row or close a settled resend.
+    /// The duplicate check runs first. An envelope a reservation holds and one an
+    /// earlier consumption names refuse with distinct causes, so the caller can
+    /// preserve a reserved submission's row or close a settled resend.
     ///
-    /// Each record must exist, be open or claimed, and be inside its lifetime. The supplied
-    /// profile's name and chain must be the record's. Every expectation must equal
-    /// the record. The policy pin, read under the same lock, must still equal the
-    /// record's policy. The binding must match the domain's consumption and facts.
-    /// A record of every domain then refuses while the record of its approval
-    /// is revoked.
-    /// Both supported chains use this storage transition in either build;
-    /// invalid profile passphrases refuse before filesystem and key effects.
+    /// Each record must then be open or claimed and inside its lifetime, belong to
+    /// the supplied profile and chain, and equal its expectation. The policy pin,
+    /// read under the same lock, must still equal the record's policy. The binding
+    /// must match the domain's facts, and the record's approval must not be revoked.
     ///
-    /// Then each consumption is applied: transaction holds become pending records,
-    /// Soroban holds become retained authorized spend, and every record is marked
-    /// used with its binding. One generation commit covers the batch. A second
-    /// consumption of a record, in the same batch or later, refuses.
+    /// Transaction holds become pending records, and Soroban holds become retained
+    /// authorized spend. A second consumption of a record refuses, in the same batch
+    /// or later.
     ///
     /// # Errors
     ///
-    /// - [`WindowStoreError::AuthorizationRefused`] naming the broken
-    ///   precondition; the store file is not written.
+    /// - [`WindowStoreError::AuthorizationRefused`] naming the broken precondition;
+    ///   the store file is not written.
     /// - [`WindowStoreError::DuplicateReservation`] for an envelope the window
     ///   already holds.
     /// - [`WindowStoreError::DuplicateConsumption`] for an envelope an earlier
     ///   authorization consumed.
-    /// - [`WindowStoreError::AccountingOverflow`] for an unrepresentable horizon;
-    ///   no consumption, successor, or exposure audit row is published.
-    ///   Transaction time conversion is checked even without holds.
-    /// - Every integrity, keyring, lock, and I/O error of the store.
+    /// - [`WindowStoreError::AccountingOverflow`] for an unrepresentable horizon,
+    ///   checked even without holds. Nothing is written, no audit row included.
+    /// - Every integrity, keyring, lock and I/O error of the store.
     fn consume_authorizations(
         &self,
         profile: &Profile,
@@ -3130,9 +3043,8 @@ impl PersistedWindowStore {
         self.consume_batch(profile, batch, None)
     }
 
-    /// Consumes every authorization in `batch` and, when `exposure` is given,
-    /// commits the operation attempt's exposure under the same lock and
-    /// generation commit.
+    /// [`Self::consume_authorizations`]. A given `exposure` is stored in the same
+    /// commit.
     fn consume_batch(
         &self,
         profile: &Profile,
@@ -3150,8 +3062,8 @@ impl PersistedWindowStore {
         let scope = PinScope::for_profile(self.path(), profile);
         let mut receipts = Vec::with_capacity(batch.len());
         for (id, expect, binding) in batch {
-            // Establish ownership before any authorization refusal can close
-            // a submission's pending audit row, even for a grant without holds.
+            // Settle who owns the envelope first. A later refusal could make the caller
+            // close a submission's pending audit row, even for a grant without holds.
             if let ConsumptionBinding::Transaction(submission) = binding {
                 let envelope = stellar_agent_core::hex::encode(&submission.envelope_hash);
                 if file_holds_id(&original, &envelope) {
@@ -3172,8 +3084,7 @@ impl PersistedWindowStore {
                 .iter()
                 .find(|auth| auth.id == *id)
                 .ok_or_else(|| refused(P::UnknownAuthorization))?;
-            // This check alone refuses a second consume of one
-            // authorization; `tests::a_second_consume_refuses` pins it.
+            // No other check refuses a second consumption of one authorization.
             check(auth.state.holds(), P::NotOpen)?;
             // The sweep above leaves an authorization that links a live
             // operation to that operation's own step. Its lifetime is
@@ -3188,8 +3099,8 @@ impl PersistedWindowStore {
             pin::compare(&lock, &scope, auth.policy_sequence, &auth.policy_digest)
                 .map_err(pin_refusal)?;
             check_consumption(&wire, auth, binding)?;
-            // Every domain refuses a revoked approval before its use.
-            // Any used parent keeps its spend and consent.
+            // A used parent keeps its spend and consent; only the use
+            // of an authorization still ahead refuses.
             check(!approval_revoked(&wire, auth), P::ApprovalRevoked)?;
             let domain = auth.domain;
             apply_consumption(&mut wire, *id, binding, now)?;
@@ -3221,16 +3132,15 @@ impl PersistedWindowStore {
         Ok(receipts)
     }
 
-    /// Abandons an open authorization before its signing claim: marks it invalidated with a
-    /// bounded `reason`, sets its settlement time, and drops its holds.
+    /// Abandons an open authorization that was never claimed, and drops its holds.
+    /// `reason` is truncated to its bound.
     ///
-    /// It also becomes unused with an `Always` release row, so its native
-    /// amounts stop counting. An authorization that a committed exposure names
-    /// keeps counting. One that links a live operation keeps counting until
-    /// that operation's own step releases it.
+    /// Its native amounts stop counting too, with two exceptions. They keep counting
+    /// for an authorization that a committed exposure names. For one that links a live
+    /// operation they count at least until that operation ends.
     ///
-    /// Returns `Ok(false)` for a claimed, settled or expired record; this may still commit
-    /// the expiry sweep. A used record is never reopened.
+    /// Returns `Ok(false)` for a claimed, settled or expired record; that call can
+    /// still commit the expiry sweep.
     ///
     /// # Errors
     ///
@@ -3263,9 +3173,8 @@ impl PersistedWindowStore {
             .find(|auth| auth.id == id)
             .ok_or_else(|| refused(CheckedPrecondition::UnknownAuthorization))?;
         check_profile_handle(auth, profile)?;
-        // An authorization past its expiry is settled by its expiry, never
-        // invalidated. The sweep above expires it, or, while it links a live
-        // operation, leaves it to that operation's step, which expires it.
+        // The sweep expires an authorization past its expiry, or leaves it to the
+        // step of the live operation it links. Either way it is not invalidated.
         let invalidated = auth.state == AuthorizationState::Open && now < auth.expires_ms;
         if invalidated {
             let reason: String = reason.chars().take(INVALIDATION_REASON_MAX).collect();

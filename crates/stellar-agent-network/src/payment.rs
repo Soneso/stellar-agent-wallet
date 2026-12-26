@@ -1,4 +1,8 @@
-//! Classic payment, claim, trustline and account creation inputs, observations and execution.
+//! Runs payments, claims, trustline changes and account creations.
+//!
+//! [`PaymentSession`] and [`Request`] serve the CLI. [`PayPreparation`] and
+//! [`CommitTerms`] serve the MCP server, which prepares and commits in two
+//! calls.
 
 use std::{ops::ControlFlow, pin::Pin};
 use stellar_agent_core::{
@@ -87,51 +91,55 @@ use crate::{
     submission_record::record_unavailable,
 };
 
-/// Borrowed payment terms. Supplied envelopes carry their own value facts.
+/// The terms of a payment as the command received them.
+///
+/// A supplied envelope brings its own source, destination, amount, fee and
+/// memo. Of these terms only `asset` still applies: a contract call must move
+/// it.
 pub struct Payment<'a> {
-    /// Stage selected by the command.
+    /// The requested stage.
     pub mode: Mode<&'a str>,
-    /// Required for protected execution and echoed on standard testnet.
+    /// The caller's operation key. A protected profile requires it.
     pub business_id: Option<&'a str>,
-    /// Source for assembly.
+    /// The paying account. Building a transaction requires it.
     pub source: Option<&'a str>,
-    /// Complete G, M or C destination.
+    /// The G, M or C destination.
     pub destination: &'a str,
-    /// Quantity including its unit.
+    /// The amount with its unit.
     pub amount: &'a str,
-    /// Original asset spelling for policy.
+    /// The asset as the caller wrote it, which the policy also sees.
     pub asset: &'a str,
-    /// Explicit bid or percentile.
+    /// The fee argument, see [`parse_classic_fee_choice`].
     pub fee: Option<&'a str>,
-    /// Text memo.
+    /// A text memo.
     pub memo_text: Option<&'a str>,
-    /// Numeric memo.
+    /// A numeric memo.
     pub memo_id: Option<u64>,
-    /// Hash memo in hex.
+    /// A hash memo in hex.
     pub memo_hash_hex: Option<&'a str>,
-    /// Return hash memo in hex.
+    /// A return hash memo in hex.
     pub memo_return_hex: Option<&'a str>,
 }
 
-/// Operation-specific inputs to the classic payment workflow.
+/// The operation a [`PaymentSession`] runs.
 #[derive(Clone, Copy)]
 pub enum Request<'a> {
     /// Send an asset.
     Pay(&'a Payment<'a>),
-    /// Claim a balance, keeping preview and guard rules with the caller.
+    /// Claim a claimable balance.
     Claim(&'a Claim<'a>),
-    /// Set or remove a trustline, keeping asset and consent rules with the caller.
+    /// Set or remove a trustline.
     Trustline(&'a Trustline<'a>),
-    /// Create an account, keeping argument syntax and key generation with the caller.
+    /// Create an account.
     Create(&'a Creation<'a>),
 }
 
-/// The operations that also sign or submit a supplied envelope.
+/// The operations that can also sign or submit a supplied envelope.
 #[derive(Clone, Copy)]
 pub enum Staged<'a> {
-    /// A supplied payment.
+    /// A payment.
     Pay(&'a Payment<'a>),
-    /// A supplied claim.
+    /// A claim.
     Claim(&'a Claim<'a>),
 }
 
@@ -167,90 +175,101 @@ struct Candidate<'c> {
     guard: Option<ClaimGuard<'c>>,
 }
 
-/// Claim inputs. Supplied transactions bypass ID parsing and preview.
+/// The terms of a claim. A supplied envelope uses neither `parse` nor
+/// `preview`.
 pub struct Claim<'a> {
-    /// Requested stage.
+    /// The requested stage.
     pub mode: Mode<&'a str>,
-    /// Protected replay key.
+    /// The caller's operation key. A protected profile requires it.
     pub business_id: Option<&'a str>,
-    /// Claimant.
+    /// The claiming account.
     pub source: &'a str,
-    /// Optional bid.
+    /// The fee argument, see [`parse_classic_fee_choice`].
     pub fee: Option<&'a str>,
-    /// Validate the arguments before probing.
+    /// Validates the arguments and returns the balance hash. It runs before the
+    /// first request.
     pub parse: Box<dyn Fn() -> Result<[u8; 32], Envelope<()>> + 'a>,
-    /// Preserve the caller's claim-specific build diagnostics.
+    /// Renders an error of the build in the caller's wording.
     pub error: fn(WalletError) -> Envelope<()>,
-    /// Missing balance refusal.
+    /// The refusal for a balance that does not exist.
     pub missing: fn() -> Envelope<()>,
-    /// Derive the policy arguments from the entry retained for comparison.
+    /// Gives the policy arguments of the balance ID.
     pub facts: ClaimFacts,
-    /// Prepare the preview and defer the guards until after policy.
+    /// Checks the entry and returns the guard, which runs only after the
+    /// policy.
     pub preview: Box<Preview<'a>>,
 }
 
-/// The guard may borrow the primary client through policy evaluation.
+/// The preview of a claim, see [`Claim::preview`]. Its guard may borrow the
+/// client.
 pub type Preview<'a> = dyn for<'c> Fn(
         &'c StellarRpcClient,
         &stellar_xdr::ClaimableBalanceEntry,
     ) -> Result<ClaimGuard<'c>, Envelope<()>>
     + 'a;
 
-/// An issued claim retains the raw trustline for comparison, unless the source
-/// issues the asset and needs none. A trustline's guard is its clawback gate and
-/// retains nothing.
+/// The check that follows the policy.
+///
+/// For a claim it returns the claimant's trustline, which the second endpoint
+/// compares, and `None` when the claimant needs none. For a trustline it is the
+/// clawback consent and returns `None`.
 pub type ClaimGuard<'a> =
     Pin<Box<dyn Future<Output = Result<Option<stellar_xdr::TrustLineEntry>, Envelope<()>>> + 'a>>;
 
-/// The validated XDR identity is the only source of policy ID fields.
+/// Gives the policy arguments of a balance ID, taken from the ledger entry and
+/// not from the caller's text.
 pub type ClaimFacts =
     fn(&stellar_xdr::ClaimableBalanceId) -> serde_json::Map<String, serde_json::Value>;
 
-/// Trustline inputs. The run is always full.
+/// The terms of a trustline change, which always signs and submits.
 ///
-/// The workflow calls [`Self::resolve`] and [`Self::consent`], and never
-/// [`Self::recheck`], which the `execute` of [`Request::checked`] owes.
+/// The workflow never calls [`Self::recheck`]. The `execute` argument of
+/// [`Request::checked`] must call it.
 pub struct Trustline<'a> {
-    /// Protected replay key.
+    /// The caller's operation key. A protected profile requires it.
     pub business_id: Option<&'a str>,
-    /// Holder.
+    /// The account that holds the trustline.
     pub source: &'a str,
-    /// Explicit limit; the Stellar maximum when absent.
+    /// The limit in units of 0.0000001. Zero removes the trustline, and `None`
+    /// is the largest limit.
     pub limit_stroops: Option<i64>,
-    /// Optional bid.
+    /// The fee argument, see [`parse_classic_fee_choice`].
     pub fee: Option<&'a str>,
-    /// Validate the holder and the denomination, and on the ordinary path the
-    /// business ID, before the client is built. The workflow does not check them.
+    /// Validates the holder and the asset, and on a standard profile the
+    /// operation key. Nothing else checks these three before the first request.
     pub resolve: Box<ResolveAsset<'a>>,
-    /// Derive the policy arguments from the holder and the resolved asset.
+    /// Gives the policy arguments of the holder and the asset.
     pub facts: fn(&str, &str) -> serde_json::Map<String, serde_json::Value>,
-    /// Decide on the clawback flags of the issuer after policy; a removal needs
-    /// no opt-in. The ordinary
-    /// path opens the audit writer later, so a consent that parks something
-    /// opens it itself.
+    /// Decides on the issuer's clawback flags after the policy. A removal of the
+    /// trustline needs no consent. On a standard profile the audit writer opens
+    /// only later, so a consent that writes audit rows must open it itself.
     pub consent: Box<Consent<'a>>,
-    /// Read the opt-in again, between the rebuild and the consent drain.
+    /// Reads the clawback consent again. See [`Request::checked`] for when it
+    /// must run.
     pub recheck: Box<ConsentRecheck<'a>>,
 }
 
-/// The asset the caller resolved.
+/// The asset of a trustline change, as [`Trustline::resolve`] found it.
 pub struct TrustlineAsset {
-    /// Asset code.
+    /// The asset code.
     pub code: String,
-    /// Issuing account.
+    /// The issuer.
     pub issuer: String,
-    /// Whether the caller pins this issuer. Only the preview shows it.
+    /// Whether the wallet pins this issuer. Only the preview shows it.
     pub is_pinned: bool,
 }
 
-/// The run's own profile decides on the network and the protections.
+/// Resolves the asset of a trustline under the profile of the run, see
+/// [`Trustline::resolve`].
 pub type ResolveAsset<'a> = dyn Fn(&Profile) -> Result<TrustlineAsset, Envelope<()>> + 'a;
 
-/// Refuses when a consent read before the confirmation no longer stands under
-/// the verified policy.
+/// Refuses when the clawback consent no longer holds under the verified policy.
 pub type ConsentRecheck<'a> = dyn Fn(&Profile, &VerifiedPolicy) -> Result<(), Envelope<()>> + 'a;
 
-/// `None` flags mean an absent issuer. A protected run passes its verified policy.
+/// Decides on the clawback flags of an issuer, see [`Trustline::consent`].
+///
+/// The flags are `None` when the issuer does not exist or reports none. The
+/// policy is `None` on a standard profile.
 pub type Consent<'a> = dyn Fn(
         &Profile,
         &TrustlineAsset,
@@ -259,47 +278,42 @@ pub type Consent<'a> = dyn Fn(
     ) -> Result<(), Envelope<()>>
     + 'a;
 
-/// Inputs of an account creation. The run is always full, pays in XLM and
-/// carries no memo.
+/// The terms of an account creation, which always signs and submits, pays in
+/// XLM and carries no memo.
 ///
-/// The workflow checks the source and the minimum balance, then calls
-/// `account` and checks the address. On a protected profile the caller must
-/// refuse in `balance` to generate a key, because a retry would name another
-/// account.
+/// On a protected profile [`Self::balance`] must refuse a request that would
+/// generate a key. A retry would otherwise name another account.
 pub struct Creation<'a> {
-    /// Protected replay key.
+    /// The caller's operation key. A protected profile requires it.
     pub business_id: Option<&'a str>,
-    /// Sponsor that pays the starting balance and the fee.
+    /// The account that pays the starting balance and the fee.
     pub source: &'a str,
-    /// Optional bid.
+    /// The fee argument, see [`parse_classic_fee_choice`].
     pub fee: Option<&'a str>,
-    /// Validate the arguments and parse the starting balance, before the
-    /// keyring and any request.
+    /// Validates the arguments and returns the starting balance. It runs before
+    /// [`Self::account`].
     pub balance: Box<dyn Fn() -> Result<StellarAmount, Envelope<()>> + 'a>,
-    /// Return the `G...` address of the new account, or of the key generated
-    /// for it. Any other address refuses before the keyring and any request.
+    /// Returns the G address of the new account and can generate its key. It
+    /// runs only after the source and the starting balance passed.
     pub account: Box<dyn Fn() -> Result<String, Envelope<()>> + 'a>,
 }
 
-/// The accounts a trustline reads before reconciliation.
 struct ObservedTrustline {
     asset: TrustlineAsset,
-    /// `None` when the issuer does not exist.
     issuer: Option<AccountView>,
     source: AccountView,
 }
 
-/// An unsigned transaction with its primary observations.
+/// An unsigned transaction with the account views it was built from.
 #[derive(Debug)]
 pub struct BuiltPaymentEnvelope {
-    /// Unsigned transaction.
+    /// The unsigned envelope in base64.
     pub envelope_xdr: String,
-    /// Bid and selection label.
+    /// The chosen fee and its label.
     pub fee_selection: ClassicFeeSelection,
     fee_choice: ClassicFeeChoice,
     source_account_view: AccountView,
     dest_account_view: Option<AccountView>,
-    /// The checked facts of a payment to a contract address.
     sac_payment: Option<PreparedSacPayment>,
     details: Details,
 }
@@ -319,7 +333,8 @@ enum Details {
         facts: ClaimFacts,
         error: fn(WalletError) -> Envelope<()>,
     },
-    /// The issuer names its own home domain, so it is no identity for the policy.
+    /// The issuer writes its own home domain, so the policy gets no identity
+    /// from it.
     Trustline {
         facts: serde_json::Map<String, serde_json::Value>,
         requested: Asset,
@@ -331,25 +346,22 @@ enum Details {
     },
 }
 
-/// Inputs validated before fee selection.
+/// The checked terms from which [`Payment::build_unsigned_envelope`] builds.
 #[derive(Debug)]
 pub struct BuildInputs<'a> {
-    /// The `--source` account.
     source: &'a str,
-    /// The parsed `--fee` choice.
     fee_choice: ClassicFeeChoice,
-    /// The parsed payment asset.
     asset: Asset,
-    /// The amount validated against the asset's unit.
     amount: StellarAmount,
 }
 
 impl<'a> Payment<'a> {
-    /// Parses the asset and its quantity together.
+    /// Parses the asset and the amount.
     ///
     /// # Errors
-    /// Refuses invalid assets, missing or mismatched units, and amounts that
-    /// are not positive.
+    ///
+    /// Refuses an invalid asset, a missing or different unit, and an amount
+    /// that is not positive.
     pub fn parse_asset_and_amount(&self) -> Result<(Asset, StellarAmount), WalletError> {
         let asset = Asset::parse(self.asset)?;
         let amount = asset
@@ -369,11 +381,12 @@ impl<'a> Payment<'a> {
         Ok((asset, amount))
     }
 
-    /// Checks the source and parses the bid at the mode's input boundary.
+    /// Checks the destination, requires a source and parses the fee.
     ///
     /// # Errors
-    /// Refuses a contract recipient [`refuse_contract_destination`] refuses, a
-    /// missing source or invalid bid.
+    ///
+    /// The refusals of [`refuse_contract_destination`], a missing source and an
+    /// invalid fee.
     pub fn build_inputs(
         &self,
         asset: Asset,
@@ -394,10 +407,11 @@ impl<'a> Payment<'a> {
         })
     }
 
-    /// Parses the memo for both XDR and policy.
+    /// Parses the memo for the transaction and for the policy.
     ///
     /// # Errors
-    /// Refuses invalid lengths, encoding and control characters.
+    ///
+    /// The refusals of [`crate::memo::parse_memo_fields`].
     pub fn parse_memo(&self) -> Result<(Memo, ClassicMemo), WalletError> {
         crate::memo::parse_memo_with_fact(
             self.memo_text,
@@ -407,7 +421,7 @@ impl<'a> Payment<'a> {
         )
     }
 
-    /// On a contract recipient, amount errors take precedence.
+    /// An error of the amount wins over the refusal of a contract destination.
     fn contract_destination_refusal(&self) -> Result<(), WalletError> {
         let memo = self.memo_text.is_some()
             || self.memo_id.is_some()
@@ -420,15 +434,22 @@ impl<'a> Payment<'a> {
         })
     }
 
-    /// Assembles a single payment and reads the destination for policy.
+    /// Builds the unsigned payment and reads the destination for the policy.
     ///
-    /// A payment to a contract address reads no destination. It builds the
-    /// transfer under `policy`, or takes the `retained` envelope of its record
-    /// at the current sequence, without a simulation.
+    /// A payment to a contract address reads no destination account. It
+    /// simulates the transfer under the cap of `policy`. With the `retained`
+    /// envelope of a stored operation it simulates nothing and changes only the
+    /// sequence and the deadline.
     ///
     /// # Errors
-    /// Refuses a contract recipient as [`Self::build_inputs`] does, before any
-    /// read. Propagates fee, account, memo, deadline and assembly refusals.
+    ///
+    /// - The refusals of [`refuse_contract_destination`], before the first
+    ///   read.
+    /// - The errors of the fee, the account reads, the memo and the clock.
+    /// - [`ValidationError::MemoRequired`] when the destination requires a
+    ///   memo.
+    /// - For a contract payment the refusals of [`build_sac_payment`] or
+    ///   [`resequence_sac_payment`].
     pub async fn build_unsigned_envelope(
         &self,
         client: &StellarRpcClient,
@@ -556,7 +577,6 @@ impl<'a> Payment<'a> {
     }
 }
 
-/// The bid and selection label of a contract payment.
 fn contract_fee_selection(
     profile: &Profile,
     choice: ClassicFeeChoice,
@@ -568,8 +588,8 @@ fn contract_fee_selection(
     }
 }
 
-/// The trustline that the `payer`, or the claimant, of `asset` needs; `None`
-/// for XLM and for the asset's issuer.
+/// The trustline that a payer or claimant of `asset` needs. `None` for XLM and
+/// for the asset's own issuer.
 #[must_use]
 pub fn payer_line<'a>(asset: &'a Asset, payer: &str) -> Option<&'a Asset> {
     match asset {
@@ -578,7 +598,6 @@ pub fn payer_line<'a>(asset: &'a Asset, payer: &str) -> Option<&'a Asset> {
     }
 }
 
-/// Reads the trustline [`payer_line`] names for the payer of `payment`.
 pub(crate) async fn contract_trustline(
     client: &StellarRpcClient,
     payment: &PreparedSacPayment,
@@ -591,7 +610,6 @@ pub(crate) async fn contract_trustline(
     }
 }
 
-/// The witness inputs of a contract payment from its fresh reads.
 async fn contract_witness_inputs(
     client: &StellarRpcClient,
     source: &AccountView,
@@ -607,14 +625,19 @@ async fn contract_witness_inputs(
     .into())
 }
 
-/// Refuses a payment the fresh balances of `source` cannot cover: `amount` of
-/// `asset` and the total `fee`. `source` must have been read with the trustline
-/// [`payer_line`] names.
+/// Refuses a payment that the balances of `source` cannot cover: `amount` of
+/// `asset` and the total `fee` in XLM.
+///
+/// The caller must have read `source` with the trustline that [`payer_line`]
+/// names. Without it an issued asset refuses as a missing trustline.
 ///
 /// # Errors
-/// `validation.amount_out_of_range` when a native amount and the fee exceed
-/// `i64`, `ledger.insufficient_balance`, `ledger.trustline_missing`, and
-/// `network.rpc_response_malformed` for unusable balances.
+///
+/// - `validation.amount_out_of_range` when an XLM amount and the fee exceed
+///   `i64`.
+/// - `ledger.insufficient_balance` and `ledger.trustline_missing`.
+/// - `network.rpc_response_malformed` for balances the endpoint reports
+///   wrongly.
 pub(crate) fn check_payment_spendable(
     source: &AccountView,
     asset: &Asset,
@@ -645,8 +668,6 @@ pub(crate) fn check_payment_spendable(
     line.check_spendable(0, amount.as_stroops())
 }
 
-/// Checks the payer of the contract payment `payment` with
-/// [`check_payment_spendable`].
 fn check_contract_payer(
     source: &AccountView,
     payment: &PreparedSacPayment,
@@ -660,24 +681,28 @@ fn check_contract_payer(
     )
 }
 
-/// The context that proves a contract payment of `asset` on `chain`; `None`
-/// without a valid `asset`.
+/// The context that proves a contract payment of `asset` on `chain`.
+///
+/// `None` without a valid `asset`. Every contract call must then refuse, which
+/// [`contract_intake`] does.
 #[must_use]
 pub fn contract_context(chain: Caip2, asset: Option<&Asset>) -> Option<SacPaymentContext> {
     SacPaymentContext::new(chain, intent_asset(asset?)).ok()
 }
 
-/// Classifies a payment request before any account read, approval, nonce,
-/// hold, or signing, and returns the contract payment `envelope` holds.
+/// Decides whether a request may carry a contract call, and returns the
+/// verified contract payment of `envelope`.
 ///
-/// `envelope` refuses before `destination`.
+/// The caller must run it before any account read, approval, nonce, hold or
+/// signature. A policy that allows everything does not open other contract
+/// calls. The envelope is checked before the destination.
 ///
 /// # Errors
-/// For `envelope`, the refusals of [`verify_contract_call`] for `asset` on
-/// `chain`; without a valid `asset`, every contract call is
-/// `validation.contract_payment_invalid`. For `destination`, the refusals of
-/// [`refuse_contract_destination`], where `memo` tells whether the request
-/// carries one.
+///
+/// - The refusals of [`verify_contract_call`] for `envelope`. Without a valid
+///   `asset` every contract call is `validation.contract_payment_invalid`.
+/// - The refusals of [`refuse_contract_destination`] for `destination`. `memo`
+///   tells whether the request carries a memo.
 pub fn contract_intake(
     chain: Caip2,
     asset: Option<&Asset>,
@@ -714,7 +739,11 @@ fn assemble<E: From<WalletError>>(
     builder.build().map_err(Into::into)
 }
 
-/// Only an absent account can be presented to the witness as missing.
+/// Reads the account of a destination or an issuer. `None` means that the
+/// account does not exist.
+///
+/// Any other failure refuses. A second endpoint must never compare a failed
+/// read as a missing account.
 async fn read_destination(
     client: &StellarRpcClient,
     destination: &str,
@@ -726,9 +755,9 @@ async fn read_destination(
     }
 }
 
-/// Account reads and witnesses address the G account underlying an M destination.
+/// The G account of a G or M destination, which account reads need.
 ///
-/// Input that is neither G nor M passes unchanged, so the read refuses it.
+/// Invalid text passes unchanged, so that the read refuses it.
 fn payment_account_address(destination: &str) -> String {
     PaymentAccount::parse(destination).map_or_else(
         |_| destination.to_owned(),
@@ -752,8 +781,12 @@ impl PaymentWitness {
         }
     }
 
-    /// The witness of an operation whose signature follows. A protected
-    /// profile and a contract payment bind `envelope`.
+    /// Compares the inputs with a second endpoint when a memo check, an operation
+    /// without a value or an amount at or above its threshold requires it.
+    ///
+    /// When obtained, the witness is bound to `envelope` for a protected profile
+    /// and for a contract payment, whose simulation describes that transaction
+    /// only.
     async fn obtain(
         self,
         context: &NetworkContext,
@@ -787,8 +820,9 @@ impl PaymentWitness {
     }
 }
 
-/// The witness inputs of a payment. `trustline` resolves only after the source
-/// view is accepted.
+/// The inputs a second endpoint compares for a payment.
+///
+/// `trustline` resolves only after the source view is accepted.
 async fn payment_witness_inputs(
     source: &AccountView,
     (destination, view): (&str, Option<&AccountView>),
@@ -803,21 +837,22 @@ async fn payment_witness_inputs(
     })
 }
 
-/// Only full execution is available on a protected profile.
+/// The stage of a run. A protected profile allows only [`Mode::Full`].
 #[derive(Clone, Copy)]
 pub enum Mode<X> {
     /// Build, sign and submit.
     Full,
-    /// Return the unsigned transaction.
+    /// Return the unsigned envelope.
     Build,
-    /// Sign a supplied transaction.
+    /// Sign a supplied envelope.
     Sign(X),
-    /// Submit a signed transaction.
+    /// Submit a supplied signed envelope.
     Submit(X),
 }
 
 impl<'a> Mode<&'a str> {
-    /// Selects one of the mutually exclusive stages.
+    /// Selects the stage from the command's flags, which the caller must keep
+    /// mutually exclusive.
     pub fn from_flags(build: bool, sign: Option<&'a str>, submit: Option<&'a str>) -> Self {
         if build {
             Self::Build
@@ -839,7 +874,7 @@ impl<'a> Mode<&'a str> {
         }
     }
 
-    /// Stage name on the wire.
+    /// The stage in results.
     pub fn stage(self) -> &'static str {
         match self {
             Self::Build => "build",
@@ -850,27 +885,30 @@ impl<'a> Mode<&'a str> {
     }
 }
 
-/// The payment facts returned to the caller for display.
+/// What a run returns to the caller.
 pub struct PaymentResult {
-    /// The last envelope produced or sent.
+    /// The envelope that was built, signed or sent.
     pub envelope_xdr: String,
-    /// The bid selected during assembly.
+    /// The chosen fee. `None` for a supplied envelope.
     pub fee: Option<ClassicFeeSelection>,
-    /// Independent observation, when applicable.
+    /// The comparison with a second endpoint. `None` for a build without a
+    /// signature and for a supplied envelope whose signing the policy allowed
+    /// without decoding.
     pub cross_check: Option<CrossCheckOutcome>,
-    /// Transport result for a submission.
+    /// The result of the submission.
     pub submitted: Option<SubmissionResult>,
-    /// The contract payment verified from the final envelope, when it is one.
+    /// The contract payment of the envelope, when it is one.
     pub sac_payment: Option<VerifiedSacPayment>,
 }
 
-/// Preserves surface diagnostics and signed transaction recovery data.
+/// Why a run failed, in the form the caller must render.
 pub enum PaymentError {
-    /// A refusal before submission.
+    /// A refusal with its wallet error.
     Wallet(WalletError),
-    /// A refusal rendered by the caller's policy or presence adapter.
+    /// A refusal the caller's own adapter already rendered.
     Refusal(Envelope<()>),
-    /// The transaction for which the caller must render recovery details.
+    /// A failure with its signed envelope, or the supplied one. The transaction
+    /// may have reached the network, so the caller must show how to find out.
     Submission(WalletError, String),
 }
 
@@ -886,10 +924,14 @@ impl From<Envelope<()>> for PaymentError {
     }
 }
 
-/// Probes the primary before the first payment read and returns its readiness.
+/// Builds the primary client and checks its network, protocol and readiness.
+///
+/// Run it before the first account read, so that no value comes from an
+/// endpoint of another network.
 ///
 /// # Errors
-/// Returns endpoint identity, protocol and readiness refusals.
+///
+/// The refusals of the endpoint checks.
 pub async fn checked_client(
     context: &NetworkContext,
     requirements: ProtectionRequirements,
@@ -913,12 +955,11 @@ async fn probe(
     Ok((operational_check(client, deadline).await?, deadline))
 }
 
-/// Renders a trustline refusal under `code`.
 fn coded(code: &'static str) -> impl Fn(WalletError) -> Envelope<()> {
     move |error| Envelope::err_raw(code, error.to_string())
 }
 
-/// A refused trustline client keeps the code of a credential error.
+/// A credential error keeps its own code.
 fn trustline_client_error(error: WalletError) -> PaymentError {
     if crate::is_credential_error(&error) {
         error.into()
@@ -932,7 +973,8 @@ fn payment_time() -> Result<u64, Envelope<()>> {
         .map_err(|e| Envelope::err_raw("wallet.clock_error", e.to_string()))
 }
 
-/// Builds policy arguments with the supplied asset spelling and the candidate fee.
+/// The policy arguments of a payment. `asset` is the caller's spelling and
+/// `fee` the total fee.
 #[must_use]
 pub fn payment_facts(
     amount: i64,
@@ -968,7 +1010,6 @@ impl BuiltPaymentEnvelope {
         }
     }
 
-    /// The whole fee of the envelope.
     fn total_fee(&self) -> Result<u32, WalletError> {
         match &self.sac_payment {
             Some(payment) => Ok(payment.fee.total_stroops),
@@ -976,9 +1017,11 @@ impl BuiltPaymentEnvelope {
         }
     }
 
-    /// The source of a payment or a creation must be able to spend the amount
-    /// and the total `fee`. Claims and trustline changes pass; `check_guards`
-    /// checks the fee of a claim.
+    /// Refuses a payment or a creation whose source cannot spend the amount and
+    /// the total `fee`.
+    ///
+    /// Claims and trustline changes pass. [`Self::check_guards`] checks the fee
+    /// of a claim.
     fn check_affordable(&self, fee: u32) -> Result<(), WalletError> {
         let source = &self.source_account_view;
         if let Some(payment) = &self.sac_payment {
@@ -998,7 +1041,7 @@ impl BuiltPaymentEnvelope {
         check_payment_spendable(source, asset, amount, fee)
     }
 
-    /// The trustlines a floor read requests beside the balance.
+    /// The trustlines a balance floor also reads.
     fn requested(&self) -> &[Asset] {
         match &self.details {
             Details::Trustline { requested, .. } => std::slice::from_ref(requested),
@@ -1016,7 +1059,6 @@ impl BuiltPaymentEnvelope {
             Some(check) => check.await?,
             None => None,
         };
-        // The total fee of a contract payment is checked with its envelope.
         if self.sac_payment.is_none() {
             cap()?;
         }
@@ -1089,8 +1131,8 @@ impl BuiltPaymentEnvelope {
     }
 }
 
-/// The witness inputs of a change to the `asset` trustline of `source`, which
-/// this reads now.
+/// The inputs a second endpoint compares for a trustline change. It reads the
+/// trustline of `source` itself.
 async fn trustline_witness_inputs(
     client: &StellarRpcClient,
     source: &AccountView,
@@ -1141,7 +1183,8 @@ impl Claim<'_> {
         Ok(built)
     }
 
-    /// Use a probed client and await the returned guard only after policy allows the candidate.
+    /// The caller must await the returned guard only after the policy allowed
+    /// the claim.
     async fn build<'c>(
         &self,
         client: &'c StellarRpcClient,
@@ -1224,8 +1267,6 @@ impl Trustline<'_> {
         Ok(built)
     }
 
-    /// Reads the issuer for the gate and the witness, and the source for the
-    /// sequence and the policy.
     async fn observe(
         &self,
         client: &StellarRpcClient,
@@ -1264,7 +1305,8 @@ impl Trustline<'_> {
             .map_err(|e| Envelope::err_raw("trustline.invalid_fee", e.code().to_string()))
     }
 
-    /// Await the returned guard only after policy allows the candidate.
+    /// The caller must await the returned guard only after the policy allowed
+    /// the change.
     async fn build<'c>(
         &'c self,
         client: &StellarRpcClient,
@@ -1323,7 +1365,7 @@ impl Trustline<'_> {
 }
 
 impl Creation<'_> {
-    /// Checks everything the arguments decide before a key is generated.
+    /// Checks the source and the balance before the caller can generate a key.
     fn terms(&self) -> Result<(String, StellarAmount), PaymentError> {
         let balance = (self.balance)()?;
         require_account_id(self.source, "--sponsor").map_err(WalletError::from)?;
@@ -1387,24 +1429,27 @@ impl Creation<'_> {
     }
 }
 
-/// Profile and transport settings for a classic operation.
+/// The profile and the endpoints of a run.
 pub struct PaymentSession<'a> {
-    /// Loaded profile.
+    /// The loaded profile.
     pub profile: &'a Profile,
-    /// Resolved store name.
+    /// The name under which the profile's stores are kept.
     pub name: &'a str,
-    /// Determines audit acquisition.
+    /// Where the profile came from. It decides whether an audit writer is
+    /// required.
     pub origin: ProfileOrigin,
-    /// Endpoint selection after flag validation.
+    /// The endpoints, after the caller checked the command's endpoint flags.
     pub context: &'a NetworkContext,
-    /// Send and poll budget.
+    /// The time for sending and polling.
     pub timeout: std::time::Duration,
 }
 
-/// The surface policy adapter handles ordinary approval and error wording.
+/// The caller's policy decision on a standard profile, which renders approvals
+/// and refusals.
 ///
-/// Under a V1 policy it returns no effects for an envelope the wallet cannot
-/// size, and the submission record then sizes the call as opaque.
+/// For an envelope the wallet cannot decode it can allow the call without
+/// effects. Under a verified policy the submission record then counts the call
+/// as opaque.
 pub type PayGate = fn(
     &dyn PolicyEngine,
     &Profile,
@@ -1475,13 +1520,22 @@ impl PaymentSession<'_> {
         )?)
     }
 
-    /// Checks a supplied envelope, whose contract call the caller verified as
-    /// `contract`. Opaque signing makes no endpoint request.
+    /// Decides on a supplied envelope before it is signed or sent.
+    ///
+    /// `contract` must be the result of [`contract_intake`] for the same
+    /// envelope. After a successful intent refresh, `gate` alone decides on any
+    /// remaining decode error, without an account read or a comparison. An asset
+    /// code or a contract call that this function refuses never reaches `gate`.
     ///
     /// # Errors
-    /// Refuses contract calls other than one verified payment of the request's
-    /// asset, a payment whose asset code the network refuses, unreadable
-    /// accounts, stale window state, policy denials and failed witnesses.
+    ///
+    /// - The invalid-payment refusal for a contract payment of another asset.
+    /// - [`ValidationError::AssetInvalid`] for a payment whose asset code the
+    ///   network refuses.
+    /// - The errors of the endpoint, of the account reads and of the operation
+    ///   store.
+    /// - The refusals of `gate`, of the fee cap and of the memo requirement.
+    /// - The refusals of the comparison with a second endpoint.
     pub async fn supplied(
         &self,
         loaded: &LoadedPolicyEngine,
@@ -1501,7 +1555,7 @@ impl PaymentSession<'_> {
                 if context.as_ref() != Some(payment.context()) {
                     return Err(SacPaymentError::Invalid.into());
                 }
-                // The envelope cannot show whether its bid was explicit.
+                // The envelope does not show whether its bid was explicit.
                 let choice = ClassicFeeChoice::ProfileDefault;
                 let source = payment.summary().source;
                 let base =
@@ -1669,19 +1723,26 @@ impl PaymentSession<'_> {
         ))
     }
 
-    /// The caller must enforce the halt marker (except ordinary build-only),
-    /// the mainnet refusal in builds without
-    /// `mainnet-write` and endpoint flag validation before dispatch.
+    /// Runs `request` on a standard profile, or passes to `checked` on a
+    /// protected one.
     ///
-    /// Routes by the loaded protections. Only full mode can request
-    /// the stored checked context. Ordinary signing follows audit preflight.
+    /// Before the call the caller must enforce the halt marker, except for a
+    /// build on a standard profile. It must also refuse mainnet in a build
+    /// without `mainnet-write` and check the endpoint flags. `checked` must run
+    /// [`Request::checked`]; a protected run uses none of the other closures.
     ///
-    /// For a trustline, [`Trustline::resolve`] owes the check of the source,
-    /// the business ID and the denomination. [`Trustline::consent`] runs before
-    /// the audit writer opens, so a consent that parks something opens it itself.
+    /// [`ControlFlow::Break`] returns an earlier operation with the same key.
+    /// Nothing was signed for this call then.
+    ///
+    /// A standard run opens its audit log before it signs, so a refusal there
+    /// signs nothing. Only a profile that no file configures can go on without
+    /// an audit log. When the submission record needs the policy to count the
+    /// spend, the policy is loaded again and a changed one refuses.
     ///
     /// # Errors
-    /// Refuses unsupported stages, invalid terms or envelopes, and failed gates or submissions.
+    ///
+    /// Refuses a stage the profile does not support, invalid terms, a failed
+    /// check and a failed submission.
     pub async fn run<E: std::fmt::Display + Into<Envelope<()>>>(
         &self,
         request: Request<'_>,
@@ -1707,9 +1768,10 @@ impl PaymentSession<'_> {
         if requirements.is_protected() {
             return checked().await;
         }
-        // Give the ordinary and staged paths a separate poll frame so checked commands skip it.
+        // A separate future keeps this stack frame out of protected runs.
         async {
-            // A trustline checks its id between the holder and the asset.
+            // `Trustline::resolve` checks the key itself, between the holder
+            // and the asset.
             if !matches!(request, Request::Trustline(_)) {
                 entry_business_id(profile, id)?;
             }
@@ -1729,7 +1791,9 @@ impl PaymentSession<'_> {
                 Mode::Full | Mode::Build => {
                     let full = matches!(mode, Mode::Full);
                     let mut now = None;
-                    // The build of a contract payment needs the policy's cap and digest.
+                    // A contract payment needs the policy's cap and digest to
+                    // be built. The policy is loaded again below and must be
+                    // the same.
                     let mut build_policy = None;
                     let (client, report);
                     let (built, guards) = match request {
@@ -2037,8 +2101,8 @@ impl PaymentSession<'_> {
 }
 
 impl NetworkContext {
-    /// Boxed: each operation's arm awaits it, and the arms share one stack
-    /// frame in a debug build.
+    /// Boxed, because every arm awaits it and the arms share one stack frame in
+    /// a debug build.
     fn reconcile<'a>(
         &'a self,
         profile: &'a Profile,
@@ -2063,27 +2127,31 @@ impl NetworkContext {
     }
 }
 
-/// Checked facts borrowed for the CLI's consent and authorized submission.
+/// The checked facts of a protected run, from which the caller asks for consent
+/// and submits.
 pub struct CheckedPayment<'a> {
-    /// The primary that supplied the observations.
+    /// The primary client.
     pub client: &'a StellarRpcClient,
-    /// Expected signer account.
+    /// The account that must sign.
     pub source: &'a str,
-    /// Policy after reconciliation.
+    /// The policy that was evaluated.
     pub policy: &'a ProtectedPolicy,
-    /// Authority and sizing from that policy.
+    /// The decision of that policy.
     pub evaluation: &'a ProtectedEvaluation,
-    /// Tighter of the two fee limits; the total cap of a contract payment.
+    /// The fee cap in stroops: per operation the lower of the profile's and the
+    /// signed cap, and the total for a contract payment.
     pub effective_cap: u32,
-    /// Observation bound to the selected envelope.
+    /// The comparison with a second endpoint, bound to the envelope of
+    /// `signing`.
     pub cross_check: &'a CrossCheckOutcome,
-    /// Readiness at construction.
+    /// The readiness of the primary.
     pub ledger: OperationalReport,
-    /// The winning record and envelope.
+    /// The stored operation and its envelope.
     pub signing: &'a Signing,
-    /// Fresh construction is required for lasting intent.
+    /// What the rebuild after the confirmation needs. `None` when the operation
+    /// signs its stored envelope.
     pub rebuild: Option<RebuildInputs<'a>>,
-    /// Candidate selection before a possible rebuild.
+    /// The fee chosen before a rebuild.
     pub fee: ClassicFeeSelection,
 }
 
@@ -2095,8 +2163,8 @@ impl Staged<'_> {
         }
     }
 
-    /// The asset a contract payment must move. A claim names none, so it
-    /// refuses every contract call.
+    /// The asset a contract call must move. A claim has none, so it refuses
+    /// every contract call.
     fn asset(self) -> Option<Asset> {
         match self {
             Self::Pay(payment) => Asset::parse(payment.asset).ok(),
@@ -2124,7 +2192,7 @@ impl<'a> Request<'a> {
         Ok((mode, id))
     }
 
-    /// Diagnostic verb for the selected operation.
+    /// The command in messages.
     pub fn verb(self) -> &'static str {
         match self {
             Self::Pay(_) => "pay",
@@ -2133,7 +2201,7 @@ impl<'a> Request<'a> {
             Self::Create(_) => "accounts create",
         }
     }
-    /// Policy and audit name for a built transaction.
+    /// The tool name for the policy and the audit log.
     pub fn tool(self) -> &'static str {
         match self {
             Self::Pay(_) => "stellar_pay",
@@ -2155,18 +2223,25 @@ impl<'a> Request<'a> {
         }
     }
 
-    /// The caller must enforce the halt marker,
-    /// the mainnet refusal in builds without
-    /// `mainnet-write` and endpoint flag validation before dispatch.
+    /// Runs the request on a protected profile up to the confirmation, then
+    /// calls `execute`.
     ///
-    /// Continues a protected payment from the stored context. A retained
-    /// operation can answer before account reads or win the race at binding.
+    /// Before the call the caller must enforce the halt marker, the refusal of
+    /// mainnet in a build without `mainnet-write`, and the check of the
+    /// endpoint flags.
     ///
-    /// For a trustline, `execute` must run [`Trustline::recheck`] between the
-    /// rebuild and the consent drain, and refuse when it refuses.
+    /// [`ControlFlow::Break`] returns an earlier operation with the same key.
+    /// Nothing was signed for this call, and `execute` did not run. This can
+    /// also happen after the reads, when another process stored the operation
+    /// first.
+    ///
+    /// For a trustline `execute` must call [`Trustline::recheck`] between the
+    /// rebuild and the write of the consent, and stop when it refuses.
     ///
     /// # Errors
-    /// Returns the first validation, authority, witness or execution refusal.
+    ///
+    /// The first refusal of the terms, the endpoint, the policy, the comparison
+    /// or `execute`.
     pub async fn checked<C: CheckedChain>(
         &self,
         context: &CheckedWriteContext<C>,
@@ -2397,7 +2472,8 @@ impl<'a> Request<'a> {
                              contract: Option<&PreparedSacPayment>,
                              guard|
                -> Result<_, PaymentError> {
-            // The clawback gate reads its opt-in after the cap and the audit log.
+            // The clawback consent is read after the fee cap and the audit
+            // writer.
             let (guard, consent) = match self {
                 Self::Trustline(_) => (None, guard),
                 Self::Pay(_) | Self::Claim(_) | Self::Create(_) => (guard, None),
@@ -2429,7 +2505,8 @@ impl<'a> Request<'a> {
             .await?;
             Ok((cross_check, witness.inputs))
         };
-        // Only a witnessed record supplies the asset and amount for a claim.
+        // The asset and the amount of a claim come only from an entry that a
+        // second endpoint confirmed.
         let (payload, compared) = match candidate.payload {
             Some(payload) => (payload, None),
             None => {
@@ -2492,10 +2569,12 @@ impl<'a> Request<'a> {
     }
 }
 
-/// Lasting, normalized payment terms, independent of sequence and deadline.
+/// The terms of a payment that its intent stores, without sequence and
+/// deadline.
 ///
-/// A payment to a contract address also names an explicit `fee` as its
-/// inclusion bid. For every other payment the fee bound carries that choice.
+/// The intent of a contract payment also stores an explicit `fee` as its
+/// inclusion bid. For other payments the fee bound of the intent carries that
+/// choice.
 #[must_use]
 pub fn payment_payload(
     destination: &str,
@@ -2518,7 +2597,7 @@ pub fn payment_payload(
     }
 }
 
-/// Lasting terms of an account creation.
+/// The terms of an account creation that its intent stores.
 #[must_use]
 pub fn creation_payload(destination: &str, starting_balance: StellarAmount) -> IntentPayload {
     IntentPayload::CreateAccount {
@@ -2527,11 +2606,12 @@ pub fn creation_payload(destination: &str, starting_balance: StellarAmount) -> I
     }
 }
 
-/// Refuses an ordinary creation that cannot hold the reserve of an account
-/// without subentries.
+/// Refuses a starting balance below the reserve of an account without
+/// subentries that nobody sponsors.
 ///
 /// # Errors
-/// Returns `validation.starting_balance_below_reserve` with the minimum.
+///
+/// `validation.starting_balance_below_reserve` with the minimum.
 pub fn check_starting_balance(balance: StellarAmount) -> Result<(), WalletError> {
     let minimum = StellarAmount::from_stroops(ACCOUNT_BASE_RESERVE_ENTRIES * BASE_RESERVE_STROOPS);
     if balance < minimum {
@@ -2540,23 +2620,27 @@ pub fn check_starting_balance(balance: StellarAmount) -> Result<(), WalletError>
     Ok(())
 }
 
-/// Validated terms on the admitted profile and endpoint.
+/// The checked terms of a prepared operation on one profile and network.
 pub struct PayPreparation<'a, E = PreparationError> {
-    /// Profile supplying protection bounds.
+    /// The profile with its protections.
     pub profile: &'a Profile,
-    /// Network whose passphrase the builder uses.
+    /// The network of the transaction.
     pub context: &'a NetworkContext,
-    /// Sending G account.
+    /// The sending G account.
     pub source: &'a str,
-    /// Operation and its deferred eligibility checks.
+    /// The operation.
     pub operation: Operation<'a, E>,
 }
 
-/// The server's eligibility future can cross worker threads.
+/// The eligibility check of a claim, which the caller awaits only after the
+/// policy.
 pub type ServerGuard<'c, E> =
     Pin<Box<dyn Future<Output = Result<Option<stellar_xdr::TrustLineEntry>, E>> + Send + 'c>>;
 
-/// Capture the predicate time now and defer eligibility until policy accepts.
+/// Previews a claim for the MCP server.
+///
+/// It must take the time for the claim predicate when it is called, and leave
+/// the eligibility to the returned guard.
 pub type ServerPreview<'a, E> = dyn for<'c> Fn(
         &str,
         &'c StellarRpcClient,
@@ -2566,22 +2650,24 @@ pub type ServerPreview<'a, E> = dyn for<'c> Fn(
     + Sync
     + 'a;
 
-/// The wallet owns the approval inbox and any preview shown to the caller.
+/// Decides on the clawback flags of an issuer, given the code, the issuer, the
+/// limit and the flags.
 ///
-/// Receives the code, the issuer and the limit of the [`ChangeTrust`] that the
-/// workflow builds, then the issuer's flags. A limit of zero removes the line.
+/// A limit of zero removes the trustline and needs no consent. The flags are
+/// `None` when the issuer does not exist or reports none.
 pub type ServerConsent<'a, E> =
     dyn Fn(&str, &str, Option<i64>, Option<&AccountFlagsView>) -> Result<(), E> + Send + Sync + 'a;
 
-/// ChangeTrust terms and the consent required for them.
+/// The terms of a trustline change and its consent.
 pub struct ChangeTrust<'a, E> {
-    /// Asset code.
+    /// The asset code.
     pub code: String,
-    /// Issuing G account.
+    /// The issuer, a G account.
     pub issuer: String,
-    /// Zero removes the line. An omitted limit means unlimited.
+    /// The limit in units of 0.0000001. Zero removes the trustline, and `None`
+    /// is the largest limit.
     pub limit: Option<i64>,
-    /// Verify the opt-in for the observed issuer flags, unless the line is removed.
+    /// Decides on the issuer's clawback flags.
     pub consent: Box<ServerConsent<'a, E>>,
 }
 
@@ -2620,137 +2706,149 @@ impl<E: From<PreparationError>> ChangeTrust<'_, E> {
     }
 }
 
-/// Stored payments need only their destination, asset and memo for reads.
+/// An operation to prepare or commit.
 pub enum Operation<'a, E, T = Transfer<'a>> {
-    /// Transfer to a G or M account or a C contract.
+    /// Pay a G or M account or a C contract.
     Pay(T),
-    /// Claim a V0 balance by hash.
+    /// Claim the balance with this hash.
     Claim([u8; 32], Box<ServerPreview<'a, E>>),
-    /// Set or remove a credit line.
+    /// Set or remove a trustline.
     Trustline(ChangeTrust<'a, E>),
-    /// Fund a new G account with a starting balance.
+    /// Create this G account with this starting balance.
     Create(String, StellarAmount),
 }
 
-/// Terms of the payment operation.
+/// The terms of a payment.
 pub struct Transfer<'a> {
-    /// Full G, M or C destination.
+    /// The G, M or C destination.
     pub destination: &'a str,
-    /// Positive debit.
+    /// The amount, which must be positive.
     pub amount: StellarAmount,
-    /// Asset in which the debit is denominated.
+    /// The asset.
     pub asset: &'a Asset,
-    /// Parsed transaction memo.
+    /// The memo.
     pub memo: &'a Memo,
-    /// The verified policy, whose digest and total cap bind a contract payment.
+    /// The verified policy, whose digest and total fee cap bind a contract
+    /// payment.
     pub policy: Option<&'a VerifiedPolicy>,
 }
 
-/// Every other operation supplies its intent directly. A claim needs an independent witness first.
+/// What an operation gives to the record that stores its intent.
+///
+/// A claim gives only observations. Its intent needs an entry that a second
+/// endpoint confirmed.
 pub enum Binding {
-    /// Terms known before reading the ledger.
+    /// The intent of the operation.
     Intent(IntentPayload),
-    /// Primary observations and effective fee for the canonical witness.
+    /// The primary's observations of a claim and its fee per operation.
     Claim(Box<ClaimWitnessInputs>, u32),
 }
 
-/// One payment's policy inputs across all decisions.
+/// The account views that every policy decision of one operation uses.
 #[derive(Clone, Copy)]
 pub struct PaymentViews<'a> {
-    /// Observed balance and retained exposure when a floor applies.
+    /// The source balance, with the exposure of open operations when a balance
+    /// floor applies.
     pub source: &'a dyn AccountReservesView,
-    /// Identity of the base account if it exists.
+    /// The identity of the destination account, if it exists.
     pub destination: Option<&'a dyn AccountIdentityView>,
 }
 
-/// Display facts after the operation store selects the winning envelope.
+/// What a preparation shows for the envelope the record holds.
 pub struct PaymentSimulation {
-    /// Primary readiness observation.
+    /// The readiness of the primary.
     pub operational: OperationalReport,
-    /// Source XLM before the payment.
+    /// The XLM balance of the source before the operation, in stroops.
     pub native_balance: i64,
-    /// Selection label for this request, even on a retry.
+    /// The label of the fee this request chose. A stored envelope can carry
+    /// another fee.
     pub fee_label: String,
-    /// Sequence and fee from the envelope being returned.
+    /// The sequence and the fee of the returned envelope.
     pub facts: EnvelopeFacts,
-    /// The contract payment of the envelope being returned, when it is one.
+    /// The contract payment of the returned envelope, when it is one.
     pub sac_payment: Option<PreparedSacPayment>,
 }
 
-/// The payment one commit may sign.
+/// The operation that one commit may sign.
 pub enum CommitTerms<'a, C: CheckedChain, E = PreparationError> {
-    /// The envelope the caller's proof binds, unchanged.
+    /// An envelope the caller presents again. It is signed unchanged.
     Presented {
-        /// Terms the caller compares with the envelope in `rebuild`.
+        /// The terms that `rebuild` compares with the envelope.
         payment: PayPreparation<'a, E>,
-        /// Unsigned envelope in base64 XDR.
+        /// The unsigned envelope in base64.
         envelope: &'a str,
     },
-    /// A new envelope of the operation's stored intent, at the fee per
-    /// operation of the envelope its preparation stored. The intent and the
-    /// context supply every term. A contract payment signs the stored
-    /// envelope itself with a new sequence and deadline.
+    /// A stored payment or account creation. Its intent gives every term, and
+    /// its prepared envelope gives the fee per operation. A contract payment
+    /// keeps the prepared transaction except for its sequence and deadline.
     Stored {
-        /// Profile and chain the rebuild is checked against.
+        /// The profile and the chain.
         context: &'a CheckedWriteContext<C>,
-        /// Policy that binds the intent.
+        /// The policy the intent must match.
         policy: &'a VerifiedPolicy,
-        /// Operation whose intent and prepared envelope are read.
+        /// The stored operation.
         handle: &'a OperationHandle,
     },
-    /// The caller supplies consent. The intent supplies the asset and limit.
+    /// A stored trustline change. The caller gives only the consent.
     StoredTrustline {
-        /// Profile and chain of the rebuild.
+        /// The profile and the chain.
         context: &'a CheckedWriteContext<C>,
-        /// Policy binding the intent.
+        /// The policy the intent must match.
         policy: &'a VerifiedPolicy,
-        /// Operation supplying all terms.
+        /// The stored operation.
         handle: &'a OperationHandle,
-        /// Verify the opt-in for the observed issuer flags.
+        /// Decides on the issuer's clawback flags.
         consent: Box<ServerConsent<'a, E>>,
     },
-    /// The same stored authority with a claimable-balance preview.
+    /// A stored claim. The caller gives only the eligibility check.
     StoredClaim {
-        /// Profile and chain of the rebuild.
+        /// The profile and the chain.
         context: &'a CheckedWriteContext<C>,
-        /// The policy binding the claim.
+        /// The policy the intent must match.
         policy: &'a VerifiedPolicy,
-        /// Source of all transaction terms, including the balance ID.
+        /// The stored operation, whose intent names the balance.
         handle: &'a OperationHandle,
-        /// The caller supplies the eligibility logic, never the terms.
+        /// Checks the eligibility of the claimant.
         preview: Box<ServerPreview<'a, E>>,
     },
 }
 
-/// The witnessed envelope a commit signs.
+/// The checked envelope that a commit signs.
 pub struct CommitCandidate {
     /// The unsigned envelope.
     pub envelope: String,
-    /// The independent comparison bound to `envelope`.
+    /// The result of the comparison. When obtained, its witness is bound to
+    /// `envelope`, except for a presented classic operation on a standard
+    /// profile.
     pub cross_check: CrossCheckOutcome,
-    /// The deadline in Unix seconds, the authority's end in milliseconds and
-    /// the fee cap of a rebuilt envelope, for the caller's checks after a wait.
+    /// For a rebuilt envelope: its deadline in Unix seconds, the end of the
+    /// authority in Unix milliseconds, and the fee cap. The caller must check
+    /// them again after a wait.
     pub bounds: Option<(u64, u64, u32)>,
-    /// The contract payment verified from `envelope`, when it is one.
+    /// The contract payment of `envelope`, when it is one.
     pub sac_payment: Option<VerifiedSacPayment>,
 }
 
-/// Payment failures with distinct diagnostic channels.
+/// Why a preparation or a commit failed. The variants keep the wire codes of
+/// the callers apart.
 #[derive(Debug)]
 pub enum PreparationError {
-    /// A failed claimable balance read, or an absent entry on a successful read.
+    /// The claimable balance could not be read, or does not exist when `None`.
     ClaimRead(Option<WalletError>),
-    /// Invalid bid or out-of-range percentile.
+    /// The fee argument or the percentile is invalid.
     Fee(WalletError),
-    /// Readiness or memo check.
+    /// Readiness, the memo check or the second endpoint refused. For a stored
+    /// operation also its intent, its source read and its rebuild.
     Endpoint(WalletError),
-    /// Account, affordability, an amount and fee above `i64`, clock or fee cap.
+    /// An account or trustline read, the fee statistics, the balance, the fee
+    /// cap, the envelope, a contract payment or the clock refused. At a commit
+    /// also the asset.
     Ledger(WalletError),
-    /// Malformed display balance.
+    /// The endpoint reported a malformed balance.
     Balance(WalletError),
-    /// ChangeTrust operation construction failed before the envelope build.
+    /// The trustline operation is invalid.
     ChangeTrust(WalletError),
-    /// Invalid transaction.
+    /// The transaction could not be built.
     Build(WalletError),
 }
 
@@ -2803,12 +2901,14 @@ impl Transfer<'_> {
         payment_payload(self.destination, self.asset, self.amount, fee)
     }
 
-    /// The intent of this payment to a contract address from `source`.
+    /// The intent of this contract payment from `source`.
     ///
     /// # Errors
-    /// The refusals of [`refuse_contract_destination`] and [`classic_intent`];
-    /// `validation.contract_payment_invalid` for a destination that is no
-    /// contract address.
+    ///
+    /// - The refusals of [`refuse_contract_destination`] and
+    ///   [`classic_intent`].
+    /// - `validation.contract_payment_invalid` for a destination that is not a
+    ///   contract.
     pub fn contract_intent(
         &self,
         profile: &Profile,
@@ -2825,7 +2925,10 @@ impl Transfer<'_> {
 }
 
 impl<E: From<PreparationError>, U> Operation<'_, E, U> {
-    /// Include the line even without a balance floor so reserve policy sees existing holdings.
+    /// The trustlines the source read must request.
+    ///
+    /// A trustline change needs its line even without a balance floor, so that
+    /// the reserve rule sees whether the account already holds it.
     pub fn trustline_assets(&self) -> Vec<Asset> {
         match self {
             Self::Trustline(line) => Asset::trustline_request(&line.code, &line.issuer),
@@ -2891,10 +2994,16 @@ impl<E: From<PreparationError>, U> Operation<'_, E, U> {
 }
 
 impl<E: From<PreparationError>> PayPreparation<'_, E> {
-    /// Preserves a waiting envelope byte for byte without consulting the clock.
+    /// Builds the unsigned envelope, or returns the `stored` one unchanged.
+    ///
+    /// Nothing checks `stored` here. It must be the envelope that the record of
+    /// this operation holds, checked before it was stored.
     ///
     /// # Errors
-    /// Reports clock and transaction construction failures separately.
+    ///
+    /// [`PreparationError::ChangeTrust`] for an invalid trustline,
+    /// [`PreparationError::Ledger`] for an unreadable clock, and
+    /// [`PreparationError::Build`] otherwise.
     pub fn assemble(
         &self,
         sequence: i64,
@@ -2942,26 +3051,39 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
         })
     }
 
-    /// The caller must enforce build refusal, the halt marker and freshness,
-    /// then verify endpoint identity before calling.
-    /// The caller also validates the addresses, and an account creation's minimum
-    /// with [`check_starting_balance`].
-    /// On protected profiles pass both the signed cap and the business ID.
-    /// A protected profile without a signed cap refuses. A standard profile
-    /// checks only the profile limit. If another opener wins, its fee is checked too.
-    /// Without the ID the preparation skips lookup. `govern` may return a deadline only for a fresh
-    /// protected envelope. `bind` returns the stored envelope, also one another opener stored first.
+    /// Prepares the operation and stores it before anyone is asked for consent.
     ///
-    /// A payment to a contract address builds and simulates its transfer in
-    /// place of the bid selection, and takes the cap from its policy instead of
-    /// `signed_cap`. A stored envelope is checked and neither built nor simulated.
+    /// The caller must first:
     ///
-    /// For canonical claims, `govern` must witness the fresh candidate before binding.
-    /// Lookup can settle earlier obligations. Only the winner can be offered for consent.
-    /// Fee and floor reads are lazy so a replay needs neither.
+    /// - enforce the halt marker, the freshness of the profile and the refusal
+    ///   of mainnet in a build without `mainnet-write`
+    /// - verify the identity of the endpoint
+    /// - validate the addresses, and the minimum of an account creation with
+    ///   [`check_starting_balance`]
+    /// - pass the signed cap and the operation key on a protected profile.
+    ///   Without the cap a classic operation refuses. Without the key no stored
+    ///   operation is looked up.
+    ///
+    /// The closures have these duties:
+    ///
+    /// - `lookup` finds an earlier operation with the same key before the first
+    ///   read. It returns an error to answer with a finished one, which then
+    ///   costs neither a fee read nor the `floor` read.
+    /// - `govern` runs after the policy and before `bind`. For a claim on a
+    ///   protected profile it must have the balance confirmed by a second
+    ///   endpoint. It may return a deadline only for a new envelope of a
+    ///   protected profile.
+    /// - `bind` stores the operation and returns the stored envelope. That can
+    ///   be the envelope of another caller that stored first. Consent must be
+    ///   asked for the returned envelope only.
+    ///
+    /// A payment to a contract address takes its cap from its policy, not from
+    /// `signed_cap`. Its stored envelope is checked and never simulated again.
     ///
     /// # Errors
-    /// Returns replay, read, policy, assembly and binding failures before publication.
+    ///
+    /// The first refusal of the fee, a read, the policy, the build or a
+    /// closure.
     #[allow(
         clippy::too_many_arguments,
         reason = "the caller supplies its recorder, policy gates and deadline budget"
@@ -3073,7 +3195,6 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
             check_classic_fee_cap_signed(fee, fee_source.clone(), self.profile, signed_cap)
                 .map_err(Ledger)
         };
-        // The build or check above compared the total of a contract payment with its cap.
         if payment.is_none() && !matches!(observed, Observed::Claim(..)) {
             cap()?;
         }
@@ -3161,7 +3282,8 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
                 _ => self.assemble(sequence, fee, None, Some(end))?,
             };
         }
-        // A competing opener can win after lookup. Check the fee of its bytes too.
+        // Another caller can store its envelope after the lookup, so the fee of
+        // the stored one is checked too.
         let (prepared, winner) = bind(operation, xdr)?;
         let facts = if let (Some(payment), Some(pay)) = (&mut payment, contract) {
             if let Some(xdr) = winner
@@ -3205,28 +3327,33 @@ impl<E: From<PreparationError>> PayPreparation<'_, E> {
 }
 
 impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
-    /// Commits the admitted payment, claim, trustline or account creation.
-    /// The caller must compare the stored intent with the requested terms first.
+    /// Commits a prepared operation: checks it again, compares it with a second
+    /// endpoint when that is required, and calls `execute`.
     ///
-    /// The caller must first enforce the halt marker and
-    /// admission, look the operation up and verify the endpoint's identity.
-    /// For a protected profile it passes the signed fee cap and the signed
-    /// thresholds. A protected profile without the cap refuses with
-    /// `validation.classic_fee_cap_required`. A standard profile without it
-    /// checks only the profile limit.
+    /// The caller must first:
     ///
-    /// `authorize` receives the envelope before the witness. It evaluates the
-    /// policy, verifies the approval and returns the end of that authority.
-    /// `rebuild` compares a presented envelope with the caller's terms at the
-    /// source's sequence and the envelope's fee. For a contract payment it
-    /// receives no fee and returns the payment it verified. `execute` spends the nonce
-    /// where the caller holds one, then signs and submits. No check here
-    /// follows it.
+    /// - enforce the halt marker and the admission of the call
+    /// - verify the identity of the endpoint
+    /// - compare a stored intent with the terms of the request
+    /// - pass the signed cap and the signed thresholds on a protected profile.
+    ///   A classic operation refuses there without the cap.
+    ///
+    /// The closures run in this order:
+    ///
+    /// 1. `authorize` receives the envelope, evaluates the policy and verifies
+    ///    the approval. It returns the end of that authority in Unix
+    ///    milliseconds, which limits only a rebuilt envelope.
+    /// 2. `rebuild` runs for a presented envelope only. It must compare the
+    ///    envelope with the caller's terms at the given sequence and fee. A
+    ///    contract payment gets no fee and must be returned.
+    /// 3. `execute` spends the nonce, signs and submits. No check here follows
+    ///    it.
     ///
     /// # Errors
-    /// A stored operation of another chain, source or policy, or one of the
-    /// wrong kind, refuses before the first read. Otherwise returns the first read,
-    /// fee, policy, timing, witness or execution refusal.
+    ///
+    /// A stored operation of another chain, source, policy or kind refuses
+    /// before the first read. Otherwise the first refusal of a check or a
+    /// closure.
     #[allow(
         clippy::too_many_arguments,
         reason = "the caller supplies its terms, policy gates and execution"
@@ -3405,8 +3532,6 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                 .map_err(Ledger)?;
             Ok::<_, PreparationError>((fee, cap))
         };
-        // A stored payment or trustline checks its counterparty before the bid.
-        // A creation has none.
         let mut destination = None;
         let mut issuer = None;
         let bid = match (&route, &operation) {
@@ -3487,7 +3612,8 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                 Some(_) => (None, Observed::Ready(Some(creation_inputs()?))),
                 None => (None, Observed::Create(to, balance)),
             },
-            // A presented contract payment has no inputs before `rebuild` verified it.
+            // A presented contract payment has no inputs until `rebuild`
+            // verified it.
             Observed::Ready((address, ..)) if is_canonical_contract(address) => {
                 let inputs = match &retained {
                     Some(payment) => Some(
@@ -3586,7 +3712,7 @@ impl<'a, C: CheckedChain, E: From<PreparationError>> CommitTerms<'a, C, E> {
                     None => build(context, policy, handle, stored_fee()?, inputs).await?,
                 };
                 let execution_end = handle.execution_expires_at_ms().unwrap_or(u64::MAX);
-                // The first attempt's execution window also bounds a successor.
+                // The window of the first attempt also limits a later attempt.
                 let end = authority_end.min(execution_end);
                 let rebuilt = finalize_canonical(context, &request, provisional, end)
                     .await

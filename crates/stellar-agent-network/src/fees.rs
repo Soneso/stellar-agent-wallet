@@ -1,8 +1,5 @@
-//! Stellar RPC `getFeeStats` typed wrapper for `stellar-agent-network`.
-//!
-//! Provides fee-stats fetching, percentile selection, and classic-fee
-//! resolution for transaction construction.
-//! Selects verified contract total fee bounds and checks full transaction totals.
+//! Fee statistics, the choice of a fee, the fee caps, and the checks of an RPC
+//! URL that a caller supplies.
 
 use std::cmp::Ordering;
 
@@ -23,14 +20,14 @@ use stellar_rpc_client::{FeeStat, GetFeeStatsResponse};
 use crate::client::StellarRpcClient;
 use crate::rpc_endpoint::{ReadClientError, ReadEndpoint, build_read_client};
 
-/// Operation count of the single-operation classic envelopes built by the
-/// CLI and MCP handlers and accepted by the staged decoder.
+/// The number of operations in each classic envelope the wallet builds for a
+/// single payment, claim, trustline or account.
 pub const CLASSIC_SINGLE_OPERATION_COUNT: u32 = 1;
 
-/// Errors returned by [`validate_rpc_url`] and [`validate_profile_rpc_url`].
+/// Why an RPC URL is refused.
 ///
-/// Each variant names the rule the URL breaks and never the URL or any part
-/// of it, because an RPC URL can carry a credential.
+/// A variant names the broken rule and never the URL or a part of it, because
+/// an RPC URL can carry a credential.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RpcUrlError {
@@ -48,22 +45,20 @@ pub enum RpcUrlError {
     NotConfiguredEndpoint,
 }
 
-/// Per-fee-class distribution returned by `getFeeStats`.
-/// Classic fees are normalized per operation; Soroban inclusion fees cover
-/// the transaction's single operation. Fee amounts are in stroops.
+/// One fee distribution of `getFeeStats`, in stroops.
 ///
-/// When this view is serialized, fee fields (`max`, `min`, `mode`, `p10`..`p99`)
-/// are decimal strings, and counts (`transaction_count`, `ledger_count`) are
-/// JSON numbers. All Rust fields remain `u64`.
+/// Classic fees are per operation. Soroban inclusion fees are per transaction,
+/// which holds one operation. The serialized form writes fees as decimal
+/// strings and counts as numbers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeeDistribution {
-    /// Maximum fee observed.
+    /// The highest fee.
     #[serde(with = "stellar_agent_core::wire_stroops::u64")]
     pub max: u64,
-    /// Minimum fee observed.
+    /// The lowest fee.
     #[serde(with = "stellar_agent_core::wire_stroops::u64")]
     pub min: u64,
-    /// Most frequently observed fee.
+    /// The most frequent fee.
     #[serde(with = "stellar_agent_core::wire_stroops::u64")]
     pub mode: u64,
     /// 10th percentile.
@@ -99,30 +94,29 @@ pub struct FeeDistribution {
     /// 99th percentile.
     #[serde(with = "stellar_agent_core::wire_stroops::u64")]
     pub p99: u64,
-    /// Transactions included in the distribution.
+    /// The transactions in the distribution.
     pub transaction_count: u64,
-    /// Consecutive ledgers included in the distribution.
+    /// The consecutive ledgers in the distribution.
     pub ledger_count: u64,
 }
 
-/// Resolved view of `getFeeStats`.
+/// The fee statistics of an endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeeStatsView {
-    /// Classic inclusion fee distribution.
+    /// The classic distribution.
     pub inclusion_fee: FeeDistribution,
-    /// Soroban inclusion fee distribution.
+    /// The Soroban distribution.
     pub soroban_inclusion_fee: FeeDistribution,
-    /// Latest ledger used by the RPC server.
+    /// The latest ledger the endpoint knows.
     pub latest_ledger: u32,
 }
 
 impl FeeStatsView {
-    /// Maps the upstream RPC response into the wallet view.
+    /// Reads the endpoint's answer.
     ///
     /// # Errors
     ///
-    /// Returns [`NetworkError::RpcResponseMalformed`] if any string fee field
-    /// fails to parse as a `u64`.
+    /// [`NetworkError::RpcResponseMalformed`] when a fee is not a `u64`.
     pub(crate) fn from_rpc(response: &GetFeeStatsResponse) -> Result<Self, NetworkError> {
         Ok(Self {
             inclusion_fee: FeeDistribution::from_rpc(&response.inclusion_fee)?,
@@ -155,7 +149,7 @@ impl FeeDistribution {
     }
 }
 
-/// Fee percentile selector for a supplied classic or Soroban distribution.
+/// A percentile of a fee distribution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeePercentile {
     /// p10.
@@ -183,7 +177,7 @@ pub enum FeePercentile {
 }
 
 impl FeePercentile {
-    /// Returns the wire label.
+    /// The label in results, such as `p95`.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -201,7 +195,7 @@ impl FeePercentile {
         }
     }
 
-    /// Selects this percentile from the supplied fee distribution.
+    /// The fee at this percentile.
     #[must_use]
     pub fn select(self, distribution: &FeeDistribution) -> u64 {
         match self {
@@ -219,8 +213,9 @@ impl FeePercentile {
         }
     }
 
-    /// Selects this percentile as a bid, raised to
-    /// [`DEFAULT_CLASSIC_FEE_STROOPS`]; `None` above `u32::MAX`.
+    /// The fee at this percentile as a bid, raised to the protocol minimum
+    /// [`DEFAULT_CLASSIC_FEE_STROOPS`]. `None` when it exceeds `u32::MAX`,
+    /// which the caller must refuse.
     pub(crate) fn select_bid(self, distribution: &FeeDistribution) -> Option<u32> {
         u32::try_from(self.select(distribution))
             .ok()
@@ -228,19 +223,22 @@ impl FeePercentile {
     }
 }
 
-/// Parsed classic fee choice.
+/// How the fee of a transaction is chosen.
+///
+/// For a classic transaction the fee is per operation. For a contract payment
+/// it is the inclusion bid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClassicFeeChoice {
-    /// Use profile/default fee.
+    /// The profile's fee, or the built-in default.
     ProfileDefault,
-    /// Use an explicit per-op fee.
+    /// A fee the caller named, in stroops.
     Explicit(u32),
-    /// Fetch `getFeeStats` and use a percentile.
+    /// A percentile of the endpoint's current fee statistics.
     Auto(FeePercentile),
 }
 
 impl ClassicFeeChoice {
-    /// The fee the caller named, which an intent of a contract payment keeps.
+    /// The fee the caller named. The intent of a contract payment records it.
     #[must_use]
     pub fn explicit(self) -> Option<u32> {
         match self {
@@ -249,8 +247,8 @@ impl ClassicFeeChoice {
         }
     }
 
-    /// The selection label of this choice, whose default comes from
-    /// `default_source`.
+    /// The selection label of this choice. `default_source` is the source of a
+    /// default fee.
     pub(crate) fn label(self, default_source: &FeeSource) -> &'static str {
         match self {
             Self::ProfileDefault => match default_source {
@@ -263,34 +261,36 @@ impl ClassicFeeChoice {
     }
 }
 
-/// Resolved classic fee selection.
+/// The chosen classic fee.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassicFeeSelection {
-    /// Selected per-operation fee in stroops.
-    ///
-    /// Serialized as a decimal string; the Rust field remains `u32`.
+    /// The fee per operation in stroops, serialized as a decimal string.
     #[serde(with = "stellar_agent_core::wire_stroops::u32")]
     pub per_op_stroops: u32,
-    /// Selection label (`explicit`, `profile_default`,
-    /// [`BUILT_IN_DEFAULT_LABEL`], or percentile label).
+    /// The selection label: `explicit`, `profile_default`,
+    /// [`BUILT_IN_DEFAULT_LABEL`] or a percentile.
     pub selected_fee_percentile: String,
 }
 
 /// The selection label of the built-in default fee.
 pub const BUILT_IN_DEFAULT_LABEL: &str = "built_in_default";
 
-/// The argument a refused fee choice names; the rejected text never appears.
+/// The argument that a refused fee choice names. The rejected text never
+/// appears.
 pub(crate) const FEE_FIELD: &str = "fee";
 
-/// The profile field a refused default fee names.
+/// The profile field that a refused default fee names.
 pub const PROFILE_FEE_FIELD: &str = "classic_fee_per_op_stroops";
 
-/// Parses `<integer>`, `auto`, `auto:pNN`, or `None`.
+/// Parses a fee argument: a number of stroops, `auto` (the 95th percentile),
+/// `auto:pNN`, or no argument (the default fee).
+///
+/// The minimum is not checked here; [`resolve_classic_fee_selection`] checks
+/// it.
 ///
 /// # Errors
 ///
-/// Returns [`WalletError::Validation`] for unknown grammar or invalid numeric
-/// values.
+/// [`WalletError::Validation`] for any other text.
 pub fn parse_classic_fee_choice(raw: Option<&str>) -> Result<ClassicFeeChoice, WalletError> {
     let Some(raw) = raw else {
         return Ok(ClassicFeeChoice::ProfileDefault);
@@ -312,9 +312,8 @@ pub fn parse_classic_fee_choice(raw: Option<&str>) -> Result<ClassicFeeChoice, W
         })
 }
 
-/// The fee per operation a [`ClassicFeeChoice::ProfileDefault`] choice gives,
-/// with its source: the profile's `classic_fee_per_op_stroops`, else the
-/// built-in [`DEFAULT_CLASSIC_FEE_STROOPS`].
+/// The default fee per operation with its source: the profile's
+/// `classic_fee_per_op_stroops`, else [`DEFAULT_CLASSIC_FEE_STROOPS`].
 #[must_use]
 pub fn default_classic_fee(profile: &Profile) -> (u32, FeeSource) {
     profile.classic_fee_per_op_stroops.map_or(
@@ -323,12 +322,12 @@ pub fn default_classic_fee(profile: &Profile) -> (u32, FeeSource) {
     )
 }
 
-/// Checks a fee per operation against the protocol minimum,
+/// Refuses a fee per operation below the protocol minimum,
 /// [`DEFAULT_CLASSIC_FEE_STROOPS`].
 ///
 /// # Errors
 ///
-/// Returns [`ValidationError::AmountBelowMinimum`] with `field` for a lower fee.
+/// [`ValidationError::AmountBelowMinimum`], which names `field`.
 pub fn require_minimum_fee(per_op: u32, field: &'static str) -> Result<(), WalletError> {
     if per_op < DEFAULT_CLASSIC_FEE_STROOPS {
         return Err(WalletError::Validation(
@@ -341,15 +340,19 @@ pub fn require_minimum_fee(per_op: u32, field: &'static str) -> Result<(), Walle
     Ok(())
 }
 
-/// Resolves a parsed fee choice. The pair supplies the fee and source for
-/// [`ClassicFeeChoice::ProfileDefault`].
+/// Resolves a fee choice to a fee per operation. The pair gives the default fee
+/// and its source.
+///
+/// No cap applies here; the caller must run [`check_classic_fee_cap_signed`].
 ///
 /// # Errors
 ///
-/// Refuses an explicit fee and a profile default as [`require_minimum_fee`]
-/// does. A default from an envelope is not checked, because its envelope is
-/// already built. Returns a typed validation error when a percentile does not
-/// fit in `u32`.
+/// - The refusal of [`require_minimum_fee`] for an explicit fee and for the
+///   profile's fee. The fee of an envelope is not checked, because that
+///   envelope is already built.
+/// - [`ValidationError::AmountOutOfRange`] when a percentile exceeds
+///   `u32::MAX`.
+/// - The errors of [`fetch_fee_stats`] for a percentile.
 pub async fn resolve_classic_fee_selection(
     client: &StellarRpcClient,
     (default_per_op_stroops, default_source): (u32, FeeSource),
@@ -381,14 +384,11 @@ pub async fn resolve_classic_fee_selection(
     })
 }
 
-/// Names the source of the per-operation fee a parsed choice resolves to,
-/// for the fee-cap refusals of [`check_classic_fee_cap_signed`] and of
-/// [`rebuild_canonical`](crate::operation_entry::rebuild_canonical).
+/// The source of a chosen fee, which a refusal by the fee cap names.
 ///
-/// `default_source` is the source of the fee a [`ClassicFeeChoice::ProfileDefault`]
-/// choice resolves to. This comes from [`default_classic_fee`] or from
-/// [`FeeSource::Envelope`] when paying a prepared envelope's fee.
-/// A rebuild uses the request's `default_fee_source`.
+/// `default_source` is the source of a default fee: that of
+/// [`default_classic_fee`], or [`FeeSource::Envelope`] for the fee of a
+/// prepared envelope.
 #[must_use]
 pub fn classic_fee_source(choice: ClassicFeeChoice, default_source: FeeSource) -> FeeSource {
     match choice {
@@ -400,8 +400,8 @@ pub fn classic_fee_source(choice: ClassicFeeChoice, default_source: FeeSource) -
     }
 }
 
-/// Like [`classic_fee_source`], naming `explicit_argument` when the caller
-/// passed an explicit per-operation fee (for example `"fee"` over MCP).
+/// [`classic_fee_source`], where an explicit fee names the argument
+/// `explicit_argument` that carried it.
 #[must_use]
 pub fn classic_fee_source_for_argument(
     choice: ClassicFeeChoice,
@@ -416,14 +416,16 @@ pub fn classic_fee_source_for_argument(
     }
 }
 
-/// Selects the signed full transaction fee bound for contract transfers.
+/// The total fee cap of a contract transfer under the default protections of
+/// `chain`.
 ///
-/// This chain-only compatibility entry applies default protections for `chain`.
-/// Profile-aware callers use [`contract_transfer_fee_cap_for_requirements`].
+/// It reads protected testnet as standard. A caller with a profile must use
+/// [`contract_transfer_fee_cap_for_requirements`].
 ///
 /// # Errors
-/// Returns `validation.contract_transfer_fee_cap_required` on mainnet without
-/// a cap in the verified policy.
+///
+/// `validation.contract_transfer_fee_cap_required` on mainnet without a signed
+/// cap.
 pub fn contract_transfer_fee_cap(
     chain: Caip2,
     policy: Option<&VerifiedPolicy>,
@@ -431,14 +433,16 @@ pub fn contract_transfer_fee_cap(
     contract_transfer_fee_cap_for_protected(chain.is_mainnet(), policy)
 }
 
-/// Selects the signed full transaction fee bound for contract transfers under `requirements`.
+/// The total fee cap of a contract transfer under `requirements`: the cap the
+/// owner signed in the policy, else the default on standard testnet.
 ///
-/// Standard testnet uses the default when verified metadata has no cap. Protected
-/// profiles require owner-verified consent in both builds.
+/// A protected profile has no default, because only the owner can consent to a
+/// fee that includes resources.
 ///
 /// # Errors
-/// Returns `validation.contract_transfer_fee_cap_required` on protected profiles
-/// without a verified cap.
+///
+/// `validation.contract_transfer_fee_cap_required` for a protected profile
+/// without a signed cap.
 pub fn contract_transfer_fee_cap_for_requirements(
     requirements: ProtectionRequirements,
     policy: Option<&VerifiedPolicy>,
@@ -463,13 +467,15 @@ fn contract_transfer_fee_cap_for_protected(
     }
 }
 
-/// Checks the full transaction fee, including resources and restoration.
+/// Compares the total fee of a contract transfer, resources included, with
+/// `cap`. An equal fee passes.
 ///
-/// Equality passes. This arithmetic check accepts caller-supplied bounds;
-/// the cap's descriptive `signed` flag grants no authority.
+/// The `signed` flag of the cap only describes its origin and proves no
+/// consent.
 ///
 /// # Errors
-/// Returns `validation.contract_transfer_fee_exceeded` above the cap.
+///
+/// `validation.contract_transfer_fee_exceeded` above the cap.
 pub fn check_contract_transfer_fee_cap(
     total_stroops: u64,
     cap: ContractTransferFeeCap,
@@ -480,18 +486,17 @@ pub fn check_contract_transfer_fee_cap(
     Ok(())
 }
 
-/// Checks a classic per-operation fee against the profile's
-/// `classic_max_fee_per_op_stroops` before a stage signs or sends.
+/// Compares a fee per operation with the profile's own cap,
+/// `classic_max_fee_per_op_stroops`. An equal fee passes.
 ///
-/// A fee equal to the cap passes. Standard testnet may omit the cap. Protected
-/// profiles (mainnet and protected testnet) require a stored cap in both builds.
+/// It does not read the signed cap. A write must use
+/// [`check_classic_fee_cap_signed`].
 ///
 /// # Errors
 ///
-/// - [`ValidationError::ClassicFeeCapRequired`] for a protected profile that
-///   sets no cap.
-/// - [`ValidationError::FeeAboveCap`] for a fee above the cap; its text names
-///   `fee_source`.
+/// - [`ValidationError::ClassicFeeCapRequired`] for a protected profile without
+///   a cap.
+/// - [`ValidationError::FeeAboveCap`] above the cap, naming `fee_source`.
 pub fn check_classic_fee_cap(
     per_op: u32,
     fee_source: FeeSource,
@@ -506,11 +511,13 @@ pub fn check_classic_fee_cap(
     }
 }
 
-/// Refuses a per-operation fee above `cap`, given with the bound that sets it.
+/// Refuses a fee per operation above `cap`. An equal fee passes.
+///
+/// `bound` is the place that sets the cap, which the refusal names.
 ///
 /// # Errors
 ///
-/// [`ValidationError::FeeAboveCap`]; its text names `fee_source` and the bound.
+/// [`ValidationError::FeeAboveCap`] above the cap, naming `fee_source` too.
 pub fn check_fee_within(
     per_op: u64,
     (cap, bound): (u32, FeeBound),
@@ -527,7 +534,7 @@ pub fn check_fee_within(
     Ok(())
 }
 
-/// Returns the tighter stored and signed classic fee cap.
+/// The lower of the profile's cap and the `signed` cap.
 #[must_use]
 pub fn effective_classic_fee_cap(profile: &Profile, signed: u32) -> u32 {
     profile
@@ -535,16 +542,18 @@ pub fn effective_classic_fee_cap(profile: &Profile, signed: u32) -> u32 {
         .map_or(signed, |cap| cap.min(signed))
 }
 
-/// Selects the effective classic per-operation fee cap for signed write enforcement.
+/// Selects the cap for the classic fee per operation: the lower of the
+/// profile's cap and the `signed` cap of the policy.
 ///
-/// Protected profiles require a signed cap even when `classic_max_fee_per_op_stroops`
-/// is set; when both exist, the smaller cap governs. Standard profiles accept
-/// either cap or none. The [`FeeBound`] names the profile, the signed policy, or
-/// both when their caps are equal.
+/// A protected profile needs the signed cap even when the profile has its own,
+/// because the owner did not sign the profile. A standard profile may have
+/// either cap or none. The [`FeeBound`] names where the returned cap comes from,
+/// or both places when their caps are equal.
 ///
 /// # Errors
-/// Returns [`ValidationError::ClassicFeeCapRequired`] on a protected profile
-/// without a signed cap.
+///
+/// [`ValidationError::ClassicFeeCapRequired`] for a protected profile without a
+/// signed cap.
 pub fn select_signed_classic_fee_cap(
     profile: &Profile,
     signed: Option<u32>,
@@ -570,12 +579,17 @@ pub fn select_signed_classic_fee_cap(
     Ok(Some((effective_classic_fee_cap(profile, signed), bound)))
 }
 
-/// Checks the tighter of the signed and profile classic fee caps.
+/// Refuses a fee per operation above the cap that
+/// [`select_signed_classic_fee_cap`] gives. An equal fee passes, and so does
+/// every fee of a standard profile without a cap.
 ///
-/// Protected profiles require a signed cap through [`select_signed_classic_fee_cap`].
+/// No second endpoint confirms the fee, because the network never charges more
+/// than the bid.
 ///
 /// # Errors
-/// Refuses a fee above the effective cap or a protected profile without a signed cap.
+///
+/// [`ValidationError::FeeAboveCap`] above the cap, and the refusal of
+/// [`select_signed_classic_fee_cap`].
 pub fn check_classic_fee_cap_signed(
     per_op: u32,
     fee_source: FeeSource,
@@ -588,52 +602,37 @@ pub fn check_classic_fee_cap_signed(
     }
 }
 
-/// Fetches fee stats through a [`StellarRpcClient`].
+/// Reads the fee statistics of the endpoint once.
 ///
 /// # Errors
 ///
-/// Returns [`NetworkError::RpcCredentialRejected`] when the endpoint answers
-/// HTTP 401 or 403, [`NetworkError::RpcUnreachable`] on other RPC failures,
-/// or [`NetworkError::RpcResponseMalformed`] on parse failures.
+/// - [`NetworkError::RpcCredentialRejected`] when the endpoint answers HTTP 401
+///   or 403.
+/// - [`NetworkError::RpcUnreachable`] for other failures of the request.
+/// - [`NetworkError::RpcResponseMalformed`] when a fee does not parse.
 pub async fn fetch_fee_stats(client: &StellarRpcClient) -> Result<FeeStatsView, NetworkError> {
     client.get_fee_stats().await
 }
 
-/// Phase-distinguishing failures returned by [`read_fee_statistics`].
-///
-/// Separates endpoint input/client construction failures from `getFeeStats`
-/// fetch failures so CLI and MCP adapters preserve their existing error
-/// channels and redaction contracts.
+/// Why [`read_fee_statistics`] failed. The two variants let a caller tell a
+/// refused endpoint from a failed request.
 #[derive(Debug, thiserror::Error)]
 pub enum FeeReadCompositionError {
-    /// Endpoint override validation or client construction failed in `build_read_client`.
+    /// The endpoint was refused before any request.
     #[error("{0}")]
     Client(ReadClientError),
-    /// The `getFeeStats` RPC call or response parse failed in [`fetch_fee_stats`].
+    /// The request or the reading of its answer failed.
     #[error("{0}")]
     Fetch(NetworkError),
 }
 
-/// Constructs a client from `endpoint` and fetches Stellar RPC fee statistics once.
-///
-/// Endpoint provenance is supplied explicitly via [`ReadEndpoint`]. This helper
-/// performs no profile resolution, policy evaluation, fee selection, percentile
-/// choice, retry, or signing-key access.
-///
-/// # Order and side effects
-///
-/// 1. Calls `build_read_client` once to admit any profile override origin and
-///    construct one client with exact primary credential binding.
-/// 2. Calls [`fetch_fee_stats`] once and returns the resulting [`FeeStatsView`]
-///    unchanged.
+/// Reads the fee statistics of `endpoint` once.
 ///
 /// # Errors
 ///
-/// - [`FeeReadCompositionError::Client`] when `build_read_client` rejects an
-///   override input, credential, or transport URL before sending any request.
-/// - [`FeeReadCompositionError::Fetch`] when [`fetch_fee_stats`] fails with
-///   HTTP 401/403 credential rejection, transport/RPC failure, or malformed
-///   response fields.
+/// - [`FeeReadCompositionError::Client`] when the URL or the credential of the
+///   endpoint is refused. Nothing was sent then.
+/// - [`FeeReadCompositionError::Fetch`] for the errors of [`fetch_fee_stats`].
 pub async fn read_fee_statistics(
     endpoint: ReadEndpoint<'_>,
 ) -> Result<FeeStatsView, FeeReadCompositionError> {
@@ -643,25 +642,27 @@ pub async fn read_fee_statistics(
         .map_err(FeeReadCompositionError::Fetch)
 }
 
-/// Validates an explicit RPC URL override as an HTTPS URL without credentials.
+/// Requires an absolute HTTPS URL without embedded credentials.
 ///
 /// # Errors
 ///
-/// Returns [`RpcUrlError`] if the URL is malformed, non-HTTPS, or credentialed.
+/// The broken rule as an [`RpcUrlError`].
 pub fn validate_rpc_url(url: &str) -> Result<(), RpcUrlError> {
     validate_rpc_url_inner(url, false)
 }
 
-/// Validates that `url` carries no credentials and has the same scheme, host,
-/// and port as an endpoint configured on `profile` (`rpc_url`,
-/// `secondary_rpc_url`, or `oracle_provider_url`).
+/// Requires that `url` carries no credentials and shares scheme, host and port
+/// with an endpoint of `profile`: primary, secondary or oracle.
+///
+/// A caller can therefore not send the profile's request to a host the profile
+/// does not name. The scheme is only compared, so a plain HTTP URL passes when
+/// the profile names one.
 ///
 /// # Errors
 ///
-/// Returns [`RpcUrlError::InvalidUrl`] when `url` is not an absolute URL with a
-/// host, [`RpcUrlError::CredentialsInUrl`] when `url` carries embedded
-/// credentials, or [`RpcUrlError::NotConfiguredEndpoint`] when no endpoint
-/// configured on `profile` shares its scheme, host, and port.
+/// - [`RpcUrlError::InvalidUrl`] for a URL without a host.
+/// - [`RpcUrlError::CredentialsInUrl`] for embedded credentials.
+/// - [`RpcUrlError::NotConfiguredEndpoint`] when no endpoint matches.
 pub fn validate_profile_rpc_url(url: &str, profile: &Profile) -> Result<(), RpcUrlError> {
     let parsed = url::Url::parse(url).map_err(|_| RpcUrlError::InvalidUrl)?;
     if parsed.username() != "" || parsed.password().is_some() {
@@ -731,8 +732,7 @@ fn validate_rpc_url_inner(url: &str, allow_loopback: bool) -> Result<(), RpcUrlE
 
     let host = parsed.host_str().ok_or(RpcUrlError::InvalidUrl)?;
 
-    // `url::Url::host_str` returns IPv6 hosts in bracketed form (`[::1]`), so the
-    // loopback set matches that form rather than a bare `::1`.
+    // `Url::host_str` returns an IPv6 host in brackets.
     let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
     if allow_loopback && is_loopback {
         return Ok(());

@@ -15,65 +15,47 @@ name = "stellar_agent_network"
 
 [features]
 live-platform-keyring = ["test-helpers"]
-# Enables mainnet-write in core and gates the authorized mainnet write paths
-# of network. Disabled by default.
+# Builds the authorized mainnet write paths.
 mainnet-write = ["stellar-agent-core/mainnet-write"]
 
-# Enables `friendbot::fund_with_friendbot_allowing_loopback`,
-# `validate_rpc_url_allowing_loopback`, and loopback addresses in the
-# counterparty fetch address check, for cross-crate tests that point a
-# wiremock server at loopback. Never enable this feature in production or
-# release builds: loopback hosts stay outside the production allow-list.
+# Lets the Friendbot helper, the RPC URL check and the counterparty fetch accept
+# loopback addresses, for tests with a local mock server. Never enable in
+# production or release builds: loopback hosts stay outside the production
+# allow-list.
 test-loopback = []
 
 # Exposes the test-only counters and fault points of the client, submission and
-# signing paths, such as `client::constructions_on_this_thread`, the per-thread
-# count of `StellarRpcClient` constructions that shows whether a command reads
-# and sends through one client. The opt-in send counter of an acceptance child
-# resolves its home through
-# `stellar_agent_core::profile::schema::sandboxed_override`, so the feature
-# enables `stellar-agent-core/test-helpers`. Enable only in
-# `[dev-dependencies]` or via `cargo test --features test-hooks`.
+# signing paths. The send counter of an acceptance child resolves its home
+# through `stellar_agent_core::profile::schema::sandboxed_override`, so the
+# feature enables the test helpers of core. Never enable in production or
+# release builds.
 test-hooks = ["stellar-agent-core/test-helpers"]
 
-# Exposes test-only public helpers (e.g. `counterparty::cache::read_cache_entry`,
-# gated with `#[cfg(any(test, feature = "test-helpers"))]`) so they do not
-# appear in production builds. Enable only in `[dev-dependencies]` or via
-# `cargo test --features test-helpers`; never enable in production or release
+# Exposes test-only public helpers, such as
+# `counterparty::cache::read_cache_entry`. Never enable in production or release
 # builds.
 test-helpers = ["dep:stellar-agent-test-support", "dep:wiremock", "stellar-agent-core/test-helpers", "stellar-agent-headless-keyring/test-helpers"]
 
-# Gate live testnet acceptance tests (`oracle_outcome_testnet_acceptance`).
-# Run with: cargo test -p stellar-agent-network --features testnet-acceptance,test-hooks
+# Builds the live suite `oracle_outcome_testnet_acceptance`, which also needs
+# `test-hooks`.
 testnet-acceptance = ["test-helpers"]
 
 [dependencies]
 stellar-agent-core = { workspace = true }
-# The accessors of a Soroban authorization preimage, which the checked-chain
-# intent check reads its network id and invocation through.
 stellar-agent-soroban-auth = { workspace = true }
 stellar-agent-xdr-limits = { workspace = true }
-# jsonrpsee-core issues the raw `getTransaction` request through the RPC
-# client's transport (`ClientT::request`, behind the `client` feature) and
-# builds Error::JsonRpc fixtures in retry.rs unit tests. The pin must match the
-# version stellar-rpc-client resolves (jsonrpsee 0.26) so the two resolve to
-# one crate instance and the `From` impl on `stellar_rpc_client::Error`
-# applies; otherwise two distinct `ClientError` types exist in the binary.
-# `http-helpers` names `HttpError`, which the HTTP transport uses to report an
-# answer body that is not JSON or exceeds the size limit; jsonrpsee-http-client
-# enables the same feature on the same instance.
+# Must match the version stellar-rpc-client resolves. Otherwise the binary holds
+# two distinct `ClientError` types and the `From` impl on
+# `stellar_rpc_client::Error` does not apply. `client` supplies the raw
+# `getTransaction` request. `http-helpers` supplies `HttpError`, which reports
+# an answer body that is not JSON or exceeds the size limit.
 jsonrpsee-core = { version = "=0.26.0", features = ["client", "http-helpers"] }
-# The HTTP transport's own error type, which carries the status of a rejected
-# answer inside jsonrpsee's boxed transport error. Same pin and instance as the
-# one stellar-rpc-client resolves; no transport feature is enabled here.
+# Supplies the HTTP status of a rejected answer. Must match the version
+# stellar-rpc-client resolves; it selects the transport features.
 jsonrpsee-http-client = { version = "=0.26.0", default-features = false }
-# Header names and values for a provider credential sent as a request header.
-# The same `http` instance stellar-rpc-client takes its `HeaderMap` from.
+# Must match the version stellar-rpc-client takes its `HeaderMap` from.
 http = "=1.4.2"
-# Identifies a streamed response that exceeds the transport limit.
 http-body-util = "=0.1.3"
-# Opt-in headless keyring store: init_platform_keyring_store dispatches
-# here when STELLAR_AGENT_KEYRING_BACKEND is set.
 stellar-agent-headless-keyring = { workspace = true }
 stellar-rpc-client = { workspace = true }
 stellar-baselib = { workspace = true }
@@ -90,38 +72,26 @@ stellar-ledger = { workspace = true }
 zeroize = { workspace = true }
 async-trait = { workspace = true }
 ed25519-dalek = { workspace = true }
-# SHA-256 for the SEP-23 signing payload (TransactionSignaturePayload hash).
 sha2 = { workspace = true }
-# URL parsing for friendbot endpoint validation.
 url = { workspace = true }
-# Cross-platform keyring access; platform backends are conditional deps below
-# that initialize the default store at startup via `init_platform_keyring_store`.
 keyring-core = { workspace = true }
-# HMAC-SHA-256 for counterparty-cache integrity.
 hmac = { workspace = true }
-# Constant-time comparison for HMAC tag verification (timing side-channel defense).
+# Compares the HMAC tag of the counterparty cache in constant time, never with
+# `==`.
 subtle = { workspace = true }
-# Atomic temp-file writes for the cache write path (temp + rename).
 tempfile = { workspace = true }
-# Base64 for the HMAC key stored in the keyring.
 base64 = { workspace = true }
-# Format-preserving TOML editor for SEP-1 parsing.
 toml_edit = { workspace = true }
-# OS CSPRNG for HMAC key generation during lazy-mint.
 rand_core = { workspace = true }
-# Request identifiers of the accounting-expiry audit rows.
 uuid = { workspace = true }
 
-# macOS Keychain backend (Security.framework legacy keychain).
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { workspace = true, features = ["keychain"] }
 
-# Linux Secret Service backend (GNOME Keyring / KWallet via D-Bus).
-# `crypto-rust` avoids a native openssl dep; `vendored` avoids a system dbus dep.
+# `crypto-rust` avoids a native OpenSSL, `vendored` a system libdbus.
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus-secret-service-keyring-store = { workspace = true, features = ["crypto-rust", "vendored"] }
 
-# Windows Credential Manager backend.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-native-keyring-store = { workspace = true }
 
@@ -136,33 +106,24 @@ optional = true
 
 [dev-dependencies]
 toml = { workspace = true }
-# Path-only self-reference: enables this crate's own test helpers for its
-# integration tests, which build window-store fixtures at explicit paths.
-# Naming no version, it is stripped from the published manifest.
+# Path-only self-reference: it enables this crate's own test features for the
+# integration tests. It names no version, so cargo strips it from the published
+# manifest.
 stellar-agent-network = { path = ".", features = ["test-helpers", "test-loopback"] }
 stellar-agent-core = { path = "../stellar-agent-core", features = ["test-helpers"] }
 syn = { workspace = true, features = ["visit"] }
 proc-macro2 = { workspace = true, features = ["span-locations"] }
 stellar-agent-test-support = { path = "../stellar-agent-test-support", features = ["wiremock-helpers", "test-helpers"] }
-# STELLAR_AGENT_HOME override on headless_keyring_path, for the
-# headless-dispatch test and scoped DPAPI protect-result injection.
 stellar-agent-headless-keyring = { path = "../stellar-agent-headless-keyring", features = ["test-helpers"] }
-# The runtime's real toolset grant lease and the installation writers it
-# excludes, for the restricted submission tests of the checked resolver.
 stellar-agent-toolsets-install = { path = "../stellar-agent-toolsets-install", features = ["test-helpers"] }
 stellar-agent-toolsets-runtime = { path = "../stellar-agent-toolsets-runtime", features = ["test-helpers"] }
 wiremock = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "test-util"] }
-# CaptureWriter-backed subscriber in tests/network/redaction_audit.rs.
 tracing-subscriber = { workspace = true }
-# The `log` bridge of the trace probe in tests/network/rpc_credential_placement.rs.
 tracing-log = { workspace = true }
-# ledger-apdu provides the APDUAnswer / APDUCommand types used in hardware
-# signing tests. Pinned to the version stellar-ledger resolves (via
-# ledger-transport 0.10) so the types are one instance, not two.
+# Pinned to the version stellar-ledger resolves through ledger-transport, so
+# both name the same APDU types.
 ledger-apdu = "=0.10.0"
-# Keyring integration tests share a process-global default store; #[serial]
-# serializes them so parallel runs do not race on the global state.
 serial_test = { workspace = true }
 trybuild = { workspace = true }
 

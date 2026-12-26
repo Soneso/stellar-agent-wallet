@@ -1,13 +1,10 @@
 //! Provider credentials of RPC clients built for a profile's endpoints.
 //!
-//! A profile's provider record for a role can name a keyring entry and a
-//! placement for that role's endpoint. A binding pairs the role's endpoint
-//! URL (`Profile::role_url`) with the credential its record names
-//! (`Providers::credential`). A client built through this module carries
-//! that credential only when the caller's URL equals the profile's URL for
-//! the role byte for byte. The credential is read from the keyring when the
-//! client is built. A URL supplied by a CLI flag or tool input keeps this
-//! exact binding rule. Without a matching binding no keyring entry is opened.
+//! A provider record can name a keyring credential for its role's endpoint. A
+//! client carries that credential only when its URL equals the profile's URL for
+//! the role byte for byte. For any other URL, such as a CLI flag or a tool
+//! argument, no keyring entry is opened, so an agent cannot forward a provider
+//! key to an endpoint of its choice.
 
 use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_core::profile::schema::{
@@ -20,35 +17,35 @@ use crate::redact::redact_url_authority;
 
 /// Provenance of an endpoint used by a balance or fee utility.
 pub enum ReadEndpoint<'a> {
-    /// A standalone URL admitted by the surface's existing URL rules, without credentials.
+    /// A URL the caller has validated; its client carries no credential.
     Standalone(String),
-    /// An already resolved context, retaining its primary binding and transport routes.
+    /// A resolved context, with its primary credential and transport routes.
     Context(crate::NetworkContext),
-    /// A profile fee read whose optional URL must match a configured endpoint origin.
+    /// A fee read for a profile, with an optional URL override.
     ProfileFee {
-        /// Existing profile-bound context, including its selected default URL.
+        /// The profile's context, which supplies the default URL and the credential.
         context: &'a crate::NetworkContext,
-        /// Active security profile used only for override admission.
+        /// The profile whose endpoints an override must match in scheme, host, and port.
         profile: &'a Profile,
-        /// Full override URL, or the context's selected URL when absent.
+        /// The override URL, or `None` for the context's own URL.
         rpc_url: Option<&'a str>,
     },
 }
 
-/// Distinguishes endpoint input refusals from credential or transport construction failures.
+/// Why a read client was not built.
 #[derive(Debug, thiserror::Error)]
 pub enum ReadClientError {
-    /// An explicit profile fee URL fails the existing origin or credential rule.
+    /// The override URL carries userinfo or matches no endpoint of the profile.
     #[error("{0}")]
     InvalidInput(crate::fees::RpcUrlError),
-    /// Client construction fails with its existing wallet error.
+    /// The credential or the transport failed; holds the wallet error unchanged.
     #[error("{0}")]
     Construction(WalletError),
 }
 
 impl ReadClientError {
-    /// Maps an input refusal to a configuration error naming the supplied argument.
-    /// Credential and transport failures retain their original wallet error.
+    /// Maps a refused URL to `validation.config_invalid` naming `argument`. A
+    /// construction failure keeps its own error.
     #[must_use]
     pub fn into_wallet_error(self, argument: &'static str) -> WalletError {
         match self {
@@ -64,15 +61,15 @@ impl ReadClientError {
     }
 }
 
-/// Builds a read client without fetching, resolving profiles, or evaluating policy.
+/// Builds a read client without sending a request.
 ///
-/// Profile overrides change only the context's selected URL. Primary credentials
-/// remain bound byte for byte to the stored primary URL, independently of origin admission.
-/// Context transport routes apply to both default and overridden fee reads.
+/// An override is checked before any keyring access. It changes only the URL:
+/// the primary credential stays bound to the stored primary URL, so an
+/// override with the same origin but another path carries none.
 ///
 /// # Errors
-/// Returns [`ReadClientError::InvalidInput`] before construction for an invalid override.
-/// Returns [`ReadClientError::Construction`] for existing credential or transport failures.
+/// [`ReadClientError::InvalidInput`] for a refused override, and
+/// [`ReadClientError::Construction`] for a credential or transport failure.
 pub(crate) fn build_read_client(
     endpoint: ReadEndpoint<'_>,
 ) -> Result<StellarRpcClient, ReadClientError> {
@@ -98,27 +95,18 @@ pub(crate) fn build_read_client(
 
 /// The keyring credential a profile configures for one role's endpoint.
 ///
-/// Holds the role's endpoint URL as the profile states it, the keyring entry,
-/// and the placement; never the credential value. `Debug` prints the URL as
-/// scheme, host, and port only, because a URL may hold a key in its path or
-/// query.
+/// It never holds the credential value. `Debug` prints the URL as scheme, host,
+/// and port only, because a URL may hold a key in its path or query.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RpcCredentialBinding {
-    /// The endpoint URL the credential belongs to.
     pub(crate) url: String,
-    /// The keyring entry holding the credential.
     pub(crate) entry: KeyringEntryRef,
-    /// Where requests carry the credential.
     pub(crate) placement: RpcCredentialPlacement,
 }
 
 impl RpcCredentialBinding {
-    /// The binding of `role` in `profile`: the role's endpoint URL (`rpc_url`,
-    /// `secondary_rpc_url`, or `oracle_provider_url`) with the credential its
-    /// provider record names.
-    ///
-    /// Returns `None` when the role has no URL, no record, or a record
-    /// without a credential.
+    /// The binding of `role` in `profile`. `None` when the role has no URL, no
+    /// record, or a record without a credential.
     #[must_use]
     pub(crate) fn for_role(profile: &Profile, role: ProviderRole) -> Option<Self> {
         let url = profile.role_url(role)?;
@@ -141,23 +129,7 @@ impl std::fmt::Debug for RpcCredentialBinding {
     }
 }
 
-/// Builds the RPC client for `url`.
-///
-/// When `binding` belongs to `url`, compared byte for byte, the credential
-/// is read from the keyring and the client carries it
-/// ([`StellarRpcClient::with_credential`]). Otherwise the client carries no
-/// credential and no keyring entry is opened.
-///
-/// # Errors
-///
-/// - The keyring errors of [`read_rpc_credential`]: `auth.keyring_not_found`
-///   the other keyring codes, and [`NetworkError::RpcCredentialInvalid`].
-/// - [`NetworkError::RpcCredentialUnusable`] when the credential cannot be
-///   sent to the endpoint.
-/// - [`NetworkError::RpcUnreachable`] when the transport refuses the URL.
-///
-/// [`is_credential_error`] tells the credential failures from the transport
-/// failure.
+/// The errors are those of [`profile_rpc_client`].
 pub(crate) fn rpc_client(
     url: &str,
     binding: Option<&RpcCredentialBinding>,
@@ -174,22 +146,19 @@ pub(crate) fn rpc_client(
 /// Builds the RPC client for `url` with the credential `profile` configures
 /// for `role`.
 ///
-/// When `url` equals the role's URL in `profile` byte for byte and the role's
-/// provider record names a credential, the credential is read from the
-/// keyring and the client carries it
-/// ([`StellarRpcClient::with_credential`]). Otherwise the client carries no
-/// credential and no keyring entry is opened.
+/// The client carries the credential only when `url` equals the role's URL in
+/// `profile` byte for byte. Otherwise no keyring entry is opened.
 ///
 /// # Errors
 ///
-/// - The keyring errors of [`read_rpc_credential`]: `auth.keyring_not_found`
-///   the other keyring codes, and [`NetworkError::RpcCredentialInvalid`].
+/// - The keyring errors of [`read_rpc_credential`], and
+///   [`NetworkError::RpcCredentialInvalid`] for a stored value that breaks the
+///   value rules.
 /// - [`NetworkError::RpcCredentialUnusable`] when the credential cannot be
 ///   sent to the endpoint.
 /// - [`NetworkError::RpcUnreachable`] when the transport refuses the URL.
 ///
-/// [`is_credential_error`] tells the credential failures from the transport
-/// failure.
+/// [`is_credential_error`] tells the credential failures from the last one.
 pub fn profile_rpc_client(
     profile: &Profile,
     role: ProviderRole,
@@ -202,8 +171,8 @@ pub fn profile_rpc_client(
 /// than the transport: a keyring failure, a stored value the wallet refuses,
 /// or a credential the client cannot send.
 ///
-/// Every transport construction failure is
-/// [`NetworkError::RpcUnreachable`], so the split is exact.
+/// It does not cover [`NetworkError::RpcCredentialRejected`], which only a
+/// request returns.
 #[must_use]
 pub fn is_credential_error(error: &WalletError) -> bool {
     matches!(

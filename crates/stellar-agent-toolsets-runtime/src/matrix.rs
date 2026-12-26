@@ -1,138 +1,50 @@
-//! Capability→tool matrix, gated capability→tool matrix, and explicit signing
-//! denylist.
+//! The tools that each capability reaches.
 //!
-//! The UNGATED matrix ([`grants_for_capability`] / [`ALL_MATRIX_ENTRIES`]) is
-//! the admission path for non-signing toolset actions. Tools NOT listed here are
-//! default-denied regardless of what capabilities a toolset declares.
+//! There are two separate tables. The ungated table ([`ALL_MATRIX_ENTRIES`])
+//! holds tools that neither sign nor submit. The gated table
+//! ([`GATED_MATRIX_ENTRIES`]) holds tools that sign, which also need a
+//! first-invoke grant. A tool in neither table is refused.
 //!
-//! The GATED matrix ([`GATED_MATRIX_ENTRIES`]) is a SEPARATE tier for
-//! signing-adjacent capabilities. It routes `SignPayment → stellar_pay_commit`
-//! and `SignRuleCreate → stellar_rule_create_commit` ONLY through the
-//! first-invoke gate. Both tools STAY in `SIGNING_DENYLIST`; `resolve_action`
-//! resolves neither capability; the ungated `ALL_MATRIX_ENTRIES` invariant tests
-//! iterate the ungated tier only.
+//! # Changing the tables
 //!
-//! ## Security invariants
+//! - A tool in the ungated table must not sign, submit or change a policy, and it
+//!   must be registered with `destructive_hint == false`. If it gains such a step,
+//!   remove it from the table in the same change.
+//! - A gated tool must stay in [`SIGNING_DENYLIST`] and out of the ungated
+//!   table, or a toolset could reach it without a grant.
 //!
-//! ### Ungated tier
-//!
-//! 1. `{ungated matrix grant tools} ∩ {SIGNING_DENYLIST} = ∅` by literal name.
-//! 2. Every ungated matrix tool name EXISTS in the static `inventory` registry.
-//! 3. Every SIGNING_DENYLIST name EXISTS in the static `inventory` registry
-//!    (so the denylist cannot silently rot into referencing renamed/removed tools).
-//! 4. Every ungated matrix tool has `destructive_hint == false` (transitive-signing lock).
-//!
-//! ### Gated tier
-//!
-//! 5. The gated tool (`stellar_pay_commit`) IS in `SIGNING_DENYLIST`; this is
-//!    INTENTIONAL and is the load-bearing invariant proving the ungated path is
-//!    blocked. The gated tier is NOT in `ALL_MATRIX_ENTRIES`.
-//! 6. The gated tool is reachable ONLY via (four-part check AND a current
-//!    first-invoke grant); the MCP server's integration suite verifies the
-//!    end-to-end gate, because it links the full tool inventory.
-//! 7. `SignPayment` grant ∩ {sep43/sep53 bare-sign tools} = ∅.
-//! 8. The gated tool exists in the static `inventory` registry.
-//! 9. `{flattened GATED_MATRIX_ENTRIES tools} ⊆ SIGNING_DENYLIST` (structural
-//!    proof that no gated tool is reachable via the ungated path). Asserted by
-//!    `gated_matrix_entries_subset_of_signing_denylist`.
-//!
-//! ### Denylist completeness
-//!
-//! 10. Every registry tool with `destructive_hint == true` is in
-//!     `SIGNING_DENYLIST` (the converse of invariant 4: a destructive tool
-//!     cannot be added to the registry without being denied to the ungated
-//!     tier). Asserted by `every_destructive_registry_tool_is_in_the_denylist`.
-//!
-//! Inventory-based checks (invariants 2, 3, 4, 8 and 10 above) require the
-//! full MCP tool inventory at link time and therefore live in the MCP server's
-//! integration suite.
-//!
-//! **Adding a new tool to the ungated matrix requires:**
-//! - Confirming it is NOT a signing/key/policy-mutation tool.
-//! - Adding it to the appropriate capability grant array below.
-//! - Adding a test that verifies it is NOT in `SIGNING_DENYLIST`.
-//! - Verifying it has `destructive_hint == false` in the registry.
-//!
-//! **Adding a new tool to the GATED matrix requires:**
-//! - Confirming it IS a signing-adjacent tool that should remain in `SIGNING_DENYLIST`.
-//! - Adding the capability → `[tool_name]` entry to `GATED_MATRIX_ENTRIES`.
-//! - The tool MUST NOT appear in `ALL_MATRIX_ENTRIES` (ungated tier).
-//! - A new `ApprovalKind` arm may be required if the grant shape differs.
-//!
-//! ## Adding a signer to an ungated-matrix-listed tool
-//!
-//! If a future implementation of an ungated matrix tool adds signing or
-//! submission behaviour (e.g. `stellar_pay` gets an optional sign flag), REMOVE
-//! that tool from its matrix grant row before merging. The precedent: signing
-//! lives only in `*_commit` / `sep4x_sign_*` / `sep53_sign_*` tools, NEVER in
-//! `stellar_pay`.
+//! The `toolsets_matrix_invariants` tests of `stellar-agent-mcp` compare the
+//! ungated table and the denylist with the registered tools, because only that
+//! crate links all of them. The tests of this module check that each gated tool is
+//! in the denylist.
 
 use stellar_agent_toolsets::Capability;
 
-// ── ReadBalance grant ─────────────────────────────────────────────────────────
-
-/// Tools granted by [`Capability::ReadBalance`].
-///
-/// - `stellar_balances`: read native XLM + trustline balances.
+/// Tools of [`Capability::ReadBalance`].
 pub const READ_BALANCE_GRANTS: &[&str] = &["stellar_balances"];
 
-// ── ProposeTransaction grant ──────────────────────────────────────────────────
-
-/// Tools granted by [`Capability::ProposeTransaction`].
+/// Tools of [`Capability::ProposeTransaction`].
 ///
-/// - `stellar_pay`: simulate/build an UNSIGNED payment envelope ONLY.
-///   `stellar_pay_commit` is EXPLICITLY excluded (that is the sign+submit tool).
-/// - `stellar_claim`: simulate/build an UNSIGNED `ClaimClaimableBalance`
-///   envelope ONLY. `stellar_claim_commit` is EXPLICITLY excluded (that is the
-///   sign+submit tool; it is denylist-only, unreachable via toolset routing).
-/// - `stellar_rule_create`: resolve/simulate an agent-proposed
-///   `add_context_rule` installation ONLY (mints a pending approval; installs
-///   nothing). `stellar_rule_create_commit` is EXPLICITLY excluded; that is
-///   the gated sign+submit tool, reachable only via `Capability::SignRuleCreate`'s
-///   gated tier.
-///
-/// **Invariant**: `stellar_pay_commit` / `stellar_claim_commit` /
-/// `stellar_rule_create_commit` MUST NOT appear here. If any propose tool
-/// ever gains an integrated sign step, remove it from this list immediately.
+/// They build and simulate. The matching `*_commit` tools sign and submit, so
+/// they must not be listed here.
 pub const PROPOSE_TRANSACTION_GRANTS: &[&str] =
     &["stellar_pay", "stellar_claim", "stellar_rule_create"];
 
-// ── SuggestDestination grant ──────────────────────────────────────────────────
-
-/// Tools granted by [`Capability::SuggestDestination`].
-///
-/// - `stellar_sep47_discover`: SEP-47 claim-discovery (read-only).
-/// - `stellar_sep48_preview_invocation`: SEP-48 typed-preview (read-only).
-/// - `stellar_sep7_parse_uri`: SEP-7 inbound URI parse + verify (read-only).
+/// Tools of [`Capability::SuggestDestination`], which only read.
 pub const SUGGEST_DESTINATION_GRANTS: &[&str] = &[
     "stellar_sep47_discover",
     "stellar_sep48_preview_invocation",
     "stellar_sep7_parse_uri",
 ];
 
-// ── ObserveEvent grant ────────────────────────────────────────────────────────
-
-/// Tools granted by [`Capability::ObserveEvent`].
+/// Tools of [`Capability::ObserveEvent`].
 ///
-/// EMPTY: `ObserveEvent` grants no tool, so every action under it refuses.
+/// The list is empty, so a toolset that declares only this capability can run
+/// nothing.
 pub const OBSERVE_EVENT_GRANTS: &[&str] = &[];
 
-// ── ReadRules grant ───────────────────────────────────────────────────────────
-
-/// Tools granted by [`Capability::ReadRules`].
-///
-/// - `stellar_rules_list`: enumerate active context rules (read-only).
-/// - `stellar_rules_get`: read a single context rule's metadata and, when
-///   exactly one spending-limit policy identifies, its budget snapshot
-///   (read-only).
-///
-/// Separately grantable from `read-balance`: rule visibility and balance
-/// visibility are distinct concerns.
 const READ_RULES_GRANTS: &[&str] = &["stellar_rules_list", "stellar_rules_get"];
 
-// ── Flat matrix entries for iteration ────────────────────────────────────────
-
-/// The per-capability grant arrays of the UNGATED matrix, in matrix order.
 const UNGATED_GRANTS: [(Capability, &[&str]); 5] = [
     (Capability::ReadBalance, READ_BALANCE_GRANTS),
     (Capability::ProposeTransaction, PROPOSE_TRANSACTION_GRANTS),
@@ -141,14 +53,12 @@ const UNGATED_GRANTS: [(Capability, &[&str]); 5] = [
     (Capability::ReadRules, READ_RULES_GRANTS),
 ];
 
-/// The number of (tool, capability) pairs in the UNGATED matrix.
 const UNGATED_ENTRY_COUNT: usize = READ_BALANCE_GRANTS.len()
     + PROPOSE_TRANSACTION_GRANTS.len()
     + SUGGEST_DESTINATION_GRANTS.len()
     + OBSERVE_EVENT_GRANTS.len()
     + READ_RULES_GRANTS.len();
 
-/// Flattens [`UNGATED_GRANTS`] into (tool, granting capability) pairs.
 const fn flatten_ungated_grants() -> [(&'static str, Capability); UNGATED_ENTRY_COUNT] {
     let mut entries = [("", Capability::ReadBalance); UNGATED_ENTRY_COUNT];
     let mut next = 0;
@@ -166,176 +76,102 @@ const fn flatten_ungated_grants() -> [(&'static str, Capability); UNGATED_ENTRY_
     entries
 }
 
-/// All (action_name, granting_capability) pairs in the matrix, built from the
-/// per-capability grant arrays.
+/// The ungated table as pairs of a tool and the capability that grants it.
 pub const ALL_MATRIX_ENTRIES: &[(&str, Capability)] = &flatten_ungated_grants();
 
-// ── GATED capability→tool matrix ─────────────────────────────────────────────
-//
-// THIS IS A SEPARATE TIER from the ungated matrix above. It maps
-// signing-adjacent capabilities that are:
-//   (a) NOT in `ALL_MATRIX_ENTRIES` (the ungated matrix),
-//   (b) NOT reachable via `resolve_action`,
-//   (c) reachable ONLY through the first-invoke gate. Payment approval follows
-//       the composed policies; rule creation requires per-proposal approval.
-//
-// `stellar_pay_commit` STAYS in `SIGNING_DENYLIST`; this is load-bearing.
-// The test `gated_matrix_entries_subset_of_signing_denylist` asserts
-// `{flattened GATED_MATRIX_ENTRIES tools} ⊆ SIGNING_DENYLIST`, which is the
-// structural proof that no gated tool is reachable via the ungated path.
-// All gated-tier invariant tests iterate the flattened GATED_MATRIX_ENTRIES
-// directly so they stay in sync with the routing source of truth.
-
-/// The single gated-tier entry for `SignPayment`.
+/// Gated tools of [`Capability::SignPayment`].
 ///
-/// `stellar_pay_commit` routes through the first-invoke gate ONLY. It MUST
-/// remain in `SIGNING_DENYLIST` so the ungated `resolve_action` path is
-/// permanently blocked.
+/// A tool that signs what it is given, such as the SEP-43 and SEP-53 tools, must
+/// not be listed. The grant covers a destination, an asset and an amount, and such
+/// a tool can sign something else.
 const SIGN_PAYMENT_GATED_TOOLS: &[&str] = &["stellar_pay_commit"];
 
-/// Sentinel `authoritative_asset` value for `resolve_toolset_gated`
-/// calls routing `sign-rule-create`.
+/// The asset that a `sign-rule-create` call passes to
+/// [`resolve_toolset_gated`](crate::resolve_toolset_gated).
 ///
-/// The `ToolsetFirstInvokeGate` / grant-matching machinery is payment-shaped
-/// (destination + asset + amount bucket); `sign-rule-create` repurposes
-/// `authoritative_destination` to carry the smart-account C-strkey (see
-/// [`SIGN_RULE_CREATE_GATED_TOOLS`]) but has no real "asset" concept, so this
-/// fixed, code:issuer-shaped sentinel is used instead of a real asset. The
-/// issuer half is `stellar_agent_core::constants::SIMULATE_SENTINEL_G` (the
-/// well-known all-zero-key sentinel used elsewhere in this codebase for
-/// simulate-only / non-real account references), never a real trustline
-/// issuer.
+/// Grants are shaped for payments, and a rule has no asset. This fixed value
+/// has the form of an asset, and its issuer is
+/// [`SIMULATE_SENTINEL_G`](stellar_agent_core::constants::SIMULATE_SENTINEL_G),
+/// the address of the all-zero key.
 pub const SIGN_RULE_CREATE_ASSET_SENTINEL: &str =
     "RULECREATE:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 
-/// Sentinel `authoritative_amount_stroops` value for `sign-rule-create` gated
-/// calls. The amount dimension carries no independent meaning for rule
-/// creation; a fixed positive value keeps the (required-positive) bucket
-/// check satisfied and makes every `sign-rule-create` grant/invoke land in
-/// the SAME `[0, 1]` bucket, so re-prompting is driven entirely by
-/// `authoritative_destination` (the smart account), not by this value.
+/// The amount that a `sign-rule-create` call passes to
+/// [`resolve_toolset_gated`](crate::resolve_toolset_gated).
+///
+/// The value is fixed and positive, so each rule grant has the same amount
+/// range. A new prompt then depends on the smart account and not on the amount.
 pub const SIGN_RULE_CREATE_AMOUNT_SENTINEL: i64 = 1;
 
-/// The single gated-tier entry for `SignRuleCreate`.
-///
-/// `stellar_rule_create_commit` routes through the first-invoke gate ONLY.
-/// It MUST remain in `SIGNING_DENYLIST` so the ungated `resolve_action` path
-/// is permanently blocked.
+/// Gated tools of [`Capability::SignRuleCreate`].
 pub const SIGN_RULE_CREATE_GATED_TOOLS: &[&str] = &["stellar_rule_create_commit"];
 
-/// All (capability, tool_name) pairs in the GATED matrix.
+/// The gated table: tools that sign and that need a first-invoke grant.
 ///
-/// This structure is iterated by the gated-tier invariant tests and by the
-/// gated resolver to verify the tool name is a known gated constant.
-///
-/// NEVER add a gated entry to `ALL_MATRIX_ENTRIES`; that would bypass the
-/// gate entirely.
+/// With a grant, a payment needs an approval of its own only when a policy asks for it.
 pub const GATED_MATRIX_ENTRIES: &[(Capability, &[&str])] = &[
     (Capability::SignPayment, SIGN_PAYMENT_GATED_TOOLS),
     (Capability::SignRuleCreate, SIGN_RULE_CREATE_GATED_TOOLS),
 ];
 
-// ── Signing / key / policy denylist ──────────────────────────────────────────
-
-/// Explicit by-name denylist of signing, key-derivation, policy-mutation, and
-/// reflexive-escalation tools.
+/// Tools that the ungated table must never contain.
 ///
-/// These tools MUST NOT appear in any grant set. Their absence from every
-/// grant set is verified by the `matrix_and_denylist_are_disjoint` test.
+/// The list holds:
 ///
-/// ## Rule
+/// - each registered tool that is annotated as destructive
+/// - each tool that returns a signature, such as the SEP-43 and SEP-53 tools
+/// - the two dispatcher tools, so that a toolset cannot call the dispatcher
 ///
-/// The denylist holds:
-/// - every registry tool annotated `destructive_hint = true`;
-/// - every tool that reaches a signer, destructive or not (the SEP-43 and
-///   SEP-53 bare-sign tools return a signature without submitting);
-/// - the generic dispatcher's own tools (`stellar_toolset_list`,
-///   `stellar_toolset_invoke`), so a toolset cannot invoke the dispatcher
-///   itself.
+/// Resolution does not read this list: a tool is refused because it is in
+/// neither table. The list lets the tests catch a signing tool that enters the
+/// ungated table. Add each new destructive or signing tool here.
 ///
-/// The MCP server's `every_destructive_registry_tool_is_in_the_denylist` test
-/// checks the first part against the live registry.
-///
-/// ## Maintenance rule
-///
-/// When adding a new destructive or signing MCP tool:
-/// 1. Add it to this list.
-/// 2. Verify it is NOT in any grant array above.
-/// 3. Run `cargo test -p stellar-agent-toolsets-runtime` and the MCP server's
-///    `toolsets_matrix_invariants` suite to confirm the invariant tests pass.
+/// Tests find a missing tool that is annotated as destructive or is in the gated
+/// table. No test finds any other missing tool that signs.
 pub const SIGNING_DENYLIST: &[&str] = &[
-    // SEP-43 signing tools
     "stellar_sep43_sign_transaction",
     "stellar_sep43_sign_and_submit_transaction",
     "stellar_sep43_sign_auth_entry",
     "stellar_sep43_sign_message",
-    // SEP-53 sign tool
     "stellar_sep53_sign_message",
-    // Classic commit (sign+submit) tools
     "stellar_pay_commit",
     "stellar_create_account_commit",
     "stellar_claim_commit",
     "stellar_trustline_commit",
-    // Agent-proposed context-rule commit (sign+submit) tool
     "stellar_rule_create_commit",
-    // MPP charge commit (signs a payment credential)
     "stellar_mpp_charge_commit",
-    // DeFi tools (each signs and submits a transaction)
     "stellar_dex_trade",
     "stellar_defindex_vault_deposit",
     "stellar_defindex_vault_withdraw",
-    // Testnet account funding (destructive network write)
     "stellar_friendbot",
-    // x402 payment tools (each builds and signs a payment)
     "stellar_x402_create_payment",
     "stellar_x402_authenticated_payment",
-    // Generic toolset dispatcher tools (no reflexive escalation)
     "stellar_toolset_list",
     "stellar_toolset_invoke",
 ];
 
-/// Returns the UNGATED grant set for a capability.
+/// Returns the ungated tools of a capability.
 ///
-/// This is the lookup used by [`resolve_action`] and the listing path.
-/// Signing-adjacent gated capabilities (e.g. [`Capability::SignPayment`])
-/// return an EMPTY slice here: they are NOT ungated and their tool set is
-/// only accessible through the first-invoke gate.
-///
-/// # Examples
-///
-/// ```rust
-/// use stellar_agent_toolsets_runtime::matrix::grants_for_capability;
-/// use stellar_agent_toolsets::Capability;
-///
-/// assert!(grants_for_capability(Capability::ReadBalance).contains(&"stellar_balances"));
-/// // SignPayment is gated, so the ungated path returns an empty slice.
-/// assert!(grants_for_capability(Capability::SignPayment).is_empty());
-/// ```
+/// The result is empty for a gated capability and for one without tools.
 #[must_use]
 pub fn grants_for_capability(cap: Capability) -> &'static [&'static str] {
-    // The gated capabilities (SignPayment, SignRuleCreate) and any new variant
-    // have no ungated row, so they fail closed with an empty grant; the gated
-    // resolver is their sole admission path.
+    // A capability without a row gets nothing, so a new variant is refused until
+    // someone adds it.
     UNGATED_GRANTS
         .iter()
         .find(|(granting, _)| *granting == cap)
         .map_or(&[], |&(_, tools)| tools)
 }
 
-/// Resolves an `action` string to a `(&'static str, Capability)` pair via the
-/// CLOSED matrix lookup.
+/// Looks up an action in the ungated table.
 ///
-/// Returns `Ok((tool_name, granting_capability))` if the action is in the
-/// matrix, or `Err(ToolsetRuntimeError::UnknownToolsetAction)` otherwise.
-///
-/// This is part (a) + (b) of the four-part enforcement. The returned
-/// `tool_name` is a compile-time constant; it cannot be a toolset-supplied
-/// string.
+/// Returns the tool and the capability that grants it. Route the call by the
+/// returned constant and not by the caller's text.
 ///
 /// # Errors
 ///
 /// - [`crate::ToolsetRuntimeError::UnknownToolsetAction`]: the action is not in
-///   the matrix.
+///   the ungated table. A gated action is refused here too.
 pub fn resolve_action(
     action: &str,
 ) -> Result<(&'static str, Capability), crate::ToolsetRuntimeError> {
@@ -346,12 +182,6 @@ pub fn resolve_action(
     }
     Err(crate::ToolsetRuntimeError::UnknownToolsetAction)
 }
-
-// ── Unit tests (no inventory dependency needed here) ─────────────────────────
-//
-// Inventory-based invariant tests (matrix tool exists in registry, denylist
-// tools exist in registry, destructive_hint checks) require the full MCP tool
-// inventory at link time and live in the MCP server's integration suite.
 
 #[cfg(test)]
 #[allow(

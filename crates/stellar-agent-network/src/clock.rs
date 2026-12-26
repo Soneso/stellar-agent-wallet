@@ -1,18 +1,14 @@
 //! The one clock mainnet authorization reads.
 //!
-//! The authorization ledger in the window store, the signing points, and the
-//! submit gate decide freshness against [`now_ms`], so an authorization's
-//! issue time, its expiry, and the moment it is used are all measured on the
-//! same clock. A caller never supplies the time a transition is checked
-//! against.
+//! The authorization ledger, the signing points, and the submit gate take the
+//! time from [`now_ms`] themselves. Issue, expiry, and use of an authorization
+//! are therefore measured on one clock, and no caller can supply a time that
+//! revives an expired one.
 //!
-//! Under either test feature, and in this crate's own tests,
-//! `set_now_ms_for_test` fixes the clock for every caller in the process
-//! until its guard drops. Every caller holds the `clock` serial key
-//! beside its other keys; the override itself serializes nothing.
-//! Every test writes its `serial` keys in this order:
+//! Tests can fix the clock with `set_now_ms_for_test` for the whole process.
+//! Every caller of it holds the `clock` serial key, and so does every test body
+//! that names `ClassicRun`. Tests write their `serial` keys in the order
 //! `keyring`, `clock`, default.
-//! Every test body naming `ClassicRun` also holds `clock`.
 
 use stellar_agent_core::error::{WalletError, WalletStateError};
 

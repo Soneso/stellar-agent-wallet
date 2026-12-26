@@ -1,8 +1,8 @@
 //! Witness digest byte layout, version 2.
 //!
 //! SHA-256 starts with `b"stellar-agent/cross-check/v2\0"`.
-//! A classic witness digests ledger observations; a Soroban witness digests
-//! one simulation, as the last paragraph below describes.
+//! A classic witness digests ledger observations, a Soroban witness one
+//! simulation, and a contract payment both.
 //!
 //! Observations follow in ascending explicit `WitnessEntry` tag order.
 //! Equal kinds retain input field order, including the pool's channel order.
@@ -31,7 +31,8 @@
 //! answers: the ledger of the entry read as a u32, the simulation tag, the
 //! length-prefixed SHA-256 of the recording envelope's XDR, the
 //! length-prefixed XDR of the oracle's transaction data, and the oracle's
-//! simulation ledger as a u32.
+//! simulation ledger as a u32. In that data, the resource fee is the greater of
+//! the encoded fee and the reported minimum.
 
 use super::{
     classic::{Observation, Observed},
@@ -45,8 +46,8 @@ use stellar_xdr::{
     TransactionEnvelope, WriteXdr,
 };
 
-/// Domain prefix of every witness digest. Its version names the byte layout, so
-/// digests of two layouts never compare equal.
+/// The version names the byte layout. The audit log keeps the digests, so a
+/// change of the layout needs a new version here.
 const PREFIX: &[u8] = b"stellar-agent/cross-check/v2\0";
 
 fn bytes(out: &mut Vec<u8>, value: &[u8]) -> Result<(), WalletError> {
@@ -154,7 +155,6 @@ pub(super) fn inputs_digest(
     Ok(Sha256::digest(out).into())
 }
 
-/// The simulation tag and the digest of the simulated envelope.
 fn simulated_envelope(
     out: &mut Vec<u8>,
     envelope: &TransactionEnvelope,
@@ -166,8 +166,6 @@ fn simulated_envelope(
     bytes(out, &Sha256::digest(xdr))
 }
 
-/// Digests one Soroban simulation: the unsigned envelope, the primary's
-/// normalized authorization entries, and the primary's simulation ledger.
 pub(super) fn soroban_inputs_digest(
     envelope: &TransactionEnvelope,
     primary_auth: &[SorobanAuthorizationEntry],

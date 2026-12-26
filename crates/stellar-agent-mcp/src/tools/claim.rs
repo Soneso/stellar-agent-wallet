@@ -1,9 +1,7 @@
 //! `stellar_claim` and `stellar_claim_commit` MCP tools.
 //!
-//! Simulate-then-commit pair for a Stellar `ClaimClaimableBalance` operation.
-//! Preparation previews a balance and checks policy and eligibility. A commit
-//! rebuilds the stored intent or compares the nonce-bound envelope, witnesses
-//! the current record and signs only after checking the submission authority.
+//! The first call previews a claimable balance and builds the claim envelope.
+//! The second rebuilds it, checks it again, signs and submits.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -32,31 +30,7 @@ use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::checked::CheckedConsumer;
 use stellar_agent_network::payment::{Operation, PayPreparation};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument types
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Arguments for the `stellar_claim` (simulate) MCP tool.
-///
-/// Simulate step of the simulate-then-commit pattern for a Stellar
-/// `ClaimClaimableBalance` operation. On success the tool returns
-/// `{envelope_xdr, nonce, expires_at_unix_ms, preview}` for the agent to pass
-/// unmodified to `stellar_claim_commit`.
-///
-/// # Balance-id grammar
-///
-/// `balance_id` accepts a `B...` strkey, a canonical 72-hex id, or a bare
-/// 64-hex hash.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "balance_id": "BAAD...",
-///   "source_account": "GABC...SRC"
-/// }
-/// ```
+/// Arguments for the `stellar_claim` MCP tool.
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarClaimArgs {
@@ -77,10 +51,9 @@ pub struct StellarClaimArgs {
     pub business_id: Option<String>,
 }
 
-/// Arguments for the `stellar_claim_commit` (commit) MCP tool.
+/// Arguments for the `stellar_claim_commit` MCP tool.
 ///
-/// Commit step of the simulate-then-commit pattern. The agent supplies the
-/// `(nonce, expires_at_unix_ms, envelope_xdr)` triple returned by
+/// A call carries the `(nonce, expires_at_unix_ms, envelope_xdr)` triple of
 /// `stellar_claim`, or names a stored intent and its balance.
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
@@ -119,16 +92,10 @@ pub struct StellarClaimCommitArgs {
     pub business_id: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Free helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Builds an `is_error` [`CallToolResult`] from a [`ClaimError`].
+/// Builds the tool error of a [`ClaimError`].
 ///
-/// `ClaimError`'s `Display` carries only public claim data (balance ids,
-/// amounts, source accounts) and no secret material, so it is surfaced verbatim
-/// alongside its stable wire code. See `stellar-agent-claimable`'s
-/// `error::ClaimError` docs for the redaction posture.
+/// The message is the error's own text: it holds public claim data only, such
+/// as balance ids, amounts and accounts, and no secret.
 pub(super) fn claim_error_result(err: &ClaimError) -> CallToolResult {
     crate::tools::common::business_error_result(err.code(), err.to_string())
 }
@@ -167,8 +134,7 @@ pub(super) fn claim_preview(
     })
 }
 
-/// Derives the summary asset string (`"XLM"` or `"<code>:<G-strkey>"`) from a
-/// [`ClaimPreview`].
+/// The asset of the approval summary: `XLM` or `CODE:ISSUER`.
 fn preview_asset_string(preview: &ClaimPreview) -> String {
     match (&preview.asset_code, &preview.asset_issuer) {
         (Some(code), Some(issuer)) => format!("{code}:{issuer}"),
@@ -176,19 +142,14 @@ fn preview_asset_string(preview: &ClaimPreview) -> String {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// WalletServer approval-spine helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
 impl WalletServer {
-    /// Builds the unattested `ClaimSimulated` entry of a `stellar_claim`
-    /// simulate call from the claim summary.
+    /// Builds the unattested approval entry of a `stellar_claim` call.
     /// [`WalletServer::built_classic_pending_approval`] stages and stores it.
     ///
     /// # Errors
     ///
-    /// Returns an [`ApprovalError`] when the process UID or the clock is
-    /// unavailable or the entry fails validation.
+    /// An [`ApprovalError`] when the process UID or the clock is unavailable or
+    /// the entry fails validation.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn claim_pending_entry(
         envelope_xdr: &str,
@@ -220,46 +181,30 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[mcp_tool_router]
 #[tool_router(router = claim_tool_router, vis = "pub(crate)")]
 impl WalletServer {
-    /// Builds a `ClaimClaimableBalance` transaction envelope and mints a
-    /// single-use nonce.
+    /// Builds a `ClaimClaimableBalance` envelope and mints its single-use nonce.
     ///
-    /// This is the **simulate step** of the simulate-then-commit pattern for a
-    /// Stellar `ClaimClaimableBalance` operation. It fetches the on-chain
-    /// `ClaimableBalanceEntry`, renders a typed preview, and enforces the claim
-    /// guards (claimant membership, predicate satisfaction, non-native
-    /// trustline state, and native-XLM fee affordability) before minting a
-    /// nonce.
-    /// Canonical preparation compares the whole record with the second endpoint
-    /// after policy and guards, before staging or approval recovery. Legacy
-    /// envelope preparation obtains no witness. Record and asset validation
-    /// precede trustline lookup; malformed records return `protocol.xdr_codec_failed`.
+    /// The claim guards run before the nonce exists: the claimant, the
+    /// predicate, the trustline and the fee balance. XLM and an asset that the
+    /// claimant issues need no trustline. The record and its asset are
+    /// validated before the trustline lookup.
     ///
-    /// # Tool annotations
+    /// Preparation of a stored intent also compares the whole record with the
+    /// second endpoint, after policy and guards and before staging or approval
+    /// recovery. Preparation of an envelope alone obtains no witness.
     ///
-    /// - `readOnlyHint = false`. It mints a nonce (wallet state mutation).
-    /// - `destructiveHint = false`. It does NOT submit a transaction.
-    ///
-    /// # Nonce binding
-    ///
-    /// The nonce is bound to `"stellar_claim_commit"`, the envelope XDR bytes,
-    /// the expiry, and the chain_id.
+    /// The nonce binds `stellar_claim_commit`, the envelope bytes, the expiry
+    /// and the chain.
     ///
     /// # Errors
     ///
-    /// Invalid source, balance ID or fee syntax returns invalid parameters.
-    /// Automatic bid lookup can fail and an excessive bid returns
-    /// `fees.percentile_exceeds_cap`. A tool-level refusal also results when
-    /// the entry does not exist (`claim.balance_not_found`), a claim guard
-    /// refuses (`claim.not_claimant` / `claim.predicate_not_satisfied` /
-    /// `claim.trustline_*`), the source cannot afford the fee
-    /// (`ledger.insufficient_balance`), or the nonce mint fails.
+    /// `invalid_params` for an invalid source, balance id or fee. A tool error
+    /// for a fee bid above the cap (`fees.percentile_exceeds_cap`), an absent
+    /// entry (`claim.balance_not_found`), a refused guard (`claim.*` or
+    /// `ledger.insufficient_balance`), a malformed record
+    /// (`protocol.xdr_codec_failed`) or a policy denial.
     #[mcp_tool_item(
         name = "stellar_claim",
         destructive_hint = false,
@@ -295,7 +240,6 @@ impl WalletServer {
 
         crate::tools::common::validate_g_strkey(&source, "source")?;
 
-        // ── Parse balance id ──────────────────────────────────────────────────
         let id = match BalanceId::parse(&args.balance_id) {
             Ok(id) => id,
             Err(err) => {
@@ -306,27 +250,20 @@ impl WalletServer {
             }
         };
 
-        // ── RPC client ────────────────────────────────────────────────────────
         let client = match self.write_primary_client() {
             Ok(c) => c,
             Err(err) => return crate::tools::common::rpc_client_failure(&err),
         };
 
-        // Establish which network the endpoint serves before the first read
-        // on this client. The values read here feed the envelope the commit
-        // signs and the policy gate, so an endpoint serving another network
-        // answers none of them.
-        // The probe, the readiness check and the reads before the send share
-        // one pre-send budget from here; the profile's submit timeout bounds
-        // only the send and the confirmation poll.
+        // An endpoint serving another network must answer no read, because the
+        // reads feed the policy gate and the envelope the commit signs. The
+        // probe, the readiness check and the source read share this deadline.
         let deadline = stellar_agent_network::operational::readiness_deadline();
         if let Err(e) = self.probe_write_endpoint(&client, deadline).await {
             return Ok(crate::tools::common::wallet_error_result(&e));
         }
 
-        // ── Business id ───────────────────────────────────────────────────────
-        // A protected call names its operation; the id is checked after the
-        // argument and endpoint refusals above, so their codes stay.
+        // Checked after the argument and endpoint refusals, so they keep their codes.
         let business_id = match self.entry_business_id(&args.chain_id, args.business_id.as_deref())
         {
             Ok(id) => id,
@@ -357,7 +294,6 @@ impl WalletServer {
         let operational = simulation.operational;
         let envelope_xdr = prepared.xdr;
 
-        // ── Mint nonce ────────────────────────────────────────────────────────
         let expiry_unix_ms = now_ms.saturating_add(DEFAULT_NONCE_TTL_MS);
         let nonce = match mint_nonce(
             &self.nonce_mint,
@@ -382,7 +318,6 @@ impl WalletServer {
             "Claim simulation complete; nonce minted"
         );
 
-        // ── Persist pending approval if policy requires it ────────────────────
         let asset_str = preview_asset_string(&preview);
 
         let approval_block =
@@ -427,7 +362,6 @@ impl WalletServer {
                 None
             };
 
-        // ── Build response ────────────────────────────────────────────────────
         let preview_json = serde_json::to_value(&preview).unwrap_or(serde_json::Value::Null);
         let mut view = json!({
             "envelope_xdr": &envelope_xdr,
@@ -447,33 +381,24 @@ impl WalletServer {
         Ok(CallToolResult::success(vec![ContentBlock::text(json_out)]))
     }
 
-    /// Signs and submits a `ClaimClaimableBalance` transaction (commit step).
+    /// Signs and submits a `ClaimClaimableBalance` transaction.
     ///
-    /// A stored intent requires the balance ID and supplies the fee and authority
-    /// for a fresh sequence and deadline. It needs no nonce. Otherwise the caller
-    /// presents the simulation triple. Any supplied source and balance must match.
+    /// A stored intent supplies the fee and authority for a fresh sequence and
+    /// deadline, and needs no nonce. Any other call presents the prepared
+    /// triple, and its envelope must match the rebuild byte for byte. A supplied
+    /// source or balance must match in both cases.
     ///
-    /// Both routes preview the current entry and evaluate policy and approval
-    /// before the claimant, predicate, trustline and fee cap checks. A presented
-    /// envelope must match the rebuild byte for byte. Witness, audit, submission
-    /// and signer checks precede nonce consumption. Expiry uses a fresh clock
-    /// reading after the witness.
-    ///
-    /// The policy outcome drives the attestation gate. Claim commits remain
-    /// on the toolset signing denylist and have no gated toolset route.
-    ///
-    /// # Tool annotations
-    ///
-    /// - `readOnlyHint = false`. It signs and submits.
-    /// - `destructiveHint = true`. It submits a transaction on-chain.
+    /// Policy and approval are decided before the claim guards and the fee cap.
+    /// The witness, audit, submission and first signer checks precede nonce
+    /// consumption, so their refusal leaves the nonce unused. The expiry is
+    /// checked with a clock read after the witness.
     ///
     /// # Errors
     ///
-    /// Returns a tool-level error on envelope re-derivation failure
-    /// (`simulation.divergence`), policy denial, an invalid source, an
-    /// expired/replayed nonce, a failed attestation, an entry that no longer
-    /// exists or no longer satisfies the claim guards, envelope divergence, or
-    /// an RPC submission failure.
+    /// A tool error, with `simulation.divergence` when the envelope cannot be
+    /// decoded, differs from the rebuild or names another source or balance.
+    /// Policy, approval, nonce, claim guard and submission refusals keep their
+    /// own codes.
     #[mcp_tool_item(
         name = "stellar_claim_commit",
         destructive_hint = true,
@@ -531,8 +456,8 @@ impl WalletServer {
                     business_id,
                     &source,
                     stellar_agent_network::policy_state::OperationKind::Claim,
-                    // The compacted canonical digest includes asset and amount.
-                    // Neither survives in the claim operation's XDR.
+                    // The compacted digest covers asset and amount, which the
+                    // claim operation's XDR does not carry.
                     |_| false,
                     |intent| {
                         matches!(
@@ -631,19 +556,8 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Toolset-dispatch helper
-// ─────────────────────────────────────────────────────────────────────────────
-
 impl WalletServer {
-    /// Invoke `stellar_claim` (simulate step) by value, bypassing the rmcp
-    /// transport layer.
-    ///
-    /// Used by the toolset-invocation routing path (`tools/toolsets.rs`).
-    ///
-    /// # Errors
-    ///
-    /// Same as [`WalletServer::stellar_claim`].
+    /// Runs `stellar_claim` for the dispatch of `stellar_toolset_invoke`.
     pub(super) async fn invoke_stellar_claim(
         &self,
         args: StellarClaimArgs,
@@ -652,11 +566,6 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Commit envelope builder
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Rebuilds the operation with accepted bounds before equality and nonce verification.
 pub(super) fn rebuild_commit(
     facts: crate::tools::common::ClassicCommit<'_>,
     envelope_xdr: &str,
@@ -668,10 +577,6 @@ pub(super) fn rebuild_commit(
         .map_err(commit_path_error_result)?;
     crate::tools::common::ClassicCommit::finish(builder, envelope_xdr)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Test helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(any(test, feature = "test-helpers"))]
 impl WalletServer {

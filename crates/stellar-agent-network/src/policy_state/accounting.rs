@@ -1,9 +1,8 @@
-//! Durable unlisted-recipient and native floor accounting: canonical buckets,
-//! checked sums, allowance admission and observed native exposure.
+//! Unlisted-recipient and native balance-floor accounting: canonical buckets,
+//! checked sums, allowance admission and the native exposure a floor counts.
 //!
-//! Stored rows keep the bucket text the writing build gave them. Comparison,
-//! hydration and admission map that text to the bucket the evaluation keys,
-//! so no stored byte changes.
+//! Stored rows keep the bucket text the writing build gave them. Readers map that
+//! text to the bucket the evaluation uses, so no stored byte changes.
 
 use std::borrow::Cow;
 
@@ -33,7 +32,8 @@ fn unread() -> WindowStoreError {
     }
 }
 
-/// Whether this authorization retains a native obligation at the observation.
+/// Whether this authorization still holds a native obligation at the
+/// observation.
 pub(super) fn native_counts(
     auth: &ledger::WireAuthorization,
     observation: Option<&operations::WindowObservation>,
@@ -55,18 +55,20 @@ pub(super) fn add_native(
     Ok(())
 }
 
-/// Counts shares exactly, including totals and batches.
+/// Adds call counts. An overflow refuses, because a wrapped or saturated count
+/// would admit calls past their limit.
 pub(super) fn add_count(count: u32, additional: u32) -> Result<u32, WindowStoreError> {
     count
         .checked_add(additional)
         .ok_or(WindowStoreError::AccountingOverflow)
 }
 
-/// The retained native exposure a balance floor counts at the balance read's
-/// observation. A file without the native coverage marker, or an observation
-/// below an admissible floor, may miss an obligation and refuses. The refusal
-/// says to repeat the operation only when the close-time floor that the marker
-/// set is all that refuses.
+/// The native exposure a balance floor counts at the balance read's observation.
+///
+/// A file without the native coverage marker, or an observation below an
+/// admissible floor, may miss an obligation and refuses. The refusal is
+/// `AccountCoveragePending`, which asks the caller to repeat the operation, only
+/// when the marker's own close-time floor is the sole cause.
 pub(super) fn floor_reserved(
     wire: &super::store::WireFile,
     observation: &operations::WindowObservation,
@@ -96,9 +98,9 @@ pub(super) fn floor_reserved(
     }
 }
 
-/// Counts retained native obligations at the balance read's observation.
-/// Release evidence is applied before requiring amounts. Neither a used
-/// disposition nor a later reconciliation observation releases this balance.
+/// Sums the native obligations still held at the balance read's observation. A
+/// used authorization stays in the sum until its release row applies, because the
+/// balance read may precede its debit.
 fn retained_native(
     wire: &super::store::WireFile,
     observation: &operations::WindowObservation,
@@ -123,8 +125,9 @@ fn retained_native(
     u64::try_from(sum).map_err(|_| WindowStoreError::AccountingOverflow)
 }
 
-/// An old zero-valued Soroban record needs its bound payment facts: the
-/// producer could also have written zero for a native asset transfer.
+/// Whether a Soroban record with a zero debit pays a non-native asset. An older
+/// producer could also write zero for a native transfer, so the bound payment
+/// facts must prove it.
 fn proved_non_native(wire: &super::store::WireFile, auth: &ledger::WireAuthorization) -> bool {
     let Some(link) = auth.operation else {
         return false;
@@ -159,11 +162,11 @@ fn proved_non_native(wire: &super::store::WireFile, auth: &ledger::WireAuthoriza
     })
 }
 
-/// The greatest participating signed floor and its observed, action-bound mint facts.
+/// The strongest signed balance floor of the participating rules, bound to one
+/// observed account read and one action.
 ///
-/// Construct this after authoritative action decoding and an observed account
-/// read. The store computes reservations from its locked successor. No amount
-/// from this input is persisted as a second counter.
+/// The locked mint checks it again against its own image. An approval does not
+/// bypass it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedFloor {
     minimum: i128,
@@ -213,14 +216,16 @@ impl CheckedFloor {
     }
 
     /// Binds the first matching verified rule's strongest floor to this mint.
-    /// The observed account must be the enrolled operating signer, and cover
-    /// the readiness ledger and close-time floor of the same endpoint read.
-    /// A `confirmed` source bounds the bound balance and the ledger that
-    /// releases open debits, whatever account the caller evaluated.
-    /// `request.native_reservation` must come from authenticated action facts.
+    ///
+    /// The observed account must be the enrolled operating signer. Its read must be
+    /// at least as fresh as the readiness check of the same endpoint. A `confirmed`
+    /// source caps the balance and the ledger that releases open debits, even when
+    /// `observed` was read without it. `request.native_reservation` must come from
+    /// authenticated action facts.
+    ///
     /// An unrestricted rule without a floor returns `None`. A restricted payment
-    /// requires the resolver's composed entry, which checks both evaluated rules.
-    /// Checked-chain availability does not enable public protected Testnet execution.
+    /// refuses here, because its floor also depends on the outer rule
+    /// ([`Self::for_restricted_mint`]).
     ///
     /// # Errors
     ///
@@ -255,7 +260,8 @@ impl CheckedFloor {
         )
     }
 
-    /// Composes routed and outer floors only with this payment's checked restriction.
+    /// Binds the stronger floor of the routed and the outer toolset rule, for the
+    /// payment that `restriction` was checked for.
     #[allow(
         clippy::too_many_arguments,
         reason = "binds the shared observation and both evaluations"
@@ -344,7 +350,7 @@ impl CheckedFloor {
             }
             minimum = minimum.max(rule_floor(rule));
         }
-        // Singleton binding cannot determine an outer floor without checked scope.
+        // The outer rule may carry a stronger floor that this binding cannot see.
         if restriction.is_none()
             && (request.bindings.restriction.is_some() || request.restriction_end_ms.is_some())
         {
@@ -399,6 +405,9 @@ impl CheckedFloor {
         }))
     }
 
+    /// Checks the floor again inside the locked mint: the bindings, the restriction's
+    /// scope and end, the age of the observation, and the balance left after the
+    /// exposure `wire` holds and this action.
     pub(super) fn check(
         &self,
         wire: &super::store::WireFile,
@@ -421,9 +430,8 @@ impl CheckedFloor {
                 != request.bindings.restriction
             || self.restriction.as_ref().map(|binding| binding.end_ms())
                 != request.restriction_end_ms
-            // Second check of the restriction's scope and end behind the ledger
-            // lifetime refusal in `PersistedWindowStore::mint_prechecks`
-            // (`policy_state/ledger.rs`).
+            // `PersistedWindowStore::mint_prechecks` already refused an ended
+            // restriction. This check also binds its scope.
             || self.restriction.as_ref().is_some_and(|binding| {
                 binding.chain() != self.chain
                     || binding.profile_name() != self.profile
@@ -476,7 +484,6 @@ fn release_observation(
     }
 }
 
-/// The strongest `balance_floor` of `rule`, in stroops.
 fn rule_floor(rule: &PolicyRule) -> Option<i128> {
     rule.criteria
         .iter()
@@ -583,9 +590,9 @@ impl AccountReservesView for PayerView {
     }
 }
 
-/// The refusal of a permitting strict decision whose deciding rule, at
-/// `rule_ordinal` among the effective rules, carries a `balance_floor`, as
-/// [`refuse_uncovered_floor`] states.
+/// The reason [`refuse_uncovered_floor`] refuses with, for the rule at
+/// `rule_ordinal` among the effective rules. `None` when the use is covered or
+/// the rule carries no floor.
 #[must_use]
 pub(crate) fn uncovered_floor_use(
     engine: &PolicyEngineV1,
@@ -603,15 +610,13 @@ pub(crate) fn uncovered_floor_use(
         .map(|_| DenyReason::AccountUnread)
 }
 
-/// Refuses a permitting verified `decision` of `policy` whose deciding rule
-/// carries a `balance_floor`, unless `account_view` carries an observation
-/// and the retained native exposure at it.
+/// Refuses a permitting verified `decision` of `policy` whose deciding rule carries
+/// a `balance_floor`, unless `account_view` carries an observation and the native
+/// exposure at it.
 ///
-/// A [`FloorSource`] carries that exposure, and its projection refuses
-/// unless the verified image carries the native coverage marker and the
-/// observation lies at or past both admissible floors. The mint repeats the
-/// projection on its locked image through [`CheckedFloor`]. A permitting floor
-/// decision without either fact is refused with `account.unread`.
+/// Only a [`FloorSource`] carries that exposure, and its projection refuses on a
+/// window that may miss an obligation. The mint repeats the projection on its
+/// locked image through [`CheckedFloor`].
 ///
 /// # Errors
 ///
@@ -654,10 +659,12 @@ pub struct FloorRequest<'a> {
     pub write_admitted: bool,
 }
 
-/// Reads the composed balance floor for an active V1 policy.
+/// Reads the balance floor of `request.tool_name` for an active V1 policy. `None`
+/// without an engine or without a floor.
 ///
 /// # Errors
-/// Returns the account, reservation or policy failure that prevented observation.
+///
+/// Returns the account, reservation or policy failure that prevented the read.
 pub async fn read_floor_source(
     engine: Option<&PolicyEngineV1>,
     request: FloorRequest<'_>,
@@ -712,10 +719,9 @@ pub struct ClassicFloorRequest<'a> {
     pub confirmed: Option<&'a WitnessedSource>,
 }
 
-/// Reads one observed source and its retained native exposure when a tool needs a floor.
-///
-/// Only each descriptor's first matching rule selects a floor. A selection without
-/// a floor performs no readiness, account, or accounting read.
+/// Reads the observed source and its native exposure when one of the tools needs a
+/// floor. Only a descriptor's first matching rule selects a floor. Without one,
+/// nothing is read and `None` is returned.
 ///
 /// # Errors
 ///
@@ -776,16 +782,15 @@ impl From<FloorSourceError> for WalletError {
 }
 
 impl FloorSource {
-    /// Checks the readiness of `client`'s endpoint, reads `account_id` after
-    /// it, and projects the verified window of `profile` at that read's
-    /// observation. Every request ends by `deadline`.
+    /// Checks the readiness of `client`'s endpoint, reads `account_id` after it, and
+    /// projects the verified window of `profile` at that read's observation. Every
+    /// request ends by `deadline`.
     ///
-    /// `write_admitted` says that the caller passed its halt check and may
-    /// write. A window without the native coverage marker then gets it here,
-    /// and refuses balance reads whose ledger closes less than 300 seconds
-    /// after that write. Later reads can still refuse for a higher retained
-    /// bound or a missing amount. Other callers only read, and a window
-    /// without the marker refuses.
+    /// `write_admitted` says that the caller passed its halt check and may write. A
+    /// window without the native coverage marker then gets it here. It refuses
+    /// balance reads whose ledger closes less than 300 seconds after that write, the
+    /// time in which a transaction signed before it can still apply. A caller that
+    /// may not write refuses on such a window.
     ///
     /// # Errors
     ///
@@ -901,7 +906,8 @@ impl FloorSource {
         )
     }
 
-    /// Binds the restricted payment's two evaluations to this one observation.
+    /// The [`CheckedFloor`] that binds this read to a restricted payment's two
+    /// evaluations.
     #[allow(
         clippy::too_many_arguments,
         reason = "forwards both evaluated rules and their checked scope"
@@ -930,7 +936,7 @@ impl FloorSource {
         )
     }
 
-    /// `floor` when the evaluation reads one, and `plain` otherwise.
+    /// The view an evaluation uses: `floor` when one was read, otherwise `plain`.
     #[must_use]
     pub fn view_or<'a>(
         floor: Option<&'a Self>,
@@ -950,7 +956,6 @@ impl FloorSource {
     }
 }
 
-/// The [`FloorInput`] of the observed account and its reservations.
 impl AccountReservesView for FloorSource {
     fn unspendable_native_stroops(
         &self,
@@ -981,13 +986,11 @@ impl AccountReservesView for FloorSource {
 
 const UNLISTED: &str = "unlisted:";
 
-/// The bucket a row stored under `bucket` counts in on the network of
-/// `scope`.
+/// The bucket a row stored under `bucket` counts in on the network of `scope`.
 ///
-/// An `unlisted:` bucket names its asset by [`total_budget_identity`], as
-/// the evaluation keys it, so a classic asset and its asset contract share
-/// one bucket. Every other bucket, and a file without a scope, keeps its
-/// text.
+/// An `unlisted:` bucket names its asset by [`total_budget_identity`], so a classic
+/// asset and its asset contract share one bucket. Any other bucket, and a file
+/// without a scope, keeps its text.
 pub(super) fn counted_bucket(bucket: &str, scope: Option<ChainScope>) -> Cow<'_, str> {
     match (bucket.strip_prefix(UNLISTED), scope) {
         (Some(asset), Some(scope)) => Cow::Owned(format!(
@@ -998,18 +1001,15 @@ pub(super) fn counted_bucket(bucket: &str, scope: Option<ChainScope>) -> Cow<'_,
     }
 }
 
-/// Whether `bucket` is an unlisted-recipient bucket.
 fn is_unlisted(bucket: &str) -> bool {
     bucket.starts_with(UNLISTED)
 }
 
-/// A window sum and call count.
+/// A window sum and call count. A refused addition changes neither.
 ///
-/// The sum of an unlisted bucket is checked: a negative amount refuses with
-/// [`WindowStoreError::AccountingInvalid`] and an overflow with
-/// [`WindowStoreError::AccountingOverflow`]. Other sums also check overflow;
-/// admission maps that failure to the entry's governing limit.
-/// Count addition is checked too. A refused addition changes neither field.
+/// An overflow refuses with [`WindowStoreError::AccountingOverflow`]. An unlisted
+/// bucket also refuses a negative amount with
+/// [`WindowStoreError::AccountingInvalid`].
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Tally {
     pub(super) sum: i128,
@@ -1018,7 +1018,6 @@ pub(super) struct Tally {
 }
 
 impl Tally {
-    /// An empty tally for `bucket`.
     pub(super) fn for_bucket(bucket: &str) -> Self {
         Self {
             checked: is_unlisted(bucket),
@@ -1026,12 +1025,10 @@ impl Tally {
         }
     }
 
-    /// Adds one entry of `amount`.
     pub(super) fn add(&mut self, amount: i128) -> Result<(), WindowStoreError> {
         self.add_all(amount, 1)
     }
 
-    /// Adds `count` entries summing to `amount`.
     pub(super) fn add_all(&mut self, amount: i128, count: u32) -> Result<(), WindowStoreError> {
         if self.checked && amount < 0 {
             return Err(WindowStoreError::AccountingInvalid);
@@ -1047,9 +1044,8 @@ impl Tally {
     }
 }
 
-/// How durable admission treats the unattended allowance of an unlisted
-/// entry. Every other limit, the entry's own unlisted sum included, applies
-/// in every mode.
+/// How durable admission treats an exceeded unattended allowance of an unlisted
+/// entry. Any other limit applies in every mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Admission {
     /// A write outside an authorization mint: an exceeded allowance refuses with

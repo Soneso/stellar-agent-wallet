@@ -1,7 +1,7 @@
 //! The status selection and projection of one retained operation.
 //!
-//! Both read one authenticated window image and no network. The projection
-//! carries stored facts only: no amount, no recovery outcome and no next
+//! Each reads one authenticated window image and no network. The projection
+//! carries stored facts, and neither an amount, a recovery outcome nor a next
 //! action.
 
 use serde::Serialize;
@@ -20,10 +20,10 @@ use crate::policy_state::store::WireFile;
 /// The selectors of one status call, checked for shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusSelectors {
-    /// The transaction hash; the caller has checked it is 64 lowercase hex
+    /// The transaction hash. The caller has checked that it is 64 lowercase hex
     /// characters.
     pub(crate) tx_hash: Option<String>,
-    /// The business id.
+    /// The business id of the operation.
     pub business_id: Option<BusinessId>,
 }
 
@@ -51,13 +51,14 @@ impl StatusSelectors {
 /// The operation a status call names and the hash its status targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusTarget {
-    /// The named operation; `None` for a hash that no retained operation exposed.
+    /// The named operation. `None` for a hash that no retained operation exposed; the
+    /// status then still targets the hash.
     pub(crate) operation_id: Option<OperationId>,
     /// The classic transaction hash that recovery and the chain read target;
     /// `None` when the operation retains no exposed classic attempt.
     pub tx_hash: Option<String>,
-    /// Normalized stored provenance of the selected operation; `None` only when
-    /// no retained operation was selected.
+    /// The stored provenance of the selected operation. `None` when no operation was
+    /// selected.
     pub(crate) provenance: Option<OperationProvenance>,
 }
 
@@ -115,11 +116,11 @@ pub struct ApprovalLink {
 pub struct OperationProjection {
     /// The business id, or `None` for an ephemeral operation.
     pub(super) business_id: Option<BusinessId>,
-    /// Normalized stored provenance under which the operation opened. It is
-    /// for in-process callers and is not part of the serialized status.
+    /// The provenance under which the operation opened. The serialized status omits
+    /// it.
     #[serde(skip)]
     pub(super) provenance: OperationProvenance,
-    /// The operation's state.
+    /// The operation's current state.
     pub state: OperationState,
     /// Whether the record was compacted to a tombstone.
     pub(crate) compacted: bool,
@@ -229,11 +230,12 @@ fn project(wire: &WireFile, record: &WireOperation, now: u64) -> OperationProjec
 
 impl OperationStatus<'_> {
     /// Resolves `selectors` to one operation from one authenticated read.
-    /// A business id selects its record, then its tombstone; a hash selects
-    /// the record that exposed it, including an earlier attempt, or the
-    /// tombstone whose result names it. With both, the hash must belong to
-    /// the business id's operation. A business id alone targets the latest
-    /// exposed classic attempt, and nothing when no attempt exposed one.
+    ///
+    /// A business id selects its record, then its tombstone. A hash selects the record
+    /// that exposed it in any attempt, or the tombstone whose result names it. With
+    /// both, the hash must belong to the business id's operation. A business id alone
+    /// targets the latest exposed classic attempt of its record, and no hash for a
+    /// tombstone or a record without one.
     ///
     /// # Errors
     ///
@@ -314,8 +316,8 @@ impl OperationStatus<'_> {
         }))
     }
 
-    /// Projects the operation `id` names from one authenticated read, after
-    /// the status call's reconciliation and repair.
+    /// The stored status of operation `id` from one authenticated read. `None` when the
+    /// window retains no such operation.
     ///
     /// # Errors
     ///

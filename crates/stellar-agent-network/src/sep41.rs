@@ -1,48 +1,29 @@
-//! Protocol-neutral SEP-41 invocation construction.
-//!
-//! This module owns only the typed XDR shape of a SEP-41
-//! `transfer(from, to, amount)` call. Protocol crates remain responsible for
-//! parsing and validating their wire-format addresses and amounts.
+//! Builds the SEP-41 `transfer(from, to, amount)` call for the payment protocols.
 
 use stellar_xdr::{ContractId, InvokeContractArgs, ScAddress, ScSymbol, ScVal, StringM, VecM};
 use thiserror::Error;
 
-/// Failure while constructing a typed SEP-41 transfer invocation.
+/// The fixed parts of a SEP-41 transfer call do not fit their XDR types.
 #[derive(Debug, Error)]
 pub enum Sep41BuildError {
-    /// The fixed `transfer` function symbol could not be represented as XDR.
+    /// The `transfer` symbol does not fit.
     #[error("SEP-41 transfer function symbol construction failed")]
     FunctionSymbol,
 
-    /// The fixed three-element argument list could not be represented as XDR.
+    /// The three arguments do not fit.
     #[error("SEP-41 transfer argument construction failed")]
     Arguments,
 }
 
-/// Builds the typed XDR invocation for `transfer(from, to, amount)`.
+/// Builds the contract call `transfer(from, to, amount)`.
 ///
-/// Callers must validate the contract, address kinds, and amount according to
-/// their own protocol before invoking this function.
+/// It checks nothing: a negative amount or an unsuitable address kind passes. The
+/// caller validates contract, addresses, and amount by its protocol's rules.
 ///
 /// # Errors
 ///
-/// Returns [`Sep41BuildError`] if the fixed function symbol or argument vector
-/// cannot be represented by the bounded XDR types.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_network::sep41::build_sep41_transfer_invoke;
-/// use stellar_xdr::{AccountId, ContractId, Hash, PublicKey, ScAddress, Uint256};
-///
-/// let contract = ContractId(Hash([1; 32]));
-/// let account = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(
-///     Uint256([2; 32]),
-/// )));
-/// let invoke = build_sep41_transfer_invoke(contract, account.clone(), account, 10)?;
-/// assert_eq!(invoke.args.len(), 3);
-/// # Ok::<(), stellar_agent_network::sep41::Sep41BuildError>(())
-/// ```
+/// [`Sep41BuildError`] when the symbol or the arguments do not fit their XDR
+/// types. The fixed symbol and the three arguments fit, so no input causes it.
 pub fn build_sep41_transfer_invoke(
     contract: ContractId,
     from: ScAddress,

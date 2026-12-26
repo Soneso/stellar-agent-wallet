@@ -1,112 +1,49 @@
-//! Toolset install and uninstall with cryptographic provenance for the Stellar
-//! agent wallet.
+//! Installation and removal of signed toolset packages.
 //!
-//! ## What this crate does
+//! [`install_toolset`] checks a package's hash, publisher signature, archive,
+//! manifest and applicable attestation requirements. It then moves the package
+//! into place together with an authenticated pin record. [`uninstall_toolset`]
+//! removes an installation, and [`read_pin`] returns a verified record. Install
+//! and uninstall need the lock of [`lock_toolsets`].
 //!
-//! Installs and uninstalls toolsets with cryptographic provenance:
+//! # Hostile packages
 //!
-//! 1. **Hash verification**: SHA-256 of the package bytes is compared to the
-//!    signed `shasum` (constant-time).
-//! 2. **Publisher signature + trust set**: ed25519 `verify_strict` over a
-//!    canonical domain-separated, length-prefixed preimage; signer must be in
-//!    the local trust set.
-//! 3. **Safe extraction**: iterate tar entries with type-first checks, lexical
-//!    containment, no-follow writes, printable-ASCII entry-name gate,
-//!    and size bounds; NEVER `tar::Archive::unpack`.
-//! 4. **Parse + validate**: calls `stellar_agent_toolsets::parse::parse_toolset_md`
-//!    on the `TOOLSET.md` bytes of the verified package, not on the extracted file.
-//! 5. **Attestation gate**: if the toolset declares a key-touching capability
-//!    (e.g. `sign-payment`), verifies an auditor `ToolsetAttestation` signed by a
-//!    key in `auditor-trust.txt` over `(package, version, shasum, capabilities)`.
-//!    The gate fires AFTER the identity cross-check and BEFORE the package
-//!    moves into place, so it can never be confused by an unverified identity.  A named
-//!    override (`override_attestation: true`) logs a structured warn and
-//!    proceeds.
-//! 6. **Pin record**: atomic write of `(package, version, shasum, publisher,
-//!    installed_at, capabilities, allowed_tools, toolset_md_shasum, install_id)` into
-//!    the staged package after every check has passed, authenticated by an HMAC
-//!    tag under the installation's [`PinKey`].
-//! 7. **Move into place**: the installed version moves aside, the staged
-//!    package with its record moves into place, and only then the old version
-//!    is removed.  A refused or failed install leaves the old version usable.
-//! 8. **Uninstall**: removes the directory named by the validated requested
-//!    package name; no-follow removal.  It reads no record, so a record that
-//!    does not verify can still be removed.
+//! A signature proves origin and integrity, not safe content. A trusted
+//! publisher can be compromised, so extraction and parsing must hold on hostile
+//! bytes without relying on the signature.
 //!
-//! Install and uninstall run under the toolsets directory lock
-//! ([`lock_toolsets`]).
+//! # Source of the capabilities
 //!
-//! ## What this crate does NOT do
+//! The attestation gate reads the capabilities from the manifest of the verified
+//! package. The runtime reads them from the pin record that the install writes.
+//! Neither takes them from the installed `TOOLSET.md`, so editing that file later
+//! adds no capability.
 //!
-//! - Runtime MCP/CLI tool registration or capability enforcement — these belong
-//!   to the separate runtime layer that consumes the pin record.
-//! - First-invoke gate — also a runtime-layer concern.
-//! - Auditor network or hosted/on-chain registry.
-//! - Hosted registry fetch.
+//! # Limits of the pin record
 //!
-//! ## Extraction safety model
+//! The tag of a record proves which fields an install wrote, not that this
+//! install is the latest one. Whoever can write to the toolsets directory can
+//! restore the directory of an earlier installation, and its record still
+//! verifies. The first-invoke grants of that installation can then match again
+//! until they expire, because neither an uninstall nor a reinstall revokes grants.
 //!
-//! **Verification proves ORIGIN + INTEGRITY, not content SAFETY.**  A
-//! trusted-but-compromised publisher or an operator-added-unaudited key can
-//! still ship hostile content.  The extractor (`extract`) and parser
-//! (`stellar_agent_toolsets::parse::parse_toolset_md`) MUST be safe on fully-adversarial
-//! bytes on their own merits.  Verify-before-extract is defence-in-depth
-//! only, not the safety boundary.
+//! # Trust files
 //!
-//! ## Capability-source invariant
-//!
-//! **INVARIANT:** the install-time capability gate and the attestation
-//! preimage binding read capabilities from the parse of the signature-verified
-//! bytes, and the runtime capability grant reads them from the **authenticated
-//! pin record** written from that parse.  NONE of them re-parse the
-//! post-install on-disk `TOOLSET.md`.  A toolset installed with no declared
-//! capability whose on-disk `TOOLSET.md` is later edited to add `sign-payment`
-//! is still refused at the signing path, because the runtime grant reads the
-//! pin, not the file.
-//!
-//! The pin record is plain JSON in the toolsets directory, so its contents are
-//! trusted only through its tag: an HMAC-SHA256 under the installation's
-//! [`PinKey`], a 32-byte secret in the platform keyring that the first install
-//! mints.  A record edited after the install, written under another key, or
-//! written without a tag does not verify and grants nothing.  The record also
-//! carries the `TOOLSET.md` digest, which both runtime tiers check at every
-//! dispatch.
-//!
-//! An earlier record of the same package that verified under the same key
-//! still verifies when its directory is restored after an uninstall: the tag
-//! binds the record's fields, not the install event.  Such a record is one
-//! the operator installed, with its publisher signature and attestation, and
-//! restoring it needs a write to the toolsets directory.
-//!
-//! The publisher and auditor trust sets (`trust.txt`, `auditor-trust.txt`)
-//! are plain operator-held files, read at install time only.
-//!
-//! ## Sibling crates
-//!
-//! - `stellar-agent-toolsets` — toolset format parse + validation.
-//! - `stellar-agent-core` — profile management, `default_toolsets_dir()`.
-//!
-//! The wallet CLI and MCP server are the intended consumers of the
-//! `install_toolset` / `uninstall_toolset` API.
+//! The publisher file `trust.txt` and the auditor file `auditor-trust.txt` are
+//! plain files of the operator, read only during an install. Removing a key does
+//! not affect toolsets that are already installed.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// Auditor attestation format, verification, and trust-set.
-///
-/// Exposed publicly so that integration tests can verify the canonical
-/// attestation preimage byte layout against
-/// `tests/vectors/toolset-attestation-v1.json`.
+/// Auditor attestations and their trust set.
 pub mod attestation;
 pub mod error;
 pub(crate) mod extract;
 pub(crate) mod hash;
 pub(crate) mod lock;
 pub(crate) mod pin;
-/// Low-level signature primitives.
-///
-/// Exposed publicly so that integration tests can verify the canonical
-/// preimage byte layout against `tests/vectors/toolset-sig-v1.json`.
+/// Publisher signatures and their trust set.
 pub mod signature;
 
 pub use attestation::{ATTESTATION_DOMAIN_TAG, ToolsetAttestation, load_auditor_trust_set};
@@ -124,46 +61,20 @@ pub use pin::{write_pin_for_test, write_toolset_for_test};
 pub use signature::{DOMAIN_TAG, load_trust_set};
 pub use stellar_agent_toolsets::CapabilitySet;
 
-/// The outcome of the attestation gate from a successful install.
-///
-/// Returned by [`install_toolset`] and [`install_toolset_from_path`] so callers
-/// can report the actual gate decision rather than inferring it from inputs.
-/// The variant reflects what the gate ACTUALLY did, not what flags were set:
-///
-/// - `Attested`: the toolset declared a key-touching capability AND a valid
-///   attestation from a trusted auditor was verified.
-/// - `Overridden`: the toolset declared a key-touching capability AND the gate
-///   was bypassed via `override_attestation = true` (effective override: the
-///   flag actually suppressed a firing gate).
-/// - `NotRequired`: the toolset declared no key-touching capabilities; the
-///   attestation gate did not fire regardless of what flags were set.
+/// What the attestation gate of a successful install did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttestationOutcome {
-    /// A valid attestation from a trusted auditor was verified.
+    /// An attestation of a trusted auditor was verified.
     Attested,
-    /// The gate was bypassed via `override_attestation`; this was an effective
-    /// bypass (key-touching toolset, gate would have refused without it).
+    /// [`InstallOptions::override_attestation`] skipped the gate for a
+    /// key-touching toolset.
     Overridden,
-    /// The toolset has no key-touching capabilities; gate did not fire.
+    /// The toolset declares no key-touching capability.
     NotRequired,
 }
 
 impl AttestationOutcome {
-    /// Returns a lowercase ASCII string suitable for JSON output.
-    ///
-    /// - `"attested"` for [`AttestationOutcome::Attested`]
-    /// - `"overridden"` for [`AttestationOutcome::Overridden`]
-    /// - `"not-required"` for [`AttestationOutcome::NotRequired`]
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_toolsets_install::AttestationOutcome;
-    ///
-    /// assert_eq!(AttestationOutcome::Attested.as_str(), "attested");
-    /// assert_eq!(AttestationOutcome::Overridden.as_str(), "overridden");
-    /// assert_eq!(AttestationOutcome::NotRequired.as_str(), "not-required");
-    /// ```
+    /// Returns the outcome's name in JSON output.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -188,247 +99,123 @@ use tracing::{debug, info, warn};
 
 use crate::error::io_error_text;
 
-// ── Size and count limits ─────────────────────────────────────────────────────
-
 /// Maximum package file size in bytes (16 MiB).
-///
-/// Reading is aborted at this limit without buffering the full input.
 pub const MAX_PACKAGE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum total decompressed output size in bytes (64 MiB).
+/// Maximum decompressed size of a package in bytes (64 MiB).
 ///
-/// Applied to the gzip decoder output to prevent decompression bombs.
+/// It limits the whole decompressed stream, with the archive headers and
+/// padding.
 const MAX_TOTAL_DECOMPRESSED: usize = 64 * 1024 * 1024;
 
-/// Maximum per-entry decompressed size in bytes (32 MiB).
+/// Maximum decompressed size of one archive entry in bytes (32 MiB).
 pub const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 
-/// Maximum number of archive entries.
+/// Maximum number of entries in a package archive.
 pub const MAX_ENTRIES: usize = 4_096;
 
-/// Maximum entry name length in bytes.
+/// Maximum length of an archive entry name in bytes.
 const MAX_NAME_LEN: usize = 4_096;
 
-/// Maximum path component count.
+/// Maximum number of path components of an archive entry.
 const MAX_NAME_COMPONENTS: usize = 64;
 
-/// The publisher trust set's default file name in the toolsets directory.
+/// Default name of the publisher trust-set file in the toolsets directory.
 pub const PUBLISHER_TRUST_SET_FILE_NAME: &str = "trust.txt";
 
-/// The auditor trust set's default file name in the toolsets directory.
+/// Default name of the auditor trust-set file in the toolsets directory.
 pub const AUDITOR_TRUST_SET_FILE_NAME: &str = "auditor-trust.txt";
 
-/// Maximum trust-set file size in bytes.
+/// Maximum size of a trust-set file in bytes.
 const MAX_TRUST_SET_BYTES: usize = 64 * 1024;
 
-/// Maximum number of entries in the trust set.
+/// Maximum number of keys in a trust set.
 const MAX_TRUST_SET_ENTRIES: usize = 1_024;
 
-/// Maximum attestation JSON file size in bytes (16 KiB).
+/// Maximum size of an attestation file in bytes (16 KiB).
 ///
-/// A `ToolsetAttestation` JSON contains at most: a package name (≤ 64 bytes), a
-/// version string (≤ 64 bytes), a 64-char hex shasum, a short capability token
-/// list (a handful of tokens ≤ ~256 bytes each), a 64-char hex auditor pubkey,
-/// and a 128-char hex signature.  Even accounting for JSON field names and
-/// whitespace the well-formed maximum is well under 1 KiB.  16 KiB is two
-/// orders of magnitude above the content-driven maximum and prevents a trivial
-/// DoS via a large attacker-controlled file.
-///
-/// The attestation file is attacker-controllable (the path comes from the CLI).
-/// Like `MAX_TRUST_SET_BYTES` and `MAX_PACKAGE_BYTES`, reading is aborted at
-/// this limit without buffering the full input.
+/// The code that opens the file must apply this limit; this crate receives a
+/// parsed [`ToolsetAttestation`]. A well-formed attestation needs less than
+/// 1 KiB.
 pub const MAX_ATTESTATION_BYTES: usize = 16 * 1024;
 
-/// Maximum version string length in bytes (before SemVer parse).
+/// Maximum length of a version string in bytes.
 const MAX_VERSION_LEN: usize = 64;
 
-/// Maximum package name length in bytes.
+/// Maximum length of a package name in bytes.
 ///
-/// The same limit `stellar-agent-toolsets` applies to the `TOOLSET.md` `name`,
-/// which must equal the package name.
+/// `stellar-agent-toolsets` applies the same limit to the `name` in
+/// `TOOLSET.md`, which must equal the package name.
 const MAX_PACKAGE_NAME_LEN: usize = 64;
 
-/// Initial capacity of a capped read buffer (64 KiB), a size hint only: the
-/// buffer grows up to its cap as bytes arrive.
+/// Initial capacity of a capped read buffer, which then grows as bytes arrive.
 const INITIAL_READ_BUF_BYTES: usize = 64 * 1024;
 
-/// Name of the installed version inside the staging directory while the new
-/// version moves into place.
+/// Name of the old version in the staging directory during a replacement.
 ///
-/// A package name never contains a dot, so it differs from the staged package.
+/// A package name cannot contain a dot, so this name never collides with the
+/// staged package.
 const REPLACED_DIR_NAME: &str = ".replaced";
 
-/// Maximum displayed length of a path that the operator must find again.
+/// Maximum number of characters of a path in an error.
 ///
-/// `PATH_MAX` of Linux, the longest of the supported platforms, so that no
-/// path a system call accepts is cut.
+/// The operator must find the path again, so the limit is `PATH_MAX` of Linux.
+/// Only a longer path, which Windows allows, is cut.
 const MAX_PATH_DISPLAY_CHARS: usize = 4_096;
 
-// ── Install options ───────────────────────────────────────────────────────────
-
-/// Options for [`install_toolset`].
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_toolsets_install::InstallOptions;
-///
-/// // Default: refuse reinstall, refuse downgrade, refuse attestation bypass.
-/// let opts = InstallOptions::default();
-/// assert!(!opts.force);
-/// assert!(!opts.allow_downgrade);
-/// assert!(!opts.override_attestation);
-/// ```
+/// Exceptions to the refusals of [`install_toolset`]; the default allows none.
 #[derive(Debug, Clone, Default)]
 pub struct InstallOptions {
-    /// If `true`, reinstall even if the toolset is already installed.
+    /// Replaces an existing installation.
     ///
-    /// The existing installation is replaced once every check of the new
-    /// version has passed.  A version downgrade is still refused unless
-    /// `allow_downgrade` is also `true`.  An existing record that is malformed
-    /// or does not verify carries no version to compare, so it is replaced only
-    /// when `allow_downgrade` is also `true`.  A directory of the package's
-    /// name without a record is replaced too; a file or a link never is.
+    /// The old version stays until the new one has passed every check.
+    ///
+    /// It also replaces a directory of the package's name that has no pin record.
+    /// The wallet did not necessarily create that directory, and all files in it
+    /// are lost. A file or a link of that name is never replaced.
     pub force: bool,
 
-    /// If `true`, allow installing a version older than the installed one, or
-    /// over an existing record that is malformed or does not verify.
+    /// Allows `force` to install a version older than the installed one.
     ///
-    /// Only meaningful when `force` is also `true`.  Without `force`, the
-    /// `AlreadyInstalled` error fires before the downgrade check.
+    /// It is also needed to replace an installation whose record is malformed or
+    /// does not verify, because such a record has no trusted version to compare.
+    /// Without `force` it has no effect.
     pub allow_downgrade: bool,
 
-    /// If `true`, bypass the attestation gate for key-touching toolsets.
+    /// Skips the attestation gate for a key-touching toolset.
     ///
-    /// When this flag is set AND a key-touching toolset has no valid attestation,
-    /// the gate is skipped with an explicit structured `warn!` audit line and
-    /// the install proceeds with outcome `overridden`.
+    /// A supplied attestation is then ignored, even a valid one. The install
+    /// logs a warning and reports [`AttestationOutcome::Overridden`]. A toolset
+    /// without key-touching capabilities is not affected.
     ///
-    /// **This is the ONLY sanctioned bypass of the attestation gate.**  No
-    /// environment variable, no config default, and no second bool skips the
-    /// gate.
+    /// Only the install gate is skipped. The runtime still requires a
+    /// first-invoke grant before it runs a gated action, and the policies and
+    /// approvals of the action still apply.
     ///
-    /// Override skips only the INSTALL gate.  A toolset installed under override
-    /// still has its `sign-payment` capability persisted INERT in the pin and
-    /// still faces the first-invoke gate and the composed payment policies at
-    /// signing time.
-    ///
-    /// The warn + `overridden` outcome fire ONLY when the override actually
-    /// suppressed a firing gate, i.e. a key-touching toolset with no valid
-    /// attestation.  Setting this flag on a non-key-touching toolset reports
-    /// `not-required` as if the flag were absent.
-    ///
-    /// Defaults `false`.
+    /// This is the only permitted way around the gate. Do not add an environment
+    /// variable or a configuration setting for it.
     pub override_attestation: bool,
 }
 
-// ── Public API ────────────────────────────────────────────────────────────────
-
-/// Installs a toolset from a signed `.tar.gz` package given as bytes.
+/// Installs a toolset from the bytes of a signed `.tar.gz` package.
 ///
-/// ## Install flow
+/// `signed_shasum` is the SHA-256 of `package_bytes` as 64 lowercase hex
+/// characters. `lock` must be the [`ToolsetsLock`] of `toolsets_root`.
 ///
-/// 1. Validate inputs (package name, version string, shasum format).
-/// 2. Load publisher trust set.
-/// 3. Check publisher trust set membership.
-/// 4. Read package + recompute SHA-256 hash.
-/// 5. Verify publisher ed25519 signature over the canonical preimage.
-/// 6. Check what lies at the toolset's path, and already-installed per
-///    `options` (the existing record is read under `pin_key`).
-/// 7. Safe-extract from the verified buffer to a staging directory.
-/// 8. Parse + validate the `TOOLSET.md` bytes the extraction returns; rollback
-///    staging on failure.
-/// 9. Identity cross-check: the parsed `name` == `package`.
-///    Step 9b, attestation gate: if the verified capability set contains
-///    any key-touching capability, load the auditor trust set and verify the
-///    supplied `attestation` (or bypass if `override_attestation` is set).
-///    Rollback staging on any refusal; NO pin is written on refusal.
-/// 10. Pin write into the staged package (capabilities persisted from
-///     signature-verified parse), tagged under `pin_key`.
-/// 11. Move the installed version aside, move the staged package into place,
-///     and remove the old version.  When the package cannot move into place,
-///     the old version moves back.
-///
-/// The caller holds `lock`, the [`ToolsetsLock`] of `toolsets_root`, for the
-/// whole call.
-///
-/// ## Attestation gate placement
-///
-/// The gate fires AFTER the identity cross-check (`toolset.name == package`) and
-/// BEFORE the package moves into place.  This is the earliest point at which the declared
-/// capability set AND the package identity are BOTH verified.  Running the gate
-/// before the identity cross-check would allow an attestation to be validated
-/// against an unconfirmed identity.
-///
-/// ## Capability-source invariant
-///
-/// The gate and the attestation preimage binding read capabilities from the
-/// signature-verified parse of `TOOLSET.md`, NEVER from a re-parse of the
-/// on-disk file.
-///
-/// ## Streaming cap
-///
-/// This entry point accepts a pre-read `&[u8]` buffer.  The caller is
-/// responsible for applying the [`MAX_PACKAGE_BYTES`] cap before calling
-/// this function.  For file-path based install with an automatic cap, use
-/// [`install_toolset_from_path`] instead; the CLI MUST use that entry point.
-///
-/// ## Security invariant
-///
-/// Extraction and parsing are safe on adversarial bytes on their own merits.
-/// Signature verification is defence-in-depth, not the safety boundary.
+/// A caller that reads `package_bytes` from an untrusted source must enforce the
+/// limit of [`MAX_PACKAGE_BYTES`] itself, because the check here comes after the
+/// read.
+/// For a file, [`install_toolset_from_path`] does this.
 ///
 /// # Errors
 ///
-/// Returns a [`ToolsetInstallError`] variant for any failure in the above steps,
-/// among them:
+/// Returns the [`ToolsetInstallError`] of the first check that fails. The new
+/// version is then not installed, and an installed version is unchanged. Two
+/// late [`ToolsetInstallError::Io`] errors differ, and their text says so:
 ///
-/// - [`ToolsetInstallError::ToolsetsRootInvalid`]: `lock` was taken on another
-///   toolsets directory.
-/// - [`ToolsetInstallError::AlreadyInstalled`]: the toolset is installed
-///   (its record verifying or not) and `force` is not set.
-/// - [`ToolsetInstallError::ToolsetPathOccupied`]: a directory without a record
-///   lies at the toolset's path and `force` is not set, or a file or a link
-///   lies there.
-/// - [`ToolsetInstallError::PinRecordUnverifiable`] or
-///   [`ToolsetInstallError::PinRecordMalformed`]: `force` is set without
-///   `allow_downgrade` and the existing record does not verify or is malformed.
-/// - [`ToolsetInstallError::Io`]: among others, a move or a sync fails.  When
-///   the old version could not move back, the text names the place that keeps
-///   it.
-///
-/// # Examples
-///
-/// ```rust,ignore
-/// // The byte values below are illustrative placeholders.
-/// // A real call requires a genuine signed package, a correct SHA-256
-/// // shasum, a valid ed25519 signature, a trusted publisher key, and the
-/// // installation's pin key from the keyring.
-/// use std::path::Path;
-/// use stellar_agent_toolsets_install::{InstallOptions, PinKey, install_toolset, lock_toolsets};
-///
-/// let toolsets_root = Path::new("/path/to/toolsets");
-/// let lock = lock_toolsets(toolsets_root).unwrap();
-/// let pin_key = PinKey::from_bytes(zeroize::Zeroizing::new([0u8; 32]));
-/// let package_bytes = std::fs::read("my-toolset-1.0.0.tar.gz").unwrap();
-/// let outcome = install_toolset(
-///     "my-toolset",
-///     "1.0.0",
-///     &package_bytes,
-///     "a64hexchars...",  // 64-char lowercase hex SHA-256 of package_bytes
-///     &[0u8; 64],        // ed25519 signature bytes (placeholder)
-///     &[0u8; 32],        // publisher public key bytes (placeholder)
-///     toolsets_root,
-///     Path::new("/path/to/trust.txt"),
-///     None,
-///     Path::new("/path/to/auditor-trust.txt"),
-///     &InstallOptions::default(),
-///     &lock,
-///     &pin_key,
-/// ).unwrap();
-/// // outcome is AttestationOutcome::Attested, Overridden, or NotRequired
-/// // depending on the toolset's declared capabilities and install options.
-/// ```
+/// - The new version cannot move into place, and the old one cannot move back.
+///   The text names the place that keeps the old one.
+/// - The new version is in place, but the directory cannot be synced to disk.
 #[allow(clippy::too_many_arguments)]
 pub fn install_toolset(
     package: &str,
@@ -447,16 +234,11 @@ pub fn install_toolset(
 ) -> Result<AttestationOutcome, ToolsetInstallError> {
     lock.check_root(toolsets_root)?;
 
-    // ── Step 1: Validate inputs ───────────────────────────────────────────────
     validate_package_name(package)
         .map_err(|detail| ToolsetInstallError::InvalidPackageName { detail })?;
 
-    // Version: length cap first, then SemVer parse.
     let parsed_version = parse_version_str(version)?;
 
-    // Validate the shasum: must be exactly 64 LOWERCASE hex chars.
-    // Uppercase hex is rejected with a precise error rather than deferring
-    // to a downstream SignatureInvalid.
     if signed_shasum.len() != TOOLSET_PACKAGE_SHASUM_HEX_LEN {
         return Err(ToolsetInstallError::InvalidShasum {
             detail: format!(
@@ -478,18 +260,14 @@ pub fn install_toolset(
 
     debug!(package, version, "starting toolset install");
 
-    // ── Step 2: Load trust set ────────────────────────────────────────────────
     let trust_set: BTreeSet<[u8; 32]> = load_trust_set(trust_set_path)?;
 
-    // ── Step 3: Check trust set membership before heavy work ─────────────────
     signature::check_signer_trusted(publisher_pubkey_bytes, &trust_set)?;
 
-    // ── Step 4: Read package + recompute hash ─────────────────────────────────
-    // The package_bytes slice is already in memory (caller read it with the cap).
-    // We verify the hash over the provided bytes.
     let verified_bytes = hash::read_and_verify_hash(package_bytes, signed_shasum)?;
 
-    // ── Step 5: Verify signature (using RECOMPUTED hash) ─────────────────────
+    // `signed_shasum` equals the recomputed hash here. Without that check first,
+    // a valid signature could accompany other package bytes.
     signature::verify_signature(
         package,
         version,
@@ -498,8 +276,6 @@ pub fn install_toolset(
         publisher_pubkey_bytes,
     )?;
 
-    // ── Step 6: Check already-installed ──────────────────────────────────────
-    // Create toolsets_root if it doesn't exist yet.
     std::fs::create_dir_all(toolsets_root).map_err(ToolsetInstallError::from_io)?;
 
     let final_dir = toolsets_root.join(package);
@@ -531,7 +307,6 @@ pub fn install_toolset(
                 });
             }
 
-            // --force: check for downgrade.
             if !options.allow_downgrade {
                 check_not_downgrade(version, &existing_pin.version, &parsed_version)?;
             }
@@ -548,9 +323,6 @@ pub fn install_toolset(
                     installed_version: "(version unverified)".to_owned(),
                 });
             }
-            // The recorded version cannot be trusted, so the downgrade check
-            // has nothing to compare against: only an explicit
-            // --allow-downgrade replaces the installation.
             if !options.allow_downgrade {
                 return Err(e);
             }
@@ -563,15 +335,13 @@ pub fn install_toolset(
         Err(e) => return Err(e),
     }
 
-    // ── Step 7: Safe extraction ───────────────────────────────────────────────
-    // Every refusal below returns before the first move, and dropping
-    // `staging` removes the staging directory (no partial install).
+    // Each refusal up to `move_into_place` leaves the installed version alone.
+    // Dropping `staging` then removes the extracted files if it can.
     let (staging, toolset_md) =
         extract::extract_to_new_staging(&verified_bytes, package, toolsets_root)?;
 
-    // ── Step 8: Parse + validate TOOLSET.md ────────────────────────────────────
-    // These are the signature-verified bytes.  The file in the staging directory
-    // is not read again, because another program can change it.
+    // The verified bytes are parsed. Another program can change the staged file,
+    // so it is not read again.
     let toolset = match stellar_agent_toolsets::parse::parse_toolset_md(&toolset_md, package) {
         Ok(s) => s,
         Err(e) => {
@@ -580,16 +350,10 @@ pub fn install_toolset(
         }
     };
 
-    // ── Step 8a: Compute TOOLSET.md content digest ──────────────────────────────
-    //
-    // The digest covers the bytes parsed in Step 8, for dispatch-time tamper
-    // detection: a file that changed on disk after the extraction has another
-    // digest, so its first use refuses.
+    // The runtime compares this digest with the installed file at dispatch. A file
+    // that was changed after the extraction is refused there.
     let toolset_md_shasum = hash::sha256_hex_of(&toolset_md);
 
-    // ── Step 9: Identity cross-check ─────────────────────────────────────────
-    // `parse_toolset_md` already refuses a name that differs from `package`;
-    // this check states the rule the attestation gate below relies on.
     if toolset.name != package {
         return Err(ToolsetInstallError::IdentityMismatch {
             field: "name",
@@ -601,29 +365,12 @@ pub fn install_toolset(
         });
     }
 
-    // ── Step 9b: Attestation gate ─────────────────────────────────────────────
-    //
-    // Gate placement: AFTER Step 9 (identity cross-check proves toolset.name ==
-    // package) and BEFORE Step 11 (the move into place).  This is the earliest point
-    // at which the declared capability set AND the package identity are BOTH
-    // verified.  Running the gate before Step 9 would allow an attestation
-    // to be validated against an unconfirmed identity.
-    //
-    // Capability source: `toolset.capabilities` comes from the parse of the
-    // signature-verified bytes (Step 8), NEVER from the on-disk file
-    // (capability-source invariant).
-    //
-    // Rollback: every refusal returns before the first move, so dropping
-    // `staging` removes it.  No pin is written on refusal (Step 10 is after
-    // this gate), so there is no partial-install window.
+    // The gate runs after the name is confirmed and before anything moves into
+    // place.
     let is_key_touching = toolset.capabilities.iter().any(|c| c.is_key_touching());
 
-    // `gate_outcome` is set inside the if-block and used at the Ok(outcome) return.
     let gate_outcome = if is_key_touching {
         if options.override_attestation {
-            // Override is effective (key-touching toolset + gate would have refused):
-            // emit structured warn and proceed with outcome `Overridden`.
-            // Shasum is redacted to first-8-last-8.
             let shasum_redacted = stellar_agent_core::hex::redact_hex_first8_last8(signed_shasum);
             warn!(
                 package,
@@ -635,7 +382,6 @@ pub fn install_toolset(
             );
             AttestationOutcome::Overridden
         } else {
-            // Require a valid attestation.
             let att = match attestation {
                 Some(a) => a,
                 None => {
@@ -645,7 +391,8 @@ pub fn install_toolset(
                 }
             };
 
-            // ── Field cross-checks ────────────────────────────────────────────
+            // These comparisons stop an attestation of another package, version
+            // or capability set from being replayed here.
             if att.package != package {
                 return Err(ToolsetInstallError::AttestationFieldMismatch { field: "package" });
             }
@@ -661,20 +408,13 @@ pub fn install_toolset(
                 });
             }
 
-            // ── Auditor trust set + verify ────────────────────────────────────
-            //
-            // Both the trust-set membership check and the signature verify use
-            // `att.auditor_pubkey`, the SAME bytes (single key source).
-            // No second key path exists.
+            // The trust check and the signature check must use the same key, or a
+            // trusted key could vouch for a signature of another one.
             let auditor_trust_set = attestation::load_auditor_trust_set(auditor_trust_set_path)?;
             attestation::check_auditor_trusted(&att.auditor_pubkey, &auditor_trust_set)?;
             attestation::verify_attestation_signature(att, &toolset.capabilities)?;
 
-            // ── Self-attestation warning ──────────────────────────────────────
-            //
-            // If the accepted attestation's auditor_pubkey is the key that
-            // signed this package, emit a warn.  Not refused
-            // (over-constrains small-operator setups) but made visible.
+            // Accepted, because a small operator may hold both roles.
             if att.auditor_pubkey == *publisher_pubkey_bytes {
                 let key_str = attestation::redacted_strkey(&att.auditor_pubkey);
                 warn!(
@@ -689,7 +429,6 @@ pub fn install_toolset(
             AttestationOutcome::Attested
         }
     } else {
-        // Non-key-touching toolset: gate does not fire regardless of flags.
         debug!(
             package,
             version, "attestation not required (no key-touching capabilities)"
@@ -697,12 +436,10 @@ pub fn install_toolset(
         AttestationOutcome::NotRequired
     };
 
-    // Every install, a forced reinstall included, mints a fresh identity before
-    // the staged package replaces the installed one.
+    // A fresh identity makes the first-invoke grants of an earlier install
+    // useless for this one.
     let install_id = mint_install_id();
 
-    // ── Step 10: Pin write into the staged package ────────────────────────────
-    // `stellar_strkey` returns a heapless::String<56>; convert to std String.
     let publisher_strkey: String = StrPublicKey(*publisher_pubkey_bytes)
         .to_string()
         .as_str()
@@ -716,18 +453,15 @@ pub fn install_toolset(
         shasum: signed_shasum.to_owned(),
         publisher: publisher_strkey,
         installed_at,
-        // Persist capabilities + allowed_tools from the signature-verified parse
-        // so dispatch can read them without re-parsing the unverified on-disk TOOLSET.md.
         capabilities: toolset.capabilities.clone(),
         allowed_tools: toolset.allowed_tools.clone(),
         toolset_md_shasum,
     };
 
-    // The record goes below the staging root, so the package moves into place
-    // together with it.
+    // The record goes into the staged package, so that one rename puts both in
+    // place.
     pin::write_pin_atomic(&pin_record, staging.path(), pin_key)?;
 
-    // ── Step 11: Move into place ──────────────────────────────────────────────
     let staged = staging.path().join(package);
     move_into_place(staging, &staged, &final_dir, replaces)?;
 
@@ -735,23 +469,15 @@ pub fn install_toolset(
     Ok(gate_outcome)
 }
 
-/// Moves the complete package at `staged` to `final_dir`; with `replaces`, the
-/// version installed there moves into `staging` first and is removed with it.
+/// Moves the package at `staged` to `final_dir`.
 ///
-/// When the package cannot move into place, the installed version moves back.
-/// When that fails too, the staging directory is kept with it.
+/// With `replaces`, the installed version first moves into `staging` and is
+/// removed with it. If the package then cannot move into place, the installed
+/// version moves back. If that fails too, `staging` is kept with it.
 ///
-/// A crash between the two moves leaves the toolset not installed: nothing
-/// lies at `final_dir`, and the old version lies in the staging directory as
-/// [`REPLACED_DIR_NAME`].  The next install works without `--force`; it neither
-/// restores nor removes that directory.
-///
-/// # Errors
-///
-/// [`ToolsetInstallError::Io`]:
-/// - A move fails; `final_dir` holds what it held before, unless the text names
-///   the place that keeps the installed version.
-/// - The toolsets directory cannot be synced; the new version is in place.
+/// A crash between the two moves leaves the toolset uninstalled, with the old
+/// version in the staging directory as [`REPLACED_DIR_NAME`]. The next install
+/// needs no `force`, and it neither restores nor removes that directory.
 fn move_into_place(
     staging: tempfile::TempDir,
     staged: &Path,
@@ -791,8 +517,9 @@ fn move_into_place(
     Ok(())
 }
 
-/// Removes `dir`, a temporary directory of an install or uninstall that is
-/// complete.  Leftovers cost only space, so a failure is a warning.
+/// Removes the temporary directory of a completed install or uninstall.
+///
+/// A failure is only a warning, because no toolset depends on the directory.
 fn remove_or_warn(dir: tempfile::TempDir) {
     if let Err(e) = dir.close() {
         warn!(error = %e, "cannot remove a temporary directory in the toolsets directory");
@@ -801,33 +528,25 @@ fn remove_or_warn(dir: tempfile::TempDir) {
 
 fn mint_install_id() -> String {
     use rand_core::RngCore as _;
-    // Each byte encodes as two hex characters.
     let mut bytes = [0u8; TOOLSET_INSTALL_ID_HEX_LEN / 2];
     rand_core::OsRng.fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 
-/// Installs a toolset from a signed `.tar.gz` file at `path`.
+/// Installs a toolset from a signed `.tar.gz` file.
 ///
-/// This is the **CLI-preferred entry point** (streaming-cap invariant).  It
-/// opens a regular file, or a link to one, and reads at most
-/// `MAX_PACKAGE_BYTES + 1` bytes of it, so a multi-gigabyte file cannot OOM the
-/// process and a FIFO cannot make it wait.
-///
-/// `metadata().len()` is NOT trusted (the source is untrusted).  Only the
-/// actual bytes read through the capped reader count.
-///
-/// On success, delegates to [`install_toolset`] with the verified buffer.
-/// The `attestation` and `auditor_trust_set_path` parameters are threaded
-/// through to the gate in [`install_toolset`]; the gate cannot be bypassed by
-/// using this entry point.  `lock` and `pin_key` are passed through as well.
+/// At most one byte more than [`MAX_PACKAGE_BYTES`] is read, whatever size the
+/// file reports, so an oversized file cannot exhaust memory. A FIFO is refused
+/// without waiting for a writer. The other parameters are those of
+/// [`install_toolset`].
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::Io`]: the package is no regular file, or cannot be
-///   opened or read.
-/// - [`ToolsetInstallError::PackageTooLarge`]: file exceeds [`MAX_PACKAGE_BYTES`].
-/// - Any error from [`install_toolset`].
+/// - [`ToolsetInstallError::Io`]: the package file is not a regular file, or
+///   cannot be opened or read.
+/// - [`ToolsetInstallError::PackageTooLarge`]: the file exceeds
+///   [`MAX_PACKAGE_BYTES`].
+/// - Any error of [`install_toolset`].
 #[allow(clippy::too_many_arguments)]
 pub fn install_toolset_from_path(
     package: &str,
@@ -844,7 +563,6 @@ pub fn install_toolset_from_path(
     lock: &ToolsetsLock,
     pin_key: &PinKey,
 ) -> Result<AttestationOutcome, ToolsetInstallError> {
-    // Do NOT call metadata().len(): the source is untrusted.
     let file = open_regular_file(package_path, FinalLink::Follow, FileAccess::Read)
         .map_err(|e| ToolsetInstallError::from_io(e.into()))?;
     let buf = hash::read_capped(file)?;
@@ -866,47 +584,30 @@ pub fn install_toolset_from_path(
     )
 }
 
-/// Uninstalls a previously-installed toolset.
+/// Removes an installed toolset and its pin record.
 ///
-/// 1. Validates `package` against the `[a-z0-9-]` rule.
-/// 2. Treats the toolset as installed when its pin file exists; the record's
-///    contents are not read, so a record that does not verify can be removed.
-/// 3. Builds the directory path as `<toolsets_root>/<package>` from the
-///    validated requested name (NEVER from a stored value).
-/// 4. Verifies the path via `symlink_metadata` (no-follow).
-/// 5. Moves the directory, pin record included, into a new temporary directory
-///    in `toolsets_root` and syncs `toolsets_root`.  The toolset is now
-///    uninstalled.
-/// 6. Removes the temporary directory.  A failure here is only a warning.
+/// The record only has to exist: its content is not read, so a toolset whose
+/// record does not verify can be removed. `lock` must be the [`ToolsetsLock`] of
+/// `toolsets_root`.
 ///
-/// The caller holds `lock`, the [`ToolsetsLock`] of `toolsets_root`.
+/// First-invoke grants stay in the grant store. They do not match a later
+/// install, which gets a new [`ToolsetPinRecord::install_id`].
 ///
-/// A crash leaves the toolset either installed or uninstalled.  After the
-/// move, a crash can leave the temporary directory, which nothing removes later.
+/// The toolset moves out of place in one step, so a crash leaves it either
+/// installed or uninstalled. A crash after that step can leave a temporary
+/// directory, which nothing removes later.
 ///
 /// # Errors
 ///
-/// - [`ToolsetInstallError::InvalidPackageName`]: `package` fails validation.
+/// - [`ToolsetInstallError::InvalidPackageName`]: `package` fails
+///   [`validate_package_name`].
 /// - [`ToolsetInstallError::ToolsetsRootInvalid`]: `lock` was taken on another
 ///   toolsets directory.
-/// - [`ToolsetInstallError::NotInstalled`]: no pin file exists for `package`.
+/// - [`ToolsetInstallError::NotInstalled`]: `package` has no pin file.
 /// - [`ToolsetInstallError::PinRecordMalformed`]: the toolset directory is a
-///   symlink or escapes the toolsets root.
-/// - [`ToolsetInstallError::Io`]:
-///   - The path cannot be examined or the directory cannot be moved; the
-///     toolset is still installed.
-///   - The toolsets directory cannot be synced; the toolset is uninstalled.
-///
-/// # Examples
-///
-/// ```rust,ignore
-/// use std::path::Path;
-/// use stellar_agent_toolsets_install::{lock_toolsets, uninstall_toolset};
-///
-/// let toolsets_root = Path::new("/path/to/toolsets");
-/// let lock = lock_toolsets(toolsets_root).unwrap();
-/// uninstall_toolset("my-toolset", toolsets_root, &lock).unwrap();
-/// ```
+///   symlink.
+/// - [`ToolsetInstallError::Io`]: a file operation fails. The toolset is still
+///   installed, unless the text says that it is uninstalled.
 pub fn uninstall_toolset(
     package: &str,
     toolsets_root: &Path,
@@ -918,10 +619,7 @@ pub fn uninstall_toolset(
     uninstall_inner(package, toolsets_root)
 }
 
-/// Steps 2 to 6 of [`uninstall_toolset`], whose errors it returns.
-///
-/// `package` is validated by the caller, which holds the toolsets directory
-/// lock.
+/// Removes the directory of `package`, whose name the caller has validated.
 fn uninstall_inner(package: &str, toolsets_root: &Path) -> Result<(), ToolsetInstallError> {
     let toolset_dir = toolsets_root.join(package);
     let pin_path = toolset_dir.join(pin::PIN_FILE_NAME);
@@ -946,10 +644,11 @@ fn uninstall_inner(package: &str, toolsets_root: &Path) -> Result<(), ToolsetIns
         None => return Err(ToolsetInstallError::NotInstalled),
     }
 
-    // A removal in place that stops halfway can delete the record and keep the
-    // rest, which is neither installed nor removable. The rename is one step.
-    // It moves a link that replaced the directory since the check above, not
-    // the link's target, and the removal does not follow links either.
+    // A removal in place could stop after it deleted the record, which the next
+    // uninstall needs. The rename is one step.
+    //
+    // If a link has replaced the directory since the check above, the rename moves
+    // the link and not its target. The removal does not follow links either.
     let removal_dir =
         tempfile::TempDir::new_in(toolsets_root).map_err(ToolsetInstallError::from_io)?;
     std::fs::rename(&toolset_dir, removal_dir.path().join(package))
@@ -967,21 +666,15 @@ fn uninstall_inner(package: &str, toolsets_root: &Path) -> Result<(), ToolsetIns
     Ok(())
 }
 
-// ── Helper functions ──────────────────────────────────────────────────────────
-
-/// Validates a package name against the `[a-z0-9-]` rule.
+/// Checks a package name: 1 to 64 characters of `[a-z0-9-]`, without a hyphen
+/// at either end and without `--`.
 ///
-/// Returns `Ok(())` on success, `Err(reason)` with a description string on
-/// failure.  The caller wraps this in the appropriate [`ToolsetInstallError`]
-/// variant.
-///
-/// **Security:** this validator rejects `/`, `\`, `.`, `..`, and all characters
-/// outside `[a-z0-9-]`, making it safe to use as a path-traversal guard before
-/// constructing a filesystem path from a toolset name.
+/// A name that passes is a single path component, so joining it to a directory
+/// cannot lead outside that directory.
 ///
 /// # Errors
 ///
-/// Returns a string describing why validation failed.
+/// Returns the reason as text that does not quote the name.
 pub fn validate_package_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("package name is empty".to_owned());
@@ -1005,9 +698,6 @@ pub fn validate_package_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Parses and validates a version string.
-///
-/// Applies length cap (1..=[`MAX_VERSION_LEN`]) first, then SemVer parse.
 fn parse_version_str(version: &str) -> Result<Version, ToolsetInstallError> {
     if version.is_empty() || version.len() > MAX_VERSION_LEN {
         return Err(ToolsetInstallError::InvalidVersion {
@@ -1022,11 +712,11 @@ fn parse_version_str(version: &str) -> Result<Version, ToolsetInstallError> {
     })
 }
 
-/// Checks that installing `new_version` over `installed_version_str` is not a
-/// downgrade.
+/// Refuses a version that is older than the installed one.
 ///
-/// If either version is unparseable as SemVer, the reinstall is refused
-/// (lexical string comparison is NOT used).
+/// An installed version that does not parse is refused too, because the two
+/// cannot be compared. Build metadata does not count, because it has no order in
+/// SemVer.
 fn check_not_downgrade(
     new_version_str: &str,
     installed_version_str: &str,
@@ -1039,8 +729,6 @@ fn check_not_downgrade(
         }
     })?;
 
-    // SemVer precedence, which ignores build metadata: new < installed →
-    // downgrade refused.
     if parsed_new.cmp_precedence(&parsed_installed).is_lt() {
         return Err(ToolsetInstallError::VersionDowngrade {
             new_version: new_version_str.to_owned(),
@@ -1051,14 +739,9 @@ fn check_not_downgrade(
     Ok(())
 }
 
-/// The type of what lies at `toolset_dir`, a link itself rather than its
-/// target; `None` when nothing does.
+/// Returns the type of what lies at `toolset_dir`, or `None` when nothing does.
 ///
-/// # Errors
-///
-/// - [`ToolsetInstallError::PinRecordMalformed`]: `toolset_dir` escapes
-///   `toolsets_root`.
-/// - [`ToolsetInstallError::Io`]: the path cannot be examined.
+/// For a link it is the type of the link itself, so that a caller can refuse it.
 fn toolset_path_type(
     toolset_dir: &Path,
     toolsets_root: &Path,
@@ -1071,15 +754,11 @@ fn toolset_path_type(
     }
 }
 
-/// `path` as an error shows it: whole, with control characters replaced.
 fn display_path(path: &Path) -> String {
     stellar_agent_toolsets::sanitise_display(&path.to_string_lossy(), MAX_PATH_DISPLAY_CHARS)
 }
 
-/// Checks that `path` is lexically contained within `root`.
 fn check_path_within_root(path: &Path, root: &Path) -> Result<(), ToolsetInstallError> {
-    // Use starts_with on the PathBuf components for a clean lexical check.
-    // The path is built from a validated package name, so no `..` can appear.
     if !path.starts_with(root) {
         return Err(ToolsetInstallError::PinRecordMalformed {
             detail: "reconstructed toolset path escapes toolsets root".to_owned(),
@@ -1088,10 +767,6 @@ fn check_path_within_root(path: &Path, root: &Path) -> Result<(), ToolsetInstall
     Ok(())
 }
 
-/// Returns the current UTC timestamp as an RFC-3339 string (`YYYY-MM-DDTHH:MM:SSZ`).
-///
-/// Delegates to [`stellar_agent_core::timefmt::format_rfc3339_utc`], the
-/// in-tree canonical ISO-8601 timestamp formatter used by the audit-log subsystem.
 fn current_utc_timestamp() -> String {
     stellar_agent_core::timefmt::format_rfc3339_utc(std::time::SystemTime::now())
 }

@@ -1,7 +1,7 @@
-//! Checked receipt repair: the receipt of each retained committed recovery
-//! decision, projected from the verified window and acknowledged on it.
+//! Rewrites the display receipts of committed recovery decisions from the
+//! verified window and marks each as projected.
 //!
-//! The receipt is display data. The authenticated projection marker on the
+//! A receipt is display data. The authenticated projection marker on the
 //! decision, never the receipt, admits a successor attempt.
 
 use std::sync::{Arc, Mutex};
@@ -18,34 +18,31 @@ use crate::policy_state::{
     WindowStoreError,
 };
 
-/// The maximum number of repair decisions named in a diagnostic detail.
 const REPAIR_DECISION_DETAIL_LIMIT: usize = 16;
 
-/// A checked receipt repair pass that refuses at least one decision, or
-/// refuses its verified read.
+/// A repair pass that refused at least one decision or could not read the
+/// window.
 ///
-/// It retains every repaired and refused decision. Its display names the
-/// first `REPAIR_DECISION_DETAIL_LIMIT` decisions with exact total counts.
-/// Each displayed refusal carries its code and detail. It holds no receipt
-/// or window content.
+/// The display names at most `REPAIR_DECISION_DETAIL_LIMIT` decisions and gives
+/// exact total counts. It holds no receipt or window content.
 #[derive(Debug)]
 pub(crate) struct RepairRefused {
     repaired: Vec<CommitId>,
-    /// Each refusal in pass order; `None` names the verified read.
+    /// The refusals in pass order. `None` stands for the window read.
     refused: Vec<(Option<CommitId>, WalletError)>,
-    /// The bounded prefix of decisions in their stored order.
+    /// The decisions that the display names.
     displayed: Vec<CommitId>,
 }
 
 impl RepairRefused {
-    /// Whether the exact decision, or the read that selects it, refused repair.
+    /// Whether the repair of `decision`, or the read that lists the decisions,
+    /// was refused.
     pub(in crate::submission_flow) fn includes(&self, decision: CommitId) -> bool {
         self.refused
             .iter()
             .any(|(commit, _)| commit.is_none_or(|commit| commit == decision))
     }
 
-    /// The first refusal's stable code.
     pub(in crate::submission_flow) fn code(&self) -> &'static str {
         self.refused
             .first()
@@ -53,8 +50,8 @@ impl RepairRefused {
     }
 }
 
-/// The detail of `error` without the pre-send wording of its display: the
-/// inner detail of a record refusal, or the display of any other error.
+/// The detail without the wording of a refusal before a send, because a repair
+/// sends nothing.
 fn refusal_detail(error: &WalletError) -> String {
     match error {
         WalletError::Submission(SubmissionError::RecordUnavailable { detail }) => detail.clone(),
@@ -108,35 +105,31 @@ impl std::fmt::Display for RepairRefused {
     }
 }
 
-/// Projects the receipt of every retained committed recovery decision, then
-/// acknowledges each projection on its decision.
+/// Rewrites the receipt of every retained committed recovery decision, then
+/// sets the decision's projection marker.
 ///
-/// Two verified window reads enumerate the decisions, acknowledged ones
-/// included: [`OperationStatus::committed_decisions`] for operation decisions
-/// and [`OperationStatus::detached_projections`] for detached projections;
-/// `tx_hash` selects one attempt's decisions. A refused read projects nothing.
-/// Detached projections are repaired before operation decisions, and each
-/// decision still runs after an earlier refusal.
+/// `tx_hash` limits the repair to the decisions of one transaction. Decisions
+/// that already carry the marker are repaired too, so a lost or edited receipt
+/// heals. A refusal of one decision does not stop the others.
 ///
-/// A refused projection or a refusal before the receipt rename leaves that
-/// decision's durable receipt and marker unchanged. A refusal after the
-/// rename can leave the complete replacement visible with the marker unset.
-/// An acknowledgement that reaches its window commit point keeps its true
-/// marker even when an error returns.
+/// The marker follows the receipt, so a set marker proves that the receipt was
+/// written:
 ///
-/// After a replacement succeeds and the receipt lock is released, the exact
-/// operation, attempt and commit are acknowledged. A decision already
-/// acknowledged keeps its marker, and its repeated acknowledgement commits
-/// nothing; its receipt is still repaired. Repair makes no RPC request,
-/// changes no accounting or native release, and appends no audit row.
+/// - A refusal before the receipt rename changes neither.
+/// - A refusal after the rename can leave the new receipt with an unset marker.
+///   A later pass repeats the repair.
+/// - A marker that reached its window commit point stays set, even when the
+///   call returns an error.
+///
+/// Repair makes no RPC request, changes no accounting, releases nothing and
+/// appends no audit row.
 ///
 /// # Errors
 ///
-/// [`RepairRefused`] after every decision is attempted, retaining the repaired
-/// and refused decisions; its first refusal is the earliest. An
-/// incomplete decision refuses with `submission.record_unavailable` and
-/// detail `missing_projection_fact:<field>`. A replacement or an
-/// acknowledgement refuses with its receipt-store or window-store refusal.
+/// [`RepairRefused`] with every repaired and refused decision. When the window
+/// cannot be read, no receipt changes. A decision that lacks a required fact
+/// refuses with `submission.record_unavailable` and the detail
+/// `missing_projection_fact:<field>`.
 pub(crate) fn repair_committed_receipts(
     window: &PersistedWindowStore,
     profile: &Profile,
@@ -206,8 +199,6 @@ pub(crate) fn repair_committed_receipts(
     }
 }
 
-/// Replaces one decision's receipt with `projection`, then acknowledges it
-/// through a fresh [`OperationRecorder`] under `writer`.
 fn replace_and_acknowledge(
     window: &PersistedWindowStore,
     profile: &Profile,
@@ -233,11 +224,6 @@ fn replace_and_acknowledge(
     acknowledge(&mut recorder).map_err(|error| window_refusal(&error))
 }
 
-/// Repairs one decision: replaces its receipt with `projection`, then
-/// acknowledges the decision. An acknowledgement of a set marker commits
-/// nothing. A refused projection or a refusal before the receipt rename
-/// leaves the durable receipt and the marker unchanged; a refusal after the
-/// rename can leave the replacement visible with the marker unset.
 fn repair_proof(
     window: &PersistedWindowStore,
     profile: &Profile,

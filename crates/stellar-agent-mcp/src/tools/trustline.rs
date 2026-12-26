@@ -1,18 +1,15 @@
 //! `stellar_trustline` and `stellar_trustline_commit` MCP tools.
 //!
-//! Admission and startup freshness precede argument parsing. Preparation
-//! resolves the denomination, probes the endpoint and looks up the business ID.
-//! The payment workflow reads the issuer and holder under the readiness deadline.
-//! Policy sees the requested line for reserve calculations and no counterparty
-//! identity. The issuer controls its own home domain.
+//! Preparation resolves the asset, reads issuer and holder, and asks policy.
+//! The clawback gate follows policy and precedes the fee balance check. Only
+//! then can the call bind an envelope, mint a nonce and publish an approval.
 //!
-//! The clawback gate consults the wallet's approval store after policy and
-//! before the fee balance check, unless the change removes the line. Only then
-//! can preparation bind an envelope, mint a nonce and publish a policy approval.
+//! The wallet's own approval store supplies the clawback opt-in, never a tool
+//! argument, so an agent cannot consent for the operator. Policy sees no
+//! counterparty identity, because the issuer controls its own home domain.
 //!
-//! A commit rebuilds the stored intent or compares the presented envelope.
-//! Both routes recheck issuer consent for a line that opens and obtain a witness
-//! before signing.
+//! A commit rechecks the issuer's consent for a line that opens and obtains a
+//! witness before it signs.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -52,49 +49,7 @@ use crate::tools::common::{
     ledger_err_result, mint_nonce, nonce_id_prefix, nonce_mint_error_result,
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument types
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Arguments for the `stellar_trustline` (simulate) MCP tool.
-///
-/// Simulate step of the simulate-then-commit pattern for a Stellar
-/// `ChangeTrust` operation.  On success the tool returns
-/// `{envelope_xdr, nonce, expires_at_unix_ms, preview}` for the agent to
-/// pass unmodified to `stellar_trustline_commit`.
-///
-/// # Asset grammar
-///
-/// - Bare code `"USDC"` — resolved via the issuer pin table (testnet/mainnet).
-/// - `"CODE:G…ISSUER"` — explicit code+issuer pair.
-/// - `"C…"` (56-char C-strkey) — SAC address; deferred (returns a typed error).
-///
-/// # Security invariants
-///
-/// The first three hold for a line that opens. A removal (`limit_stroops`
-/// `"0"`) takes an explicit `CODE:ISSUER` exactly as written and reads neither
-/// issuer nor opt-in for its decision.
-///
-/// - USDT (any case) is refused.
-/// - Known lookalike `(code, issuer)` pairs are refused.
-/// - Pinned codes with a non-canonical issuer are refused.
-/// - Bare codes with no pin row are refused.
-/// - An issuer read error refuses with its own code before the gate runs; an
-///   absent issuer yields `Refuse` for a line that opens. The tool never assumes
-///   "safe" when the issuer cannot be read.
-/// - `opt_in_present` is NOT a caller-supplied argument; it is derived from
-///   the wallet-controlled `PendingApprovalStore`.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "from": "GABC...SRC",
-///   "asset": "USDC",
-///   "limit_stroops": null
-/// }
-/// ```
+/// Arguments for the `stellar_trustline` MCP tool.
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarTrustlineArgs {
@@ -122,24 +77,12 @@ pub struct StellarTrustlineArgs {
     pub business_id: Option<String>,
 }
 
-/// Arguments for the `stellar_trustline_commit` (commit) MCP tool.
+/// Arguments for the `stellar_trustline_commit` MCP tool.
 ///
-/// Supply the holder and chain from preparation. An envelope commit also
-/// requires the original nonce, expiry and envelope. On a protected profile,
-/// a canonical commit uses the stored intent. After compaction, supply the envelope to
-/// compare its terms with the retained digest or query transaction status.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "from": "GABC...SRC",
-///   "nonce": "<base64 from simulate>",
-///   "expires_at_unix_ms": 1234567890000,
-///   "envelope_xdr": "<base64 from simulate>"
-/// }
-/// ```
+/// An envelope commit requires the nonce, expiry and envelope of the
+/// preparation. A protected commit of a stored intent needs none of them. After
+/// compaction, the envelope lets the wallet compare its terms with the retained
+/// digest.
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarTrustlineCommitArgs {
@@ -176,20 +119,15 @@ pub struct StellarTrustlineCommitArgs {
     pub business_id: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Approval-spine helper
-// ─────────────────────────────────────────────────────────────────────────────
-
 impl WalletServer {
-    /// Whether a current clawback opt-in whose attestation verifies covers
-    /// `code:issuer` on this network at `now_ms`.
+    /// Whether a current, attested clawback opt-in covers `code:issuer` on this
+    /// network at `now_ms`.
     ///
-    /// On a protected profile only a version 5 opt-in with a presence receipt that
-    /// verifies again under the current signed policy counts, and a server
-    /// without mainnet admission state, or whose policy changed since
-    /// startup, has none. Every failure on the way (the attestation key, the
-    /// approval directory, the store, the policy) reads as no opt-in, so a
-    /// clawback-enabled issuer refuses.
+    /// A protected profile counts only a version 5 opt-in whose presence receipt
+    /// verifies again under the current signed policy. A server without
+    /// admission state, or whose policy changed since startup, has none. Every
+    /// failure on the way reads as no opt-in, so a clawback-enabled issuer
+    /// refuses.
     fn verified_clawback_opt_in(&self, code: &str, issuer: &str, now_ms: u64) -> bool {
         let key = match crate::tools::common::load_attestation_key(self.security_profile()) {
             Ok(key) => key,
@@ -221,17 +159,16 @@ impl WalletServer {
         )
     }
 
-    /// Builds the unattested entry of a trustline change, which
-    /// [`WalletServer::built_classic_pending_approval`] stores.
+    /// Builds the unattested approval entry of a `stellar_trustline` call.
+    /// [`WalletServer::built_classic_pending_approval`] stages and stores it.
     ///
-    /// Records the holder, asset issuer, and optional limit as a trustline change.
-    /// A missing or `i64::MAX` limit is stored as unlimited; zero removes the trustline.
+    /// An absent or `i64::MAX` limit is stored as unlimited, and zero removes
+    /// the trustline.
     ///
     /// # Errors
     ///
-    /// Returns an [`ApprovalError`] when the process UID or the clock is
-    /// unavailable, or on a trustline-field validation failure from
-    /// [`PendingApproval::new_trustline_pending`].
+    /// An [`ApprovalError`] when the process UID or the clock is unavailable or
+    /// a field is refused.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn trustline_pending_entry(
         envelope_xdr: &str,
@@ -364,8 +301,15 @@ impl WalletServer {
         }
     }
 
-    /// Applies the clawback gate again before a commit signs. A removal reads no
-    /// opt-in.
+    /// Applies the clawback gate again before a commit signs, because the issuer
+    /// can enable clawback and the opt-in can expire after preparation. A
+    /// removal reads no opt-in.
+    ///
+    /// # Errors
+    ///
+    /// `trustline.gate_refused` for a hard refusal, such as a missing issuer.
+    /// `trustline.clawback_opt_in_required` without a verified opt-in. This gate
+    /// publishes no new opt-in request.
     pub(super) fn commit_clawback_gate(
         &self,
         code: &str,
@@ -396,27 +340,16 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[mcp_tool_router]
 #[tool_router(router = trustline_tool_router, vis = "pub(crate)")]
 impl WalletServer {
-    /// Builds a `ChangeTrust` transaction envelope and mints a single-use nonce.
+    /// Builds a `ChangeTrust` envelope and mints its single-use nonce.
     ///
-    /// This is the **simulate step** of the simulate-then-commit pattern for
-    /// a Stellar `ChangeTrust` operation.
-    ///
-    /// # Gate order (fail-closed at every step)
-    ///
-    /// The live gate order is documented in this module's overview. Fee
-    /// selection precedes policy evaluation; policy precedes opt-in creation.
-    ///
-    /// # Tool annotations
-    ///
-    /// - `readOnlyHint = false`. It mints a nonce (wallet state mutation).
-    /// - `destructiveHint = false`. It does NOT submit a transaction.
+    /// The module documentation gives the order of the gates. The asset refuses
+    /// when it is `USDT`, a known lookalike `(code, issuer)` pair or a pinned
+    /// code with another issuer. A code without an issuer must be pinned for the
+    /// network. A removal that names `CODE:G...` skips these rules, so the owner
+    /// can remove an unwanted line.
     #[mcp_tool_item(
         name = "stellar_trustline",
         destructive_hint = false,
@@ -446,8 +379,6 @@ impl WalletServer {
         if let Err(result) = self.payment_admission(CheckedConsumer::McpTrustline) {
             return Ok(result);
         }
-        // ── Parse limit_stroops (0..=i64::MAX; see the comment on the field
-        // for the lower bound) ─────────────────────────────
         let limit_stroops = crate::tools::amount_wire::parse_stroops_i64_opt_field(
             "limit_stroops",
             args.limit_stroops.as_deref(),
@@ -455,18 +386,15 @@ impl WalletServer {
         let change = TrustlineChange::from_limit(limit_stroops)
             .map_err(|e| rmcp::ErrorData::invalid_params(e.to_string(), None))?;
 
-        // ── Validate G-strkey (from account) ─────────────────────────────────
         crate::tools::common::validate_g_strkey(&args.from, "from")?;
 
-        // ── Step 1: Resolve denomination (USDT deny + lookalike + pinned) ────
         let input = parse_denomination_input(&args.asset);
         let resolved: ResolvedAsset =
             match resolve_denomination(input, change, self.context.network_passphrase()) {
                 Ok(r) => r,
                 Err(e) => {
-                    // The refused asset and the chain id are caller input that
-                    // no check has accepted yet, so the event names the tool
-                    // and the resolver's refusal only.
+                    // No check has accepted the asset or the chain id yet, so
+                    // the log names only the tool and the refusal.
                     tracing::info!(
                         tool = "stellar_trustline",
                         error = %e,
@@ -484,15 +412,13 @@ impl WalletServer {
             Err(err) => return crate::tools::common::rpc_client_failure(&err),
         };
 
-        // The probe, readiness, issuer and holder share one deadline.
+        // The probe, readiness, issuer and holder reads share one deadline.
         let deadline = stellar_agent_network::operational::readiness_deadline();
         if let Err(e) = self.probe_write_endpoint(&client, deadline).await {
             return Ok(crate::tools::common::wallet_error_result(&e));
         }
 
-        // ── Business id ───────────────────────────────────────────────────────
-        // A protected call names its operation; the id is checked after the
-        // argument and endpoint refusals above, so their codes stay.
+        // Checked after the argument and endpoint refusals, so they keep their codes.
         let business_id = match self.entry_business_id(&args.chain_id, args.business_id.as_deref())
         {
             Ok(id) => id,
@@ -554,7 +480,6 @@ impl WalletServer {
         let operational = simulation.operational;
         let envelope_xdr = prepared.xdr;
 
-        // Mint nonce.
         let expiry_unix_ms = now_ms.saturating_add(DEFAULT_NONCE_TTL_MS);
 
         let nonce = match mint_nonce(
@@ -585,7 +510,6 @@ impl WalletServer {
             "ChangeTrust simulation complete; nonce minted"
         );
 
-        // Persist pending approval if policy requires it.
         let approval_block =
             if let DispatchOutcome::RequireApproval(ref approval) = dispatch_outcome {
                 let profile_name = self.profile_name_for_approval();
@@ -629,8 +553,7 @@ impl WalletServer {
                 None
             };
 
-        // ── Build response ────────────────────────────────────────────────────
-        // NEVER log envelope_xdr at info.
+        // The envelope never goes to a log above `debug`.
         tracing::debug!(
             tool = "stellar_trustline",
             chain = %args.chain_id,
@@ -670,16 +593,18 @@ impl WalletServer {
         Ok(CallToolResult::success(vec![ContentBlock::text(json_out)]))
     }
 
-    /// Signs and submits a `ChangeTrust` transaction (commit step).
+    /// Signs and submits a `ChangeTrust` transaction.
     ///
-    /// A protected commit of stored intent needs no nonce, expiry or envelope.
-    /// A canonical commit checks issuer consent before rebuilding the stored
-    /// intent with a fresh sequence and deadline at the retained fee. An
-    /// envelope commit compares bytes before reading the issuer and consumes
-    /// the nonce after the witness, audit, signer and recorder checks.
-    /// Neither route issues new consent. For a line that opens, a missing issuer
-    /// refuses with `trustline.gate_refused` and missing consent for a clawback
-    /// issuer refuses with `trustline.clawback_opt_in_required`.
+    /// A stored commit checks issuer consent before it rebuilds the intent with
+    /// a fresh sequence and deadline at the retained fee. An envelope commit
+    /// compares the bytes before it reads the issuer, and consumes the nonce
+    /// after the witness, audit, signer and recorder checks. Neither route
+    /// issues new consent.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`WalletServer::commit_clawback_gate`] for a line that
+    /// opens, and those of the payment workflow in [`super::pay`].
     #[mcp_tool_item(
         name = "stellar_trustline_commit",
         destructive_hint = true,
@@ -722,9 +647,9 @@ impl WalletServer {
         ) {
             CommitRoute::Canonical(guard, business_id) => {
                 crate::tools::common::validate_g_strkey(&args.from, "from")?;
-                // A record of another tool under the id holds another intent kind and
-                // refuses as a conflict, waiting or retained. The matching intent's
-                // issuer and code are kept for the clawback gate.
+                // A record of another tool under this id holds another intent
+                // kind, so it refuses as a conflict. The clawback gate needs the
+                // issuer and code of the matching intent.
                 let mut asset = (String::new(), String::new(), None);
                 let entry = self.canonical_entry(
                     guard,
@@ -777,7 +702,6 @@ impl WalletServer {
                 nonce,
                 expires_at_unix_ms,
             } => {
-                // ── Re-derive authoritative args from HMAC-bound envelope_xdr ─────────
                 let authoritative_args =
                     match decode_authoritative_args(envelope_xdr, "stellar_trustline_commit") {
                         Ok(a) => a,
@@ -901,7 +825,6 @@ pub(super) fn rebuild_change_trust(
     rebuild_commit(facts, xdr, &asset, limit)
 }
 
-/// Rebuilds the operation with accepted bounds before equality and nonce verification.
 pub(super) fn rebuild_commit(
     facts: crate::tools::common::ClassicCommit<'_>,
     envelope_xdr: &str,

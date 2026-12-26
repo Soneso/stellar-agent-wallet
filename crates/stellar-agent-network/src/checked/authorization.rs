@@ -1,63 +1,35 @@
-//! Sealed chain and use authorization, with compatible mainnet aliases.
+//! The authority to sign or submit one action on a checked chain.
 //!
-//! A mainnet authorization is the signing authority one action receives once
-//! every proof it needs holds: the endpoint identity, the enrolled signer,
-//! the verified policy and the enablement record, the cross-check witness
-//! when one is required, the window reservation when the action holds
-//! entries, the approval witness, and the audit readiness. The facts of each
-//! proof, and the aggregate digest over their fact digests, are bound into
-//! one header together with the record the authorization ledger minted.
-//!
-//! | Type | Domain |
-//! |---|---|
-//! | [`MainnetTxSignAuthorization`] | signing a classic transaction |
-//! | [`MainnetSorobanIntentAuthorization`] | signing a Soroban authorization for an x402 intent |
-//! | [`MainnetSubmitAuthorization`] | releasing a signed x402 payload |
-//! | [`MainnetFeeBumpAuthorization`] | a fee-bump phase: [`Inner`], [`Outer`], [`Submit`] |
-//! | [`MainnetMessageSignAuthorization`] | signing a message |
+//! An [`Authorization`] exists only after its proofs hold: the enrolled signer
+//! or the ephemeral SEP-10 key, the verified policy, the enablement, the
+//! approval or the policy's own decision, and the audit log. Where the action
+//! needs them, the endpoint identity, the second endpoint's witness and the
+//! window reservation are bound too. One digest covers all of them and is
+//! stored in the ledger.
 //!
 //! # The sealing boundary
 //!
-//! The window store's mint transition is public and its claim, consumption,
-//! and invalidation transitions are crate-internal; they yield ledger results
-//! and reservation proofs, never signing authority. This crate's mainnet
-//! resolvers assemble the private headers and use payloads of its public
-//! authorizations. One `Authorization<C, U>` holds a typed private header
-//! and the sealed use's payload. No public constructor or trait builds or
-//! copies authority.
+//! Only the resolvers of this crate construct an authorization. The public mint
+//! of the window store writes ledger records, but a record gives no authority.
+//! No authorization can be cloned or serialized.
 //!
-//! All uses except signed Soroban expose identity, expiry, and signer public
-//! key. Shared operational checks compare one candidate fact a consumer holds
-//! with the bound one and return `Ok(())` or
-//! [`CheckedAuthorizationError::Refused`] naming the precondition.
-//! `consume_expect` combines the bound facts with the consumer's recomputed
-//! ones into the expectation the ledger compares at consumption. The retained
-//! fields remain private. Constructing or cloning an expectation grants no authority.
-//! Claims delegate to the durable single-winner ledger transition. Approval expiry
-//! rereads the retained profile's evidence floor after checking the governing end
-//! and issue-inclusive, end-exclusive wall interval.
+//! The check methods compare one fact that the consumer holds with the bound
+//! one. A consumer must compare each fact it relies on. The ledger then
+//! compares the whole binding again at the claim and at the consumption, and
+//! only one caller can win either step.
 //!
 //! # One signature per Soroban intent
 //!
-//! A [`MainnetSorobanIntentAuthorization`] binds the entry's nonce and
-//! signature expiration ledger beside the intent digest, and it signs one
-//! preimage: the authorized signing takes it by value and returns a
-//! [`MainnetSignedSorobanIntent`] in its place. The signed intent carries the
-//! same bound facts, exposes its identity, and has no signing method; the
-//! intent's consumption takes it. A second signature needs a second
-//! authorization. `into_signed` makes the same one-way ownership transition
-//! without signing, so holding a signed intent does not prove that a
-//! signature was produced.
+//! Signing takes a [`SorobanIntent`] authorization by value and returns a
+//! [`SignedSorobanIntent`], which has no signing method. A second signature
+//! needs a second authorization. `into_signed` makes the same change without a
+//! signature, so a signed intent does not prove that a signature exists.
 //!
 //! # Without mainnet writes
 //!
-//! The mandatory stored Mainnet marker is uninhabited without `mainnet-write`.
-//! Testnet storage, observations, binding checks, expiry, claim adapters and
-//! consumption expectations work in both builds, and so do the library's
-//! classic capability resolution and its Soroban intent resolution, use and
-//! release. Chain checks require the stored chain
-//! and candidate to match the sealed identity. A mismatch on Testnet returns `ChainMismatch`; a non-Mainnet
-//! candidate on Mainnet retains `ChainNotMainnet`.
+//! Each authorization stores a chain marker. The mainnet marker has no value
+//! without the feature `mainnet-write`, so no mainnet authorization exists in
+//! such a build. Protected testnet works in both builds.
 //!
 //! # Compile-time contract
 //!
@@ -104,7 +76,7 @@
 //! fn forge(a: A) -> A { A { ..a } }
 //! ```
 //!
-//! Associated payload types have private construction fields in both builds:
+//! The payloads cannot be constructed outside the crate either:
 //!
 //! ```compile_fail,E0451
 //! use stellar_agent_network::checked::authorization::TxSignInner;
@@ -160,7 +132,7 @@
 //! let _ = ids;
 //! ```
 //!
-//! The generic authorization type accepts every sealed use on both chains:
+//! Every use exists on both chains:
 //! ```
 //! use stellar_agent_network::{CheckedChain, Mainnet, Testnet};
 //! use stellar_agent_network::checked::authorization::{
@@ -398,13 +370,12 @@
 //! need::<MainnetMessageSignAuthorization>();
 //! ```
 //!
-//! The shared typed header is private in both builds:
+//! The header is private:
 //! ```compile_fail,E0603
 //! use stellar_agent_network::checked::authorization::Header;
 //! ```
 //!
-//! Generic construction is private for every chain and use
-//! (`authorization_no_public_mint`):
+//! No generic code can construct one (`authorization_no_public_mint`):
 //! ```compile_fail,E0451
 //! use stellar_agent_network::{CheckedChain, checked::authorization::{Authorization, AuthorizationUse}};
 //! fn forge<C: CheckedChain, U: AuthorizationUse>(a: Authorization<C, U>) -> Authorization<C, U> {
@@ -412,15 +383,14 @@
 //! }
 //! ```
 //!
-//! External uses cannot implement the sealed trait
-//! (`authorization_chain_and_use_sealed`):
+//! No other crate can add a use (`authorization_chain_and_use_sealed`):
 //! ```compile_fail,E0277
 //! use stellar_agent_network::checked::authorization::AuthorizationUse;
 //! struct Foreign;
 //! impl AuthorizationUse for Foreign { type Payload = (); }
 //! ```
 //!
-//! Signed state has independent construction and trait barriers:
+//! A signed intent has the same barriers:
 //! ```compile_fail,E0451
 //! use stellar_agent_network::checked::authorization::MainnetSignedSorobanIntent as A;
 //! fn forge(a: A) -> A { A { ..a } }
@@ -446,7 +416,7 @@
 //! fn need<T: serde::de::DeserializeOwned>() {} need::<A>();
 //! ```
 //!
-//! Signed state supplies no signing observations
+//! A signed intent gives nothing that a signature needs
 //! (`signed_authorization_has_no_signing_accessors`):
 //! ```compile_fail,E0599
 //! use stellar_agent_network::{CheckedChain, checked::authorization::{Authorization, SignedSorobanIntent}};
@@ -457,7 +427,7 @@
 //! fn inspect<C: CheckedChain>(a: &Authorization<C, SignedSorobanIntent>) { a.signer_public_key(); }
 //! ```
 //!
-//! The consuming transition neither reverses nor reuses its input:
+//! The change to a signed intent cannot be reversed or repeated:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{CheckedChain, checked::authorization::{Authorization, SorobanIntent, SignedSorobanIntent}};
 //! fn reverse<C: CheckedChain>(a: Authorization<C, SignedSorobanIntent>) -> Authorization<C, SorobanIntent> { a }
@@ -472,7 +442,7 @@
 //! fn resign<C: CheckedChain>(a: Authorization<C, SignedSorobanIntent>) { sign(a); }
 //! ```
 //!
-//! Raw profile data and Testnet authority cannot mint Mainnet authority:
+//! Neither a profile nor a testnet authorization becomes a mainnet one:
 //! ```compile_fail,E0277
 //! use stellar_agent_core::profile::schema::Profile;
 //! use stellar_agent_network::{CheckedChain, checked::authorization::{Authorization, AuthorizationUse}};
@@ -483,7 +453,7 @@
 //! fn promote<U: AuthorizationUse>(a: Authorization<Testnet, U>) -> Authorization<Mainnet, U> { a.into() }
 //! ```
 //!
-//! Generic unsigned checks remain available while signed authority exposes only ID.
+//! Every other use has the checks, and a signed intent has only its identity:
 //!
 //! ```
 //! use stellar_agent_network::{CheckedChain, Mainnet, Testnet, checked::{RecomputedFacts, authorization::*}};
@@ -536,7 +506,6 @@
 //! use stellar_agent_network::{Mainnet, checked::{RecomputedFacts, authorization::{Authorization, SignedSorobanIntent}}};
 //! fn forbidden(a: &Authorization<Mainnet, SignedSorobanIntent>, facts: &RecomputedFacts) { a.consume_expect(facts); }
 //! ```
-//!
 
 use std::marker::PhantomData;
 
@@ -556,27 +525,24 @@ use super::audit_readiness::AuditReadiness;
 use super::types::AuditFacts;
 
 mod sealed {
-    /// Keeps the fee-bump roles to the three this module defines.
     pub trait Sealed {}
 }
 
-/// A fee-bump phase: [`Inner`], [`Outer`], or [`Submit`].
-///
-/// Sealed: no other role exists.
+/// A phase of a fee bump: [`Inner`], [`Outer`] or [`Submit`].
 pub trait FeeBumpRole: sealed::Sealed {
-    /// The ledger domain of an authorization of this phase.
+    /// The ledger domain of the phase.
     const DOMAIN: AuthorizationDomain;
 }
 
-/// The inner-transaction phase of a fee bump, signed by the agent signer.
+/// The agent signer signs the inner transaction.
 #[derive(Debug)]
 pub struct Inner;
 
-/// The outer fee-bump phase, signed by the fee payer.
+/// The fee payer signs the outer transaction.
 #[derive(Debug)]
 pub struct Outer;
 
-/// The submission phase of a signed fee bump.
+/// The signed fee bump is submitted.
 #[derive(Debug)]
 pub struct Submit;
 
@@ -596,45 +562,34 @@ impl FeeBumpRole for Submit {
     const DOMAIN: AuthorizationDomain = AuthorizationDomain::FeeBumpSubmit;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// The header
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The endpoint an authorization binds: the authority and the client its
-/// identity was established through.
+/// The endpoint whose identity was established, and the client that did it.
 pub(crate) struct EndpointBinding {
     pub(in crate::checked) authority: String,
     pub(in crate::checked) client_id: u64,
 }
 
-/// The signer an authorization binds.
 pub(crate) struct SignerBinding {
     pub(crate) public_key: [u8; 32],
     pub(crate) role: SignerRole,
 }
 
-/// The verified policy an authorization binds.
 pub(crate) struct PolicyBinding {
     pub(crate) sequence: i64,
     pub(crate) digest: [u8; 32],
 }
 
-/// The approval an authorization binds, with its effective expiry in Unix
-/// milliseconds.
+/// The approval and its end in Unix milliseconds.
 pub(crate) struct ApprovalBinding {
     pub(crate) nonce: String,
     pub(crate) expires_at_ms: u64,
 }
 
-/// The authority an authorization binds: an operator approval, or a policy
-/// authority with its governing end.
 pub(crate) enum AuthorityBinding {
     Approval(ApprovalBinding),
     Policy(crate::policy_state::PolicyAuthorityBinding),
 }
 
 impl AuthorityBinding {
-    /// The binding a mint records for `authority`.
     pub(crate) fn of(authority: &crate::policy_state::MintAuthority) -> Self {
         match authority {
             crate::policy_state::MintAuthority::Approval {
@@ -648,7 +603,6 @@ impl AuthorityBinding {
         }
     }
 
-    /// The authority the ledger compares at claim and consumption.
     pub(in crate::checked) fn mint_authority(&self) -> crate::policy_state::MintAuthority {
         match self {
             Self::Approval(approval) => crate::policy_state::MintAuthority::Approval {
@@ -659,8 +613,7 @@ impl AuthorityBinding {
         }
     }
 
-    /// The end of the authority in Unix milliseconds: the approval's expiry
-    /// or the policy authority's governing end.
+    /// The end of the approval or of the policy decision, in Unix milliseconds.
     pub(crate) fn expires_at_ms(&self) -> u64 {
         match self {
             Self::Approval(approval) => approval.expires_at_ms,
@@ -669,23 +622,18 @@ impl AuthorityBinding {
     }
 }
 
-/// The store and profile whose ledger grants this signing authority.
+/// The store and the profile whose ledger holds the record.
 pub(crate) struct ClaimTarget {
     pub(crate) store: crate::policy_state::PersistedWindowStore,
     pub(crate) profile: stellar_agent_core::profile::schema::Profile,
 }
 
-/// Shared facts bound to a checked chain, stored beside its sealed use payload.
+/// The facts every authorization binds.
 ///
-/// Assembly retains the checked profile and supplied fields without new effects.
-/// A checked context alone grants no signing authority. For resolver-issued records,
-/// `expires_at_ms` is no later
-/// than the issue time plus the authorization lifetime and the end of the
-/// authority, the approval's expiry or the policy authority's governing end;
-/// `bindings_digest` is
-/// [`crate::checked::digest::bindings_digest`] over the proofs' fact
-/// digests. The audit proof keeps the audit writer alive while the
-/// authorization lives.
+/// `expires_at_ms` is never later than the end of the authority or the policy's
+/// authorization lifetime after the issue. A chain deadline, a toolset grant or
+/// a consent can end it earlier. The audit proof keeps the audit writer alive
+/// as long as the authorization.
 pub(crate) struct Header<C: CheckedChain> {
     #[allow(
         dead_code,
@@ -706,8 +654,8 @@ pub(crate) struct Header<C: CheckedChain> {
     pub(in crate::checked) reservation: Option<WindowReservation>,
     pub(in crate::checked) witness_subject: Option<[u8; 32]>,
     pub(crate) submission_anchor: Option<crate::policy_state::SubmissionAnchor>,
-    /// The oracle a transaction submission may consult about a negative
-    /// answer; `None` outside a minted transaction authorization.
+    /// The oracle that may confirm a missing transaction. `None` for every use
+    /// other than a transaction.
     pub(crate) oracle_scope: Option<OracleScope>,
     pub(crate) audit: AuditReadiness,
     pub(crate) issued_at_ms: u64,
@@ -718,17 +666,15 @@ pub(crate) struct Header<C: CheckedChain> {
     pub(crate) predecessor: Option<AuthorizationId>,
 }
 
-/// The oracle evidence scope of a transaction authorization: the checked
-/// profile's actual chain under its protected requirements, and the
-/// owner-signed oracle host of the verified enablement in the form
-/// [`normalize_endpoint_host`](stellar_agent_core::protected::enablement::normalize_endpoint_host)
-/// returns, with a nondefault port.
+/// The one oracle that may confirm that a submitted transaction does not exist.
 ///
-/// The mint copies it from the resolver-verified enablement and the checked
-/// context. The submit path reads it before the consumption takes the grant,
-/// and only a supplied oracle client inside this scope can confirm a negative
-/// answer. The scope authorizes no signing or send, and no stored format
-/// carries it.
+/// A false negative answer would let the wallet pay twice. Only the host the
+/// owner signed into the enablement is therefore accepted, on the chain and
+/// under the protections of the checked profile. The host is normalized, with a
+/// port only when it is not the default.
+///
+/// The submit path must read it before the consumption takes the authorization.
+/// It permits no signature and no send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OracleScope {
     requirements: stellar_agent_core::profile::ProtectionRequirements,
@@ -736,7 +682,6 @@ pub(crate) struct OracleScope {
 }
 
 impl OracleScope {
-    /// The scope of an oracle at the signed `host` under `requirements`.
     pub(crate) fn new(
         requirements: stellar_agent_core::profile::ProtectionRequirements,
         host: String,
@@ -744,20 +689,20 @@ impl OracleScope {
         Self { requirements, host }
     }
 
-    /// The actual chain and protection the oracle's identity must satisfy.
     pub(crate) fn requirements(&self) -> stellar_agent_core::profile::ProtectionRequirements {
         self.requirements
     }
 
-    /// The signed oracle host, normalized.
     pub(crate) fn host(&self) -> &str {
         &self.host
     }
 }
 
 impl<C: CheckedChain> Header<C> {
-    /// Transfers supplied proof and record fields with the checked snapshot's identity.
-    /// The context supplies identity only; the resolver supplies admission evidence.
+    /// Binds a minted record to the proofs of the resolver.
+    ///
+    /// Only the chain is compared here. The resolver must have checked every
+    /// other fact.
     #[allow(
         clippy::too_many_arguments,
         reason = "the header binds every independently checked proof"
@@ -843,9 +788,8 @@ impl<C: CheckedChain> Header<C> {
         require(self.profile == profile, P::ProfileMismatch)
     }
 
-    /// Requires `store` to be the claim store, the store whose ledger minted
-    /// the record (`StoreMismatch`). Both handles open the profile's resolved
-    /// store path. An unequal store path refuses without I/O or canonicalization.
+    /// Requires `store` to have the path of the store that minted the record.
+    /// Nothing is read, and paths are compared as they are.
     pub(in crate::checked) fn check_store(
         &self,
         store: &crate::policy_state::PersistedWindowStore,
@@ -963,9 +907,10 @@ impl<C: CheckedChain> Header<C> {
         require(anchored_count >= self.audit.anchored_count(), P::AuditCount)
     }
 
-    /// Checks the lifetime at `now_ms`. An approval authority checks its
-    /// expiry at the time its retained store and profile decide with, so a
-    /// fresh evidence floor bounds it whatever time the caller sampled.
+    /// Requires `now_ms` to lie in the lifetime, whose end is excluded.
+    ///
+    /// For an approval the store also decides the time itself. A clock that was
+    /// set back after the evidence was written then cannot extend the approval.
     pub(crate) fn check_not_expired(&self, now_ms: u64) -> Result<(), CheckedAuthorizationError> {
         require(
             self.expires_at_ms <= self.authority.expires_at_ms(),
@@ -1008,14 +953,6 @@ impl<C: CheckedChain> Header<C> {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Inner types
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Transaction facts and the toolset
-/// restriction it was resolved under. It owns the restriction until the
-/// submit workflow detaches it, which holds it and its locks until the
-/// awaited outcome report returns.
 #[doc(hidden)]
 pub struct TxSignInner {
     pub(crate) entries: Vec<stellar_agent_core::policy::v1::criteria::state_store::WindowEntry>,
@@ -1023,14 +960,9 @@ pub struct TxSignInner {
     pub(crate) _restriction: Option<crate::checked::restriction::ToolsetRestriction>,
 }
 
-/// Soroban intent facts and the entry
-/// fields the signed preimage must carry.
-///
-/// The nonce and the signature expiration ledger stay in memory: the ledger
-/// record binds the intent digest, the signing check compares the preimage's
-/// entry fields with these, and the intent consumption keeps them in its
-/// receipt, so the submission derivation compares the final entry's
-/// credentials with the same values.
+/// The ledger record holds only the intent digest. The nonce and the expiration
+/// ledger stay here and move into the receipt of the consumption, so that the
+/// signature and the final entry are compared with the same values.
 #[doc(hidden)]
 pub struct SorobanIntentInner {
     pub(crate) entries: Vec<stellar_agent_core::policy::v1::criteria::state_store::WindowEntry>,
@@ -1055,29 +987,24 @@ impl SorobanIntentInner {
     }
 }
 
-/// Submission facts and the used
-/// intent it continues.
 #[doc(hidden)]
 pub struct SubmitInner {
     pub(crate) binding: DomainBinding,
     pub(crate) intent_record: AuthorizationId,
 }
 
-/// The facts of one fee-bump phase.
 #[doc(hidden)]
 pub struct FeeBumpInner<R: FeeBumpRole> {
     pub(crate) binding: DomainBinding,
     pub(crate) role: PhantomData<R>,
 }
 
-/// The bound message facts.
 #[doc(hidden)]
 pub struct MessageSignInner {
     pub(crate) binding: DomainBinding,
 }
 
-/// Requires `issued_at_ms <= now_ms < expires_at_ms`: an authorization is
-/// valid from its issue time, and its expiry itself is expired.
+/// Requires `now_ms` to be at or after the issue and before the expiry.
 pub(crate) fn check_validity(
     issued_at_ms: u64,
     expires_at_ms: u64,
@@ -1087,19 +1014,15 @@ pub(crate) fn check_validity(
     require(now_ms < expires_at_ms, P::Expired)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// The authorization types
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A capability bound to one checked chain and one sealed use.
+/// The authority for one use `U` on one checked chain `C`.
 pub struct Authorization<C: CheckedChain, U: AuthorizationUse> {
     pub(crate) header: Header<C>,
     pub(crate) payload: U::Payload,
 }
 
-/// A sealed use of signing or submission authority.
+/// What an authorization permits. No other crate can implement it.
 pub trait AuthorizationUse: use_sealed::Use {
-    /// The private-field facts carried by this use.
+    /// The facts this use binds.
     type Payload;
 }
 
@@ -1141,7 +1064,7 @@ authorization_use!(
 authorization_use!(X402Submit, SubmitInner, "SubmitAuthorization");
 authorization_use!(MessageSign, MessageSignInner, "MessageSignAuthorization");
 
-/// A fee-bump authorization use for the sealed phase R.
+/// The use of one phase `R` of a fee bump.
 pub struct FeeBump<R: FeeBumpRole>(PhantomData<R>);
 impl<R: FeeBumpRole> use_sealed::Use for FeeBump<R> {
     const MAINNET_NAME: &'static str = "MainnetFeeBumpAuthorization";
@@ -1178,12 +1101,11 @@ impl<R: FeeBumpRole> use_sealed::Observable for FeeBump<R> {
 }
 
 impl<C: CheckedChain, U: AuthorizationUse> Authorization<C, U> {
-    /// The issue time in Unix milliseconds.
     pub(crate) fn issued_at_ms(&self) -> u64 {
         self.header.issued_at_ms
     }
 
-    /// The authorization's ledger identity.
+    /// The identity of the authorization in the ledger.
     #[must_use]
     pub fn id(&self) -> AuthorizationId {
         self.header.id
@@ -1191,33 +1113,34 @@ impl<C: CheckedChain, U: AuthorizationUse> Authorization<C, U> {
 }
 
 impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorization<C, U> {
-    /// The expiry in Unix milliseconds.
+    /// The end of the authorization in Unix milliseconds. At this instant it
+    /// has expired.
     #[must_use]
     pub fn expires_at_ms(&self) -> u64 {
         self.header.expires_at_ms
     }
 
-    /// The bound signer's public key.
+    /// The public key of the bound signer.
     #[must_use]
     pub fn signer_public_key(&self) -> [u8; 32] {
         self.header.signer.public_key
     }
 
-    /// Requires `profile` to be the bound profile.
+    /// Requires `profile` to be the bound profile name.
     ///
     /// # Errors
     ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
+    /// `ProfileMismatch`.
     pub fn check_profile(&self, profile: &str) -> Result<(), CheckedAuthorizationError> {
         self.header.check_profile(profile)
     }
 
-    /// Requires the stored chain and `chain` to equal the checked chain. A Mainnet specialization
-    /// first refuses a non-Mainnet candidate with `ChainNotMainnet`.
+    /// Requires `chain` and the stored chain to be `C`.
     ///
     /// # Errors
     ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
+    /// `ChainNotMainnet` for another chain on mainnet, and `ChainMismatch` on
+    /// testnet.
     pub fn check_chain(
         &self,
         chain: stellar_agent_core::profile::caip2::Caip2,
@@ -1225,11 +1148,12 @@ impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorizatio
         self.header.check_chain(chain)
     }
 
-    /// Requires `consumer` to be the bound consuming verb.
+    /// Requires `consumer` to be the bound consumer. A Soroban intent also
+    /// requires an x402 consumer.
     ///
     /// # Errors
     ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
+    /// `ConsumerMismatch`.
     pub fn check_consumer(
         &self,
         consumer: CheckedConsumer,
@@ -1237,12 +1161,7 @@ impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorizatio
         self.header.check_consumer(consumer)
     }
 
-    /// Requires `public_key` and `role` to be the bound signer's, each
-    /// on its own.
-    ///
-    /// # Errors
-    ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
+    /// Requires the key and the role of the bound signer.
     pub(crate) fn check_signer(
         &self,
         public_key: &[u8; 32],
@@ -1251,13 +1170,8 @@ impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorizatio
         self.header.check_signer(public_key, role)
     }
 
-    /// Requires the candidate endpoint to equal the bound one:
-    /// presence, authority, and client, each on its own. `None` is
-    /// compared, never skipped.
-    ///
-    /// # Errors
-    ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
+    /// Requires the bound endpoint. `None` matches only an authorization
+    /// without an endpoint.
     pub(crate) fn check_endpoint(
         &self,
         candidate: Option<(&str, u64)>,
@@ -1265,12 +1179,11 @@ impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorizatio
         self.header.check_endpoint(candidate)
     }
 
-    /// Requires `sequence` and `digest` to be the bound policy's, each
-    /// on its own.
+    /// Requires the sequence and the digest of the bound policy.
     ///
     /// # Errors
     ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
+    /// `PolicySequence` or `PolicyDigest`.
     pub fn check_policy(
         &self,
         sequence: i64,
@@ -1279,11 +1192,11 @@ impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorizatio
         self.header.check_policy(sequence, digest)
     }
 
-    /// Requires `nonce_digest` to be the bound enablement nonce digest.
+    /// Requires the digest of the bound enablement nonce.
     ///
     /// # Errors
     ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
+    /// `EnablementMismatch`.
     pub fn check_enablement(
         &self,
         nonce_digest: &[u8; 32],
@@ -1291,23 +1204,23 @@ impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorizatio
         self.header.check_enablement(nonce_digest)
     }
 
-    /// Requires `nonce` to be the bound approval's. Freshness is the
-    /// authorization's own expiry. An authorization under policy
-    /// authority binds no approval and refuses every nonce.
+    /// Requires the nonce of the bound approval. It does not check whether the
+    /// approval is still valid; the expiry of the authorization covers that.
     ///
     /// # Errors
     ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
+    /// `ApprovalNonce` for another nonce, and for every nonce under policy
+    /// authority.
     pub fn check_approval(&self, nonce: &str) -> Result<(), CheckedAuthorizationError> {
         self.header.check_approval(nonce)
     }
 
-    /// Requires the candidate reservation identity to equal the bound
-    /// reservation's, absence included.
+    /// Requires the bound reservation. `None` matches only an authorization
+    /// without one.
     ///
     /// # Errors
     ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
+    /// `ReservationMismatch`.
     pub fn check_reservation(
         &self,
         candidate: Option<AuthorizationId>,
@@ -1315,12 +1228,12 @@ impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorizatio
         self.header.check_reservation(candidate)
     }
 
-    /// Requires the candidate witness subject to equal the bound one,
-    /// absence included.
+    /// Requires the bound witness subject. `None` matches only an authorization
+    /// without a witness.
     ///
     /// # Errors
     ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
+    /// `WitnessSubject`.
     pub fn check_witness_subject(
         &self,
         candidate: Option<[u8; 32]>,
@@ -1328,15 +1241,16 @@ impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorizatio
         self.header.check_witness_subject(candidate)
     }
 
-    /// Requires the fresh audit facts a consumer read at use time to
-    /// name the bound log path exactly and to hold at least the bound
-    /// anchored count. Other tasks append to the shared writer, so a
-    /// larger count passes; a rotation changes the count's file and the
-    /// authorization is minted again.
+    /// Requires the current audit log to continue the bound one: the same path,
+    /// the same file and at least as many entries.
+    ///
+    /// The caller must read the facts at the time of use. A larger count
+    /// passes, because other tasks write to the same log. After a rotation the
+    /// file differs, and the authorization must be minted again.
     ///
     /// # Errors
     ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
+    /// `AuditLogPath`, `AuditSegment` or `AuditCount`.
     pub fn check_audit(
         &self,
         log_path_digest: &[u8; 32],
@@ -1347,22 +1261,15 @@ impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorizatio
             .check_audit(log_path_digest, anchored_count, segment)
     }
 
-    /// Requires `issued_at <= now_ms < expires_at`; the expiry itself
-    /// is expired. An expiry beyond the end of the authority, the
-    /// approval's expiry or the policy authority's governing end,
-    /// refuses as inconsistent. Approval authority then rereads the retained
-    /// profile's evidence floor and requires its decision time below expiry.
-    ///
-    /// # Errors
-    ///
-    /// [`CheckedAuthorizationError::Refused`] naming the condition.
+    /// Requires `now_ms` to lie in the lifetime, see
+    /// [`Header::check_not_expired`].
     pub(crate) fn check_not_expired(&self, now_ms: u64) -> Result<(), CheckedAuthorizationError> {
         self.header.check_not_expired(now_ms)
     }
 
-    /// The expectation the ledger compares at consumption: the bound
-    /// facts with the consumer's recomputed digests and fresh audit
-    /// facts. This inert value grants no authority and performs no storage transition.
+    /// What the ledger must find at the consumption: the bound facts and the
+    /// digests the consumer computed again. It grants no authority and changes
+    /// nothing.
     #[must_use]
     pub fn consume_expect(&self, recomputed: &RecomputedFacts) -> ConsumeExpect {
         self.header
@@ -1381,32 +1288,23 @@ impl<C: CheckedChain, U: AuthorizationUse> std::fmt::Debug for Authorization<C, 
     }
 }
 
-/// Authority to sign one classic transaction on mainnet.
+/// Permits one classic transaction signature on mainnet.
 pub type MainnetTxSignAuthorization = Authorization<crate::Mainnet, Transaction>;
 
-/// Authority to sign one Soroban authorization for an x402 payment intent on
-/// mainnet.
-///
-/// It covers one preimage: the bound invocation under the bound nonce and
-/// signature expiration ledger. The authorized signing takes it by value and
-/// returns a [`MainnetSignedSorobanIntent`], so one authorization signs once.
+/// Permits the signature of one Soroban authorization entry on mainnet.
 pub type MainnetSorobanIntentAuthorization = Authorization<crate::Mainnet, SorobanIntent>;
 
-/// A Soroban intent whose signing authority has been relinquished.
-///
-/// It carries the authorization's bound facts, including the entry's nonce
-/// and signature expiration ledger, for the intent's consumption and has no
-/// signing method. Relinquishing the authority does not itself produce a
-/// signature.
+/// A mainnet Soroban intent that can no longer sign. It is kept for the
+/// consumption.
 pub type MainnetSignedSorobanIntent = Authorization<crate::Mainnet, SignedSorobanIntent>;
 
-/// Authority to release one signed x402 payment payload on mainnet.
+/// Permits the release of one signed x402 payment on mainnet.
 pub type MainnetSubmitAuthorization = Authorization<crate::Mainnet, X402Submit>;
 
-/// Authority for one phase `R` of a fee bump on mainnet.
+/// Permits one phase `R` of a fee bump on mainnet.
 pub type MainnetFeeBumpAuthorization<R> = Authorization<crate::Mainnet, FeeBump<R>>;
 
-/// Authority to sign one message for a mainnet action.
+/// Permits one message signature for a mainnet action.
 pub type MainnetMessageSignAuthorization = Authorization<crate::Mainnet, MessageSign>;
 
 impl MainnetTxSignAuthorization {
@@ -1441,13 +1339,9 @@ impl<C: CheckedChain> Authorization<C, Transaction> {
         self.header.claim()
     }
 
-    /// Requires `recorder` to belong to this authorization: its id when the
-    /// recorder is bound to one, its operation attempt or the absence of one,
-    /// its claim store, its profile, and the protections it was minted under.
-    ///
-    /// # Errors
-    ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
+    /// Requires `recorder` to record this authorization: its identity when the
+    /// recorder names one, its operation attempt, its store, its profile and
+    /// its protections.
     pub(crate) fn check_recorder(
         &self,
         recorder: &crate::WalletSubmissionRecorder<'_>,
@@ -1475,12 +1369,7 @@ impl<C: CheckedChain> Authorization<C, Transaction> {
         )
     }
 
-    /// Requires `recorder`, as [`Self::check_recorder`] does, and `context` to
-    /// belong to this authorization.
-    ///
-    /// # Errors
-    ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
+    /// Requires `recorder` and `context` to belong to this authorization.
     pub(crate) fn check_submission(
         &self,
         recorder: &crate::WalletSubmissionRecorder<'_>,
@@ -1495,11 +1384,6 @@ impl<C: CheckedChain> Authorization<C, Transaction> {
         )
     }
 
-    /// Requires `sha256` to be the bound unsigned envelope digest.
-    ///
-    /// # Errors
-    ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
     pub(crate) fn check_unsigned_envelope(
         &self,
         sha256: &[u8; 32],
@@ -1513,11 +1397,6 @@ impl<C: CheckedChain> Authorization<C, Transaction> {
         }
     }
 
-    /// Requires `hash` to be the bound network transaction hash.
-    ///
-    /// # Errors
-    ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
     pub(crate) fn check_tx_hash(&self, hash: &[u8; 32]) -> Result<(), CheckedAuthorizationError> {
         match &self.payload.binding {
             DomainBinding::Transaction { tx_hash, .. } => require(hash == tx_hash, P::TxHash),
@@ -1525,12 +1404,6 @@ impl<C: CheckedChain> Authorization<C, Transaction> {
         }
     }
 
-    /// Requires `source` and `sequence` to be the bound ones, each on its
-    /// own.
-    ///
-    /// # Errors
-    ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
     pub(crate) fn check_source_sequence(
         &self,
         source: &str,
@@ -1558,9 +1431,8 @@ impl<C: CheckedChain> Authorization<C, SorobanIntent> {
         &self.payload.entries
     }
 
-    /// Relinquishes signing authority while retaining the same bound facts.
-    /// This one-way ownership transition produces no signature and proves
-    /// none.
+    /// Gives up the authority to sign and keeps the bound facts. Nothing is
+    /// signed.
     #[must_use]
     pub fn into_signed(self) -> Authorization<C, SignedSorobanIntent> {
         Authorization {
@@ -1573,11 +1445,6 @@ impl<C: CheckedChain> Authorization<C, SorobanIntent> {
         self.header.claim()
     }
 
-    /// Requires `digest` to be the bound Soroban intent digest.
-    ///
-    /// # Errors
-    ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
     pub(in crate::checked) fn check_intent_digest(
         &self,
         digest: &[u8; 32],
@@ -1585,12 +1452,6 @@ impl<C: CheckedChain> Authorization<C, SorobanIntent> {
         self.payload.check_intent_digest(digest)
     }
 
-    /// Requires `nonce` and `signature_expiration_ledger` to be the bound
-    /// entry's, each on its own.
-    ///
-    /// # Errors
-    ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
     pub(in crate::checked) fn check_entry(
         &self,
         nonce: i64,
@@ -1605,9 +1466,8 @@ impl<C: CheckedChain> Authorization<C, SorobanIntent> {
 }
 
 impl<C: CheckedChain> Authorization<C, X402Submit> {
-    /// The bound final envelope identity and root invocation digest, once
-    /// `sha256` is that identity: a binding of another domain refuses
-    /// `BindingMismatch`, another identity `FinalEnvelope`.
+    /// Returns the bound envelope digest and root invocation digest when
+    /// `sha256` is the bound envelope digest.
     pub(in crate::checked) fn final_envelope(
         &self,
         sha256: &[u8; 32],
@@ -1630,7 +1490,7 @@ impl<C: CheckedChain, R: FeeBumpRole> Authorization<C, FeeBump<R>> {
     ///
     /// # Errors
     ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
+    /// `InnerTxHash`.
     pub fn check_inner_tx_hash(&self, hash: &[u8; 32]) -> Result<(), CheckedAuthorizationError> {
         match &self.payload.binding {
             DomainBinding::FeeBumpInner { inner_tx_hash, .. }
@@ -1642,13 +1502,12 @@ impl<C: CheckedChain, R: FeeBumpRole> Authorization<C, FeeBump<R>> {
         }
     }
 
-    /// Requires `hash` to be the bound outer transaction hash. The inner
-    /// phase binds none, and checking it refuses.
+    /// Requires `hash` to be the bound outer transaction hash.
     ///
     /// # Errors
     ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch or the
-    /// absent outer hash.
+    /// `OuterTxHash`, or `OuterTxHashAbsent` for the inner phase, which binds
+    /// none.
     pub fn check_outer_tx_hash(&self, hash: &[u8; 32]) -> Result<(), CheckedAuthorizationError> {
         match &self.payload.binding {
             DomainBinding::FeeBumpOuter { outer_tx_hash, .. }
@@ -1662,12 +1521,11 @@ impl<C: CheckedChain, R: FeeBumpRole> Authorization<C, FeeBump<R>> {
         }
     }
 
-    /// Requires `source` and `max_fee` to be the bound fee source and fee,
-    /// each on its own.
+    /// Requires the bound fee source and fee.
     ///
     /// # Errors
     ///
-    /// [`CheckedAuthorizationError::Refused`] naming the mismatch.
+    /// `FeeSource` or `MaxFee`.
     pub fn check_fee(&self, source: &str, max_fee: i64) -> Result<(), CheckedAuthorizationError> {
         match &self.payload.binding {
             DomainBinding::FeeBumpInner {
@@ -1693,12 +1551,8 @@ impl<C: CheckedChain, R: FeeBumpRole> Authorization<C, FeeBump<R>> {
     }
 }
 
-/// Requires every component of `domain` and `content_digest` to be the bound
-/// ones, each on its own: the home domain, the web authentication domain, the
-/// server key, then the content.
-///
-/// The SEP-10 challenge check, `check_challenge_against_receipt`, compares
-/// through this function.
+/// Requires the bound home domain, web authentication domain, server key and
+/// content, in this order.
 pub(in crate::checked) fn check_message_domain(
     bound: &MessageDomain,
     bound_content: &[u8; 32],
@@ -1716,10 +1570,6 @@ pub(in crate::checked) fn check_message_domain(
     require(domain.server_key == bound.server_key, P::MessageServerKey)?;
     require(content_digest == bound_content, P::MessageContent)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 pub(crate) mod tests {

@@ -4,7 +4,7 @@ use super::*;
 use crate::policy_state::operations;
 use crate::policy_state::{CommittedDecision, OperationState, RecoveryRunSnapshot};
 
-/// An included transaction's authenticated outcome.
+/// The authenticated outcome of an included transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum RecoveryInclusion {
     /// The transaction succeeded.
@@ -27,7 +27,7 @@ pub enum RecoveryAction {
     RetryRecovery,
 }
 
-/// The chain result, independent of accounting expiry and receipt display data.
+/// The chain result. Accounting expiry and receipt contents do not enter it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "result")]
 pub enum RecoveryResult {
@@ -40,7 +40,7 @@ pub enum RecoveryResult {
     },
     /// An authenticated non-inclusion decision.
     NeverApplicable {
-        /// The existing proof, without an invented interval binding.
+        /// The committed proof.
         proof: NotIncludedProof,
     },
     /// Evidence remains unavailable.
@@ -140,7 +140,7 @@ pub struct RecoverySubjectResult {
     /// Earliest automatic retry time in Unix milliseconds, when bounded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) earliest_retry_ms: Option<u64>,
-    /// Whether checked evidence already released the subject's sequence pair.
+    /// Whether checked evidence released the subject's source and sequence.
     pub(super) sequence_released: bool,
 }
 
@@ -212,14 +212,15 @@ impl RecoverySubjectResult {
         }
     }
 
-    /// A cached chain answer; scheduling and receipts never imply inclusion.
+    /// The chain status and including ledger this result reports. Scheduling and
+    /// receipts never imply inclusion.
     #[must_use]
     pub(crate) fn chain_status(&self) -> (&'static str, Option<u32>) {
         self.result.chain_status()
     }
 }
 
-/// A safe refusal, without provider text, URLs or credentials.
+/// A refusal without provider text, URLs or credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RecoveryRefusal {
     /// The original stable wire code.
@@ -325,15 +326,15 @@ impl RecoveryAttemptResult {
             _ => RecoveryResult::NeedsEvidence {
                 reason: reason_from_state(&self.view.state),
                 missing: self.stop.as_ref().and_then(failure_from_stop),
-                // Only a selectable attempt gets a status action: exposed
-                // sending, sent-outcome-unknown and cancelled attempts stay
-                // selectable until decided; other terminal attempts do not.
+                // An attempt recovery cannot select gets no status action, since no
+                // later pass would decide it.
                 next_action: next_action_from_view(&self.view, self.stop.as_ref(), self.selectable),
             },
         };
     }
 
-    /// A cached chain answer; scheduling and receipts never imply inclusion.
+    /// The chain status and including ledger this result reports. Scheduling and
+    /// receipts never imply inclusion.
     #[must_use]
     pub(crate) fn chain_status(&self) -> (&'static str, Option<u32>) {
         self.result.chain_status()
@@ -424,11 +425,9 @@ impl RecoveryReport {
         report
     }
 
-    /// The recovery object that both status adapters render, absent when
-    /// the report has no attempt, no detached subject, and no refusal. Each attempt carries its
-    /// typed result, its settlement commit identifier when a decision settles
-    /// it, an exhausted attempt's underlying reason, retry class and earliest
-    /// retry time; no field authorizes a submission or a successor.
+    /// The recovery object that both status adapters render. `None` when the report
+    /// has no attempt, no recovery subject and no refusal. No field authorizes a
+    /// submission or a successor.
     #[must_use]
     pub fn status_json(&self) -> Option<serde_json::Value> {
         #[derive(Serialize)]
@@ -438,9 +437,7 @@ impl RecoveryReport {
             tx_hash: String,
             #[serde(flatten)]
             result: &'a RecoveryResult,
-            /// The commit identifier of the authenticated decision that settles it.
             settlement_commit_id: Option<String>,
-            /// The underlying cause of an exhausted attempt.
             last_reason: Option<RecoveryReason>,
             class: Option<RecoveryClass>,
             earliest_retry_ms: Option<u64>,

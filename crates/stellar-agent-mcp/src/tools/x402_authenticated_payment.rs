@@ -1,76 +1,17 @@
-//! `stellar_x402_authenticated_payment` MCP tool: x402 payment with SEP-10
-//! counterparty-identity pre-payment gate.
+//! `stellar_x402_authenticated_payment` MCP tool: verifies the counterparty
+//! with SEP-10, then builds an x402 payment.
 //!
-//! # What this tool does
+//! x402 has no wire field for an identity. The tool therefore returns two
+//! values for the host's HTTP request: the `PAYMENT-SIGNATURE` header and the
+//! `Authorization: Bearer` token of the sign-in. The token never enters the
+//! transaction, the authorization entry or a log.
 //!
-//! Runs the SEP-10 counterparty-identity gate (via
-//! `stellar-agent-x402-identity`) BEFORE constructing the x402 payment
-//! payload.  Returns both the `PAYMENT-SIGNATURE` header value AND the
-//! SEP-10 `Authorization: Bearer <jwt>` companion token so the MCP host
-//! can attach both to the HTTP request to the x402-protected resource.
+//! A failed sign-in stops the call before the payment is built or signed. An
+//! approval or an operation record of the call can already exist then.
 //!
-//! # Design fact
-//!
-//! x402 has NO native identity wire field.  The SEP-10 JWT is an HTTP-layer
-//! companion; the Soroban transaction XDR / SAC auth-entry / payment memo
-//! is NEVER mutated to carry it.  The wallet returns BOTH:
-//!
-//! - `paymentSignature` (base64): the `PAYMENT-SIGNATURE` header value.
-//! - `authorization`: the `Authorization: Bearer <jwt>` value.
-//!
-//! # Abort-before-payment contract
-//!
-//! Any identity-gate failure ([`stellar_agent_x402_identity::IdentityError`])
-//! aborts the tool BEFORE `create_payment` is called.  No `PaymentPayload`,
-//! no SAC auth-entry, no nonce is generated on failure.
-//!
-//! # Security
-//!
-//! - RPC URL is resolved from the **active profile** (operator-controlled).
-//! - Network passphrase is taken from the active profile.
-//! - The payment requirements are validated in full before the dispatch gate
-//!   and the SEP-10 gate. Invalid requirements answer their own `x402.*` code
-//!   and never reach the spending window.
-//! - One lazily built RPC client serves the entire payment (W-payee check,
-//!   payer reads, entry readiness, and library requests). Its preparation work
-//!   uses the shared 30-second pre-send readiness budget (never the profile's
-//!   `submit_timeout_seconds`); the profile's `submit_timeout_seconds` bounds
-//!   signed re-simulation alongside the fixed send-by bound.
-//! - Before the signer is read, the cross-check rule decides from the
-//!   transfer amount, in the asset's atomic units, and the profile's
-//!   thresholds and oracle whether the payment needs the independent-RPC
-//!   witness. When it does, a second client to the profile's
-//!   `oracle_provider_url` simulates the same unsigned transfer before the
-//!   payer signs, and a disagreement refuses.
-//! - Signer is loaded from the platform keyring at call time.
-//! - The SEP-10 ephemeral key is NOT the payment signer and NOT persisted.
-//! - JWT: NEVER logged.  Returned in `authorization` field (the Bearer token
-//!   is the product of a successful gate, like a signature).
-//!
-//! # Output
-//!
-//! Returns `{ paymentSignature, authorization, payer, asset, amount, payTo,
-//! home_domain, network, payto_anchored, cross_check }`:
-//!
-//! - `paymentSignature`: base64 `PAYMENT-SIGNATURE` header value.
-//! - `authorization`: `Bearer <jwt>` string for `Authorization:` header.
-//! - `payer`: payer address (G-strkey).
-//! - `asset`: SAC contract address (C-strkey).
-//! - `amount`: atomic-unit amount string from `PaymentRequirements`.
-//! - `payTo`: recipient address (operator display).
-//! - `home_domain`: verified home domain (operator display).
-//! - `network`: x402 CAIP-2 network string.
-//! - `payto_anchored`: `"anchored"` | `"not_anchored"` | `"unknown"`:
-//!   signals whether `payTo` is declared in the verified home-domain's
-//!   `stellar.toml` `ACCOUNTS` list.  `"anchored"`
-//!   means `payTo` is in the list; `"not_anchored"` means the list is non-empty
-//!   and `payTo` is absent; `"unknown"` means the list is empty/absent and no
-//!   determination can be made.  This is a **display signal only**; the tool
-//!   does NOT hard-deny on `"not_anchored"` (SEP-1 `ACCOUNTS` does not reliably
-//!   enumerate SAC payment destinations).
-//! - `cross_check`: the witness outcome, which is `passed` with the oracle and
-//!   its ledger, `skipped` with the reason, or `not_required`.
-//!
+//! The payment requirements are validated before the policy gate and the
+//! sign-in, so an invalid request costs no usage and sends nothing to the
+//! counterparty. The sign-in uses an ephemeral key, never the payer's.
 use super::x402_create_payment::payment_error_result;
 use rmcp::{
     handler::server::wrapper::Parameters, model::CallToolResult, schemars, serde, tool, tool_router,
@@ -87,31 +28,22 @@ use super::help;
 use crate::server::WalletServer;
 use crate::tools::x402_create_payment::X402CreatePaymentArgs;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// payTo-anchoring signal
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Three-valued signal for payTo anchoring against the verified home-domain's
-/// `stellar.toml` `ACCOUNTS` list.
+/// Whether the verified domain declares the `payTo` account.
+///
+/// It is a display signal and refuses nothing, because the `ACCOUNTS` list of
+/// SEP-1 does not reliably name payment recipients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PaytoAnchored {
-    /// `payTo` is present in the verified domain's declared `ACCOUNTS` list.
+    /// The payee is in the domain's `ACCOUNTS` list.
     Anchored,
-    /// The domain declared a non-empty `ACCOUNTS` list and `payTo` is not in it.
-    ///
-    /// This is a **display warning** only.  The tool does NOT hard-deny payments
-    /// with this signal; SEP-1 `ACCOUNTS` does not reliably enumerate SAC
-    /// payment destinations; the payer is always operator-gated.
+    /// The domain lists accounts, and the payee is not one of them.
     NotAnchored,
-    /// The domain's `stellar.toml` `ACCOUNTS` list is absent or empty.
-    ///
-    /// No determination is possible; the operator should apply independent
-    /// verification of the payment destination.
+    /// The list is empty or absent, or the payee is no classic account.
     Unknown,
 }
 
 impl PaytoAnchored {
-    /// Returns the wire string included in the tool's JSON output.
+    /// The wire string of the tool's JSON output.
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Anchored => "anchored",
@@ -121,27 +53,10 @@ impl PaytoAnchored {
     }
 }
 
-/// Compute the payTo-anchoring signal given the `payTo` address and the
-/// verified domain's declared accounts.
+/// Compares `pay_to` with the `accounts` of a verified counterparty session.
 ///
-/// # Arguments
-///
-/// - `pay_to`: the `payTo` address from `PaymentRequirements`.
-/// - `accounts`: the verified domain's `ACCOUNTS` list from `stellar.toml`;
-///   must be the list from a `VerifiedCounterpartySession` (already parsed and
-///   validated by the gate).
-///
-/// # Returns
-///
-/// [`PaytoAnchored::Anchored`] if the G payee or the M payee's base G is listed.
-/// [`PaytoAnchored::NotAnchored`] if that account is absent from a non-empty list.
-/// [`PaytoAnchored::Unknown`] if the list is empty or the payee is C or W.
-/// SEP-1 `ACCOUNTS` lists accounts only. The result is advisory; the payment
-/// keeps the full recipient.
-///
-/// # Panics
-///
-/// Never panics.
+/// An M payee counts as its base G account. A C or W payee is `Unknown`,
+/// because SEP-1 lists classic accounts only.
 pub(super) fn compute_payto_anchored(pay_to: &str, accounts: &[String]) -> PaytoAnchored {
     if accounts.is_empty() {
         return PaytoAnchored::Unknown;
@@ -160,24 +75,7 @@ pub(super) fn compute_payto_anchored(pay_to: &str, accounts: &[String]) -> Payto
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_x402_authenticated_payment` MCP tool.
-///
-/// # Schema
-///
-/// - `payment_required`: base64-encoded `PAYMENT-REQUIRED` header value OR
-///   raw JSON `PaymentRequirements` object.
-/// - `chain_id`: the wallet's CAIP-2 chain identifier, `"stellar:testnet"`
-///   or `"stellar:mainnet"`; validated against the active profile after the
-///   payment requirements are validated.
-/// - `home_domain`: operator-supplied home domain for SEP-10 identity
-///   verification (e.g. `"testanchor.stellar.org"`).
-/// - `address`: optional signer address (G-strkey).
-/// - `approval_nonce`: the approval of the queueing call, on either network.
-///   It is absent for the queueing call and present for the payment.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct X402AuthenticatedPaymentArgs {
@@ -206,19 +104,11 @@ pub struct X402AuthenticatedPaymentArgs {
     pub business_id: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Error → tool result helper
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Maps [`IdentityError`] to the standard business-error envelope with
-/// `isError = true`, carrying the `identity.<reason>` wire code.
+/// Maps [`IdentityError`] to a tool error with its `identity.*` code.
 ///
-/// The gate passes server-derived text in `IdentityError::Display` that it
-/// does not validate to a fixed shape through
-/// `stellar_agent_network::quote_server_text`. A value validated to a fixed
-/// shape, such as the LDH endpoint host, is printed as validated. Endpoints
-/// are named by host and port, and the text carries no JWT and no response
-/// body.
+/// The text carries no token and no response body. The gate quotes server text
+/// that it could not validate to a fixed shape, and names an endpoint by host
+/// and port only.
 ///
 /// The mainnet signing refusal answers `network.mainnet_write_forbidden`. A
 /// refused authorization of the SEP-10 challenge arises only on a protected
@@ -239,7 +129,8 @@ pub(super) fn identity_error_to_tool_result(err: &IdentityError) -> CallToolResu
     }
 }
 
-/// Names mainnet in a text about a protected call, and no other chain.
+/// The word that names mainnet in a text about a protected call. Any other chain
+/// gets none.
 fn mainnet_word<C: CheckedChain>() -> &'static str {
     if C::CHAIN.is_mainnet() {
         "mainnet "
@@ -249,8 +140,8 @@ fn mainnet_word<C: CheckedChain>() -> &'static str {
 }
 
 /// Answers a refused authorization of `action` with
-/// `network.protected_authorization_refused` and a text that ends with
-/// `outcome` and names no precondition.
+/// `network.protected_authorization_refused`. The text ends with `outcome` and
+/// names no precondition.
 fn authorization_refusal<C: CheckedChain>(
     action: &str,
     outcome: &str,
@@ -271,86 +162,21 @@ fn payment_authorization_refusal<C: CheckedChain>(
     authorization_refusal::<C>("payment", "the payment payload was withheld", transmitted)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Authenticates with the counterparty via SEP-10 and constructs an x402
-/// `PAYMENT-SIGNATURE` payload.
+/// Router of the `stellar_x402_authenticated_payment` tool.
 ///
-/// Runs the SEP-10 counterparty-identity gate (home domain → stellar.toml →
-/// WEB_AUTH_ENDPOINT + SIGNING_KEY → SSRF bind → ephemeral SEP-10
-/// challenge/response → JWT) and THEN calls `create_payment`, which obtains
-/// the cross-check witness before it signs.  Any gate failure aborts before
-/// the payment is built.
-///
-/// Returns `{ paymentSignature, authorization, payer, asset, amount, payTo,
-/// home_domain, network, payto_anchored, cross_check }` on success.  Errors return the
-/// standard business-error envelope `{ ok: false, error: { code, message },
-/// request_id }` with `isError = true`; `error.code` is the per-variant
-/// `x402.<reason>` wire code (the mainnet refusal uses
-/// `network.mainnet_write_forbidden`).
-///
-/// # Tool annotations
-///
-/// - `readOnlyHint = false`: runs ephemeral SEP-10 auth session (anchor
-///   interaction) + accesses keyring + constructs a signed artifact.
-/// - `destructiveHint = false`: produces signed payload + Bearer JWT only;
-///   the HOST submits to the network and the API.  The wallet does NOT submit.
-///
-/// # Protocol reference
-///
-/// x402 wire = `{ transaction }` only; the JWT is an HTTP-layer companion,
-/// NOT embedded in the XDR.
-///
-/// # Security reference
-///
-/// RPC URL and passphrase come from the active profile (NEVER from input).
-/// The SEP-10 server key is verified against the domain's `SIGNING_KEY`, and
-/// the per-request SEP-10 key is ephemeral (never the payment signer).
+/// The tool sends no transaction and does not call the resource. The host does
+/// both with the returned values.
 ///
 /// # Errors
 ///
-/// Returns `isError = true` with the business-error envelope when:
-/// - `payment_required` is not valid base64+JSON or raw JSON, or the
-///   requirements fail validation. These answer the field-specific `x402.*`
-///   code before the dispatch gate, the audit pre-flight, the SEP-10 gate,
-///   and the signer load, and consume no spending window.
-/// - `home_domain` stellar.toml is unreachable or unparseable.
-/// - `WEB_AUTH_ENDPOINT` or `SIGNING_KEY` absent from stellar.toml.
-/// - `WEB_AUTH_ENDPOINT` host != `home_domain` (SSRF bind rejected).
-/// - SEP-10 challenge/response fails.
-/// - The RPC endpoint fails the identity check: its own `network.*` code,
-///   `network.rpc_credential_refused` for an HTTP 401 or 403 answer.
-/// - The RPC client cannot be built: `network.rpc_unreachable`,
-///   `network.rpc_credential_refused` for a stored provider credential the
-///   wallet refuses or cannot send, or the keyring code of the credential
-///   read (`auth.keyring_not_found`, `auth.keyring_platform_error`,
-///   `auth.keyring_interactive_session_required`, or
-///   `auth.keyring_config_invalid`).
-/// - The cross-check witness refuses with its own code before the payer signs.
-///   Credential failures keep `network.rpc_credential_refused` or the oracle
-///   credential read's keyring code (`auth.keyring_*`). Disagreement returns
-///   `simulation.divergence`. Other failures to obtain the witness or build
-///   the oracle client return `network.witness_unavailable`.
-/// - Primary endpoint readiness, clock failure, deadline expiry, or
-///   insufficient signature send margin: `network.endpoint_not_ready`,
-///   `wallet.clock_error`, or `network.protected_authorization_refused` (exempt
-///   from the `x402.payment_build_failed` fallback).
-/// - Any other x402 `create_payment` error: `x402.payment_build_failed`.
+/// A `chain_id` other than the profile's is a JSON-RPC error. Invalid
+/// requirements answer as in `stellar_x402_create_payment`, and a failed sign-in
+/// answers its `identity.*` code. A sign-in endpoint must be on the home domain or below
+/// it.
 ///
-/// A `chain_id` that does not match the active profile returns a JSON-RPC
-/// `ErrorData` before policy evaluation.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "home_domain": "testanchor.stellar.org",
-///   "payment_required": "<base64-encoded PaymentRequirements>"
-/// }
-/// ```
+/// Endpoint, credential, clock, witness, policy and approval refusals keep
+/// their own codes. Any other failure to build the payment is
+/// `x402.payment_build_failed`.
 #[mcp_tool_router]
 #[tool_router(router = x402_authenticated_payment_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -421,11 +247,9 @@ pub(super) fn validate_home_domain_for_x402(home_domain: &str) -> Result<(), Ide
 }
 
 impl WalletServer {
-    /// Runs the SEP-10 counterparty-identity gate for `home_domain`.
+    /// Runs the SEP-10 identity gate for `home_domain`.
     ///
-    /// A test build may stand a fixed session in for the gate; see
-    /// `WalletServer::set_x402_identity_session_for_test`. Production always
-    /// runs the gate.
+    /// A test build can replace the session. Production always runs the gate.
     pub(super) async fn verify_x402_counterparty(
         &self,
         home_domain: &str,
@@ -463,13 +287,11 @@ impl WalletServer {
 }
 
 impl WalletServer {
-    /// Signs in to `home_domain` over the protected `inputs`. The verified
-    /// session it returns is the only source of the receipt an authenticated
-    /// payment continues.
+    /// Signs in to `home_domain` over the protected `inputs`.
     ///
-    /// A test build may point the gate at a test transport; see
-    /// `WalletServer::set_x402_identity_transport_for_test`. The transport
-    /// replaces the stellar.toml fetch and the SEP-10 requests only.
+    /// The returned session is the only source of the receipt that an
+    /// authenticated payment continues. A test build can replace the transport,
+    /// which carries the stellar.toml fetch and the SEP-10 requests only.
     pub(super) async fn x402_sign_in<C: CheckedChain>(
         &self,
         home_domain: &str,
@@ -491,8 +313,8 @@ impl WalletServer {
         #[cfg(not(any(test, feature = "test-helpers")))]
         let verified = resolve_and_verify_counterparty_authorized(home_domain, inputs).await;
         verified.map_err(|err| {
-            // A refused authorization was logged with its precondition where
-            // it was refused; every other identity failure is logged here.
+            // A refused authorization was logged with its cause where it was
+            // refused.
             if matches!(err, IdentityError::ProtectedAuthorizationRefused) {
                 return authorization_refusal::<C>(
                     "SEP-10 authentication",
@@ -500,8 +322,8 @@ impl WalletServer {
                     None,
                 );
             }
-            // The home domain stays out of the event: it is the refused
-            // argument when the identity gate rejects its form.
+            // The home domain stays out of the log, because it can be the very
+            // argument whose form the gate refused.
             tracing::warn!(
                 error_code = %err.wire_code(),
                 "x402_authenticated_payment: {}identity gate aborted before payment",
@@ -512,19 +334,16 @@ impl WalletServer {
     }
 }
 
-/// Renders a protected payment failure after the SEP-10 authentication.
+/// Renders a protected payment failure after the sign-in.
 ///
-/// A refused authorization of the intent, the submission or the release is
-/// `network.protected_authorization_refused` with a text that says the payload
-/// was withheld and names no precondition. A policy denial keeps the reason's
-/// `policy.deny.*` code and a total-budget epoch refusal its
-/// `policy.total_epoch_*` code. An unsupported muxed contract, an endpoint that
-/// is not ready, a missed deadline or margin, and an endpoint identity or
-/// cross-check refusal keep their own codes. Every other failure is
+/// A refused authorization answers `network.protected_authorization_refused`
+/// and names no precondition. Policy denials, total-budget epoch, unsupported
+/// muxed contract, readiness, deadline, endpoint identity and cross-check
+/// refusals keep their own codes. Every other failure is
 /// `x402.payment_build_failed`.
 ///
-/// After sign-in the failure carries the challenge, then the signed
-/// simulation's ledger when sent.
+/// `transmitted` adds the advice for a request that already left the wallet,
+/// with the authorization's last ledger once the signed simulation started.
 pub(super) fn authenticated_payment_error<C: CheckedChain>(
     error: &stellar_agent_x402::X402Error,
     withheld: &str,
@@ -557,12 +376,10 @@ pub(super) fn authenticated_payment_error<C: CheckedChain>(
     }
 }
 
-/// Renders an approval or release record failure after release
-/// consumption. A refused authorization answers with the payment refusal
-/// text, every other error with its own message after "payment withheld" and
-/// `withheld`; both end with the sentence of
-/// [`crate::tools::x402_create_payment::transmitted_authorization`] for
-/// `transmitted`.
+/// Renders an approval or release record failure after release consumption.
+///
+/// A refused authorization answers with the payment refusal text. Every other
+/// error keeps its code and names where the payment was withheld.
 pub(super) fn authenticated_terminal_error<C: CheckedChain>(
     error: &stellar_agent_core::WalletError,
     withheld: &str,

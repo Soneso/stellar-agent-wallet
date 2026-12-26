@@ -1,18 +1,13 @@
 //! Supplies policy reserve and identity views from [`AccountView`].
 //!
-//! [`AccountViewAdapter`] implements [`AccountReservesView`] and
-//! [`AccountIdentityView`], defined in the `stellar-agent-core` dependency.
-//! CLI and MCP depend on this crate and share the adapter;
-//! `stellar_agent_mcp::policy_adapter` re-exports it.
+//! [`AccountViewAdapter`] implements the view traits of `stellar-agent-core`,
+//! which cannot depend on this crate. CLI and MCP share it.
 //!
-//! Supply reserve and identity views through `EvalContext.account_view` and
-//! `EvalContext.identity_view`, respectively. Dispatch sites select the views
-//! appropriate to their evaluation.
-//!
-//! When evaluated, `home_domain_resolved` requires an identity view or returns
-//! `PolicyError::CriterionEvaluationFailed`. The `minimum_reserve` criterion
-//! returns that error for an absent reserve view only after its provisional
-//! evaluation and value-classification checks allow evaluation to reach the lookup.
+//! The dispatch site passes the views as `EvalContext.account_view` and
+//! `EvalContext.identity_view`. Without an account view,
+//! [`MinimumReserveCriterion`](stellar_agent_core::policy::v1::criteria::minimum_reserve::MinimumReserveCriterion)
+//! fails with `PolicyError::CriterionEvaluationFailed`, once the evaluation is not
+//! provisional and the value classification has not already denied the call.
 
 use std::sync::Arc;
 use stellar_agent_core::policy::v1::asset_equivalence::assets_equivalent;
@@ -30,8 +25,8 @@ use stellar_agent_core::protected::{
     verified_policy::{ProtectionsBody, VerifiedPolicy},
 };
 
-/// The engine, the verified signed policy and the installation's enablement
-/// a protected write is evaluated and authorized under.
+/// The verified signed policy and the installation's enablement a protected write is
+/// authorized under.
 pub struct ProtectedPolicy {
     /// The verified signed policy, which has a `[protections]` or
     /// `[mainnet]` table.
@@ -55,10 +50,8 @@ pub enum ProtectedVerdict {
 }
 
 impl ProtectedVerdict {
-    /// The policy decision the submission's audit rows carry.
-    ///
-    /// The arms are those of the MCP server's dispatch outcome: an allow
-    /// records `Allow`, an approval requirement records `RequireApproval`.
+    /// The policy decision the submission's audit rows carry, the same the MCP
+    /// dispatch gate records.
     #[must_use]
     pub fn audit_decision(self) -> stellar_agent_core::audit_log::PolicyDecision {
         match self {
@@ -70,25 +63,25 @@ impl ProtectedVerdict {
     }
 }
 
-/// What a protected policy evaluation decided and sized.
+/// What a protected policy evaluation decided.
 pub struct ProtectedEvaluation {
     /// The decision the write proceeds under.
     pub verdict: ProtectedVerdict,
-    /// The provenance-bearing decision; its value effects are the
-    /// recorder's legs.
+    /// The decision with its provenance. The submission recorder takes its legs
+    /// from its value effects.
     pub decision: ProtectedDecision,
 }
 
-/// A hydrated evaluator and its V1 rule view when present.
+/// A hydrated evaluator, with the signed policy of a V1 engine.
 pub struct LoadedPolicyEngine {
     /// Evaluator for the selected policy.
     pub engine: Arc<dyn PolicyEngine>,
-    /// The signed policy behind a V1 engine, for the floor, the digest and the
-    /// contract transfer cap.
+    /// The signed policy behind a V1 engine; absent for a Noop engine.
     pub verified: Option<VerifiedPolicy>,
 }
 
-/// The descriptor of a CLI tool gated or accounted on `chain_id`.
+/// The descriptor a policy evaluation of `tool_name` on `chain_id` uses. It marks
+/// the tool as destructive and bound to a chain.
 pub fn tool_descriptor(
     tool_name: &'static str,
     value_kind: ToolValueKind,
@@ -108,10 +101,8 @@ pub fn tool_descriptor(
 
 /// Returns `args` with `"total_fee_stroops"` set to `fee` as a JSON number.
 ///
-/// The full-mode argument maps, and those of `pay --build-only` and
-/// `claim --build-only`, carry the unsigned envelope's total fee, the value
-/// `minimum_reserve` adds to the debit. The decoder of a staged
-/// envelope writes the same key with the same type.
+/// `minimum_reserve` adds this envelope fee to the debit. The decoder of a staged
+/// envelope writes the same key with the same type, so both evaluations agree.
 #[must_use]
 pub fn with_total_fee(
     mut args: serde_json::Map<String, serde_json::Value>,
@@ -121,7 +112,8 @@ pub fn with_total_fee(
     serde_json::Value::Object(args)
 }
 
-/// Uses the original asset spelling, complete destination and resolved base units.
+/// Builds the `stellar_pay` policy args: the asset as the caller wrote it, the
+/// complete destination and the amount in base units.
 #[must_use]
 pub fn pay_policy_args(
     amount_stroops: i64,
@@ -156,17 +148,7 @@ pub fn create_policy_args(
     ])
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// AccountViewAdapter
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Adapts an [`AccountView`] reference to the
-/// [`AccountReservesView`] trait expected by the minimum-reserve criterion.
-///
-/// Wrap an `&AccountView` in `AccountViewAdapter::new` and pass it as
-/// `Some(&adapter)` for `EvalContext.account_view` when the minimum-reserve
-/// criterion is active.  The caller must have already fetched the
-/// `AccountView` from the network before constructing the context.
+/// Adapts a fetched [`AccountView`] to the policy view traits.
 ///
 /// # Examples
 ///
@@ -205,32 +187,7 @@ pub fn create_policy_args(
 pub struct AccountViewAdapter<'a>(&'a AccountView);
 
 impl<'a> AccountViewAdapter<'a> {
-    /// Constructs a new adapter wrapping the given account view reference.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_network::policy_view::AccountViewAdapter;
-    /// use stellar_agent_network::{AccountView, AssetView, BalanceView, ThresholdsView};
-    ///
-    /// let view = AccountView::new(
-    ///     "GABC".to_owned(),
-    ///     1,
-    ///     0,
-    ///     vec![BalanceView::new(
-    ///         AssetView::native(),
-    ///         "10.0000000".to_owned(),
-    ///         None,
-    ///         "0.0000000".to_owned(),
-    ///         "0.0000000".to_owned(),
-    ///     )],
-    ///     ThresholdsView::new(1, 0, 0, 0),
-    ///     vec![],
-    ///     None,
-    ///     None,
-    /// );
-    /// let adapter = AccountViewAdapter::new(&view);
-    /// ```
+    /// Wraps a view the caller has already fetched.
     #[must_use]
     pub fn new(view: &'a AccountView) -> Self {
         Self(view)
@@ -238,7 +195,6 @@ impl<'a> AccountViewAdapter<'a> {
 }
 
 impl AccountReservesView for AccountViewAdapter<'_> {
-    /// Delegates to [`AccountView::unspendable_native_stroops`].
     fn unspendable_native_stroops(
         &self,
         base_reserve_stroops: i64,
@@ -248,14 +204,13 @@ impl AccountReservesView for AccountViewAdapter<'_> {
             .map_err(|error| lookup_error(&error))
     }
 
-    /// Returns the native XLM balance in stroops from the first entry of
+    /// The native balance in stroops, from the first entry of
     /// `AccountView.balances`.
     ///
     /// # Errors
     ///
-    /// [`AccountReserveLookupError`] when the first entry is missing or not
-    /// native, and when [`BalanceView::balance_stroops`](crate::BalanceView::balance_stroops)
-    /// refuses the amount.
+    /// [`AccountReserveLookupError`] when the first entry is absent or not native,
+    /// or when its balance text is malformed or negative.
     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
         self.0
             .native_balance()
@@ -263,12 +218,8 @@ impl AccountReservesView for AccountViewAdapter<'_> {
             .map_err(|error| lookup_error(&error))
     }
 
-    /// `Some(true)` when a non-native entry of `AccountView.balances` is
-    /// `asset`, `Some(false)` when the read requested `asset` and listed no
-    /// entry for it, and `None` otherwise.
-    ///
-    /// The view lists only the trustlines its read requested, so an asset
-    /// the read did not request is unknown.
+    /// `None` for an asset the read did not request: the view lists only requested
+    /// trustlines, so its absence proves nothing.
     fn holds_trustline(&self, asset: &str, network_passphrase: &str) -> Option<bool> {
         let is_asset = |view: &AssetView| {
             view.code
@@ -299,9 +250,8 @@ fn lookup_error(error: &stellar_agent_core::error::WalletError) -> AccountReserv
     }
 }
 
-/// An owned account view, the form an
-/// [`ObservedAccount`](stellar_agent_core::policy::v1::ObservedAccount) keeps
-/// after one live read. Each fact delegates to [`AccountViewAdapter`].
+/// The form an [`ObservedAccount`](stellar_agent_core::policy::v1::ObservedAccount)
+/// keeps after one live read.
 impl AccountReservesView for AccountView {
     fn unspendable_native_stroops(
         &self,
@@ -320,15 +270,10 @@ impl AccountReservesView for AccountView {
 }
 
 impl AccountIdentityView for AccountViewAdapter<'_> {
-    /// Clones [`AccountView::home_domain`], whose documentation defines the
-    /// RPC projection contract.
     fn home_domain(&self) -> Option<String> {
         self.0.home_domain.clone()
     }
 
-    /// Returns the account's G-strkey.
-    ///
-    /// Delegates to `AccountView.account_id`.
     fn account_id(&self) -> &str {
         &self.0.account_id
     }

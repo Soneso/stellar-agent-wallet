@@ -1,7 +1,10 @@
-//! `stellar_pay` and `stellar_pay_commit` MCP tools.
+//! `stellar_pay` and `stellar_pay_commit` MCP tools, and the payment workflow
+//! that every classic value tool shares.
 //!
-//! Contains argument types, the `#[tool_router]` impl block for the
-//! `pay_tool_router`, and test-helpers for integration tests.
+//! `prepare_payment` serves the first call of each pair and `commit_payment` the
+//! second. The order of the checks depends on the operation. In a preparation, a
+//! claim meets the fee cap after its guards, and every other operation before
+//! policy.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -60,53 +63,10 @@ use stellar_agent_network::{
     submit::SubmitGrant,
 };
 
-/// The commit tool, which every way of a payment commit names.
+/// The commit tool that policy, nonce and audit name for a payment.
 const COMMIT_TOOL: &str = "stellar_pay_commit";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument types
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Arguments for the `stellar_pay` (simulate) MCP tool.
-///
-/// Pass business_id on a protected profile. A matching retry can return status alone. A simulation
-/// returns the payment preview and a single-use proof. Pass its
-/// `envelope_xdr`, `nonce` and `expires_at_unix_ms` unmodified to
-/// `stellar_pay_commit`.
-///
-/// # Asset grammar
-///
-/// - `"native"` or `"XLM"` — native XLM.
-/// - `"CODE:G…ISSUER"` — non-native asset (Alphanum4 or Alphanum12).
-///
-/// # Memo variants (mutually exclusive)
-///
-/// At most one memo field may be set.  Memo fields carry no amount units and
-/// are exempt from amount-boundary unit-label enforcement.
-///
-/// # Amount boundary
-///
-/// `amount` is a decimal string whose unit matches the parsed asset.
-/// `amount_in_stroops` is the unit-free alternative; the fields are mutually exclusive.
-///
-/// # SEP-29
-///
-/// For a G address, `stellar_pay` runs the SEP-29 `config.memo_required` check
-/// at simulate time. If the destination requires a memo and none is provided,
-/// the tool returns `validation.memo_required` before minting a nonce. An M or
-/// C address has no such check.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "source": "GABC...SRC",
-///   "destination": "GDEF...DST",
-///   "amount": "10 XLM",
-///   "asset": "native"
-/// }
-/// ```
+/// Arguments for the `stellar_pay` MCP tool.
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarPayArgs {
@@ -163,49 +123,11 @@ pub struct StellarPayArgs {
     pub business_id: Option<String>,
 }
 
-/// Arguments for the `stellar_pay_commit` (commit) MCP tool.
+/// Arguments for the `stellar_pay_commit` MCP tool.
 ///
-/// The agent calls this with the triple `(nonce, expires_at_unix_ms,
-/// envelope_xdr)` returned by the simulate step, plus the original call
-/// arguments, to sign and submit the payment transaction.
-///
-/// # Envelope-only security invariants
-///
-/// 1. **Nonce verification:** HMAC-verified against the presented
-///    `envelope_xdr` before any signing.
-/// 2. **Envelope divergence check:** the envelope is re-built from the
-///    presented args + current source account state.  Divergence returns
-///    `simulation.divergence`. A contract payment is re-built with its own
-///    transaction data and answers `simulation.divergence` only for a moved
-///    source sequence; every other difference returns
-///    `validation.contract_payment_invalid`.
-/// 3. **Replay prevention:** the full 48-byte nonce (salt and tag) is
-///    recorded in the in-memory `ReplayWindow` after verification.
-/// 4. **Protected admission:** a protected commit needs the V1 engine, a verified
-///    matching policy, and verified enablement. A missing requirement refuses
-///    with `network.protected_write_refused`.
-///
-/// # SEP-29 re-check at commit time
-///
-/// A commit to a G address without a memo, including empty text, re-reads the
-/// destination flag before rebuilding.
-/// The oracle witness compares that observation whenever an oracle is configured.
-/// A changed memo requirement refuses before signing.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "source": "GABC...SRC",
-///   "destination": "GDEF...DST",
-///   "amount": "10 XLM",
-///   "asset": "native",
-///   "nonce": "<base64 from simulate>",
-///   "expires_at_unix_ms": 1234567890000,
-///   "envelope_xdr": "<base64 from simulate>"
-/// }
-/// ```
+/// A commit by envelope carries the triple `(nonce, expires_at_unix_ms,
+/// envelope_xdr)` and the original arguments. A direct commit of a stored
+/// protected operation leaves the triple out.
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarPayCommitArgs {
@@ -272,13 +194,9 @@ pub struct StellarPayCommitArgs {
     pub business_id: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Free helpers used by the simulate handler
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The approval response's facts, decoded from its retained envelope. With
-/// `simulated`, a contract payment also shows the parts of its total fee and
-/// the total cap, which only the simulation knows.
+/// The facts of an approval response, decoded from the envelope the approval
+/// covers and not from the arguments. With `simulated`, a contract payment also
+/// shows the parts of its total fee and the total cap.
 fn payment_approval_summary(
     envelope: &str,
     contract: Option<&VerifiedSacPayment>,
@@ -327,7 +245,7 @@ fn payment_approval_summary(
     Ok(view)
 }
 
-/// The legacy memo projection beside the complete tagged memo.
+/// The untagged memo value that stands beside the tagged `memo_details`.
 fn memo_summary_for_json(
     memo: &stellar_agent_core::envelope_decode::ClassicMemo,
 ) -> serde_json::Value {
@@ -343,7 +261,6 @@ fn memo_summary_for_json(
     }
 }
 
-/// Returns the simulation JSON representation for a [`Memo`].
 fn memo_json(memo: &Memo) -> serde_json::Value {
     match memo {
         Memo::None => json!({ "type": "none" }),
@@ -355,7 +272,6 @@ fn memo_json(memo: &Memo) -> serde_json::Value {
         }
         Memo::Id(id) => json!({ "type": "id", "value": id }),
         Memo::Hash(h) => {
-            // Encode hash bytes as lowercase hex for agent readability.
             let hex = stellar_agent_core::hex::encode(&h.0);
             json!({ "type": "hash", "value": hex })
         }
@@ -366,19 +282,16 @@ fn memo_json(memo: &Memo) -> serde_json::Value {
     }
 }
 
-/// Parses the caller's asset descriptor and resolves the payment amount
-/// against it.
+/// Parses the caller's asset descriptor and resolves the payment amount against
+/// it.
 ///
-/// The simulate step, the direct commit route, and the toolset resolver ahead
-/// of the gated commit route call this after protected admission and before
-/// any account read. Invalid assets and amounts receive the same refusal on
-/// each route.
+/// The preparation, the direct commit and the toolset resolver call this before
+/// any account read. A bad asset or amount gets the same refusal on each route.
 ///
 /// # Errors
 ///
-/// Returns `invalid asset: <code>` for an unparseable descriptor, with the
-/// base-account reason appended for a muxed issuer, and the
-/// refusals of [`resolve_payment_amount`] for the amount.
+/// `invalid_params` for an unparseable asset, and the refusals of
+/// [`resolve_payment_amount`].
 pub(super) fn parse_asset_and_amount(
     asset: &str,
     amount: Option<String>,
@@ -409,7 +322,6 @@ impl StellarPayCommitArgs {
         self.memo_id.is_some() || self.memo_hash_hex.is_some() || self.memo_return_hex.is_some()
     }
 
-    /// Validates the caller's asset and amount through [`parse_asset_and_amount`].
     fn parse_asset_and_amount(&self) -> Result<(Asset, StellarAmount), rmcp::ErrorData> {
         parse_asset_and_amount(
             &self.asset,
@@ -419,11 +331,12 @@ impl StellarPayCommitArgs {
     }
 }
 
-/// The signed interval of a payment approval queued over the decision's
-/// `(created, policy_end)` for the operation `handle`. The entry ends no
-/// later than the operation's waiting window. Consent to a canonical intent
-/// must span the decision's whole lifetime, so an entry a canonical record
-/// queues after its window opened keeps that lifetime and ends with the
+/// The signed interval of a payment approval for the operation `handle`, from
+/// the decision's `(created, policy_end)`.
+///
+/// The entry ends no later than the operation's waiting window. Consent to a
+/// canonical intent must span the decision's whole lifetime. An entry queued
+/// after the window opened therefore keeps that lifetime and ends with the
 /// window.
 fn payment_entry_interval(
     handle: Option<&stellar_agent_network::policy_state::OperationHandle>,
@@ -505,8 +418,8 @@ fn resolve_payment_amount(
         }
         (Some(amount), None) => ("amount", asset.parse_amount(&amount)),
         (None, Some(raw)) => {
-            // Parsing into `u64` rejects negative values; the `i64::try_from`
-            // below enforces the `<= i64::MAX` bound.
+            // `u64` refuses a negative value, and the conversion below refuses
+            // one above `i64::MAX`.
             let stroops =
                 crate::tools::amount_wire::parse_stroops_u64_field("amount_in_stroops", &raw)?;
             let stroops = i64::try_from(stroops).map_err(|_| {
@@ -528,18 +441,12 @@ fn resolve_payment_amount(
         })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// WalletServer approval-spine helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The internal-error prefix of a direct payment queueing failure.
 const STORE: &str = "approval.store_error";
 
-/// The internal-error prefix of a toolset payment queueing failure.
 const GATED_CREATE: &str = "toolset.gated_approval_create";
 
-/// Maps a queueing failure to its wire result; an error without a wire code
-/// is an internal error under the caller's `prefix`.
+/// Maps a queueing failure to its wire result. An error without a wire code is
+/// an internal error under the caller's `prefix`.
 fn payment_recovery_refusal(
     error: &ApprovalError,
     profile: &str,
@@ -549,8 +456,8 @@ fn payment_recovery_refusal(
         .ok_or_else(|| rmcp::ErrorData::internal_error(format!("{prefix}: {error}"), None))
 }
 
-/// Maps a direct payment queueing failure to its wire result. A full store
-/// names how retained bindings release their capacity.
+/// Maps a direct payment queueing failure to its wire result. The error of a
+/// full store tells the operator how to free capacity.
 fn payment_store_refusal(
     error: &ApprovalError,
     profile: &str,
@@ -569,19 +476,21 @@ fn payment_store_refusal(
     payment_recovery_refusal(error, profile, STORE)
 }
 
-/// The recovery binding a queued payment approval receives.
+/// The recovery binding of a queued payment approval: the operation id and the
+/// end of its waiting window, which only a protected profile has.
 #[derive(Clone, Copy)]
 pub(crate) enum PaymentQueue {
-    /// Direct preparation requires a verified policy; the winning operation
-    /// ID and waiting end are present on protected profiles.
+    /// A direct preparation, which refuses without a verified policy.
     Direct(Option<([u8; 16], u64)>),
-    /// A toolset payment binds under a verified policy and otherwise queues
-    /// an unbound entry.
+    /// A toolset payment. On a standard profile without a verified policy it
+    /// queues an unbound entry.
     Toolset(Option<([u8; 16], u64)>),
 }
 
-/// Process-local preparation facts used on resumed canonical commits and before
-/// approval queueing. The full issued nonce keys this lookup; normal commit verification still runs.
+/// What this process remembers of a prepared payment, by its full nonce.
+///
+/// Resumed canonical commits and approval queueing read it. It authorizes
+/// nothing: the commit still verifies the nonce.
 pub(crate) struct PreparedPaymentNonce {
     pub(super) handle: stellar_agent_network::policy_state::OperationHandle,
     pub(super) subject: [u8; 32],
@@ -589,24 +498,25 @@ pub(crate) struct PreparedPaymentNonce {
     pub(super) consumed: bool,
 }
 
-/// A verified proposal route's raw invocation and provisional outer outcome.
-/// The preparation evaluates the outer rule strictly in its routed frame and
-/// keeps this outcome as a constraint. It conveys no signing authority;
-/// commit resolves its own grant.
+/// The toolset invocation a payment is prepared for, with the provisional
+/// outcome of the early outer gate.
+///
+/// The preparation evaluates the outer rule again with the payment's facts and
+/// keeps this outcome as a constraint. The context gives no authority to sign:
+/// the commit resolves its own grant.
 pub(super) struct ToolsetPreparationContext {
     pub(super) toolset: String,
     pub(super) action: String,
     pub(super) outer: Option<DispatchOutcome>,
 }
 
-/// The toolset invocation a payment commit runs for.
+/// The toolset invocation a payment commit runs for, with the grant the gated
+/// resolver verified.
 ///
-/// It holds the raw toolset and action names, the grant the gated resolver
-/// verified for them, and, on a standard profile, the
-/// provisional outcome of the invocation's early outer
-/// `stellar_toolset_invoke` gate, which the commit keeps as a constraint on
-/// its own strict outer evaluation. The public dispatcher builds one only
-/// from a verified `Resolved` outcome.
+/// `outer` is the provisional outcome of the early `stellar_toolset_invoke` gate
+/// on a standard profile. That gate had no recipient identity to check, so the
+/// commit evaluates the outer rule again and keeps `outer` as a constraint. Build
+/// this value only from a verified `Resolved` outcome.
 pub(super) struct ToolsetPaymentContext {
     pub(super) toolset: String,
     pub(super) action: String,
@@ -632,7 +542,7 @@ pub(super) struct PaymentCommit<'a> {
     target: Option<super::canonical_commit::CanonicalTarget>,
 }
 
-/// The payment a commit names, and what it presents for a contract address.
+/// The payment a commit names, with the proof of a payment to a contract.
 pub(super) struct PayCommit<'a> {
     args: &'a StellarPayCommitArgs,
     asset: Asset,
@@ -644,8 +554,8 @@ pub(super) struct PayCommit<'a> {
 }
 
 impl PayCommit<'_> {
-    /// The policy arguments of `envelope`: those of the verified payment while
-    /// the bytes are the presented ones, otherwise decoded.
+    /// The policy arguments of `envelope`. The verified contract payment gives
+    /// them for its own bytes; any other envelope is decoded.
     fn policy_args(
         &self,
         envelope: &str,
@@ -700,7 +610,7 @@ impl<'a> PaymentCommit<'a> {
     }
 }
 
-/// A pending payment entry over the captured interval; `contract` proves a
+/// A pending payment entry over the captured interval. `contract` proves a
 /// payment to a contract address.
 fn pending_payment(
     envelope_xdr: &str,
@@ -745,17 +655,17 @@ fn approval_storage_error(error: impl std::error::Error + Send + Sync + 'static)
 }
 
 impl WalletServer {
-    /// Persists the retained payment envelope with its signed interval, from
-    /// `payment_entry_interval` on a preparation, in the profile's approval
-    /// store, under one lock and one clock observation.
-    /// A verified policy binds the entry for recovery; without one, only the
-    /// standard toolset path queues, as an unbound entry. A new bound entry records
-    /// `subject_kind`, which is the intent digest for a canonical operation. A
-    /// retained entry of another kind refuses.
+    /// Stores a payment approval with its signed interval, under one lock and
+    /// one clock reading.
+    ///
+    /// A verified policy binds the entry for recovery. Without one, only a
+    /// toolset payment on a standard profile is stored, as an unbound entry. A
+    /// new bound entry records `subject_kind`, the intent digest for a canonical
+    /// operation, and a retained entry of another kind refuses.
     ///
     /// # Errors
     ///
-    /// Returns typed storage, binding, and lifecycle refusals.
+    /// Storage, binding and lifecycle refusals.
     #[allow(
         clippy::too_many_arguments,
         reason = "the operation and signed interval bind recovery"
@@ -875,8 +785,8 @@ impl WalletServer {
         )
     }
 
-    /// The `approval` block of the parked payment `entry` over `envelope_xdr`,
-    /// which holds `contract` when it pays a contract address.
+    /// The `approval` block of the pending `entry` over `envelope_xdr`.
+    /// `contract` is the verified payment when the recipient is a contract.
     fn payment_approval_block(
         &self,
         entry: &PendingApproval,
@@ -894,17 +804,22 @@ impl WalletServer {
         }))
     }
 
-    /// Queues the approval `outcome` requires for a toolset payment of
-    /// `envelope_xdr`, over the outcome's captured interval, and answers
-    /// `policy.approval_required`. The message and `details.approval` name the
-    /// parked approval, so the agent can go on by itself. The approval store's
-    /// recovery reuses an earlier approval of the same envelope. On protected
-    /// profiles the queue opens the durable approval record of the operation this
-    /// process prepared for
-    /// `nonce` and `expires_at_unix_ms`, as a direct preparation does. A
-    /// supplied operation target must name that same operation, even for identical envelopes.
-    /// An unavailable nonce-lookup or approval-insertion clock returns the
-    /// business refusal `wallet.clock_error` before any approval write.
+    /// Queues the approval that `outcome` requires for a toolset payment and
+    /// answers `policy.approval_required`.
+    ///
+    /// The message and `details.approval` name the pending approval, so the
+    /// agent can continue by itself. A verified policy lets an earlier approval
+    /// of the same envelope be reused.
+    ///
+    /// On a protected profile the entry binds the operation that this process
+    /// prepared for `nonce` and `expires_at_unix_ms`. A supplied `target` must
+    /// name that operation, even for identical envelopes.
+    ///
+    /// # Errors
+    ///
+    /// Before any approval write: `wallet.clock_error` for an unreadable clock,
+    /// `nonce.expired` for a nonce this process did not prepare and
+    /// `nonce.replayed` for a used one.
     pub(super) async fn queue_toolset_payment(
         &self,
         (envelope_xdr, nonce, expires_at_unix_ms): (&str, &str, u64),
@@ -1006,9 +921,10 @@ impl WalletServer {
         ))
     }
 
-    /// The entry of a commit under `business_id`, whose record holds the
-    /// intent: the arguments and the endpoint are checked, then the record is
-    /// looked up. A toolset commit also presents its original invocation proof.
+    /// The entry of a commit under `business_id`, whose record holds the intent.
+    ///
+    /// The arguments are checked before the lookup. A toolset commit must also
+    /// present the nonce and envelope of its original invocation.
     async fn stored_payment<'a>(
         &self,
         guard: &crate::server::ClassicWriteGuard<'_>,
@@ -1043,7 +959,8 @@ impl WalletServer {
             None
         };
         use stellar_agent_network::operation_entry::{self, IdentityFacts};
-        // A commit names no fee, so it cannot repeat an explicit contract bid.
+        // A commit names no fee, so an explicit bid can come only from the
+        // stored intent.
         let payload = |fee| payment_payload(&args.destination, asset, *amount, fee);
         let fact = operation_entry::memo_fact(&memo);
         let compacted = |digest| {
@@ -1087,8 +1004,9 @@ impl WalletServer {
         Ok(PaymentCommit::stored(client, target, deadline, proof, memo))
     }
 
-    /// The entry of a commit that presents the `envelope` its nonce binds. A
-    /// retained operation answers here, without an account read or nonce use.
+    /// The entry of a commit that presents the `envelope` its nonce binds.
+    ///
+    /// A retained operation answers here, without an account read or nonce use.
     async fn presented_payment<'a>(
         &self,
         policy: Option<&stellar_agent_core::protected::verified_policy::VerifiedPolicy>,
@@ -1132,8 +1050,8 @@ impl WalletServer {
         .await
     }
 
-    /// The context that proves a payment of `asset` to a contract address;
-    /// `None` for every other destination.
+    /// The context that proves a payment of `asset` to a contract address, or
+    /// `None` for any other destination.
     fn payment_context(&self, destination: &str, asset: &Asset) -> Option<SacPaymentContext> {
         is_canonical_contract(destination)
             .then(|| contract_context(self.context.chain_id, Some(asset)))
@@ -1141,8 +1059,10 @@ impl WalletServer {
     }
 
     /// Rebuilds a presented contract payment from the caller's terms and the
-    /// envelope's own transaction data, and requires equal bytes. The rebuilt
-    /// payment keeps the envelope's sequence, also for a replay check.
+    /// envelope's own transaction data, and requires equal bytes.
+    ///
+    /// The rebuilt payment keeps the envelope's sequence, so the caller of a
+    /// live commit must still compare the sequence with the ledger.
     fn rebuild_contract_commit(
         &self,
         pay: &PayCommit<'_>,
@@ -1191,8 +1111,10 @@ impl WalletServer {
     }
 
     /// The bytes a payment's nonce authenticates: the envelope text, or the
-    /// contract subject of `payment`. Its intent names the bid the envelope
-    /// carries, so equal bytes give one subject whatever fee was requested.
+    /// contract subject of `payment`.
+    ///
+    /// The subject's intent names the bid that the envelope carries, so equal
+    /// bytes give one subject whatever fee was requested.
     fn payment_nonce_subject(
         &self,
         envelope: &str,
@@ -1238,7 +1160,7 @@ impl WalletServer {
         self.probe_write_endpoint(&client, deadline)
             .await
             .map_err(|error| super::common::wallet_error_result(&error))?;
-        // The id is checked after the refusals above, so their codes stay.
+        // Checked after the endpoint refusals, so they keep their codes.
         let business_id = self.entry_business_id(chain, id)?;
         let memo = memo();
         let operation =
@@ -1257,11 +1179,17 @@ impl WalletServer {
         })
     }
 
-    /// Checks the original invocation proof on every resumed canonical
-    /// toolset payment commit, before ledger reads and approval queueing.
-    /// A matching live preparation already consumed refuses as a replay
-    /// before the durable envelope binding, which a canonical begin refreshes.
-    /// An unreadable clock for a matching consumed preparation returns `wallet.clock_error`.
+    /// Checks the original invocation proof of a resumed canonical toolset
+    /// payment, before ledger reads and approval queueing.
+    ///
+    /// A consumed preparation refuses as a replay before the envelope binding is
+    /// compared, because a canonical begin refreshes that binding.
+    ///
+    /// # Errors
+    ///
+    /// `nonce.replayed` for a consumed preparation that has not expired,
+    /// `wallet.clock_error` when the clock cannot be read for one, and the
+    /// refusals of `canonical_envelope`.
     pub(super) async fn canonical_payment_envelope(
         &self,
         business_id: &stellar_agent_network::policy_state::BusinessId,
@@ -1294,9 +1222,10 @@ impl WalletServer {
 }
 
 /// The inbox write of a payment approval, direct or toolset as `queue` names.
-/// A published payment selects the exact retained binding before building or
-/// opening. Only a fresh candidate is bound after its record reserves evidence.
-/// Selection, construction and insertion use the producer's captured `now_ms`.
+///
+/// A published payment selects its retained binding before anything is built or
+/// inserted. A fresh candidate is bound only after its record reserved evidence.
+/// Each step uses the caller's `now_ms`, so one instant decides them all.
 pub(crate) struct PaymentWrite<'a> {
     pub(crate) now_ms: u64,
     pub(crate) server: &'a WalletServer,
@@ -1373,8 +1302,8 @@ impl super::business_entry::InboxWrite for PaymentWrite<'_> {
         _candidate: &mut Option<PendingApproval>,
     ) -> Result<PendingApproval, ApprovalError> {
         // The store builds a new entry under its lock, or reuses the one its
-        // recovery binding names, so the entry cannot be staged here; the
-        // store records the subject kind on a new entry.
+        // recovery binding names. The entry therefore cannot be staged here, and
+        // the store records the subject kind of a new one.
         self.server.persist_pay_pending_approval_at(
             self.envelope_xdr,
             self.interval.0,
@@ -1399,38 +1328,21 @@ fn payment_subject_kind(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[mcp_tool_router]
 #[tool_router(router = pay_tool_router, vis = "pub(crate)")]
 impl WalletServer {
-    /// Prepares a classic payment without signing or submitting. A matching
-    /// protected id can return status alone. Preparation may settle earlier
-    /// obligations and publish approval before minting the commit nonce.
-    /// The nonce binds the commit tool, envelope bytes, expiry and chain.
+    /// Prepares a payment without signing or submitting it.
+    ///
+    /// Preparation may settle earlier obligations and may publish an approval
+    /// before it mints the commit nonce. A matching protected id can return the
+    /// status alone. On a retry the stored fee governs the cap, policy and
+    /// balance checks.
     ///
     /// # Errors
     ///
-    /// Malformed arguments can return JSON-RPC errors. Admission, policy,
-    /// account reads, spendability, SEP-29 and nonce failures return tool
-    /// refusals. Credit payments need spendable XLM for fees and, unless the
-    /// source issued the asset, spendable credit for the debit. On a retry the stored fee governs the cap, policy
-    /// and balance checks. For a G or M destination, bid selection can still
-    /// fail and supplies the label. A retained contract payment selects no bid.
-    ///
-    /// # Examples
-    ///
-    /// ```json
-    /// {
-    ///   "chain_id": "stellar:testnet",
-    ///   "source": "GABC...SRC",
-    ///   "destination": "GDEF...DST",
-    ///   "amount": "10 XLM",
-    ///   "asset": "native"
-    /// }
-    /// ```
+    /// JSON-RPC errors for malformed arguments. Tool errors for admission,
+    /// policy, account reads, spendability, a missing memo that the recipient
+    /// requires (`validation.memo_required`) and nonce failures.
     #[mcp_tool_item(
         name = "stellar_pay",
         destructive_hint = false,
@@ -1615,8 +1527,8 @@ impl WalletServer {
                                 if !operation.is_canonical_candidate() {
                                     return Ok((outcome, None));
                                 }
-                                // Compare current observations at today's sequence even when
-                                // the simulation must return a retained envelope.
+                                // The witness compares today's sequence, even when
+                                // the answer returns a retained envelope.
                                 let fresh;
                                 let candidate = if operation.stored_envelope().is_some() {
                                     fresh = preparation.assemble(
@@ -1692,8 +1604,8 @@ impl WalletServer {
         Ok(result)
     }
 
-    /// Prepares through the ordinary payment gates, composing the verified
-    /// proposal route's outer rule before exposing consent or a nonce.
+    /// Prepares a payment through the ordinary gates. A toolset context adds its
+    /// outer rule before any approval or nonce is published.
     pub(super) async fn stellar_pay_impl(
         &self,
         args: StellarPayArgs,
@@ -1708,14 +1620,12 @@ impl WalletServer {
         {
             return Ok(result);
         }
-        // ── Parse asset and amount ────────────────────────────────────────────
         let (asset, payment_amount) = parse_asset_and_amount(
             &args.asset,
             args.amount.clone(),
             args.amount_in_stroops.clone(),
         )?;
 
-        // ── Validate strkeys: a G source and a G, M or C destination ─────────
         validate_g_strkey(&args.source, "source")?;
         let memo_argument = args.memo_text.is_some()
             || args.memo_id.is_some()
@@ -1732,7 +1642,6 @@ impl WalletServer {
         }
         validate_payment_destination(&args.destination, "destination")?;
 
-        // ── Parse memo (mutual exclusivity check) ─────────────────────────────
         let (memo, policy_memo) = match stellar_agent_network::memo::parse_memo_with_fact(
             args.memo_text.as_ref().map(McpMemoTextArgument::as_str),
             args.memo_id,
@@ -1747,17 +1656,13 @@ impl WalletServer {
             Err(err) => return crate::tools::common::rpc_client_failure(&err),
         };
 
-        // Establish which network the endpoint serves before the first read
-        // on this client. The values read here feed the envelope the commit
-        // signs and the policy gate, so an endpoint serving another network
-        // answers none of them.
+        // An endpoint serving another network must answer no read, because the
+        // reads feed the policy gate and the envelope the commit signs.
         if let Err(e) = self.probe_write_endpoint(&client, pay_deadline).await {
             return Ok(crate::tools::common::wallet_error_result(&e));
         }
 
-        // ── Business id ───────────────────────────────────────────────────────
-        // A protected call names its operation. The id is checked after the
-        // argument and endpoint refusals above, so their codes stay.
+        // Checked after the argument and endpoint refusals, so they keep their codes.
         let business_id = match self.entry_business_id(&args.chain_id, args.business_id.as_deref())
         {
             Ok(id) => id,
@@ -1952,108 +1857,33 @@ impl WalletServer {
         Ok(CallToolResult::success(vec![ContentBlock::text(json_out)]))
     }
 
-    /// Signs and submits a `Payment` transaction (commit step).
+    /// Signs and submits a payment.
     ///
-    /// This is the **commit step** of the simulate-then-commit pattern for a
-    /// Stellar `Payment` operation.  The agent supplies the
-    /// `(nonce, expires_at_unix_ms, envelope_xdr)` triple returned by
-    /// `stellar_pay`, plus the original call arguments.
+    /// A direct protected commit whose record holds a stored intent rebuilds the
+    /// envelope from that intent with a fresh sequence and deadline, and
+    /// verifies no nonce. A canonical toolset commit rebuilds too, but keeps its
+    /// original nonce and grant lease. Any other commit presents the prepared
+    /// envelope. `commit_payment` explains the checks and their order.
     ///
-    /// A direct protected commit under a `business_id` whose record holds a stored
-    /// intent takes none of the three: the arguments must name that intent,
-    /// and after the destination, memo-requirement and trustline reads it
-    /// rebuilds the envelope from that intent with a fresh sequence and
-    /// deadline at the fee per operation of the prepared envelope, takes its
-    /// authority from the stored record, and verifies no nonce. A canonical
-    /// toolset commit also rebuilds, retaining the original invocation proof
-    /// and grant lease. Invariants 1 and 3 below describe envelope-only commits;
-    /// invariants 2 and 4 also hold for canonical toolset commits.
-    ///
-    /// # Security invariants (same as `stellar_create_account_commit`)
-    ///
-    /// 1. **Policy re-evaluation on authoritative args:** before calling
-    ///    `dispatch_gate`, the commit handler decodes the HMAC-bound
-    ///    `envelope_xdr` back to operation fields and presents those
-    ///    authoritative values to the policy engine instead of the
-    ///    caller-supplied args.  Mismatch between decoded args and XDR produces
-    ///    `simulation.divergence`.
-    /// 2. **Nonce verification:** HMAC-verified against the presented
-    ///    `envelope_xdr` before any signing.
-    /// 3. **Envelope divergence check:** the envelope is re-built from the
-    ///    presented args + current source account state.  Divergence returns
-    ///    `simulation.divergence`. A contract payment is re-built with its own
-    ///    transaction data and answers `simulation.divergence` only for a
-    ///    moved source sequence; every other difference returns
-    ///    `validation.contract_payment_invalid`.
-    /// 4. **Replay prevention:** the full 48-byte nonce (salt and tag) is
-    ///    recorded in the in-memory `ReplayWindow` after verification.
-    /// 5. **Protected admission:** a protected commit needs the V1 engine, a
-    ///    verified matching policy, and verified enablement. A missing
-    ///    requirement refuses with `network.protected_write_refused`.
-    ///
-    /// # Policy-evaluation order
-    ///
-    /// The envelope route presents arguments decoded from the nonce-bound
-    /// envelope to the policy engine. The canonical route presents arguments
-    /// decoded from the candidate rebuilt from stored intent. A verified
-    /// contract payment gives its own arguments for the presented bytes.
-    ///
-    /// # SEP-29 at commit time
-    ///
-    /// A memo-less commit to a G address applies the primary memo gate and
-    /// compares its observation through the oracle witness before signing. A
-    /// C address has no such flag: its witness simulates the contract call.
-    ///
-    /// # Error code mapping (same as `stellar_create_account_commit`)
-    ///
-    /// | `NonceError` variant | MCP wire code |
-    /// |---|---|
-    /// | `Replayed` | `nonce.replayed` |
-    /// | `Expired` | `nonce.expired` |
-    /// | `HmacMismatch` | `nonce.expired` (indistinguishability) |
-    /// | `InvalidTool` | `tool.unknown` |
-    /// | `InvalidEnvelope` | `nonce.invalid_envelope` |
-    /// | `ChainMismatch` | `nonce.chain_mismatch` |
-    /// | `TtlExceeded` | `nonce.ttl_exceeded` |
-    /// | `TtlTooShort` | `nonce.ttl_too_short` |
-    /// | `KeyringError` | `keyring.error` |
-    /// | `KeyTooShort` | `nonce.key_too_short` |
-    /// | `SerialiseFailed` | `nonce.serialise_failed` |
-    /// | Envelope divergence | `simulation.divergence`; for a contract payment only a moved source sequence |
-    ///
-    /// See [`stellar_agent_nonce::NonceError::wire_code`] for the canonical
-    /// mapping table.
-    ///
-    /// # Trustline re-fetch
-    ///
-    /// Both commit routes read the source's trustline of the sent asset again,
-    /// on the primary, and the oracle witness compares that observation. A
-    /// native payment reads no trustline, and neither does a contract payment
-    /// whose source issues the asset. A failed read refuses with its ledger
-    /// code.
+    /// Both routes read again what the payment depends on: the source's trustline
+    /// of an issued asset and, without a memo, the memo requirement of a G
+    /// recipient. The cross-check rule decides whether a second endpoint must
+    /// confirm them. A payment to a contract has no memo requirement, and it
+    /// reads no trustline when the source issues the asset. Its witness simulates
+    /// the call.
     ///
     /// # Errors
     ///
-    /// A chain mismatch returns JSON-RPC invalid parameters before canonical lookup.
-    /// A compacted payment that cannot be matched returns `operation.business_id_conflict`.
-    /// Check its status before using a new id, even when the envelope was supplied.
+    /// JSON-RPC errors for a chain other than the profile's and for malformed
+    /// arguments. Tool errors for a policy or approval refusal, a signer other
+    /// than the source and a failed submission. An envelope that differs from
+    /// the rebuild answers `simulation.divergence`. A contract payment answers
+    /// that code only for a moved source sequence, and
+    /// `validation.contract_payment_invalid` for any other difference. A nonce
+    /// refusal has the code of [`stellar_agent_nonce::NonceError::wire_code`].
     ///
-    /// Returns a tool-level error when:
-    /// - `envelope_xdr` XDR decode fails (`simulation.divergence`).
-    /// - The decoded operation kind does not match `Payment` / `PathPayment*`
-    ///   (`simulation.divergence`).
-    /// - The policy engine denies the call (mainnet + destructive).
-    /// - `source` is not a valid G address or `destination` is not a valid G,
-    ///   M or C address.
-    /// - `envelope_xdr` holds a contract call that is not the verified payment
-    ///   of the arguments, `destination` is a W address, or a payment to a C
-    ///   address carries a memo (see
-    ///   `stellar_agent_network::payment::contract_intake`).
-    /// - The nonce is expired, replayed, or HMAC-mismatched.
-    /// - An envelope-only rebuild differs from `envelope_xdr`, or a canonical
-    ///   candidate differs from stored intent.
-    /// - The signing key does not match the source account.
-    /// - The RPC submission fails.
+    /// `operation.business_id_conflict` can mean that the payment was already
+    /// made. The caller must check its status before it uses a new id.
     #[mcp_tool_item(
         name = "stellar_pay_commit",
         destructive_hint = true,
@@ -2076,17 +1906,14 @@ impl WalletServer {
         self.stellar_pay_commit_impl(args, None).await
     }
 
-    /// Commits a payment with an optional verified toolset invocation.
-    /// The routed and outer policies govern consent and the shortest end.
-    /// Proof verification precedes the lease; the lease precedes nonce use
-    /// and remains held until submission returns.
+    /// Commits a payment, for a verified toolset invocation when `toolset` is
+    /// present.
     ///
-    /// With a context, a required approval without any proof queues on both
-    /// chains before nonce consumption, a hold or signing, and the answer names
-    /// it. On protected profiles the entry binds the
-    /// operation this process prepared for the nonce; a nonce without that
-    /// entry refuses `nonce.expired` before any queue write. Without a
-    /// context, outer composition, queueing, and the lease do not run.
+    /// A toolset payment meets the routed and the outer policy, and the shorter
+    /// end governs. When they require an approval and the call supplies none,
+    /// it queues one before nonce use, a hold or signing, and the answer names
+    /// it. Its grant lease is taken before nonce use and held until the
+    /// submission returns, so a revoked grant cannot sign.
     #[allow(clippy::too_many_lines)]
     pub(super) async fn stellar_pay_commit_impl(
         &self,
@@ -2165,7 +1992,7 @@ impl WalletServer {
         toolset: Option<ToolsetPaymentContext>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         use crate::server::WriteContext;
-        // A guard executes on its own chain; a standard profile has none.
+        // A guard executes on its own chain. A standard profile has no guard.
         let testnet = protected.and_then(|guard| {
             guard.for_chain(|context| match context {
                 WriteContext::Testnet(context) => Some(context),
@@ -2178,7 +2005,7 @@ impl WalletServer {
                 WriteContext::Testnet(_) => None,
             })
         });
-        // Boxed: the workflow's future is large for a worker thread's stack.
+        // Boxed because the future is too large for a worker thread's stack.
         let committed = if testnet.is_some() {
             Box::pin(self.commit_payment(testnet, action, entry, toolset)).await
         } else {
@@ -2187,8 +2014,37 @@ impl WalletServer {
         committed.or_else(ToolError::into_result)
     }
 
-    /// Runs `commit` through the payment workflow, the one order of every way:
-    /// policy, approval, witness, audit, lease, nonce, signature, submission.
+    /// Runs the commit of every classic tool, on one of two routes.
+    ///
+    /// - A presented envelope meets policy, approval, the rebuild comparison,
+    ///   the witness, the audit check, the nonce, the signature and the
+    ///   submission.
+    /// - A stored intent is first rebuilt with a new sequence. Policy, approval,
+    ///   the final deadline with its witness, the audit check, the signature and
+    ///   the submission follow. Only a claim gets its first rebuild after approval.
+    ///
+    /// A toolset payment also takes its grant lease and spends its original
+    /// nonce, after the audit check on either route.
+    ///
+    /// Policy and approval decide on the terms of an envelope, not on the
+    /// caller's arguments. Otherwise a call could show policy one payment and
+    /// have another one signed. On the stored route that is the rebuilt
+    /// candidate, or for a claim the retained envelope.
+    ///
+    /// A presented envelope needs both the rebuild and the nonce check. The
+    /// rebuild compares it with the arguments and the live sequence, so a stale
+    /// envelope refuses before the signature. The nonce's HMAC proves that this
+    /// wallet prepared exactly these bytes, so nobody can replace them. A stored
+    /// intent takes its authority from the operation record instead.
+    ///
+    /// The nonce is spent late: a refusal of an earlier step leaves it usable
+    /// until it expires. A refusal after it, such as the second enrollment read
+    /// or the protected authorization, leaves it spent.
+    ///
+    /// The full 48-byte nonce, salt and tag, is recorded in this process's
+    /// `ReplayWindow` after verification. A second use answers `nonce.replayed`
+    /// while the nonce is still valid. After a restart an old nonce no longer
+    /// verifies, so the lost record admits no replay.
     async fn commit_payment<C: CheckedChain>(
         &self,
         guard: Option<ProtectedWriteGuard<'_, CheckedWriteContext<C>>>,
@@ -2252,7 +2108,8 @@ impl WalletServer {
         if toolset.is_some() {
             floor_tools.push("stellar_toolset_invoke");
         }
-        // An unreadable memo is still a supplied one; it refuses after the authority.
+        // An unreadable memo refuses only after policy and approval, so their
+        // codes come first.
         let (memo, unreadable) = match commit.memo {
             Ok(memo) => (memo, None),
             Err(refusal) => (Memo::Id(0), Some(refusal)),
@@ -2356,7 +2213,7 @@ impl WalletServer {
                     let mut facts = decoded
                         .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))
                         .map_err(ToolError::Protocol)?;
-                    // The envelope names no chain, so the call supplies it.
+                    // The envelope names no chain. The gate checks the call's own.
                     facts["chain_id"] = chain.to_owned().into();
                     let (source, identity) = (Some(views.source), views.destination);
                     let outcome = self
@@ -2385,7 +2242,7 @@ impl WalletServer {
                                 identity,
                             )
                             .await?;
-                        // Without a proof the call parks its approval before any
+                        // Without a proof the call queues its approval before any
                         // nonce, hold or key use.
                         if let (DispatchOutcome::RequireApproval(approval), Some((nonce, end))) =
                             (&outcome, commit.nonce)
@@ -2522,7 +2379,7 @@ impl WalletServer {
                             .map_err(|error| ledger_err_result(&error))?;
                     let now_ms = now_unix_ms().map_err(|e| super::common::policy_clock_result(&e))?;
                     let (audit, readiness) = self.write_audit().map_err(|error| ledger_err_result(&error))?;
-                    // The record the preparation opened; a retained operation
+                    // The record the preparation opened. A retained operation
                     // answers here with its stored state.
                     let opened = match &commit.target {
                         Some(_) => None,
@@ -2644,8 +2501,6 @@ impl WalletServer {
                         "cross_check": candidate.cross_check.view(),
                         "ledger": result.ledger,
                     });
-                    // The destination of the sent envelope is the payment's
-                    // complete one.
                     if kind == OperationKind::Pay {
                         let destinations =
                             envelope_result_destinations(&envelope, candidate.sac_payment.as_ref());
@@ -2668,7 +2523,10 @@ impl WalletServer {
     }
 }
 
-/// Rebuilds the operation with accepted bounds before equality and nonce verification.
+/// Rebuilds the payment for the byte comparison with the presented envelope.
+///
+/// The fee and the time bounds come from that envelope. The other classic tools
+/// have a function of the same name for their operation.
 pub(super) fn rebuild_commit(
     facts: crate::tools::common::ClassicCommit<'_>,
     envelope_xdr: &str,

@@ -1,34 +1,9 @@
-//! `stellar_sep24_interactive_url` MCP tool: SEP-24 interactive hand-off.
+//! `stellar_sep24_interactive_url` MCP tool: starts a SEP-24 deposit or
+//! withdrawal and returns the anchor's interactive URL.
 //!
-//! Resolves the anchor's `TRANSFER_SERVER_SEP0024` (from stellar.toml or a
-//! direct input) and POSTs with the SEP-10/-45 Bearer JWT of the call to
-//! `{transfer_server_sep0024}/transactions/{deposit|withdraw}/interactive`.
-//!
-//! Returns the interactive URL + transaction ID + a hand-off note for the
-//! operator.  The URL is HTTPS without a user name or password; the note names
-//! its host when the host is outside the anchor's domain.  `warnings` says when
-//! the network of the anchor could not be checked; an anchor that declares
-//! another network than the profile's is refused before the session starts.
-//!
-//! # No KYC field transmission
-//!
-//! This tool transmits ONLY non-PII params (`asset_code`, `asset_issuer?`,
-//! `account?`, `amount?`, `lang?`, `claimable_balance_supported?`).  No
-//! SEP-9 KYC field surface exists in this tool.
-//!
-//! # Hand-off only
-//!
-//! The tool returns the URL for the operator/host to open in a secure browser
-//! context.  The wallet NEVER opens/scrapes/follows the URL.
-//!
-//! This is a deliberate divergence from `sep-0024.md:824` ("wallet should open
-//! a popup browser window"): for an autonomous self-custodial wallet the
-//! operator/host owns the browser context (mirrors the `stellar_sep7_parse_uri`
-//! parse-only precedent).
-//!
-//! # SEP-24 reference
-//!
-//! `sep-0024.md:509-534` (request) + `sep-0024.md:839-853` (response).
+//! The wallet never opens or follows the URL. SEP-24 expects a wallet to open
+//! a browser window, but here the operator or host owns the browser. The tool
+//! sends no SEP-9 KYC field to the anchor.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -50,16 +25,10 @@ use crate::tools::sep6_deposit_info::{
     anchor_refusal, check_transfer_server, resolve_transfer_server,
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_sep24_interactive_url` MCP tool.
 ///
-/// # Privacy posture
-///
-/// This struct has NO SEP-9 KYC field.  Adding any field from `sep-0009.md`
-/// is FORBIDDEN without a dedicated security re-review.
+/// It has no SEP-9 KYC field. A new one needs a security review first, because
+/// the tool would then send personal data to an anchor.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub(super) struct Sep24InteractiveUrlArgs {
@@ -112,14 +81,7 @@ pub(super) struct Sep24InteractiveUrlArgs {
     jwt: String,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// SEP-24 interactive deposit/withdraw URL retrieval.
-///
-/// Implements `stellar_sep24_interactive_url`.  No KYC fields are transmitted.
-/// Returns the URL for browser hand-off; the wallet never opens/follows it.
+/// Router of the `stellar_sep24_interactive_url` tool.
 #[mcp_tool_router]
 #[tool_router(router = sep24_interactive_url_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -182,8 +144,6 @@ impl WalletServer {
             Err(e) => return e.into_result(),
         }
 
-        // Parse operation. A caller-supplied value outside the two accepted
-        // operations is a business refusal, not a JSON-RPC protocol fault.
         let operation = match args.operation.as_str() {
             "deposit" => Sep24Operation::Deposit,
             "withdraw" => Sep24Operation::Withdraw,
@@ -221,8 +181,6 @@ impl WalletServer {
             Err(refusal) => return Ok(refusal),
         };
 
-        // Build SEP-24 params: ONLY non-PII fields.
-        // deposit_hint (AnchorAmount) maps to the SEP-24 wire `amount` parameter.
         let params = Sep24Params {
             asset_code: args.asset_code.clone(),
             asset_issuer: args.asset_issuer.clone(),
@@ -259,12 +217,8 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Builds the JSON output of a started session. `warnings` is always an array,
-/// empty when the anchor declares the chain of the call.
+/// Builds the JSON output of a started session. `warnings` is empty when the
+/// anchor declares the chain of the call.
 fn build_sep24_output(
     result: &Sep24InteractiveResult,
     operation: &str,

@@ -2163,6 +2163,8 @@ async fn a_pending_row_append_failure_after_the_anchor_check_unwinds_the_receipt
 async fn shared_presend_persistence_failure_prevents_send() {
     use std::sync::atomic::Ordering;
     use stellar_agent_network::submission_record::FAIL_PENDING_ROW_APPEND;
+    /// The promise of a refusal before a signed object leaves the wallet. After one
+    /// left, another holder can still submit it, so the message must not hold this text.
     const NOTHING_SENT: &str = "nothing was sent";
     /// The start of the shared advice that follows a signed object.
     const SIGNED_OBJECT_OUT: &str = "A signed object left the wallet";

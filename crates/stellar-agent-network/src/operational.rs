@@ -1,24 +1,14 @@
-//! The operational check a value ceremony runs before it reads the account
-//! it signs against.
+//! The readiness check a value ceremony runs before it reads the account it signs
+//! against.
 //!
-//! [`operational_check`] asks the endpoint three things, in this order: its
-//! `getHealth` status, the close time of its latest ledger through
-//! `getLedgers`, and the lag of that close time against the host clock. An
-//! endpoint that reports a status other than healthy, that answers without a
-//! valid close time, or whose latest ledger closed further than 60 seconds
-//! from the host clock refuses with [`NetworkError::EndpointNotReady`].
-//!
-//! # Property the callers rely on
-//!
-//! A value ceremony reads the account state after this check, through the
-//! same client under the same deadline, so the sequence it signs against is
-//! at least as fresh as the ledger the [`OperationalReport`] names.
-//! [`read_within_readiness_deadline`] bounds that read by the deadline the
-//! check ran under, so a healthy check followed by a slow account answer
-//! refuses instead of preparing after that deadline.
-//! [`crate::sequence_floor::fetch_account_with_sequence_catchup_within`]
-//! bounds every read of its catch-up the same way and ends its wait at the
-//! deadline.
+//! The ceremony reads the account after [`operational_check`], through the same
+//! client under the same deadline. A stalled endpoint or a wrong host clock thus
+//! refuses first. The account answer can still come from an earlier ledger than the
+//! [`OperationalReport`] names: neither the check nor the read here compares them.
+//! [`read_within_readiness_deadline`] bounds that read, so a slow account answer
+//! refuses instead of preparing after the deadline.
+//! [`crate::sequence_floor::fetch_account_with_sequence_catchup_within`] bounds
+//! each read of its catch-up the same way.
 //!
 //! Under either test feature, and in this crate's own tests,
 //! `set_readiness_budget_for_test` replaces the budget of
@@ -33,33 +23,28 @@ use tokio::time::Instant;
 
 use crate::client::StellarRpcClient;
 
-/// The largest distance between the close time of the endpoint's latest
-/// ledger and the host clock that the check accepts.
+/// The largest distance between the close time of the endpoint's latest ledger and
+/// the host clock.
 ///
-/// Ledgers close about every five seconds. A close time older than this
-/// bound means a stalled endpoint, a stalled network, or a host clock the
-/// operator must fix. A close time further in the future than this bound
-/// means a skewed host clock.
+/// Ledgers close about every five seconds. An older close time means a stalled
+/// endpoint or network, or a wrong host clock. A close time further in the future
+/// means a wrong host clock.
 const MAX_LEDGER_CLOSE_LAG: Duration = Duration::from_secs(60);
 
-/// Bounds each `getLedgers` read attempt independently of the caller's deadline.
+/// Bounds each `getLedgers` attempt, so one slow answer leaves time for a retry
+/// before the caller's deadline.
 pub(crate) const LEDGER_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Pauses between retryable `getLedgers` attempts in [`operational_check`].
+/// The pauses between `getLedgers` attempts in [`operational_check`].
 const LEDGER_READ_RETRY_PAUSES: [Duration; 2] =
     [Duration::from_millis(250), Duration::from_millis(500)];
 
-/// Total `getLedgers` attempts in [`operational_check`] before refusing.
 const LEDGER_READ_MAX_ATTEMPTS: usize = LEDGER_READ_RETRY_PAUSES.len() + 1;
 
-/// The `getHealth` status of an endpoint that serves current ledgers.
 const HEALTHY_STATUS: &str = "healthy";
 
-/// The refusal reason of a `getLedgers` answer the check cannot use.
 const INVALID_CLOSE_TIME: &str = "getLedgers answered without a valid ledger close time";
 
-/// The refusal reason of an account read still running at the deadline the
-/// check ran under.
 const ACCOUNT_READ_PAST_DEADLINE: &str = "account read exceeded the readiness deadline";
 
 /// What the operational check observed on an endpoint that passed it.
@@ -69,17 +54,18 @@ pub struct OperationalReport {
     pub latest_ledger: u32,
     /// The close time of that ledger, in Unix seconds.
     pub close_time_unix: u64,
-    /// The host clock's Unix seconds minus [`Self::close_time_unix`],
-    /// saturating at zero.
+    /// How many seconds before the host clock that ledger closed; zero for one that
+    /// closed after it.
     pub close_lag_seconds: u64,
 }
 
 impl OperationalReport {
-    /// Validates shared health and ledger observations without sending requests.
+    /// Validates one health and one ledger observation of the same endpoint.
     ///
     /// # Errors
-    /// Returns `network.endpoint_not_ready` for unhealthy, inconsistent or stale observations.
-    /// A clock failure retains `wallet.clock_error`.
+    ///
+    /// Returns `network.endpoint_not_ready` for unhealthy, inconsistent or stale
+    /// observations, and `wallet.clock_error` for an unreadable clock.
     fn from_ledger_observation(
         health: &stellar_rpc_client::GetHealthResponse,
         ledger: &stellar_rpc_client::GetLedgersResponse,
@@ -138,17 +124,14 @@ impl OperationalReport {
     }
 }
 
-/// Checks that `client`'s endpoint is healthy and current before a value
-/// ceremony reads the account it signs against.
+/// Checks that `client`'s endpoint is healthy and current before a value ceremony
+/// reads the account it signs against.
 ///
-/// The check reads `getHealth` under `deadline`, then reads the endpoint's
-/// latest ledger through `getLedgers` with up to three attempts on timeout or
-/// transport error (250 ms and 500 ms pauses, never past `deadline`), each
-/// attempt bounded by the earlier of `deadline` and the 2-second per-attempt
-/// ledger read timeout, then reads the host clock. JSON-RPC error answers and
-/// close-time validation failures are answers and are not retried. HTTP 401
-/// and 403 also end the check immediately with `network.endpoint_not_ready`.
-/// The caller reads the account afterwards through the same client.
+/// It reads `getHealth`, then the latest ledger through `getLedgers`, then the host
+/// clock. [`StellarRpcClient::get_health_within`] retries the health read. A timeout
+/// or transport error of the ledger read is tried again, up to three attempts in
+/// all, never past `deadline`. On that read a JSON-RPC error, an invalid close time
+/// and a rejected credential (HTTP 401 or 403) are answers and end the check.
 ///
 /// # Errors
 ///
@@ -166,10 +149,12 @@ pub async fn operational_check(
     operational_check_at(client, deadline, host_clock_unix).await
 }
 
-/// Checks readiness with one health request and one ledger request.
+/// [`operational_check`] with a single ledger attempt, for a caller with a fixed
+/// request allowance.
 ///
 /// # Errors
-/// Returns the readiness and clock errors of [`operational_check`].
+///
+/// Returns the errors of [`operational_check`].
 pub(crate) async fn operational_check_single(
     client: &StellarRpcClient,
     deadline: Instant,
@@ -177,12 +162,11 @@ pub(crate) async fn operational_check_single(
     single_readiness(client, deadline, host_clock_unix).await
 }
 
-/// Runs `fut` strictly before `deadline`.
+/// The answer of `fut`, if it arrives before `deadline`.
 ///
-/// Refuses before polling when `Instant::now() >= deadline`, bounds the poll
-/// with [`tokio::time::timeout_at`], and refuses after the await when
-/// `Instant::now() >= deadline` even when `fut` returned an answer on the
-/// deadline tick.
+/// It returns `None` when the deadline has passed before the first poll, during the
+/// wait, or when the answer arrives. A poll that runs past the deadline is not
+/// interrupted; its late answer is discarded.
 pub async fn await_before_deadline<T>(
     deadline: Instant,
     fut: impl Future<Output = T>,
@@ -197,10 +181,7 @@ pub async fn await_before_deadline<T>(
     Some(answer)
 }
 
-/// Reads readiness with one health request and one ledger request.
-///
-/// # Errors
-/// Returns the readiness and clock errors of [`operational_check`].
+/// [`operational_check_single`] with the host clock supplied by `now_unix`.
 async fn single_readiness(
     client: &StellarRpcClient,
     deadline: Instant,
@@ -218,7 +199,6 @@ async fn single_readiness(
     readiness_after_health(client, deadline, health, now_unix, 1).await
 }
 
-/// The host clock in Unix seconds, mapped to the wallet's clock error.
 fn host_clock_unix() -> Result<u64, WalletError> {
     stellar_agent_core::timefmt::now_unix_ms()
         .map(|ms| ms / 1_000)
@@ -229,8 +209,8 @@ fn host_clock_unix() -> Result<u64, WalletError> {
         })
 }
 
-/// [`operational_check`] with the host clock supplied by `now_unix`, which
-/// the check reads once, after both endpoint reads.
+/// [`operational_check`] with the host clock supplied by `now_unix`. The clock is
+/// read once, after both endpoint reads, so their duration counts in the lag.
 async fn operational_check_at(
     client: &StellarRpcClient,
     deadline: Instant,
@@ -248,9 +228,8 @@ async fn operational_check_at(
     readiness_after_health(client, deadline, health, now_unix, LEDGER_READ_MAX_ATTEMPTS).await
 }
 
-/// Whether a `getLedgers` error is a transport error or request timeout that
-/// may be retried. JSON-RPC error answers and decode errors are not retried.
-/// Rejected authentication (HTTP 401 or 403) is not retried.
+/// Whether a `getLedgers` error may be retried: a transport error or a request
+/// timeout, but not a rejected credential (HTTP 401 or 403).
 fn is_retryable_ledger_read_error(error: &stellar_rpc_client::Error) -> bool {
     crate::retry::rejected_credential_status(error).is_none()
         && matches!(
@@ -262,7 +241,6 @@ fn is_retryable_ledger_read_error(error: &stellar_rpc_client::Error) -> bool {
         )
 }
 
-/// Formats an attempt count for readiness refusal messages.
 fn attempts_label(attempts: usize) -> String {
     if attempts == 1 {
         "1 attempt".to_owned()
@@ -271,8 +249,8 @@ fn attempts_label(attempts: usize) -> String {
     }
 }
 
-/// Checks `health`, then reads and validates the latest ledger up to
-/// `max_attempts` times on timeout or transport error, excluding HTTP 401/403.
+/// Checks `health`, then reads and validates the latest ledger in at most
+/// `max_attempts` attempts.
 async fn readiness_after_health(
     client: &StellarRpcClient,
     deadline: Instant,
@@ -349,7 +327,6 @@ pub fn readiness_deadline() -> Instant {
     Instant::now() + readiness_budget()
 }
 
-/// The budget of [`readiness_deadline`].
 fn readiness_budget() -> Duration {
     #[cfg(any(test, feature = "test-hooks", feature = "test-helpers"))]
     if let Some(budget) = *budget_override::lock() {
@@ -399,8 +376,8 @@ pub fn set_readiness_budget_for_test(budget: Duration) -> TestReadinessBudgetGua
     TestReadinessBudgetGuard(())
 }
 
-/// Runs `read`, the account read that follows [`operational_check`] on the
-/// same client, under the `deadline` the check ran under.
+/// Runs `read`, the account read that follows [`operational_check`] on the same
+/// client, under the `deadline` the check ran under.
 ///
 /// # Errors
 ///
@@ -424,9 +401,9 @@ pub(crate) fn not_ready(reason: String) -> WalletError {
     WalletError::Network(NetworkError::EndpointNotReady { reason })
 }
 
-/// The reason text of a failed read, without the endpoint's authority. The
-/// client's read already scrubs the reason and starts it with `failed_call`,
-/// which a refused credential takes from here.
+/// The reason text of a failed read, without the endpoint's `url`. The client has
+/// already scrubbed the credential from it. For a rejected credential the text is
+/// `failed_call` and the HTTP status.
 pub(crate) fn network_failure_reason(error: NetworkError, failed_call: &str) -> String {
     match error {
         NetworkError::RpcUnreachable { reason, .. } => reason,

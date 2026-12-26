@@ -1,22 +1,8 @@
-//! `stellar_x402_parse_receipt` MCP tool: x402 `PAYMENT-RESPONSE` receipt decode.
+//! `stellar_x402_parse_receipt` MCP tool: decodes an x402 `PAYMENT-RESPONSE`
+//! receipt.
 //!
-//! Decodes a base64-encoded `PAYMENT-RESPONSE` header (or raw JSON) into a
-//! `SettleResponse` and returns a structured receipt object.  This tool is
-//! **read-only**, and it does not interact with the keyring or the network.
-//!
-//! # Input
-//!
-//! `payment_response` may be supplied in two forms:
-//!
-//! 1. **Base64-encoded JSON**: standard-base64 (RFC 4648 §4) encoded
-//!    `SettleResponse` JSON, as it appears in the raw `PAYMENT-RESPONSE`
-//!    HTTP header value.
-//! 2. **Raw JSON string**: the `SettleResponse` JSON object directly.
-//!
-//! # Output
-//!
-//! Returns `{ success, transaction, payer, network, errorReason }` on success.
-//! `payer` and `errorReason` are `null` when absent.
+//! The receipt is the facilitator's claim. The tool does not check it against
+//! the ledger.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -30,16 +16,7 @@ use stellar_agent_network::escape_server_text;
 use crate::server::WalletServer;
 use crate::tools::common::x402_error_to_tool_result;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_x402_parse_receipt` MCP tool.
-///
-/// # Schema
-///
-/// - `payment_response` — base64-encoded `PAYMENT-RESPONSE` header value OR
-///   raw JSON `SettleResponse` object.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct X402ParseReceiptArgs {
@@ -48,22 +25,13 @@ pub struct X402ParseReceiptArgs {
     pub payment_response: String,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Input-decode helper
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Decodes the `payment_response` input to a `SettleResponse`.
-///
-/// Tries the crate's canonical base64 decode path first
-/// ([`stellar_agent_x402::wire::decode_payment_response`]; RFC 4648 §4 standard
-/// alphabet, `JSON.parse`); when the input is not valid base64, falls back to
-/// direct raw-JSON parse. Returns an x402 error if both paths fail.
+/// Decodes `payment_response` as a base64 header value, or else as raw JSON.
 ///
 /// # Errors
 ///
-/// - [`stellar_agent_x402::X402Error::ReceiptParseFailed`] when both paths
-///   fail. An input that decodes as base64 reports the JSON failure of its
-///   decoded payload; any other input reports the raw-JSON failure.
+/// [`stellar_agent_x402::X402Error::ReceiptParseFailed`] when both forms fail.
+/// An input that decodes as base64 reports the JSON failure of its payload, and
+/// any other input reports the raw-JSON failure.
 fn decode_payment_response_input(
     input: &str,
 ) -> Result<stellar_agent_x402::wire::SettleResponse, stellar_agent_x402::X402Error> {
@@ -75,37 +43,7 @@ fn decode_payment_response_input(
     )
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Decodes an x402 v2 `PAYMENT-RESPONSE` header value into a structured receipt.
-///
-/// Accepts a `SettleResponse` object (as the base64-encoded `PAYMENT-RESPONSE`
-/// header value OR raw JSON).  This tool is read-only; it only parses the
-/// response, it does not sign or submit anything.
-///
-/// Returns `{ success, transaction, payer, network, errorReason }` on success.
-/// Errors return the standard business-error envelope
-/// `{ ok: false, error: { code, message }, request_id }` with `isError = true`;
-/// `error.code` is the per-variant `x402.<reason>` wire code.
-///
-/// # Tool annotations
-///
-/// - `readOnlyHint = true`: pure decode; does not access keyring or network.
-/// - `destructiveHint = false`: safe to call without user confirmation.
-///
-/// # Errors
-///
-/// Returns `isError = true` with the business-error envelope (per-variant
-/// `x402.<reason>` `error.code`) when:
-/// - `payment_response` is not valid base64+JSON or raw JSON `SettleResponse`.
-///
-/// # Examples
-///
-/// ```json
-/// { "payment_response": "<base64-encoded SettleResponse>" }
-/// ```
+/// Router of the `stellar_x402_parse_receipt` tool.
 #[mcp_tool_router]
 #[tool_router(router = x402_parse_receipt_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -129,14 +67,13 @@ impl WalletServer {
         &self,
         Parameters(args): Parameters<X402ParseReceiptArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // No dispatch gate: this tool only deserializes caller input and reads no
-        // profile, keyring, or network.
+        // No dispatch gate: the tool only parses caller input and reads no
+        // profile, keyring or network.
         tracing::debug!(
             payment_response_len = args.payment_response.len(),
             "x402_parse_receipt: decode request",
         );
 
-        // ── Decode ────────────────────────────────────────────────────────────
         let receipt = match decode_payment_response_input(&args.payment_response) {
             Ok(r) => r,
             Err(ref err) => return Ok(x402_error_to_tool_result(err)),
@@ -148,10 +85,8 @@ impl WalletServer {
             "x402_parse_receipt: decoded",
         );
 
-        // ── Build response ────────────────────────────────────────────────────
-        // Every text field is the facilitator's text, so each is escaped and
-        // bounded before it reaches the agent. `payer` and `errorReason` may
-        // be null when absent.
+        // The facilitator wrote every text field, so each is escaped and bounded
+        // before it reaches the agent.
         let response = json!({
             "success": receipt.success,
             "transaction": escape_server_text(&receipt.transaction),
@@ -166,10 +101,6 @@ impl WalletServer {
         Ok(CallToolResult::success(vec![ContentBlock::text(json_str)]))
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Test helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(any(test, feature = "test-helpers"))]
 impl WalletServer {

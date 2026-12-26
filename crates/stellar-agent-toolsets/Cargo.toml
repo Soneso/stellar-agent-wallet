@@ -12,40 +12,26 @@ categories = ["cryptography::cryptocurrencies"]
 
 [dependencies]
 thiserror = { workspace = true }
-
-# The regular-file read of TOOLSET.md and the characters untrusted text must
-# never carry onto a terminal.
 stellar-agent-core = { workspace = true }
-
-# Serialisation for CapabilitySet persistence.
 serde = { workspace = true }
-
-# validate_toolset_tool_args accepts &serde_json::Value for the
-# pre-canonicalisation argument walk.
 serde_json = { workspace = true }
 
-# YAML frontmatter parser.
+# Parses untrusted toolset files. Its event-based API reports aliases, duplicate
+# keys and nesting depth before a tree is built. A serde parser expands aliases,
+# merges duplicate keys silently and gives no way to bound the depth first.
 #
-# yaml-rust2 is used because its event-based API surfaces alias / duplicate-key
-# / nesting-depth issues before any tree is materialised, which is required to
-# parse UNTRUSTED toolset files safely.  serde-derive paths expand aliases during
-# deserialisation, silently collapse duplicate keys, and give no hook to bound
-# nesting depth pre-materialisation.
-#
-# Exact-pinned `=0.11.0` because this is a supply-chain-sensitive parse path on
-# untrusted input; `default-features = false` drops the unused `encoding`
-# feature (UTF-8 is pre-validated before the YAML parser sees the bytes).
+# The exact version pin and the disabled `encoding` feature reduce the code that
+# sees untrusted input; the caller validates UTF-8 before the parser runs.
 yaml-rust2 = { workspace = true }
 
 [dev-dependencies]
-# Enables storage isolation in test builds.
 stellar-agent-core = { path = "../stellar-agent-core", features = ["test-helpers"] }
 stellar-agent-test-support = { path = "../stellar-agent-test-support", features = ["test-helpers"] }
 tempfile = { workspace = true }
 
 [features]
-# Exposes parse_capability_value_pub for use in sibling-crate tests.
-# Must NOT be enabled in production builds.
+# Exposes parse_capability_value_pub to cross-crate tests. Must not be enabled in
+# production builds.
 test-helpers = []
 
 [lints]

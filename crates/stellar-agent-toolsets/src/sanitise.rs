@@ -1,74 +1,24 @@
-//! Render-time sanitisation for attacker-controlled string fields.
-//!
-//! The `detail` field of [`crate::ToolsetFormatError`] variants can echo content
-//! authored by a third party (the toolset author).  When such a string is
-//! rendered in a terminal, log stream, or MCP JSON error response, it may contain:
-//!
-//! - ANSI escape sequences that can overwrite terminal state (terminal spoof).
-//! - Newlines that inject false log lines (log injection).
-//! - Excessively long content that floods log output (log amplification).
-//!
-//! This module provides [`sanitise_display`], which:
-//!
-//! 1. Strips ANSI CSI escape sequences of the form `ESC [ … m` (and other
-//!    common `ESC [` sequences used for cursor control / erase), OSC sequences
-//!    (`ESC ]` up to BEL, `ESC \` or the end of the text) and two-character
-//!    `ESC` sequences.
-//! 2. Truncates the result to `cap` Unicode scalar values (not bytes).
-//! 3. Replaces every control and format character, the C1 controls and the
-//!    bidirectional overrides among them, with `?`, and appends `…` (U+2026
-//!    HORIZONTAL ELLIPSIS) if truncated so the reader knows the output was cut.
-//!
-//! The function is public: it is called from the `Display` impls on
-//! `ToolsetFormatError` via the `#[error]` format strings, and is intended for
-//! reuse by the install layer for redacting I/O error paths in install errors.
+//! Sanitizing of untrusted text before it is printed.
 
 use stellar_agent_core::observability::redact::is_untrusted_format_character;
 
-/// Sanitise a string for safe inclusion in a rendered error message.
+/// Prepares untrusted text for a one-line error message.
 ///
-/// Truncates to `cap` Unicode scalar values, replacing control and format
-/// characters and stripping ANSI escape sequences.  Appends `…` (U+2026 HORIZONTAL ELLIPSIS)
-/// if the value was truncated.
+/// Toolset authors control parts of these texts. The function stops three
+/// misuses:
 ///
-/// ## Truncation contract
+/// - Terminal spoofing: no `ESC` character survives, and CSI, OSC and
+///   two-character escape sequences are removed.
+/// - Log injection: each remaining character of
+///   [`is_untrusted_format_character`] becomes `?`. These include line breaks,
+///   C1 controls and bidirectional overrides.
+/// - Log flooding: the result has at most `cap` characters, plus `…` when text
+///   was cut.
 ///
-/// The output contains at most `cap` Unicode scalar values from the input,
-/// PLUS the single `…` character when truncation occurs.  A 256-character `cap`
-/// therefore yields at most 257 scalar values in the truncated case.
-/// Every character of [`is_untrusted_format_character`] is replaced with `?`.
-/// ANSI CSI sequences (`ESC [` … final-byte) and OSC sequences are stripped
-/// entirely before the cap is applied.
-///
-/// ## Visibility
-///
-/// `sanitise_display` is `pub`.  Its behaviour is observable through the
-/// `Display` impl of [`crate::ToolsetFormatError`] variants that carry
-/// attacker-controlled strings (`detail`),
-/// and is intended for reuse by the install layer for redacting I/O error
-/// paths and other attacker-influenced strings.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_toolsets::ToolsetFormatError;
-///
-/// // A detail with ANSI escape codes and a newline: the rendered error must
-/// // not contain raw escape bytes or newlines.
-/// let err = ToolsetFormatError::MalformedFrontmatter {
-///     detail: "\x1b[31mbad\ndetail\x1b[0m".to_owned(),
-/// };
-/// let rendered = err.to_string();
-/// assert!(!rendered.contains('\x1b'), "ANSI escape must be stripped");
-/// assert_eq!(rendered.lines().count(), 1, "newline must be replaced");
-/// ```
+/// An unterminated `ESC [` or `ESC ]` sequence removes the rest of the text.
 pub fn sanitise_display(value: &str, cap: usize) -> String {
-    // Strip ANSI CSI escape sequences first: ESC (U+001B) followed by '[' and
-    // any sequence of bytes up to a byte in 0x40-0x7E (the final byte of a CSI).
     let stripped = strip_ansi_csi(value);
 
-    // Collect Unicode scalar values (chars) so that the cap is in code-points,
-    // not bytes (avoids splitting multi-byte sequences).
     let chars: Vec<char> = stripped.chars().collect();
     let (truncated, was_truncated) = if chars.len() > cap {
         (&chars[..cap], true)
@@ -88,18 +38,14 @@ pub fn sanitise_display(value: &str, cap: usize) -> String {
         .collect();
 
     if was_truncated {
-        out.push('\u{2026}'); // U+2026 HORIZONTAL ELLIPSIS
+        out.push('\u{2026}');
     }
 
     out
 }
 
-/// Strip ANSI CSI escape sequences from `s`.
-///
-/// An ANSI CSI sequence is: ESC (0x1B) + '[' (0x5B) + zero or more parameter /
-/// intermediate bytes (0x20–0x3F) + one final byte (0x40–0x7E).  We also strip
-/// the two-byte ESC+letter sequences (`ESC c`, `ESC =`, etc.) and OSC sequences
-/// (ESC + ']' + ... + BEL/ST) as a defence-in-depth measure.
+/// Removes CSI sequences (`ESC [`), OSC sequences (`ESC ]`) and two-character
+/// `ESC` sequences.
 fn strip_ansi_csi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -108,21 +54,19 @@ fn strip_ansi_csi(s: &str) -> String {
         if ch == '\x1B' {
             match chars.peek() {
                 Some(&'[') => {
-                    // CSI: ESC [ ... final_byte(0x40-0x7E)
-                    chars.next(); // consume '['
+                    // CSI: ends with a byte in 0x40-0x7E.
+                    chars.next();
                     for inner in chars.by_ref() {
                         let b = inner as u32;
                         if (0x40..=0x7E).contains(&b) {
-                            break; // consumed the final byte; done with this CSI
+                            break;
                         }
-                        // parameter/intermediate bytes: 0x20-0x3F, consume and discard
                     }
                 }
                 Some(&']') => {
-                    // OSC: ESC ] ... BEL or ESC \. An ESC before any other
-                    // character belongs to the sequence: ending there would
-                    // let the rest of its text through.
-                    chars.next(); // consume ']'
+                    // OSC: ends with BEL or `ESC \`. Ending at any other ESC would
+                    // let the rest of the sequence through as text.
+                    chars.next();
                     while let Some(inner) = chars.next() {
                         if inner == '\x07' || (inner == '\x1B' && chars.next_if_eq(&'\\').is_some())
                         {
@@ -131,12 +75,9 @@ fn strip_ansi_csi(s: &str) -> String {
                     }
                 }
                 Some(_) => {
-                    // Two-byte ESC+char (Fe sequence): discard both.
                     chars.next();
                 }
-                None => {
-                    // Trailing ESC with no following char: discard.
-                }
+                None => {}
             }
         } else {
             out.push(ch);

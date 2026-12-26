@@ -1,4 +1,5 @@
-//! Staged preparation of lasting classic intent.
+//! Prepares the durable record of a classic operation and binds what a run
+//! signs.
 
 use super::*;
 use crate::{
@@ -19,28 +20,31 @@ use stellar_agent_core::{
 };
 use stellar_xdr::Preconditions;
 
-/// Serializes inbox orphan cleanup and durable record opening across producers.
-/// The guard precedes the inbox, audit writer and window locks. Consent paths
-/// never acquire it. `path` is the inbox path; the shared guard derives its lock identity.
+/// Locks approval preparation for the inbox at `path`, without waiting. See
+/// [`ApprovalProducer`] for the lock order.
 ///
 /// # Errors
-/// Returns `approval.writer_locked` for contention and typed inbox I/O errors.
+///
+/// `approval.writer_locked` when another producer holds the lock, and inbox I/O
+/// errors.
 pub fn approval_producer_lock(path: &std::path::Path) -> Result<ApprovalProducer, WalletError> {
     ApprovalProducer::acquire(path, ProducerWait::Once)
 }
 
-/// The binding selected by a classic producer before opening its record.
+/// What a new operation record binds.
 #[derive(Debug, Clone)]
 pub enum Preparation {
-    /// The reduced legacy request identity; the record binds one envelope.
+    /// One exact envelope, with the identity digest of its request. It is never
+    /// rebuilt.
     Envelope([u8; 32]),
-    /// Full lasting facts and the decision recorded at preparation.
+    /// The lasting facts of the request. Each attempt builds a new envelope
+    /// from them.
     Canonical {
-        /// The validated full intent, including a claim's asset and amount.
+        /// The complete intent, including the asset and amount of a claim.
         intent: Box<ClassicIntent>,
-        /// The prepare decision, retained for audit and status.
+        /// The policy decision at preparation, kept for audit and status.
         decision: PolicyDecision,
-        /// The governing rule's waiting lifetime, when approval is required.
+        /// How long an approval may wait, when the policy requires one.
         rule_ttl_ms: Option<u64>,
     },
 }
@@ -57,10 +61,15 @@ fn admitted(intent: &ClassicIntent) -> CanonicalUse<'_> {
     }
 }
 
-/// Validates a preparation's intent under the current policy and its retained source.
+/// Returns the stored intent of `handle` after a check against the current
+/// policy and the source of its envelope. `None` for a record that binds one
+/// envelope.
 ///
 /// # Errors
-/// Refuses malformed envelopes, invalid canonical facts and inconsistent policy scope.
+///
+/// `operation.business_id_conflict` when the record has no usable envelope, or
+/// its intent is invalid or names another chain, source or policy.
+/// `internal.unexpected_state` for an envelope that does not decode.
 pub fn preparation_intent(
     handle: &OperationHandle,
     profile: &Profile,
@@ -86,17 +95,17 @@ pub fn preparation_intent(
     .map_err(|_| conflict())
 }
 
-/// Checks that any canonical claim intent retained on `handle` agrees with the
-/// record owned by `witness`.
+/// Checks a stored claim intent against the ledger entry that `witness`
+/// confirms.
 ///
-/// Envelope records carry no canonical intent and pass without reading `witness`.
+/// Without this check a claim could be signed for facts that the oracle did not
+/// confirm. A record that binds one envelope passes, because it stores no
+/// intent.
 ///
 /// # Errors
 ///
-/// Returns the validation errors of [`preparation_intent`],
-/// `network.witness_unavailable` when bound claim evidence is absent, and
-/// `simulation.divergence` when the retained claim facts differ from the
-/// witnessed record.
+/// The errors of [`preparation_intent`], `network.witness_unavailable` without
+/// claim evidence, and `simulation.divergence` when the facts differ.
 pub fn require_retained_witnessed_claim(
     handle: &OperationHandle,
     profile: &Profile,
@@ -109,11 +118,15 @@ pub fn require_retained_witnessed_claim(
     crate::checked::canonical::require_witnessed_claim(&intent, witness)
 }
 
-/// Tags a newly constructed pending entry before insertion and checks its clock arithmetic.
-/// Explicit deadline clipping may shorten the signed interval, but overflow refuses.
+/// Marks a new inbox entry as an approval of `intent` rather than of one
+/// envelope. Without an intent it changes nothing.
+///
+/// Call it before the entry is inserted.
 ///
 /// # Errors
-/// Returns `approval.clock_error` if creation plus the requested TTL overflows.
+///
+/// `approval.clock_error` when the creation time plus `requested_ttl_ms`
+/// overflows.
 pub fn stage_pending(
     entry: &mut PendingApproval,
     intent: Option<&ClassicIntent>,
@@ -164,10 +177,19 @@ impl Preparation {
         }
     }
 
-    /// Opens the selected binding, preserving a concurrent winner's envelope and intent.
+    /// Opens the record of this preparation, or returns the one another caller
+    /// opened first.
+    ///
+    /// The returned record can hold another caller's envelope for the same
+    /// request. That envelope can have another sequence, another deadline and
+    /// another fee within the same bound. The stored contract payment of a
+    /// resumed canonical record can differ only in its sequence and deadline.
     ///
     /// # Errors
-    /// Refuses conflicting identities, malformed retained intent, capacity and store errors.
+    ///
+    /// `operation.business_id_conflict` for a record of another request,
+    /// `simulation.divergence` when a stored contract payment differs in more
+    /// than its schedule, `operation.capacity`, and the refusals of the store.
     pub fn open(
         &self,
         recorder: &mut OperationRecorder<'_>,
@@ -215,8 +237,8 @@ impl Preparation {
             if let Some(slot) = slot {
                 canonical_slot_intent(&slot, &admitted(intent)).map_err(|_| conflict())?;
             }
-            // The bid and the total do not show another opener's footprint,
-            // allocation or restoration.
+            // The user confirmed this footprint and these fees, and the check
+            // of the intent does not cover them.
             if let OpenedEntry::Resume(handle) = &opened
                 && matches!(intent.payload(), IntentPayload::ContractPay { .. })
                 && !handle
@@ -230,16 +252,22 @@ impl Preparation {
     }
 }
 
-/// Looks up canonical lasting facts, filling a partial claim only from a retained slot.
-/// A compacted partial claim refuses because its asset and amount are no longer stored.
-/// No ledger client is needed, including after the balance or its predicate expires.
-/// An envelope record of the same identity answers `Resume` or `Replay`. The caller
-/// signs its stored envelope or replays it. The record stays an envelope record, so
-/// a rebuilt envelope with a fresh sequence refuses at its attempt.
+/// Looks up the record of `business_id` for this request, without any network
+/// read.
+///
+/// A claim is found by its balance and claimant alone. Its asset and amount
+/// come from the record, so a retry works even after the balance left the
+/// ledger.
+///
+/// A record that binds one envelope resumes with that envelope. It is never
+/// rebuilt.
 ///
 /// # Errors
-/// Returns `operation.business_id_conflict` for another binding or invalid intent,
-/// the intent constructor's refusals, and store errors.
+///
+/// `operation.business_id_conflict` when the id belongs to another request or
+/// the stored intent is invalid. A compacted claim refuses with it too, because
+/// its asset and amount are gone. Also the refusals of the intent and of the
+/// store.
 pub fn lookup_canonical(
     recorder: &mut OperationRecorder<'_>,
     business_id: &BusinessId,
@@ -256,8 +284,6 @@ pub fn lookup_canonical(
             conflict()
         }
     };
-    // A record prepared with its exact envelope keeps it: the request signs
-    // that stored envelope or replays it, and the record is never rebuilt.
     if found.binding().0 == SlotKind::Envelope {
         if found.binding().1 != operation_identity(base.clone(), facts.clone())? {
             return Err(mismatch());
@@ -318,14 +344,17 @@ pub fn lookup_canonical(
     })
 }
 
-/// Resolves an inbox entry through its authenticated approval and operation links.
-/// The caller supplies the currently admitted chain, source and policy. The returned
-/// intent is display and ceremony input; it grants no execution authority.
-/// Legacy entries without canonical records return `None`.
+/// Resolves the canonical intent behind an inbox entry through its
+/// authenticated approval and operation records. `None` for an entry that
+/// approves one envelope.
+///
+/// `scope` is the chain, source and policy in force. The result is for display
+/// and for the ceremony. It grants no authority to sign.
 ///
 /// # Errors
-/// Returns `approval.wrong_kind` for inconsistent bindings or malformed intent,
-/// `approval.revoked` for revocation, and the store's typed refusals.
+///
+/// `approval.wrong_kind` when the entry, the records and the intent disagree,
+/// `approval.revoked`, and the refusals of the store.
 pub(crate) fn intent_for_consent(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -382,33 +411,33 @@ pub(crate) fn intent_for_consent(
     Ok(Some(intent))
 }
 
-/// The verb's inputs to [`super::rebuild_canonical`] besides the stored intent.
+/// What a verb supplies to [`super::rebuild_canonical`] besides the stored
+/// intent.
 pub struct RebuildInputs<'a> {
     /// The caller's fee choice.
     pub fee_choice: ClassicFeeChoice,
-    /// The fee per operation a profile-default choice gives.
+    /// The fee per operation in stroops when the caller made no choice.
     pub default_fee_per_op_stroops: u32,
-    /// Where `default_fee_per_op_stroops` comes from, which the rebuild's
-    /// fee-cap refusal names.
+    /// Where that fee comes from. A fee-cap refusal names it.
     pub default_fee_source: FeeSource,
-    /// The oracle observations of the operation; the rebuild's fresh source
-    /// read replaces their source observation.
+    /// The oracle observations. The rebuild replaces the source account with a
+    /// fresh read.
     pub witness_inputs: ClassicInputs,
     /// The cross-check thresholds.
     pub thresholds: &'a ThresholdSet<'a>,
 }
 
-/// The business id a protected value run enters with, which it requires.
+/// Parses the business id that a protected run requires.
 ///
 /// # Errors
 ///
-/// `validation.business_id_required` without an id and
+/// `validation.business_id_required` without an id, and
 /// `validation.business_id_invalid` for a malformed one.
 pub fn protected_business_id(raw: Option<&str>) -> Result<BusinessId, WalletError> {
     BusinessId::parse(raw.unwrap_or_default())
 }
 
-/// A classic protected run under its business id.
+/// A protected classic run after its business id was looked up.
 #[derive(Debug)]
 pub struct ClassicOperation {
     business_id: BusinessId,
@@ -417,8 +446,9 @@ pub struct ClassicOperation {
 }
 
 impl ClassicOperation {
-    /// The envelope this run continues with. An envelope record keeps its whole
-    /// transaction, and a contract payment all but the sequence and deadline.
+    /// The envelope whose content this run must keep. A record that binds one
+    /// envelope keeps all of it, and a contract payment all but its sequence
+    /// and deadline. `None` when the run builds a new envelope.
     pub fn stored_envelope(&self) -> Option<&str> {
         self.resume
             .as_ref()
@@ -429,13 +459,17 @@ impl ClassicOperation {
             .and_then(OperationHandle::envelope_xdr)
     }
 
-    /// The fee and its source for policy and the cap before confirmation.
-    /// Each classic verb builds one operation, so the total is also the per-op fee.
-    /// A contract payment takes its fee from [`PreparedSacPayment`] instead.
+    /// The fee in stroops that policy and the fee cap check before the
+    /// confirmation, with its source.
+    ///
+    /// Each classic verb builds one operation, so its total fee is also its fee
+    /// per operation. A contract payment is refused here; its fee comes from
+    /// [`PreparedSacPayment`].
     ///
     /// # Errors
-    /// Returns a decode error if the selected envelope has no usable fee, and
-    /// refuses a contract call.
+    ///
+    /// `internal.unexpected_state` for an envelope that does not decode, and
+    /// the refusal of a contract call.
     pub fn selected_fee(
         &self,
         built: &str,
@@ -452,23 +486,23 @@ impl ClassicOperation {
     }
 }
 
-/// What a classic protected run binds under its record.
+/// What a protected classic run stores in its record.
 pub struct Staging<'a> {
-    /// The verified policy the intent names.
+    /// The verified policy that the intent names.
     pub policy: &'a VerifiedPolicy,
-    /// The operation's tool.
+    /// The tool of the operation.
     pub tool: OperationTool,
-    /// The operation's kind.
+    /// The kind of the operation.
     pub kind: OperationKind,
-    /// The envelope the run just built from its fresh reads.
+    /// The envelope the run built from its fresh reads.
     pub built: &'a str,
     /// The intent payload of the request.
     pub payload: IntentPayload,
-    /// The policy's verdict on the candidate envelope.
+    /// The policy's verdict on the built envelope.
     pub verdict: ProtectedVerdict,
 }
 
-/// The envelopes a classic protected run continues with under its record.
+/// What a protected classic run confirms and signs.
 #[derive(Debug)]
 pub struct Signing {
     handle: OperationHandle,
@@ -478,33 +512,32 @@ pub struct Signing {
 }
 
 impl Signing {
-    /// The operation record the run signs under.
+    /// The operation record that the run signs under.
     pub fn handle(&self) -> &OperationHandle {
         &self.handle
     }
 
-    /// The record's stored envelope: the confirmation's challenge, and the
-    /// envelope an envelope record signs.
+    /// The envelope in the record. The confirmation is bound to it.
     pub fn stored(&self) -> &str {
         self.handle.envelope_xdr().unwrap_or_default()
     }
 
-    /// The contract payment of [`Self::checked`]: the record's stored
-    /// transaction at the sequence and deadline of the envelope the run built.
+    /// The contract payment that [`Self::checked`] carries: the stored
+    /// transaction with the sequence and deadline of the built envelope.
     pub fn sac_payment(&self) -> Option<&PreparedSacPayment> {
         self.sac_payment.as_deref()
     }
 
-    /// The fee per operation of the stored envelope.
+    /// The fee per operation of the stored envelope, in stroops.
     pub fn fee_per_op_stroops(&self) -> u32 {
         self.fee_per_op_stroops
     }
 
-    /// The envelope the verb's oracle check before the confirmation binds.
-    /// A canonical record binds the envelope the run just built, whose
-    /// sequence is that of the account read it was built from; a resumed
-    /// record's stored envelope may name a sequence the account has passed.
-    /// An envelope record binds its stored envelope, the one it signs.
+    /// The envelope that the oracle check before the confirmation reads.
+    ///
+    /// For a canonical record it is the built one, because the account can have
+    /// passed the sequence of the stored one. A record that binds one envelope
+    /// checks that envelope, which it also signs.
     pub fn checked(&self) -> &str {
         if self.is_canonical() {
             &self.built
@@ -517,10 +550,10 @@ impl Signing {
         self.handle.intent().kind() == SlotKind::Canonical
     }
 
-    /// The inputs that rebuild a canonical record's envelope after the
-    /// confirmation; `None` for an envelope record, which signs its stored
-    /// envelope. `default_fee_source` names where
-    /// `default_fee_per_op_stroops` comes from.
+    /// The inputs to rebuild the envelope after the confirmation. `None` for a
+    /// record that signs its stored envelope.
+    ///
+    /// The pair is the default fee per operation and its source.
     pub fn rebuild<'a>(
         &self,
         fee_choice: ClassicFeeChoice,
@@ -538,23 +571,21 @@ impl Signing {
     }
 }
 
-/// How a bound classic protected run proceeds.
+/// How a run continues after its record is bound.
 #[derive(Debug)]
 pub enum Bound {
     /// Sign under the record.
     Sign(Signing),
-    /// The operation needs no further work; the run prints its stored state.
+    /// The operation needs no further work. Report its stored state.
     Replay(OperationView),
 }
 
-/// Binds `operation` with [`bind_envelope`] and reads the envelope the
-/// record holds. The stored transaction of a contract payment takes the
-/// sequence and deadline of the envelope the run built.
+/// Binds the record with [`bind_envelope`] and prepares what the run confirms.
 ///
 /// # Errors
 ///
-/// The refusals of [`bind_envelope`], and `internal.unexpected_state` for a
-/// record without an envelope or with a malformed one.
+/// The refusals of [`bind_envelope`], `internal.unexpected_state` for a record
+/// without a usable envelope, and the refusals of a stored contract payment.
 pub fn bind_signing(
     context: &CheckedWriteContext<impl CheckedChain>,
     operation: ClassicOperation,
@@ -611,7 +642,6 @@ thread_local! {
         std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 }
 
-/// The request facts of a classic run's intent besides its payload.
 #[derive(Debug, Clone)]
 struct StagedBase {
     source: String,
@@ -631,31 +661,24 @@ impl StagedBase {
     }
 }
 
-/// How a classic protected run proceeds under its business id.
+/// How a run continues after its business id was looked up.
 #[derive(Debug)]
 pub enum ClassicStart {
     /// Build or resume the operation.
     Proceed(ClassicOperation),
-    /// The operation needs no further work; the run prints its stored state.
+    /// The operation needs no further work. Report its stored state.
     Replay(OperationView),
 }
 
-/// The record a classic protected run signs under.
+/// The record that a run signs under.
 #[derive(Debug)]
 pub enum BoundEnvelope {
-    /// Sign the record's envelope; its next attempt follows.
+    /// Sign under this record.
     Sign(OperationHandle),
-    /// The operation needs no further work; the run prints its stored state.
+    /// The operation needs no further work. Report its stored state.
     Replay(OperationView),
 }
 
-/// The unsigned envelope `handle`'s record binds, which the run signs, and
-/// its fee per operation.
-///
-/// # Errors
-///
-/// `internal.unexpected_state` for a record without an envelope or with a
-/// malformed one.
 fn signing_envelope(handle: &OperationHandle) -> Result<(&str, u32), WalletError> {
     let xdr = handle.envelope_xdr().ok_or_else(|| {
         WalletError::Internal(InternalError::UnexpectedState {
@@ -666,11 +689,14 @@ fn signing_envelope(handle: &OperationHandle) -> Result<(&str, u32), WalletError
     Ok((xdr, facts.fee_per_op_stroops))
 }
 
-/// Runs `step` with an operation recorder over the profile's window store
-/// and its accounting audit writer, the writer lock taken first.
+/// Runs `step` with an operation recorder for the profile.
+///
+/// The audit writer lock is held for the whole step and is taken before the
+/// window lock.
 ///
 /// # Errors
-/// Returns audit writer acquisition and locking failures or the error from `step`.
+///
+/// The refusal of the audit writer, or the error of `step`.
 pub fn operation_step<T>(
     context: &CheckedWriteContext<impl CheckedChain>,
     step: impl FnOnce(&mut OperationRecorder<'_>) -> Result<T, WalletError>,
@@ -685,14 +711,15 @@ pub fn operation_step<T>(
     })
 }
 
-/// Runs `step` with an approval recorder over the profile's window store
-/// and its accounting audit writer, the writer lock taken first.
+/// Runs `step` with an approval recorder for the profile.
 ///
-/// The caller holds no inbox store across the step, so the window commit
-/// never waits on the inbox while it holds the window lock.
+/// The audit writer lock is held for the whole step and is taken before the
+/// window lock. The caller must hold no inbox store: otherwise a window commit
+/// could wait for the inbox while it keeps the window locked.
 ///
 /// # Errors
-/// Returns audit writer acquisition and locking failures or the error from `step`.
+///
+/// The refusal of the audit writer, or the error of `step`.
 pub fn approval_step<T>(
     context: &CheckedWriteContext<impl CheckedChain>,
     step: impl FnOnce(&mut ApprovalRecorder<'_>) -> Result<T, WalletError>,
@@ -726,19 +753,16 @@ fn with_accounting_audit<T>(
     step(&store, &mut *guard, uuid::Uuid::new_v4().to_string())
 }
 
-/// Looks `business_id` up before a classic protected run does any network
-/// work.
+/// Looks `business_id` up before a protected classic run sends any request.
 ///
-/// The lookup is [`lookup_canonical`] of `facts` under the
-/// verified `policy`, so a claim answers from its balance and
-/// claimant alone. A record prepared with its exact envelope continues with
-/// that envelope and is never rebuilt.
+/// So a retry of a finished operation answers without network work. The rules
+/// are those of [`lookup_canonical`].
 ///
 /// # Errors
 ///
-/// `operation.business_id_conflict` for an id bound to another intent,
+/// `operation.business_id_conflict` for an id of another request,
 /// `validation.classic_fee_cap_required` when no fee bound exists, and the
-/// store's refusals.
+/// refusals of the store.
 pub fn classic_start(
     context: &CheckedWriteContext<impl CheckedChain>,
     policy: &VerifiedPolicy,
@@ -773,19 +797,17 @@ pub fn classic_start(
     }))
 }
 
-/// Binds the envelope a classic protected run signs under `operation`.
+/// Binds the record that a protected classic run signs under.
 ///
-/// A waiting record continues with its stored envelope. Otherwise
-/// `candidate`, the envelope the run just built, opens a canonical record for
-/// the intent of `payload` and the request facts under `policy`, with the
-/// decision and the rule lifetime of `verdict`. A record another run opened
-/// between the lookup and this open answers as the lookup would have.
+/// A resumed operation keeps its record. Otherwise `candidate` opens a new one
+/// for the intent of `payload`, with the decision and the approval time of
+/// `verdict`. When another run opened the record first, that record is
+/// returned.
 ///
 /// # Errors
 ///
-/// `operation.business_id_conflict`, `operation.capacity`, the decode
-/// refusal of a malformed envelope, the intent's refusals, and the store's
-/// refusals.
+/// `operation.business_id_conflict`, `operation.capacity`, and the refusals of
+/// the envelope, of the intent and of the store.
 #[allow(
     clippy::too_many_arguments,
     reason = "the record binds the intent, the decision and the envelope together"

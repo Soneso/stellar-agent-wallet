@@ -1,109 +1,31 @@
-//! Durable record of a submission, written before the transaction is sent.
+//! The durable record of a submission, written before the transaction is sent.
 //!
-//! See [submission recording](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/maintainers/architecture.md#submission-recording)
-//! for the shared coordinator, independent commits, best-effort cleanup and lock order.
+//! See [submission
+//! recording](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/maintainers/architecture.md#submission-recording)
+//! for the coordinator, its separate commits and the lock order.
 //!
 //! # Why the record comes first
 //!
-//! `sendTransaction` returning an error, or the confirmation poll running out
-//! of time, says nothing about whether the signed bytes reached the network.
-//! The submit layer cannot tell a refused connection from a lost response, and
-//! a transaction that landed after the poll gave up still moved value. A
-//! record written only on the confirmed path therefore leaves the wallet with
-//! no memory of a submission that may have applied: the spend is uncounted,
-//! the audit log is silent, and the next attempt at the same intent has
-//! nothing to refuse against.
+//! A failed send or a poll that runs out of time does not show whether the
+//! network got the transaction. The wallet cannot tell a refused connection
+//! from a lost answer. If only confirmed submissions were recorded, a
+//! transaction that lands later would be missing from the spending window and
+//! the audit log, and nothing would stop a second payment. A submission that
+//! cannot be recorded is therefore not sent.
 //!
-//! So the record is written first. [`SubmissionRecorder::pre_send`] runs after
-//! the endpoint identity probe and the signature-binding check, immediately
-//! before the send, and refuses the send when it cannot write.
-//! [`SubmissionRecorder::outcome`] runs at every exit after the send. On
-//! standard testnet, a reported success is recorded on the receipt and in the
-//! reservation, which keeps counting through its accounting horizon. On
-//! mainnet and protected testnet, a reported primary success updates the local
-//! accounting observation only: the receipt stays `Pending` without a final
-//! ledger and the operation stays `SentOutcomeUnknown` until checked paired
-//! recovery establishes the outcome. A reported failure, a refused send, a transport
-//! failure and a poll timeout leave the receipt, the pending row and the
-//! reservation standing. Every sent outcome consumes the
-//! approval nonce, with canonical-operation consumption deferred for a live retry.
-//! Unlinked window entries end through checked recovery, their accounting horizon,
-//! or an acknowledged untimed clear. Classified bound signed-intent window legs keep
-//! their ledger-witness horizon after clear; intents without an authenticated
-//! purpose or execution bound count indefinitely. Total-budget debits need their
-//! own release proof.
+//! # What a record consists of
 //!
-//! # The audit tip anchor
+//! - A receipt, keyed by the envelope hash. It also holds the source and
+//!   sequence, which the network lets only one transaction use. A rebuilt
+//!   envelope for the same payment has another hash but can have the same pair.
+//! - A pending audit row, which the audit log's tip anchor must cover before
+//!   the send. Otherwise a cut-off log could hide the submission.
+//! - The spending-window records, either a reservation or the holds of a
+//!   consumed authorization. [`crate::policy_state`] defines when they stop
+//!   counting.
 //!
-//! Where the wallet's recorder writes through a keyed audit writer, a
-//! submission is sent only while the audit log's tip anchor covers its pending
-//! row. The recorder checks the anchor before and after appending the row.
-//! For an unexposed submission, the first check precedes the receipt and
-//! reservation. A later refusal attempts reservation release, a
-//! `value_action_failed` row and receipt removal, each best-effort and logged.
-//! For an exposed intent, receipt claiming precedes the first anchor check.
-//! A refusal retains recorded state and attempts approval consumption.
-//! The second check holds the writer guard that appends the pending row,
-//! covering that row and any outbox rows drained ahead of it.
-//!
-//! A failed row settles every pending row that carries the same envelope hash.
-//! After an unexposed anchor refusal, the recorder attempts to close the row once its
-//! checks pass. With window entries, the reservation's duplicate check under
-//! the window lock must find no pending or confirmed record for the hash.
-//! Without window entries, the receipt gate must record a new receipt, so no
-//! other receipt carries the hash. A resend that the duplicate check refuses
-//! keeps its row open, and the original submission's settlement closes both.
-//! For an unexposed reservation error other than a duplicate refusal, the
-//! recorder also attempts to close the row. The duplicate check may not run before that
-//! error, so ownership can remain unproven.
-//!
-//! On the unauthorized path, after receipt loss a closing row can also settle
-//! the original submission.
-//! Without current window entries, a reservation from an earlier stateful
-//! policy can remain and let reconciliation recover its identity. Without
-//! that reservation, reconciliation has no record left to reconcile it by.
-//! An outcome row the original process writes later wins the lookup.
-//!
-//! # A checked-chain grant
-//!
-//! [`SubmissionRecorder::pre_send_authorized`] is the branch a submission
-//! under a checked-chain grant takes in place of `pre_send`. The wallet's recorder
-//! first refuses, without any effect, a grant that does not belong to it: the
-//! recorder names another authorization, operation attempt, window store,
-//! profile or protections than the grant. A recorder built without an
-//! authorization id passes when the other facts fit. It then
-//! claims a receipt and checks window reservations. Under one writer guard it
-//! checks retained audit ownership, appends a pending row, and reads fresh audit
-//! facts. An owed settlement refuses before the row even
-//! when the original policy had no holds. It then consumes the grant's
-//! authorization in the ledger instead of recording a
-//! reservation: the authorization's holds become this submission's pending
-//! window records and the authorization is used. The audit facts the
-//! consumption compares are read under the guard that appended the pending
-//! row, and a tip the anchor does not cover refuses before the consumption. A
-//! refusal of the consumption unwinds as a reservation refusal does, and a
-//! submission-mark failure after it attempts release of the converted records.
-//! Its local unsent proof also releases total-budget debits when present.
-//! That proof releases grant-derived rows even when the recorder has no entries.
-//! The authorization stays used.
-//! The proof it returns is what the send depends on.
-//!
-//! # Identity
-//!
-//! Two identities address a submission:
-//!
-//! - The envelope hash, `SHA-256` over the bytes of the submitted base64
-//!   envelope string ([`crate::submit::envelope_hash_hex`]), keys the receipt
-//!   and the window reservation. It is the identity of that exact string.
-//! - `(source account, sequence)` is the identity the network enforces: at
-//!   most one transaction per pair can ever apply. A rebuilt envelope for the
-//!   same intent picks a fresh fee from live fee stats and hashes differently,
-//!   so the pair, not the hash, is what makes a duplicate submission
-//!   recognizable.
-//!
-//! The transaction hash, `SHA-256(network_id ‖ tagged transaction)`, is
-//! computed locally from the decoded envelope before the send and is what the
-//! agent reconciles with afterwards.
+//! The recorder removes these records again only for a submission that was
+//! neither sent nor exposed.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -161,70 +83,57 @@ pub fn observe_pending_writer_for_test(hook: PendingWriterHook) -> PendingWriter
     )
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SubmissionIntent
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// What the submit layer knows about a transaction it is about to send.
 ///
-/// Every field is derived from the decoded envelope and the reads that precede
-/// the send, so the submit layer can build it without knowing anything about
-/// the verb that produced the envelope. What the verb knows, which tool, which
-/// chain, which value legs, belongs to the recorder implementation the verb
-/// constructs.
+/// The facts of the calling verb, such as the tool and the value legs, belong
+/// to the recorder.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmissionIntent {
-    /// The network for envelope hashing and validation.
+    /// The network the transaction is signed for.
     pub chain_scope: crate::policy_state::ChainScope,
-    /// `SHA-256` over the bytes of the submitted base64 envelope string, 64
-    /// lowercase hex characters. Keys the receipt and the window reservation.
+    /// SHA-256 of the base64 envelope text, 64 lowercase hex characters. It
+    /// keys the receipt and the window reservation.
     pub envelope_hash: String,
 
-    /// `SHA-256(network_id ‖ tagged transaction)`, 64 lowercase hex
-    /// characters, computed locally before the send.
+    /// The transaction hash, computed locally before the send, 64 lowercase hex
+    /// characters. The caller reconciles with it.
     pub tx_hash: String,
 
-    /// The account whose sequence the transaction consumes, a `G...` strkey.
-    /// For a fee-bump this is the INNER transaction's source.
+    /// The G account whose sequence the transaction consumes; for a fee bump,
+    /// that of the inner transaction.
     pub source: String,
 
-    /// The sequence number the transaction consumes. For a fee-bump this is
-    /// the INNER transaction's sequence.
+    /// The sequence the transaction consumes; for a fee bump, that of the inner
+    /// transaction.
     pub sequence: i64,
 
-    /// `TimeBounds.maxTime` in absolute unix seconds; `0` means no time bound,
-    /// matching the XDR.
+    /// `TimeBounds.maxTime` in Unix seconds; zero for no bound.
     pub max_time: u64,
 
-    /// The endpoint's latest ledger immediately before the send, read from the
-    /// `getLedgerEntries` response the signature-binding check already makes.
+    /// The endpoint's latest ledger just before the send. Reconciliation
+    /// compares it with the endpoint's retention.
+    ///
+    /// For an exposed intent whose reads before the send were refused, it is the
+    /// lower bound of its ledger witness, or zero without a witness.
     pub submission_ledger: u32,
-    /// Independent provenance bound to this submission.
+    /// The ledger evidence of the authorization's witness, when it has one.
     pub submission_anchor: Option<crate::policy_state::SubmissionAnchor>,
 
-    /// The instant after which no `sendTransaction` attempt of this
-    /// submission starts, in Unix milliseconds on the clock of
-    /// [`crate::clock::now_ms`]; `None` when the attempt has no
-    /// send-by instant.
-    ///
-    /// A mainnet submission derives it from the envelope's `maxTime` less the
-    /// send margin. Another submission carries the send-by instant its caller
-    /// passed, converted at the moment the intent is built.
+    /// The last moment for a send attempt, in Unix milliseconds on the clock of
+    /// [`crate::clock::now_ms`]; `None` for no such bound.
     pub send_by_ms: Option<u64>,
 
-    /// Complete payment provenance decoded from the submitted envelope.
+    /// The payment destinations the receipt shows, decoded from the envelope.
     pub destinations: PaymentDestinations,
 }
 
 impl SubmissionIntent {
-    /// Binds verified single-SAC provenance to this exact submission.
-    /// The existing recorder and recovery retain it through reservations and receipts.
-    /// No unverified contract-call shape supplies a C destination.
+    /// Replaces the destinations with those of a verified contract payment.
     ///
-    /// # Errors
-    /// Returns the closed invalid-payment refusal for a different network,
-    /// source, sequence, or transaction hash, or an envelope hashing failure.
+    /// An unverified contract call never supplies a C destination. The network,
+    /// source, sequence and transaction hash of `payment` must therefore equal
+    /// this submission's.
     fn with_sac_payment(
         mut self,
         payment: &stellar_agent_core::sac_payment::VerifiedSacPayment,
@@ -249,102 +158,82 @@ impl SubmissionIntent {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SubmissionOutcome
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// What became of a submission after the send.
+/// How a submission ended.
 ///
-/// Matched exhaustively at every consumer: the record disposition differs per
-/// variant, so a new way for a submission to end has to make every recorder
-/// fail to compile rather than fall into a catch-all that settles it by
-/// accident. The enum carries no `#[non_exhaustive]` for that reason.
+/// The enum is not `#[non_exhaustive]`. A new variant must fail to compile in
+/// each recorder instead of falling into an arm that settles it by accident.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmissionOutcome {
-    /// The endpoint reports inclusion.
+    /// The endpoint reported the transaction as applied.
     Success {
-        /// The ledger the transaction confirmed in, when the endpoint reports
-        /// one.
+        /// The ledger the endpoint reported, when it reported one.
         ledger: Option<u32>,
-        /// Close time of the applying ledger, in unix seconds.
+        /// The close time of that ledger in Unix seconds.
         created_at: Option<i64>,
     },
 
-    /// An endpoint reports failure. Possible spending remains reserved.
+    /// The transaction was reported as failed on chain. The records stay.
     OnChainFailed {
-        /// Stable wire code for the failure, from the same XDR mapping the
-        /// returned error uses.
+        /// The wire code of the error the caller receives.
         code: String,
     },
 
-    /// The endpoint refuses exposed bytes. The observation authorizes no refund.
+    /// A refusal after the signatures left the wallet's control: the endpoint
+    /// refused the send, the consumption proof did not match, or an exposed
+    /// intent was not sent. The records stay.
     Rejected {
-        /// Stable wire code for the refusal.
+        /// The wire code of the error the caller receives.
         code: String,
-        /// Non-secret diagnostic detail, carrying the result code the endpoint
-        /// reported.
+        /// The condition, without secrets.
         error: String,
-        /// Whether the refusal shows that the transaction's sequence number
-        /// was still free. `false` when nothing is known about it.
+        /// Whether the refusal shows that the transaction's sequence is unused.
+        /// `false` when nothing is known about it.
         sequence_unused: bool,
     },
 
-    /// The transaction was accepted for inclusion and was not confirmed within
-    /// the submission timeout. It may still apply.
+    /// The endpoint accepted the transaction and did not confirm it in time. It
+    /// may still apply.
     Timeout {
-        /// The locally computed transaction hash to reconcile against.
+        /// The local transaction hash to reconcile.
         tx_hash: String,
     },
 
-    /// The send left the outcome unknown after the bytes may have been
-    /// transmitted.
+    /// The transaction may have been sent and its outcome is unknown.
     ///
-    /// Covers every post-send condition that settles nothing: a transport
-    /// failure the layer cannot classify as transmitted or not, an endpoint
-    /// that stops answering the confirmation poll, an endpoint whose
-    /// reported transaction hash does not describe the transaction that was
-    /// sent, and on a protected chain a negative answer no independent witness
-    /// confirms: a send refusal, and a `FAILED` confirmation the oracle at the
-    /// authorization's signed oracle host does not confirm with a `FAILED`
-    /// answer for the same hash and a failure result. Mainnet and protected
-    /// Testnet follow the same rule.
+    /// This includes a negative answer that no independent oracle confirms, for
+    /// a submission under a checked grant.
     TransportAfterSend {
-        /// Non-secret diagnostic detail naming the condition.
+        /// The condition, without secrets.
         error: String,
     },
 
-    /// No `sendTransaction` attempt started: the send-by instant passed after
-    /// the pre-send record and before the first attempt.
+    /// No send attempt started, because the send-by instant passed after the
+    /// pre-send record.
     ///
-    /// This says nothing about signatures usable outside this send. The submit
-    /// wrapper converts this to `Rejected` for any `ExposedIntent`. The wallet
-    /// recorder also retains a direct report when it marks the envelope exposed.
-    /// Grant consumption commits operation exposure before the first send.
-    /// The attempt ends as `SentOutcomeUnknown` even if local cleanup succeeds.
+    /// A recorder may release its record only when no signature of the
+    /// submission can be used elsewhere. The submit layer reports an
+    /// [`crate::ExposedIntent`] as [`Self::Rejected`] instead.
     NotSent {
-        /// Stable wire code of the refusal the caller receives.
+        /// The wire code of the error the caller receives.
         code: String,
-        /// Non-secret diagnostic detail naming the condition.
+        /// The condition, without secrets.
         error: String,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SubmissionRecorder
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The seam through which the submit layer records a submission.
+/// Records a submission for the submit layer.
 ///
-/// Object-safe. A smart-account signing flow admits its intent through
-/// [`Self::admit_signed_intent`] before its first signature and binds its final
-/// envelope through [`Self::pre_send_bound`]. Another call site with nothing
-/// to record passes `None`.
+/// A smart-account signing flow admits its intent through
+/// [`Self::admit_signed_intent`] before the first signature and binds the final
+/// envelope through [`Self::pre_send_bound`].
 #[async_trait::async_trait]
 pub trait SubmissionRecorder: Send + Sync {
-    /// Admits all authority before its first signature.
+    /// Charges the policy limits for a signing plan. Call it before the first
+    /// signature of the plan.
     ///
     /// # Errors
-    /// Refuses when this recorder does not support intent admission.
+    ///
+    /// The default refuses, because the recorder does not support intents.
     async fn admit_signed_intent(
         &self,
         _plan: &crate::SignedIntentPlan,
@@ -352,18 +241,22 @@ pub trait SubmissionRecorder: Send + Sync {
         Err(crate::signed_intent::unavailable("unsupported_recorder"))
     }
 
-    /// Cancels an admission whose proof remains unconsumed.
+    /// Takes back an admission whose proof was not exposed.
     ///
     /// # Errors
-    /// Refuses when this recorder does not support intent cancellation.
+    ///
+    /// The default refuses, because the recorder does not support intents.
     async fn cancel_unexposed(&self, _proof: crate::IntentProof) -> Result<(), WalletError> {
         Err(crate::signed_intent::unavailable("unsupported_recorder"))
     }
 
-    /// Binds the final envelope before recording its submission.
+    /// Binds the final envelope to its admitted intent and records the
+    /// submission.
     ///
     /// # Errors
-    /// Refuses when this recorder does not support intent binding.
+    ///
+    /// An error refuses the send. The default refuses, because the recorder
+    /// does not support intents.
     async fn pre_send_bound(
         &self,
         _intent: &SubmissionIntent,
@@ -372,33 +265,29 @@ pub trait SubmissionRecorder: Send + Sync {
         Err(crate::signed_intent::unavailable("unsupported_recorder"))
     }
 
-    /// Records the submission as sent with an unknown outcome, immediately
-    /// before `sendTransaction`.
+    /// Records the submission as sent with an unknown outcome, just before the
+    /// send.
     ///
     /// # Errors
     ///
-    /// Returning an error refuses the send. Implementations return one when
-    /// the record cannot be written or the audit log's tip anchor does not
-    /// cover it, when a pending record already holds this transaction's
-    /// `(source, sequence)`, and when the spending window already holds these
-    /// signed bytes.
+    /// An error refuses the send. An implementation returns one when:
+    ///
+    /// - it cannot write the record, or the audit log's tip anchor does not
+    ///   cover it
+    /// - another pending record holds the same source and sequence
+    /// - the spending window already holds these signed bytes
     async fn pre_send(&self, intent: &SubmissionIntent) -> Result<(), WalletError>;
 
-    /// Records the submission and consumes the grant's checked-chain authorization,
-    /// immediately before `sendTransaction`, in place of
-    /// [`Self::pre_send`].
+    /// Records the submission and consumes its grant, just before the send.
     ///
-    /// The returned proof is what the send depends on, and only this crate
-    /// can construct one: an implementation that consumes nothing keeps the
-    /// default, which refuses.
+    /// The send depends on the returned proof, which only this crate can build.
     ///
     /// # Errors
     ///
-    /// Returning an error refuses the send. The default returns
-    /// `network.protected_authorization_refused`; the wallet's recorder also
-    /// returns it, without any effect, for a grant that does not belong to it,
-    /// as [the module documentation](crate::submission_record#a-checked-chain-grant)
-    /// defines, and returns the refusals of [`Self::pre_send`] and of the consumption.
+    /// An error refuses the send. The default returns
+    /// `network.protected_authorization_refused`, because an implementation
+    /// that consumes nothing must not send. Another implementation adds the
+    /// errors of [`Self::pre_send`] and of the consumption.
     async fn pre_send_authorized(
         &self,
         intent: &SubmissionIntent,
@@ -410,77 +299,57 @@ pub trait SubmissionRecorder: Send + Sync {
         ))
     }
 
-    /// Settles the record against what the network said.
+    /// Records how the submission ended.
     ///
-    /// Reports send outcomes and refusals after recording. Send expiry before
-    /// the first send reports [`SubmissionOutcome::NotSent`], converted to
-    /// [`SubmissionOutcome::Rejected`] by the exposed-intent wrapper.
-    /// An authorized consumption-proof mismatch also reports `Rejected`.
-    /// It cannot fail the caller. Recording failures are logged.
+    /// It cannot fail the caller, because the transaction can no longer be
+    /// recalled. An implementation logs what it cannot record.
     async fn outcome(&self, intent: &SubmissionIntent, outcome: &SubmissionOutcome);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Wallet implementation
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The audit writer a recorder writes its rows through.
+/// The audit writer a recorder shares with other writers of the process.
 pub type AuditWriterHandle = Arc<Mutex<AuditWriter>>;
 
-/// The approval entry a commit spends, and where to find it.
+/// The approval a commit spends.
 #[derive(Debug, Clone)]
 pub struct ApprovalTombstone {
-    /// Directory holding the profile's pending-approval store.
+    /// The directory of the pending-approval store.
     pub store_dir: std::path::PathBuf,
-    /// Profile name, which names the store file inside that directory.
+    /// The profile, whose name is also the name of the store file.
     pub profile_name: String,
-    /// The approval nonce the commit presented.
+    /// The nonce of the approval.
     pub approval_nonce: String,
 }
 
-/// The operation attempt a submission advances: the record and the attempt
-/// that `begin_attempt` opened before the signature.
+/// The attempt of an operation record that a submission advances.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OperationAttempt {
-    /// The operation the submission serves.
+    /// The operation.
     pub operation_id: OperationId,
-    /// The attempt the submission sends, starting at 1.
+    /// The attempt, counted from one.
     pub attempt_index: u32,
 }
 
-/// How an operation attempt ends at the submitter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AttemptEnd {
-    /// No send of the attempt's payload started; `code` names the refusal.
+    /// Nothing of the attempt was sent or exposed.
     NotSent {
-        /// The wire code of the refusal that stopped the attempt.
+        /// The wire code of the refusal.
         code: String,
     },
-    /// The payload was exposed and may have reached the network.
+    /// The attempt was exposed and may have reached the network.
     SentOutcomeUnknown {
-        /// The refusal that stopped the attempt, if known.
         code: Option<String>,
-        /// The network transaction hash, when the payload is a transaction.
+        /// The transaction hash, when the payload is a transaction.
         tx_hash: Option<[u8; 32]>,
     },
 }
 
-/// Records the end of `attempt` in the operation store of `profile`.
+/// Records the end of `attempt` in the operation store.
 ///
-/// An unclaimed `NotSent` end before any signing claim proves that no send
-/// started, so the attempt's authorization gets its `Always` release row of
-/// class `proved_unspent` in the same commit. Once claimed, `NotSent` neither
-/// classifies the authorization unused nor releases its pair. A
-/// `SentOutcomeUnknown` end needs the attempt's committed exposure. A repeated
-/// end in the same state writes nothing.
-///
-/// The writer lock is taken before the window lock.
-///
-/// # Errors
-///
-/// The operation store's refusals, rendered as
-/// [`crate::operation_entry::operation_refusal`] renders them, and
-/// `submission.record_unavailable` for a poisoned writer.
+/// [`AttemptEnd::NotSent`] also releases the attempt's authorization, but only
+/// while nothing has claimed it for signing. [`AttemptEnd::SentOutcomeUnknown`]
+/// needs the attempt's committed exposure. A repeated end changes nothing. The
+/// writer lock is taken before the window lock.
 fn end_operation_attempt(
     window: &PersistedWindowStore,
     profile: &Profile,
@@ -500,13 +369,10 @@ fn end_operation_attempt(
     )
 }
 
-/// [`end_operation_attempt`], appending the transitions it commits to
-/// `committed`, the sweep's adoptions and expiries included. An error adds
-/// no entries; it does not establish rollback.
+/// [`end_operation_attempt`] that adds the committed transitions to
+/// `committed`.
 ///
-/// # Errors
-///
-/// The errors of [`end_operation_attempt`].
+/// An error adds none, which does not prove that nothing was written.
 fn end_operation_attempt_committed(
     window: &PersistedWindowStore,
     profile: &Profile,
@@ -544,18 +410,23 @@ fn end_operation_attempt_committed(
         .map_err(crate::operation_entry::operation_refusal)
 }
 
-/// Everything the wallet's recorder needs that the submit layer does not know.
+/// The wallet's recorder for one submission.
 ///
-/// Built by the verb that is about to submit. The optional halves are the
-/// parts only one binary has: the sequence floor is process-local state the
-/// MCP server owns, and the approval entry exists only on a commit path that
-/// presented one.
+/// Each outcome after a send keeps the receipt, the pending audit row and the
+/// window records, because one endpoint's report proves no failure. It also
+/// consumes the approval, and a canonical operation keeps its approval for a
+/// retry. A reported success finalizes the receipt only on standard testnet. On
+/// a protected profile the receipt stays pending until the checked recovery
+/// settles it.
+///
+/// The failure of a step after the send is logged, and recovery repairs it
+/// later.
 pub struct WalletSubmissionRecorder<'a> {
     sac_payment: Option<stellar_agent_core::sac_payment::VerifiedSacPayment>,
     signing_sizing: Option<stellar_agent_core::policy::v1::CheckedSizing>,
     witness: Option<stellar_agent_core::audit_log::CrossCheckRecord>,
-    /// The authorization this recorder was built from; `None` for a recorder
-    /// built without one, which carries no operation attempt.
+    /// The one authorization whose grant this recorder accepts. Without one it
+    /// accepts a grant that matches its other facts.
     pub(crate) authorization: Option<crate::checked::AuthorizationId>,
     pub(crate) profile: &'a Profile,
     pub(crate) profile_name: String,
@@ -572,8 +443,9 @@ pub struct WalletSubmissionRecorder<'a> {
     now_ms: u64,
     sequence_floor: Option<&'a dyn SequenceFloorHook>,
     approval: Option<ApprovalTombstone>,
-    /// The envelope hash whose approval consumption a restricted submission
-    /// owes, recorded by its outcome; `None` when consumption is not deferred.
+    /// The envelope whose approval consumption waits for
+    /// [`Self::complete_owed_approval`]. The outer `None` means that nothing is
+    /// deferred.
     owed_approval: Option<std::sync::Mutex<Option<String>>>,
     provenance: Option<stellar_agent_core::protected::decision::ProtectedProvenance>,
     pub(crate) operation: Option<OperationAttempt>,
@@ -600,7 +472,9 @@ impl std::fmt::Debug for WalletSubmissionRecorder<'_> {
 }
 
 impl<'a> WalletSubmissionRecorder<'a> {
-    /// Attaches the policy engine's checked sizing for signing admission.
+    /// Attaches the policy engine's sizing, which
+    /// [`SubmissionRecorder::admit_signed_intent`] needs. It must hold the same
+    /// entries as this recorder.
     #[must_use]
     pub fn with_signing_sizing(
         mut self,
@@ -610,15 +484,15 @@ impl<'a> WalletSubmissionRecorder<'a> {
         self
     }
 
-    /// Carries a completed oracle comparison into the pending audit row.
+    /// Adds a completed oracle comparison to the pending audit row.
     #[must_use]
     pub fn with_witness(mut self, witness: Option<&crate::cross_check::CrossCheckWitness>) -> Self {
         self.witness = witness.map(crate::cross_check::CrossCheckWitness::record);
         self
     }
 
-    /// Carries the mainnet policy provenance into the pending audit row: the
-    /// policy digest and the deciding rule's index.
+    /// Adds the digest of the signed policy and the deciding rule to the
+    /// pending audit row.
     #[must_use]
     pub fn with_provenance(
         mut self,
@@ -630,14 +504,14 @@ impl<'a> WalletSubmissionRecorder<'a> {
 
     /// Builds a recorder for one submission.
     ///
-    /// `window_entries` are the window entries the policy engine sized for this
-    /// action: the SAME derivation the gate evaluated and the audit rows carry.
-    /// Each carries the limit its governing criterion compared the call
-    /// against. `legs` is that same sizing in its audit-row form.
+    /// `window_entries` and `legs` are the same policy sizing, once for the
+    /// spending window and once for the audit row. They must be those the
+    /// policy gate evaluated, or the window charges something other than what
+    /// was allowed.
     ///
-    /// `audit` is `None` only where the profile has no audit log to write to,
-    /// which is the synthesized zero-configuration origin; every persisted
-    /// profile supplies a writer and the pending row fails closed against it.
+    /// `audit` is `None` only for a profile without an audit log, which is a
+    /// synthesized one. Without a writer no pending row is required, and a
+    /// protected profile is refused.
     #[must_use]
     #[allow(
         clippy::too_many_arguments,
@@ -688,10 +562,12 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
     }
 
-    /// Supplies verified C provenance for submission callbacks.
-    /// Each callback receiving a transaction binds these facts before projection,
-    /// including the authorized pre-send callback.
-    /// A pre-send mismatch ends an attached attempt as `NotSent` with the refusal code.
+    /// Attaches a verified contract payment, which gives the receipt its C
+    /// destination.
+    ///
+    /// Each callback compares it with the transaction. A difference before the
+    /// send refuses the send; after it, nothing is recorded and the records
+    /// stay.
     #[must_use]
     pub fn with_sac_payment(
         mut self,
@@ -714,9 +590,8 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
     }
 
-    /// Builds a recorder whose settlement entries are the authorization's minted holds.
-    /// It keeps the authorization's id, which the authorized submission compares, and
-    /// sends the operation attempt the authorization is linked to, if any.
+    /// Builds a recorder that settles the holds of `authorization` and advances
+    /// the operation attempt the authorization is linked to.
     #[allow(
         clippy::too_many_arguments,
         reason = "the recorder binds the complete submission context"
@@ -763,36 +638,35 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
     }
 
-    /// Attaches the process-local confirmed-sequence floor, which only the
-    /// long-lived MCP server holds.
+    /// Attaches the sequence floor of the running MCP server.
     #[must_use]
     pub fn with_sequence_floor(mut self, hook: Option<&'a dyn SequenceFloorHook>) -> Self {
         self.sequence_floor = hook;
         self
     }
 
-    /// Attaches the approval entry this commit spends, which only a commit
-    /// path that presented one has.
+    /// Attaches the approval this submission spends.
     #[must_use]
     pub fn with_approval(mut self, approval: Option<ApprovalTombstone>) -> Self {
         self.approval = approval;
         self
     }
 
-    /// Defers the approval consumption of a restricted submission: its
-    /// outcome leaves the consumption owed in the receipt, and
-    /// [`Self::complete_owed_approval`] completes it after the grant lease
-    /// drops.
+    /// Leaves the approval consumption owed, because the submission holds a
+    /// toolset grant lease. The caller drops the lease and then calls
+    /// [`Self::complete_owed_approval`].
     #[must_use]
     pub fn with_deferred_approval(mut self, deferred: bool) -> Self {
         self.owed_approval = deferred.then(std::sync::Mutex::default);
         self
     }
 
-    /// Completes the approval consumption a deferred outcome left owed.
+    /// Completes the approval consumption that an outcome left owed.
     ///
-    /// A failure keeps the receipt obligation and any in-process exposure
-    /// retry. Status repair requires a submitted mark or durable exposure.
+    /// A failure is logged and the consumption stays owed. A later status call
+    /// repairs it when the receipt names the approval. An exposure whose receipt
+    /// cannot be used is kept only in this process, and the next call of this
+    /// method tries it again.
     pub fn complete_owed_approval(&self) {
         let mut owed = Vec::new();
         if let Some(slot) = &self.owed_approval
@@ -827,14 +701,15 @@ impl<'a> WalletSubmissionRecorder<'a> {
         self
     }
 
-    /// Attaches the independent lower bound committed with exposure.
+    /// Attaches the lowest ledger an exposed transaction can be in.
     #[must_use]
     pub fn with_pre_exposure_ledger(mut self, ledger: Option<u32>) -> Self {
         self.pre_exposure_ledger = ledger;
         self
     }
 
-    /// Attaches the primary observation persisted under the audit writer guard.
+    /// Attaches the endpoint's latest ledger observation, which a protected
+    /// profile stores when it claims the receipt.
     #[must_use]
     pub fn with_observation(
         mut self,
@@ -844,18 +719,16 @@ impl<'a> WalletSubmissionRecorder<'a> {
         self
     }
 
-    /// Ends the operation attempt as `NotSent` for a refusal before sending,
-    /// including a contract-fact mismatch in a pre-send callback. Without an operation
-    /// attempt or an audit writer it does nothing.
+    /// Ends the operation attempt as not sent. Call it only for a refusal
+    /// before the exposure.
     pub(crate) fn end_unsent_attempt(&self, code: &str) {
         self.end_attempt(AttemptEnd::NotSent {
             code: code.to_owned(),
         });
     }
 
-    /// Records `end` for the recorder's operation attempt. The submission's
-    /// own result stands either way, so a failure is logged; the attempt
-    /// then stays `Sending` until recovery reads it.
+    /// The submission's own result stands when this fails. The attempt then
+    /// stays `Sending` until recovery reads it.
     fn end_attempt(&self, end: AttemptEnd) {
         let (Some(attempt), Some(writer)) = (self.operation, self.audit.as_ref()) else {
             return;
@@ -894,16 +767,11 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
     }
 
-    /// Checks that the audit log's tip anchor is current, refusing if the
-    /// anchor is behind and cannot be repaired.
+    /// Refuses while the audit log's tip anchor is behind and cannot be
+    /// repaired.
     ///
-    /// Call order relative to the receipt claim is owned by `pre_send_inner`.
-    /// Takes the writer guard only for the check and drops it on return. No
-    /// writer, no check: the pending row is skipped there too.
-    ///
-    /// # Errors
-    ///
-    /// The refusal [`Self::audit_refusal`] maps the writer's error to.
+    /// It takes the writer guard only for the check. The caller must not hold
+    /// it.
     fn require_anchor_before_row(&self) -> Result<(), WalletError> {
         let Some(writer) = self.audit.as_ref() else {
             return Ok(());
@@ -915,21 +783,10 @@ impl<'a> WalletSubmissionRecorder<'a> {
 
     /// Writes the pending audit row and checks that the tip anchor covers it.
     ///
-    /// Fails closed where a writer exists: an unrecorded submission is one the
-    /// value audit cannot account for. Where the profile has no audit log at
-    /// all there is nothing to fail against, and the submission proceeds.
-    ///
-    /// The anchor check runs under the guard that appended the row, so no
-    /// other append through this writer lands between the two. The guard is
-    /// dropped on return, before any closing row is written. A row the anchor
-    /// does not cover is durable, so it comes back as
-    /// [`AnchorAfterRow::Behind`] rather than as an error: `pre_send` closes
-    /// it only after the reservation step has decided whether this submission
-    /// owns its envelope hash.
-    ///
-    /// # Errors
-    ///
-    /// The refusal for a row that could not be appended; no row exists then.
+    /// The guard that appended the row also makes the check, so no other append
+    /// comes between. An uncovered row is durable and is therefore no error
+    /// here. The caller first learns from the reservation whether the envelope
+    /// hash is its own, and only then may close the row.
     fn write_pending_row(&self, intent: &SubmissionIntent) -> Result<AnchorAfterRow, WalletError> {
         let Some(writer) = self.audit.as_ref() else {
             return Ok(AnchorAfterRow::Current);
@@ -944,8 +801,6 @@ impl<'a> WalletSubmissionRecorder<'a> {
         })
     }
 
-    /// The pending value-action row of a submission, with the recorder's
-    /// policy provenance when it carries one.
     fn pending_entry(&self, intent: &SubmissionIntent) -> AuditEntry {
         let entry = AuditEntry::new_value_action_pending(
             self.tool,
@@ -969,15 +824,8 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
     }
 
-    /// Maps an audit-writer failure on the pending-row path to the refusal the
-    /// caller reports.
-    ///
-    /// A tip-anchor mismatch and a missing anchor the log shows was written
-    /// keep their own codes, because only `audit reanchor` addresses them.
-    /// Every other failure is `submission.record_unavailable`:
-    /// `context` names the step, and the writer error's text follows it with
-    /// its `audit.*` sub-code where it has one, `audit.tip_anchor_unavailable`
-    /// for an anchor that cannot be written.
+    /// Keeps the codes of the two anchor states that only `audit reanchor`
+    /// addresses. Any other failure is a record the wallet could not write.
     fn audit_refusal(&self, error: WriterError, context: &str) -> WalletError {
         match error {
             WriterError::TipAnchorMismatch { reason, .. } => {
@@ -996,8 +844,8 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
     }
 
-    /// Writes a settling audit row. The transaction is already beyond recall,
-    /// so a failure is logged and does not disturb the caller.
+    /// Writes a closing row. The failure is only logged, because the caller's
+    /// refusal or result already stands.
     fn write_outcome_row(&self, entry: AuditEntry) {
         let Some(writer) = self.audit.as_ref() else {
             return;
@@ -1023,22 +871,16 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
     }
 
-    /// Advances the process-local sequence floor for this source account.
-    ///
-    /// Recorded on every outcome where the sequence may have been consumed, not
-    /// only on a confirmed one: a build that assumes otherwise picks a number
-    /// the network will reject. A refusal that shows the number as free
-    /// ([`SubmissionOutcome::Rejected`] with `sequence_unused`) records none.
+    /// Raises the floor to a sequence that the network may have consumed. A build
+    /// on that sequence or an older one would be refused.
     async fn record_floor(&self, intent: &SubmissionIntent) {
         if let Some(hook) = self.sequence_floor {
             hook.record_confirmed(&intent.source, intent.sequence).await;
         }
     }
 
-    /// Completes the receipt's durable approval-consumption obligation.
-    ///
-    /// A restricted submission holds the grant lease here, so it records the
-    /// obligation as owed and leaves the approval store unopened.
+    /// Consumes the approval, or leaves it owed while the submission holds a
+    /// grant lease.
     fn tombstone_approval(&self, intent: &SubmissionIntent) {
         if let Some(owed) = &self.owed_approval {
             if let Ok(mut owed) = owed.lock() {
@@ -1049,7 +891,6 @@ impl<'a> WalletSubmissionRecorder<'a> {
         self.repair_owed_approval(&intent.envelope_hash);
     }
 
-    /// Repairs the receipt's owed approval consumption, logging a refusal.
     fn repair_owed_approval(&self, envelope_hash: &str) {
         let Some(approval) = self.approval.as_ref() else {
             return;
@@ -1081,30 +922,25 @@ impl<'a> WalletSubmissionRecorder<'a> {
     }
 }
 
-/// Completes an eligible receipt's approval tombstone and acknowledgement.
+/// Consumes the approval of a submitted or exposed receipt, when it is still
+/// owed.
 ///
-/// A submitted mark or durable exposure permits repair. A bound signed intent
-/// or matching attempt outcome other than `NotSent` supplies durable exposure.
-/// A reservation alone supplies none. Matching attempts all ending `NotSent`,
-/// without a bound intent, prevent consumption and acknowledgement even for
-/// a submitted receipt. Ambiguous matching attempts preserve the submitted
-/// mark's eligibility. The same exclusion applies to sibling receipts.
+/// An approval belongs to one operation, and one transaction of that operation
+/// uses it. The consumption is skipped in these cases:
 ///
-/// The receipt holds the nonce durably, and every sent outcome consumes it,
-/// a refused send included. A receipt of a canonical operation's attempt
-/// keeps the nonce for a successor attempt while `window` names that
-/// operation neither terminal nor past its execution expiry; its tombstone
-/// stays owed and a later call completes it. Every receipt of one nonce
-/// belongs to one operation, so the first tombstone's transaction names one
-/// of them. A failed approval write or acknowledgement leaves a retryable
-/// consumption repair for the next status call, and the commit gate
-/// continues to refuse reuse.
+/// - The receipt is neither submitted nor exposed. A window reservation alone
+///   does not count as exposure.
+/// - The window shows that each attempt with this envelope ended unsent.
+/// - A canonical operation can still retry with this approval. A later call
+///   completes the consumption.
+///
+/// A failed write leaves the consumption owed. The next status call repeats it,
+/// and the commit gate refuses the approval until then.
 ///
 /// # Errors
 ///
-/// Returns `submission.record_unavailable` if a store cannot be read or
-/// written, or the approval names a transaction no receipt of its nonce
-/// holds.
+/// `submission.record_unavailable` when a store cannot be read or written, or
+/// when the approval names a transaction that no receipt with its nonce holds.
 pub fn repair_approval_consumption(
     receipts: &ReceiptStore,
     envelope_hash: &str,
@@ -1122,7 +958,9 @@ pub fn repair_approval_consumption(
     )
 }
 
-/// Repairs consumption from receipt and window evidence, with an optional exposed-envelope fallback.
+/// [`repair_approval_consumption`] with the exposure this process knows, given
+/// as the approval nonce and transaction hash. It works without a readable
+/// receipt.
 fn repair_approval_consumption_inner(
     receipts: &ReceiptStore,
     envelope_hash: &str,
@@ -1366,8 +1204,8 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
         match outcome {
             SubmissionOutcome::Success { ledger, created_at } => {
                 self.end_sent_attempt(intent, None);
-                // A primary observation retains a protected receipt and any
-                // checked evidence already projected by recovery.
+                // On a protected profile one endpoint's success finalizes
+                // nothing.
                 if !self.profile.protection_requirements().is_protected() {
                     self.finalize_receipt(intent, ReceiptStatus::Success, *ledger);
                 }
@@ -1379,13 +1217,7 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
             | SubmissionOutcome::Rejected { .. }
             | SubmissionOutcome::Timeout { .. }
             | SubmissionOutcome::TransportAfterSend { .. } => {
-                // The transaction may still apply. Existing receipts, pending
-                // audit rows and reservations stand. Unlinked window entries
-                // end at their horizon, checked recovery, or an untimed clear.
-                // Classified bound signed-intent window legs keep their
-                // ledger-witness horizon; an intent without an authenticated
-                // purpose or execution bound counts indefinitely.
-                // Total debits require their own checked release proof.
+                // The transaction may still apply, so its records stay.
                 self.end_sent_attempt(intent, None);
                 // A next build waits for the floor, so a number the refusal
                 // shows as free does not raise it.
@@ -1414,7 +1246,9 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
 }
 
 impl WalletSubmissionRecorder<'_> {
-    /// An attached attempt needs its receipt for operator clear after consumption.
+    /// After a consumption the attempt was committed as exposed, so its records
+    /// stay for recovery or an operator's receipt clear. Without an attempt
+    /// they are released.
     fn report_not_sent(&self, intent: &SubmissionIntent, code: &str) {
         if self.operation.is_some() {
             return self.end_sent_attempt(intent, Some(code));
@@ -1425,9 +1259,8 @@ impl WalletSubmissionRecorder<'_> {
 }
 
 impl WalletSubmissionRecorder<'_> {
-    /// Ends a sent or exposed submission's attached operation attempt as
-    /// `SentOutcomeUnknown` with its transaction hash: only the recovery
-    /// passes settle what the network did with the bytes.
+    /// Ends the attempt with an unknown outcome. Only recovery decides what the
+    /// network did.
     fn end_sent_attempt(&self, intent: &SubmissionIntent, code: Option<&str>) {
         self.end_attempt(AttemptEnd::SentOutcomeUnknown {
             code: code.map(str::to_owned),
@@ -1437,7 +1270,8 @@ impl WalletSubmissionRecorder<'_> {
 }
 
 impl WalletSubmissionRecorder<'_> {
-    /// Records local exposure and its transaction hash for later refusal handling.
+    /// Remembers the exposure in memory, so that a later refusal keeps the
+    /// records even when a store cannot be read.
     fn mark_exposed(&self, envelope_hash: &str, tx_hash: &str) {
         self.exposed
             .lock()
@@ -1445,7 +1279,6 @@ impl WalletSubmissionRecorder<'_> {
             .insert(envelope_hash.to_owned(), tx_hash.to_owned());
     }
 
-    /// Reports whether this recorder has marked the envelope exposed.
     fn is_exposed(&self, envelope_hash: &str) -> bool {
         self.exposed
             .lock()
@@ -1453,7 +1286,6 @@ impl WalletSubmissionRecorder<'_> {
             .contains_key(envelope_hash)
     }
 
-    /// Returns the transaction hash recorded for a locally exposed envelope.
     fn exposed_tx_hash(&self, envelope_hash: &str) -> Option<String> {
         self.exposed
             .lock()
@@ -1462,7 +1294,8 @@ impl WalletSubmissionRecorder<'_> {
             .cloned()
     }
 
-    /// Attempts reservation recording for an exposed intent and logs nonduplicate failures.
+    /// Reserves the window for an exposed intent whose recording has already
+    /// failed. The refusal stands, so a failure here is only logged.
     fn record_exposed_reservation(&self, intent: &SubmissionIntent, linked: Option<&str>) {
         if self.window_entries.is_empty() {
             return;
@@ -1492,19 +1325,21 @@ impl WalletSubmissionRecorder<'_> {
         }
     }
 
-    /// Attempts the unknown operation outcome and the approval consumption after exposure.
+    /// Keeps the records of a refused submission that is already exposed, and
+    /// spends its approval.
     ///
-    /// The receipt needs no change here. The claim of an exposed submission wrote
-    /// it as submitted. After a consumption whose receipt mark failed, the
-    /// approval repair reads the exposure from the ended attempt and tries the
-    /// mark again. An approval that a canonical retry still needs stays.
-    /// `code` is the wire code the operation attempt records for the refusal.
+    /// It writes no receipt mark itself. A successful claim already marked the
+    /// receipt as submitted; a refusal before the claim, or a failed claim,
+    /// leaves the receipt as it was. After a consumption whose mark failed, the
+    /// approval repair tries the mark again. An approval that a canonical retry
+    /// still needs stays. `code` is what the operation attempt records.
     fn retain_exposed_refusal(&self, intent: &SubmissionIntent, code: Option<&str>) {
         self.end_sent_attempt(intent, code);
         self.tombstone_approval(intent);
     }
 
-    /// Retains an exposed refusal or unwinds the records reached before exposure.
+    /// Keeps the records of an exposed submission, and removes those of any
+    /// other.
     fn settle_pre_send_refusal(
         &self,
         intent: &SubmissionIntent,
@@ -1522,7 +1357,17 @@ impl WalletSubmissionRecorder<'_> {
         }
     }
 
-    /// Coordinates persistence and refusal ownership before submission can send.
+    /// Writes the records of one submission in order; an error refuses the
+    /// send.
+    ///
+    /// For an unexposed submission the tip anchor is checked first, so a broken
+    /// anchor leaves nothing behind. For an exposed one the receipt comes
+    /// first, because its signatures can already be used. The spending-window
+    /// step decides whether the envelope hash is this submission's own.
+    ///
+    /// The submitted mark comes last. It refuses a receipt that was withdrawn or
+    /// settled meanwhile. Once an unexposed submission has it, the unwind before
+    /// the send no longer applies.
     fn pre_send_inner(
         &self,
         intent: &SubmissionIntent,
@@ -1643,14 +1488,17 @@ impl WalletSubmissionRecorder<'_> {
             }
             return Err(refusal.into());
         }
-        // The bytes may leave from here on, so the proof ends here.
+        // From here on the bytes may leave, so nothing may release the
+        // reservation as unsent.
         drop(unsent);
         #[cfg(feature = "test-hooks")]
         after_receipt_mark(self, intent);
         Ok(())
     }
 
-    /// Reserves ordinary bytes and checks ownership before an anchor refusal.
+    /// Reserves the spending window before it returns an anchor refusal. The
+    /// reservation shows whether this submission owns its envelope hash and may
+    /// close its row.
     fn reserve_submission(
         &self,
         intent: &SubmissionIntent,
@@ -1658,13 +1506,11 @@ impl WalletSubmissionRecorder<'_> {
         exposed: bool,
         anchor: AnchorAfterRow,
     ) -> Result<Option<crate::policy_state::UnsentReservation>, AccountingRefusal> {
-        // The proof that this call's reservation has not been sent. It is a
-        // local of this call: only the coordinator's unwind can use it.
         let mut unsent = None;
         if self.window_entries.is_empty() {
-            // The receipt gate recorded a new receipt, so no other receipt
-            // carries this hash. An older stateful policy can still have a
-            // reservation for it. Unexposed cleanup attempts to close the row.
+            // Only the new receipt shows here that no other submission holds
+            // this hash. A reservation from an earlier policy with window
+            // entries is not consulted.
             if let AnchorAfterRow::Behind(refusal) = anchor {
                 return Err((refusal.into(), UnwoundAfter::PendingRow, None));
             }
@@ -1694,12 +1540,9 @@ impl WalletSubmissionRecorder<'_> {
                     }),
             };
             if let Err(e) = recorded {
-                // A duplicate found under the lock is a resend of bytes another
-                // process reserved between the check above and this write. The
-                // pending row just written names the same envelope hash as that
-                // submission's and stays open with it. Other unexposed refusals
-                // attempt to close the row even when the duplicate check has
-                // not run. Exposed refusals retain the row.
+                // A duplicate means that another process reserved these bytes
+                // after the check above. The pending row then stays open and is
+                // settled with that submission.
                 let reached = match e {
                     WindowStoreError::DuplicateReservation => UnwoundAfter::Receipt,
                     _ => UnwoundAfter::PendingRow,
@@ -1707,10 +1550,8 @@ impl WalletSubmissionRecorder<'_> {
                 let refusal = signing_reservation_refusal(e, intent, linked.is_some());
                 return Err((refusal.into(), reached, None));
             }
-            // The reservation's duplicate check under the window lock found
-            // no record carrying this hash, so the reservation and the row are
-            // this submission's. An unexposed refusal attempts their cleanup;
-            // an exposed refusal retains them.
+            // The duplicate check found no other record of this hash, so the
+            // row and the reservation are this submission's own.
             if let AnchorAfterRow::Behind(refusal) = anchor {
                 return Err((refusal.into(), UnwoundAfter::Reservation, unsent));
             }
@@ -1719,7 +1560,9 @@ impl WalletSubmissionRecorder<'_> {
         Ok(unsent)
     }
 
-    /// Consumes checked ledger inputs with writer before window for operation exposure.
+    /// Consumes the authorization into window records and commits the attempt's
+    /// exposure in the same step. The writer lock is taken before the window
+    /// lock.
     #[allow(
         clippy::too_many_arguments,
         reason = "checked submission identity and accounting facts"
@@ -1789,17 +1632,13 @@ impl WalletSubmissionRecorder<'_> {
                 None,
             ),
         };
-        // The proof that the consumed reservation has not been sent is a
-        // local of this call: only the coordinator's unwind can use it.
         let unsent = match consumed {
             Ok((_, unsent)) => unsent,
             Err(e) => {
-                // A duplicate found under the lock is a resend of bytes
-                // another submission reserved: its pending row names the
-                // same envelope hash and stays open for that submission's
-                // settlement. A prior consumption without a reservation
-                // closes this resend's own row: the guarded lookup found no
-                // retained original row still owed.
+                // A reservation of another submission owns these bytes, and
+                // their pending row is settled with it. A consumption without a
+                // reservation closes the new row: the lookup under the writer
+                // guard found no older row still owed.
                 let reached = match e {
                     WindowStoreError::DuplicateReservation => UnwoundAfter::Receipt,
                     _ => UnwoundAfter::PendingRow,
@@ -1822,8 +1661,6 @@ impl WalletSubmissionRecorder<'_> {
     }
 }
 
-/// Reports a refused signed intent write through the intent error,
-/// keeping a duplicate reservation as a resubmission.
 fn signing_reservation_refusal(
     error: WindowStoreError,
     intent: &SubmissionIntent,
@@ -1836,16 +1673,8 @@ fn signing_reservation_refusal(
     }
 }
 
-/// Turns a refused reservation write into the error the caller reports.
-///
-/// A bucket that cannot admit the spend is a policy denial, reported
-/// under the wire code the gate reports for the same reason and carrying the
-/// same typed reason. A window that already holds these bytes is a
-/// resubmission, reported as `submission.tx_already_submitted` with the
-/// transaction to reconcile. A total-budget epoch refusal keeps its
-/// `policy.total_epoch_*` code. Every other refusal is a record the wallet
-/// could not write, which is what `submission.record_unavailable` names. All
-/// of them refuse the send.
+/// Maps a refused reservation to the error the policy gate would give for the
+/// same reason, or to the transaction that already holds these bytes.
 fn reservation_refusal(error: WindowStoreError, intent: &SubmissionIntent) -> WalletError {
     if let Some(error) = error.chain_validation_error().or_else(|| {
         crate::checked::TotalEpochRefusal::from_store(&error)
@@ -1862,15 +1691,11 @@ fn reservation_refusal(error: WindowStoreError, intent: &SubmissionIntent) -> Wa
     }
 }
 
-/// A refused consumption, as the authorized branch reports it.
 #[derive(Debug)]
 enum ConsumptionRefusal {
-    /// The ledger refused a precondition; reported as the generic mainnet
-    /// refusal, with the precondition logged.
+    /// Reported as `network.protected_authorization_refused`; only the log
+    /// names the precondition.
     Precondition(CheckedPrecondition),
-    /// Audit append and exposure state refusals keep their operation codes,
-    /// duplicate consumptions report already submitted, and other errors are
-    /// reported as `pre_send` reports a reservation refusal.
     Error(WalletError),
 }
 
@@ -1885,10 +1710,6 @@ impl ConsumptionRefusal {
     }
 }
 
-/// Turns a refused consumption into the refusal the caller reports.
-/// Reports audit append and exposure state failures with their operation codes,
-/// ledger preconditions as `Precondition`, duplicate consumptions as already
-/// submitted, and other failures as reservation refusals.
 fn consumption_refusal(error: WindowStoreError, intent: &SubmissionIntent) -> ConsumptionRefusal {
     if matches!(
         error,
@@ -1908,11 +1729,8 @@ fn consumption_refusal(error: WindowStoreError, intent: &SubmissionIntent) -> Co
     }
 }
 
-/// The audit facts a consumption compares, from a verified tip.
-///
-/// A tip the anchor does not cover after the writer's repair and drain has no
-/// anchored count to compare, so it yields none and the consumption is
-/// refused before it is entered.
+/// The audit facts of a verified tip, or `None` when the tip anchor does not
+/// cover it. The caller then refuses before the consumption.
 fn covered_audit_facts(facts: VerifiedTipFacts) -> Option<AuditFacts> {
     if !facts.anchor_covers_tip {
         return None;
@@ -1924,13 +1742,10 @@ fn covered_audit_facts(facts: VerifiedTipFacts) -> Option<AuditFacts> {
     })
 }
 
-/// The wire code of a mainnet authorization refusal, which the closing row of
-/// an unwound authorized submission carries.
 fn authorization_refused_code() -> &'static str {
     WalletError::Network(NetworkError::ProtectedAuthorizationRefused).code()
 }
 
-/// Decodes a 64-character hex hash of a submission intent.
 fn decode_intent_hash(hex: &str) -> Result<[u8; 32], WalletError> {
     stellar_agent_core::hex::decode_hex32(hex).map_err(|e| {
         record_unavailable(format!(
@@ -1939,16 +1754,14 @@ fn decode_intent_hash(hex: &str) -> Result<[u8; 32], WalletError> {
     })
 }
 
-/// The refusal of a resend of bytes the wallet has already recorded: the
-/// caller reconciles the transaction it names rather than sending again.
+/// The caller must reconcile the named transaction and not send again.
 fn already_submitted(intent: &SubmissionIntent) -> WalletError {
     WalletError::Submission(SubmissionError::TxAlreadySubmitted {
         hash: intent.tx_hash.clone(),
     })
 }
 
-/// The accounting inputs of one pre-send transaction. Only the grant adapter
-/// creates a submission capability after the common completion boundary.
+/// How one submission enters the spending window.
 #[derive(Clone, Copy)]
 enum AccountingAction<'a> {
     Reserve {
@@ -1964,7 +1777,8 @@ enum AccountingAction<'a> {
     },
 }
 
-/// A failed accounting stage and the call-local proof available to its unwind.
+/// A failed window step, the stage it reached, and the proof that its
+/// reservation was not sent.
 type AccountingRefusal = (
     AuthorizedPathError,
     UnwoundAfter,
@@ -1978,72 +1792,48 @@ fn presend_refusal_code(error: &AuthorizedPathError) -> &'static str {
     }
 }
 
-/// Which way a reservation is settled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowSettlement {
-    /// Records the primary endpoint's success report; the records stay and
-    /// keep counting; the report's timestamp is not accounting authority.
+    /// Notes the endpoint's success report. The records keep counting.
     Confirm(Option<i64>),
-    /// The spend did not happen; the records go.
     Release,
 }
 
-/// What the tip-anchor check right after the pending row found.
 #[derive(Debug)]
 enum AnchorAfterRow {
-    /// The anchor covers the pending row, or there is no audit writer.
+    /// Also when the profile has no audit writer.
     Current,
-    /// The anchor does not cover the pending row. The refusal is returned
-    /// once the reservation step determines cleanup or exposed retention.
+    /// The refusal to return once the reservation step has decided who owns the
+    /// hash.
     Behind(WalletError),
 }
 
-/// The stage reached before refusal, used for cleanup only without exposure.
+/// The records an unexposed refusal has to undo.
 ///
-/// A refusal at the tip-anchor check before the receipt gate, or at the
-/// receipt gate itself, has nothing of this attempt to undo and uses none of
-/// these.
-///
-/// A failed row settles every pending row that carries its envelope hash.
-/// On the unauthorized path, after an anchor refusal with window entries,
-/// the recorder attempts to close the row only after `record_pending` succeeds.
-/// Without window entries, the receipt gate records a new receipt and is the
-/// only duplicate check. It does not consult a reservation from an earlier
-/// stateful policy. For a `record_pending` error other than the duplicate refusal,
-/// the recorder also attempts to close the row. That error can precede the
-/// duplicate decision, so it does not prove exclusive ownership of the hash.
+/// A closing row settles each pending row with the same envelope hash. The
+/// recorder therefore closes its row only when a check shows that the hash is
+/// its own. A failure of the reservation other than a duplicate also closes it,
+/// although the duplicate check may not have run then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnwoundAfter {
-    /// The receipt must be removed. A failed pending-row append leaves no
-    /// row. On a duplicate reservation refusal the pending row exists and
-    /// stays open for the original submission's settlement.
+    /// The receipt. A pending row, if any, belongs to another submission of the
+    /// same bytes and stays open.
     Receipt,
-    /// The receipt and the pending audit row exist. The recorder attempts to
-    /// close the row after a prior consumption, a nonduplicate reservation or
-    /// consumption error, an authorized tip error or uncovered tip, or an
-    /// unauthorized anchor refusal without window entries.
+    /// The receipt and the pending row.
     PendingRow,
-    /// The receipt, the pending row, and the reservation exist: a pending row
-    /// the tip anchor does not cover after the reservation was admitted, or a
-    /// receipt that could not be marked submitted.
+    /// The receipt, the pending row and the window records.
     Reservation,
 }
 
 impl WalletSubmissionRecorder<'_> {
-    /// Claims the submission's receipt: the replay identity and the
-    /// envelope-hash gate.
+    /// Claims the receipt, which refuses a second submission of the same bytes,
+    /// the same source and sequence, or the same approval.
     ///
-    /// An `exposed` submission has signed material out already, so its receipt
-    /// is submitted from its first write.
-    ///
-    /// # Errors
-    ///
-    /// `submission.tx_already_submitted` for a pair, an approval, or bytes
-    /// another receipt holds, and `submission.record_unavailable` when the
-    /// receipt store fails. Exposure and its admitted charge can already exist.
+    /// A protected profile frees a sequence only on checked release evidence,
+    /// which is read under the audit writer's guard. An `exposed` submission has
+    /// signed material out already, so its receipt is submitted from its first
+    /// write.
     fn claim_receipt(&self, intent: &SubmissionIntent, exposed: bool) -> Result<(), WalletError> {
-        // The destination is decoded from the envelope about to be sent, so
-        // the receipt carries it whatever value legs the policy produced.
         let destinations = &intent.destinations;
         let protected = self.profile.protection_requirements().is_protected();
         let claim =
@@ -2103,12 +1893,10 @@ impl WalletSubmissionRecorder<'_> {
         }
     }
 
-    /// Requires the envelope's network to agree with this submission's accounting.
+    /// Refuses a transaction of another network than the profile's accounting.
     ///
-    /// Without window entries, checks `intent.chain_scope` against the profile
-    /// alone and leaves the window file unread. With window entries, reads and
-    /// compares the authenticated window store's chain scope. Refuses with
-    /// `ChainMismatch`, `ChainUnverifiable`, or the window store's read error.
+    /// Without window entries the window file is not read, so a profile without
+    /// limits does not depend on it.
     fn require_submission_scope(&self, intent: &SubmissionIntent) -> Result<(), WindowStoreError> {
         #[cfg(test)]
         if self.is_exposed(&intent.envelope_hash) && TEST_FAIL_RECHECK_SCOPE.replace(false) {
@@ -2121,18 +1909,8 @@ impl WalletSubmissionRecorder<'_> {
             .require_chain_scope(self.profile, &intent.chain_scope)
     }
 
-    /// Asks the window whether it already holds these signed bytes, after the
-    /// receipt claim and before the pending row. An unexposed refusal undoes
-    /// the receipt; an exposed refusal retains it. Neither closes the old row.
-    ///
-    /// The authorized path always checks, even when the recorder sizes no
-    /// entries: an earlier submission can hold a reservation for these bytes.
-    /// The unauthorized path checks only when its recorder sizes entries.
-    ///
-    /// # Errors
-    ///
-    /// `submission.tx_already_submitted` for held bytes, and the refusal of
-    /// an unreadable window.
+    /// Refuses bytes the spending window already holds, before a pending row
+    /// for them exists. The older submission's row stays open.
     fn window_precheck(
         &self,
         intent: &SubmissionIntent,
@@ -2154,14 +1932,12 @@ impl WalletSubmissionRecorder<'_> {
         Err(refusal)
     }
 
-    /// Refuses bytes whose original pending row still owes settlement.
+    /// Refuses bytes whose earlier pending row still owes its settlement.
     ///
-    /// The receipt can be lost even when the original policy had no window
-    /// entries. The audit row preserves ownership in that case. The lookup
-    /// reads through `writer`, the guard the caller holds through this lookup,
-    /// the append, and the fresh tip read, so it sees only rows up to the
-    /// writer's verified tip. A read error fails closed; neither refusal
-    /// writes a closing row.
+    /// The receipt can be lost, and a policy without window entries leaves no
+    /// reservation. The audit row is then the only trace of the earlier
+    /// submission. The caller holds `writer` through the lookup and its own
+    /// append, so no row comes between.
     fn settlement_precheck(
         &self,
         writer: &AuditWriter,
@@ -2181,12 +1957,11 @@ impl WalletSubmissionRecorder<'_> {
         Err(refusal)
     }
 
-    /// Adapts a checked grant into ledger accounting and returns its completion proof.
+    /// Consumes a grant for this submission.
     ///
-    /// A grant that names another authorization, operation attempt, window store,
-    /// profile or protections than the recorder refuses first: no attempt ends.
-    /// The grant supplies the entries digest. Fresh anchored facts are read under
-    /// the pending append guard, before the ledger compares the expectation.
+    /// A grant of another authorization, attempt, window store, profile or
+    /// protection is refused first and ends no attempt, because it is not this
+    /// recorder's to end.
     fn consume_for_submission<C: crate::CheckedChain>(
         &self,
         intent: &SubmissionIntent,
@@ -2237,17 +2012,12 @@ impl WalletSubmissionRecorder<'_> {
         ))
     }
 
-    /// Checks retained settlement, appends the pending row, and reads fresh
-    /// audit facts under one writer guard.
+    /// Checks for an earlier unsettled row, appends the pending row and reads
+    /// the audit facts under one writer guard. The consumption compares facts
+    /// that include this row.
     ///
-    /// `Ok(None)` is a row the anchor does not cover after the writer's own
-    /// repair and drain: the row is durable and is closed by the caller's
-    /// unwind.
-    ///
-    /// # Errors
-    ///
-    /// A refusal with the stage reached: receipt for a writer lock, settlement
-    /// lookup, or append refusal; pending row for a failure to verify the tip.
+    /// `Ok(None)` means that the row is durable and the tip anchor does not
+    /// cover it.
     fn write_pending_row_with_facts(
         &self,
         writer: &AuditWriterHandle,
@@ -2277,7 +2047,6 @@ impl WalletSubmissionRecorder<'_> {
         Ok(covered_audit_facts(facts))
     }
 
-    /// Observes the pending-writer boundary with no storage guard held.
     fn observe_pending_writer(&self) {
         #[cfg(feature = "test-hooks")]
         {
@@ -2291,12 +2060,6 @@ impl WalletSubmissionRecorder<'_> {
         }
     }
 
-    /// Appends the pending row of a submission.
-    ///
-    /// Under `test-hooks` a toggle fails the append with an I/O error before
-    /// it is attempted, which stands in for a write or sync failure after
-    /// which the writer still accepts the next row; the refusal it produces
-    /// and the unwind above it are the production ones.
     fn append_pending_row(
         &self,
         writer: &mut AuditWriter,
@@ -2311,14 +2074,8 @@ impl WalletSubmissionRecorder<'_> {
         writer.write_entry(self.pending_entry(intent))
     }
 
-    /// Marks the receipt submitted through `mark`, which decides which receipt
-    /// states it accepts.
-    ///
-    /// A failure here is an I/O or lock condition inside the receipt store, or
-    /// a receipt that another process withdrew or settled. A test cannot
-    /// provoke an I/O or lock condition between two calls the recorder makes
-    /// back to back, so a toggle stands in for it. The refusal it produces and
-    /// the unwind above it are the production ones.
+    /// `mark` decides which receipt states it accepts. Before a send it must refuse
+    /// a receipt that another process withdrew or settled.
     fn mark_submitted(
         &self,
         envelope_hash: &str,
@@ -2335,23 +2092,14 @@ impl WalletSubmissionRecorder<'_> {
         mark(&self.receipts, envelope_hash)
     }
 
-    /// Undoes what `pre_send` wrote for a submission that was never sent.
+    /// Undoes the records of a submission that was neither sent nor exposed.
     ///
-    /// A retry rebuilds at the same sequence, so the records this
-    /// attempt wrote have to go: a receipt left behind would refuse the retry
-    /// as a duplicate, and a reservation left behind would count a spend that
-    /// never happened against the operator's caps.
-    ///
-    /// Every step is best-effort and logged: the release, the closing row,
-    /// and the receipt removal are each attempted whether or not the one
-    /// before it succeeded. The receipt is removed last, because it is the
-    /// record the other two are keyed to. `code` is the wire code of the
-    /// refusal that stopped the submission; the row that closes out the
-    /// pending row carries it, so the audit log names a cap refusal as the
-    /// policy denial it is and an uncovered row as
-    /// `submission.record_unavailable`. The closing row takes the writer guard
-    /// again, so no caller holds it here, and it is a plain append: it lands
-    /// during an anchor outage too.
+    /// A receipt left behind would refuse a retry at the same sequence, and a
+    /// reservation would count a spend that never happened. Each step runs even
+    /// when an earlier one failed, and a failure is logged. The receipt goes
+    /// last, because the others are keyed to it. The caller must not hold the
+    /// writer guard. The closing row carries `code` and needs no current tip
+    /// anchor.
     fn unwind_releasing(
         &self,
         intent: &SubmissionIntent,
@@ -2363,8 +2111,6 @@ impl WalletSubmissionRecorder<'_> {
         self.remove_receipt(intent, ReceiptStore::abandon_pre_submit);
     }
 
-    /// The release and the closing row of [`Self::unwind_releasing`], for the stages
-    /// `reached` names.
     fn close_unsent_records(
         &self,
         intent: &SubmissionIntent,
@@ -2379,14 +2125,11 @@ impl WalletSubmissionRecorder<'_> {
             reached,
             UnwoundAfter::PendingRow | UnwoundAfter::Reservation
         ) {
-            // The pending row is in an append-only log and cannot be taken
-            // back, so it is closed out instead.
+            // The log only grows, so the pending row is closed and not removed.
             self.write_failed_row(intent, code);
         }
     }
 
-    /// Removes the receipt of an unsent submission through `abandon`, which
-    /// decides which receipt states it removes.
     fn remove_receipt(
         &self,
         intent: &SubmissionIntent,
@@ -2439,10 +2182,11 @@ impl WalletSubmissionRecorder<'_> {
         ));
     }
 
-    /// Settles the window records of `intent`. A release with `unsent`, the
-    /// proof of the call that reserved them, also releases their
-    /// total-budget debits; every other release keeps those debits.
-    /// A matching proof takes precedence over empty recorder entries.
+    /// Settles the window records.
+    ///
+    /// Only the call that reserved them has the `unsent` proof, which also
+    /// releases debits of the total budget. Without it those debits stay. The
+    /// proof counts even when the recorder has no window entries.
     fn settle_window(
         &self,
         intent: &SubmissionIntent,
@@ -2565,24 +2309,18 @@ fn window_precheck_enabled() -> bool {
     !SKIP_WINDOW_PRECHECK.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Whether the recorder checks for held bytes before writing its pending row.
 #[cfg(not(feature = "test-hooks"))]
 fn window_precheck_enabled() -> bool {
     true
 }
 
-/// The refusal context for a tip anchor that cannot be repaired before the
-/// pending row.
 const BEFORE_ROW_CONTEXT: &str = "the audit log is not ready for the pending value-action row";
 
-/// The refusal context for a pending row that could not be appended.
 const APPEND_CONTEXT: &str = "the pending value-action row could not be appended";
 
-/// The refusal context for a pending row the tip anchor does not cover.
 const AFTER_ROW_CONTEXT: &str =
     "the pending value-action row is not covered by the audit tip anchor";
 
-/// Takes the audit writer's guard, refusing on a poisoned mutex.
 fn lock_audit(writer: &AuditWriterHandle) -> Result<MutexGuard<'_, AuditWriter>, WalletError> {
     writer.lock().map_err(|_| {
         record_unavailable(
@@ -2591,14 +2329,13 @@ fn lock_audit(writer: &AuditWriterHandle) -> Result<MutexGuard<'_, AuditWriter>,
     })
 }
 
-/// Refuses a submission that cannot be recorded durably.
+/// The refusal for a submission that cannot be recorded.
 pub fn record_unavailable(detail: impl Into<String>) -> WalletError {
     WalletError::Submission(SubmissionError::RecordUnavailable {
         detail: detail.into(),
     })
 }
 
-/// Maps a receipt-store failure to the refusal it causes.
 fn receipt_store_refusal(e: &ReceiptStoreError) -> WalletError {
     record_unavailable(format!("the submission receipt could not be written: {e}"))
 }

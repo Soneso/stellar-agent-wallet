@@ -1,7 +1,4 @@
 //! `stellar_friendbot` MCP tool: funds a testnet account via Friendbot.
-//!
-//! Contains the argument type and the `#[tool_router]` impl block for the
-//! `friendbot_tool_router`.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -15,90 +12,35 @@ use super::help;
 use crate::server::WalletServer;
 use stellar_agent_network::friendbot::{default_friendbot_url, validate_friendbot_url};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_friendbot` MCP tool.
-///
-/// # Schema
-///
-/// - `chain_id`: Friendbot supports only `stellar:testnet`.
-/// - `account_id`: Stellar G-strkey (ed25519 public key, 56 chars).
-/// - `friendbot_url`: optional override URL.  When supplied it is validated
-///   against the allow-list in `stellar-agent-network::friendbot`.  When
-///   omitted the profile's default Friendbot URL for the resolved chain is used.
-///   The MCP tool exposes **no** `--friendbot-url-unchecked` escape; any
-///   supplied URL is unconditionally validated against the allow-list.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarFriendbotArgs {
-    // A mainnet profile keeps its own refusals: the policy first, then the check of the URL and
-    // `network.friendbot_mainnet_forbidden`.
     #[doc = help::testnet_chain_id!()]
     pub chain_id: String,
 
     /// G address of the account to fund; an M address is refused.
     pub account_id: String,
 
-    // Every URL passes the allow-list `ALLOWED_FRIENDBOT_HOSTS`; the tool has no way around it.
     #[doc = "Another Friendbot of the Stellar Development Foundation; other hosts are refused. \
         Leave out for `https://friendbot.stellar.org`."]
     pub friendbot_url: Option<String>,
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[mcp_tool_router]
 #[tool_router(router = friendbot_tool_router, vis = "pub(crate)")]
 impl WalletServer {
     /// Funds a testnet account via the Stellar Friendbot HTTP endpoint.
     ///
-    /// Returns the same JSON envelope as `stellar-agent friendbot --account <G>`.
-    ///
-    /// # Tool annotations
-    ///
-    /// - `readOnlyHint = false`: this tool creates on-chain state.
-    /// - `destructiveHint = true`: the tool can fund an account.
-    ///
-    /// # URL allow-listing
-    ///
-    /// When `friendbot_url` is `None`, the default Friendbot URL for the
-    /// resolved chain is used (`https://friendbot.stellar.org` for testnet).
-    /// When `Some`, the URL is validated against the production allow-list via
-    /// [`validate_friendbot_url`].  Non-allowlisted URLs are rejected with
-    /// `invalid_params`.  The MCP tool exposes **no** unchecked escape;
-    /// every supplied URL is validated unconditionally.
-    ///
-    /// # CAIP-2 validation
-    ///
-    /// The `chain_id` argument is parsed and validated against the profile's
-    /// `chain_id` field via
-    /// [`stellar_agent_core::profile::caip2::validate_chain_id_matches_profile`].
-    /// A mismatch returns `invalid_params`.
+    /// Every supplied `friendbot_url` passes [`validate_friendbot_url`]. The
+    /// CLI's opt-out of that allow-list is not offered here, because an agent
+    /// could then make the wallet send a request to any host.
     ///
     /// # Errors
     ///
-    /// Returns a tool-level error (not a JSON-RPC error) when:
-    /// - The profile selects mainnet-equivalent protections on testnet.
-    /// - The server refuses the call at admission or policy evaluation.
-    /// - `chain_id` does not match the profile's configured chain.
-    /// - `account_id` is not a valid G-strkey.
-    /// - `friendbot_url` is not in the allow-list (when supplied).
-    /// - The Friendbot HTTP call fails.
-    ///
-    /// # Examples
-    ///
-    /// Agent input JSON:
-    ///
-    /// ```json
-    /// {
-    ///   "chain_id": "stellar:testnet",
-    ///   "account_id": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
-    /// }
-    /// ```
+    /// `invalid_params` for a chain other than the profile's, an `account_id`
+    /// that is not a G-strkey or a URL outside the allow-list. A refusal of the
+    /// profile or policy and a failed Friendbot call are tool errors.
     #[mcp_tool_item(
         name = "stellar_friendbot",
         destructive_hint = true,
@@ -124,8 +66,6 @@ impl WalletServer {
 }
 
 impl WalletServer {
-    /// Runs Friendbot with the caller's funding operation; production supplies
-    /// `stellar_agent_network::fund_with_friendbot`.
     async fn friendbot_with<F>(
         &self,
         args: StellarFriendbotArgs,
@@ -142,21 +82,19 @@ impl WalletServer {
             stellar_agent_network::FriendbotError,
         >,
     {
-        // Mainnet keeps the policy, network and URL answers below.
+        // A mainnet profile gets its own refusals below: the policy, the URL,
+        // then `network.friendbot_mainnet_forbidden`.
         if !self.security_profile().chain_id.is_mainnet()
             && let Some(refusal) =
                 self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
         {
             return Ok(refusal);
         }
-        // ── dispatch gate ─────────────────────────────────────────────────────
-        // Called on every tools/call the check above admits.
-        // NoopPolicyEngine rejects mainnet + destructive with NotImplemented.
         let args_value = json!({
             "chain_id": &args.chain_id,
             "account_id": &args.account_id,
         });
-        // Non-signing tool: RequireApproval produces no signing material; proceed.
+        // The tool signs nothing, so an approval requirement proceeds.
         if let Err(e) = self
             .dispatch_gate("stellar_friendbot", &args_value, &args.chain_id)
             .await
@@ -164,16 +102,10 @@ impl WalletServer {
             return e.into_result();
         }
 
-        // ── Validate G-strkey (strict G-only ed25519 public key) ────────────
-        // Friendbot creates the account, an AccountId, so an M input refuses
-        // with that reason and every other non-G input keeps the strkey error.
+        // Friendbot creates an `AccountId`, so an M-strkey refuses with its own
+        // reason.
         crate::tools::common::validate_plain_account(&args.account_id, "account_id")?;
 
-        // ── Resolve and validate Friendbot URL ───────────────────────────────
-        // When the caller supplies a URL, validate it against the allow-list.
-        // When None, use the profile's default Friendbot URL for the chain.
-        // The default is the CAIP-2-derived default; currently testnet maps
-        // to https://friendbot.stellar.org (the only allowed testnet host).
         let friendbot_url: String = args
             .friendbot_url
             .clone()
@@ -188,10 +120,8 @@ impl WalletServer {
             ));
         }
 
-        // ── Call the Friendbot funding operation ─────────────────────────────
-        // Pass the profile's network passphrase (not the chain_id string) so
-        // the mainnet-passphrase gate fires even if the policy gate were
-        // somehow bypassed.
+        // The passphrase, not `chain_id`, reaches the mainnet check of the
+        // funding operation, so it holds even if the policy gate is bypassed.
         let network_passphrase = self.context.network_passphrase();
 
         if let Err(error) = self.admit_own_rule("stellar_friendbot") {

@@ -1,22 +1,13 @@
-//! The SEP-10 message domain: the facts a challenge signing proposes, the
-//! receipt of a consumed message authorization, and the checks that bind a
-//! challenge to that receipt before the ephemeral key signs it.
+//! Authorization of the one message the wallet signs: a SEP-10 challenge.
 //!
-//! Checked message use follows three steps on its actual chain: mint the bound
-//! record, consume it durably, and validate the prepared challenge against the
-//! receipt. SEP-10 completion accepts either checked chain in both builds.
-//! The message resolver mints a zero-value [`super::AuthorizationDomain::Message`]
-//! record over [`MessageFacts`]. Consumption makes that record durably used
-//! and returns a [`MessageUseReceipt`].
-//! The SEP-10 signing point delegates receipt validation to
-//! [`check_challenge_against_receipt`] before signing the prepared challenge.
+//! The steps are mint, consume, check. The mint records [`MessageFacts`]. The
+//! consumption marks the record as used and returns a [`MessageUseReceipt`].
+//! The signing point then compares the challenge with the receipt in
+//! [`check_challenge_against_receipt`]. The order gives each authorization at
+//! most one receipt, even when the process stops between the steps.
 //!
 //! The SEP-10 client refuses a challenge for another account while it fetches
 //! it, before the mint, so such a challenge never spends an approval.
-//!
-//! `MessageUseReceipt<Testnet>` can be produced and checked in both builds.
-//! Mainnet receipt construction requires `mainnet-write` through the checked
-//! Mainnet context.
 
 use super::refusal::require;
 use super::{
@@ -25,42 +16,40 @@ use super::{
 };
 use crate::{CheckedChain, Mainnet};
 
-/// The facts of one SEP-10 challenge signing, as the SEP-10 client proposes
-/// them.
+/// The facts of a SEP-10 challenge that is to be signed.
 ///
-/// Plain data, not a proof: the signing point checks them against the
-/// challenge it prepared and validated before it signs.
+/// They prove nothing. The signing point compares them with the challenge it
+/// validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageFacts {
-    /// The home domain, the web authentication domain, and the server key.
+    /// The home domain, the web authentication domain and the server key.
     pub domain: MessageDomain,
-    /// SHA-256 of the challenge's `TransactionSignaturePayload` XDR: the hash
-    /// the ephemeral key signs.
+    /// The hash the ephemeral key signs: SHA-256 of the challenge's signature
+    /// payload.
     pub content_digest: [u8; 32],
-    /// The ephemeral key that signs the challenge.
+    /// The key that signs the challenge.
     pub ephemeral_public_key: [u8; 32],
 }
 
 /// What the signing point knows about the challenge it is about to sign.
 #[derive(Debug)]
 pub struct ChallengeFacts<'a> {
-    /// SHA-256 of the passphrase under which the challenge and its server
-    /// signature were validated.
+    /// SHA-256 of the passphrase under which the server's signature was
+    /// validated.
     pub validated_network_id: [u8; 32],
-    /// SHA-256 of the passphrase the challenge is signed for.
+    /// SHA-256 of the passphrase for which the challenge is signed.
     pub completion_network_id: [u8; 32],
     /// The message the signature covers.
     pub message: &'a MessageFacts,
-    /// The challenge's client account, as the challenge names it.
+    /// The account the challenge names.
     pub client_account: &'a str,
 }
 
-/// Proof that a message authorization was consumed: the record is durably
-/// used, and the receipt holds every fact it bound.
+/// Proof that a message authorization was consumed.
 ///
-/// Checked message consumption constructs one. The receipt owns the
-/// authorization's audit lease, which it releases when it drops. It derives
-/// nothing, so it cannot be copied into a second signing.
+/// It cannot be cloned, so one consumption gives one receipt. The signing point
+/// only borrows it, so the receipt alone does not limit the signatures. It holds
+/// the authorization's audit proof until it drops.
 ///
 /// ```compile_fail,E0277
 /// use stellar_agent_network::checked::message::MessageUseReceipt;
@@ -68,15 +57,11 @@ pub struct ChallengeFacts<'a> {
 /// requires_clone::<MessageUseReceipt>();
 /// ```
 pub struct MessageUseReceipt<C: CheckedChain = Mainnet> {
-    /// The consumed authorization.
     inner: super::authorization::Authorization<C, super::authorization::MessageSign>,
-    /// The message facts its binding held.
     facts: MessageFacts,
 }
 
 impl<C: CheckedChain> MessageUseReceipt<C> {
-    /// The receipt of the consumed authorization `inner`, whose message
-    /// binding held `facts`.
     pub(in crate::checked) fn new(
         inner: super::authorization::Authorization<C, super::authorization::MessageSign>,
         facts: MessageFacts,
@@ -84,7 +69,8 @@ impl<C: CheckedChain> MessageUseReceipt<C> {
         Self { inner, facts }
     }
 
-    /// Checks the retained profile, checked chain and claim store before a continuation.
+    /// Requires the profile, chain and store of `context` to be those of the
+    /// consumed authorization, before another step relies on the receipt.
     pub(in crate::checked) fn check_owner(
         &self,
         context: &crate::CheckedWriteContext<C>,
@@ -101,13 +87,13 @@ impl<C: CheckedChain> MessageUseReceipt<C> {
         self.inner.header.chain_marker
     }
 
-    /// The identity of the consumed authorization record.
+    /// The identity of the consumed authorization.
     #[must_use]
     pub fn id(&self) -> AuthorizationId {
         self.inner.header.id
     }
 
-    /// The home domain the consumed authorization bound.
+    /// The home domain the authorization was minted for.
     #[must_use]
     pub fn home_domain(&self) -> &str {
         self.facts.domain.home_domain.as_str()
@@ -127,15 +113,12 @@ impl<C: CheckedChain> MessageUseReceipt<C> {
         self.facts.ephemeral_public_key
     }
 
-    /// The consumed authorization's header, whose profile, chain and claim store
-    /// an authenticated payment compares through [`Self::check_owner`].
     pub(in crate::checked) fn header(&self) -> &super::authorization::Header<C> {
         &self.inner.header
     }
 }
 
 impl<C: CheckedChain> std::fmt::Debug for MessageUseReceipt<C> {
-    /// The domain, an identity prefix, and the home domain; nothing else.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MessageUseReceipt")
             .field("domain", &self.inner.header.domain)
@@ -145,17 +128,13 @@ impl<C: CheckedChain> std::fmt::Debug for MessageUseReceipt<C> {
     }
 }
 
-/// Requires `client_account` to be the G-strkey of `ephemeral_public_key`.
+/// Requires `client_account` to be the G account of `ephemeral_public_key`.
 ///
-/// A SEP-10 challenge names the account it authenticates; the ephemeral key
-/// may sign only a challenge for its own account.
+/// The ephemeral key must not sign a session for another account.
 ///
 /// # Errors
 ///
-/// [`CheckedAuthorizationError::Refused`] with
-/// [`CheckedPrecondition::MessageClientAccount`](super::CheckedPrecondition::MessageClientAccount)
-/// for a muxed account, any other strkey kind, a string that does not
-/// decode, and the account of another key.
+/// `MessageClientAccount` for any other text, a muxed account included.
 pub fn check_client_account(
     client_account: &str,
     ephemeral_public_key: &[u8; 32],
@@ -165,11 +144,10 @@ pub fn check_client_account(
     require(account.0 == *ephemeral_public_key, P::MessageClientAccount)
 }
 
-/// The signer fact digest of an ephemeral SEP-10 key: the key and the
-/// [`super::SignerRole::Sep10Ephemeral`] role tag.
+/// The signer fact digest of an ephemeral SEP-10 key.
 ///
-/// It differs from an enrolled signer's digest by its role tag and by the
-/// absence of a keyring coordinate, because the key has none.
+/// It has no keyring coordinate, because the key is not enrolled. The role tag
+/// keeps it apart from every enrolled signer.
 pub(in crate::checked) fn ephemeral_signer_fact(public_key: [u8; 32]) -> [u8; 32] {
     use super::digest::{FACT_LABEL_SIGNER, FactDigest};
     let mut digest = FactDigest::new(FACT_LABEL_SIGNER);
@@ -179,36 +157,25 @@ pub(in crate::checked) fn ephemeral_signer_fact(public_key: [u8; 32]) -> [u8; 32
     digest.finish()
 }
 
-/// Requires the challenge about to be signed to be the one the receipt's
-/// consumed authorization bound.
+/// Requires `challenge` to be the one that the receipt's authorization was
+/// minted for. The signing point must call this before it signs.
 ///
-/// The checks run in this order, each refusing on its own:
+/// The checks run in this order:
 ///
-/// 1. Both network IDs and the retained header chain match the checked chain.
-///    Mainnet disagreement returns `ChainNotMainnet`; other disagreement returns
-///    `ChainMismatch`.
-/// 2. `consumer` is the bound consumer.
-/// 3. The original authority ceiling, approval decision time and
-///    `issued_at <= now_ms < expires_at` hold.
-/// 4. The bound content digest and ephemeral key are the message's
-///    ([`CheckedPrecondition::MessageUseMismatch`]).
-/// 5. The bound home domain, web authentication domain, and server key are
-///    the message's.
-/// 6. The challenge's client account is the ephemeral account
-///    ([`CheckedPrecondition::MessageClientAccount`]).
+/// 1. Both network IDs and the stored chain are those of `C`.
+/// 2. `consumer` is the consumer of the authorization.
+/// 3. The authorization has not expired at `now_ms`.
+/// 4. The content digest and the ephemeral key are the same.
+/// 5. The home domain, the web authentication domain and the server key are the
+///    same.
+/// 6. The challenge names the account of the ephemeral key.
 ///
-/// The header's chain is the checked chain bound at mint. Its signer is the
-/// ephemeral key in the SEP-10 role, which check 4 compares through the binding.
-/// This borrowed predicate neither signs nor consumes another durable use.
-/// Profile isolation is checked at production, consumption and continuation.
-///
-/// [`CheckedPrecondition::ChainNotMainnet`]: super::CheckedPrecondition::ChainNotMainnet
-/// [`CheckedPrecondition::MessageUseMismatch`]: super::CheckedPrecondition::MessageUseMismatch
-/// [`CheckedPrecondition::MessageClientAccount`]: super::CheckedPrecondition::MessageClientAccount
+/// It signs and stores nothing. The profile is not checked here; the mint and
+/// the consumption compare it.
 ///
 /// # Errors
 ///
-/// [`CheckedAuthorizationError::Refused`] naming the first failed check.
+/// [`CheckedAuthorizationError::Refused`] with the first failed check.
 pub fn check_challenge_against_receipt<C: CheckedChain>(
     receipt: &MessageUseReceipt<C>,
     consumer: CheckedConsumer,

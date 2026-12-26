@@ -1,4 +1,4 @@
-//! One authenticated image for approval status and its read-policy evaluation.
+//! The status view of one approval and the policy hydration that belongs to it.
 
 use std::path::Path;
 
@@ -19,8 +19,8 @@ use super::{ApprovalState, ApprovalStatus, Approvals, records};
 use crate::policy_state::operations::WindowSection;
 use crate::policy_state::{PersistedWindowStore, WindowStoreError, operations, store};
 
-/// A verified window image shared by status projection and policy hydration.
-/// Reads never collect records or persist expiry. The public ID is the inbox nonce.
+/// One verified window image, so the policy that admits a status read and the status
+/// itself come from the same state. It writes nothing.
 pub struct ApprovalStatusSnapshot<'a> {
     wire: Option<store::WireFile>,
     store: &'a PersistedWindowStore,
@@ -30,10 +30,11 @@ pub struct ApprovalStatusSnapshot<'a> {
 }
 
 impl<'a> ApprovalStatusSnapshot<'a> {
-    /// Reads one authenticated generation without opening the inbox.
+    /// Reads one verified image, without opening the inbox.
     ///
     /// # Errors
-    /// Preserves strict decoding, integrity, generation and keyring refusals.
+    ///
+    /// Returns the integrity, generation and keyring refusals of the window.
     pub fn read(
         store: &'a PersistedWindowStore,
         profile: &'a Profile,
@@ -49,11 +50,13 @@ impl<'a> ApprovalStatusSnapshot<'a> {
         })
     }
 
-    /// Populates a cleared policy store from this image, with no second read.
-    /// Earlier history uses the existing retirement rules on an in-memory copy.
+    /// Fills the empty `dest` from this image, without a second read. A window of an
+    /// earlier build is retired on a copy, as an ordinary load would retire it.
     ///
     /// # Errors
-    /// Returns the hydration and legacy policy-pin failures of the window store.
+    ///
+    /// Returns the hydration failures, and `TotalEpochUnavailable` when an earlier
+    /// build's window needs a policy pin that cannot be read.
     pub fn hydrate_into(&self, dest: &PolicyStateStore) -> Result<(), WindowStoreError> {
         let Some(wire) = &self.wire else {
             return Ok(());
@@ -77,17 +80,18 @@ impl<'a> ApprovalStatusSnapshot<'a> {
         PersistedWindowStore::hydrate_inspected(wire, self.name, dest, self.now_ms)
     }
 
-    /// Projects the retained durable record, falling back to a strictly loaded
-    /// inbox only when no durable record remains. Proof material stays private.
+    /// The status of the approval `nonce`: from its durable record, or from the inbox
+    /// when no record remains. It contains no attestation or receipt.
     ///
     /// A durable record knows no rejection, so a live one is read from the inbox
     /// for a record that still waits for consent. It only informs: a commit
     /// decides by its own checks.
     ///
     /// # Errors
-    /// Without a durable record of `nonce`, returns `approval.unknown` for an
-    /// absent inbox entry and `approval.store_open_failed` for an inbox that does
-    /// not open. Verification failures remain view fields.
+    ///
+    /// Without a durable record of `nonce`, returns `approval.unknown` for an absent
+    /// inbox entry and `approval.store_open_failed` for an inbox that does not open.
+    /// A failed verification is a field of the view.
     pub fn inspect(mut self, nonce: &str, inbox: &Path) -> Result<Value, WalletError> {
         if let Some(wire) = &mut self.wire {
             Approvals::prune(wire, self.now_ms);
@@ -206,7 +210,7 @@ fn result_fields(
     }
 }
 
-/// Maps a failed authenticated read without exposing stored content.
+/// Maps a failed window read to a refusal that shows no stored content.
 #[must_use]
 pub fn status_read_error(error: &WindowStoreError) -> WalletError {
     error

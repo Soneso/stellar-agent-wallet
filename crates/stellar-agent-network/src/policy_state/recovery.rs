@@ -1,4 +1,13 @@
-//! Bounded two-endpoint outcome recovery, sequence release, detached subjects, and native obligation release.
+//! Recovery of submissions whose outcome is unknown, from two independent
+//! endpoints.
+//!
+//! One bounded call reads the primary endpoint and the oracle. It decides only what
+//! both prove: an outcome, a non-inclusion, or the release of a source sequence or a
+//! native obligation. An answer of one endpoint decides nothing. Leases, stops and the
+//! promotion of an attempt that a crash left in `Sending` need no such proof.
+//!
+//! An attempt reserves a lease before its transaction is read, so concurrent calls do
+//! not repeat its work.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -41,14 +50,20 @@ pub use report::{
     RecoveryAction, RecoveryInclusion, RecoveryRefusal, RecoveryResult, RecoverySubjectResult,
 };
 
+/// The attempt requests of one call: four timed attempts at
+/// [`TIMED_ATTEMPT_REQUESTS`] each.
 const ATTEMPT_REQUESTS: usize = 24;
-/// Per-attempt RPC request budget for a timed classic exposure (hash, ledger, and account reads).
+/// The requests of a timed attempt: two transaction, two ledger and two account
+/// reads. A history scan may go on to the whole call's allowance.
 const TIMED_ATTEMPT_REQUESTS: usize = 6;
-/// Per-attempt RPC request budget for an untimed classic exposure (two hash reads).
+/// The requests of an untimed attempt: two transaction reads.
 const UNTIMED_ATTEMPT_REQUESTS: usize = 2;
+/// One identity and one health request for each endpoint.
 const SHARED_REQUESTS: usize = 4;
 const PASS_DURATION: Duration =
     Duration::from_millis(super::recovery_run::RECOVERY_LEASE_DURATION_MS);
+/// The longest age of an endpoint's health observation when an attempt or a release
+/// starts.
 pub(crate) const OBSERVATION_AGE: Duration = Duration::from_secs(5);
 /// Ledgers one `getLedgers` request asks for: recovery decides on one exact
 /// ledger, and a larger page only grows the response toward its size limit.
@@ -57,7 +72,7 @@ const PAGE_SIZE: usize = 1;
 const HTTP_TOO_MANY_REQUESTS: u16 = 429;
 /// HTTP 503 Service Unavailable (RFC 9110 section 15.6.4).
 const HTTP_SERVICE_UNAVAILABLE: u16 = 503;
-/// Stellar RPC provider rate-limit error code in the JSON-RPC server error range.
+/// The JSON-RPC server error code providers use for a rate limit.
 const RPC_RATE_LIMIT_CODE: i32 = -32001;
 
 /// The code of a pass that lacks an answer it needs to decide. The refusal of
@@ -78,7 +93,6 @@ pub enum RecoverySurface {
 }
 
 impl RecoverySurface {
-    /// The tool name the audit row carries.
     #[must_use]
     pub(super) fn audit_name(self) -> &'static str {
         match self {
@@ -89,18 +103,18 @@ impl RecoverySurface {
     }
 }
 
-/// The evidence a bounded recovery read cannot obtain.
+/// Why recovery lacks evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum RecoveryReason {
     /// No recovery run has supplied evidence.
     RecoveryRequired,
     /// A live lease owns the work.
     Running,
-    /// All sixteen reservations are spent.
+    /// Every automatic reservation is spent.
     RetriesExhausted,
     /// The envelope has not expired.
     AwaitingExpiry,
-    /// No finite envelope bound exists.
+    /// The envelope has no time bound, so only its inclusion can settle it.
     Untimed,
     /// The clock precedes the stored run.
     ClockRegression,
@@ -108,7 +122,8 @@ pub enum RecoveryReason {
     RecordUnusable,
     /// A previous lease expired unfinished.
     Interrupted,
-    /// Independent endpoint configuration is required.
+    /// Recovery needs an oracle endpoint, or an endpoint serves another network or an
+    /// unsupported protocol.
     ConfigurationRequired,
     /// A response exceeds the 10 MiB transport limit.
     ResponseTooLarge,
@@ -126,7 +141,7 @@ pub enum RecoveryReason {
     RequestBudget,
     /// The account response cannot support recovery.
     AccountUnavailable,
-    /// The paired interval proof is unavailable.
+    /// Only a complete history of the validity interval can decide the attempt.
     CoverageRequired,
     /// An unread ledger is no longer retained.
     HistoryLost,
@@ -145,7 +160,7 @@ pub enum RecoveryEndpoint {
     Oracle,
 }
 
-/// A recovery RPC method, without endpoint URLs or server text.
+/// A recovery RPC method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum RecoveryMethod {
     /// Network and protocol identity.
@@ -160,10 +175,11 @@ pub enum RecoveryMethod {
     GetLedgerEntries,
 }
 
-/// Bounded context for a missing recovery observation.
+/// The first observation a call could not obtain. It carries no endpoint URL or
+/// provider text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct RecoveryFailure {
-    /// The typed cause, without raw provider error text.
+    /// The typed cause.
     pub reason: RecoveryReason,
     /// The configured endpoint role.
     pub(crate) endpoint: RecoveryEndpoint,
@@ -219,11 +235,11 @@ fn read_failure(error: &crate::client::RecoveryReadError) -> RecoveryReason {
     }
 }
 
-/// The primary endpoint and independent recovery oracle.
+/// The primary endpoint and the independent recovery oracle.
 ///
-/// The pair checks network and protocol identity, not hosts. The caller passes
-/// clients whose hosts `verify_enablement` verified for the protected profile
-/// in the same process.
+/// The pair checks the network and protocol of both, not their hosts. The caller
+/// passes clients whose hosts `verify_enablement` verified for the protected
+/// profile in the same process.
 pub struct EndpointPair<'a> {
     primary: &'a StellarRpcClient,
     oracle: Option<&'a StellarRpcClient>,
@@ -238,9 +254,8 @@ impl std::fmt::Debug for EndpointPair<'_> {
 }
 
 impl<'a> EndpointPair<'a> {
-    /// Pairs the primary client with the oracle the caller builds through
-    /// [`crate::NetworkContext::oracle_client`] from the profile's oracle provider.
-    /// Both stages receive the caller's clients, so construction sends no request.
+    /// Pairs the primary client with the oracle client the caller builds through
+    /// [`crate::NetworkContext::oracle_client`]. It sends no request.
     #[must_use]
     pub fn from_clients(
         primary: &'a StellarRpcClient,
@@ -275,7 +290,8 @@ impl<'a> EndpointPair<'a> {
     }
 }
 
-/// Why recovery cannot supply all requested evidence, including durable partial progress.
+/// Why recovery ended without all requested evidence. Progress committed before it
+/// stands.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RecoveryError {
@@ -291,19 +307,16 @@ pub enum RecoveryError {
     /// A bounded read cannot obtain required evidence.
     #[error("recovery needs evidence: {0:?}")]
     NeedsEvidence(RecoveryFailure),
-    /// A refusal with diagnostic context from the remaining recovery work.
+    /// A refusal with what the call knew when it ended.
     #[error("{source}{}", context_suffix(.detail))]
     Context {
         /// The refusal whose stable code remains authoritative.
         #[source]
         source: Box<RecoveryError>,
-        /// Verified progress or a bounded receipt repair report.
-        /// Repair counts include every decision. Entries name the first
-        /// `REPAIR_DECISION_DETAIL_LIMIT` (16) decisions in stored order,
-        /// followed by one item stating how many more decisions exist.
-        /// Empty when the context only attaches `report`.
+        /// Verified progress, or a report of receipt repairs. Empty when the context
+        /// only attaches `report`.
         detail: String,
-        /// Readable authenticated results after the refusal.
+        /// The authenticated results read after the refusal.
         report: Option<Box<RecoveryReport>>,
     },
 }
@@ -328,7 +341,7 @@ impl RecoveryError {
         }
     }
 
-    /// The verified results carried with a refusal, when state remains readable.
+    /// The results carried with a refusal, when the state remained readable.
     #[must_use]
     pub(crate) fn report(&self) -> Option<&RecoveryReport> {
         match self {
@@ -368,8 +381,8 @@ enum IdentityFailure {
     Refused(WalletError),
 }
 
-/// Whether an identity answer names another network or an unsupported protocol.
-/// Transport failures stay retryable in a later pass.
+/// Whether an identity answer names another network or an unsupported protocol. Any
+/// other failure can clear, so a later pass tries again.
 fn identity_refusal(error: &WalletError) -> bool {
     use stellar_agent_core::error::{NetworkError, WitnessUnavailableReason};
     matches!(
@@ -386,7 +399,7 @@ fn identity_refusal(error: &WalletError) -> bool {
     )
 }
 
-/// Request counts for the independent recovery allowances.
+/// The requests one call issued.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RecoveryRequests {
     /// Requests for attempt history, accounts and outcomes.
@@ -436,7 +449,8 @@ impl Budget {
         });
     }
 
-    /// Charges one request before its await.
+    /// Charges one request before it is sent, so a failed or timed-out request counts
+    /// too.
     fn charge(&mut self, shared: bool) -> Result<(), ReadFailure> {
         if Instant::now() >= self.deadline {
             self.failed(RecoveryReason::Deadline);
@@ -503,7 +517,7 @@ impl Budget {
     }
 }
 
-/// A canonical ledger answer, including explicit missing values.
+/// One endpoint's ledger answer. An absent value is `None`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 struct LedgerAnswer {
     /// The ledger that supplies the expiry observation.
@@ -548,15 +562,12 @@ const MISSING_FIELD: &str = "missing_field";
 /// The detail of a creation time that is negative or does not parse.
 const INVALID_TIME: &str = "invalid_time";
 
-/// Encodes a raw `createdAt` value as canonical Unix seconds.
-///
-/// An absent value is `None`. A non-negative JSON integer, or a string of
-/// decimal digits that fits a `u64`, is valid. Every other value, a
-/// negative or fractional number included, is [`INVALID_TIME`].
+/// Reads a raw `createdAt` value as Unix seconds. An absent value is `None`.
 ///
 /// # Errors
 ///
-/// [`INVALID_TIME`] for a present value that is not a valid time.
+/// [`INVALID_TIME`] for a present value that is neither a non-negative JSON
+/// integer nor a string of decimal digits that fits a `u64`.
 fn canonical_time(raw: Option<&serde_json::Value>) -> Result<Option<u64>, &'static str> {
     match raw {
         None | Some(serde_json::Value::Null) => Ok(None),
@@ -570,11 +581,11 @@ fn canonical_time(raw: Option<&serde_json::Value>) -> Result<Option<u64>, &'stat
     }
 }
 
-/// A canonical transaction answer, in its fixed field order.
+/// One endpoint's transaction answer. The evidence digest covers its serialized
+/// form, so the field order is fixed.
 ///
-/// Missing values serialize as `null` and integers as JSON numbers. String
-/// fields keep the endpoint's text byte for byte. A creation time that is
-/// not valid serializes as `null` and sets [`Self::time_defect`].
+/// Text fields keep the endpoint's text byte for byte. An invalid creation time
+/// serializes as `null` and sets [`Self::time_defect`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(super) struct OutcomeAnswer {
     /// The status text.
@@ -599,7 +610,6 @@ pub(super) struct OutcomeAnswer {
 }
 
 impl OutcomeAnswer {
-    /// The canonical answer of one observed `getTransaction` read.
     #[must_use]
     fn from_observed(observed: &crate::ObservedTransaction) -> Self {
         let (created_at, time_defect) = match canonical_time(observed.created_at.as_ref()) {
@@ -619,9 +629,7 @@ impl OutcomeAnswer {
         }
     }
 
-    /// The first defect that keeps the answer from deciding: an invalid
-    /// time, then a missing field. An inclusion needs every field; an
-    /// absence needs its status and both coverage ledgers.
+    /// The first defect that keeps the answer from deciding.
     #[must_use]
     fn defect(&self) -> Option<&'static str> {
         if let Some(defect) = self.time_defect {
@@ -643,9 +651,9 @@ impl OutcomeAnswer {
         (!complete).then_some(MISSING_FIELD)
     }
 
-    /// The persisted evidence row: XDR texts become their SHA-256 digests.
-    /// The observed ledger is the answer's latest ledger, otherwise
-    /// `fallback`, the endpoint's shared observation; with neither, no row.
+    /// The stored evidence row, with XDR texts replaced by their SHA-256 digests. It is
+    /// observed at the answer's latest ledger, otherwise at `fallback`, the endpoint's
+    /// health observation. Without either there is no row.
     #[must_use]
     pub(super) fn row(
         &self,
@@ -673,7 +681,8 @@ impl OutcomeAnswer {
     }
 }
 
-/// A canonical account answer, in its fixed field order.
+/// One endpoint's account answer. The evidence digest covers its serialized form,
+/// so the field order is fixed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub(super) struct AccountAnswer {
     /// The account's sequence.
@@ -683,8 +692,7 @@ pub(super) struct AccountAnswer {
 }
 
 impl AccountAnswer {
-    /// The persisted evidence row, observed at the answer's latest ledger,
-    /// otherwise at `fallback`; with neither, no row.
+    /// The stored evidence row, observed like [`OutcomeAnswer::row`].
     #[must_use]
     pub(super) fn row(
         self,
@@ -704,20 +712,10 @@ impl AccountAnswer {
     }
 }
 
-/// The digest of ordered `[primary, oracle]` outcome answers.
-///
-/// # Errors
-///
-/// [`WindowStoreError::Invalid`] when the answers cannot be serialized.
 fn outcome_digest(answers: &[OutcomeAnswer; 2]) -> Result<[u8; 32], WindowStoreError> {
     ordered_digest(answers)
 }
 
-/// The digest of ordered `[primary, oracle]` account answers.
-///
-/// # Errors
-///
-/// [`WindowStoreError::Invalid`] when the answers cannot be serialized.
 fn account_digest(answers: &[AccountAnswer; 2]) -> Result<[u8; 32], WindowStoreError> {
     ordered_digest(answers)
 }
@@ -743,8 +741,8 @@ impl SharedObservation {
         }
     }
 
-    /// The observation both endpoints prove: the smaller latest ledger and
-    /// the smaller close time.
+    /// What both endpoints prove: the smaller latest ledger and the smaller close
+    /// time.
     fn paired(&self, other: &Self, now_ms: u64) -> WindowObservation {
         WindowObservation {
             ledger: self.report.latest_ledger.min(other.report.latest_ledger),
@@ -830,8 +828,8 @@ async fn history_for_bound(
         RecoveryMethod::GetLedgers,
         Some(target),
     );
-    // Retention shorter than the tip gap is a lagging answer; a saved upper
-    // bound neither selects nor vetoes the target.
+    // The target lies near the tip, so an endpoint that no longer retains it cannot
+    // serve the pair.
     let retention = RecoveryReason::Lagging;
     if target < shared.oldest {
         budget.failed(retention);
@@ -1014,7 +1012,8 @@ fn close_time_mismatch(primary: &Scan, oracle: &Scan) -> Option<(u32, u64, u64)>
     })
 }
 
-/// A pair of independently decoded post-expiry ledgers releases only the sequence.
+/// The sequence release when both endpoints report the same ledger with the same
+/// close time after `max_time`. It confirms no outcome.
 fn sequence_from_scans(primary: &Scan, oracle: &Scan) -> Option<SequenceReleaseInput> {
     let (Some(left), Some(right), Some(left_close), Some(right_close)) = (
         primary.upper,
@@ -1040,20 +1039,19 @@ pub(crate) enum DecidedTransition {
     Failed {
         /// The agreed outcome.
         outcome: AgreedOutcome,
-        /// The fee the chain charged, between zero and the envelope's cap.
+        /// The fee the chain charged, from zero to the envelope's cap.
         fee_charged: i64,
     },
-    /// Both endpoints prove the envelope can never apply.
+    /// Both endpoints prove that the envelope can never apply.
     NotIncluded(NotIncludedProof),
 }
 
-/// A recovery transition decided from one pass's two-endpoint evidence.
+/// A transition decided from one pass's two-endpoint evidence.
 ///
-/// Only this module constructs one, from a verified recovery snapshot. It
-/// binds the operation, the attempt, the exposed envelope digest, the
-/// snapshot generation and the evidence digest. The operation facade
-/// rechecks the generation and identity before any accounting, so a
-/// decision from a stale snapshot or for another attempt commits nothing.
+/// It binds the operation, the attempt, the exposed envelope digest, the snapshot
+/// generation and the evidence digest. The recorder checks the generation and the
+/// identity again before any accounting, so a decision from a stale snapshot or for
+/// another attempt commits nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CheckedRecoveryDecision {
     operation_id: OperationId,
@@ -1066,7 +1064,8 @@ pub(crate) struct CheckedRecoveryDecision {
     recovery: RecoveryUpdate,
 }
 
-/// A checked decision bound to an authenticated claim or legacy exposure.
+/// What a pass proved about a recovery subject without an operation attempt, bound
+/// to the subject and the snapshot generation.
 pub(super) struct CheckedSubjectDecision {
     pub(super) subject: [u8; 32],
     pub(super) generation: u64,
@@ -1077,6 +1076,8 @@ pub(super) struct CheckedSubjectDecision {
 }
 
 impl CheckedRecoveryDecision {
+    /// The decision for the attempt `link` that the subject's claim belongs to. `None`
+    /// when the subject has no decided outcome.
     pub(super) fn from_claim(
         subject: &CheckedSubjectDecision,
         link: super::operations::OperationLink,
@@ -1093,9 +1094,9 @@ impl CheckedRecoveryDecision {
             recovery: RecoveryUpdate::default(),
         })
     }
-    /// A decision about `attempt`'s classic exposure, from evidence whose
-    /// ordered answers hash to `evidence_digest` and whose deciding primary
-    /// and oracle ledgers are `ledgers`.
+    /// The decision about `attempt`'s classic exposure. `evidence_digest` covers the
+    /// ordered answers, and `ledgers` holds the deciding primary and oracle ledgers.
+    /// `None` for an x402 exposure.
     pub(super) fn new(
         attempt: &RecoveryAttempt,
         evidence_digest: [u8; 32],
@@ -1178,7 +1179,7 @@ const RESULT_MISMATCH: &str = "result_mismatch";
 enum OutcomeClass {
     /// Both endpoints report the same valid inclusion of the exposed envelope.
     Decided(DecidedTransition),
-    /// Both endpoints report the transaction missing, with coverage.
+    /// Both endpoints report the transaction missing and name their retained range.
     Absent,
     /// The answers differ or are invalid; the detail names why.
     Disagreement(&'static str),
@@ -1186,14 +1187,14 @@ enum OutcomeClass {
     Pending(&'static str),
 }
 
-/// Classifies the ordered `[primary, oracle]` transaction answers against
-/// `attempt`'s exposure.
+/// Classifies the `[primary, oracle]` transaction answers against `attempt`'s
+/// exposure.
 ///
-/// An inclusion decides only when both endpoints report the same status,
-/// ledger, close time and the exposed transaction hash, and byte-equal
-/// envelope and result texts. The envelope text must hash to the exposed
-/// digest, and both XDRs must decode. The result code must agree with the
-/// status, and the charged fee must lie between zero and the envelope's cap.
+/// An inclusion decides only when both endpoints report the same status, ledger,
+/// close time and envelope and result texts, and the exposed transaction hash. The
+/// envelope text must hash to the exposed digest, and both XDR texts must decode.
+/// The result code must agree with the status, and the charged fee must lie from
+/// zero to the envelope's cap.
 #[must_use]
 fn classify_outcome(attempt: &RecoveryAttempt, answers: &[OutcomeAnswer; 2]) -> OutcomeClass {
     let ExposureIdentity::Classic {
@@ -1207,7 +1208,10 @@ fn classify_outcome(attempt: &RecoveryAttempt, answers: &[OutcomeAnswer; 2]) -> 
     classify_outcome_identity(*tx_hash, Some(*envelope_sha256), None, answers)
 }
 
-/// The shared inclusion classifier also accepts an authenticated unsigned claim.
+/// [`classify_outcome`] for a transaction hash. `signed` is the digest of the
+/// exposed envelope. A claim that never bound its signed envelope passes `claimed`
+/// instead, and the included transaction must then match the claimed unsigned
+/// identity.
 fn classify_outcome_identity(
     tx_hash: [u8; 32],
     signed: Option<[u8; 32]>,
@@ -1362,23 +1366,26 @@ fn classify_outcome_identity(
     })
 }
 
-/// The account answers of one pass: both endpoints', or the defect that
-/// keeps them from deciding.
+/// The account answers of both endpoints, or the defect that keeps them from
+/// deciding.
 type AccountRead = Result<[AccountAnswer; 2], &'static str>;
 
 /// The detail of an account answer below its endpoint's readiness ledger.
 const ACCOUNT_LEDGER_REGRESSED: &str = "account.ledger_regressed";
 
-/// A typed missing account, eligible for history only when both peers agree.
+/// The detail of an account the endpoint reports missing. Only when both report it,
+/// as after an account merge, may the history decide instead.
 const ACCOUNT_NOT_FOUND: &str = "account.not_found";
 
+/// The recorded sequence release, when both endpoints named the same ledger.
 fn matched_sequence_release(attempt: &RecoveryAttempt) -> Option<SequenceReleaseInput> {
     attempt
         .sequence_release
         .filter(|release| release.primary_ledger == release.witness_ledger)
 }
 
-/// Only a scan already durable before this run's hash reads can decide history.
+/// The end of a scan that was complete before this run read the transaction hash.
+/// Only such a scan can decide: the later absences then cover its whole interval.
 fn complete_history_end(
     run: &WireRecoveryRun,
     attempt: &RecoveryAttempt,
@@ -1390,22 +1397,22 @@ fn complete_history_end(
         .and_then(|scan| scan.end.map(|(ledger, _)| ledger))
 }
 
-/// Proves `attempt` not included, from a recorded sequence release and a
-/// positive finite `max_time`, by one of two branches.
+/// Proves that `attempt` was not included, after a recorded sequence release and
+/// for a finite positive `max_time`. The caller passes two absent outcomes.
 ///
-/// The account branch needs both account sequences strictly below the
-/// attempt's and each account ledger at or past that endpoint's expiry
-/// ledger. The complete-history branch needs two covered absences whose
-/// oldest ledgers reach back to the pre-exposure ledger and whose latest
-/// ledgers reach the stored scan end, with intact history. A regressed or
-/// failed account read decides nothing and falls back to nothing. A read
-/// that succeeds without both sequences below the attempt's, such as one
-/// that shows the sequence used, proves nothing by sequence and falls back
-/// to the complete-history branch.
+/// 1. By account: both account sequences lie strictly below the attempt's, in
+///    ledgers at or past the release. The transaction then neither ran nor can
+///    run.
+/// 2. By complete history: both endpoints retain the ledgers from the
+///    pre-exposure ledger to the end of the scan and report the transaction
+///    absent, and no earlier read lost history.
+///
+/// An account read that fails or regresses proves nothing and stops here. An
+/// account whose sequence reached the attempt's leaves the decision to the history.
 ///
 /// # Errors
 ///
-/// The pending detail when neither branch proves non-inclusion.
+/// The pending detail when neither way proves the non-inclusion.
 fn classify_non_inclusion(
     attempt: &RecoveryAttempt,
     outcome: &[OutcomeAnswer; 2],
@@ -1487,23 +1494,23 @@ fn classify_non_inclusion(
     }
 }
 
-/// The one transition a pass's evidence yields for an attempt, by priority.
+/// What a pass's evidence yields for an attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Observed {
     /// An outcome or a non-inclusion decides the attempt.
     Decided(DecidedTransition),
     /// The first sequence release, from the ledger scans.
     SequenceReleased(SequenceReleaseInput),
-    /// An outcome disagreement, which blocks every lower transition.
+    /// The outcomes disagree. Nothing below an outcome is then decided.
     Disagreement(&'static str),
     /// Nothing decides yet.
     Pending(&'static str),
 }
 
-/// Selects at most one transition for `attempt`: an outcome first, then the
-/// first sequence release from `sequence`, then non-inclusion. An outcome
-/// disagreement blocks the sequence release and non-inclusion. An already
-/// recorded matched sequence release is skipped and its proof kept.
+/// Selects at most one transition for `attempt`: an outcome, then the first
+/// sequence release from `sequence`, then a non-inclusion. An outcome disagreement
+/// blocks both of the latter, because one endpoint may have seen the inclusion. A
+/// recorded matched release is kept and not replaced.
 #[must_use]
 fn observe(
     attempt: &RecoveryAttempt,
@@ -1539,52 +1546,52 @@ fn observe(
     }
 }
 
-/// Results of a bounded recovery pass, separate from legacy reconciliation counts.
+/// The results of a bounded recovery call.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
     /// Requests issued under each allowance.
     pub requests: RecoveryRequests,
-    /// Completed evaluations; a refused later write may also have committed.
+    /// The attempts whose evaluation was committed. After a refused commit, one more may
+    /// have become durable.
     pub evaluated: usize,
     /// The first evidence this pass could not obtain or use.
     pub missing: Option<RecoveryFailure>,
-    /// Verified chain results and scheduling advice for retained classic attempts.
+    /// The verified results and scheduling advice of the retained classic attempts.
     pub attempts: Vec<RecoveryAttemptResult>,
-    /// The typed refusal, including whether state was unreadable.
+    /// The typed refusal. It says whether the state was unreadable.
     pub refusal: Option<RecoveryRefusal>,
-    /// Verified chain result or missing-evidence advice for a wallet-owned
-    /// subject without a retained operation attempt.
+    /// The verified result of a recovery subject without a retained operation
+    /// attempt.
     pub(crate) subject: Option<RecoverySubjectResult>,
 }
 
-/// An attempt's verified state or an ephemeral refusal before reservation.
+/// One attempt's verified state.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryAttemptResult {
     /// The authenticated transaction hash.
     pub tx_hash: [u8; 32],
-    /// The chain result or evidence collection advice.
+    /// The chain result, or advice on the missing evidence.
     pub(crate) result: RecoveryResult,
-    /// The existing authenticated decision and projection acknowledgement.
+    /// The committed decision, with the state of its receipt projection.
     pub(crate) settlement: Option<super::operations::CommittedDecision>,
-    /// Spent reservations, when interpreted authenticated metadata supplies them.
+    /// The spent reservations, when the stored run could be interpreted.
     pub(crate) reservations: Option<u8>,
-    /// The next unread ledger, when an authenticated scan supplies it.
+    /// The next ledger of the stored history scan.
     next_unread: Option<u32>,
     /// The owning operation.
     operation_id: OperationId,
     /// The attempt index.
     attempt_index: u32,
-    /// The authenticated lower bound needed by a future complete-history proof.
+    /// The ledger a complete history must start at.
     history_start: Option<u32>,
-    /// Normalized scheduling state, including resolved decisions.
+    /// The scheduling state.
     pub(crate) view: RecoveryRunView,
-    /// The contextual stop; prefix stops are advice and are not persisted.
+    /// The last stop. A stop before the reservation is advice and is not stored.
     pub stop: Option<RecoveryStop>,
-    // Whether the driver can select the attempt: an undecided classic exposure
-    // in `Sending`, `SentOutcomeUnknown`, or `Cancelled`. Otherwise no status
-    // call makes progress.
+    // Whether recovery can select the attempt. When it cannot, no status call makes
+    // progress.
     selectable: bool,
 }
 
@@ -1614,8 +1621,8 @@ pub async fn recover_sequences(
     recover_outcomes(store, profile, pair, writer, tx_hash).await
 }
 
-/// A failed commit can select either durable image. One verified read
-/// after the refusal describes all selected sequences.
+/// Describes the selected sequences after a refused commit, from one verified read.
+/// A failed commit can leave either the old or the new image.
 fn sequence_failure_detail(status: &OperationStatus<'_>, attempts: &[RecoveryAttempt]) -> String {
     let (states, refusal) = match status.sequence_release_states(attempts) {
         Ok(states) => (states, String::new()),
@@ -1632,11 +1639,9 @@ fn sequence_failure_detail(status: &OperationStatus<'_>, attempts: &[RecoveryAtt
     )
 }
 
-/// Wraps a store refusal of the reservation, the release or stop, the
-/// decision write or a native release in the verified progress of
-/// `selected`, with `; decided: N` when N of them hold a committed
-/// decision, and `; native releases: N of M` when N of the M `candidates`
-/// no longer owe a release. Every other refusal returns unchanged.
+/// Adds the verified progress of `selected` to a store refusal: its released and held
+/// sequences, the released native `candidates`, and the attempts with a committed
+/// decision. Any other refusal returns unchanged.
 fn progress_context(
     status: &OperationStatus<'_>,
     selected: &[RecoveryAttempt],
@@ -1676,8 +1681,8 @@ fn progress_context(
     error.with_context(detail)
 }
 
-/// One attempt's evaluated pass: its evidence commit and, when the evidence
-/// decides it, the decided transition with its digest and deciding ledgers.
+/// One evaluated attempt: the evidence to commit and, when it decides, the
+/// transition with its digest and deciding ledgers.
 struct Evaluated {
     attempt: RecoveryAttempt,
     input: EvidenceInput,
@@ -1685,9 +1690,8 @@ struct Evaluated {
     stop: Option<RecoveryStop>,
 }
 
-/// Reads one account through the attempt allowance. The inner error is
-/// the pending detail, with the regression code apart from every other
-/// failure; the outer error is the pass deadline.
+/// Reads one account through the attempt allowance. The inner error is the pending
+/// detail. The outer error is the call deadline.
 async fn account_read(
     client: &StellarRpcClient,
     account: &str,
@@ -1737,10 +1741,9 @@ async fn account_read(
     }
 }
 
-/// The evidence rows of the answers that `read` marks as read when the
-/// other endpoint's read failed. The missing side hashes as an all-null
-/// answer, so the digest names the pair as read. No decision follows from
-/// these rows.
+/// The evidence rows of the endpoints marked in `read`, when the other endpoint's
+/// read failed. The missing side hashes as an all-null answer. No decision follows
+/// from these rows.
 fn partial_rows(
     answers: &[OutcomeAnswer; 2],
     read: [bool; 2],
@@ -1767,9 +1770,9 @@ fn partial_rows(
     .collect())
 }
 
-/// The evidence row of the one account answer read when the other endpoint's
-/// account read failed. The failed side hashes as an all-null answer. A
-/// complete or empty pair yields no rows, and no decision follows from them.
+/// The evidence row of the one account answer, when the other endpoint's account read
+/// failed. The failed side hashes as an all-null answer. No decision follows from
+/// this row.
 fn partial_account_rows(
     reads: [Result<AccountAnswer, &'static str>; 2],
     shared_ledgers: (Option<u32>, Option<u32>),
@@ -1792,8 +1795,8 @@ fn partial_account_rows(
     .collect())
 }
 
-/// Evaluates one attempt from its transaction answers, the sequence scans
-/// and, after a recorded release, the account answers.
+/// Evaluates one attempt from its transaction answers, its ledger reads and, after a
+/// recorded release, the account answers.
 #[allow(
     clippy::too_many_arguments,
     reason = "the observations and the durable history gate"
@@ -1808,10 +1811,9 @@ fn evaluate_outcome(
     detail: &str,
     history_end: Option<u32>,
 ) -> Result<Evaluated, WindowStoreError> {
-    // A transaction answer whose retention starts after the pre-exposure
-    // ledger proves history loss. The sticky flag is set before
-    // classification and persists with the pass state, also for an attempt
-    // whose sequence release is already recorded.
+    // An endpoint whose retention starts after the pre-exposure ledger could have
+    // dropped the inclusion. The flag is set before the classification, and it is
+    // stored, so no later pass takes the history for complete.
     let mut seen = attempt.clone();
     if let Some(answers) = &outcome
         && answers.iter().any(|answer| {
@@ -1900,8 +1902,8 @@ fn evaluate_outcome(
             } else {
                 update.disagreements = attempt.recovery.disagreements;
                 update.last_outcome = Some("evidence_pending".to_owned());
-                // Without an answer pair, the pass's own detail, such as an
-                // unreachable endpoint, names why nothing decides.
+                // Without both answers, the caller's detail names why nothing decides, such as
+                // an unreachable endpoint.
                 update.diagnostic = Some(if outcome_read {
                     observed.to_owned()
                 } else {
@@ -1932,6 +1934,9 @@ fn run_view(attempt: &RecoveryAttempt, now: u64) -> RecoveryRunView {
     )
 }
 
+/// The stored stop of a pass: from `failure` when a read failed, otherwise from
+/// `reason` and `stage`. An automatic stop gets its next retry time, which for an
+/// unexpired envelope is not before its expiry.
 fn contextual_stop(
     failure: Option<RecoveryFailure>,
     reason: RecoveryStopReason,
@@ -2038,18 +2043,22 @@ fn contextual_stop(
 
 struct Driver<'a> {
     requirements: ProtectionRequirements,
-    /// The surface the audit rows of this call name.
     surface: RecoverySurface,
     store: &'a PersistedWindowStore,
     profile: &'a Profile,
     writer: &'a Arc<Mutex<AuditWriter>>,
-    /// An explicit request may reserve an eligible stopped attempt early.
+    /// Whether an explicit request may run a stopped attempt before its retry time.
     retry: bool,
-    /// The release obligations this call may release once proved due.
+    /// The obligations this call may release once both endpoints prove them due.
     candidates: &'a [ReleaseObligation],
 }
 
 impl Driver<'_> {
+    /// Reads `attempt` again and checks that this run still owns it.
+    ///
+    /// # Errors
+    ///
+    /// `Invalid` when the exposure or the stored run changed.
     fn fresh(
         &self,
         attempt: &RecoveryAttempt,
@@ -2074,7 +2083,8 @@ impl Driver<'_> {
             })
     }
 
-    /// Commits one run write and appends its transitions to `committed`.
+    /// Commits one run write. The transitions it committed go to `committed`, even when
+    /// a later part of the write refuses.
     fn write(
         &self,
         committed: &mut CommittedBatch,
@@ -2099,11 +2109,11 @@ impl Driver<'_> {
         written
     }
 
-    /// Releases each candidate that the verified pair proves due at its
-    /// paired observation, through the window's own recheck and atomic
-    /// release, without the operator's clear. Each release starts only
-    /// before the call deadline and while both observations are fresh; a
-    /// committed release stands when a later one stops or refuses.
+    /// Releases each candidate that both endpoints prove due, without an operator's
+    /// clear. The window checks each one again under its lock.
+    ///
+    /// A release starts only before the call deadline and while both observations are
+    /// fresh. A committed release stands when a later one stops or refuses.
     fn release_due(
         &self,
         committed: &mut CommittedBatch,
@@ -2167,7 +2177,7 @@ impl Driver<'_> {
     }
 }
 
-/// What one driver call returns besides its durable writes.
+/// What one call returns besides its durable writes.
 struct Collected {
     /// The reached attempts, each reserved and then stopped or decided.
     evaluated: Vec<Evaluated>,
@@ -2175,15 +2185,14 @@ struct Collected {
     requests: RecoveryRequests,
     /// The first evidence the call could not obtain or use.
     missing: Option<RecoveryFailure>,
-    /// The ephemeral cause that left the remaining attempts unreached.
+    /// The cause that left the remaining attempts unread. It is not stored.
     unreached: Option<RecoveryFailure>,
 }
 
-/// Runs the shared prefix, releases the due `driver.candidates`, then
-/// reserves, stops or decides each reached attempt of `attempts`, at most
-/// four, within the attempt and shared allowances and the call deadline.
-/// With `driver.retry`, an eligible stopped attempt reserves a fresh
-/// explicit run even before its retry time.
+/// Checks both endpoints, releases the due candidates of `driver`, then reserves and
+/// stops or decides each of `attempts` that is due, within the request allowances
+/// and the call deadline. With `driver.retry`, an eligible stopped attempt runs
+/// before its retry time.
 async fn collect_outcomes(
     driver: &Driver<'_>,
     pair: &EndpointPair<'_>,
@@ -2276,8 +2285,7 @@ async fn collect_outcomes(
             .and_then(|r| r.record())
             .and_then(|r| r.scan.clone())
             .filter(|_| !explicit || explicit_retry_keeps_scan(&view));
-        // An explicit run takes reservation slot one; this reservation write
-        // replaces the previous usage, so no separate counter write exists.
+        // An explicit run starts the count of automatic runs again.
         let spent = if explicit {
             0
         } else {
@@ -2311,6 +2319,8 @@ async fn collect_outcomes(
             stop: None,
             scan: saved_scan,
         };
+        // Refuses before the reservation when the stop of this run could not name its
+        // retry time.
         recovery_retry_time(run.run_deadline_ms, run.consecutive_stops)?;
         driver.write(
             committed,
@@ -2487,7 +2497,6 @@ async fn collect_outcomes(
                 ),
             )?;
             accounts = if absent_accounts {
-                // Both failures came from typed absence in this account pair.
                 budget.failure = None;
                 None
             } else {
@@ -2539,6 +2548,7 @@ async fn collect_outcomes(
             && budget.failure.is_none()
             && let Some(release) = matched_sequence_release(&owned)
         {
+            // The scan may use the whole call's allowance, so later attempts may stay unread.
             budget.attempt_limit = ATTEMPT_REQUESTS;
             let tips = [scans.0.as_ref(), scans.1.as_ref()]
                 .map(|scan| scan.and_then(|s| s.answer.latest_ledger).unwrap_or(0));
@@ -2588,7 +2598,7 @@ async fn collect_outcomes(
                 recovery.last_outcome = Some("evidence_pending".to_owned());
                 recovery.diagnostic = Some("coverage_required".to_owned());
             }
-            // A legacy release does not change an untimed run's hash-only stop.
+            // An untimed attempt keeps its own stop, since no coverage can expire it.
             if timed {
                 budget.context(
                     RecoveryEndpoint::Primary,
@@ -2719,8 +2729,7 @@ async fn collect_outcomes(
     })
 }
 
-/// Whether a `NOT_FOUND` answer has positive ordered oldest and latest
-/// ledgers and close times, with the latest ledger at or above `target`.
+/// Whether a `NOT_FOUND` answer names a valid retained range that reaches `target`.
 fn not_found_covers(observed: &crate::ObservedTransaction, target: Option<u32>) -> bool {
     let closes = (
         canonical_time(observed.oldest_ledger_close_time.as_ref()),
@@ -2763,40 +2772,32 @@ pub async fn recover_outcomes(
     .await
 }
 
-/// Runs bounded recovery over the four oldest runnable classic attempts.
-/// A hash selects one attempt, including its non-runnable scheduling result.
-/// Each reached attempt reserves a lease and can release and decide in this call.
-/// Reports also include retained classic attempts with no runnable work.
+/// Runs one bounded recovery call over the oldest runnable classic attempts.
 ///
-/// The same pass releases native obligations: x402 entries and terminal
-/// timed classic attempts that both endpoints prove due, at the smaller
-/// paired ledger and close time, before any classic attempt runs. A store
-/// with such candidates and no classic work still reads the shared
-/// prefix; untimed releases stay with the operator's clear. A hash selects
-/// only its own attempt's obligation. Obligations take no classic slot.
+/// A hash narrows the call to its attempt or, without one, to its subject without an
+/// operation attempt. The call reads a selected attempt only when it is due, when a
+/// changed configuration reopens it, or when `retry` starts an explicit run. An attempt
+/// that `retry` may not reserve keeps every selected attempt from being read.
 ///
-/// The shared prefix writes nothing. Production dispatch and targeted status
-/// recovery each call this driver once. Receipt replacement and
-/// acknowledgement remain separate.
+/// First, an exposed attempt that a crash left in `Sending` moves to
+/// `SentOutcomeUnknown`. Then the call checks both endpoints and releases the native
+/// obligations that both prove due, at the smaller of their ledgers and close times.
+/// Last, each due attempt reserves a lease and is stopped or decided. An untimed
+/// obligation needs the operator's clear and is not released here.
 ///
-/// Appends every transition its writes commit to `committed`. Transitions
-/// committed before a later refusal stay there. With `retry`, the
-/// hash-selected attempt may start an explicit run; the untargeted
-/// selection reads only runnable attempts and ignores it. `surface` names
-/// the caller in the audit rows of checked subjects.
+/// The caller replaces the receipts and acknowledges the decisions afterwards. Every
+/// committed transition is appended to `committed` and stays there after a later
+/// refusal. `surface` names the caller in the audit rows of checked subjects.
 ///
-/// The driver binds no host. Protected recovery requires a `pair` whose
-/// hosts the enablement verified in the same process.
+/// The call verifies no host. Protected recovery requires a `pair` whose hosts the
+/// enablement verified in the same process.
 ///
 /// # Errors
-/// Returns snapshot, audit and commit errors. An endpoint on another network
-/// or protocol refuses the pass before any commit. A store refusal of the
-/// reservation, the release or stop, the decision write or a native release
-/// returns [`RecoveryError::Context`] around the store root, with the
-/// verified progress of the selected attempts, `; decided: N` when N of
-/// them hold a committed decision, and `; native releases: N of M` when
-/// the pass had M release candidates. Releases committed before a refusal
-/// stand.
+///
+/// Returns snapshot, audit and commit errors. An endpoint on another network or
+/// protocol refuses before any attempt is reserved, released or decided. A store
+/// refusal of a later write returns [`RecoveryError::Context`] with the verified
+/// progress. What was committed before a refusal stands.
 #[allow(
     clippy::too_many_arguments,
     reason = "the pass arguments plus the audited surface and the caller's batch"
@@ -2887,8 +2888,8 @@ async fn recover_reported(
     if attempts.is_empty() && candidates.is_empty() {
         return RecoveryReport::read(&status, tx_hash, now_ms).map_err(RecoveryError::from);
     }
-    // A refused explicit request selects no attempt, so neither the due
-    // advice nor a configuration reopening reaches a hash read or a write.
+    // A refused explicit request selects no attempt, so it neither reads nor
+    // writes for one that is due anyway.
     let refused = retry
         && attempts
             .iter()
@@ -3022,9 +3023,12 @@ async fn recover_reported(
     Ok(report)
 }
 
-/// Uses the common classifiers and run bounds for authenticated claims and orphan exposures.
-/// Appends every transition its writes commit to `committed`, also when a
-/// later step refuses.
+/// Runs one bounded pass over a recovery subject without an operation attempt: a
+/// signed claim, or an exposure no operation owns. It decides from an inclusion and
+/// can release the sequence, but proves no non-inclusion.
+///
+/// Every transition its writes commit is appended to `committed`, also when a later
+/// step refuses.
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -3338,11 +3342,12 @@ async fn recover_detached(
     Ok(report)
 }
 
-/// Runs `claim` under the window lock with the committed sequence releases
-/// and the approval carriers of `operation`, the operation the claim
-/// continues. The `_writer` borrow proves the caller holds the audit writer
-/// guard, so the order stays writer, window, then the receipt lock `claim`
-/// takes.
+/// Runs `claim` under the window lock with the committed sequence releases and the
+/// approval carriers of `operation`, the operation the claim continues.
+///
+/// The window is verified first, so an unverifiable one refuses before `claim`. The
+/// `_writer` borrow proves that the caller holds the audit writer, which keeps the
+/// lock order: writer, window, then the receipt lock that `claim` takes.
 pub(crate) fn with_sequence_releases<T>(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -3359,23 +3364,23 @@ pub(crate) fn with_sequence_releases<T>(
     )))
 }
 
-/// Independent submission provenance and the primary accounting observation.
+/// What a submission observed before it exposed its transaction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SubmissionObservation {
-    /// The minimum latest ledger, absent when either endpoint read fails.
+    /// The smaller latest ledger of both endpoints, where a complete history must start.
+    /// `None` without an oracle answer.
     pub pre_exposure_ledger: Option<u32>,
-    /// The valid primary observation, independent of oracle availability.
+    /// The primary's observation, which does not depend on the oracle. `None` when the
+    /// clock could not be read.
     pub observation: Option<WindowObservation>,
 }
 
-/// Records optional recovery provenance from a mandatory primary readiness
-/// `report` and one bounded oracle ledger read under `deadline`.
+/// Observes the ledger bounds before a submission, from the primary's readiness
+/// `report` and at most two oracle requests under `deadline`.
 ///
-/// The caller must establish primary readiness before calling this helper; no
-/// primary RPC request is issued here. The oracle ledger read starts at the
-/// oracle's own latest ledger, so an oracle behind the primary still yields
-/// its bound. An unavailable oracle read leaves `pre_exposure_ledger` absent
-/// without weakening the primary readiness gate.
+/// The caller must have passed the primary readiness check, since no primary request is
+/// sent here. A failed oracle read does not stop the submission: it leaves
+/// `pre_exposure_ledger` absent, and recovery can then prove no complete history.
 pub async fn submission_observation(
     oracle: Option<&StellarRpcClient>,
     report: &OperationalReport,
@@ -3398,11 +3403,10 @@ pub async fn submission_observation(
     }
 }
 
-/// The deadline of the submission's oracle bound read.
+/// The deadline of the oracle read before a submission.
 ///
-/// The read takes at most half of `authorization`'s remaining lifetime and at
-/// most the one-ledger read timeout, so a slow oracle leaves the
-/// authorization the rest of its lifetime for signing and the send.
+/// It is at most half of `authorization`'s remaining lifetime and at most the
+/// one-ledger read timeout, so a slow oracle leaves time to sign and send.
 #[must_use]
 pub fn bound_read_deadline<C: crate::CheckedChain>(
     authorization: &crate::checked::authorization::Authorization<
@@ -3417,7 +3421,8 @@ pub fn bound_read_deadline<C: crate::CheckedChain>(
     Instant::now() + share.min(crate::operational::LEDGER_READ_TIMEOUT)
 }
 
-/// Reads the oracle's latest ledger, then one ledger from it.
+/// The oracle's latest ledger, from an answer that also names a valid retained
+/// range.
 async fn oracle_latest_ledger(client: &StellarRpcClient, deadline: Instant) -> Option<u32> {
     let latest =
         crate::operational::await_before_deadline(deadline, client.inner.get_latest_ledger())

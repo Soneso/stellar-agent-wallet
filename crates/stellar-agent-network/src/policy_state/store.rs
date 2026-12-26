@@ -1,6 +1,5 @@
-//! [`PersistedWindowStore`]: the HMAC-protected, single-writer, atomic-write
-//! per-profile policy window-state file. See the module-level docs in
-//! [`super`] for the wire format, integrity, and concurrency design.
+//! The authenticated per-profile window-state file and its transitions.
+//! [`super`] documents the wire format, integrity, and concurrency design.
 
 use std::collections::HashMap;
 use std::fs;
@@ -106,24 +105,18 @@ impl<'de> serde::Deserialize<'de> for StoredDestinations {
     }
 }
 
-/// HMAC tag length in bytes.
 const HMAC_TAG_LEN: usize = 32;
 
-/// HMAC context-separation label for the window-state store's v1 wire
-/// format. A tag computed under this label cannot verify under a different
-/// context.
+/// Separates this file's tag from every other use of an HMAC key.
+/// Its `v1` names the tag input, not the wire version.
 const HMAC_CONTEXT_LABEL: &[u8] = b"stellar-agent-policy-window/v1/body\x00";
 
-/// Retention ceiling: the largest window a criterion supports (`"1w"`), in
-/// milliseconds. Confirmed windowed entries older than `now_ms - RETENTION_MS`
-/// are pruned by writes that call [`prune_stale`] (recording, admission, and
-/// rewrite paths), not every commit. Final released total-budget rows age
-/// out the same way; how counted total-budget rows age is stated at
-/// [`prune_stale`].
+/// Retention ceiling in milliseconds: the largest window a criterion supports
+/// (`"1w"`). [`prune_stale`] owns what ages out under it.
 pub(crate) const RETENTION_MS: u64 =
     stellar_agent_core::policy::v1::criteria::per_period_cap::MAX_SUPPORTED_WINDOW_SECS * 1_000;
 
-/// Bounds the chain-time observation independently of the transport timeout.
+/// Bounds the `getLedgers` read of a pass independently of the transport timeout.
 const LEDGER_OBSERVATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Bounds pre-policy signed-intent witness acquisition independently of transport timeouts.
@@ -131,15 +124,11 @@ const POLICY_OBSERVATION_TIMEOUT: std::time::Duration = std::time::Duration::fro
 
 /// Chain observations and RPC allowance shared by one reconciliation pass.
 ///
-/// The observations belong to the primary endpoint, the one the testnet
-/// release rule asks; a mainnet pass sends no chain request. They are keyed
-/// to that client, so values read from one endpoint are never applied to an
-/// answer of another.
+/// The observations are keyed to one client, so a value read from one
+/// endpoint never decides an answer of another.
 struct ReconcilePass {
     remaining: usize,
     spent: usize,
-    /// The id of the client whose retention floor and chain time the pass
-    /// holds.
     observed: Option<u64>,
     oldest_ledger: Option<u32>,
     chain: Option<(u32, u64)>,
@@ -151,8 +140,8 @@ struct ReconcilePass {
 }
 
 impl ReconcilePass {
-    /// A pass over `budget` reservations: three reads per reservation and
-    /// two shared reads, the retention floor and the chain time.
+    /// Three reads per reservation and two shared reads: the retention floor
+    /// and the chain time.
     fn new(budget: usize) -> Self {
         let (per_reservation, shared) = (3, 2);
         Self {
@@ -168,8 +157,6 @@ impl ReconcilePass {
         }
     }
 
-    /// Records the failed read of an endpoint, keeping the first one the pass
-    /// met.
     fn fail(&mut self, client: &crate::client::StellarRpcClient, error: NetworkError) {
         if self.failure.is_none() {
             self.failure = Some(ReconcileFailure::of_read(client, error));
@@ -186,8 +173,7 @@ impl ReconcilePass {
     }
 
     /// Reads `client`'s retention floor and latest ledger close time once per
-    /// pass. Asked about another client, the pass drops what it holds and
-    /// observes that client instead.
+    /// pass. Another client drops what the pass holds.
     async fn observe(&mut self, client: &crate::client::StellarRpcClient) {
         if self.observed == Some(client.id()) {
             return;
@@ -253,7 +239,6 @@ impl ReconcilePass {
     }
 }
 
-/// The reason prefix of a failed `getLedgers` call.
 const GET_LEDGERS_FAILED: &str = "getLedgers failed: ";
 
 /// Legacy wire version without authorization history.
@@ -264,15 +249,14 @@ pub(super) const WIRE_VERSION_LEDGER: u32 = 4;
 
 /// Highest wire-format version this build reads.
 ///
-/// A file written by a newer build carries records this one cannot account
-/// for, so it is refused rather than read with the fields it happens to
-/// recognise.
+/// A newer file can carry records this build cannot account for, so the read
+/// refuses it instead of using the fields it recognizes.
 pub(super) const WIRE_VERSION_MAX: u32 = WIRE_VERSION_X402_HOME_DOMAIN;
 
 /// Wire version carrying the home domain of authenticated x402 operations.
 pub(super) const WIRE_VERSION_X402_HOME_DOMAIN: u32 = 23;
 
-/// Authenticated pair ownership, envelope identities and checked release provenance.
+/// Wire version carrying pair ownership, envelope identities, and checked release provenance.
 pub(crate) const WIRE_VERSION_PAIR_OWNERSHIP: u32 = 22;
 
 /// Wire version binding the accounting network on every snapshot.
@@ -306,7 +290,8 @@ pub(super) const WIRE_VERSION_TOTAL_EPOCH: u32 = 12;
 /// Wire version carrying authenticated recovery run objects.
 pub(super) const WIRE_VERSION_RECOVERY_RUN: u32 = 13;
 
-/// Wire version carrying payment destination provenance on reservations, consumptions, and accounting expiries.
+/// Wire version carrying payment destination provenance on reservations,
+/// consumptions, and accounting expiries.
 const WIRE_VERSION_DESTINATION: u32 = WIRE_VERSION_RECOVERY_RUN + 1;
 
 /// Wire version carrying final total-budget charges and their settled sums.
@@ -322,13 +307,13 @@ pub(super) const WIRE_VERSION_CANONICAL_LINEAGE: u32 = 17;
 /// refuse it, so no build without the retention rule rewrites a covered file.
 pub(super) const WIRE_VERSION_NATIVE_COVERAGE: u32 = 18;
 
-/// Wire version retaining canonical C payment destination provenance.
+/// Wire version carrying contract (`C...`) payment destinations.
 pub(super) const WIRE_VERSION_CONTRACT_DESTINATION: u32 = 19;
 
 /// Wire version carrying explicit operation protection provenance.
 pub(super) const WIRE_VERSION_OPERATION_PROVENANCE: u32 = 20;
 
-/// Explicit retained approval origin.
+/// Wire version carrying explicit approval protection provenance.
 pub(super) const WIRE_VERSION_APPROVAL_PROVENANCE: u32 = 21;
 
 fn has_contract_destination(wire: &WireFile) -> bool {
@@ -355,11 +340,11 @@ fn has_contract_destination(wire: &WireFile) -> bool {
         })
 }
 
-/// Selects the format required by stored fields and retains each committed floor.
+/// Selects the lowest format from version 12 that holds the stored fields,
+/// and never one below `committed`.
 ///
-/// The `WIRE_VERSION_*` constants name field requirements. Successor commits
-/// that establish native coverage select at least `WIRE_VERSION_NATIVE_COVERAGE`.
-/// Re-signing preserves the existing body and does not use this selector.
+/// The committed floor stands after its field disappears, so a build that
+/// lacks the field's rules cannot read a file that once carried it.
 pub(in crate::policy_state) fn select_wire_version(wire: &WireFile, committed: Option<u32>) -> u32 {
     if committed.is_some_and(|version| version >= WIRE_VERSION_X402_HOME_DOMAIN)
         || operations::has_x402_home_domain(wire)
@@ -443,59 +428,58 @@ pub(in crate::policy_state) fn select_wire_version(wire: &WireFile, committed: O
     }
 }
 
-/// How many reservations one reconciliation pass settles.
+/// How many reservations one reconciliation pass examines.
 ///
 /// A value verb runs a pass before its policy gate, so this bounds the extra
-/// round trips it can spend: at most this many reservations, each costing at
-/// most three transaction/account reads, plus one shared retention query and
-/// one ledger observation. Every RPC consumes that pass's `3 * budget + 2`
-/// allowance, including the ledger observation. On mainnet the legacy reconciliation pass sends no chain request and keeps unexpired reservations pending.
+/// round trips: at most three transaction and account reads per reservation,
+/// plus one retention read and one ledger read per pass.
 pub const RECONCILE_BUDGET: usize = 5;
 
-/// How long a reservation must stand before a reconciliation pass looks at it.
+/// How long, in milliseconds, a reservation stands before
+/// [`PersistedWindowStore::reconcile_due`] examines it.
 ///
-/// Below this age no release branch can fire: a transaction whose sequence is
-/// not yet consumed and whose time bound has not passed is still applicable,
-/// and asking about it only costs round trips.
+/// The submission of a younger reservation can still be in progress, so asking
+/// about it costs round trips. An accounting expiry due earlier also waits for
+/// this age. [`PersistedWindowStore::reconcile_one`] applies no minimum age.
 pub const RECONCILE_MIN_AGE_MS: u64 = 300_000;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Wire format
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Whether a record counts spend the chain has confirmed, or spend a
-/// submission has reserved while its outcome is still open.
+/// How a record counts, and what is known about its transaction.
 ///
-/// Both count against a window criterion: a submission that has been sent may
-/// apply, so the operator's cap has to hold against it until the chain says
-/// otherwise.
+/// `Pending` and `Exposure` count against a windowed criterion because sent
+/// bytes may apply: the operator's cap holds until a checked decision or the
+/// accounting horizon ends them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum RecordStatus {
-    /// The transaction reached a ledger. Version 1 records default to
-    /// confirmed spend so their window accounting remains defined.
+    /// Spend the wallet treats as final: a checked chain success or fee, or an
+    /// admitted authorization. Version 1 records carry no status and
+    /// deserialize as this one.
     #[default]
     Confirmed,
-    /// A signed transaction was sent and its outcome is not known yet.
+    /// Reserved for a signed transaction whose outcome is not known. The
+    /// record is written before the send.
     Pending,
-    /// A reported success retains uncertain exposure through its accounting horizon.
+    /// An endpoint reports success; the spend still counts through its
+    /// accounting horizon.
     Exposure,
     /// All affected accounting horizons elapsed; the chain outcome stays unknown.
     AccountingExpired,
-    /// An operator accepts execution after unlinked untimed window entries stop counting.
+    /// An operator cleared an untimed reservation. A windowed record stops
+    /// counting; a total-budget record stays charged.
     OperatorCleared,
-    /// A checked proof shows the payment debit unused; a fee the transaction
-    /// paid stays in its own row.
+    /// A checked proof shows this total-budget debit unused. A fee the
+    /// transaction paid stays in its own row.
     ProvedUnspent,
     /// A total-budget charge that no supported release changes. It counts
     /// in full, and after retention it folds into its settled sum.
     FinalTotal,
 }
 
-/// The canonical network and the hash of its signing passphrase.
+/// The canonical network and the hash of its signing passphrase, which
+/// together identify one accounting authority.
 ///
-/// Both fields identify one accounting authority. Construction accepts only
-/// a supported canonical passphrase; deserialized pairs are checked together.
+/// A constructed scope is canonical. A deserialized one is
+/// canonical only after the store validated it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChainScope {
@@ -513,7 +497,7 @@ impl ChainScope {
         }
     }
 
-    /// The scope for envelope hashing and validation.
+    /// The scope of the network `passphrase` names.
     ///
     /// # Errors
     /// Refuses a passphrase without a supported canonical chain.
@@ -525,7 +509,7 @@ impl ChainScope {
             .ok_or(stellar_agent_core::error::ValidationError::WindowChainUnverifiable)
     }
 
-    /// The canonical chain of this scope.
+    /// The chain, canonical once the scope is validated.
     #[must_use]
     pub fn chain(self) -> Caip2 {
         self.chain
@@ -549,8 +533,8 @@ impl ChainScope {
         Ok(expected)
     }
 
-    /// Requires this scope to name the profile's network, from the two values
-    /// alone: this reads neither the window store nor the keyring.
+    /// Requires this scope to name the profile's network. It compares the two
+    /// values alone and reads neither the window store nor the keyring.
     ///
     /// # Errors
     /// Refuses a non-canonical scope, an invalid profile passphrase or a different network.
@@ -565,9 +549,9 @@ impl ChainScope {
 
 /// An independently checked submission observation, bound to its chain and subject.
 ///
-/// An anchor is built from a checked cross-check witness, or read back from
-/// the authenticated window file. It serializes for that file, and no public
-/// path deserializes one: forged JSON cannot become witness provenance.
+/// An anchor comes from a checked cross-check witness or from the
+/// authenticated window file. No public path deserializes one, so forged JSON
+/// cannot become witness provenance.
 ///
 /// ```compile_fail,E0277
 /// use stellar_agent_network::policy_state::SubmissionAnchor;
@@ -613,22 +597,19 @@ impl From<StoredSubmissionAnchor> for SubmissionAnchor {
 
 /// Serde readers for anchors inside the authenticated window-file load.
 ///
-/// Only the window file's own record and authorization types name these, so
-/// an anchor is deserialized only from bytes whose HMAC tag and generation
-/// the load verifies.
+/// Only the window file's own types may name these, so that an anchor is read
+/// only from bytes whose tag and generation the load verifies.
 pub(super) mod stored_anchor {
     use serde::{Deserialize as _, Deserializer};
 
     use super::{StoredSubmissionAnchor, SubmissionAnchor};
 
-    /// Reads an optional stored anchor.
     pub(in crate::policy_state) fn option<'de, D: Deserializer<'de>>(
         d: D,
     ) -> Result<Option<SubmissionAnchor>, D::Error> {
         Ok(Option::<StoredSubmissionAnchor>::deserialize(d)?.map(SubmissionAnchor::from))
     }
 
-    /// Reads an optional boxed stored anchor.
     pub(in crate::policy_state) fn boxed_option<'de, D: Deserializer<'de>>(
         d: D,
     ) -> Result<Option<Box<SubmissionAnchor>>, D::Error> {
@@ -661,24 +642,22 @@ impl SubmissionAnchor {
 /// The capability of the writer that recorded a pending reservation and has
 /// not sent its bytes.
 ///
-/// Only [`PersistedWindowStore::record_pending_unsent`] and the authorized
-/// consumption for a send create one, each for the reservation it commits.
-/// It is never cloned. Its writer drops it once the bytes may have left the
-/// process.
+/// Each one stands for the reservation its creator has just committed:
+/// [`PersistedWindowStore::record_pending_unsent`] or an authorized
+/// consumption for a send. It is never cloned. Its writer drops it once the
+/// bytes may have left the process.
 #[derive(Debug)]
 pub(crate) struct UnsentReservation {
     id: String,
 }
 
 impl UnsentReservation {
-    /// The capability of reservation `id`, for a writer of this module tree
-    /// that has just committed that reservation.
+    /// The caller has just committed reservation `id` and has not sent it.
     pub(super) fn of_reservation(id: String) -> Self {
         Self { id }
     }
 
-    /// The reservation id: the envelope hash, `SHA-256` over the unsent
-    /// envelope's base64 string.
+    /// The reservation id; see [`SubmissionHold::id`].
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
@@ -717,16 +696,10 @@ pub struct AccountingDecision {
 
 impl AccountingDecision {
     /// Whether applying this operator clear marks at least one counted
-    /// window entry `OperatorCleared`.
+    /// window entry `OperatorCleared`. It is `false` for every other decision.
     ///
-    /// Receipt bookkeeping linked to a bound signed intent never counts, and
-    /// a total-budget row stays charged, so a clear of such rows alone
-    /// releases nothing. Classified bound signed-intent window legs count
-    /// through witnessed ledger expiry plus their admitted window, extended by
-    /// longer queried windows and, for a timelock schedule, by its terminal
-    /// witness; unclassified or unbounded intents count indefinitely, and
-    /// total-budget legs stay charged. `false` for every decision other than
-    /// an operator clear.
+    /// [`PersistedWindowStore::operator_clear_decision`] states what stays
+    /// charged after a clear.
     #[must_use]
     pub fn releases_capacity(&self) -> bool {
         self.releases_capacity
@@ -753,27 +726,28 @@ enum AccountingEvidence {
 /// The chain outcome a committed recovery decision proves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChainTransition {
-    /// The transaction applied successfully: every record keeps its debit.
+    /// The transaction applied successfully.
     Succeeded,
-    /// The transaction applied and failed: see [`ChainDisposition::FeeOnly`].
+    /// The transaction applied and failed; see [`ChainDisposition::FeeOnly`].
     Failed {
         /// The fee the chain charged, in stroops.
         fee_charged: i64,
         /// The agreed close time of the including ledger, in Unix seconds.
         close_time: u64,
     },
-    /// The transaction can never apply: every record is released.
+    /// The transaction can never apply.
     NotIncluded,
 }
 
-/// What a chain decision does to a record of its reservation.
+/// What a chain decision does to an exposure record of its reservation.
+/// [`apply_chain`] exempts total-budget rows from `FeeOnly` and `Release`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChainDisposition {
-    /// The record becomes confirmed spend with its amount.
+    /// The record becomes confirmed spend with its amount and timestamp.
     Debit,
-    /// Non-total exposure records become confirmed. Only the `native` bucket keeps
-    /// the charged fee. Other amounts, including `unlisted:native`, become zero.
-    /// Confirmed rate-limit records keep their call count at the agreed close time.
+    /// The record becomes confirmed at the agreed close time. The `native`
+    /// bucket keeps the charged fee; every other amount, `unlisted:native`
+    /// included, becomes zero. A rate-limit record keeps its call count.
     FeeOnly {
         /// The fee the chain charged, in stroops.
         fee_charged: i64,
@@ -792,7 +766,6 @@ impl ChainTransition {
     }
 }
 
-/// The bucket name of native spend.
 const NATIVE_BUCKET: &str = "native";
 
 /// The domain label of an accounting-expiry decision identifier.
@@ -801,34 +774,28 @@ const ACCOUNTING_EXPIRY_ID_LABEL: &[u8] = b"stellar-agent-accounting-expiry:v1";
 /// The outer `tool` of a `submission_accounting_expired` row.
 const ACCOUNTING_EXPIRY_TOOL: &str = "accounting_expiry_delivery";
 
-/// An accounting expiry committed by [`PersistedWindowStore::apply_accounting_decision`]
-/// and the audit obligation it owes.
+/// A committed accounting expiry and the audit obligation it owes.
 ///
-/// Only the store constructs one, while applying a checked
-/// [`AccountingDecision`] with expiry evidence, and stores it in the same
-/// authenticated successor as the debit disposition. It is stored data, not
-/// an authority: deserializing one, from the window file or anywhere else,
-/// authorizes no transition. The record carries every fact needed to rebuild
-/// the receipt, so it outlives the debit records ordinary pruning drops.
+/// It is stored in the successor that commits the debit disposition. It is
+/// data, not authority: a deserialized one authorizes no transition. It
+/// carries every fact needed to rebuild the receipt, so it outlives the debit
+/// records ordinary pruning drops.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AccountingExpiryRecord {
     #[serde(default, skip_serializing_if = "StoredDestinations::is_missing")]
     destinations: StoredDestinations,
-    /// Deterministic digest of the committed scope, reservation, generation
-    /// and disposition; see [`accounting_expiry_decision_id`].
+    /// See [`accounting_expiry_decision_id`].
     decision_id: String,
-    /// The authenticated canonical chain and passphrase hash.
     chain_scope: ChainScope,
-    /// The authenticated reservation identifier.
+    /// The envelope hash of the expired reservation.
     reservation_id: String,
-    /// The authenticated transaction identifier.
     tx_hash: String,
     /// The account whose sequence the transaction consumes.
     source: String,
     /// The sequence number the transaction consumes.
     sequence: i64,
-    /// The authenticated execution bound, `TimeBounds.maxTime` in unix seconds.
+    /// `TimeBounds.maxTime` in Unix seconds.
     max_time: u64,
     /// The ledger observed when the reservation was taken.
     submission_ledger: u32,
@@ -836,9 +803,9 @@ pub(super) struct AccountingExpiryRecord {
     generation: u64,
     /// Always [`RecordStatus::AccountingExpired`].
     disposition: RecordStatus,
-    /// The checked local expiry time, in unix milliseconds.
+    /// The checked local expiry time, in Unix milliseconds.
     observed_at_ms: u64,
-    /// The greatest affected accounting horizon, in unix milliseconds.
+    /// The greatest affected accounting horizon, in Unix milliseconds.
     accounting_until_ms: u64,
     /// Whether the verified audit history holds this decision's event.
     pub(super) audit_acknowledged: bool,
@@ -852,8 +819,7 @@ pub(super) struct AccountingExpiryRecord {
 /// reservation_id || u64be(generation) || u32be(len) || "accounting_expired"`.
 ///
 /// `generation` is the successor generation that commits the expiry. Retries
-/// and acknowledgement read the stored identifier and never recompute it from
-/// a later generation.
+/// read the stored identifier and never derive it from a later generation.
 ///
 /// # Errors
 /// Refuses a component whose length does not fit the encoding.
@@ -884,8 +850,8 @@ fn accounting_expiry_decision_id(
     Ok(stellar_agent_core::hex::encode(&digest.finalize()))
 }
 
-/// The wire name of [`RecordStatus::AccountingExpired`], bound into every
-/// accounting-expiry decision identifier.
+/// The wire name of [`RecordStatus::AccountingExpired`]. Every decision
+/// identifier binds it.
 const ACCOUNTING_EXPIRED_DISPOSITION: &str = "accounting_expired";
 
 impl WireFile {
@@ -897,8 +863,7 @@ impl WireFile {
 }
 
 impl AccountingExpiryRecord {
-    /// The `submission_accounting_expired` event this record owes, under a
-    /// fresh request identifier.
+    /// The event this record owes, under a fresh request identifier.
     fn event(&self) -> stellar_agent_core::audit_log::AuditEntry {
         stellar_agent_core::audit_log::AuditEntry::new_submission_accounting_expired(
             ACCOUNTING_EXPIRY_TOOL,
@@ -913,7 +878,6 @@ impl AccountingExpiryRecord {
         )
     }
 
-    /// The receipt this record projects.
     fn projection(&self) -> AccountingExpiryProjection<'_> {
         AccountingExpiryProjection {
             envelope_hash: &self.reservation_id,
@@ -927,7 +891,7 @@ impl AccountingExpiryRecord {
         }
     }
 
-    /// Checks the record against the snapshot it is stored in.
+    /// Whether the record belongs to a snapshot with this scope and generation.
     fn check(&self, file_scope: Option<ChainScope>, file_generation: u64) -> bool {
         file_scope == Some(self.chain_scope)
             && self.disposition == RecordStatus::AccountingExpired
@@ -941,11 +905,11 @@ impl AccountingExpiryRecord {
     }
 }
 
-/// One `(timestamp_ms, amount)` record within a bucket, plus the identity of
-/// the submission that reserved it.
+/// One amount within a bucket, and the identity of the submission that
+/// reserved it.
 ///
-/// The identity fields carry defaults so a v1 record deserialises as a
-/// confirmed record with no reservation to reconcile.
+/// The defaults let a version 1 record deserialize as confirmed spend without
+/// a reservation to reconcile.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct WireRecord {
     #[serde(
@@ -987,15 +951,13 @@ pub(super) struct WireRecord {
     pub(super) ts_ms: u64,
     #[serde(with = "i128_decimal_str")]
     pub(super) amount: i128,
-    /// Reservation identity: the envelope hash of the submission that wrote
-    /// this record. Every record one submission writes shares it, so one
-    /// reconciliation settles them together. Empty on a confirmed record
-    /// written by a path that takes no reservation.
+    /// The envelope hash of the submission that reserved this record. Every
+    /// record of one submission shares it, so one decision settles them
+    /// together. Empty on spend recorded without a reservation.
     #[serde(default)]
     pub(super) id: String,
     #[serde(default)]
     pub(super) status: RecordStatus,
-    /// Transaction hash to reconcile the reservation against.
     #[serde(default)]
     pub(super) tx_hash: String,
     /// The account whose sequence the transaction consumes.
@@ -1004,16 +966,18 @@ pub(super) struct WireRecord {
     /// The sequence number the transaction consumes.
     #[serde(default)]
     pub(super) sequence: i64,
-    /// `TimeBounds.maxTime` in absolute unix seconds; `0` means no time bound.
+    /// `TimeBounds.maxTime` in Unix seconds; `0` means no time bound.
     #[serde(default)]
     pub(super) max_time: u64,
-    /// When the reservation was taken, in unix milliseconds.
+    /// When the reservation was taken, in Unix milliseconds.
     #[serde(default)]
     pub(super) pending_since_ms: u64,
-    /// A primary ledger observation with no independent witness authority.
+    /// The primary's latest ledger when the reservation was taken, without an
+    /// independent witness; `0` means none was observed.
     #[serde(default)]
     pub(super) submission_ledger: u32,
-    /// An orphan beyond retention requires an operator decision.
+    /// The receipt is missing and the endpoint's retention has passed the
+    /// submission; see [`SubmissionHold::operator_required`].
     #[serde(default)]
     pub(super) operator_required: bool,
     /// The policy digest a total-budget row counts against. Only a row of a
@@ -1030,10 +994,7 @@ pub(super) struct WireRecord {
 }
 
 impl WireRecord {
-    /// The identity fields of a record that carries no reservation.
-    ///
-    /// Used with struct-update syntax so a confirmed record names only its
-    /// timestamp and amount at the call site.
+    /// A confirmed record without a reservation, for struct-update syntax.
     pub(super) fn confirmed_defaults() -> Self {
         Self {
             unsigned_envelope_sha256: None,
@@ -1074,20 +1035,18 @@ pub struct RecordedTransaction {
     pub max_time: u64,
 }
 
-/// The identity of a submission whose pending records hold window headroom.
-///
-/// Reconciliation groups bucket records by this reservation identity.
-/// Settlement can require several endpoint reads; protected or ambiguous
-/// exposure sends no legacy chain requests.
+/// The identity of a submission whose exposure records hold window headroom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmissionHold {
     /// Payment provenance for receipt reconstruction; it grants no authority.
     pub destinations: PaymentDestinations,
     /// The authenticated network on which the debit is admitted.
     pub chain_scope: ChainScope,
-    /// Independently checked provenance; absence never inherits a receipt's ledger.
+    /// The checked submission observation; without one, reconciliation falls
+    /// back to [`Self::submission_ledger`].
     pub submission_anchor: Option<SubmissionAnchor>,
-    /// The submission's envelope hash, 64 lowercase hex characters.
+    /// The envelope hash: SHA-256 over the submitted base64 envelope string,
+    /// as 64 lowercase hex characters.
     pub id: String,
     /// The transaction hash to reconcile against, 64 lowercase hex characters.
     pub tx_hash: String,
@@ -1095,54 +1054,53 @@ pub struct SubmissionHold {
     pub source: String,
     /// The sequence number the transaction consumes.
     pub sequence: i64,
-    /// `TimeBounds.maxTime` in absolute unix seconds; `0` means no time bound.
+    /// `TimeBounds.maxTime` in Unix seconds; `0` means no time bound.
     pub max_time: u64,
-    /// When the reservation was taken, in unix milliseconds.
+    /// When the reservation was taken, in Unix milliseconds.
     pub pending_since_ms: u64,
-    /// The endpoint's latest ledger when the reservation was taken.
+    /// The endpoint's latest ledger when the reservation was taken; `0` means
+    /// none was observed.
     pub submission_ledger: u32,
-    /// The receipt is absent beyond retention; automatic reconciliation skips this hold.
+    /// The receipt is absent and the endpoint's retention has passed the
+    /// submission. [`PersistedWindowStore::reconcile_due`] then skips this hold
+    /// until its accounting horizon passes.
     pub operator_required: bool,
 }
 
 /// What one reconciliation pass did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
-    /// Reservations the pass selected. An expired one, and on mainnet every
-    /// one, costs no request.
+    /// Reservations the pass handled, including those it expired or kept
+    /// without asking an endpoint.
     pub examined: usize,
     /// RPC calls charged to this pass, including its shared observations.
     pub rpc_calls: usize,
-    /// Success reports observed while conservative accounting remains in force.
+    /// Success reports. Each reservation still counts through its accounting
+    /// horizon.
     pub confirmed: usize,
-    /// Reservations whose conservative accounting horizons expire.
+    /// Reservations whose accounting expiry this pass committed.
     pub released: usize,
-    /// Reservations left standing because the answers settled nothing, an
-    /// endpoint failure included.
+    /// Reservations left standing because nothing settled them, an endpoint
+    /// failure included.
     pub kept_pending: usize,
-    /// Receipt reads and writes that failed. Receipt projection failures are
-    /// reported separately from committed accounting changes: one can
-    /// accompany a counted release, whose projection a later drain retries
+    /// Receipt reads and writes that failed. One can accompany a reservation
+    /// counted in [`Self::released`]; a later drain retries that projection
     /// from authenticated state.
     pub receipt_write_failed: usize,
     /// The first receipt-store error, of a read or a write, that prevented an
     /// outcome from being recorded.
     pub receipt_write_error: Option<String>,
     /// Reservations whose transaction the endpoint no longer remembers, so
-    /// `NOT_FOUND` proves nothing. Their receipts are marked ambiguous without
-    /// release evidence, except a receipt that keeps its recorded outcome
-    /// (see [`Self::unrecorded`]), and the reservations stand until an
-    /// operator resolves them.
+    /// `NOT_FOUND` proves nothing. An existing receipt is marked ambiguous
+    /// unless it keeps its recorded outcome (see [`Self::unrecorded`]). The
+    /// reservations stand until an operator clear or an accounting expiry.
     pub retention_expired: usize,
-    /// Committed accounting expiries in pass order, each named by its
-    /// authenticated decision identifier. Endpoint reports supply no
-    /// authenticated outcome. Each expiry owes one `submission_accounting_expired`
-    /// event, which the window state keeps until delivery acknowledges it.
+    /// Committed accounting expiries in pass order. Each owes one
+    /// `submission_accounting_expired` event, which the window state keeps
+    /// until delivery acknowledges it.
     pub settled: Vec<SettledSubmission>,
-    /// Endpoint answers the pass did not record, in pass order: the receipt
-    /// of an untimed authenticated hold already records an outcome
-    /// (`success`, `failed` or `reorged`), and that outcome stands. Each is
-    /// also counted in [`Self::confirmed`] or [`Self::retention_expired`].
+    /// Endpoint answers the pass did not record, in pass order. Each is also
+    /// counted in [`Self::confirmed`] or [`Self::retention_expired`].
     pub unrecorded: Vec<UnrecordedAnswer>,
     /// The first unusable transaction, health or account read. An absent source
     /// account leaves its sequence unknown without setting this field. A ledger-time
@@ -1155,8 +1113,7 @@ pub struct ReconcileReport {
     pub endpoint_failure: Option<ReconcileFailure>,
 }
 
-/// An unusable transaction, health, account or ledger-time read of the testnet
-/// primary during legacy reconciliation, or a missing-oracle condition.
+/// An unusable endpoint read of a reconciliation pass, or a missing oracle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcileFailure {
     /// The endpoint's scheme, host and port; empty for
@@ -1172,22 +1129,21 @@ pub struct ReconcileFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReconcileFailureKind {
-    /// A transaction, health, account or ledger-time read of the testnet primary was unusable.
+    /// A transaction, health, account, or ledger-time read was unusable.
     Unreachable,
     /// The testnet primary refused the credential of such a read.
     CredentialRejected {
         /// The HTTP status of the answer, 401 or 403.
         status: u16,
     },
-    /// Represents a missing oracle; the legacy mainnet reconciliation pass sends no chain request and does not emit this variant.
+    /// No oracle is configured. Reconciliation reads none and never reports this.
     OracleNotConfigured,
 }
 
 impl ReconcileFailure {
     /// The failure of the read of `client` that ended with `error`.
     ///
-    /// The kind is decided here, from the typed error. The reason leaves out
-    /// the endpoint's authority of an unreachable endpoint, because
+    /// The reason of an unreachable endpoint leaves out its authority, because
     /// [`Self::endpoint`] holds it.
     fn of_read(client: &crate::client::StellarRpcClient, error: NetworkError) -> Self {
         let kind = match &error {
@@ -1207,11 +1163,10 @@ impl ReconcileFailure {
     }
 
     /// The error the wallet reports for the failure.
-    ///
-    /// An endpoint that cannot be read reports `network.rpc_unreachable`, and
-    /// one that refuses the credential `network.rpc_credential_refused`: the
-    /// codes the status surfaces use for the same transaction read.
-    /// The `OracleNotConfigured` variant maps to `network.witness_unavailable`, the code the cross-check uses.
+    /// `Unreachable` reports `network.rpc_unreachable` and `CredentialRejected`
+    /// `network.rpc_credential_refused`, as the status surfaces do for the same
+    /// transaction read. `OracleNotConfigured` reports `network.witness_unavailable`,
+    /// as the cross-check does.
     #[must_use]
     pub fn to_network_error(&self) -> NetworkError {
         use stellar_agent_core::error::WitnessUnavailableReason as Reason;
@@ -1240,15 +1195,12 @@ pub struct SettledSubmission {
     pub envelope_hash: String,
     /// The transaction hash, in full.
     pub tx_hash: String,
-    /// The committed decision identifier, which resolves against the
-    /// authenticated window state.
+    /// The committed decision identifier.
     pub decision_id: String,
 }
 
-/// Wire code of [`ReportedAnswer::Success`].
 const REPORTED_SUCCESS_CODE: &str = "submission.reported_success";
 
-/// Wire code of [`ReportedAnswer::RetentionExpired`].
 const RETENTION_EXPIRED_CODE: &str = "submission.retention_expired";
 
 /// An endpoint answer a reconciliation pass reports without recording it on
@@ -1256,7 +1208,7 @@ const RETENTION_EXPIRED_CODE: &str = "submission.retention_expired";
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportedAnswer {
-    /// The testnet primary reports `SUCCESS`; the legacy mainnet reconciliation pass sends no chain request and produces no success report.
+    /// The endpoint reports `SUCCESS`.
     Success,
     /// The endpoint reports `NOT_FOUND` and the submission ledger is below its
     /// retention floor, so the answer does not establish the transaction's outcome.
@@ -1264,8 +1216,7 @@ pub enum ReportedAnswer {
 }
 
 impl ReportedAnswer {
-    /// Returns the stable wire code for this answer:
-    /// `REPORTED_SUCCESS_CODE` or `RETENTION_EXPIRED_CODE`.
+    /// The stable wire code of this answer.
     #[must_use]
     pub fn code(self) -> &'static str {
         match self {
@@ -1291,8 +1242,7 @@ pub struct UnrecordedAnswer {
     pub answer: ReportedAnswer,
 }
 
-/// One `StateKey` bucket (everything but the profile name, which is implied
-/// by the file's identity) and its accumulated records.
+/// The records of one [`StateKey`]; the file implies the profile name.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct WireBucket {
     pub(super) scope_specificity: u8,
@@ -1304,9 +1254,9 @@ pub(super) struct WireBucket {
 /// The settled amount of final total-budget charges of one scope, canonical
 /// asset bucket, and policy digest.
 ///
-/// A sum is another representation of the rows it replaced: it counts in
-/// full in its epoch, and nothing releases it. It keeps no row count, since
-/// the signed limit bounds the amount alone.
+/// A sum replaces the rows it folds: it counts in full in its epoch, and
+/// nothing releases it. It keeps no row count, because the signed limit
+/// bounds the amount alone.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WireTotalSum {
@@ -1322,21 +1272,18 @@ pub(super) struct WireTotalSum {
 }
 
 /// The canonical JSON body of an authenticated window image.
-/// `version` describes this store's format, independently of policy versions.
-/// The selected current or prepared snapshot must match the keyring's
-/// generation commitment; see the module's "Anti-rollback" section.
 ///
-/// `WIRE_VERSION_*` constants own format numbers. `select_wire_version`
-/// chooses field requirements and committed floors; `check_snapshot` validates
-/// reader support and field invariants. Optional fields preserve legacy
-/// serialization for integrity checks. Missing network provenance refuses
-/// at the authenticated read boundary.
+/// [`select_wire_version`] chooses the version a write takes, and
+/// [`check_snapshot`] checks its field rules on a read. A field added after
+/// version 1 is omitted while empty, so the digest of an older body stays the
+/// same.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct WireFile {
     /// Recovery and projection obligations independent of business-operation retention.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) detached_recovery: Vec<operations::DetachedRecovery>,
-    /// Checked releases outlive operation attempts, accounting rows and tombstones.
+    /// Checked releases. They outlive operation attempts, accounting rows, and
+    /// tombstones, so a released pair never blocks again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) pair_releases: Vec<ledger::PairRelease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1344,42 +1291,34 @@ pub(super) struct WireFile {
     pub(super) version: u32,
     pub(super) generation: u64,
     pub(super) entries: Vec<WireBucket>,
-    /// Authorization records on the authenticated chain, open and settled, until pruned.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) authorizations: Vec<WireAuthorization>,
-    /// The holds of open authorizations, keyed by `(authorization, ordinal)`.
+    /// The holds of authorizations that no transition has settled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) holds: Vec<WireAuthorizationHold>,
-    /// Committed accounting expiries and their audit obligations. Absent from
-    /// a snapshot that holds none, so earlier authenticated bytes keep their
-    /// form.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) accounting_expiries: Vec<AccountingExpiryRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) signed_intents: Vec<SignedIntentRecord>,
-    /// Operation records and tombstones; absent while none is retained.
     #[serde(default, skip_serializing_if = "operations::section_absent")]
     pub(super) operations: Option<OperationsSection>,
-    /// Durable approvals; absent while none is retained.
     #[serde(default, skip_serializing_if = "super::approvals::section_absent")]
     pub(super) approvals: Option<super::approvals::ApprovalsSection>,
     /// The latest verified owner authorization consumed by a reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) reset_consent: Option<super::reset_consent::ResetConsentRecord>,
-    /// The lowest admissible observed ledger, raised when a release row
-    /// with a ledger bound is removed.
+    /// The lowest admissible observed ledger. Removing a release row with a
+    /// ledger bound raises it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) admissible_floor_ledger: Option<u32>,
-    /// The lowest admissible observed close time in Unix milliseconds,
-    /// raised when a release row with a close-time bound is removed.
+    /// The lowest admissible observed close time in Unix milliseconds.
+    /// Removing a release row with a close-time bound raises it, and so does
+    /// establishing [`NativeCoverage`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) admissible_floor_close_time_ms: Option<u64>,
     /// The last chain observation an operation step stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) last_observation: Option<WindowObservation>,
-    /// Present while this file retains every native obligation written since
-    /// the marker and every earlier one an observation at or past the
-    /// admissible floors still shows; see [`NativeCoverage`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) native_coverage: Option<NativeCoverage>,
     /// The policy digest whose total budget an earlier build's state retired.
@@ -1390,8 +1329,6 @@ pub(super) struct WireFile {
         with = "super::ledger::opt_hex32"
     )]
     pub(super) retired_total_epoch: Option<[u8; 32]>,
-    /// The settled sums of final total-budget charges; absent while none
-    /// exists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) total_sums: Vec<WireTotalSum>,
     /// Prepared next generation, authenticated with the current snapshot.
@@ -1400,20 +1337,21 @@ pub(super) struct WireFile {
     pub(super) prepared: Option<Box<WireFile>>,
 }
 
-/// The latest on-chain validity end any mainnet signing path allows, counted
-/// from its signing host's clock: a classic envelope's 120 s deadline, and an
-/// x402 intent's 60 ledgers at about 5 s each.
+/// How far past the store clock an obligation signed before the marker can
+/// still take effect, in milliseconds. It covers the 120 s deadline of a
+/// mainnet classic envelope and the 60 ledgers, at about 5 s each, of an x402
+/// authorization.
 pub(super) const ESTABLISHMENT_ALLOWANCE_MS: u64 = 300_000;
 
 /// The marker that this file holds every native obligation still in effect
 /// at an observation at or past both admissible floors.
 ///
-/// Retention, compaction and reset keep every value-holding or fee-holding
-/// authorization without a release row, and a removal of such a row clears
-/// the marker. A write that finds no marker establishes one and raises the
-/// close-time floor [`ESTABLISHMENT_ALLOWANCE_MS`] past its clock. That floor
-/// bounds an obligation signed before the marker only while the signing
-/// host's clock did not run behind the store's.
+/// Retention, compaction, and reset keep a value-holding or fee-holding
+/// authorization without a release row; removing one clears the marker. A
+/// write that finds no marker establishes one and raises the close-time floor
+/// by [`ESTABLISHMENT_ALLOWANCE_MS`]. That floor covers an obligation signed
+/// before the marker only while the signing host's clock did not run behind
+/// the store's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NativeCoverage {
@@ -1435,8 +1373,8 @@ pub(super) fn strip_native_coverage_for_test(wire: &mut WireFile) {
     }
 }
 
-/// Establishes the native coverage marker on `wire`, the successor of a
-/// write at `now_ms`, when it carries none.
+/// Establishes the marker on `wire`, the successor of a write at `now_ms`,
+/// when it carries none.
 fn establish_native_coverage(wire: &mut WireFile, now_ms: u64) -> Result<(), WindowStoreError> {
     if wire.native_coverage.is_some() {
         return Ok(());
@@ -1457,7 +1395,7 @@ fn establish_native_coverage(wire: &mut WireFile, now_ms: u64) -> Result<(), Win
     Ok(())
 }
 
-/// Exposure evidence derived from bound intents and matching classic attempts.
+/// What the authenticated records say about whether an envelope left the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EnvelopeExposure {
     /// A bound intent or a matching outcome other than `NotSent` establishes exposure.
@@ -1483,10 +1421,10 @@ impl SignedIntentStatus {
     }
 }
 
-/// A redacted read-only view of a retained intent leg.
+/// A redacted view of one amount a signed intent charges.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct SignedIntentLegView {
-    /// The bounded accounting bucket label.
+    /// The bucket label, bounded in length.
     pub bucket: String,
     /// The admitted window duration in seconds.
     window_secs: u64,
@@ -1494,39 +1432,40 @@ pub struct SignedIntentLegView {
     pub amount: String,
 }
 
-/// A redacted read-only view of an authenticated signed intent.
+/// A redacted view of an authenticated signed intent.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct SignedIntentView {
-    /// The durable intent identity.
+    /// The intent identifier.
     pub intent_id: String,
-    /// The authorization exposure and submission status.
+    /// Whether a submission is bound, as display text.
     pub status: String,
     /// The redacted authorization address.
     auth_address: String,
     /// The accounting legs charged by this intent.
     pub legs: Vec<SignedIntentLegView>,
-    /// The largest authorization expiration, when an entry expires.
+    /// The largest authorization expiration ledger, when an entry expires.
     pub greatest_expiration_ledger: Option<u32>,
-    /// The admission timestamp in milliseconds.
+    /// The admission time in Unix milliseconds.
     admitted_at_ms: u64,
     /// The bound transaction hash, when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound_tx_hash: Option<String>,
-    /// The admitted horizon in milliseconds, or open.
+    /// The accounting horizon in Unix milliseconds, or `open` until a witness
+    /// closes the intent.
     pub accounting_horizon: String,
-    /// The first authenticated closure observation.
+    /// When a witness closed the intent, in Unix milliseconds.
     pub expiry_observed_at_ms: Option<u64>,
-    /// The inclusive retention boundary in milliseconds.
+    /// The last Unix millisecond at which pruning keeps the closed intent.
     retained_until_ms: Option<u64>,
     /// The authenticated operation purpose, when known.
     pub purpose: Option<IntentPurpose>,
     /// The agreed terminal state for a closed schedule.
     schedule_terminal: Option<ScheduleTerminal>,
-    /// Applicable reasons that retained authority blocks reset.
+    /// Why retained intents block a reset, and what lets them close.
     reset_explanations: Vec<String>,
 }
 
-/// Explains purpose and stored endpoint requirements without acquiring evidence.
+/// Explains what blocks a reset, from stored data alone.
 fn intent_reset_explanations(
     permanent: bool,
     open: bool,
@@ -1652,7 +1591,7 @@ where
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleTerminal {
-    /// The operation executes.
+    /// The operation has executed.
     Done,
     /// The operation has no stored schedule.
     Unset,
@@ -1696,9 +1635,8 @@ impl SignedIntentRecord {
     }
 }
 
-/// String-only decimal `i128` serde adapter for authenticated window state.
-/// Unlike `stellar_agent_core::wire_stroops::i128`, this rejects bare JSON
-/// numbers so only decimal strings enter authenticated state.
+/// Decimal-string `i128` serde for authenticated state. Unlike
+/// `stellar_agent_core::wire_stroops::i128`, it rejects bare JSON numbers.
 pub(super) mod i128_decimal_str {
     use serde::{Deserialize as _, Deserializer, Serializer};
 
@@ -1718,31 +1656,26 @@ pub(super) mod i128_decimal_str {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// PersistedWindowStore
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Whether a store operation minted a fresh HMAC key (the keyring entry did
-/// not previously exist).
+/// Whether a store operation minted the profile's HMAC key.
 ///
-/// Callers use this to decide whether to emit a `keyring_key_written` audit
-/// row. The store reports minting because it has no audit-writer handle.
+/// The store has no audit writer, so the caller appends the
+/// `keyring_key_written` row when this is `true`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MintOutcome {
-    /// `true` when this call minted the HMAC key (it was absent beforehand).
+    /// `true` when the key was absent before this call.
     pub newly_minted: bool,
 }
 
-/// Successful recorded reset, including the snapshot written before mutation.
+/// A completed reset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResetOutcome {
     /// Whether the reset minted a key.
     pub mint: MintOutcome,
-    /// Accrual passed to the recorder.
+    /// The accrual the audit row reported.
     pub accrual: WipedAccrualRecord,
 }
 
-/// A defect that leaves a protected profile's window-state store unverifiable.
+/// A defect that leaves a protected profile's window state unverifiable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StateDefect {
@@ -1752,8 +1685,8 @@ pub enum StateDefect {
     MissingKey,
     /// The file exists and its HMAC key is not 32 bytes of base64.
     BadKey,
-    /// The file is truncated, is not the store's JSON, carries an invalid
-    /// version, or breaks a ledger invariant.
+    /// The file is truncated, is not the store's JSON, carries version 0, or
+    /// breaks a record invariant.
     Malformed,
     /// The file's HMAC tag does not verify under its key.
     HmacInvalid,
@@ -1786,9 +1719,8 @@ impl std::fmt::Display for StateDefect {
 /// The consent a reset presents to the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ResetConsent {
-    /// The selected owner's signature over the reset statement, when presented.
-    /// A nonce requires a pin; otherwise the pin takes precedence over enrollment.
-    /// Only absent authority permits unsigned consent; a signature then refuses.
+    /// The owner's signature over the reset statement.
+    /// [`PersistedWindowStore::reset`] states when it is required.
     pub owner_signature: Option<OwnerResetSignature>,
 }
 
@@ -1802,16 +1734,15 @@ pub struct OwnerResetSignature {
 }
 
 /// The reset statement and the live accrual it replaces.
-/// Both callbacks can read the policy pin through [`Self::pin`] under the held
-/// store lock. Only the store constructs this record and its scoped guard.
+///
+/// Only the store constructs one, under its held lock.
 #[derive(Debug, Clone, Copy)]
 pub struct ResetRecord<'a> {
     /// The live accrual of the store being replaced.
     pub accrual: &'a WipedAccrualRecord,
     /// SHA-256 of the exact store bytes read, or `None` for a missing file.
     pub store_sha256: Option<[u8; 32]>,
-    /// The caller's profile name, which the store has checked against the
-    /// profile.
+    /// The profile name, checked against the profile's owner coordinate.
     pub profile_name: &'a str,
     /// The profile's CAIP-2 chain identifier.
     pub chain_id: &'a str,
@@ -1821,14 +1752,15 @@ pub struct ResetRecord<'a> {
     pub reason: &'a str,
     /// The caller's request identifier.
     pub request_id: &'a str,
-    /// The store's challenge for this reset, drawn under the held lock.
+    /// 32 random bytes drawn under the held lock, so an earlier signature never
+    /// covers this reset.
     pub challenge: [u8; 32],
     guard: &'a WindowStoreLock,
     scope: PinScope<'a>,
 }
 
 impl ResetRecord<'_> {
-    /// Reads the policy pin under the reset's held store lock.
+    /// Reads the policy pin under the reset's held lock.
     ///
     /// # Errors
     /// Refuses a guard mismatch or an unreadable or malformed pin.
@@ -1852,10 +1784,8 @@ impl ResetRecord<'_> {
     }
 }
 
-/// Verifies the consent a reset presents, under the reset's held lock.
-///
-/// A nonce requires the pinned owner. Without a nonce, the pin takes
-/// precedence over the enrolled owner. Only absent authority permits unsigned consent.
+/// Verifies the consent of a reset under its held lock, by the authority rules
+/// [`PersistedWindowStore::reset`] states.
 fn verify_reset_consent(
     profile: &Profile,
     record: &ResetRecord<'_>,
@@ -1901,22 +1831,20 @@ fn verify_reset_consent(
 /// Failure of the recorded reset ceremony.
 #[derive(Debug, thiserror::Error)]
 pub enum ResetError<E> {
-    /// Store failure before or after the row was recorded.
+    /// The store refused, before or after the audit row was recorded.
     #[error("{error}")]
     Store {
         /// Underlying store failure.
         error: WindowStoreError,
-        /// Whether this reset minted a key before failing.
+        /// Whether this reset minted a key before it failed.
         minted: bool,
     },
-    /// The authorizer or the recorder refuses; the reset changes no window
-    /// state.
+    /// A callback refused; the reset changes no window state.
     #[error("{0}")]
     Recorder(E),
 }
 
-/// The HMAC-protected, single-writer, atomically-written per-profile policy
-/// window-state store. See the [`super`] module docs for the full design.
+/// The authenticated window-state store of one profile; see [`super`].
 #[derive(Debug, Clone)]
 pub struct PersistedWindowStore {
     path: PathBuf,
@@ -1935,32 +1863,25 @@ struct ResetSnapshot {
     /// Acknowledged accounting-expiry records whose receipt projection is
     /// incomplete; the successor keeps them.
     retained_expiries: Vec<AccountingExpiryRecord>,
-    /// The authorization records [`ledger::reset_survivors`] keeps.
     retained_authorizations: Vec<WireAuthorization>,
     /// The admissible floors of the retired working copy, raised by the
     /// records the reset drops.
     retained_floors: operations::AdmissibleFloors,
-    /// The native coverage marker of the retired working copy.
     retained_coverage: Option<NativeCoverage>,
     /// The total-budget buckets the successor keeps: every total row of the
     /// retired working copy, plus each claimed or exposed total hold as a
     /// counted row.
     retained_totals: Vec<WireBucket>,
-    /// Every settled total-budget sum of the retired working copy.
     retained_sums: Vec<WireTotalSum>,
-    /// The retired total-budget digest the successor keeps.
     retired_total_epoch: Option<[u8; 32]>,
-    /// Verified checked pair releases, including any backfilled from legacy decisions.
+    /// Checked pair releases, including those backfilled from legacy decisions.
     retained_pair_releases: Vec<ledger::PairRelease>,
 }
 
-/// Whether protected integrity rules apply to `profile`: any profile whose
-/// derived protection requirements are protected, in either build.
 fn protected_integrity(profile: &Profile) -> bool {
     profile.protection_requirements().is_protected()
 }
 
-/// The defect a loading error names, when it names one.
 fn defect_of(error: &WindowStoreError, file_missing: bool) -> Option<StateDefect> {
     match error {
         WindowStoreError::GenerationMismatch if file_missing => {
@@ -1973,8 +1894,6 @@ fn defect_of(error: &WindowStoreError, file_missing: bool) -> Option<StateDefect
     }
 }
 
-/// The defect a key load failure names, when it names one: an absent key or
-/// a stored value that is not 32 bytes of base64.
 fn key_defect_of(error: &stellar_agent_core::error::WalletError) -> Option<StateDefect> {
     match error {
         WalletError::Auth(AuthError::KeyringNotFound { .. }) => Some(StateDefect::MissingKey),
@@ -1982,9 +1901,7 @@ fn key_defect_of(error: &stellar_agent_core::error::WalletError) -> Option<State
     }
 }
 
-/// Replaces a loading error of a protected profile with the unverifiable
-/// refusal naming its defect; every other error, and every error under
-/// standard testnet requirements, passes unchanged.
+/// Names the defect of a protected profile; other errors pass unchanged.
 fn protected_loading_error(
     profile: &Profile,
     error: WindowStoreError,
@@ -1998,16 +1915,13 @@ fn protected_loading_error(
     error
 }
 
-/// The keyring error a key load failure becomes, or the unverifiable refusal
-/// for a protected profile whose key is absent or unusable while its file
-/// exists.
 fn key_load_error(
     profile: &Profile,
     error: &stellar_agent_core::error::WalletError,
 ) -> WindowStoreError {
     let defect = key_defect_of(error);
-    // Only a key that is gone or unusable beside its file is unrecoverable; a
-    // backend failure can clear.
+    // Only a key that is gone or unusable beside its file is unrecoverable;
+    // a backend failure can clear.
     let detail = match defect {
         Some(_) => format!("{error}. {NO_RECOVERY_NOTICE}"),
         None => format!("{error}"),
@@ -2015,8 +1929,8 @@ fn key_load_error(
     protected_loading_error(profile, WindowStoreError::Keyring { detail }, defect)
 }
 
-/// Translates an inspection miss at the outward read boundary without
-/// re-statting the file path.
+/// Translates an inspection miss by what the read saw. A second look at the
+/// path could race a writer and name another defect.
 fn translate_inspection_miss(profile: &Profile, miss: InspectionMiss) -> WindowStoreError {
     #[cfg(test)]
     tests::before_inspection_translation();
@@ -2027,7 +1941,7 @@ fn translate_inspection_miss(profile: &Profile, miss: InspectionMiss) -> WindowS
 }
 
 impl PersistedWindowStore {
-    /// Reads the authenticated scope, or establishes a genuinely new authority.
+    /// The authenticated scope, or the profile's own while nothing is recorded.
     ///
     /// # Errors
     /// Refuses missing provenance, profile disagreement, and integrity failures.
@@ -2045,13 +1959,13 @@ impl PersistedWindowStore {
     /// it is.
     ///
     /// # Errors
-    /// Refuses a file that is altered, unreadable or without its key, and a
+    /// Refuses a file that cannot be read or verified for `profile`, and a
     /// generation counter without its file.
     pub fn has_history(&self, profile: &Profile) -> Result<bool, WindowStoreError> {
         Ok(self.read_for_inspection(profile)?.is_some())
     }
 
-    /// Requires the supplied scope, profile and authenticated state to agree.
+    /// Requires the supplied scope and the authenticated state to agree.
     ///
     /// # Errors
     /// Refuses a disagreement or missing authenticated network provenance.
@@ -2073,7 +1987,7 @@ impl PersistedWindowStore {
         wire: WireFile,
         counter: Option<GenerationState>,
     ) -> Result<WireFile, WindowStoreError> {
-        // Check both authenticated sides before selecting or discarding a successor.
+        // Both authenticated sides are checked before either is discarded.
         let scope = authenticated_scope(&wire)?;
         if scope != ChainScope::for_profile(profile)? {
             return Err(WindowStoreError::ChainMismatch);
@@ -2087,11 +2001,11 @@ impl PersistedWindowStore {
         select_generation(wire, counter)
     }
 
-    /// Constructs a store handle for the OS-conventional path for
-    /// `profile_name` (`<state>/stellar-agent/policy/<profile_name>.window`).
+    /// The store of `profile_name` at its conventional path
+    /// (`<state>/stellar-agent/policy/<profile_name>.window`).
     ///
-    /// Every production store lives in that policy-state directory, so every
-    /// store over one window-state keyring entry takes one lock file.
+    /// Every production store lives in that directory, so all handles over one
+    /// window-state keyring entry take one lock file.
     #[must_use]
     pub fn for_profile(profile_name: &str) -> Self {
         Self {
@@ -2102,12 +2016,10 @@ impl PersistedWindowStore {
         }
     }
 
-    /// Binds the directory holding this profile's file for on-disk endpoint
-    /// and protection-evidence checks.
+    /// Sets the directory that holds this profile's file.
     ///
-    /// A caller that loaded the profile from a selected directory passes that
-    /// directory here so on-disk reads inspect the selected profile file
-    /// rather than the default profile directory.
+    /// A caller that loaded the profile from a selected directory passes it, or
+    /// the endpoint and protection reads inspect the default directory instead.
     #[must_use]
     pub fn with_profile_dir(mut self, dir: PathBuf) -> Self {
         self.profile_dir = Some(dir);
@@ -2217,7 +2129,7 @@ impl PersistedWindowStore {
         Ok(minted)
     }
 
-    /// Opens the profile's receipt store paired with this window store.
+    /// Opens the receipt store of this profile.
     pub(super) fn open_receipt_store(
         &self,
         profile: &Profile,
@@ -2247,7 +2159,7 @@ impl PersistedWindowStore {
 
     /// Whether the stored profile file shows protection: it selects protected
     /// requirements or cannot be read. A profile without a stored file, or
-    /// whose name or profile directory cannot be determined, shows none.
+    /// whose name or directory cannot be determined, shows none.
     pub(super) fn stored_protection_evidence(&self, profile: &Profile) -> bool {
         let Some(name) = self.profile_name.as_deref().or_else(|| {
             stellar_agent_core::profile::name::derive_profile_name_from_owner_key(profile)
@@ -2269,6 +2181,9 @@ impl PersistedWindowStore {
         }
     }
 
+    /// Whether `capability` may close charges now. Only the endpoints stored in
+    /// the profile file count: an override or an environment variable can bound a
+    /// signature but never closes a charge.
     fn capability_is_current(
         &self,
         profile: &Profile,
@@ -2283,7 +2198,8 @@ impl PersistedWindowStore {
         })
     }
 
-    /// Returns `true` if the store file exists on disk.
+    /// Whether the store file exists; a path that cannot be inspected reads as
+    /// absent.
     #[must_use]
     pub fn exists(&self) -> bool {
         self.path.exists()
@@ -2295,45 +2211,37 @@ impl PersistedWindowStore {
         &self.path
     }
 
-    /// Hydrates persisted accounting into `dest`, verifying the HMAC tag and
-    /// anti-rollback generation under `profile.policy_window_state_key_id`.
-    /// [`Self::load_into_at`] defines which rows, holds and intent legs count.
+    /// Hydrates persisted accounting into `dest` at the store clock, after
+    /// verifying the tag and the generation. [`Self::load_into_at`] defines what
+    /// counts.
     ///
-    /// `profile_name` is the same profile-name string the caller passes to
-    /// `PolicyEngineV1::new(_with_store)` and criterion evaluation.
-    /// It reconstructs each [`StateKey`] using that profile name.
-    /// Read the name from the profile, not its overridable keyring coordinate.
+    /// `profile_name` names each [`StateKey`], so it must be the name the policy
+    /// engine evaluates under, which
+    /// [`derive_profile_name_from_owner_key`](stellar_agent_core::profile::name::derive_profile_name_from_owner_key)
+    /// returns. The name of the file and the coordinate of the window key can
+    /// differ from it.
     ///
-    /// A missing store file with no keyring generation counter minted is
-    /// treated as empty history (`Ok(())`, no entries appended).
-    /// A missing file with a minted generation counter refuses;
-    /// see [`WindowStoreError::GenerationMismatch`].
+    /// Without a file and without a committed generation the history is empty,
+    /// and nothing is appended.
     ///
-    /// Hydration may lock and write a one-time retirement for a committed
-    /// earlier-version snapshot. Lock, policy-pin, and write errors can refuse
-    /// hydration.
+    /// A snapshot an earlier build wrote makes hydration take the lock and
+    /// commit its retirement once, so lock, pin, and write errors are possible.
     ///
     /// # Errors
     ///
-    /// - [`WindowStoreError::ProtectedStateUnverifiable`] for protected profiles
-    ///   when the store file, generation counter, or HMAC key has an integrity
-    ///   defect in either build.
-    /// - [`WindowStoreError::HmacMismatch`]: tampering, corruption, or a stale
-    ///   key on a standard profile.
-    /// - [`WindowStoreError::GenerationMismatch`]: the file's generation does
-    ///   not match the keyring's, or one of the two is present without the
-    ///   other (deletion or rollback; see the module docs) on a standard
+    /// - [`WindowStoreError::ProtectedStateUnverifiable`] for a protected
+    ///   profile whose file, generation, or key has a [`StateDefect`].
+    /// - [`WindowStoreError::HmacMismatch`],
+    ///   [`WindowStoreError::GenerationMismatch`], or
+    ///   [`WindowStoreError::Invalid`] for the same defects of a standard
     ///   profile.
-    /// - [`WindowStoreError::Invalid`]: the file is truncated or not valid
-    ///   JSON in the expected shape on a standard profile.
-    /// - [`WindowStoreError::Keyring`]: the HMAC key could not be loaded (and
-    ///   the file exists, so a key should be present because a store file can
-    ///   only have been written after the key was minted).
-    /// - [`WindowStoreError::Io`]: the file could not be read for a reason
-    ///   other than not existing.
-    /// - [`WindowStoreError::ChainMismatch`] or [`WindowStoreError::ChainUnverifiable`]
-    ///   when the profile's chain and canonical passphrase disagree or cannot
-    ///   be verified, including when the file is absent.
+    /// - [`WindowStoreError::Keyring`] when the key of an existing file does not
+    ///   load, or the generation entry cannot be read.
+    /// - [`WindowStoreError::Io`] when an existing file cannot be read.
+    /// - [`WindowStoreError::ChainMismatch`] or
+    ///   [`WindowStoreError::ChainUnverifiable`] when the profile's chain, its
+    ///   passphrase, and the stored scope disagree or cannot be verified. The
+    ///   profile's own values are checked even without a file.
     pub fn load_into(
         &self,
         profile_name: &str,
@@ -2373,15 +2281,15 @@ impl PersistedWindowStore {
         write_generation(&generation, &wire)
     }
 
-    /// Hydrates submission rows, signed-intent legs and total sums at the supplied instant.
-    /// Total holds count unless expired, unclaimed and unexposed outside a live operation.
-    /// Ordinary authorization holds remain in durable admission only.
+    /// Hydrates submission rows, signed-intent legs, total holds, and total sums
+    /// at the instant `now`.
     ///
-    /// Preserves authenticated reads and earlier-version retirement. Callers
-    /// must discard the destination on error rather than evaluate partial state.
+    /// Ordinary authorization holds are left out: only durable admission counts
+    /// them. `dest` can hold part of the history after an error, so the caller
+    /// discards it.
     ///
     /// # Errors
-    /// The integrity, migration and append errors of [`Self::load_into`].
+    /// The errors of [`Self::load_into`].
     pub fn load_into_at(
         &self,
         profile_name: &str,
@@ -2413,9 +2321,8 @@ impl PersistedWindowStore {
                 detail: format!("in-memory store append failed: {e}"),
             })
         };
-        // A total-budget hold enters the in-memory store as an ordinary
-        // writer's admission counts it after its sweep, at the one clock
-        // value this hydration reads.
+        // A total-budget hold enters as an ordinary writer's admission counts it
+        // after its sweep, at the one clock value this hydration reads.
         let exposed = operations::exposed_authorizations(wire);
         let live = operations::live_operations(wire);
         for hold in &wire.holds {
@@ -2432,7 +2339,6 @@ impl PersistedWindowStore {
                 in_memory(dest.append_epoch(&key, hold.ts_ms, hold.amount, epoch))?;
             }
         }
-        // A settled sum is one entry of its full amount in its epoch.
         for sum in &wire.total_sums {
             let key = StateKey::new(
                 profile_name,
@@ -2545,16 +2451,12 @@ impl PersistedWindowStore {
         refuse_reserved_coordinate(entry_ref)?;
         let gen_entry = generation_entry_ref(profile);
 
-        // An absent file and counter establish fresh state before loading
-        // a key. Existing files require their original key. The held write
-        // path receives a key from `load_or_mint_key`; reset loads its key
-        // while verifying its own snapshot under the lock.
+        // A key is loaded only for an existing file, so a first run reads none.
         let bytes = match fs::read(&self.path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return match load_generation(&gen_entry)? {
                     None => Ok(None),
-                    // Deletion detected.
                     Some(_) => Err(protected_loading_error(
                         profile,
                         WindowStoreError::GenerationMismatch,
@@ -2583,9 +2485,9 @@ impl PersistedWindowStore {
         Ok(Some(wire))
     }
 
-    /// Retires an earlier build's snapshot for a hydration: under the lock it
-    /// reads the snapshot again and, when an earlier build still wrote it,
-    /// commits its retired successor. Returns the snapshot to hydrate from.
+    /// Commits the retirement of an earlier build's snapshot and returns the
+    /// snapshot to hydrate from. It reads again under the lock, because another
+    /// process can have retired it since the unlocked read.
     ///
     /// # Errors
     ///
@@ -2635,7 +2537,8 @@ impl PersistedWindowStore {
         self.read_verified(profile, &key, &gen_entry)
     }
 
-    /// Lists authenticated signed intents without changing the window or its keyring.
+    /// Lists the authenticated signed intents without changing the window or
+    /// its keyring entries.
     ///
     /// # Errors
     /// Refuses unreadable, malformed, or unauthenticated state.
@@ -2698,24 +2601,18 @@ impl PersistedWindowStore {
             .collect())
     }
 
-    /// Records settled ordinary entries against the current authenticated state
-    /// under the exclusive lock, including writes since the caller's hydration.
-    /// It prunes eligible ordinary history, advances the generation and writes
-    /// the signed snapshot atomically. Total-budget entries require durable
-    /// admission through [`Self::record_authorized`], pending reservations, signed intents,
-    /// or authorization minting; this method bypasses admission and refuses them.
+    /// Records settled entries without admission, against the state the file
+    /// holds under the exclusive lock.
     ///
-    /// Lazily mints the HMAC key on the first write for a profile (the
-    /// caller should emit a `keyring_key_written` audit row when
-    /// [`MintOutcome::newly_minted`] is `true`).
+    /// It applies no limit, so it refuses total-budget entries; those take
+    /// [`Self::record_authorized`] or another admitting transition.
+    ///
+    /// The first write of a profile mints its HMAC key; see [`MintOutcome`].
     ///
     /// # Errors
     ///
-    /// See [`WindowStoreError`]. A tampered, deleted, or rolled-back EXISTING
-    /// file refuses with [`WindowStoreError::ProtectedStateUnverifiable`] for
-    /// protected profiles in either build, and with `HmacMismatch`,
-    /// `GenerationMismatch`, or `Invalid` under standard testnet requirements.
-    /// No verb recovers such state; create a profile under a new name.
+    /// See [`WindowStoreError`]. Integrity defects refuse as
+    /// [`Self::load_into`] lists them.
     pub fn record_and_persist(
         &self,
         profile: &Profile,
@@ -2724,18 +2621,20 @@ impl PersistedWindowStore {
         self.record_settled(profile, new_entries, false)
     }
 
-    /// Admits authorized external-settlement spend before credential release.
+    /// Admits authorized external-settlement spend before its credential is
+    /// released.
     ///
-    /// The exclusive lock covers the file read, the same whole-batch comparison
-    /// used by reservations, and the write. Admitted spend is retained as window
-    /// usage because a released credential can be redeemed outside this wallet.
+    /// Every entry is admitted and recorded, or none is. Admitted spend stays
+    /// charged even when the credential goes unused, because a released one can
+    /// be redeemed outside this wallet.
     ///
     /// # Errors
     ///
-    /// Returns [`WindowStoreError::PolicyDenied`] without recording any entry
-    /// when the batch exceeds a window limit. Integrity and I/O errors also
-    /// withhold authorization. An invalid profile passphrase returns a typed chain
-    /// error before directory, lock or key effects.
+    /// Any error withholds the authorization.
+    /// [`WindowStoreError::PolicyDenied`] records no entry. An invalid profile
+    /// passphrase refuses before any directory, lock, or key effect. A failed
+    /// file write after the counter commits leaves the window refusing later
+    /// spends.
     pub fn record_authorized(
         &self,
         profile: &Profile,
@@ -2776,8 +2675,8 @@ impl PersistedWindowStore {
             bind_total_entries(new_entries, total_pin(&lock, &self.path, profile)?)?;
         }
         let now_ms = now_ms()?;
-        // Expiry retains claimed spend and releases unclaimed holds before
-        // the window is counted; remaining holds count against it.
+        // Expired claims stay charged and expired unclaimed holds are released
+        // before the window is counted.
         ledger::sweep_expired(&mut wire, now_ms);
         if require_admission {
             admit(&wire, new_entries)?;
@@ -2785,8 +2684,8 @@ impl PersistedWindowStore {
 
         for entry in new_entries {
             let bucket = find_or_insert_bucket(&mut wire.entries, entry.key());
-            // Admitted authorized spend is irrevocably charged: no proof
-            // returns a released credential's value.
+            // No proof returns a released credential's value, so its total charge
+            // is final at once.
             let total = is_total_entry(entry);
             bucket.records.push(WireRecord {
                 ts_ms: entry.timestamp_ms(),
@@ -2821,54 +2720,45 @@ impl PersistedWindowStore {
         Ok(mint_outcome)
     }
 
-    /// Records `new_entries` as a reservation held by `reservation`, under the
-    /// same lock and pruning as [`Self::record_and_persist`].
+    /// Reserves `new_entries` for the envelope `reservation` names, before its
+    /// send. The caller sends only after this returns `Ok`.
     ///
-    /// The transaction is sent only after this returns successfully. For an
-    /// existing verified store, failures before the generation commit retain
-    /// the old snapshot and refuse the send. Failed compaction returns success
-    /// with the new snapshot readable. First use commits the generation before
-    /// the file and fails closed if that file write fails.
-    ///
-    /// A reservation counts toward every window criterion exactly as confirmed
-    /// spend does: the transaction has been sent and may apply, so the
-    /// operator's cap has to hold against it. It is settled by
-    /// [`Self::confirm`], [`Self::apply_accounting_decision`], or a reconciliation pass.
+    /// The reservation counts from this write on, because sent bytes may apply.
+    /// [`Self::confirm`] records a reported success without ending it. An
+    /// accounting expiry, a checked recovery decision, or an operator clear
+    /// ends it.
     ///
     /// # Admission
     ///
-    /// The policy gate evaluates a call against the window state it read
-    /// before the transaction was built and signed. This write is where the
-    /// spend is reserved, and it holds the store's exclusive lock, so it
-    /// re-applies the governing criterion's comparison here: against the file
-    /// it has just read and verified, at each entry's own timestamp, with the
-    /// entries of this batch accumulating against each other on a shared key.
-    /// A same-key pending record dated past the clock-skew tolerance fails the gate's
-    /// query closed and is refused here the same way.
-    /// A batch that would take any bucket past the limit its entry carries is
-    /// refused as [`WindowStoreError::PolicyDenied`] before anything is
-    /// written. Admission is whole-batch: every entry is written, or none is.
+    /// The policy gate read the window before the transaction was built and
+    /// signed, and another process can have spent since. This write therefore
+    /// repeats the governing criterion's comparison under the exclusive lock,
+    /// against the file it has just verified. Entries of one batch on one key
+    /// count against each other. Every entry is written, or none is.
     ///
     /// # One reservation per envelope
     ///
-    /// The reservation id is the envelope hash, `SHA-256` over the submitted
-    /// base64 envelope string. A file that already holds a record under that
-    /// id, pending or confirmed, has already counted that envelope, so a
-    /// second reservation is refused as
-    /// [`WindowStoreError::DuplicateReservation`] before admission. The
-    /// check runs under the lock; a caller asks
-    /// [`Self::holds_reservation`] first so that the refusal precedes its
-    /// own records.
+    /// [`SubmissionHold::id`] names the envelope. A file that holds a record
+    /// under that id, in any state, has already counted it. The check runs
+    /// under the lock; a caller asks [`Self::holds_reservation`] first so that
+    /// the refusal precedes its own records.
     ///
     /// # Errors
     ///
-    /// Unrepresentable time conversions or horizons return
-    /// [`WindowStoreError::AccountingOverflow`] without publishing accounting.
-    /// The transaction's time conversion is checked even for an empty batch,
-    /// before creating the store directory or accessing its key.
-    /// See [`WindowStoreError`]. A batch a bucket can no longer admit is
-    /// [`WindowStoreError::PolicyDenied`], carrying the denial the criterion
-    /// itself produces for that condition.
+    /// - [`WindowStoreError::PolicyDenied`] when a bucket cannot admit the
+    ///   batch, with the denial its criterion produces. A pending record or
+    ///   intent leg of the bucket dated past the clock-skew tolerance also
+    ///   refuses.
+    /// - [`WindowStoreError::DuplicateReservation`] for an envelope the file
+    ///   holds.
+    /// - [`WindowStoreError::AccountingOverflow`] for an unrepresentable time or
+    ///   horizon. The transaction's time is checked even for an empty batch,
+    ///   before any directory or key effect.
+    /// - Every other [`WindowStoreError`] of the read or the write.
+    ///
+    /// An error before the generation commit leaves an existing snapshot as it
+    /// was. A first use commits the generation before the file, so a failed file
+    /// write then leaves the window refusing.
     pub fn record_pending(
         &self,
         profile: &Profile,
@@ -2880,8 +2770,20 @@ impl PersistedWindowStore {
 
     /// Charges an immutable signing plan before its first signature.
     ///
+    /// The same authority keeps one intent. Admitting it again with the same
+    /// legs charges nothing and ends the earlier proof's right to cancel,
+    /// because either holder may have signed. A plan without legs that names no
+    /// retained intent is not recorded.
+    ///
+    /// When the window refuses the plan's entries, the closures that the plan's
+    /// witness proves are still committed, if the witness is current then and the
+    /// commit succeeds. A refusal before that point, such as of the scope or the policy
+    /// pin, commits nothing.
+    ///
     /// # Errors
-    /// Refuses unavailable state, conflicting authority, or an exhausted limit.
+    /// Refuses unavailable state, an exhausted limit, and
+    /// [`WindowStoreError::IntentBindingMismatch`] for a retained authority with
+    /// another purpose, bound, or legs. The original charge then stays.
     pub fn admit_signed_intent(
         &self,
         profile: &Profile,
@@ -2966,7 +2868,7 @@ impl PersistedWindowStore {
         }
     }
 
-    /// Commits witnessed progress without admitting or authorizing a signature.
+    /// Commits closures the witness establishes. It admits and authorizes nothing.
     ///
     /// # Errors
     /// Refuses unverifiable state, inconsistent scope, overflow, or a failed generation commit.
@@ -3034,9 +2936,10 @@ impl PersistedWindowStore {
         Ok(())
     }
 
-    /// Attempts optional observation before a policy gate reads retained state.
+    /// Tries to close expired signed intents before a policy gate reads the window.
     ///
-    /// Verification failures remain visible to the gate's required state refresh.
+    /// It is optional progress, so every failure leaves the charges unchanged
+    /// and returns silently. The gate's own read reports unverifiable state.
     pub async fn observe_before_policy(&self, profile: &Profile) {
         let snapshot = (|| -> Result<Option<WireFile>, WindowStoreError> {
             ChainScope::for_profile(profile)?;
@@ -3125,7 +3028,10 @@ impl PersistedWindowStore {
         let _ = self.observe_signed_intents(profile, &capability);
     }
 
-    /// Cancels only an unconsumed proof's exclusively held admission.
+    /// Cancels the admission `proof` holds, when no signer consumed the proof.
+    ///
+    /// `Ok` does not prove a release: the charge stays when a later admission
+    /// of the same authority ended this proof's right to cancel.
     ///
     /// # Errors
     /// Refuses unavailable state or a bound intent.
@@ -3172,7 +3078,8 @@ impl PersistedWindowStore {
         self.commit_generation(&key, &gen_entry, original, wire)
     }
 
-    /// Binds a final envelope to its authenticated admission without charging again.
+    /// Binds a final envelope to its admitted intent without charging again.
+    /// Binding the same envelope again changes nothing.
     ///
     /// # Errors
     /// Refuses unavailable state or the first fact that differs from the plan.
@@ -3224,10 +3131,12 @@ impl PersistedWindowStore {
         self.commit_generation(&key, &gen_entry, original, wire)
     }
 
-    /// Records receipt bookkeeping linked to an intent that already carries its charge.
+    /// Reserves the envelope of a bound intent. The intent already carries the
+    /// charge, so these records count nothing.
     ///
     /// # Errors
-    /// Refuses duplicate bytes or a link that differs from the bound intent.
+    /// Refuses duplicate bytes, or an intent that is not bound to this envelope
+    /// with these legs.
     /// An unrepresentable transaction time returns [`WindowStoreError::AccountingOverflow`],
     /// including when `entries` is empty.
     pub fn record_pending_linked(
@@ -3283,8 +3192,8 @@ impl PersistedWindowStore {
         if totals {
             bind_total_entries(new_entries, total_pin(&lock, &self.path, profile)?)?;
         }
-        // Expiry retains claimed spend and releases unclaimed holds before
-        // the window is counted; remaining holds count against it.
+        // Expired claims stay charged and expired unclaimed holds are released
+        // before the window is counted.
         ledger::sweep_expired(&mut wire, now_ms);
         if let Some(id) = signed_intent {
             let record = wire
@@ -3345,12 +3254,16 @@ impl PersistedWindowStore {
         Ok(mint_outcome)
     }
 
-    /// Records a success report without treating its timestamp as accounting authority.
+    /// Records a success report on the pending records of reservation `id`.
+    ///
+    /// The records keep counting through their accounting horizon.
+    /// `created_at` is kept as a report and dates nothing. Without a pending
+    /// record nothing changes.
     ///
     /// # Errors
     /// An unrepresentable new or legacy horizon returns
     /// [`WindowStoreError::AccountingOverflow`] and keeps the pending state.
-    /// See [`WindowStoreError`].
+    /// See [`WindowStoreError`] for the others.
     pub fn confirm(
         &self,
         profile: &Profile,
@@ -3415,11 +3328,10 @@ impl PersistedWindowStore {
 
     /// The cancellation of a reservation whose signed bytes were never sent.
     ///
-    /// Only the pre-send unwind of the submission that took the reservation
-    /// may ask for it: that caller alone knows the bytes never left this
-    /// process. The store checks what it can see, that every record of the
-    /// reservation is still pending with no observed success; it cannot see
-    /// whether anything was sent, so no post-send path may call this.
+    /// The store cannot see whether bytes were sent; it checks only that every
+    /// record is still pending without an observed success. Only the pre-send
+    /// unwind of the submission that took the reservation may call this.
+    /// Total-budget rows stay charged; [`Self::release_unsent`] releases them.
     ///
     /// # Errors
     /// Refuses a reservation with an exposure observation or invalid state.
@@ -3431,8 +3343,8 @@ impl PersistedWindowStore {
         self.accounting_decision(profile, id, AccountingEvidence::PreExposureCancellation)
     }
 
-    /// Records a pending reservation like [`Self::record_pending`] and returns
-    /// the capability that only its writer holds before the bytes are sent.
+    /// Reserves like [`Self::record_pending`] and returns the capability to
+    /// release the reservation while its bytes are unsent.
     ///
     /// # Errors
     /// See [`Self::record_pending`].
@@ -3492,9 +3404,8 @@ impl PersistedWindowStore {
         self.commit_generation(&key, &gen_entry, original, wire)
     }
 
-    /// Whether an operator clear of reservation `id` would mark at least one
-    /// counted window entry `OperatorCleared`, as
-    /// [`AccountingDecision::releases_capacity`] reports for the decision.
+    /// What [`AccountingDecision::releases_capacity`] reports for an operator
+    /// clear of reservation `id`, without checking that the clear is allowed.
     ///
     /// # Errors
     /// See [`WindowStoreError`].
@@ -3507,20 +3418,20 @@ impl PersistedWindowStore {
             .map_or(Ok(false), |wire| clear_releases_counted(&wire, id))
     }
 
-    /// Checks an explicit operator acknowledgement against authenticated exposure.
+    /// Checks an operator's acknowledgement against the authenticated exposure.
     ///
-    /// Bounded window spending stays charged until its horizon. Untimed holds
-    /// require `acknowledge_unbounded` on every network, whatever an endpoint
-    /// reports. The operator accepts possible execution after unlinked untimed
-    /// window entries stop counting. The decision records that acceptance with
-    /// its accounting transition, which releases window capacity only when an
-    /// unlinked untimed window entry stops counting. Receipt bookkeeping linked
-    /// to a bound signed intent carries no charge. Classified bound
-    /// signed-intent window legs count through witnessed ledger expiry plus
-    /// their admitted window, extended by longer queried windows and, for a
-    /// timelock schedule, by its terminal witness; unclassified or unbounded
-    /// intents count indefinitely, and total-budget legs stay charged.
-    /// Total-budget debits remain charged under either clear form.
+    /// A clear releases window capacity only for untimed entries that no signed
+    /// intent carries. Those need `acknowledge_unbounded` on every network,
+    /// whatever an endpoint reports, because their bytes can still apply; the
+    /// operator accepts that spend outside the cap.
+    ///
+    /// Every other charge stays:
+    ///
+    /// - A timed window entry counts through its accounting horizon.
+    /// - A signed intent's window legs count until a ledger witness closes the
+    ///   intent, then through their window. An intent without an authenticated
+    ///   purpose or an execution bound never closes.
+    /// - Total-budget debits stay charged.
     ///
     /// # Errors
     /// Refuses a missing acknowledgement, an unelapsed execution bound, or
@@ -3546,17 +3457,15 @@ impl PersistedWindowStore {
         )
     }
 
-    /// Applies a checked decision under the store lock and records its disposition.
+    /// Applies a checked decision under the store lock.
     ///
-    /// An expiry decision also records its `AccountingExpiryRecord`, built
-    /// from the verified records and their checked accounting horizons, in the
-    /// same successor that commits the debit disposition. The committed
-    /// decision identifier is returned for an expiry and `None` for every
-    /// other decision. Operator overrides and pre-exposure cancellations owe no
-    /// expiry event.
+    /// An expiry decision also stores the audit obligation it owes, in the
+    /// successor that commits it, and returns its decision identifier. Other
+    /// decisions return `None` and owe no expiry event.
     ///
     /// # Errors
-    /// Refuses a changed chain, generation, or evidence. See [`WindowStoreError`].
+    /// Refuses a changed chain, generation, or evidence, and nothing is
+    /// written then. See [`WindowStoreError`] for the others.
     #[allow(
         clippy::needless_pass_by_value,
         reason = "applying a decision consumes its generation-bound authority"
@@ -3597,8 +3506,8 @@ impl PersistedWindowStore {
             .map(|_| ())
     }
 
-    /// Keeps an orphan's authenticated identity and debit while excluding it
-    /// from automatic reconciliation until an operator resolves its outcome.
+    /// Marks the hold of a missing receipt; see
+    /// [`SubmissionHold::operator_required`].
     fn mark_operator_required(&self, profile: &Profile, id: &str) -> Result<(), WindowStoreError> {
         let result = self.rewrite_records(profile, |wire| {
             let mut touched = false;
@@ -3624,16 +3533,11 @@ impl PersistedWindowStore {
         result
     }
 
-    /// Whether any record in the file, pending or confirmed, carries
-    /// reservation `id`.
+    /// Whether any record in the file, in any state, carries reservation `id`.
     ///
-    /// The reservation id is the envelope hash, `SHA-256` over the submitted
-    /// base64 envelope string, so a `true` answer means the window has already
-    /// counted that envelope string. An empty `id` matches nothing: confirmed
-    /// spend recorded without a reservation carries an empty id.
-    ///
-    /// Verifies the file's HMAC tag and generation, like every other read,
-    /// and takes no lock.
+    /// A `true` answer means the window has already counted that envelope. An
+    /// empty `id` matches nothing, because spend recorded without a reservation
+    /// carries an empty id. The read takes no lock.
     ///
     /// # Errors
     ///
@@ -3644,7 +3548,6 @@ impl PersistedWindowStore {
             .is_some_and(|wire| file_holds_id(&wire, id)))
     }
 
-    /// Reads authenticated bound-intent and classic-attempt evidence for an envelope's exposure.
     pub(crate) fn envelope_exposure(
         &self,
         profile: &Profile,
@@ -3682,10 +3585,7 @@ impl PersistedWindowStore {
         }
     }
 
-    /// Returns every reservation the file currently holds pending, oldest
-    /// first.
-    ///
-    /// Verifies the file's HMAC tag and generation, like every other read.
+    /// Every reservation the file holds as pending or exposed, oldest first.
     ///
     /// # Errors
     ///
@@ -3702,35 +3602,27 @@ impl PersistedWindowStore {
     }
 
     /// Reconciles up to `budget` reservations that have stood at least
-    /// [`RECONCILE_MIN_AGE_MS`], oldest first, within the RPC budget.
+    /// [`RECONCILE_MIN_AGE_MS`], oldest first.
     ///
-    /// A reported success preserves exposure. Its accounting-expiry horizon starts
-    /// with the later of the recorded execution bound and first local observation.
-    /// Add the longer of the admitted and stored windows, retaining any longer
-    /// recorded horizon. A queried window can lengthen counting only while exposure
-    /// remains open. Accounting expiry removes it from all windows once every
-    /// affected stored horizon has passed; total-budget debits stay charged.
-    /// Endpoint failure and absence retain possible spending. Legacy anchors
-    /// provide no independent provenance. Accounting expiry records an unknown
-    /// outcome and owes no failed audit row.
-    /// This legacy pass retains untimed exposure. Checked recovery cannot
-    /// prove its non-inclusion: it stays counted until checked inclusion or an
-    /// operator clear with `--acknowledge --acknowledge-unbounded`.
-    /// After checked inclusion, confirmed debit or fee records age out of their
-    /// recorded windows.
-    /// An operator clear leaves total-budget debits charged.
+    /// The pass commits an accounting expiry once every affected horizon has
+    /// passed. The horizon starts at the later of the execution bound and the
+    /// first observed success, and adds the longer of the admitted and stored
+    /// windows. An untimed reservation has none, so this pass never ends it.
     ///
-    /// The authenticated chain scope must match the profile before any endpoint
-    /// read or accounting transition. A mainnet reservation sends no chain
-    /// request here and stands until a committed recovery decision or its
-    /// accounting expiry settles it. So does a testnet reservation that
+    /// Endpoint answers release nothing, because one endpoint proves neither a
+    /// failure nor an absence. A reported success is recorded as a report.
+    ///
+    /// A mainnet reservation sends no chain request here and stands until a
+    /// checked recovery decision, an operator clear, or its accounting expiry.
+    /// So does a testnet reservation that
     /// [`ExposureOrigin`](super::ExposureOrigin) classifies as protected or
-    /// ambiguous. Such a hold is selected only once its accounting horizon has
-    /// passed, so it never takes another hold's place in `budget` and the
-    /// report does not count it.
+    /// ambiguous. Such a mainnet or testnet hold is selected only once its accounting
+    /// horizon has passed. An unexpired one therefore takes no place in `budget` from
+    /// a hold the pass can settle or expire.
     ///
     /// # Errors
-    /// See [`WindowStoreError`]. Endpoint failures leave reservations standing.
+    /// See [`WindowStoreError`]. Endpoint failures are reported in
+    /// [`ReconcileReport::endpoint_failure`] instead.
     pub async fn reconcile_due(
         &self,
         profile: &Profile,
@@ -3744,20 +3636,14 @@ impl PersistedWindowStore {
             return Ok(ReconcileReport::default());
         };
 
-        // Oldest first, skipping ambiguous receipts without release evidence:
-        // the budget goes only to reservations the endpoint can still answer
-        // for. An ambiguous receipt with a release code is examined again:
-        // the code is display data, so the window and the chain decide.
-        // Cleared receipts also need no endpoint answer.
-        // One read of the receipt file for the whole pass. The filter below
-        // consults it per candidate, and re-reading it each time would cost a
-        // lock acquisition and a full parse for every reservation in the file.
+        // The budget goes to reservations an answer can still help. The filter
+        // skips an ambiguous receipt without a release code and a cleared one.
+        // It examines an ambiguous receipt with a code again: the code is
+        // display data, so the window and the chain decide.
         //
-        // A read failure leaves the map empty, so the filter below keeps the
-        // reservations whose receipt would exclude them. That is the safe
-        // direction: a pass that examines too much settles nothing wrongly.
-        // The failure is logged here, and each selected reservation reports
-        // the same unreadable file again.
+        // The receipt file is read once, because each read costs a lock and a
+        // full parse. An unreadable file excludes no reservation: examining too
+        // many settles nothing wrongly.
         let known: HashMap<String, (ReceiptStatus, Option<ReleaseEvidence>)> =
             match receipts.map(ReceiptStore::all) {
                 Some(Ok(all)) => all
@@ -3775,10 +3661,6 @@ impl PersistedWindowStore {
                 None => HashMap::new(),
             };
 
-        // A mainnet hold, and a testnet hold the exposure classification keeps
-        // pending, is dropped here unless its accounting horizon has passed:
-        // this pass can only expire it, so an unexpired one never takes the
-        // slot of a hold the pass can settle or expire.
         let due: Vec<SubmissionHold> = collect_pending(&wire)?
             .into_iter()
             .filter(|r| now_ms.saturating_sub(r.pending_since_ms) >= RECONCILE_MIN_AGE_MS)
@@ -3832,23 +3714,13 @@ impl PersistedWindowStore {
         Ok(report)
     }
 
-    /// Reconciles one named submission without the background minimum-age filter.
+    /// Reconciles one named submission by the rules of [`Self::reconcile_due`],
+    /// without its minimum age and its filters.
     ///
-    /// The single-reservation allowance covers three per-reservation reads and
-    /// two shared reads, each subject to its endpoint bound.
-    /// It is an allowance, not a required request count.
-    /// The release rule is the same one [`Self::reconcile_due`] applies.
-    ///
-    /// Works whether or not the submission holds a reservation. Without a
-    /// window record, reconciliation uses the receipt's identity and changes
-    /// no window reservation.
-    ///
-    /// A mainnet reservation, and a testnet one the exposure classification
-    /// keeps, settles no chain answer here and sends no request. It is
-    /// examined because the caller names it, and expires once its accounting
-    /// horizon has passed; see [`Self::reconcile_due`]. A hold rebuilt from a
-    /// receipt is classified the same way: the receipt never establishes a
-    /// lower protection.
+    /// A submission without a window record is identified by its receipt, and
+    /// no window record changes then. A hold rebuilt from a receipt is
+    /// classified like any other, so a receipt never establishes a lower
+    /// protection.
     ///
     /// # Errors
     ///
@@ -3896,71 +3768,62 @@ impl PersistedWindowStore {
         Ok(report)
     }
 
-    /// Verifies the owner's consent and records the live accrual under the
-    /// window lock, then replaces the store with an authenticated successor at
-    /// the next generation.
+    /// Replaces the store with an authenticated successor after the owner's
+    /// consent and the audit row.
     ///
     /// `profile_name` must be the name the profile's owner coordinate names.
-    /// `authorize` receives the reset statement, which binds a challenge the
-    /// store draws for this reset, and returns the consent. The store verifies
-    /// that consent under the same lock.
     ///
-    /// A mainnet enablement nonce requires the pinned owner's signature over
+    /// # Consent
+    ///
+    /// `authorize` receives the reset statement and returns the consent, which
+    /// the store verifies under the same lock. A mainnet enablement nonce
+    /// requires the pinned owner's signature over
     /// [`ResetRecord::statement_digest`]. Without a nonce, a present pin takes
-    /// precedence over the enrolled owner. Unreadable authority refuses.
-    /// Only absent authority permits unsigned consent; a supplied signature
-    /// without authority refuses. Signatures must name the selected owner and
-    /// pass strict verification before `record` receives the consent.
+    /// precedence over the enrolled owner. Unreadable authority refuses. Only
+    /// absent authority permits unsigned consent, and a signature then refuses.
     ///
-    /// Both callbacks run under the store lock. A caller that appends an audit
-    /// row acquires its writer before calling, because the writer lock precedes
-    /// the store lock.
+    /// # Order
     ///
-    /// The successor keeps records whose authority remains presentable on the
-    /// store clock, plus the survivors described below. It preserves total-budget
-    /// usage, including converted claimed or exposed total holds.
+    /// `record` runs after the consent verifies and before a key is minted or
+    /// durable state changes, so no reset happens without its row. Both
+    /// callbacks run under the store lock. A caller that appends an audit row
+    /// acquires its writer before calling, because the writer lock precedes the
+    /// store lock.
     ///
-    /// Both callbacks run before minting a key or writing either durable state.
-    /// Unverifiable state refuses before either callback and all state writes.
+    /// # What blocks a reset
     ///
-    /// An undelivered accounting-expiry audit obligation refuses with
-    /// [`WindowStoreError::AccountingAuditOwed`] before either callback runs;
-    /// the caller delivers it first. Acknowledged expiry records whose receipt
-    /// projection is incomplete carry into the successor; they hold no
-    /// exposure.
+    /// These refuse before either callback, in either build:
     ///
-    /// A window that holds an operation record that has not ended refuses with
-    /// [`WindowStoreError::OperationsOpen`] before either callback runs. The
-    /// successor keeps terminal operation records, tombstones, checked pair
-    /// releases, detached recovery obligations, every unresolved pair-owning
-    /// authorization, and every authorization without a release row that an
-    /// operation links. Reset backfills verified legacy decisions
-    /// into checked pair releases before sweeping, and retains any settled
-    /// authorization whose backfill fails. It keeps every value-holding or fee-holding
-    /// authorization without a release row, except an unused one that no
-    /// operation links and that was never claimed. It keeps the admissible
-    /// floors, raised by the release bounds of the records it drops. It keeps
-    /// the native coverage marker unless it drops such an unused record, which
-    /// clears the marker.
+    /// - unverifiable state
+    /// - an undelivered accounting-expiry event
+    ///   ([`WindowStoreError::AccountingAuditOwed`]), which the successor would
+    ///   erase
+    /// - a retained signed intent ([`WindowStoreError::SignedIntentLive`])
+    /// - an open or claimed authorization whose lifetime has not ended
+    ///   ([`WindowStoreError::OpenAuthorizations`])
+    /// - an operation that has not ended ([`WindowStoreError::OperationsOpen`])
+    /// - an approval inside its waiting window
+    ///   ([`WindowStoreError::ApprovalsPending`])
     ///
-    /// Any verifiable store in either build also refuses while an effective
-    /// open or claimed authorization remains. Expiry releases unclaimed,
-    /// unexposed holds and converts claimed or exposed holds to confirmed spend.
-    /// An invalidated authorization that was never claimed or exposed and links
-    /// no live operation gets its release row first when it records native
-    /// amounts, so it can leave the store.
-    /// Nothing persists before both callbacks succeed. A missing file with no
-    /// committed generation is a genuine first run and carries no defect.
+    /// # What survives
     ///
-    /// A verified file is replaced through the generation commit, so a failed
-    /// write leaves the old snapshot or the successor readable. A first
-    /// run commits the generation before the file.
+    /// - total-budget usage, with claimed or exposed total holds as rows
+    /// - terminal operation records, tombstones, checked pair releases, and
+    ///   detached recovery obligations
+    /// - the authorizations whose approval can still be presented, whose transaction
+    ///   is unresolved, or whose native funds are not released
+    /// - every other approval, and the latest reset consent
+    /// - acknowledged expiry records whose receipt projection is incomplete
+    /// - the admissible floors, raised by the release bounds of dropped records,
+    ///   and the native coverage marker unless a dropped record clears it
+    ///
+    /// A failed write of a verified file leaves the old snapshot or the
+    /// successor readable. A first run commits the generation before the file.
     ///
     /// # Errors
     ///
-    /// Returns a store failure, including a consent refusal, or the refusal of
-    /// either callback. A store failure reports whether this operation minted
-    /// a key before it failed.
+    /// A store failure, a consent refusal included, or the refusal of either
+    /// callback. A store failure reports whether this call minted a key.
     #[allow(
         clippy::too_many_arguments,
         reason = "the reset statement's fields and the two ceremony callbacks"
@@ -4167,8 +4030,7 @@ impl PersistedWindowStore {
             generation_after,
             retained_authorizations: 0,
         };
-        // An undelivered accounting-expiry event is an audit obligation the
-        // successor would erase, so the reset refuses before its row.
+        // The successor would erase an undelivered audit obligation.
         if wire
             .accounting_expiries
             .iter()
@@ -4177,10 +4039,8 @@ impl PersistedWindowStore {
             return Err(WindowStoreError::AccountingAuditOwed);
         }
         let original = wire.clone();
-        // Reset collects closed intents, then keeps every unlinked total row
-        // and sum of the retired working copy. It retains each claimed or
-        // exposed total hold once, before the sweep below settles any.
-        // Finality is marked before the capture, while its evidence remains.
+        // Total rows and holds are captured before the sweep below settles any.
+        // Finality is marked first, while its evidence remains.
         wire = self.retired_successor(lock, profile, &original)?;
         prune_closed_intents(&mut wire, crate::policy_state::store::now_ms()?)?;
         promote_final_totals(&mut wire);
@@ -4229,17 +4089,19 @@ impl PersistedWindowStore {
             .filter(|record| !record.receipt_projected)
             .cloned()
             .collect();
-        // Authorization lifetimes use the store's clock on every transition.
+        // Authorization lifetimes use the store's clock, not the caller's.
         let clock = crate::policy_state::store::now_ms()?;
         let open = ledger::effective_open_count(&wire, clock);
         if open > 0 {
             return Err(WindowStoreError::OpenAuthorizations { open });
         }
+        // Before the survivors are chosen: a legacy decision that proves its pair
+        // release permits pruning the authorization, and one that does not keeps it.
         operations::backfill_pair_releases(&mut wire);
         let retained_pair_releases = wire.pair_releases.clone();
         ledger::sweep_expired(&mut wire, clock);
         let retained_authorizations = ledger::reset_survivors(&mut wire, clock);
-        // Any surviving non-effective authorization holds count as pending spend in the reset row.
+        // A hold still present counts as pending spend in the reset row.
         for hold in std::mem::take(&mut wire.holds) {
             let key = StateKey::new("", hold.scope_specificity, &hold.bucket, hold.window_secs);
             find_or_insert_bucket(&mut wire.entries, &key)
@@ -4273,8 +4135,8 @@ impl PersistedWindowStore {
         })
     }
 
-    /// Verifies the store file's HMAC tag under `key` without parsing the body
-    /// or checking the generation counter. A missing file returns `Ok(())`.
+    /// Verifies the file's tag under `key` without parsing the body or checking
+    /// the generation. A missing file returns `Ok(())`.
     ///
     /// # Errors
     ///
@@ -4417,16 +4279,12 @@ impl PersistedWindowStore {
         })
     }
 
-    // ── internals ────────────────────────────────────────────────────────
-
-    /// Applies `mutate` to the verified file under the write lock and writes
-    /// the result, bumping the generation counter.
+    /// Applies `mutate` to the verified file under the write lock and commits
+    /// the pruned result.
     ///
-    /// `mutate` returns whether it changed anything, or refuses before publication.
-    /// When it did not change anything, the file
-    /// is left exactly as it stands and the generation counter is not bumped,
-    /// so a settle call for a reservation another process already settled
-    /// costs nothing and cannot look like a write.
+    /// `mutate` returns whether it changed anything. `false` or an error leaves
+    /// the file and its generation as they are, so settling a reservation another
+    /// process already settled writes nothing.
     fn rewrite_records(
         &self,
         profile: &Profile,
@@ -4452,10 +4310,9 @@ impl PersistedWindowStore {
         self.commit_generation(&key, &gen_entry, original, wire)
     }
 
-    /// The successor a writer builds from the verified `original`: a copy,
-    /// retired by [`retire_earlier_build`] when `original` is an earlier
-    /// build's. The pin is read under `lock` only then. `original` itself
-    /// stays unmodified, so a prepared commit keeps its authenticated digest.
+    /// The successor a writer builds from the verified `original`, retired when
+    /// an earlier build wrote it. `original` stays unmodified, so a prepared
+    /// commit keeps its authenticated digest.
     ///
     /// # Errors
     ///
@@ -4474,10 +4331,12 @@ impl PersistedWindowStore {
         Ok(successor)
     }
 
-    /// For an existing verified generation, persists both sides before
-    /// advancing the keyring commit point so a crash leaves a snapshot matching
-    /// the counter while older replay cannot match. On first use (`generation == 0`),
-    /// writes the counter before the file and fails closed if the file write fails.
+    /// Commits `next` as the successor of `original`.
+    ///
+    /// An existing file first holds both sides, then the keyring commits the new
+    /// generation. A crash at either step leaves a snapshot that matches the
+    /// counter. A first use commits the counter before the file and refuses
+    /// later reads if the file write fails.
     pub(super) fn commit_generation(
         &self,
         key: &[u8; 32],
@@ -4489,6 +4348,9 @@ impl PersistedWindowStore {
         Ok(())
     }
 
+    /// [`Self::commit_generation`] for a commit that rests on evidence with an
+    /// age limit. It returns `false`, with `original` still committed, when
+    /// `still_valid` fails before the counter moves.
     fn commit_generation_if(
         &self,
         key: &[u8; 32],
@@ -4505,14 +4367,11 @@ impl PersistedWindowStore {
                     detail: "policy window-state generation counter overflow".to_owned(),
                 })?;
         next.prepared = None;
-        // The successor of an earlier snapshot marks its proven legacy rows
-        // final before it takes its version, whichever writer commits.
+        // The proven legacy rows become final before the version is chosen.
         if original.generation != 0 && original.version < WIRE_VERSION_TOTAL_SUMS {
             promote_final_totals(&mut next);
         }
         establish_native_coverage(&mut next, now_ms()?)?;
-        // The successor's version participates in its commitment.
-        // The current snapshot retains its committed version and digest.
         next.version = select_wire_version(
             &next,
             (original.generation != 0).then_some(original.version),
@@ -4522,8 +4381,8 @@ impl PersistedWindowStore {
             return Ok(false);
         }
         if original.generation == 0 {
-            // Initialisation has no prior debit to retain. A missing trusted
-            // counter on an existing file must remain a deletion error.
+            // A first use has no earlier snapshot to keep readable. Without its
+            // file, a committed counter reads as a deletion.
             write_generation(gen_entry, &next)?;
             self.write_atomic(key, &next)?;
             return Ok(true);
@@ -4540,8 +4399,8 @@ impl PersistedWindowStore {
         write_generation(gen_entry, &next)?;
         #[cfg(any(test, feature = "test-helpers"))]
         commit_faults::accounting_fault(commit_faults::COMMIT_FAULT_AFTER_COUNTER)?;
-        // The committed candidate is already durable. Compaction is optional:
-        // readers use it directly if replacing the prepared image fails.
+        // The successor is already durable: readers take it from the prepared
+        // image when this compaction fails.
         #[cfg(test)]
         let compaction = tests::accounting_fault(tests::COMMIT_FAULT_COMPACTION)
             .and_then(|()| self.write_atomic(key, &next));
@@ -4556,13 +4415,12 @@ impl PersistedWindowStore {
         Ok(true)
     }
 
-    /// Settles one reservation on chain answers. See [`Self::reconcile_due`]
-    /// for the rule this implements.
+    /// Settles one reservation by the rules of [`Self::reconcile_due`].
     ///
-    /// Accounting expiry is judged at the caller's `now_ms`, the same clock
-    /// the caller's due filter used. `wire` is the verified window image the
-    /// caller selected the reservation from, which the exposure
-    /// classification reads.
+    /// Expiry is judged at the caller's `now_ms`, the clock its due filter used.
+    /// `wire` is the verified image the caller read, or `None` without a file. It
+    /// classifies the exposure. A reservation rebuilt from a receipt has no open
+    /// exposure in it.
     #[allow(
         clippy::too_many_arguments,
         reason = "the pass state, the caller's image and the caller's clock for the expiry check"
@@ -4580,12 +4438,10 @@ impl PersistedWindowStore {
         if let Some(settlement) = self.expire_accounting(profile, receipts, reservation, now_ms)? {
             return Ok(settlement);
         }
-        // The receipt is unauthenticated, so nothing it records releases a
-        // reservation. Endpoint observations below cannot prove failure. A
-        // missing receipt leaves the authenticated reservation as the
-        // submission identity. An unreadable receipt store keeps the hold and
-        // is reported as a receipt failure, so the report refuses the clear
-        // of this submission until a pass reads the store again.
+        // The receipt is unauthenticated, so nothing in it releases a
+        // reservation, and a missing one changes nothing. An unreadable receipt
+        // store is reported, so that the clear of this submission refuses until
+        // a pass reads the store again.
         if let Some(store) = receipts
             && let Err(e) = store.get(&reservation.id)
         {
@@ -4597,15 +4453,10 @@ impl PersistedWindowStore {
                 error: e.to_string(),
             });
         }
-        // A mainnet reservation settles only through a committed two-endpoint
-        // recovery decision, so this pass sends no chain request for it and
-        // the reservation stands.
         if reservation.chain_scope.chain().is_mainnet() {
             return Ok(Settlement::KeptPending);
         }
-        // A testnet exposure whose authenticated origin is protected, or that
-        // no operation links and whose profile or window shows protection, is
-        // never settled on a primary-only answer either.
+        // A primary-only answer never settles a protected or ambiguous exposure.
         if !self
             .classify_exposure(
                 wire,
@@ -4620,8 +4471,7 @@ impl PersistedWindowStore {
         }
 
         let Ok(hash_bytes) = stellar_agent_core::hex::decode_hex32(&reservation.tx_hash) else {
-            // A reservation with no usable transaction hash cannot be asked
-            // about. It stands until an operator resolves it.
+            // Without a usable hash there is nothing to ask about.
             return Ok(Settlement::KeptPending);
         };
         let tx_hash = stellar_xdr::Hash(hash_bytes);
@@ -4647,15 +4497,14 @@ impl PersistedWindowStore {
                 .settle_not_found(profile, client, receipts, reservation, pass)
                 .await;
         }
-        // A success observation is dated on this host's clock, not the caller's.
+        // A success is dated on this host's clock, not the caller's.
         self.settle_chain_answer(profile, receipts, reservation, &record, self::now_ms()?)
     }
 
-    /// Records endpoint success as a report; negative answers retain exposure.
+    /// Records endpoint success as a report; a failed transaction stays charged.
     ///
-    /// The receipt of an untimed hold that records a different outcome keeps
-    /// it, and the success is reported as unrecorded. The window
-    /// records the success observation either way.
+    /// The window records the observation even when the receipt keeps another
+    /// outcome (see [`keeps_recorded_outcome`]).
     fn settle_chain_answer(
         &self,
         profile: &Profile,
@@ -4707,8 +4556,7 @@ impl PersistedWindowStore {
         }
     }
 
-    /// Classifies absence and retention observations without refunding spend.
-    /// A fresh success report can follow a sequence or time observation.
+    /// Decides what a `NOT_FOUND` means. No branch releases the reservation.
     async fn settle_not_found(
         &self,
         profile: &Profile,
@@ -4717,17 +4565,13 @@ impl PersistedWindowStore {
         reservation: &SubmissionHold,
         pass: &mut ReconcilePass,
     ) -> Result<Settlement, WindowStoreError> {
-        // A submission ledger of 0 records no view of the chain, so the
-        // retention boundary below cannot be checked against it and a
-        // NOT_FOUND carries no information. The reservation stands for the
-        // operator.
+        // Without a submission ledger the retention boundary cannot be checked,
+        // so a NOT_FOUND carries no information.
         if reservation.submission_anchor.is_none() && reservation.submission_ledger == 0 {
             return Ok(Settlement::KeptPending);
         }
-        // The retention boundary first: an endpoint that no longer holds the
-        // ledger range the submission was made in cannot report the
-        // transaction whatever happened to it, so its NOT_FOUND carries no
-        // information.
+        // An endpoint that no longer holds the submission's ledger range cannot
+        // report the transaction, whatever happened to it.
         pass.observe(client).await;
         let Some(floor) = pass.oldest_ledger else {
             return Ok(Settlement::KeptPending);
@@ -4764,10 +4608,9 @@ impl PersistedWindowStore {
                             });
                         }
                     }
-                    // An unreadable receipt store leaves the orphan status
-                    // unknown. It is reported as a receipt failure, so the
-                    // report refuses the clear of this submission until a
-                    // pass reads the store again.
+                    // An unreadable receipt store leaves the orphan status unknown.
+                    // It is reported, so that the clear of this submission refuses
+                    // until a pass reads the store again.
                     Err(error) => {
                         tracing::warn!(%error, "window reconcile: receipt read failed; orphan status unknown");
                         return Ok(Settlement::ReceiptWriteFailed {
@@ -4780,9 +4623,8 @@ impl PersistedWindowStore {
         }
 
         // Only a timed, sent submission needs the failed ledger observation.
-        // An unsent receipt clears without a ledger time. The receipt's own
-        // bound counts here although it is unauthenticated: it can only add an
-        // endpoint failure to report, never release a reservation.
+        // The unauthenticated receipt may decide this: it only adds an endpoint
+        // failure to the report and never releases a reservation.
         if pass.chain.is_none() && pass.failure.is_none() {
             let receipt = receipts.and_then(|store| store.get(&reservation.id).ok().flatten());
             let timed = reservation.max_time > 0
@@ -4841,11 +4683,9 @@ impl PersistedWindowStore {
         Ok(Settlement::KeptPending)
     }
 
-    /// Rechecks the transaction after a time or sequence observation.
-    ///
-    /// A fresh `NOT_FOUND` keeps the reservation: neither observation proves
-    /// that the transaction cannot apply any more. A fresh `SUCCESS` is
-    /// recorded as a report.
+    /// Asks again after a time or sequence observation, since the transaction
+    /// can have applied between the two reads. A second `NOT_FOUND` keeps the
+    /// reservation: neither observation proves that it cannot apply.
     async fn fresh_answer_after_observation(
         &self,
         profile: &Profile,
@@ -4875,16 +4715,11 @@ impl PersistedWindowStore {
         self.settle_chain_answer(profile, receipts, reservation, &record, now_ms()?)
     }
 
-    /// Expires the accounting of `reservation` once every affected horizon
-    /// has passed at `observed_at_ms`.
+    /// Commits the accounting expiry of `reservation` once every affected
+    /// horizon has passed at `observed_at_ms`, then projects its receipt.
     ///
-    /// Accounting expiry commits its disposition and audit obligation
-    /// together. Receipt projection follows the commit and can be retried from
-    /// authenticated state.
-    ///
-    /// A receipt that cannot be written leaves the committed expiry and its
-    /// obligation in place, reported beside the release, and a later pass
-    /// projects it again from authenticated state.
+    /// A failed projection is reported beside the committed expiry, and a later
+    /// pass retries it from authenticated state.
     pub(super) fn expire_accounting(
         &self,
         profile: &Profile,
@@ -4928,12 +4763,8 @@ impl PersistedWindowStore {
         }))
     }
 
-    /// Lists the accounting-expiry decisions the verified window state still
-    /// owes: those whose audit event is unacknowledged, and those whose
-    /// receipt projection is incomplete.
-    ///
-    /// Verifies the file's HMAC tag and generation, like every other read,
-    /// and takes no lock.
+    /// Lists the accounting-expiry decisions whose audit event or receipt
+    /// projection is still owed. The read takes no lock.
     ///
     /// # Errors
     ///
@@ -4956,8 +4787,6 @@ impl PersistedWindowStore {
         Ok(owed)
     }
 
-    /// The verified accounting-expiry record named `decision_id`, or `None`
-    /// when the authenticated window state holds none.
     fn accounting_expiry(
         &self,
         profile: &Profile,
@@ -5040,9 +4869,9 @@ impl PersistedWindowStore {
         write_generation(&generation_entry_ref(profile), &wire)
     }
 
-    /// Returns the transaction hash and time bound from one verified snapshot.
-    /// An open hold takes precedence over the latest accounting expiry, then
-    /// a classic operation attempt.
+    /// The transaction hash and time bound the verified window holds for an
+    /// envelope. An open hold takes precedence over the latest accounting
+    /// expiry, then a classic operation attempt.
     ///
     /// # Errors
     ///
@@ -5080,8 +4909,8 @@ impl PersistedWindowStore {
             }))
     }
 
-    /// The decision identifier the verified window state holds for the
-    /// accounting expiry of reservation `envelope_hash`, or `None`.
+    /// The identifier of the latest accounting expiry of reservation
+    /// `envelope_hash`.
     ///
     /// # Errors
     ///
@@ -5097,24 +4926,17 @@ impl PersistedWindowStore {
         }))
     }
 
-    /// Projects the committed accounting expiry `decision_id` onto its
-    /// receipt and commits `receipt_projected` once the receipt write
-    /// completes.
+    /// Projects the committed accounting expiry `decision_id` onto its receipt
+    /// and commits `receipt_projected` after that write.
     ///
-    /// One verified window read supplies the record and the committed
-    /// recovery decisions. A committed decision owns the receipt when its
-    /// attempt's classic exposure names this reservation and transaction.
-    /// The expiry then writes no receipt and commits the flag, with or
-    /// without a receipt store. Source and sequence equality alone selects
-    /// no attempt.
-    /// The audit obligation and the decision's own projection marker stay
-    /// as they are.
+    /// A committed recovery decision owns the receipt when its attempt names
+    /// this reservation and this transaction. The expiry then writes no receipt
+    /// and only commits the flag. Equal source and sequence do not select an
+    /// attempt.
     ///
-    /// Otherwise the projection is built from the authenticated record
-    /// alone, so a missing receipt is rebuilt from it and receipt contents
-    /// cannot change the committed disposition. Without a receipt store
-    /// nothing is written and the flag stays unset. A refused read writes
-    /// neither the receipt nor the flag.
+    /// Otherwise the projection uses the authenticated record alone, so receipt
+    /// contents cannot change the disposition. Without a receipt store the flag
+    /// stays unset.
     fn project_accounting_expiry(
         &self,
         profile: &Profile,
@@ -5177,8 +4999,8 @@ impl PersistedWindowStore {
         Ok(Projection::Projected)
     }
 
-    /// Sets one flag of the accounting-expiry record `decision_id` in a new
-    /// authenticated successor. A flag already set writes nothing.
+    /// Sets one flag of the record `decision_id`. A flag already set writes
+    /// nothing.
     pub(super) fn mark_accounting_expiry(
         &self,
         profile: &Profile,
@@ -5207,9 +5029,8 @@ impl PersistedWindowStore {
         }
     }
 
-    /// Reads and fully verifies the file for inspection, taking no lock.
-    ///
-    /// `Ok(None)` means there is nothing recorded yet for this profile.
+    /// Reads and verifies the file without a lock. `Ok(None)` means nothing is
+    /// recorded for this profile yet.
     pub(super) fn read_for_inspection(
         &self,
         profile: &Profile,
@@ -5218,6 +5039,8 @@ impl PersistedWindowStore {
             .map_err(|miss| translate_inspection_miss(profile, miss))
     }
 
+    /// [`Self::read_for_inspection`] without its retry, for a caller that holds
+    /// the lock and so meets no concurrent commit.
     pub(super) fn read_for_inspection_once(
         &self,
         profile: &Profile,
@@ -5226,9 +5049,8 @@ impl PersistedWindowStore {
             .map_err(|miss| translate_inspection_miss(profile, miss))
     }
 
-    /// Reads and verifies the file, retrying only the race in which a writer
-    /// advances the commitment between the file and keyring reads, with the
-    /// same bound as the writer lock.
+    /// Retries only the race in which a writer advances the commitment between
+    /// the file read and the keyring read, with the bound of the writer lock.
     fn inspect(&self, profile: &Profile) -> Result<Option<WireFile>, InspectionMiss> {
         use stellar_agent_core::policy::state_lock::{LOCK_ATTEMPTS, LOCK_RETRY_DELAY};
         let mut attempt = 0;
@@ -5281,6 +5103,8 @@ impl PersistedWindowStore {
         Ok(())
     }
 
+    /// Loads the HMAC key, or mints it on a first run. The caller holds the
+    /// window lock.
     pub(super) fn load_or_mint_key(
         &self,
         profile: &Profile,
@@ -5302,8 +5126,8 @@ impl PersistedWindowStore {
             }
             Err(error) => error,
         };
-        // A fresh key requires both an absent file and absent protected history.
-        // Changing the profile network cannot make an existing authority new.
+        // A new key needs an absent file and an absent committed generation.
+        // Otherwise it would replace the only key that verifies them.
         if self.path.exists() {
             return Err(key_load_error(profile, &error));
         }
@@ -5337,19 +5161,9 @@ impl PersistedWindowStore {
         Ok((key, MintOutcome { newly_minted: true }))
     }
 
-    /// Reads and fully verifies (HMAC, then anti-rollback generation) the
-    /// current file, or establishes the genuine-first-run empty state.
-    /// Requires an already-available `key` held under lock via
-    /// [`Self::load_or_mint_key`]. Initial unlocked hydration in
-    /// [`Self::load_into`] / [`Self::load_into_at`] checks file existence first
-    /// via `read_verified_unlocked` without forcing a key load; only locked
-    /// earlier-build retirement (`retire_on_load`) calls this during hydration.
-    ///
-    /// Reads the file before the keyring generation under the caller's lock.
-    /// Integrity defects use [`WindowStoreError::ProtectedStateUnverifiable`]
-    /// for protected profiles in either build. Standard profiles keep the
-    /// generic error variants. Unlocked inspection retries generation races
-    /// before applying the same outward translation.
+    /// Reads and verifies the current file, or returns the empty state of a
+    /// first run. The caller holds the window lock, so the file and the counter
+    /// belong to one commit.
     pub(super) fn read_verified(
         &self,
         profile: &Profile,
@@ -5419,11 +5233,9 @@ impl PersistedWindowStore {
         self.write_atomic_raw(&tag, &body)
     }
 
-    /// Writes `tag || body` to the store path via temp-file (`0o600` on Unix) +
-    /// `sync_data` + rename, followed by a parent-directory fsync on Unix
-    /// (`#[cfg(unix)]`), matching the `write_sidecar_atomic` pattern in
-    /// [`stellar_agent_core::audit_log`]. A file or link at the temporary path
-    /// is removed first, so a descriptor opened on it never reads the state.
+    /// Writes `tag || body` through a `0o600` temporary file, `sync_data`, and a
+    /// rename, then syncs the parent directory. A file or link at the temporary
+    /// path is removed first, so a descriptor opened on it never reads the state.
     fn write_atomic_raw(
         &self,
         tag: &[u8; HMAC_TAG_LEN],
@@ -5462,25 +5274,15 @@ impl PersistedWindowStore {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Anti-rollback generation counter
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Derives the generation-counter keyring coordinate from the profile's
-/// `policy_window_state_key_id`: same `service`, `account` suffixed
-/// `-generation`. Derived from the coordinate ITSELF (not re-derived from the
-/// profile name) so an operator-overridden HMAC-key coordinate still gets a
-/// correctly-associated generation entry.
+/// The keyring entry of the generation counter. It derives from the key
+/// coordinate, not from the profile name, so an overridden coordinate keeps
+/// its own counter.
 pub(super) fn generation_entry_ref(profile: &Profile) -> KeyringEntryRef {
     let base = &profile.policy_window_state_key_id;
     KeyringEntryRef::new(base.service.clone(), generation_account(&base.account))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Owner key refusals
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The profile field a window-state key refusal names.
+/// The profile field that key refusals name.
 pub const POLICY_STATE_KEY_FIELD: &str = "policy_window_state_key_id";
 
 /// The way out of a malformed key while no state exists that it could verify.
@@ -5488,8 +5290,6 @@ pub const POLICY_STATE_KEY_FIELD: &str = "policy_window_state_key_id";
 const MALFORMED_KEY_REMEDY: &str = "Restore the key from a backup, or run `stellar-agent \
      profile reset-window-state NAME --reason REASON` to create a new one";
 
-/// Adds the kept key and [`MALFORMED_KEY_REMEDY`] to the error of a malformed
-/// key.
 fn malformed_key_refusal(error: WalletError) -> WalletError {
     match error {
         WalletError::Internal(InternalError::UnexpectedState { detail }) => {
@@ -5504,7 +5304,8 @@ fn malformed_key_refusal(error: WalletError) -> WalletError {
 }
 
 /// Refuses a window-state coordinate that names a policy pin, an owner key or
-/// the installation's key, before any keyring access.
+/// the installation's key. Callers run it before any keyring access, so no state
+/// operation reads or overwrites such an entry.
 fn refuse_reserved_coordinate(entry_ref: &KeyringEntryRef) -> Result<(), WindowStoreError> {
     owner_key::refuse_reserved_key_coordinate(entry_ref, POLICY_STATE_KEY_FIELD).map_err(|error| {
         match error {
@@ -5609,9 +5410,8 @@ pub enum RotateKeyError {
     },
 }
 
-/// The trusted commit binds one generation to exactly one canonical body.
-/// An abandoned candidate can reuse a generation number, but cannot replace
-/// another body's commitment when that generation is later committed.
+/// The trusted commitment: one generation and the digest of its body.
+/// [`select_generation`] compares both.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenerationCommitment {
@@ -5637,8 +5437,6 @@ enum InspectionMiss {
 }
 
 impl InspectionMiss {
-    /// The store error an inspection read reports: a missing file under a
-    /// committed generation is a generation mismatch.
     fn into_store_error(self) -> WindowStoreError {
         match self {
             Self::Missing => WindowStoreError::GenerationMismatch,
@@ -5659,7 +5457,8 @@ fn generation_entry_error(
     format!("generation entry failed: {error}")
 }
 
-/// Numeric entries retain compatibility with files written under versions 1 and 2.
+/// Reads the committed generation. A plain number is what versions 1 and 2
+/// wrote; it carries no digest.
 fn load_counter(entry_ref: &KeyringEntryRef) -> Result<Option<GenerationState>, WindowStoreError> {
     let entry = keyring_core::Entry::new(&entry_ref.service, &entry_ref.account).map_err(|e| {
         WindowStoreError::Keyring {
@@ -5711,8 +5510,8 @@ fn increment_generation(generation: u64) -> Result<u64, WindowStoreError> {
         })
 }
 
-/// Hashes the selected snapshot, whose prepared field is absent. The digest
-/// stays identical across the prepared and compacted representations.
+/// Hashes a snapshot whose `prepared` is absent, so the digest is the same in
+/// the prepared and the compacted file.
 fn body_digest(wire: &WireFile) -> Result<String, WindowStoreError> {
     let body = serde_json::to_vec(wire).map_err(|e| WindowStoreError::Invalid {
         detail: format!("failed to serialize committed store body: {e}"),
@@ -5722,7 +5521,8 @@ fn body_digest(wire: &WireFile) -> Result<String, WindowStoreError> {
     ))
 }
 
-/// The window lock serialises callers; one keyring write commits both fields.
+/// One keyring write commits the generation and the digest together. The
+/// caller holds the window lock.
 fn write_generation(entry_ref: &KeyringEntryRef, wire: &WireFile) -> Result<(), WindowStoreError> {
     refuse_reserved_coordinate(entry_ref)?;
     let committed = GenerationCommitment {
@@ -5821,8 +5621,7 @@ fn read_body(body: &[u8]) -> Result<WireFile, WindowStoreError> {
     Ok(wire)
 }
 
-/// The store's clock: the shared clock every authorization transition reads,
-/// which also dates pruning and the window's own writes.
+/// The store's clock, which also judges authorization lifetimes.
 pub(super) fn now_ms() -> Result<u64, WindowStoreError> {
     #[cfg(test)]
     tests::CLOCK_READS.set(tests::CLOCK_READS.get().saturating_add(1));
@@ -5831,7 +5630,8 @@ pub(super) fn now_ms() -> Result<u64, WindowStoreError> {
     })
 }
 
-/// Requires complete provenance for all retained accounting and both commit sides.
+/// Requires one complete scope for all retained accounting, including a
+/// prepared successor.
 fn authenticated_scope(wire: &WireFile) -> Result<ChainScope, WindowStoreError> {
     let scope = wire
         .chain_scope
@@ -5877,18 +5677,12 @@ fn authenticated_scope(wire: &WireFile) -> Result<ChainScope, WindowStoreError> 
     Ok(scope)
 }
 
-/// Checks one snapshot's version, its authorization history and its
-/// accounting-expiry records.
+/// Checks one snapshot: a supported version, no field newer than its version,
+/// and the invariants of every record section.
 ///
-/// Accepts versions from 1 through `WIRE_VERSION_MAX`, subject to the version
-/// gates and record validators below. Authenticated reads check
-/// both current and prepared snapshots and require complete network scope.
-/// `select_wire_version` owns successor selection and committed floors.
-///
-/// Accounting-expiry records must match the snapshot's scope and generation
-/// bounds, carry the accounting-expired disposition, and have unique,
-/// recomputable identifiers. Intent, authorization, operation, approval,
-/// reset-consent and total-budget validators enforce their required fields.
+/// It does not check that the scope is complete; [`authenticated_scope`] does.
+/// An accounting-expiry record must match the snapshot's scope and carry a
+/// unique identifier that its own fields reproduce.
 pub(super) fn check_snapshot(wire: &WireFile) -> Result<(), WindowStoreError> {
     let max_version = WIRE_VERSION_MAX;
     #[cfg(test)]
@@ -6004,19 +5798,14 @@ pub(super) fn check_snapshot(wire: &WireFile) -> Result<(), WindowStoreError> {
 
 /// Checks the total-budget fields of one snapshot.
 ///
-/// Total holds are never negative. A negative stored total row refuses
-/// only admissions in its bucket ([`total_in_file`]). Only a total row carries an
-/// epoch, and only a total hold carries an epoch. Version 22 also retains
-/// authorization links on windowed rows so checked claim recovery settles every hold.
-/// Below version 12 no row or hold carries these fields, no row is
-/// `proved_unspent`, and no digest is retired. At version 12 a total row or
-/// hold without an epoch needs a retired digest.
-///
-/// A `final_total` row and a settled sum need [`WIRE_VERSION_TOTAL_SUMS`]
-/// (15). A final row is a
-/// nonnegative total row with an epoch. A sum names a total bucket, holds a
-/// nonnegative amount, and no other sum has its scope, canonical bucket, and
-/// epoch.
+/// - Only a total row or hold carries an epoch. From version 12 it needs one,
+///   unless a digest is retired. A windowed row can carry an authorization
+///   link from version 22, so claim recovery settles every hold.
+/// - Total holds are never negative. A negative total row is tolerated here:
+///   [`total_in_file`] refuses admissions in its bucket.
+/// - A final row and a settled sum need version 15. A final row is a
+///   nonnegative total row with an epoch. A sum names a total bucket, is
+///   nonnegative, and is the only one of its scope, bucket, and epoch.
 fn check_total_fields(wire: &WireFile) -> Result<(), WindowStoreError> {
     let refuse = |detail: &str| {
         Err(WindowStoreError::Invalid {
@@ -6103,6 +5892,7 @@ fn intent_invalid(detail: &'static str) -> WindowStoreError {
     }
 }
 
+/// The longest window of `legs` in milliseconds, ignoring total-budget legs.
 fn admitted_duration(legs: &[IntentLeg]) -> Result<u64, WindowStoreError> {
     use stellar_agent_core::policy::v1::criteria::per_period_cap::MAX_SUPPORTED_WINDOW_SECS;
     legs.iter().try_fold(0, |maximum, leg| {
@@ -6120,6 +5910,8 @@ fn admitted_duration(legs: &[IntentLeg]) -> Result<u64, WindowStoreError> {
     })
 }
 
+/// Removes closed intents past retention and adds their total legs to the
+/// settled sums. An overflow refuses before `wire` changes.
 fn prune_closed_intents(wire: &mut WireFile, now: u64) -> Result<bool, WindowStoreError> {
     let mut sums = wire.total_sums.clone();
     for intent in &wire.signed_intents {
@@ -6155,6 +5947,12 @@ fn prune_closed_intents(wire: &mut WireFile, now: u64) -> Result<bool, WindowSto
     Ok(before != wire.signed_intents.len())
 }
 
+/// Closes the intents `witness` proves expired, then prunes closed ones, and
+/// returns whether `wire` changed.
+///
+/// Only an intent with an authenticated purpose closes. A timelock schedule
+/// also needs both endpoints to report its operation done or unset after the
+/// expiration, and closes only when `schedules` is set.
 fn reduce_intent_progress(
     wire: &mut WireFile,
     witness: Option<&LedgerWitnessCapability>,
@@ -6223,6 +6021,8 @@ fn reduce_intent_progress(
     Ok(prune_closed_intents(wire, now)? || changed)
 }
 
+/// Admits `plan` into `wire`, or finds the retained intent of the same
+/// authority. Returns the proof and whether `wire` changed.
 fn install_intent_admission(
     wire: &mut WireFile,
     plan: &crate::SignedIntentPlan,
@@ -6525,7 +6325,7 @@ fn validate_signed_intents(wire: &WireFile) -> Result<(), WindowStoreError> {
     Ok(())
 }
 
-/// Classifies authenticated intent schema failures without disclosing values.
+/// Names a missing or malformed intent field without disclosing its value.
 fn check_intent_json(value: &serde_json::Value) -> Result<(), WindowStoreError> {
     if value
         .get("version")
@@ -6608,26 +6408,19 @@ fn check_intent_json(value: &serde_json::Value) -> Result<(), WindowStoreError> 
     Ok(())
 }
 
-/// Drops records and settled authorization history that have aged out of the
-/// retention window.
+/// Drops records and settled history older than [`RETENTION_MS`].
 ///
-/// A pending reservation is kept whatever its age. It holds the operator's cap
-/// for a submission whose outcome is still unknown. Dropping it stops that spend
-/// counting and takes the record out of reconciliation's reach while its receipt
-/// still reports pending. A reservation that old is resolved by
-/// `tx status` or by `tx receipt clear`, not by the clock.
+/// These stay whatever their age:
 ///
-/// An accounting-expiry record is kept whatever its age until its audit event
-/// is acknowledged and its receipt projected; it carries every fact delivery
-/// and projection need. Keeping it restores no counted exposure. A record
-/// with both done is dropped once its observation is older than the retention
-/// interval.
+/// - an exposed reservation, since dropping it would free the operator's cap
+///   for a transaction that may still apply; a checked decision, an
+///   accounting expiry, or an operator clear ends it
+/// - an accounting-expiry record that still owes its audit event or receipt
+/// - a counted total-budget row; a final one folds into its settled sum (see
+///   [`fold_final_totals`])
 ///
-/// A counted total-budget row counts for the life of its policy. A final
-/// charge older than retention folds into its settled sum, see
-/// [`fold_final_totals`]; every other counted row stays whatever its age.
-/// Recording, admission, and rewrite paths prune here before committing; other
-/// transitions (intent bind/cancel, accounting decisions, direct commits) do not.
+/// Recording, admission, and record rewrites prune before they commit. An
+/// intent bind or cancel and an accounting decision do not.
 ///
 /// # Errors
 ///
@@ -6640,15 +6433,14 @@ pub(super) fn prune_stale(wire: &mut WireFile, now_ms: u64) -> Result<(), Window
     Ok(())
 }
 
-/// Marks each counted total row whose charge no supported release changes
-/// as `final_total`, while the evidence for it is retained.
+/// Marks counted total rows that no supported release can change as
+/// `final_total`, while the evidence for it is retained.
 ///
-/// A counted row of an authorization whose retained attempt holds a checked
-/// success is final, whatever status it reached, a pending one included. A confirmed row a version 12
-/// build wrote is final only with a proved origin. Anonymous authorized spend
-/// without a link qualifies, and so does the retained spend of a consumption
-/// without a transaction. A linked claim or expiry conversion without such
-/// evidence stays an individual row.
+/// A row is final when a retained attempt of its authorization holds a checked
+/// success, whatever the row's status. A confirmed row from before version 15
+/// needs a proved origin: anonymous authorized spend without a link, or the
+/// retained spend of a consumption without a transaction. Any other row stays
+/// individual.
 fn promote_final_totals(wire: &mut WireFile) {
     let succeeded = operations::checked_successes(wire);
     let upgraded = wire.version < WIRE_VERSION_TOTAL_SUMS;
@@ -6685,8 +6477,6 @@ fn promote_final_totals(wire: &mut WireFile) {
     }
 }
 
-/// Whether a total hold or a total row of authorization `auth_id` still
-/// awaits its final marker.
 pub(super) fn total_awaits_final(wire: &WireFile, auth_id: AuthorizationId) -> bool {
     wire.holds
         .iter()
@@ -6699,7 +6489,6 @@ pub(super) fn total_awaits_final(wire: &WireFile, auth_id: AuthorizationId) -> b
             .any(|record| record.authorization_id == Some(auth_id) && counted_unfinal(record))
 }
 
-/// Whether `record` still counts and carries no final marker.
 fn counted_unfinal(record: &WireRecord) -> bool {
     record.signed_intent.is_none()
         && !matches!(
@@ -6708,13 +6497,11 @@ fn counted_unfinal(record: &WireRecord) -> bool {
         )
 }
 
-/// Folds each final total row strictly older than retention into the sum of
-/// its scope, canonical bucket, and epoch, and removes the row in the same
-/// successor. A row whose receipt projection a retained attempt owes stays.
+/// Folds each final total row older than retention into the sum of its scope,
+/// bucket, and epoch. A row stays while a retained attempt owes its receipt.
 ///
-/// Every addition is checked before the working copy changes, so a refusal
-/// leaves `wire` as it was. A sum keeps the full amount: folding never lowers
-/// a charge.
+/// Every addition is checked before `wire` changes. A sum keeps the full
+/// amount, so folding never lowers a charge.
 ///
 /// # Errors
 ///
@@ -6763,7 +6550,6 @@ fn fold_final_totals(wire: &mut WireFile, now_ms: u64) -> Result<(), WindowStore
     Ok(())
 }
 
-/// Adds one final charge to its canonical sum with checked arithmetic.
 fn add_total_sum(
     sums: &mut Vec<WireTotalSum>,
     chain_scope: Option<ChainScope>,
@@ -6797,15 +6583,14 @@ fn add_total_sum(
     Ok(())
 }
 
-/// The lifecycle pruning of [`prune_stale`] without promotion or folding:
-/// what a read-only view applies to its in-memory copy.
+/// The pruning of [`prune_stale`] without promotion or folding, which a
+/// read-only view applies to its copy.
 ///
-/// A counted total-budget row stays whatever its age. A released one ages
-/// out like any other row once its release is final. It is final when no
-/// retained attempt of its authorization owes the receipt projection of the
-/// decision that released it. Verified legacy decisions backfill
-/// into checked pair releases before history pruning; any settled
-/// authorization whose backfill fails stays retained.
+/// A released total row ages out only once no retained attempt owes the
+/// receipt of the decision that released it. Legacy decisions become checked
+/// pair releases first, so pruning their records loses no release. A protected
+/// classic pair without such a release keeps its authorization; see
+/// [`ledger::unresolved_classic`].
 pub(super) fn prune_lifecycle(wire: &mut WireFile, now_ms: u64) {
     operations::backfill_pair_releases(wire);
     let cutoff = now_ms.saturating_sub(RETENTION_MS);
@@ -6824,17 +6609,13 @@ pub(super) fn prune_lifecycle(wire: &mut WireFile, now_ms: u64) {
     wire.accounting_expiries.retain(|record| {
         !(record.audit_acknowledged && record.receipt_projected) || record.observed_at_ms >= cutoff
     });
-    // Settled authorization history ages out on the same retention after its
-    // approval expires; an open authorization stays whatever its age, until a
-    // transaction's sweep settles it.
     ledger::prune_history(wire, cutoff, now_ms);
     super::approvals::Approvals::prune(wire, now_ms);
     operations::Operations::prune(wire, now_ms);
-    // reset_consent is never pruned.
+    // The latest reset consent stays, so its request id cannot be used again.
 }
 
-/// Whether the receipt for `envelope_hash` already records an outcome the
-/// endpoint cannot resolve.
+/// Whether the receipt already records that asking again cannot help.
 fn outcome_already_unknown(
     known: &HashMap<String, (ReceiptStatus, Option<ReleaseEvidence>)>,
     envelope_hash: &str,
@@ -6848,34 +6629,27 @@ fn outcome_already_unknown(
 /// What one reservation's reconciliation established.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Settlement {
-    /// The endpoint reports success; the reservation remains possible spend.
+    /// The endpoint reports success; the reservation still counts.
     Confirmed,
-    /// Accounting ends with the chain outcome unknown. The disposition and its
-    /// audit obligation are committed under `decision_id`.
+    /// The expiry is committed; the chain outcome stays unknown.
     AccountingExpired {
-        /// The committed decision identifier.
         decision_id: String,
         /// The receipt-store error of a projection that did not complete.
         receipt_error: Option<String>,
     },
-    /// The receipt store could not be read, or the receipt could not record
-    /// the outcome; the reservation stands.
+    /// A receipt read or write failed; the reservation stands.
     ReceiptWriteFailed {
         /// The receipt-store error as displayed to the caller.
         error: String,
     },
     /// Nothing was established; the reservation stands.
     KeptPending,
-    /// The endpoint no longer holds the ledger range the submission was made
-    /// in, so it cannot answer; the reservation stands for an operator.
-    RetentionExpired,
-    /// The receipt of an untimed hold keeps the outcome it records;
-    /// the endpoint's `answer` is reported instead of recorded, and the
+    /// The endpoint no longer holds the submission's ledger range; the
     /// reservation stands.
+    RetentionExpired,
+    /// The receipt keeps its outcome; see [`keeps_recorded_outcome`].
     AnswerNotRecorded {
-        /// The status the receipt keeps.
         recorded: ReceiptStatus,
-        /// What the endpoint answers now.
         answer: ReportedAnswer,
     },
 }
@@ -6906,10 +6680,9 @@ pub struct DeliveryReport {
     /// Obligations acknowledged in the window state, including those whose
     /// event the verified retained history already held.
     pub acknowledged: usize,
-    /// Expiry projection obligations completed and recorded, including recovery-owned routing.
+    /// Receipt projections completed, including those a recovery decision owns.
     pub projected: usize,
-    /// Incomplete projection obligations from missing receipt storage, receipt
-    /// errors or window-state failures. Each stays owed for a later drain.
+    /// Projections that stay owed for a later drain.
     projection_pending: usize,
     /// The first receipt-store error of a projection.
     projection_error: Option<String>,
@@ -6935,16 +6708,15 @@ impl DeliveryReport {
     }
 }
 
-/// A completed expiry projection obligation, or the absence of a receipt store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Projection {
-    /// The projection obligation completed (written to the receipt store or routed to a committed recovery decision) and the flag is committed.
+    /// The receipt is written, or a recovery decision owns it; the flag is
+    /// committed.
     Projected,
     /// No receipt store was supplied; nothing was written.
     StoreMissing,
 }
 
-/// Why a receipt projection did not complete.
 #[derive(Debug)]
 enum ProjectionError {
     /// The receipt store refused the write.
@@ -6953,19 +6725,17 @@ enum ProjectionError {
     Window(WindowStoreError),
 }
 
-/// Delivers every accounting-expiry audit obligation the verified window
-/// state owes, then retries every incomplete receipt projection.
+/// Delivers every owed accounting-expiry audit event, then retries every
+/// incomplete receipt projection.
 ///
-/// `writer` is the caller's guard of the profile's bound keyed writer; the
-/// caller holds it for the whole drain. Each unacknowledged decision goes
-/// through [`deliver_accounting_expiry`]. Decision identifiers come from the
-/// verified window state alone, never from a receipt or a reconciliation
-/// report, so obligations of earlier passes are found too.
+/// `writer` is the guard of the profile's keyed audit writer, held for the
+/// whole drain. The decisions come from the verified window state alone, so
+/// those of earlier passes are found too.
 ///
 /// # Errors
 ///
-/// The first delivery refusal; see [`deliver_accounting_expiry`]. Every
-/// obligation not acknowledged stays owed for a later drain.
+/// The first refusal of [`deliver_accounting_expiry`]. Obligations not
+/// acknowledged stay owed.
 pub fn deliver_accounting_expiries(
     writer: &mut AuditWriter,
     store: &PersistedWindowStore,
@@ -7012,10 +6782,10 @@ pub fn deliver_accounting_expiries(
 /// 6. projects the receipt from the committed record and commits
 ///    `receipt_projected` once that write completes.
 ///
-/// The guard spans the lookup, the append and the acknowledgement, so the
-/// retained history holds at most one event per decision identifier. Window
-/// locks are taken in short sections inside that guard and never around the
-/// writer's acquisition. An already acknowledged decision appends nothing
+/// The caller's writer guard spans the lookup, the append, and the
+/// acknowledgement, so the retained history holds at most one event per
+/// decision identifier. The window lock is taken inside that guard, never
+/// around the writer's acquisition. An acknowledged decision appends nothing
 /// and only retries its projection.
 ///
 /// # Errors
@@ -7084,10 +6854,7 @@ pub fn deliver_accounting_expiry(
 }
 
 /// Retries every incomplete receipt projection without the audit writer.
-///
-/// Projection is display data rebuilt from authenticated records, so it needs
-/// no audit guard; audit obligations stay owed for
-/// [`deliver_accounting_expiries`].
+/// Audit obligations stay owed.
 ///
 /// # Errors
 ///
@@ -7109,22 +6876,16 @@ pub fn project_accounting_expiries(
 
 /// Drains every accounting obligation the verified window state owes.
 ///
-/// The drain reads the owed decisions from the verified window state, never
-/// from a receipt or a reconciliation report. `acquire_writer` runs only when
-/// an audit event is unacknowledged; the drain then holds that writer's guard
-/// through [`deliver_accounting_expiries`]. When only receipt projections are
-/// owed, [`project_accounting_expiries`] completes them without the writer.
-///
-/// A caller's own result does not depend on the drain. A refusal is logged
-/// at WARN with the profile and its code, and so is a receipt projection
-/// that stays owed. Every obligation the drain leaves stays owed for a later
-/// drain.
+/// `acquire_writer` runs only when an audit event is owed; receipt projections
+/// alone need no writer. A refusal is logged at WARN and leaves its obligations
+/// for a later drain, so a caller may ignore it without changing its own
+/// result.
 ///
 /// # Errors
 ///
-/// The window-state refusal of the read that lists the obligations, the
-/// refusal of `acquire_writer`, `submission.record_unavailable` for a poisoned
-/// writer guard, and every refusal of [`deliver_accounting_expiries`].
+/// The refusal of the window read or of `acquire_writer`,
+/// `submission.record_unavailable` for a poisoned writer guard, and every
+/// refusal of [`deliver_accounting_expiries`].
 pub fn drain_accounting_obligations(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -7150,8 +6911,6 @@ pub fn drain_accounting_obligations(
     drained
 }
 
-/// The drain of [`drain_accounting_obligations`], before its outcome is
-/// logged.
 fn drain_owed(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -7180,9 +6939,6 @@ fn drain_owed(
     deliver_accounting_expiries(&mut guard, store, profile, profile_name, receipts)
 }
 
-/// The refusal a window-state failure of accounting delivery reports: the
-/// value-free chain refusal for a scope failure, otherwise
-/// `submission.record_unavailable`.
 fn delivery_store_error(error: &WindowStoreError) -> WalletError {
     match error.chain_validation_error() {
         Some(refusal) => WalletError::Validation(refusal),
@@ -7194,7 +6950,6 @@ fn delivery_store_error(error: &WindowStoreError) -> WalletError {
     }
 }
 
-/// Maps an audit writer refusal of accounting delivery to its wire code.
 fn audit_refusal(
     profile_name: &str,
     error: &stellar_agent_core::audit_log::WriterError,
@@ -7207,14 +6962,12 @@ fn audit_refusal(
     stellar_agent_core::audit_log::audit_writer_refusal(profile_name, error)
 }
 
-/// Whether the receipt of `reservation` keeps its `recorded` status rather
-/// than take the endpoint's `answer`.
+/// Whether the receipt keeps its `recorded` outcome instead of taking the
+/// endpoint's `answer`.
 ///
-/// An untimed authenticated hold stays the operator's to clear whatever an
-/// endpoint reports, so a pass attempts no status transition on its receipt
-/// once that receipt records an outcome (`Success`, `Failed`, `Reorged`):
-/// the recorded outcome stands and the new answer is reported. The
-/// same status written again is no transition and is recorded as usual.
+/// No endpoint report settles an untimed hold, whose bytes can apply as long as
+/// their sequence is unused. An outcome its receipt already records therefore
+/// stands. The same status written again is recorded as usual.
 fn keeps_recorded_outcome(
     reservation: &SubmissionHold,
     recorded: &ReceiptStatus,
@@ -7228,11 +6981,10 @@ fn keeps_recorded_outcome(
         && recorded != answer
 }
 
-/// Builds the settlement identity of a submission from its receipt, for a
-/// submission that holds no window reservation.
+/// The identity of a submission without a window reservation, taken from its
+/// receipt while that is not terminal.
 ///
-/// Only a `Pending` receipt with a transaction hash is settled this way: a
-/// terminal receipt needs no round trip.
+/// The receipt is unauthenticated, so its time bound is not taken over.
 fn reservation_from_receipt(
     receipts: &ReceiptStore,
     id: &str,
@@ -7257,14 +7009,8 @@ fn reservation_from_receipt(
     })
 }
 
-/// Records a terminal status on the receipt a reservation belongs to.
-///
-/// A missing receipt is restored from the reservation's identity only for a
-/// definitive answer; an ambiguous status without evidence is not recorded on
-/// a receipt that does not exist.
-///
-/// The receipt is written before the window records the answer. A failed
-/// write leaves the reservation standing for the next pass.
+/// Records a status on the receipt of `reservation`. A missing receipt is
+/// restored first, but only for a definitive outcome.
 fn finalize_receipt(
     receipts: Option<&ReceiptStore>,
     reservation: &SubmissionHold,
@@ -7277,10 +7023,8 @@ fn finalize_receipt(
     })
 }
 
-/// Applies `write` to the receipt store, restoring a missing receipt from the
-/// reservation's identity first when `restore` is set and skipping the write
-/// otherwise. A failed write leaves the reservation standing; the receipt
-/// must be durable before the window settles.
+/// Applies `write` to the receipt store. A missing receipt is restored from the
+/// reservation when `restore` is set; otherwise nothing is written.
 fn persist_receipt(
     receipts: Option<&ReceiptStore>,
     reservation: &SubmissionHold,
@@ -7318,11 +7062,6 @@ fn persist_receipt(
     result
 }
 
-/// Counts one settlement into `report`.
-///
-/// Endpoint reports supply no authenticated outcome. A committed accounting
-/// expiry is counted as released whether or not its receipt projection
-/// completed; a projection failure is counted beside it.
 fn record_settlement(
     report: &mut ReconcileReport,
     reservation: &SubmissionHold,
@@ -7365,18 +7104,16 @@ fn record_settlement(
     }
 }
 
-/// Resolves a verified prepared image against the trusted keyring counter.
+/// Selects the side of a verified image that the keyring counter commits.
 ///
-/// A candidate is adopted only against a commitment that carries a digest.
-/// Every commit of a candidate writes one, so a numeric counter has never
-/// committed a candidate and a numeric counter equal to a candidate's
-/// generation is refused.
+/// Every commit of a candidate writes a digest, so a counter without one never
+/// selects a candidate. An abandoned candidate can carry a generation number that a
+/// later commit uses. The digest comparison then refuses it, so it never takes the
+/// place of the committed body.
 fn select_generation(
     mut wire: WireFile,
     counter: Option<GenerationState>,
 ) -> Result<WireFile, WindowStoreError> {
-    // The current snapshot may carry any version this build reads, a legacy
-    // one included; a successor carries version 3 through [`WIRE_VERSION_MAX`].
     if let Some(next) = &wire.prepared
         && (!(WIRE_VERSION_COMPACT..=WIRE_VERSION_MAX).contains(&next.version)
             || next.prepared.is_some()
@@ -7403,8 +7140,7 @@ fn select_generation(
     Ok(wire)
 }
 
-/// Whether any record in `wire`, pending or confirmed, carries the non-empty
-/// reservation `id`.
+/// Whether any record in any state carries the non-empty reservation `id`.
 pub(super) fn file_holds_id(wire: &WireFile, id: &str) -> bool {
     !id.is_empty()
         && wire
@@ -7413,7 +7149,7 @@ pub(super) fn file_holds_id(wire: &WireFile, id: &str) -> bool {
             .any(|bucket| bucket.records.iter().any(|record| record.id == id))
 }
 
-/// Projects provenance only when every record of the reservation agrees.
+/// The destination every record of the reservation agrees on, or none.
 pub(super) fn reservation_destinations(wire: &WireFile, id: &str) -> PaymentDestinations {
     let mut values = wire
         .entries
@@ -7430,8 +7166,6 @@ pub(super) fn reservation_destinations(wire: &WireFile, id: &str) -> PaymentDest
     first.project()
 }
 
-/// Collects one [`SubmissionHold`] per distinct pending reservation id,
-/// oldest first by the time the reservation was taken.
 pub(super) fn collect_pending(wire: &WireFile) -> Result<Vec<SubmissionHold>, WindowStoreError> {
     let mut seen: Vec<SubmissionHold> = Vec::new();
     for bucket in &wire.entries {
@@ -7467,31 +7201,13 @@ pub(super) fn collect_pending(wire: &WireFile) -> Result<Vec<SubmissionHold>, Wi
     Ok(seen)
 }
 
-/// The window `key` holds in `wire` at `now_ms`, as
-/// [`PolicyStateStore::query_window`] computes it from the same records.
-///
-/// A confirmed record ages out at `now_ms - window_secs * 1000`.
-/// Pending exposure counts through its conservative accounting horizon.
-/// Untimed exposure has no horizon, and checked recovery cannot prove
-/// its non-inclusion. It stays counted until checked inclusion or an operator
-/// clear with `--acknowledge --acknowledge-unbounded`. After checked inclusion,
-/// confirmed debit or fee records age out of their recorded windows.
-/// An operator clear keeps total-budget debits charged. Only host-dated pending records
-/// are subject to [`CLOCK_SKEW_TOLERANCE_MS`]. Confirmed records, whether
-/// dated by a ledger close time or by the host at authorization, count even
-/// when they are ahead of the host clock. Every hold of an open authorization
-/// on the authenticated chain counts too, whatever its age, until it is
-/// consumed, invalidated, or swept as expired.
-///
-/// Sums and counts are checked ([`accounting::Tally`]) over the shares
-/// [`window_shares`] visits; unlisted sums also refuse negative amounts.
+/// The sum and count `key` holds in `wire` at `now_ms`, as
+/// [`PolicyStateStore::query_window`] computes them from the same records, plus
+/// the holds of authorizations.
 ///
 /// # Errors
 ///
-/// [`WindowStoreError::PolicyDenied`] with the evaluation error of
-/// [`window_shares`], [`WindowStoreError::AccountingOverflow`] from
-/// [`window_shares`] for unrepresentable record horizons, and the refusals of
-/// [`accounting::Tally::add_all`].
+/// The errors of [`window_shares`] and [`accounting::Tally::add_all`].
 fn window_in_file_with(
     wire: &WireFile,
     key: &StateKey,
@@ -7519,22 +7235,26 @@ fn window_in_file(
     window_in_file_with(wire, key, now_ms, std::convert::identity)
 }
 
-/// Visits every live representation `wire` charges to the windowed `key` at
-/// `now_ms`, once each, with its amount and entry count. A row or leg that a
-/// signed intent or another window of the same id already charges adds
-/// nothing, and one id charged only under other windows counts at its
-/// largest window total. Buckets compare as [`accounting::counted_bucket`]
-/// maps them, so every spelling of an unlisted asset is one bucket. The
-/// rows of one id under another window sum through an
-/// [`accounting::Tally`], which checks sums and counts for every bucket and
-/// refuses negative amounts in unlisted buckets.
+/// Visits every live amount `wire` charges to the windowed `key` at `now_ms`,
+/// once each, with its entry count.
+///
+/// - Confirmed spend ages out by its timestamp. It counts even when it is dated
+///   ahead of the host clock, as a ledger close time can be.
+/// - Exposure counts through its horizon, extended by a longer queried window.
+/// - A row linked to a signed intent adds nothing, because the intent's legs
+///   carry the charge.
+/// - An exposure charged only under other windows counts at its largest window
+///   total, so a changed policy window still sees it.
+/// - A hold counts whatever its age until a transition removes it.
+///
+/// Buckets compare as [`accounting::counted_bucket`] maps them.
 ///
 /// # Errors
 ///
-/// [`WindowStoreError::PolicyDenied`] with [`DenyReason::EvaluationError`]
-/// for an exposure row or intent leg dated beyond the clock-skew tolerance,
-/// and the mapped sum/count refusals of [`accounting::Tally::add`].
-/// Unrepresentable record horizons retain [`WindowStoreError::AccountingOverflow`].
+/// [`WindowStoreError::PolicyDenied`] for exposure or an intent leg dated
+/// beyond [`CLOCK_SKEW_TOLERANCE_MS`]. [`WindowStoreError::AccountingOverflow`]
+/// for an unrepresentable horizon. The refusals of [`accounting::Tally::add`]
+/// pass through `sum_error`.
 pub(super) fn window_shares(
     wire: &WireFile,
     key: &StateKey,
@@ -7666,14 +7386,14 @@ fn is_exposure(record: &WireRecord) -> bool {
     )
 }
 
-/// Converts accounting seconds without truncating an obligation.
 pub(super) fn accounting_millis(seconds: u64) -> Result<u64, WindowStoreError> {
     seconds
         .checked_mul(1000)
         .ok_or(WindowStoreError::AccountingOverflow)
 }
 
-/// The exact execution bound, admitted window and accounting horizon of a new row.
+/// The execution bound, window, and accounting horizon of a new row, in
+/// milliseconds. Without a time bound the row has no bound and no horizon.
 pub(super) fn pending_horizon(
     max_time: u64,
     window_secs: u64,
@@ -7701,9 +7421,8 @@ fn execution_bound(record: &WireRecord) -> Result<Option<u64>, WindowStoreError>
     }
 }
 
-/// Whether an operator clear of reservation `id` marks at least one counted
-/// window entry `OperatorCleared`: an exposed untimed entry outside the total
-/// budget that no bound signed intent carries.
+/// Whether an operator clear of reservation `id` stops at least one window
+/// entry from counting.
 fn clear_releases_counted(wire: &WireFile, id: &str) -> Result<bool, WindowStoreError> {
     let mut releases = false;
     for record in wire
@@ -7739,6 +7458,8 @@ fn exposure_horizon(
     ))
 }
 
+/// Whether every exposure record of `id` is past its horizon. An untimed record
+/// never is, and neither is an `id` without exposure records.
 fn accounting_expired(wire: &WireFile, id: &str, now: u64) -> Result<bool, WindowStoreError> {
     let mut found = false;
     for bucket in &wire.entries {
@@ -7754,16 +7475,12 @@ fn accounting_expired(wire: &WireFile, id: &str, now: u64) -> Result<bool, Windo
     Ok(found)
 }
 
-/// Builds the accounting-expiry record of reservation `id` from the verified
-/// snapshot `wire` the decision was checked against.
-///
-/// The record takes the reservation's authenticated identity from its
-/// exposure records and the greatest of their accounting horizons. Its
-/// generation is the successor generation, `generation + 1`, that commits it.
+/// Builds the accounting-expiry record of reservation `id` from the snapshot
+/// the decision was checked against, under the successor generation.
 ///
 /// # Errors
-/// Refuses an unrepresentable legacy horizon, a reservation without exposure records or horizon, a generation
-/// overflow, and an identifier the snapshot already holds.
+/// Refuses a reservation without exposure or horizon, an unrepresentable
+/// horizon or generation, and an identifier the snapshot already holds.
 fn expiry_record(
     wire: &WireFile,
     chain_scope: ChainScope,
@@ -7820,13 +7537,12 @@ fn expiry_record(
 }
 
 /// Applies a checked `decision` to `wire` in memory. The caller holds the
-/// window lock and commits the result in the same generation; nothing here
-/// locks or writes.
+/// window lock and commits the result.
 ///
 /// # Errors
 ///
-/// Refuses a changed chain, generation, or evidence, and unrepresentable
-/// accounting time conversions or horizons.
+/// Refuses a changed chain, generation, or evidence, and an unrepresentable
+/// time.
 fn apply_decision_in(
     wire: &mut WireFile,
     decision: &AccountingDecision,
@@ -7858,8 +7574,8 @@ fn apply_decision_in(
         | AccountingEvidence::Chain { .. } => None,
     };
     for bucket in &mut wire.entries {
-        // A total-budget row leaves its sum only on a proof bound to its
-        // attempt, which a caller's word of an unsent payload is not.
+        // The caller's word that bytes were not sent does not release a total row;
+        // `release_unsent` needs the writer's capability for that.
         let total = is_total_budget_bucket(bucket);
         match decision.evidence {
             AccountingEvidence::PreExposureCancellation => bucket
@@ -7896,11 +7612,10 @@ fn apply_decision_in(
     Ok(decision_id)
 }
 
-/// Applies `transition`'s disposition to the exposure records of
-/// reservation `id` in `bucket`.
+/// Applies `transition` to the exposure records of reservation `id` in `bucket`.
 ///
-/// A total-budget row keeps its status and amount under a fee-only or a
-/// release disposition: its release belongs to the attempt's own proof.
+/// A total-budget row stays charged under a failure or a non-inclusion here:
+/// the operation commit releases it by the attempt's own proof.
 fn apply_chain(bucket: &mut WireBucket, id: &str, transition: ChainTransition, failed_at_ms: u64) {
     let native = bucket.bucket == NATIVE_BUCKET;
     let total = is_total_budget_bucket(bucket);
@@ -7924,16 +7639,14 @@ fn apply_chain(bucket: &mut WireBucket, id: &str, transition: ChainTransition, f
     }
 }
 
-/// Applies the bucket accounting of a committed recovery decision to the
-/// reservation `envelope_id` inside an operation commit that holds the
-/// window lock. The decision is bound to `wire`'s generation and chain.
+/// Applies the bucket accounting of a recovery decision to the reservation
+/// `envelope_id`, inside an operation commit that holds the window lock.
 ///
 /// # Errors
 ///
-/// Refuses unverifiable chain provenance, or records of the reservation that
-/// are not exposure records, expired accounting rows, or operator-cleared rows.
-/// A failed close-time conversion returns [`WindowStoreError::AccountingOverflow`]
-/// before applying any row, including when no rows match.
+/// Refuses unverifiable chain provenance, and a reservation with a record that
+/// is neither exposed, expired, nor cleared. An unrepresentable close time
+/// refuses before any row changes.
 pub(super) fn apply_chain_accounting(
     wire: &mut WireFile,
     envelope_id: &str,
@@ -7961,10 +7674,8 @@ fn check_accounting_evidence(
     evidence: AccountingEvidence,
 ) -> Result<(), WindowStoreError> {
     let accepted = match evidence {
-        // A decision names its evidence digest. A reservation without records
-        // accepts. Every record is still exposed, accounting-expired, or
-        // operator-cleared; the disposition touches only exposed rows, leaving
-        // expired and operator-cleared rows untouched.
+        // A reservation without records accepts, as an expiry or a clear before
+        // this decision does: the disposition touches only exposed rows.
         AccountingEvidence::Chain { decision_id, .. } => {
             decision_id != [0; 32]
                 && wire
@@ -8002,9 +7713,8 @@ fn check_accounting_evidence(
                 .flat_map(|b| &b.records)
                 .filter(|r| r.id == id && is_exposure(r))
                 .collect();
-            // Untimed exposure needs the unbounded acknowledgement on every
-            // network: the bytes can apply for as long as their sequence is
-            // unconsumed, whatever an endpoint has reported about them.
+            // Untimed bytes can apply as long as their sequence is unused, whatever
+            // an endpoint reports, so they need the unbounded acknowledgement.
             let mut accepted = !records.is_empty();
             for record in records {
                 accepted &=
@@ -8022,7 +7732,7 @@ fn check_accounting_evidence(
     }
 }
 
-/// Exposure counts at equality and expires strictly after its conservative horizon.
+/// Exposure counts at its horizon and expires after it.
 fn record_is_live(
     record: &WireRecord,
     now_ms: u64,
@@ -8041,12 +7751,13 @@ fn record_is_live(
     })
 }
 
-/// Max chars and serialized JSON bytes for `WipedBucket::bucket` (core audit schema).
+/// The audit schema's limit on `WipedBucket::bucket`, in characters and in
+/// serialized JSON bytes.
 const WIPED_BUCKET_NAME_MAX: usize = 64;
-/// Max live buckets retained in `WipedAccrualRecord::buckets` (core audit schema).
+/// The audit schema's limit on `WipedAccrualRecord::buckets`.
 const WIPED_ACCRUAL_MAX_BUCKETS: usize = 8;
 
-// Bound serialized bytes as well as characters: JSON escapes expand control text.
+// JSON escapes expand control text, so the bytes are bounded too.
 fn bounded_reset_bucket(bucket: &str) -> String {
     bucket
         .chars()
@@ -8117,19 +7828,16 @@ fn snapshot_accrual(
     Ok(())
 }
 
-/// Whether `key` names a total-budget bucket: a zero window under `total:`.
 fn is_total_key(key: &StateKey) -> bool {
     key.window_secs() == 0 && key.bucket().starts_with("total:")
 }
 
-/// The bucket a total-budget row or hold stored under `bucket` counts in on
-/// `wire`'s network. Every spelling of one asset, as any build wrote it,
-/// names the same bucket; any other bucket is returned unchanged.
+/// The bucket a total-budget row or hold stored under `bucket` counts in. Every
+/// spelling of one asset names the same bucket, so none opens a second budget.
 fn canonical_total_bucket(bucket: &str, wire: &WireFile) -> String {
     canonical_bucket_in(bucket, wire.chain_scope)
 }
 
-/// [`canonical_total_bucket`] for a file of network `scope`.
 fn canonical_bucket_in(bucket: &str, scope: Option<ChainScope>) -> String {
     match (bucket.strip_prefix("total:"), scope) {
         (Some(asset), Some(scope)) => format!(
@@ -8143,21 +7851,19 @@ fn canonical_bucket_in(bucket: &str, scope: Option<ChainScope>) -> String {
     }
 }
 
-/// Whether `hold` reserves a total-budget bucket.
 pub(super) fn is_total_hold(hold: &WireAuthorizationHold) -> bool {
     hold.window_secs == 0 && hold.bucket.starts_with("total:")
 }
 
-/// Whether `entry` is a total-budget entry. After [`check_total_shape`],
-/// its limit and its key agree, so the limit alone classifies it.
+/// Whether `entry` debits a total budget. [`check_total_shape`] ensures that
+/// its limit and its key agree.
 pub(super) fn is_total_entry(entry: &WindowEntry) -> bool {
     matches!(entry.limit(), WindowLimit::Total { .. })
 }
 
-/// Refuses an entry whose total-budget limit and total-budget key disagree,
-/// a total-budget entry without an epoch, and a negative total-budget debit.
-/// Every writer calls it first, before its lock, its key, and any read, so a
-/// refusal changes no state.
+/// Refuses an entry whose total-budget limit, key, and epoch disagree, and a
+/// negative total-budget debit. Writers call it before they lock, read, or mint,
+/// so a refusal changes no state.
 ///
 /// # Errors
 ///
@@ -8190,11 +7896,10 @@ pub(super) fn check_total_shape(entries: &[WindowEntry]) -> Result<(), WindowSto
 /// Whether a hydration counts `hold` at `now_ms`, as the gate sees the file
 /// once an ordinary writer's sweep has committed.
 ///
-/// That sweep removes exactly the unclaimed holds of authorizations no
-/// committed exposure names, whose lifetime ends at or before `now_ms`, and
-/// that link no retained operation which has not ended. Every other hold
-/// counts. Durable admission never applies this clock rule: it counts every
-/// hold its successor still holds, so only a committed expiry frees capacity.
+/// That sweep removes the holds of an expired authorization that was never
+/// claimed, has no committed exposure, and links no operation in progress.
+/// Durable admission does not apply this clock rule: only a committed expiry
+/// frees capacity there.
 fn total_hold_counts(
     wire: &WireFile,
     hold: &WireAuthorizationHold,
@@ -8216,15 +7921,12 @@ fn total_hold_counts(
         })
 }
 
-/// The total-budget use of `epoch` under `key` in `wire`: every counted row,
-/// every hold, retained intent leg, and settled sum of that scope, asset,
-/// and epoch, whatever its age. Linked receipt rows carry no additional total.
-/// The count is a diagnostic of representation entries.
+/// The total-budget use of `epoch` under `key`, and the number of stored
+/// entries behind it.
 ///
-/// A hold counts until a committed transition removes it from the file. The
-/// writers sweep expired authorizations into the successor before they admit,
-/// so an expiry frees capacity only in the generation that commits it, and a
-/// later clock reading cannot revive capacity that was reused.
+/// Rows, holds, intent legs, and settled sums count whatever their age. A hold
+/// counts until a committed transition removes it, so a later clock reading
+/// cannot free capacity twice.
 ///
 /// # Errors
 ///
@@ -8244,7 +7946,6 @@ pub(super) fn total_in_file(
     Ok((sum, count))
 }
 
-/// Accumulates one stored total share, preserving the distinct amount and count errors.
 fn add_total_share(sum: &mut i128, count: &mut u32, amount: i128) -> Result<(), WindowStoreError> {
     let next_sum = sum
         .checked_add(amount)
@@ -8257,7 +7958,7 @@ fn add_total_share(sum: &mut i128, count: &mut u32, amount: i128) -> Result<(), 
     Ok(())
 }
 
-/// Combines the file and preceding batch shares before an entry's limit comparison.
+/// Adds the file's use and the preceding batch entries.
 fn combine_total(file: (i128, u32), batch: (i128, u32)) -> Result<(i128, u32), WindowStoreError> {
     Ok((
         file.0
@@ -8267,7 +7968,8 @@ fn combine_total(file: (i128, u32), batch: (i128, u32)) -> Result<(i128, u32), W
     ))
 }
 
-/// Only sum and count failures take the governing entry's overflow refusal.
+/// Gives an overflow the refusal of the governing entry. An unlisted entry keeps
+/// the overflow itself.
 fn admission_sum_error(entry: &WindowEntry, error: WindowStoreError) -> WindowStoreError {
     match error {
         WindowStoreError::AccountingOverflow if !entry.key().bucket().starts_with("unlisted:") => {
@@ -8306,8 +8008,8 @@ pub(super) fn total_shares(
             if record.signed_intent.is_some() {
                 continue;
             }
-            // Any negative unlinked row of the bucket, whatever its epoch,
-            // leaves its sum undefined: the bucket refuses admissions.
+            // A negative row leaves the sum undefined, whatever its epoch, so the
+            // bucket refuses.
             u128::try_from(record.amount).map_err(|_| WindowStoreError::Invalid {
                 detail: "a total-budget record is negative".to_owned(),
             })?;
@@ -8325,7 +8027,6 @@ pub(super) fn total_shares(
         }
         visit(hold.amount)?;
     }
-    // A settled sum adds its full amount as one representation entry.
     for settled in &wire.total_sums {
         if !same_bucket(settled.scope_specificity, &settled.bucket, 0) || settled.epoch != epoch {
             continue;
@@ -8379,9 +8080,8 @@ impl TotalUsageError {
     }
 }
 
-/// The stable code of an inspection read's store failure: the epoch, chain,
-/// and lock codes, and `policy.window_state_unverifiable` for every other
-/// failure.
+/// The stable code of an inspection read's store failure, with the fallback
+/// [`TotalUsageError::code`] names.
 pub(super) fn inspection_code(store: &WindowStoreError) -> &'static str {
     if let Some(error) = store
         .total_epoch_error()
@@ -8397,13 +8097,12 @@ pub(super) fn inspection_code(store: &WindowStoreError) -> &'static str {
 
 impl PersistedWindowStore {
     /// The committed total-budget use of `epoch`, one item per scope and
-    /// canonical bucket, sorted. Every persisted hold, row, settled sum, and
-    /// retained intent leg counts once, as durable admission counts it.
+    /// canonical bucket, sorted, as durable admission counts it.
     ///
-    /// The read holds the existing shared window lock across the pin and the
-    /// authenticated state. It sweeps, prunes, retires, and writes nothing,
-    /// and creates no file, directory, lock, key, or counter. An absent store
-    /// under a pin naming `epoch` has no use.
+    /// It is safe for an inspection command: it writes nothing and creates no
+    /// file, directory, lock, key, or counter. A shared window lock covers the pin
+    /// read and the state read. An absent store under a pin naming `epoch` has
+    /// no use.
     ///
     /// # Errors
     ///
@@ -8489,8 +8188,7 @@ impl PersistedWindowStore {
     }
 }
 
-/// The digest the policy pin of `profile`'s store at `path` names, read
-/// under `lock`, or `None` when no pin is recorded.
+/// The digest the policy pin names, read under `lock`.
 ///
 /// # Errors
 ///
@@ -8509,8 +8207,8 @@ fn total_pin(
     }
 }
 
-/// Refuses a batch whose total-budget entries name a digest other than the
-/// pinned one, or any total-budget entry without a pin.
+/// Refuses total-budget entries that name another digest than the pinned one,
+/// or that have no pin.
 ///
 /// # Errors
 ///
@@ -8529,18 +8227,18 @@ fn bind_total_entries(
     Ok(())
 }
 
-/// Whether `wire` is a committed snapshot an earlier build wrote.
+/// Whether `wire` is a committed snapshot from before version 12.
 pub(super) fn earlier_build(wire: &WireFile) -> bool {
     wire.generation != 0 && wire.version < WIRE_VERSION_TOTAL_EPOCH
 }
 
-/// Retires the total budget of an earlier build's snapshot `successor`
-/// under the pinned digest `pinned`, and moves it to the current write version.
+/// Retires the total budget of an earlier build's snapshot under the digest
+/// `pinned`, and moves it to a current version.
 ///
-/// Rows and holds keep their fields; no epoch, link, or sum is inferred.
-/// The pinned digest admits no further total-budget debit, even when no
-/// total row remains. Returns `false` and changes nothing for a first run
-/// or a snapshot at version 12 or higher.
+/// Those builds recorded no epochs, so past use of the pinned policy is unknown.
+/// Its digest therefore admits no further total-budget debit, even without a
+/// total row. A policy with another digest starts at zero. Returns `false` and
+/// changes nothing for any other snapshot.
 ///
 /// # Errors
 ///
@@ -8569,37 +8267,23 @@ pub(super) fn retire_earlier_build(
     Ok(true)
 }
 
-/// Refuses `entries` when any of them would take its bucket past the limit it
-/// carries, measured against `wire` plus the entries ahead of it in the batch.
+/// Refuses `entries` when one of them would take its bucket past the limit it
+/// carries, counted against `wire` and the entries ahead of it.
 ///
-/// The batch is one submission's reservation. Entries that share a key accumulate
-/// against each other. A batch that exceeds a bucket is refused at the first
-/// entry that tips it.
-///
-/// A total-budget entry is measured with [`total_in_file`] in its own epoch.
-/// Its batch accumulates under the identity that sum counts: scope, the
-/// canonical bucket on `wire`'s network ([`canonical_total_bucket`]), and
-/// epoch, so no spelling opens a second counter. A negative total, an
-/// overflowing sum, and a retired epoch refuse. The caller sweeps expired
-/// authorizations into `wire` first, under the same lock.
-///
-/// An exceeded unlisted allowance refuses with the policy denial.
+/// A total-budget entry counts per scope, canonical bucket, and epoch; a retired
+/// epoch refuses. The caller sweeps expired authorizations into `wire` first,
+/// under the same lock.
 pub(super) fn admit(wire: &WireFile, entries: &[WindowEntry]) -> Result<(), WindowStoreError> {
     admit_as(wire, entries, accounting::Admission::Restrictive)
 }
 
-/// [`admit`] with the treatment `mode` gives an exceeded unlisted allowance.
-///
-/// An unlisted entry accumulates under the bucket every spelling of its
-/// asset shares ([`accounting::counted_bucket`]). A negative unlisted amount
-/// and an unlisted sum that overflows refuse in every mode.
+/// [`admit`], with the treatment `mode` gives an exceeded unlisted allowance. A
+/// negative unlisted amount and an overflowing unlisted sum refuse in every mode.
 pub(super) fn admit_as(
     wire: &WireFile,
     entries: &[WindowEntry],
     mode: accounting::Admission,
 ) -> Result<(), WindowStoreError> {
-    // Total entries accumulate per scope, canonical bucket, and epoch;
-    // windowed ones per key.
     type Slot = (String, u8, String, u64, Option<[u8; 32]>);
     let slot_of = |entry: &WindowEntry| -> Slot {
         let key = entry.key();
@@ -8654,8 +8338,7 @@ pub(super) fn admit_as(
                 window_in_file_with(wire, entry.key(), entry.timestamp_ms(), sum_error)?;
             let mut used = accrued;
             used.add_all(file_sum, file_count).map_err(sum_error)?;
-            // The entry's own debit must be representable before any limit
-            // compares it.
+            // The entry's own debit must be representable before a limit compares it.
             if entry.key().bucket().starts_with("unlisted:") {
                 let mut after = used;
                 after.add(entry.amount())?;
@@ -8704,10 +8387,6 @@ pub(super) fn find_or_insert_bucket<'a>(
     });
     &mut entries[idx]
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 pub(crate) use tests::fail_store_writes;

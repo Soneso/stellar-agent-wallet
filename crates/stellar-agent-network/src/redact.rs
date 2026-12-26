@@ -1,38 +1,35 @@
-//! Network-facing redaction helpers for RPC error displays.
-//!
-//! This module centralises redaction for error strings that originate in the
-//! Stellar RPC transport layer before those strings cross CLI, MCP, or SEP
-//! protocol wire boundaries.
+//! Redaction and escaping of text that an RPC endpoint or another server chose,
+//! before it reaches an error, a log, or a tool result.
 
 use stellar_agent_core::audit_log::entry::redact_free_text;
 pub use stellar_agent_core::redact::{redact_url_authority, redact_url_userinfo};
 
-/// Redacts every URL in an RPC error display string to authority only.
+/// Redacts the URLs in the text of an RPC error to host and port.
 ///
-/// `NetworkError::RpcTimeout` and `NetworkError::RpcUnreachable` can include
-/// the full RPC URL in their [`std::fmt::Display`] output. When the underlying
-/// HTTP client also embeds the URL in a transport-error tail, the URL can appear
-/// more than once. A JSON-RPC error object renders its `data` as raw JSON, where
-/// a serializer may escape each slash as `\/`.
+/// The reason of a `NetworkError::RpcUnreachable` can carry a transport error
+/// whose text repeats the full URL. A JSON-RPC error object renders its `data` as
+/// raw JSON, where a serializer may escape each slash as `\/`.
 ///
 /// This helper scans case-insensitively for the schemes `http://`, `https://`,
 /// `ws://`, and `wss://`, and for their JSON-escaped forms `http:\/\/`,
-/// `https:\/\/`, `ws:\/\/`, and `wss:\/\/`. It keeps only `host[:port]` of
-/// each URL and strips the scheme, `userinfo@`, path, query, and fragment.
+/// `https:\/\/`, `ws:\/\/`, and `wss:\/\/`. Of each URL it finds, it
+/// keeps `host[:port]` and strips the scheme, `userinfo@`, path, query, and
+/// fragment.
 ///
 /// The authority ends at the first `/`, `?`, `#`, space, or `"`. After an
 /// escaped scheme it also ends at the backslash of the first `\/`. Userinfo
 /// ends at the last `@` before that point. A comma, `'`, or `)` may stand in a
 /// password, so each ends the authority only after that `@`.
 ///
-/// A password may also hold a space or a `"`. An authority without an `@` that
-/// does not start with `[` and holds a `:` without a port number after it is
-/// the start of a userinfo when an `@` comes before the next `/`, `?`, `#`, or,
-/// after an escaped scheme, `\/`. The last such `@` then ends the userinfo, the
-/// authority ends as above from there on, and the next recognized scheme also
-/// ends the token. Part of a userinfo stays visible when its start reads as a host
-/// or as a host and a port, such as `user:12 34@`, or holds an `@`, such as
-/// `user:a@b c@`.
+/// A password may also hold a space or a `"`. The scan looks past them when the
+/// authority holds no `@`, does not start with `[`, and has a `:` without a port
+/// number after it. The last `@` before the next `/`, `?`, `#`, or, after an
+/// escaped scheme, `\/` then ends the userinfo. From there the authority ends as
+/// above, and the next recognized scheme also ends the token.
+///
+/// Part of a userinfo with a space or a `"` stays visible when its start reads
+/// as a host or as a host and a port, such as `user:12 34@`, begins with `[`, or
+/// holds an `@`, such as `user:a@b c@`.
 ///
 /// The stripped token starts at the end of the authority. It ends at a space or
 /// either quote character. A closing parenthesis ends it only when no opening
@@ -187,7 +184,7 @@ const CUT_MARKER: &str = "...";
 ///
 /// The steps run in this order:
 ///
-/// 1. [`redact_rpc_error`] keeps only the host and port of each URL.
+/// 1. [`redact_rpc_error`] keeps only the host and port of each URL it finds.
 /// 2. Each run of ASCII whitespace (space, tab, line feed, carriage return,
 ///    vertical tab, form feed) becomes one space; leading and trailing runs
 ///    are trimmed.

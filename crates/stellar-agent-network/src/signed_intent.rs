@@ -1,4 +1,11 @@
-//! Immutable signing plans and the capabilities that admit their exposure.
+//! Plans that fix what may be signed, and the capabilities that admit and
+//! expose them.
+//!
+//! A plan is admitted, and so charged, before any signature exists. The final
+//! envelope is then compared with it, so nothing that the plan does not name
+//! becomes usable.
+//!
+//! The refusals of type `&'static str` name the first field that failed.
 
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -16,26 +23,27 @@ use stellar_xdr::{
 use crate::policy_state::ChainScope;
 use crate::signing::{SmartAccountAuthDigest, SorobanAuthPayload};
 
-/// A signer whose authority the admitted plan permits.
+/// A signer that the plan permits.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum SignerDescriptor {
-    /// A classic account key signing address authorization or the envelope.
+    /// A classic account key. It signs an address authorization or the
+    /// envelope.
     AccountKey {
         /// The Ed25519 public key.
         #[serde(with = "hash_hex")]
         public_key: [u8; 32],
     },
-    /// A delegated account in the smart account payload.
+    /// A delegated account in the smart account's authorization payload.
     Delegated {
-        /// The delegated Ed25519 public key.
+        /// The Ed25519 public key of the account.
         #[serde(with = "hash_hex")]
         account: [u8; 32],
     },
-    /// A verifier contract and the hash of its encoded key data.
+    /// A verifier contract and the key it checks.
     External {
-        /// The verifier's contract strkey.
+        /// The contract strkey of the verifier.
         verifier: String,
         /// SHA-256 of the verifier's key data.
         #[serde(with = "hash_hex")]
@@ -68,19 +76,19 @@ impl SignerDescriptor {
     }
 }
 
-/// The credential domain a signature authorizes.
+/// The kind of credential that a signature authorizes.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SubjectKind {
-    /// A smart account contract credential.
+    /// A contract address, authorized by the smart account's signers.
     SmartAccount,
-    /// A classic account address credential.
+    /// A classic account address, authorized by its own key.
     AccountKey,
-    /// The transaction source credential.
+    /// The transaction source, authorized by the envelope signature.
     SourceAccount,
 }
 
-/// A canonical credential and its authorization domain.
+/// A canonical credential together with its kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthSubject {
     kind: SubjectKind,
@@ -95,10 +103,11 @@ impl AuthSubject {
         self.kind
     }
 
-    /// Names a smart account credential.
+    /// Names a smart account.
     ///
     /// # Errors
-    /// Refuses an address that is not a contract.
+    ///
+    /// `auth_subjects` when the address is not a contract.
     pub fn smart_account(address: &ScAddress) -> Result<Self, &'static str> {
         if !matches!(address, ScAddress::Contract(_)) {
             return Err("auth_subjects");
@@ -106,10 +115,11 @@ impl AuthSubject {
         Self::address(SubjectKind::SmartAccount, address)
     }
 
-    /// Names a classic account credential.
+    /// Names a classic account.
     ///
     /// # Errors
-    /// Refuses an address that is not an account.
+    ///
+    /// `auth_subjects` when the address is not an account.
     pub fn account_key(address: &ScAddress) -> Result<Self, &'static str> {
         if !matches!(address, ScAddress::Account(_)) {
             return Err("auth_subjects");
@@ -124,10 +134,11 @@ impl AuthSubject {
         })
     }
 
-    /// Names the source account's envelope signing authority.
+    /// Names the transaction source.
     ///
     /// # Errors
-    /// Refuses a source that is not a canonical account strkey.
+    ///
+    /// `auth_subjects` when the source is not a canonical `G…` strkey.
     pub fn source(envelope_source: &str) -> Result<Self, &'static str> {
         account_key(envelope_source)?;
         Ok(Self {
@@ -150,6 +161,8 @@ pub(crate) struct SubjectFacts {
     pub(crate) signers: Vec<SignerDescriptor>,
 }
 
+/// How many fields an encoding covers. A comparison extends it step by step to
+/// name the first field that differs.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SubjectStage {
     Credential,
@@ -202,6 +215,10 @@ impl SubjectFacts {
         self.encode_through(SubjectStage::Signers)
     }
 
+    /// Checks the shape that each kind of subject must have.
+    ///
+    /// A credential has one canonical text and the signers are sorted, so equal
+    /// authority always encodes to equal bytes.
     fn validate(&self, envelope_source: &str) -> Result<(), &'static str> {
         match self.kind {
             SubjectKind::SmartAccount => {
@@ -262,7 +279,7 @@ impl SubjectFacts {
     }
 }
 
-/// An authorization subject whose invocation determines its payload.
+/// A subject together with the exact invocation it authorizes.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntentSubject {
@@ -271,10 +288,12 @@ pub struct IntentSubject {
 }
 
 impl IntentSubject {
-    /// Constructs a smart account subject from its authorization facts.
+    /// Builds a smart account subject. The order of `signers` does not matter.
     ///
     /// # Errors
-    /// Refuses a malformed credential or an invocation that cannot encode.
+    ///
+    /// `auth_subjects` for an address that is not a contract, and `invocation`
+    /// when the invocation does not encode.
     pub fn smart_account(
         address: &ScAddress,
         nonce: i64,
@@ -299,10 +318,13 @@ impl IntentSubject {
         })
     }
 
-    /// Constructs a classic account authorization subject.
+    /// Builds a classic account subject whose only signer is the account's own
+    /// key.
     ///
     /// # Errors
-    /// Refuses a malformed credential or an invocation that cannot encode.
+    ///
+    /// `auth_subjects` for an address that is not an account, and `invocation`
+    /// when the invocation does not encode.
     pub fn account_key(
         address: &ScAddress,
         nonce: i64,
@@ -325,10 +347,15 @@ impl IntentSubject {
         })
     }
 
-    /// Constructs a source account authorization subject.
+    /// Builds the subject of the transaction source.
+    ///
+    /// It has no nonce, no expiration and no signers. The envelope signature
+    /// authorizes it, so the envelope's sequence and ledger bound limit it.
     ///
     /// # Errors
-    /// Refuses a malformed source or an invocation that cannot encode.
+    ///
+    /// `auth_subjects` for a source that is not a canonical `G…` strkey, and
+    /// `invocation` when the invocation does not encode.
     pub fn source_account(
         envelope_source: &str,
         root_invocation: &SorobanAuthorizedInvocation,
@@ -348,13 +375,14 @@ impl IntentSubject {
         })
     }
 
-    /// Decodes the authorization subject of an envelope entry.
+    /// Reads the subject and its signers from a signed authorization entry.
     ///
-    /// Reads `SourceAccount` and `AddressV2` credentials, the forms this
-    /// wallet signs under a plan.
+    /// `SourceAccount` and `AddressV2` credentials are the only accepted forms.
     ///
     /// # Errors
-    /// Refuses unsupported credentials or malformed signature payloads.
+    ///
+    /// `auth_subjects` for any other credential or a malformed signature
+    /// payload, and `invocation` when the invocation does not encode.
     pub fn of_entry(
         entry: &SorobanAuthorizationEntry,
         envelope_source: &str,
@@ -410,22 +438,23 @@ impl IntentSubject {
         }
     }
 
-    /// Returns the authorization nonce when the subject has one.
+    /// The authorization nonce. `None` for the transaction source.
     #[must_use]
     pub fn nonce(&self) -> Option<i64> {
         self.facts.nonce
     }
-    /// Returns the authorization expiration when the subject has one.
+    /// The last ledger at which the authorization is valid. `None` for the
+    /// transaction source.
     #[must_use]
     pub fn expiration(&self) -> Option<u32> {
         self.facts.signature_expiration_ledger
     }
-    /// Returns the exact invocation this subject authorizes.
+    /// The exact invocation that this subject authorizes.
     #[must_use]
     pub fn root_invocation(&self) -> &SorobanAuthorizedInvocation {
         &self.root_invocation
     }
-    /// Returns the canonical credential this subject authorizes.
+    /// The credential without its authorization facts.
     #[must_use]
     pub fn auth_subject(&self) -> AuthSubject {
         self.facts.auth_subject()
@@ -449,7 +478,6 @@ fn classic_signers(signature: &ScVal) -> Result<Vec<SignerDescriptor>, &'static 
         else {
             return Err("auth_subjects");
         };
-        // Ed25519 signature byte length (RFC 8032 Section 5.1.6).
         if key.0.as_slice() != b"public_key"
             || sig.0.as_slice() != b"signature"
             || sig_bytes.0.len() != ed25519_dalek::SIGNATURE_LENGTH
@@ -463,50 +491,52 @@ fn classic_signers(signature: &ScVal) -> Result<Vec<SignerDescriptor>, &'static 
     Ok(signers)
 }
 
-/// The payload a signing request presents to its gate.
+/// The payload that a signing request presents for comparison with the plan.
 #[derive(Clone, Debug)]
 pub enum SigningPayload<'a> {
-    /// A smart account authorization digest.
+    /// The digest that smart account signers sign.
     AuthDigest([u8; 32]),
-    /// A classic account's Soroban authorization payload.
+    /// The payload that a classic account signs for a Soroban authorization.
     AddressPayload([u8; 32]),
-    /// The envelope whose signature becomes usable.
+    /// The envelope that the signature would make usable.
     Envelope(&'a TransactionEnvelope),
 }
 
-/// A payload derived from a plan's immutable facts.
+/// A payload that the plan permits to sign.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlannedPayload {
-    /// A smart account authorization digest.
+    /// The digest that smart account signers sign.
     AuthDigest([u8; 32]),
-    /// A classic account's Soroban authorization payload.
+    /// The payload that a classic account signs for a Soroban authorization.
     AddressPayload([u8; 32]),
-    /// The envelope is checked against all plan facts when requested.
+    /// Any envelope that passes [`SignedIntentPlan::check_envelope`].
     Envelope,
 }
 
-/// One permitted signing, with repeated values preserving multiplicity.
+/// One permitted signing. Two equal values permit two signings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermittedSigning {
-    /// The credential this signature authorizes.
+    /// The credential that the signature authorizes.
     pub subject: AuthSubject,
     /// The signer that may produce the signature.
     pub signer: SignerDescriptor,
-    /// The payload derived from the authorization facts.
+    /// The payload that may be signed.
     pub payload: PlannedPayload,
 }
 
-/// Authenticated operation authority retained with an intent.
+/// What a recognized operation does, stored with the intent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum IntentPurpose {
-    /// An invocation without recognized persistent authority.
+    /// Contract calls that use none of the function names for allowances and
+    /// schedules that classification knows. It does not prove what a contract
+    /// does.
     Invoke,
-    /// A schedule whose frozen operation requires terminal state evidence.
+    /// A timelock schedule, which takes effect after its own transaction.
     TimelockSchedule {
-        /// The canonical timelock contract address.
+        /// The canonical contract address of the timelock.
         timelock: String,
-        /// The operation identity computed before admission.
+        /// The identifier of the scheduled operation.
         #[serde(with = "hash_hex")]
         operation_id: [u8; 32],
     },
@@ -547,6 +577,10 @@ impl PlanFacts {
         Ok(())
     }
 
+    /// A ledger after which no planned signature can act. It can be one ledger
+    /// too late, because the envelope's own bound is exclusive. `None` means
+    /// unbounded: the envelope signature authorizes a call and no ledger bound
+    /// limits it.
     pub(crate) fn execution_bound(&self) -> Option<u32> {
         if self.subjects.iter().any(|subject| {
             subject.kind != SubjectKind::SourceAccount
@@ -567,6 +601,15 @@ impl PlanFacts {
             .max()
     }
 
+    /// Whether two plans spend the same authority, so that only one of them is
+    /// charged.
+    ///
+    /// Both must be for one chain. They then do in two cases:
+    ///
+    /// - The source, the sequence, the host call and all subjects are equal. The
+    ///   ledger bound of the envelope is not compared.
+    /// - One credential uses the same nonce in both. The chain accepts a nonce
+    ///   only once.
     pub(crate) fn same_authority(&self, other: &Self) -> bool {
         self.chain_scope == other.chain_scope
             && ((self.envelope_source == other.envelope_source
@@ -585,6 +628,10 @@ impl PlanFacts {
                 }))
     }
 
+    /// The SHA-256 identifier of the plan's facts.
+    ///
+    /// Every text and list carries its length, and a version label starts the
+    /// input, so different facts never share an encoding.
     pub(crate) fn intent_id(&self) -> String {
         let mut bytes = b"stellar-agent-signed-intent:v2".to_vec();
         string(&mut bytes, &self.chain_scope.chain().to_string());
@@ -670,7 +717,10 @@ impl PlanFacts {
     }
 }
 
-/// The complete authority fixed before signing admission.
+/// The complete authority that is fixed before any signature.
+///
+/// It permits one signing for each signer of each subject, and one signature of
+/// the envelope source.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct SignedIntentPlan {
@@ -682,10 +732,15 @@ pub struct SignedIntentPlan {
 }
 
 impl SignedIntentPlan {
-    /// Validates authority facts and derives every permitted signing.
+    /// Builds a plan and derives every signing it permits.
+    ///
+    /// `greatest_expiration_ledger` must equal the largest expiration of
+    /// `subjects`. The order of `subjects` does not matter.
     ///
     /// # Errors
-    /// Refuses malformed plans, unsupported networks, or payload encoding failures.
+    ///
+    /// `submission.intent_binding_mismatch` for a malformed plan, the refusal
+    /// of an unsupported network, and a payload that does not encode.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         network_passphrase: &str,
@@ -787,10 +842,12 @@ impl SignedIntentPlan {
         })
     }
 
-    /// Freezes the exact exclusive envelope ledger bound.
+    /// Fixes the `max_ledger` of the envelope's ledger bounds. The transaction
+    /// is valid only before this ledger.
     ///
     /// # Errors
-    /// Refuses a zero bound.
+    ///
+    /// `submission.intent_binding_mismatch` for zero, which means no bound.
     pub fn with_envelope_max_ledger(mut self, maximum: u32) -> Result<Self, WalletError> {
         if maximum == 0 {
             return Err(mismatch("expiration"));
@@ -800,10 +857,19 @@ impl SignedIntentPlan {
         Ok(self)
     }
 
-    /// Classifies the checked host invocation and every authorization function.
+    /// Records what the operation does, from the host function and every
+    /// authorized call.
+    ///
+    /// `schedule` is the timelock contract and the operation identifier of an
+    /// expected schedule. The identifier is stored as given, so the caller must
+    /// derive it from this schedule call. The purpose stays `None` when a call
+    /// has the function name of a token allowance, when it schedules anything
+    /// else, and when a call is not a contract call.
     ///
     /// # Errors
-    /// Refuses host facts that differ from the frozen invocation hash or schedule contract.
+    ///
+    /// `submission.intent_binding_mismatch` when `host` is not the planned host
+    /// function, or is not the expected schedule.
     pub fn classify_purpose(
         mut self,
         host: &stellar_xdr::HostFunction,
@@ -816,39 +882,40 @@ impl SignedIntentPlan {
         Ok(self)
     }
 
-    /// The authenticated operation purpose, when classification is complete.
+    /// The recorded purpose. `None` before classification and for an operation
+    /// that classification does not recognize.
     #[must_use]
     pub fn purpose(&self) -> Option<&IntentPurpose> {
         self.facts.purpose.as_ref()
     }
 
-    /// Attaches the checked witness that precedes admission.
+    /// Attaches the ledger witness that the admission checks.
     #[must_use]
     pub fn with_capability(mut self, capability: crate::signing::LedgerWitnessCapability) -> Self {
         self.capability = Some(capability);
         self
     }
-    /// Returns the acquired witness, when the signing path supplies one.
+    /// The attached ledger witness.
     #[must_use]
     pub fn capability(&self) -> Option<&crate::signing::LedgerWitnessCapability> {
         self.capability.as_ref()
     }
-    /// Returns the plan's canonical chain scope.
+    /// The chain the plan is limited to.
     #[must_use]
     pub fn chain_scope(&self) -> ChainScope {
         self.facts.chain_scope
     }
-    /// Returns the authorization subjects in canonical order.
+    /// The authorization subjects in canonical order.
     #[must_use]
     pub fn subjects(&self) -> &[IntentSubject] {
         &self.subjects
     }
-    /// Returns the permitted signings, preserving multiplicity.
+    /// The permitted signings, with repeats.
     #[must_use]
     pub fn permitted_signings(&self) -> &[PermittedSigning] {
         &self.permitted
     }
-    /// Returns the entries frozen by admission.
+    /// The window entries that admission charged. Empty before admission.
     #[must_use]
     pub fn legs(&self) -> &[WindowEntry] {
         &self.legs
@@ -859,10 +926,11 @@ impl SignedIntentPlan {
             ..self.clone()
         }
     }
-    /// Checks an envelope before its signature becomes usable.
+    /// Compares an envelope with the plan before its signature becomes usable.
     ///
     /// # Errors
-    /// Returns the first authorization field that differs from this plan.
+    ///
+    /// The name of the first field that differs.
     pub fn check_envelope(&self, envelope: &TransactionEnvelope) -> Result<(), &'static str> {
         let facts = BindFacts::from_envelope(
             envelope,
@@ -875,7 +943,7 @@ impl SignedIntentPlan {
     }
 }
 
-/// Facts recomputed from a final envelope for durable binding.
+/// The authorization facts of a final envelope, for comparison with the plan.
 #[derive(Clone, Debug)]
 pub struct BindFacts {
     pub(crate) host: stellar_xdr::HostFunction,
@@ -909,10 +977,15 @@ impl BindFacts {
         expected.compare(&bound)
     }
 
-    /// Recomputes every authorization fact from the decoded envelope.
+    /// Reads the authorization facts from a decoded envelope.
+    ///
+    /// The envelope must be V1 with one `InvokeHostFunction` operation. That
+    /// operation must use the transaction source, and the ledger bounds may set
+    /// only a maximum.
     ///
     /// # Errors
-    /// Refuses unsupported envelope shapes or malformed authorization payloads.
+    ///
+    /// The name of the field that is unsupported or malformed.
     pub fn from_envelope(
         envelope: &TransactionEnvelope,
         network_passphrase: &str,
@@ -979,7 +1052,11 @@ impl BindFacts {
     }
 }
 
-/// A single-use capability to expose an admitted signing plan.
+/// Permission to expose the signatures of one admitted plan, usable once.
+///
+/// No signer has run under this proof, so its admission can still be canceled.
+/// An admission that repeats an earlier one cannot, because the earlier one can
+/// already be exposed.
 #[must_use]
 pub struct IntentProof {
     pub(crate) intent_id: Option<String>,
@@ -997,12 +1074,13 @@ impl IntentProof {
             plan,
         }
     }
-    /// Returns the admitted plan and its frozen legs.
+    /// The admitted plan with the entries that admission charged.
     #[must_use]
     pub fn plan(&self) -> &SignedIntentPlan {
         &self.plan
     }
-    /// Consumes cancellation authority before a signer can expose bytes.
+    /// Gives up the right to cancel. Call it before a signer can produce a
+    /// signature.
     #[must_use]
     pub fn expose(self) -> ExposedIntent {
         ExposedIntent {
@@ -1012,34 +1090,33 @@ impl IntentProof {
     }
 }
 
-/// An admitted intent whose signatures may be externally usable.
+/// An admitted intent whose signatures may be usable outside the wallet.
 ///
-/// Exposure does not require a durable intent identity. Passing this value
-/// to submission retains recorded state on refusal even before the first send.
-/// A send deadline does not revoke signatures usable outside that send.
+/// A submission that receives this value keeps its recorded charge after a
+/// refusal, even before the first send, because someone else can send the
+/// signed bytes. A send deadline does not revoke them.
 pub struct ExposedIntent {
     intent_id: Option<String>,
     plan: SignedIntentPlan,
 }
 
 impl ExposedIntent {
-    /// Returns the durable identity, or none when no entries apply.
+    /// The stored identifier. `None` when the admission stored no entry.
     #[must_use]
     pub fn intent_id(&self) -> Option<&str> {
         self.intent_id.as_deref()
     }
-    /// Returns the immutable plan that admission charges.
+    /// The admitted plan.
     #[must_use]
     pub fn plan(&self) -> &SignedIntentPlan {
         &self.plan
     }
-    /// Checks final-envelope facts against this exposure's admitted plan.
     pub(crate) fn compare_bound(&self, facts: &BindFacts) -> Result<(), WalletError> {
         self.plan.compare_bound(facts).map_err(mismatch)
     }
 }
 
-/// The exposure and decoded envelope presented for final binding.
+/// An exposure together with the decoded envelope that is about to be sent.
 pub struct IntentBinding<'a> {
     pub(crate) exposure: &'a ExposedIntent,
     pub(crate) envelope: &'a TransactionEnvelope,
@@ -1193,36 +1270,40 @@ pub(crate) mod option_hash_hex {
     }
 }
 
-/// A required capability for signing admission.
+/// How a signing flow is admitted.
 pub enum SigningAdmission<'a> {
-    /// Records the intent and binds its final submission.
+    /// The recorder stores the intent and later binds the submission to it.
     Recorded(&'a dyn crate::SubmissionRecorder),
-    /// Charges count limits for a call with no value leg.
+    /// A call without a value leg, which counts only against count limits.
     NoValue(&'a NoValueAdmission),
 }
 
 impl<'a> SigningAdmission<'a> {
-    /// Admits the complete plan before any signature.
+    /// Admits the plan. No signer may run before this succeeds.
     ///
     /// # Errors
-    /// Refuses unverified sizing, unavailable state, or a policy limit.
+    ///
+    /// Unverified sizing, unavailable state, or a policy limit.
     pub async fn admit(&self, plan: &SignedIntentPlan) -> Result<IntentProof, WalletError> {
         match self {
             Self::Recorded(recorder) => recorder.admit_signed_intent(plan).await,
             Self::NoValue(admission) => admission.admit(plan).await,
         }
     }
-    /// Cancels a proof that no signing request consumes.
+    /// Cancels an admission before any signature exists and releases its
+    /// charge. The charge of a repeated admission stays.
     ///
     /// # Errors
-    /// Returns a typed intent error when cancellation cannot be recorded.
+    ///
+    /// The refusal of the intent store. The charge then stays.
     pub async fn cancel_unexposed(&self, proof: IntentProof) -> Result<(), WalletError> {
         match self {
             Self::Recorded(recorder) => recorder.cancel_unexposed(proof).await,
             Self::NoValue(admission) => admission.cancel_unexposed(proof).await,
         }
     }
-    /// Returns the recorder that binds final submission.
+    /// The recorder that binds the submission. `None` for a call without a
+    /// value leg.
     #[must_use]
     pub fn recorder(&self) -> Option<&'a dyn crate::SubmissionRecorder> {
         match self {
@@ -1232,7 +1313,7 @@ impl<'a> SigningAdmission<'a> {
     }
 }
 
-/// Checked count admission for a signing flow without a value leg.
+/// Admits signing flows that move no value.
 pub struct NoValueAdmission {
     profile: stellar_agent_core::profile::schema::Profile,
     window: crate::policy_state::PersistedWindowStore,
@@ -1240,10 +1321,12 @@ pub struct NoValueAdmission {
 }
 
 impl NoValueAdmission {
-    /// Builds admission over the profile's durable window.
+    /// Builds the admission over the window of `profile_name`.
     ///
     /// # Errors
-    /// Refuses a basis or entry that can charge value.
+    ///
+    /// `submission.intent_record_unavailable` when `sizing` could charge an
+    /// amount.
     pub fn new(
         profile: stellar_agent_core::profile::schema::Profile,
         profile_name: &str,
@@ -1255,10 +1338,12 @@ impl NoValueAdmission {
             sizing,
         )
     }
-    /// Builds admission over an explicit durable window.
+    /// Builds the admission over `window`.
     ///
     /// # Errors
-    /// Refuses a basis or entry that can charge value.
+    ///
+    /// `submission.intent_record_unavailable` when `sizing` could charge an
+    /// amount.
     pub fn with_store(
         profile: stellar_agent_core::profile::schema::Profile,
         window: crate::policy_state::PersistedWindowStore,
@@ -1281,17 +1366,22 @@ impl NoValueAdmission {
             sizing,
         })
     }
-    /// Charges this call before signing and freezes the admitted entries.
+    /// Charges the call against its count limits before any signature.
     ///
     /// # Errors
-    /// Refuses a different network, unavailable state, or a count limit.
+    ///
+    /// A plan for another network, unavailable state, or an exhausted count
+    /// limit.
     pub async fn admit(&self, plan: &SignedIntentPlan) -> Result<IntentProof, WalletError> {
         admit_checked(&self.profile, &self.window, &self.sizing, plan)
     }
-    /// Cancels an admission only while the caller holds its unconsumed proof.
+    /// Cancels an admission before any signature exists and releases its
+    /// charge. The charge of a repeated admission stays.
     ///
     /// # Errors
-    /// Refuses unavailable state or a bound intent.
+    ///
+    /// The refusal of the window store, also for an intent that a submission
+    /// already bound. The charge then stays.
     pub async fn cancel_unexposed(&self, proof: IntentProof) -> Result<(), WalletError> {
         if proof.intent_id.is_none() {
             return Ok(());

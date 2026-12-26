@@ -1,7 +1,8 @@
-//! Construction of bounded, single SAC payments from a canonical contract intent.
+//! Builds and checks the contract payment of a canonical intent: one transfer
+//! of a Stellar Asset Contract (SAC) from an account to a contract.
 //!
-//! These helpers grant no signing or submission authority. The payment
-//! surfaces take every fact of a contract payment from [`PreparedSacPayment`].
+//! Nothing here grants signing or submission authority. Every fact of a
+//! contract payment comes from [`PreparedSacPayment`].
 
 use stellar_agent_core::amount::StellarAmount;
 use stellar_agent_core::approval::{ClassicIntent, IntentAsset, IntentPayload, MemoFact};
@@ -26,49 +27,51 @@ use crate::{AccountView, StellarRpcClient};
 const MAX_XDR: usize = 65_536;
 const MAX_XDR_DEPTH: u32 = 64;
 
-/// Terms retained by preparation, with the final transaction sequence.
+/// The terms from which one contract payment is built.
 ///
-/// Struct literals must supply `requirements`, whose actual chain must match
-/// `context.chain()`.
+/// The chain of `requirements` must be the chain of `context`, and an explicit
+/// `fee_choice` must be the bid of `intent`. A mismatch refuses.
 pub struct SacPaymentBuildRequest<'a> {
-    /// Canonical ContractPay intent, including the total bound and bid option.
+    /// The canonical `ContractPay` intent, whose fee bound limits the total.
     pub intent: &'a ClassicIntent,
-    /// Independently validated network and classic asset.
+    /// The network and the classic asset.
     pub context: &'a SacPaymentContext,
-    /// Effective protection requirements for fee consent selection; chain must agree with `context`.
+    /// The protection requirements that decide whether the total needs a signed
+    /// cap.
     pub requirements: ProtectionRequirements,
-    /// Final sequence, with no implicit increment.
+    /// The sequence number of the transaction itself. Nothing increments it.
     pub sequence: i64,
-    /// Preconditions to retain exactly.
+    /// The preconditions the transaction carries unchanged.
     pub conditions: Preconditions,
-    /// Inclusion bid selection; explicit selection must agree with the intent.
+    /// How the inclusion bid is chosen.
     pub fee_choice: ClassicFeeChoice,
-    /// Inclusion bid used for ProfileDefault.
+    /// The inclusion bid of [`ClassicFeeChoice::ProfileDefault`].
     pub default_inclusion_bid: u32,
-    /// Verified policy used for current total-fee consent.
+    /// The verified policy that can hold the signed cap.
     pub policy: Option<&'a VerifiedPolicy>,
 }
 
-/// Prepared unsigned envelope and the verified facts from those exact bytes.
+/// A contract payment that passed [`check_sac_payment`], which does not look at
+/// signatures.
 ///
-/// It is the only source of a contract payment's bid, resource fee, total and
-/// cap. Every cap, policy, balance and hold decision takes the total.
+/// Take the bid, resource fee, total and cap of a contract payment from here
+/// only. Cap, policy, balance and hold decisions take the total.
 #[derive(Debug, Clone)]
 pub struct PreparedSacPayment {
-    /// Canonical base64 envelope.
+    /// The envelope in base64.
     pub envelope_xdr: String,
-    /// Retained canonical intent.
+    /// The intent the envelope was checked against.
     pub intent: ClassicIntent,
-    /// Verified payment facts; data validation has also succeeded.
+    /// The transfer read from the envelope.
     pub payment: VerifiedSacPayment,
-    /// Checked full fee and its parts.
+    /// The total fee and its two parts.
     pub fee: SacTransferFee,
-    /// The cap the total was checked against: the lower of the current cap
-    /// and the intent's bound.
+    /// The cap the total was checked against: the lower of the current cap and
+    /// the fee bound of the intent.
     pub cap_stroops: u32,
 }
 
-/// Bounded simulation allocation, containing no reusable authorization.
+/// The transaction data and the resource fee of a checked simulation.
 #[derive(Debug)]
 pub struct SacSimulationData {
     data: SorobanTransactionData,
@@ -76,14 +79,14 @@ pub struct SacSimulationData {
 }
 
 impl SacSimulationData {
-    /// Decoded simulation allocation, preserving footprint and restoration index order.
-    /// The validator checks the footprint and restoration indices. Preparation
-    /// also requires an absent instance's index in the read-write footprint.
+    /// The transaction data, with the footprint and the restoration indices in
+    /// the order the endpoint sent. Their content is not checked here;
+    /// [`check_sac_payment`] checks it.
     pub fn transaction_data(&self) -> &SorobanTransactionData {
         &self.data
     }
 
-    /// Greater of the encoded allocation fee and the reported minimum.
+    /// The larger of the resource fee in the data and the reported minimum.
     pub fn resource_stroops(&self) -> u32 {
         self.resource_stroops
     }
@@ -122,15 +125,22 @@ fn local_auth(invoke: &InvokeContractArgs) -> SorobanAuthorizationEntry {
     }
 }
 
-/// Checks one void result, allocation, and exact SourceAccount authorization.
+/// Checks the simulation of the transfer `invoke`.
 ///
-/// Each encoded XDR value is bounded to 64 KiB and depth 64. Every restore
-/// preamble refuses. Allocation uses the greater of the encoded resource fee
-/// and the reported minimum; neither can reduce the other.
+/// The answer must hold one void result and exactly the source-account
+/// authorization of `invoke`, so it cannot make the payer authorize another
+/// call. Each XDR value of it is decoded only up to 64 KiB of text and depth 64.
+/// A restore preamble refuses, because a payment never restores in a separate
+/// transaction.
+///
+/// The larger of the two reported resource fees applies, so neither lowers the
+/// other. No ceiling applies here; [`check_sac_payment`] compares the total
+/// with the cap.
 ///
 /// # Errors
-/// Returns the closed simulation refusal for malformed responses or mismatched
-/// authorization, and the invalid-payment refusal for unrepresentable fees.
+///
+/// The simulation refusal for a malformed or different answer, and the
+/// invalid-payment refusal for a resource fee outside `u32`.
 pub fn check_sac_simulation(
     response: &SimulateTransactionResponse,
     invoke: &InvokeContractArgs,
@@ -201,7 +211,10 @@ fn invocation(request: &SacPaymentBuildRequest<'_>) -> Result<InvokeContractArgs
     .map_err(|_| Refusal::Invalid.into())
 }
 
-/// A V0 extension records the call without an authorization entry.
+/// Builds the unsigned payment envelope.
+///
+/// With [`TransactionExt::V0`] it carries no authorization entry, so that a
+/// simulation records the authorization the call needs.
 fn envelope(
     source: &str,
     (sequence, conditions): (i64, &Preconditions),
@@ -278,8 +291,8 @@ fn instance_live(
     Ok(true)
 }
 
-/// The envelope the wallet simulates for `prepared`: its transaction at the
-/// inclusion bid, without transaction data or authorization.
+/// The envelope a second endpoint simulates for `prepared`: the same
+/// transaction at the inclusion bid, without transaction data or authorization.
 pub(crate) fn recording_envelope(
     prepared: &PreparedSacPayment,
 ) -> Result<TransactionEnvelope, WalletError> {
@@ -293,8 +306,11 @@ pub(crate) fn recording_envelope(
     )
 }
 
-/// The fee choice a contract payment `intent` names: its explicit inclusion
-/// bid, or the profile's fee.
+/// The fee choice that a contract payment `intent` records: its explicit
+/// inclusion bid, or the profile's fee.
+///
+/// A bid chosen by percentile reads as the profile's fee here, because an
+/// intent records explicit bids only.
 #[must_use]
 pub fn intent_fee_choice(intent: &ClassicIntent) -> ClassicFeeChoice {
     match intent.payload() {
@@ -306,20 +322,22 @@ pub fn intent_fee_choice(intent: &ClassicIntent) -> ClassicFeeChoice {
     }
 }
 
-/// Checks the envelope of a contract payment against its canonical `intent`
-/// and gives the only facts a caller may use for it.
+/// Checks the envelope of a contract payment against its canonical `intent`.
 ///
 /// The envelope must be the verified transfer of the intent's asset on the
 /// chain of `requirements`, with the intent's payer, recipient, amount and
-/// explicit bid. Its transaction data must pass the core validator, and its
-/// total must fit both the current cap under `policy` and the intent's bound.
-/// The check is offline and compares no sequence or deadline.
+/// explicit bid. Its transaction data must pass [`validate_sac_payment_data`].
+/// Its total must fit both the current cap and the fee bound of the intent.
+///
+/// The check is offline. It compares neither the sequence nor the deadline,
+/// which the caller must check.
 ///
 /// # Errors
-/// The closed refusals of [`verify_sac_payment`] and
-/// [`validate_sac_payment_data`], the invalid-payment refusal for a different
-/// intent, and `validation.contract_transfer_fee_cap_required` for a protected
-/// profile without a signed cap.
+///
+/// - The refusals of [`verify_sac_payment`] and [`validate_sac_payment_data`].
+/// - The invalid-payment refusal for a different intent.
+/// - `validation.contract_transfer_fee_cap_required` for a protected profile
+///   without a signed cap.
 pub fn check_sac_payment(
     envelope_xdr: &str,
     intent: &ClassicIntent,
@@ -334,7 +352,10 @@ pub fn check_sac_payment(
     check_verified_payment(payment, envelope_xdr, intent, requirements, policy)
 }
 
-/// [`check_sac_payment`] of the `payment` that `envelope_xdr` was verified as.
+/// Runs [`check_sac_payment`] on a `payment` already verified.
+///
+/// The caller must have verified `payment` from the same `envelope_xdr`; this
+/// function does not compare them.
 pub(crate) fn check_verified_payment(
     payment: VerifiedSacPayment,
     envelope_xdr: &str,
@@ -365,14 +386,15 @@ pub(crate) fn check_verified_payment(
     })
 }
 
-/// Assembles retained allocation and total fee, then runs [`check_sac_payment`].
+/// Builds the envelope of `request` with the given transaction data and total
+/// fee, then runs [`check_sac_payment`].
 ///
-/// This offline adapter preserves footprint and index order and constructs
-/// authorization locally. It performs no simulation or ledger read.
+/// It is offline, and it builds the authorization itself.
 ///
 /// # Errors
-/// Returns a closed SAC refusal for intent/context disagreement, invalid
-/// allocation, unsupported archived keys, or a total above either bound.
+///
+/// The invalid-payment refusal when `request` contradicts itself, and the
+/// refusals of [`check_sac_payment`].
 pub(crate) fn assemble_sac_payment(
     request: &SacPaymentBuildRequest<'_>,
     data: &SorobanTransactionData,
@@ -394,7 +416,8 @@ pub(crate) fn assemble_sac_payment(
     )
 }
 
-/// Decodes an envelope of the wallet's own size limits as a v1 transaction.
+/// Decodes a v1 envelope of at most 64 KiB and depth 64. A v0 or fee-bump
+/// envelope refuses.
 pub(crate) fn decode_transaction(envelope_xdr: &str) -> Result<TransactionV1Envelope, WalletError> {
     match decode(envelope_xdr) {
         Ok(TransactionEnvelope::Tx(envelope)) => Ok(envelope),
@@ -402,15 +425,16 @@ pub(crate) fn decode_transaction(envelope_xdr: &str) -> Result<TransactionV1Enve
     }
 }
 
-/// Reassembles the approved transaction `retained` at the final `sequence`
-/// and the deadline `max_time_s`, offline.
+/// Rebuilds the approved transaction `retained` at another `sequence` and
+/// deadline `max_time_s`, offline.
 ///
-/// The transaction data, the total fee and every other term stay those of
-/// `retained`, and the result passes [`check_sac_payment`] for `intent`.
+/// The total fee and the transaction data stay as approved. The result has no
+/// signature, and its operation names no source of its own.
 ///
 /// # Errors
-/// The invalid-payment refusal for an envelope without a deadline or Soroban
-/// data, and the refusals of [`check_sac_payment`].
+///
+/// The invalid-payment refusal unless the preconditions of `retained` are plain
+/// time bounds, and the refusals of [`check_sac_payment`].
 pub fn resequence_sac_payment(
     intent: &ClassicIntent,
     requirements: ProtectionRequirements,
@@ -440,22 +464,25 @@ pub fn resequence_sac_payment(
     assemble_sac_payment(&request, data, tx.fee)
 }
 
-/// Builds a fresh contract payment of `intent` from the payer's account
-/// `source`, which must have been read with the trustline
-/// [`payer_line`](crate::payment::payer_line) names.
+/// Builds a new contract payment of `intent` from the payer's account `source`.
 ///
-/// The payer must be able to spend the amount before the first request,
-/// because a simulated transfer the payer cannot cover fails without the
-/// reason. The caller checks the total fee.
+/// The caller must have read `source` with the trustline that
+/// [`payer_line`](crate::payment::payer_line) names. It must also check that
+/// the payer can pay the total fee, which is known only after the simulation.
 ///
-/// The bid of a request without a fee is the profile's classic fee. A
-/// protected profile's transaction carries the wallet's canonical deadline.
+/// The amount is checked against the balance before the first request, because
+/// the simulation of a transfer the payer cannot cover fails without the
+/// reason. The transaction of a protected profile carries the wallet's own
+/// deadline.
 ///
 /// # Errors
-/// `validation.contract_transfer_fee_cap_required` for a protected profile
-/// without a signed cap, `protocol.xdr_codec_failed` for a sequence with no
-/// successor, a clock failure, `ledger.insufficient_balance`,
-/// `ledger.trustline_missing`, and the refusals of [`prepare_sac_payment`].
+///
+/// - `validation.contract_transfer_fee_cap_required` for a protected profile
+///   without a signed cap.
+/// - `protocol.xdr_codec_failed` for a sequence with no successor.
+/// - The error of the clock.
+/// - `ledger.insufficient_balance` and `ledger.trustline_missing`.
+/// - The refusals of [`prepare_sac_payment`].
 pub async fn build_sac_payment(
     client: &StellarRpcClient,
     profile: &Profile,
@@ -526,17 +553,22 @@ impl SacRpc for StellarRpcClient {
     }
 }
 
-/// Reads the derived instance and simulates one intent-derived transfer.
+/// Simulates the transfer of `request` and builds its unsigned envelope.
 ///
-/// Explicit fees are inclusion bids. Automatic fees use Soroban statistics.
-/// An absent instance requires an indexed restoration in this transaction.
-/// No deployment, separate restoration, signing, or submission occurs.
+/// An explicit fee is an inclusion bid, and an automatic fee reads the Soroban
+/// fee statistics. A missing fee consent refuses before the first request.
+///
+/// When the endpoint returns no asset contract instance, the transaction data
+/// must restore that instance in this transaction. Nothing is deployed, signed
+/// or submitted.
 ///
 /// # Errors
-/// Refuses an explicit or default bid as [`require_minimum_fee`] does.
-/// Preserves transport errors. Failed simulation with an absent instance gives
-/// the combined deployment/restoration refusal, without echoing server prose.
-/// Other failures retain their closed SAC reason.
+///
+/// - The refusals of [`require_minimum_fee`] for an explicit or a default bid.
+/// - The transport errors.
+/// - `validation.asset_contract_not_deployed` when the instance is absent and
+///   the simulation answers with an error. The endpoint's own text is dropped.
+/// - The refusals of [`check_sac_simulation`] and [`check_sac_payment`].
 pub async fn prepare_sac_payment(
     client: &StellarRpcClient,
     request: &SacPaymentBuildRequest<'_>,
@@ -611,16 +643,18 @@ async fn prepare_with(
     assemble_sac_payment(request, &checked.data, total)
 }
 
-/// Builds the C-route nonce subject from a validated intent and envelope text.
+/// The subject that a simulation nonce of a contract payment binds: the intent
+/// and the envelope.
 ///
-/// The domain is `stellar-agent:sac-payment:nonce:v1\0`, followed by each
-/// value's u64 big-endian byte length and bytes, intent first. Canonical intent
-/// bytes preserve the distinction between absent and explicit zero bids.
-/// Classic and durable nonce subjects do not use this function.
+/// It is the domain `stellar-agent:sac-payment:nonce:v1\0`, then the intent's
+/// canonical bytes and the envelope text, each after its length as a big-endian
+/// `u64`. The lengths keep the two values from running into each other. An
+/// absent bid and an explicit bid of zero give different subjects.
 ///
 /// # Errors
-/// Returns the invalid-payment refusal for missing or non-contract intent,
-/// or an unrepresentable length.
+///
+/// The invalid-payment refusal for an absent intent or an intent of another
+/// operation.
 pub fn sac_payment_nonce_subject(
     intent: Option<&ClassicIntent>,
     envelope_xdr: &str,
@@ -639,32 +673,38 @@ pub fn sac_payment_nonce_subject(
     Ok(subject)
 }
 
-/// Independent caller terms checked against the nonce-bound contract intent.
+/// The payment terms a caller presents again at the commit.
 pub struct SacPaymentCaller<'a> {
-    /// Unmuxed payer account.
+    /// The payer, a G account.
     pub source: &'a str,
-    /// Full C recipient.
+    /// The recipient, a C contract address.
     pub destination: &'a str,
-    /// Classic asset identity.
+    /// The classic asset.
     pub asset: &'a IntentAsset,
-    /// Positive amount in stroops.
+    /// The amount in stroops.
     pub amount_stroops: i64,
-    /// Explicit inclusion option, preserving None versus Some(0).
+    /// The explicit inclusion bid. `None` and `Some(0)` differ.
     pub explicit_inclusion_bid_stroops: Option<u32>,
-    /// Caller memo; only None agrees with a contract payment.
+    /// The memo. A contract payment agrees only with [`MemoFact::None`].
     pub memo: &'a MemoFact,
 }
 
-/// Rebuilds the C envelope from its bound intent and its own retained data.
+/// Rebuilds a presented contract payment from its intent and its own
+/// transaction data, offline.
 ///
-/// `request` carries the current expected final sequence and retained
-/// preconditions. Caller terms are checked independently. Canonical envelope
-/// equality includes authorization, source, sequence, preconditions, fees and
-/// data. This offline function cannot obtain a new simulation estimate.
+/// The `caller` terms must equal the intent. `request` carries the sequence and
+/// the preconditions the caller expects now. The rebuilt envelope must encode to
+/// the same XDR as the presented one, so an added signature refuses.
+///
+/// The total fee and the transaction data are taken from the presented envelope
+/// and validated by [`validate_sac_payment_data`]. The caller must also verify
+/// that its nonce binds this envelope and intent, see
+/// [`sac_payment_nonce_subject`].
 ///
 /// # Errors
-/// Returns the invalid-payment refusal for caller or envelope disagreement,
-/// or a closed SAC data/fee refusal from the retained-data adapter.
+///
+/// The invalid-payment refusal for different terms or a different envelope, and
+/// the refusals of [`check_sac_payment`].
 pub fn rebuild_sac_payment(
     request: &SacPaymentBuildRequest<'_>,
     presented_xdr: &str,

@@ -1,38 +1,17 @@
 //! `stellar_toolset_list` and `stellar_toolset_invoke` MCP tools.
 //!
-//! Implements the generic statically-registered toolset-invocation surface.
-//! Toolsets are DATA (manifests + capability grants); these tools enumerate
-//! installed toolsets and route their actions to existing trusted tools through
-//! the four-part enforcement check.
+//! A toolset is data: a manifest and capability grants. An invocation passes
+//! the toolset checks and then runs the trusted tool's ordinary handler with
+//! its own policy gate, so the checks add to policy and replace none of it.
 //!
-//! ## Registration model
+//! The capabilities come from the install record, which an HMAC under the
+//! installation's pin key authenticates. A record that does not verify refuses
+//! with `toolset.pin_unverifiable`. A capability alone never reaches a signing
+//! tool: payment and rule commits also need an owner-approved grant.
 //!
-//! Both tools are STATICALLY registered via `#[mcp_tool_item]`; they appear
-//! in `inventory::iter::<McpToolRegistration>()` and are checked by
-//! `tests/mcp/registry_walk.rs`.  Their ROUTING is dynamic
-//! (reads installed pin records at call time), but registration is static.
-//!
-//! ## Security posture
-//!
-//! - The toolset's capabilities are read from its install record, which is
-//!   authenticated by an HMAC under the installation's toolset pin key in the
-//!   platform keyring and carries the `TOOLSET.md` digest both resolver tiers
-//!   check. A record that does not verify refuses with
-//!   `toolset.pin_unverifiable`.
-//! - The four-part enforcement check runs BEFORE routing to a trusted tool.
-//! - After the four-part check passes, the trusted tool's normal handler
-//!   including `dispatch_gate` (operator-policy + chain + registry) runs.
-//!   The toolset gate is ADDITIVE, never substitutive.
-//! - No signing/key/policy tool is reachable via an ungated capability grant;
-//!   the signing actions (sign-payment, sign-rule-create) route to the signing
-//!   commit tools only behind a first-invoke grant. Payment consent follows
-//!   the composed policies; rule creation requires per-action approval.
-//! - `stellar_toolset_invoke` is annotated destructive, so on a protected
-//!   profile the no-op policy engine refuses it.
-//! - A toolset narrows what this dispatcher routes. It does not restrict the
-//!   native tools the same server registers, the `toolset` argument is chosen
-//!   by the caller, and no session is bound to a toolset; the operator policy
-//!   and the approvals bound native and routed calls alike.
+//! A toolset is no sandbox. It narrows what this dispatcher routes, not the
+//! native tools of the same server, and the caller chooses the `toolset`
+//! argument. Operator policy and approvals bound both kinds of call.
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -51,41 +30,14 @@ use stellar_agent_toolsets_runtime::{
 use super::help;
 use crate::server::WalletServer;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument types
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_toolset_list` MCP tool.
-///
-/// Returns a JSON array of installed-toolset entries including their declared
-/// capabilities, `allowed_tools` narrowing, and invocable actions.
-///
-/// # Example
-///
-/// ```json
-/// {}
-/// ```
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 struct StellarToolsetListArgs {
-    // No arguments required; toolsets_root is resolved from the profile.
+    // The struct is empty: the toolsets root comes from the installation.
 }
 
 /// Arguments for the `stellar_toolset_invoke` MCP tool.
-///
-/// Invokes a named action of an installed toolset, routing to the trusted tool
-/// the action maps to via the capability→tool matrix.
-///
-/// # Example
-///
-/// ```json
-/// {
-///   "toolset": "balance-reporter",
-///   "action": "stellar_balances",
-///   "chain_id": "stellar:testnet",
-///   "args": { "account_id": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN" }
-/// }
-/// ```
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarToolsetInvokeArgs {
@@ -107,11 +59,12 @@ pub struct StellarToolsetInvokeArgs {
     pub args: serde_json::Value,
 }
 
-/// Resolves payment effects for an outer gate on a standard profile.
-/// Commit effects come from the envelope; preparation uses routed arguments.
+/// Resolves the payment effects that the outer gate of a standard profile
+/// sizes: from the envelope for a commit, from the routed arguments for a
+/// preparation.
 ///
-/// A commit envelope with a contract call other than the verified payment of
-/// the routed asset gives its refusal.
+/// A contract call other than the verified payment of the routed asset gives
+/// its refusal.
 fn toolset_payment_value(
     action: &str,
     args: &serde_json::Value,
@@ -202,7 +155,8 @@ fn toolset_payment_value(
                     )));
                 }
             };
-            // Only the parsed routed memo supplies policy facts.
+            // Only the parsed memo gives policy its memo facts, so a caller
+            // cannot pass them directly.
             let mut merged = serde_json::Value::Object(merged);
             policy_memo.insert_policy_fields(&mut merged);
             Some(Ok(derive_value_class("stellar_pay", &merged)))
@@ -211,39 +165,20 @@ fn toolset_payment_value(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-// Attribute order: #[tool_router] is innermost (listed last) and runs FIRST.
-// #[mcp_tool_router] is outermost (listed first) and runs SECOND.
 #[mcp_tool_router]
 #[tool_router(router = toolsets_tool_router, vis = "pub(crate)")]
 impl WalletServer {
-    /// List all installed toolsets and their declared actions.
+    /// Lists the installed toolsets and the actions they may invoke.
     ///
-    /// Returns a JSON array of installed-toolset entries.  Each entry includes:
-    /// - `name`: package name (sanitized).
-    /// - `description`: toolset description (sanitized; may be empty).
-    /// - `capabilities`: declared capability tokens.
-    /// - `allowed_tools`: intersective narrowing list (empty = no narrowing).
-    /// - `version`: installed version.
-    /// - `actions`: tool names the toolset may invoke (subject to enforcement).
-    ///
-    /// This is the canonical scriptable enumeration.  Uninstalling a toolset
-    /// removes it from this list without recompiling the binary.  A toolset
-    /// whose install record does not verify under the installation's pin key
-    /// is left out; without a pin key the list is empty.
-    ///
-    /// # Tool annotations
-    ///
-    /// - `readOnlyHint = true`: reads install metadata; no chain state change.
-    /// - `destructiveHint = false`: safe to call without user confirmation.
+    /// A toolset whose install record does not verify under the installation's
+    /// pin key is left out, and without a pin key the list is empty. The
+    /// `description` is empty, because an install record holds none.
     ///
     /// # Errors
     ///
-    /// Returns a tool-level error when the toolsets directory cannot be read,
-    /// or when the pin key cannot be read for a reason other than its absence.
+    /// JSON-RPC internal errors for a toolsets directory that cannot be read
+    /// and for a pin key that cannot be read for a reason other than its
+    /// absence.
     #[mcp_tool_item(
         name = "stellar_toolset_list",
         destructive_hint = false,
@@ -264,8 +199,8 @@ impl WalletServer {
         Parameters(_args): Parameters<StellarToolsetListArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let args_value = json!({});
-        // dispatch_gate with empty chain_id (chain_id_required = false).
-        // Non-signing tool: RequireApproval produces no signing material; proceed.
+        // The tool names no chain and signs nothing, so an approval requirement
+        // proceeds.
         if let Err(e) = self
             .dispatch_gate("stellar_toolset_list", &args_value, "")
             .await
@@ -291,65 +226,33 @@ impl WalletServer {
         ]))
     }
 
-    /// Invoke a named action of an installed toolset.
+    /// Routes an action of an installed toolset to the trusted tool it names.
     ///
-    /// Routes the action to the trusted wallet tool it maps to via the
-    /// four-part capability enforcement check:
+    /// The action must be in the capability matrix, its capability in the
+    /// authenticated install record. A nonempty `allowed_tools` must also name
+    /// the tool. The record carries the digest of `TOOLSET.md`, and a file that
+    /// changed since the install refuses. The tool's ordinary handler then runs
+    /// with its own policy gate.
     ///
-    /// 1. Action resolves to a registry tool-name constant via the matrix.
-    /// 2. The resolving capability is in the toolset's declared `CapabilitySet`,
-    ///    read from its authenticated install record.
-    /// 3. The resolved tool is in the toolset's `allowed_tools` (intersective narrowing).
-    /// 4. The routed tool's normal handler runs including `dispatch_gate`.
+    /// `stellar_pay_commit` and `stellar_rule_create_commit` also need a
+    /// first-invoke grant. Payment consent then follows the composed policies,
+    /// and a rule creation always needs its own approval.
     ///
-    /// The toolset gate is ADDITIVE: a toolset action allowed by its manifest but
-    /// denied by operator policy is refused by the operator-policy gate.  A
-    /// toolset adds these gates to the routed calls; it does not restrict the
-    /// native tools this server also exposes, and the caller chooses the
-    /// `toolset` argument.
-    ///
-    /// # Signing isolation
-    ///
-    /// No signing/key/policy tool is reachable via an ungated capability grant:
-    /// the ungated matrix contains no such tool regardless of declared
-    /// capabilities.  The signing actions (sign-payment, sign-rule-create)
-    /// route to `stellar_pay_commit` and `stellar_rule_create_commit` only
-    /// through the gated resolver and a first-invoke grant. Payment approval
-    /// follows the composed policies; rule creation requires per-action approval.
-    ///
-    /// # Tool annotations
-    ///
-    /// - `readOnlyHint = false`: the signing actions route to commit tools
-    ///   that sign and submit.
-    /// - `destructiveHint = true`: the dispatcher reaches destructive tools,
-    ///   so on mainnet the default policy engine refuses it and the mainnet
-    ///   read-only tool set does not list it.
+    /// The tool is annotated destructive because it reaches tools that sign, so
+    /// the no-op policy engine refuses it on a protected profile.
     ///
     /// # Errors
     ///
-    /// - `profile.halted` or `profile.halt_unreadable` for a write after
-    ///   any applicable payment build check.
-    /// - `profile.protected_writes_unavailable` for claim and rule actions on protected testnet.
-    /// - `network.mainnet_write_forbidden` for a mainnet payment in a build
-    ///   without mainnet writes, and for a rule proposal or any non-payment
-    ///   signing action on mainnet; `network.protected_write_refused` for a
-    ///   payment on a protected profile whose setup is incomplete or changed
-    ///   since the start. These refusals precede the policy gate.
-    /// - `policy.engine_required` and other dispatch-gate refusals for
-    ///   remaining actions, including reads.
-    /// - After the gate passes, a mainnet action without an admitted route,
-    ///   including a read, returns `network.mainnet_write_forbidden`.
-    /// - `toolset.pin_unverifiable`: the install record does not verify under
-    ///   the installation's pin key, or no pin key exists.
-    /// - `toolset.not_installed`: toolset is not installed.
-    /// - `toolset.unknown_action`: action not in the capability→tool matrix.
-    /// - `toolset.capability_not_declared`: granting capability not declared.
-    /// - `toolset.tool_not_allowed`: tool excluded by `allowed_tools` narrowing.
-    /// - `toolset.first_invoke_approval_required`: a signing action without a
-    ///   current grant on standard testnet; an approval was queued.
-    /// - `toolset.first_invoke_unavailable`: a payment commit without a current
-    ///   grant on a protected profile; nothing was queued.
-    /// - Plus any error from the routed tool (operator policy, chain mismatch, etc.).
+    /// Tool errors, before the policy gate, for a halted profile, a payment
+    /// whose protected setup is incomplete, and a claim or rule action that the
+    /// profile's protections exclude. After the gate, mainnet refuses every
+    /// action other than a payment with `network.mainnet_write_forbidden`.
+    ///
+    /// The `toolset.*` refusals of the checks above are JSON-RPC errors, apart
+    /// from `toolset.first_invoke_unavailable`: a payment without a grant on a
+    /// protected profile is a tool error and queues nothing.
+    /// `toolset.coordination_busy` and the grant lease refusals are tool errors
+    /// too. The routed tool adds its own.
     #[mcp_tool_item(
         name = "stellar_toolset_invoke",
         destructive_hint = true,
@@ -382,16 +285,15 @@ impl WalletServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         use stellar_agent_toolsets_runtime::{ToolsetRuntimeError, matrix};
 
-        // Routing, policy, and halt decisions use the names exactly as sent:
-        // display sanitization can map distinct inputs to one name. Text
-        // rendered from them is sanitized where it is produced.
+        // Routing, policy and halt decisions use the names exactly as sent,
+        // because display sanitization can map distinct inputs to one name.
+        // Text rendered from them is sanitized where it is produced.
         let toolset_name = args.toolset.clone();
         let action = args.action.clone();
 
-        // Build and halt checks, repeated from the server's entry
-        // check: the action names the tool whose handler runs in this
-        // process, and that tool's descriptor decides, before any gate,
-        // store, keyring, or network access of the call.
+        // Repeated from the server's entry check for the routed tool: its
+        // descriptor decides on build and halt before this call touches a
+        // store, the keyring or the network.
         if let Some(refusal) = self.write_entry_refusal(
             "stellar_toolset_invoke",
             Some(self.registered_tool_name(&action)),
@@ -433,8 +335,9 @@ impl WalletServer {
                 .unwrap_or("");
             self.validate_call_chain(chain)?;
         }
-        // A contract payment refuses before the outer gate, the first-invoke
-        // grant, and every approval or nonce.
+        // A contract call other than the verified payment of the routed asset
+        // refuses before the outer gate, the first-invoke grant and every
+        // approval or nonce.
         if is_payment
             && let Some(refusal) = toolset_contract_refusal(self.context.chain_id, &args.args)
         {
@@ -451,27 +354,17 @@ impl WalletServer {
                 Err(error) => return error.into_result(),
             }
         };
-        // A signed outer payment rule grants no route to another mainnet action.
+        // An outer rule that allows a payment opens no other mainnet action.
         if self.context.chain_id.is_mainnet() && !is_payment {
             return Ok(crate::tools::common::mainnet_write_forbidden_result());
         }
 
         let toolsets_root = self.toolsets_root()?;
 
-        // ── Check if this is a gated action ───────────────────────────────────
-        //
-        // The gated matrix maps SignPayment → stellar_pay_commit and
-        // SignRuleCreate → stellar_rule_create_commit.  If the action is in
-        // the gated matrix, route through the appropriate GATED RESOLVER (a
-        // distinct entry point, NOT route_to_matrix_tool). The two
-        // capabilities need different authoritative-args extraction
-        // (payment decodes an envelope_xdr; rule-create looks up the
-        // smart_account from the pending RuleProposalSimulated entry), so a
-        // SEPARATE resolver method handles each.
-        //
-        // Gated actions are NOT in ALL_MATRIX_ENTRIES; resolve_toolset_and_check
-        // would return UnknownToolsetAction for them.  We check the gated matrix
-        // BEFORE the ungated resolver to give the correct error.
+        // The gated actions are absent from the ungated matrix, whose resolver
+        // would answer `toolset.unknown_action` for them. A payment takes its
+        // authoritative facts from the envelope and a rule creation from its
+        // pending approval, so each has its own resolver.
         if matrix::SIGN_RULE_CREATE_GATED_TOOLS.contains(&action.as_str()) {
             return self
                 .route_to_gated_resolver_rule_create(&toolset_name, &action, &args, &toolsets_root)
@@ -483,7 +376,6 @@ impl WalletServer {
                 .await;
         }
 
-        // ── Four-part enforcement (ungated path) ──────────────────────────────
         let pin_key = self.toolset_pin_key()?;
         let (tool_name, _pin) =
             resolve_toolset_and_check(&toolset_name, &action, &toolsets_root, pin_key.as_ref())
@@ -498,21 +390,19 @@ impl WalletServer {
                     ToolsetRuntimeError::Io(_) => {
                         rmcp::ErrorData::internal_error(e.to_string(), None)
                     }
-                    // Every other variant (including ContentDigestMismatch and
-                    // future #[non_exhaustive] variants) fails closed.
+                    // Every other variant fails closed, also one that a later
+                    // runtime adds.
                     _ => rmcp::ErrorData::internal_error(
                         format!("toolset.enforcement_error: {e}"),
                         None,
                     ),
                 })?;
 
-        // ── Build merged args: chain_id + tool-specific args ──────────────────
         let chain_id = args.chain_id.as_deref().unwrap_or("");
         let mut tool_args = match args.args {
             serde_json::Value::Object(m) => m,
             serde_json::Value::Null => serde_json::Map::new(),
             other => {
-                // args must be a JSON object; reject anything else.
                 return Err(rmcp::ErrorData::invalid_params(
                     format!(
                         "toolset.args_not_object: expected JSON object for args, \
@@ -523,7 +413,6 @@ impl WalletServer {
                 ));
             }
         };
-        // Inject chain_id into the tool args if non-empty.
         if !chain_id.is_empty() {
             tool_args.insert(
                 "chain_id".to_owned(),
@@ -532,27 +421,16 @@ impl WalletServer {
         }
         let tool_args_value = serde_json::Value::Object(tool_args);
 
-        // ── Pre-canonicalisation argument validation (ungated path) ───────────
-        //
-        // MUTATION-BEFORE-GUARD INVARIANT:
-        // All mutation of tool_args has completed above (chain_id injection).
-        // The validated `tool_args_value` is the EXACT Value moved into dispatch
-        // below; no insert, merge, or serde round-trip occurs between this guard
-        // and route_to_matrix_tool / from_value::<TypedArgs>.
+        // This check must stay after the last change to the arguments and
+        // directly before the dispatch. Otherwise a key it refuses could still
+        // reach the typed arguments.
         stellar_agent_toolsets::validate_toolset_tool_args(&tool_args_value).map_err(|e| {
             rmcp::ErrorData::invalid_params(format!("toolset.args_validation: {e}"), None)
         })?;
 
-        // ── Route to the trusted tool handler (closed routing + additive gate) ─
-        // The tool_name is a &'static str compile-time constant from the matrix.
-        // A toolset-supplied String CANNOT reach here as a &'static str.
-        // The closed match below is the anti-aliasing anchor: only exact names
-        // from ALL_MATRIX_ENTRIES can appear here.
-        //
-        // The routed handler evaluates its tool-specific arguments and live
-        // account views, and evaluates the outer rule strictly in the same
-        // frame. Those strict decisions and approvals, bounded by the early
-        // outer outcome carried here, govern submission.
+        // The routed handler evaluates the outer rule again with the payment's
+        // facts and live account views. The early outcome carried here only
+        // constrains that decision.
         let preparation =
             (tool_name == "stellar_pay").then_some(super::pay::ToolsetPreparationContext {
                 toolset: toolset_name,
@@ -564,12 +442,11 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Gated resolver routing
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The destination, asset, and amount in stroops a grant is checked for,
-/// from a payment's decoded authoritative arguments.
+/// The destination, asset and stroop amount a grant is checked for, from a
+/// payment's decoded arguments.
+///
+/// Missing fields become an empty destination, `XLM` and zero. That is safe
+/// because the grant check refuses an amount that is not positive.
 fn grant_invocation_facts(authoritative: &serde_json::Value) -> (String, String, i64) {
     let destination = authoritative
         .get("destination")
@@ -593,8 +470,8 @@ fn routed_asset(args: &serde_json::Value) -> Option<stellar_agent_network::Asset
     stellar_agent_network::Asset::parse(args.get("asset")?.as_str()?).ok()
 }
 
-/// The contract payment refusal of a routed payment's raw arguments: its
-/// `envelope_xdr` with the context of its `asset`, then its `destination`.
+/// Refuses the raw arguments of a routed payment that calls a contract in any
+/// way other than the verified payment of its `asset`.
 fn toolset_contract_refusal(
     chain: stellar_agent_core::profile::caip2::Caip2,
     args: &serde_json::Value,
@@ -614,7 +491,8 @@ fn toolset_contract_refusal(
     .map(|refusal| super::common::ledger_err_result(&refusal))
 }
 
-/// Keeps lease clock failures on the wallet error channel.
+/// Answers a lease failure as a tool error, with a clock failure as
+/// `wallet.clock_error`.
 fn grant_lease_error_result(
     error: stellar_agent_toolsets_runtime::ToolsetRuntimeError,
 ) -> CallToolResult {
@@ -633,8 +511,10 @@ fn grant_lease_error_result(
 }
 
 /// The refusal of a payment without a grant on a protected profile, where the
-/// owner cannot give one. The direct payment it names leaves out the rule for
-/// `stellar_toolset_invoke`, so the text sends the agent to the owner first.
+/// owner cannot give one.
+///
+/// The direct payment that the text names is not subject to the policy rule for
+/// `stellar_toolset_invoke`. The text therefore sends the agent to the owner first.
 fn first_invoke_unavailable_result() -> CallToolResult {
     super::common::business_error_result(
         "toolset.first_invoke_unavailable",
@@ -644,8 +524,8 @@ fn first_invoke_unavailable_result() -> CallToolResult {
     )
 }
 
-/// Payment fields shared by preparation and sign-payment routes.
-/// Both routes use the payment parser before deriving or signing an amount.
+/// The asset and amount fields of a routed payment. Both payment routes parse
+/// them before they derive or sign an amount.
 #[derive(serde::Deserialize)]
 #[serde(crate = "rmcp::serde")]
 struct GatedPaymentFields {
@@ -657,15 +537,13 @@ struct GatedPaymentFields {
 }
 
 impl WalletServer {
-    /// Evaluates the outer `stellar_toolset_invoke` rule of one invocation
-    /// over its raw toolset and action names.
+    /// Evaluates the outer `stellar_toolset_invoke` rule of one invocation over
+    /// its raw toolset and action names.
     ///
-    /// Payment effects come from the envelope or the routed arguments, and
-    /// only on a standard profile. In that case the early gate evaluates
-    /// provisionally, deferring `minimum_reserve` and `balance_floor`; the
-    /// routed stage then evaluates the same outer rule strictly over the
-    /// authoritative payment facts and the same raw names, and keeps this
-    /// outcome as a constraint.
+    /// On a standard profile the payment effects come from the envelope or the
+    /// routed arguments. This early gate has no account views, so it defers
+    /// `minimum_reserve` and `balance_floor`. The caller must therefore keep the
+    /// outcome as a constraint and have the routed stage evaluate the rule again.
     pub(super) async fn toolset_outer_gate(
         &self,
         toolset: &str,
@@ -695,8 +573,7 @@ impl WalletServer {
         }
     }
 
-    /// The root directory of installed toolsets, for listing and invocation
-    /// alike.
+    /// The root directory of installed toolsets.
     fn toolsets_root(&self) -> Result<std::path::PathBuf, rmcp::ErrorData> {
         #[cfg(any(test, feature = "test-helpers"))]
         let override_root = self.toolsets_root_override.as_deref();
@@ -707,16 +584,20 @@ impl WalletServer {
         })
     }
 
-    /// Acquires the lease on the grant `context` holds for the payment that
+    /// Takes the lease on the grant of `context` for the payment that
     /// `authoritative` describes, decoded from the candidate to be signed.
+    ///
+    /// The lease blocks every grant and installation writer. The caller holds it
+    /// until the submission returns, so a revocation cannot fall between the
+    /// check and the signature.
     ///
     /// # Errors
     ///
-    /// The runtime's refusal under its own wire code, such as
+    /// The runtime's refusal under its own code, such as
     /// `toolset.grant_changed`, `toolset.grant_expired`,
-    /// `toolset.grant_invocation_mismatch`, or `toolset.coordination_busy`;
-    /// `policy.approval_required` without the attestation key. An unreadable
-    /// lease clock returns `wallet.clock_error` before a lease is acquired.
+    /// `toolset.grant_invocation_mismatch` or `toolset.coordination_busy`.
+    /// `policy.approval_required` without the attestation key, and
+    /// `wallet.clock_error` for an unreadable clock.
     pub(super) fn lease_toolset_grant(
         &self,
         context: &super::pay::ToolsetPaymentContext,
@@ -750,7 +631,7 @@ impl WalletServer {
             .map_err(grant_lease_error_result)
     }
 
-    /// The restriction that owns `lease` for one payment commit.
+    /// Moves `lease` into the restriction that one payment commit holds.
     pub(super) fn toolset_restriction(
         &self,
         lease: stellar_agent_toolsets_runtime::ToolsetGrantLease,
@@ -767,13 +648,16 @@ impl WalletServer {
         stellar_agent_network::checked::restriction::ToolsetRestriction::new(Box::new(lease))
     }
 
-    /// Reads the installation's toolset pin key for one toolset call.
+    /// Reads the installation's toolset pin key.
     ///
-    /// Read per call, so a key minted by an install after this server started
-    /// is used at once.  `Ok(None)` when no toolset was ever installed: every
-    /// resolver then reports an installed toolset as unverifiable.  A keyring
-    /// failure other than the key's absence is an internal error carrying the
-    /// keyring code, so a locked keyring never reads as an absent key.
+    /// Each call reads it again, so a key minted after the server started counts
+    /// at once. `Ok(None)` means that no key exists, and every resolver then
+    /// reports an installed toolset as unverifiable.
+    ///
+    /// # Errors
+    ///
+    /// An internal error with the keyring code for any other failure, so a
+    /// locked keyring never reads as an absent key.
     fn toolset_pin_key(&self) -> Result<Option<PinKey>, rmcp::ErrorData> {
         #[cfg(any(test, feature = "test-helpers"))]
         if let Some(key) = &self.toolset_pin_key_override {
@@ -789,19 +673,17 @@ impl WalletServer {
             })
     }
 
-    /// Loads the profile's attestation key and the binding its toolset grants
-    /// are attested under, for the gated resolver's verified grant lookup.
+    /// Loads the profile's attestation key and the binding of its toolset
+    /// grants, for the gated resolver.
     ///
-    /// The binding is the profile and chain pair every approval surface
-    /// attests a first-invoke grant under, so a grant recorded by `approve`
-    /// verifies here and a grant attested for another profile or chain does
-    /// not.
+    /// The binding names the profile and the chain, so a grant attested for
+    /// another profile or chain does not verify here.
     ///
     /// # Errors
     ///
-    /// Returns `policy.approval_required` when the key is absent, unreadable or
-    /// refused; without the key no grant is honored. The text names no
-    /// `approval_nonce`, because this refusal queues no approval.
+    /// `policy.approval_required` when the key is absent, unreadable or refused,
+    /// because no grant counts without it. The text names no `approval_nonce`,
+    /// because this refusal queues no approval.
     fn load_gated_attestation_key<'a>(
         &'a self,
         profile_name: &'a str,
@@ -831,53 +713,24 @@ impl WalletServer {
         Ok((key, binding))
     }
 
-    /// Route a toolset-routed `sign-payment` action through the GATED resolver.
+    /// Routes a `sign-payment` action through the gated resolver.
     ///
-    /// This is the DISTINCT internal entry point for the gated tier.  NOT a
-    /// `route_to_matrix_tool` arm.
+    /// The grant is checked for the destination, asset and amount decoded from
+    /// `envelope_xdr`, never for the raw arguments. A toolset could otherwise
+    /// name a granted payment and present another one.
     ///
-    /// Enforcement order:
-    /// 1. `args.envelope_xdr` is present; an args object without it refuses
-    ///    with `toolset.gated_missing_envelope`.
-    /// 2. The caller's `asset`, `amount`, and `amount_in_stroops` are validated
-    ///    through [`super::pay::parse_asset_and_amount`], so an invalid input
-    ///    refuses before the envelope decode and before any gate creates an
-    ///    approval.
-    /// 3. Four-part check via the gated matrix.
-    /// 4. First-invoke gate check (via `resolve_toolset_gated`).
-    /// 5. On `GatedResolveOutcome::Resolved`, move the verified grant and outer
-    ///    outcome to the shared payment handler for policy composition.
-    /// 6. On `GatedResolveOutcome::FirstInvokeApprovalRequired` → return a
-    ///    JSON-RPC error with `approval_nonce` in its data.
-    /// 7. On `GatedResolveOutcome::FirstInvokeUnavailable`, the outcome of a
-    ///    protected profile → return a business refusal.
-    ///
-    /// # Authoritative params
-    ///
-    /// The `envelope_xdr` MUST be present in `toolset_args.args`; it was
-    /// produced by a prior `stellar_pay` (simulate) call.  The gated resolver
-    /// decodes the AUTHORITATIVE destination, asset, and amount from this XDR
-    /// BEFORE the dangerous-key guard runs.  The money-bearing fields therefore
-    /// come from XDR decode, not from the raw args map. The guard at the commit
-    /// site (`route_to_gated_commit`) covers the remaining case where a dangerous
-    /// key transits the args map into `from_value::<StellarPayCommitArgs>`.
-    ///
-    /// # Pre-canonicalisation guard placement
-    ///
-    /// The `validate_toolset_tool_args` guard runs ONLY on the `Resolved` branch
-    /// (inside `route_to_gated_commit`).  Both first-invoke refusals return
-    /// without reaching `from_value`, so no guard is needed there; a
-    /// dangerous-key payload is harmless until it reaches the deserialisation
-    /// boundary.  The asset and amount validation that precedes every branch
-    /// deserializes a map holding only the `asset`, `amount`, and
-    /// `amount_in_stroops` entries, never the caller's full args map.
+    /// The asset and amount arguments are validated first, because the
+    /// first-invoke gate and the policy gate of the payment can each store an
+    /// approval. The full argument map is not deserialized here:
+    /// `route_to_gated_commit` checks its keys first.
     ///
     /// # Errors
     ///
-    /// - `toolset.first_invoke_approval_required`: gate fired, approval queued.
-    /// - `toolset.first_invoke_unavailable`: gate fired on a protected profile,
-    ///   nothing queued.
-    /// - All `stellar_pay_commit` errors (policy, nonce, chain, etc.).
+    /// `toolset.gated_missing_envelope` without `envelope_xdr`. Without a grant,
+    /// `toolset.first_invoke_approval_required` with the queued approval's nonce
+    /// on a standard profile. Both are JSON-RPC errors. On a protected profile the
+    /// tool error `toolset.first_invoke_unavailable`, with nothing queued. A
+    /// resolved call answers as `stellar_pay_commit` does.
     #[allow(clippy::too_many_lines)]
     async fn route_to_gated_resolver(
         &self,
@@ -887,12 +740,6 @@ impl WalletServer {
         toolsets_root: &std::path::Path,
         outer: Option<super::common::DispatchOutcome>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // ── Decode authoritative params from envelope_xdr ─────────────────────
-        //
-        // The args object MUST contain `envelope_xdr` (produced by stellar_pay).
-        // Envelope-only commits sign these bytes after rebuilding and comparing.
-        // Canonical commits bind the original invocation here, then rebuild and
-        // independently match the signing candidate to the stored intent.
         let tool_args_obj = match &toolset_args.args {
             serde_json::Value::Object(m) => m,
             serde_json::Value::Null => {
@@ -921,14 +768,8 @@ impl WalletServer {
             }
         };
 
-        // ── Validate the caller's asset and amount ────────────────────────────
-        //
-        // Both gates below can persist an approval (the first-invoke entry on
-        // standard testnet, the per-action entry on the commit route), so the asset
-        // and amount refuse before the envelope decode and before either gate
-        // runs. Only the three payment fields are copied out of the args map;
-        // the dangerous-key guard still runs on the full map before it is
-        // deserialized on the commit route.
+        // Only these three fields are copied out of the caller's map. The key
+        // check of the full map runs on the commit route.
         let payment_fields: serde_json::Map<String, serde_json::Value> =
             ["asset", "amount", "amount_in_stroops"]
                 .into_iter()
@@ -954,8 +795,6 @@ impl WalletServer {
             payment_fields.amount_in_stroops,
         )?;
 
-        // Decode authoritative args (destination, asset, amount) as the gated
-        // tool this route resolves to.
         let contract = contract_context(self.context.chain_id, Some(&routed));
         let authoritative_args = match super::common::decode_commit_args(
             &envelope_xdr,
@@ -990,10 +829,9 @@ impl WalletServer {
             ));
         }
 
-        // Validate any other destination as a G or M classic account. The parser
-        // checks the base32 checksum and version byte. An M destination keeps
-        // its full string: a G grant covers it, and an M grant covers only its
-        // exact key and ID. A C grant covers only its exact contract.
+        // An M destination keeps its full string: a G grant covers it, and an M
+        // grant covers only its exact key and id. A C grant covers only its
+        // exact contract.
         if !to_contract
             && stellar_agent_core::payment_accounts::PaymentAccount::parse(&destination).is_err()
         {
@@ -1004,7 +842,6 @@ impl WalletServer {
             ));
         }
 
-        // ── Now route through the gated resolver ──────────────────────────────
         let process_uid =
             stellar_agent_core::approval::process_uid_for_attestation().map_err(|e| {
                 rmcp::ErrorData::internal_error(format!("approval.uid_unavailable: {e}"), None)
@@ -1046,11 +883,10 @@ impl WalletServer {
     /// Resolves one gated invocation and maps every outcome but
     /// `GatedResolveOutcome::Resolved` to its answer.
     ///
-    /// `FirstInvokeApprovalRequired` and the capability refusals answer JSON-RPC
-    /// errors. `FirstInvokeUnavailable`, a busy lock, and an unavailable
-    /// attestation key answer business refusals. The protection requirements
-    /// come from the loaded profile, so no argument of the call selects the
-    /// first-invoke outcome.
+    /// `FirstInvokeUnavailable`, a busy lock and an unavailable attestation key
+    /// become tool errors. `FirstInvokeApprovalRequired` and the capability refusals
+    /// become JSON-RPC errors. The protection requirements come from the loaded
+    /// profile, so no argument of the call selects the first-invoke outcome.
     #[allow(
         clippy::too_many_arguments,
         reason = "authoritative grant dimensions and invocation context"
@@ -1151,8 +987,7 @@ impl WalletServer {
         }
     }
 
-    /// Routes a verified gated invocation to its commit handler.
-    /// Argument injection finishes before the dangerous-key check.
+    /// Routes an invocation with a verified grant to its commit handler.
     async fn route_to_gated_commit(
         &self,
         tool_name: &'static str,
@@ -1160,7 +995,6 @@ impl WalletServer {
         envelope_xdr: Option<String>,
         context: Option<super::pay::ToolsetPaymentContext>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Build the full tool args, injecting chain_id and optional envelope_xdr.
         let chain_id = toolset_args.chain_id.as_deref().unwrap_or("");
         let mut tool_args = match &toolset_args.args {
             serde_json::Value::Object(m) => m.clone(),
@@ -1180,26 +1014,9 @@ impl WalletServer {
         }
         let tool_args_value = serde_json::Value::Object(tool_args);
 
-        // ── Pre-canonicalisation argument validation (gated path) ─────────────
-        //
-        // This guard runs only on the GatedResolveOutcome::Resolved branch (i.e.
-        // only when the first-invoke gate passed and a current grant exists).  Both
-        // first-invoke refusals return before reaching from_value, so no guard is
-        // needed there; a dangerous-key payload is harmless until it reaches the
-        // deserialisation boundary.
-        //
-        // MUTATION-BEFORE-GUARD INVARIANT:
-        // All mutation of tool_args has completed above (optional envelope_xdr
-        // insertion and chain_id injection).  The validated `tool_args_value` is
-        // the EXACT Value moved into dispatch below; no insert, merge, or serde
-        // round-trip occurs between this guard and route_to_gated_tool.
-        //
-        // On the payment path, the money-bearing fields (destination, asset,
-        // amount) are decoded from envelope_xdr BEFORE this guard runs (in
-        // route_to_gated_resolver above).  Those fields come from XDR decode,
-        // not from the raw args map; the guard here covers the remaining case
-        // where a dangerous key transits the args map into from_value (defence
-        // in depth).
+        // This check must stay after the last change to the arguments and
+        // directly before the dispatch. Otherwise a key it refuses could still
+        // reach the typed arguments.
         stellar_agent_toolsets::validate_toolset_tool_args(&tool_args_value).map_err(|e| {
             rmcp::ErrorData::invalid_params(format!("toolset.args_validation: {e}"), None)
         })?;
@@ -1208,35 +1025,26 @@ impl WalletServer {
             .await
     }
 
-    /// Route a toolset-routed `sign-rule-create` action through the GATED
-    /// resolver.
+    /// Routes a `sign-rule-create` action through the gated resolver.
     ///
-    /// Distinct entry point from [`Self::route_to_gated_resolver`] (the
-    /// `sign-payment` resolver): rule-create has no `envelope_xdr` to decode
-    /// the authoritative bucket-matching fields from. The pending
-    /// `RuleProposalSimulated` entry (looked up by the caller-supplied
-    /// `approval_nonce`, which `stellar_rule_create` always mints) is the
-    /// SOLE source of the authoritative smart-account.
+    /// The grant is checked for the smart account in the pending
+    /// `RuleProposalSimulated` entry that `approval_nonce` names, never for one
+    /// from the arguments. A rule creation has no asset or amount, so fixed
+    /// sentinels of [`stellar_agent_toolsets_runtime::matrix`] stand in.
     ///
-    /// `resolve_toolset_gated` checks the GATED matrix / `Capability` with the
-    /// smart-account C-strkey as `authoritative_destination` and the fixed
-    /// `matrix::SIGN_RULE_CREATE_ASSET_SENTINEL` /
-    /// `matrix::SIGN_RULE_CREATE_AMOUNT_SENTINEL` for the asset/amount
-    /// dimensions, which carry no independent meaning for rule creation.
-    /// See that module's doc comments for the full rationale.
+    /// The entry only selects the grant to check. It can still be unapproved, so
+    /// it proves no consent, and the commit must verify it independently.
     ///
     /// # Errors
     ///
-    /// - `toolset.gated_missing_approval_nonce`: `args.approval_nonce`
-    ///   absent, not a string, or does not resolve to a pending
-    ///   `RuleProposalSimulated` entry.
-    /// - `policy.approval_consumed` (a business result): `args.approval_nonce`
-    ///   resolves to an unexpired rule-proposal approval a commit already
-    ///   spent, or has a matching protected nonce marker.
-    /// - `policy.approval_required`: the protected clock floor lapses the entry.
-    /// - `approval.spent_record_unavailable`: protected evidence cannot be used.
-    /// - `toolset.first_invoke_approval_required`: gate fired, approval queued.
-    /// - All `stellar_rule_create_commit` errors (policy, attestation, chain, etc.).
+    /// JSON-RPC errors: `toolset.gated_missing_approval_nonce` when the nonce is
+    /// absent or names no such entry, and
+    /// `toolset.first_invoke_approval_required` when no grant exists.
+    ///
+    /// Tool errors: `policy.approval_consumed` for a spent proposal,
+    /// `policy.approval_required` for one lapsed by the protected clock floor
+    /// and `approval.spent_record_unavailable` for unusable protected evidence.
+    /// A resolved call answers as `stellar_rule_create_commit` does.
     async fn route_to_gated_resolver_rule_create(
         &self,
         toolset_name: &str,
@@ -1267,25 +1075,22 @@ impl WalletServer {
             }
         };
 
-        // ── Look up the AUTHORITATIVE smart_account from the stored entry ────
-        // Never from toolset-supplied args; only the pending
-        // RuleProposalSimulated entry (identified by approval_nonce) is
-        // authoritative.
         let approvals_dir = self.resolve_approval_dir().map_err(|e| {
             rmcp::ErrorData::internal_error(format!("approval.dir_error: {e}"), None)
         })?;
         let store_path = approvals_dir.join(format!("{}.toml", self.profile_name_for_approval()));
-        // Read protected evidence before opening pending, in the commit's lock order.
-        // A matching nonce also refuses replay while a consuming writer holds pending.
+        // The protected record is read before the pending store opens, in the
+        // commit's lock order. It also refuses a replay while a consuming writer
+        // holds the pending store.
         let spent = match self.lock_approval_spent(&approval_nonce) {
             Ok(spent) => spent,
             Err(error) => {
                 return Ok(error.into_result(crate::tools::common::rule_proposal_consumed_error));
             }
         };
-        // The store holds its writer lock while this handle lives. The handle closes
-        // at the end of this block, before the gated resolver or the commit opens the same store.
-        // The commit rereads the entry under its own lock and verifies its digest and attestation.
+        // The store holds its writer lock while the handle lives. The handle
+        // closes with this block, because the gated resolver and the commit open
+        // the same store. The commit reads the entry again under its own lock.
         let entry = {
             let store = stellar_agent_core::approval::open_with_retry(
                 &store_path,
@@ -1317,9 +1122,9 @@ impl WalletServer {
         };
         let smart_account = match &entry.kind {
             ApprovalKind::RuleProposalSimulated { smart_account, .. } => smart_account.clone(),
-            // The commit spends a rule-proposal approval before its install
-            // starts. A retry through the toolset is named as spent, as the
-            // commit names it, rather than as a nonce of the wrong kind.
+            // A commit spends the approval before its install starts. A retry is
+            // named as spent, as the commit names it, and not as a nonce of the
+            // wrong kind.
             ApprovalKind::Consumed {
                 original_kind_name, ..
             } if original_kind_name == "RuleProposalSimulated"
@@ -1362,23 +1167,20 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Closed routing: route a static tool_name constant to its handler
-// ─────────────────────────────────────────────────────────────────────────────
-
 impl WalletServer {
-    /// Routes gated signing actions. Payments carry a verified invocation;
-    /// rule creation retains its per-proposal approval requirement.
+    /// Runs the commit handler of a gated tool.
     ///
     /// # Errors
-    /// Returns the routed handler's refusal or an invalid argument error.
+    ///
+    /// The handler's refusal, or `invalid_params` for arguments that do not
+    /// deserialize.
     async fn route_to_gated_tool(
         &self,
         tool_name: &'static str,
         args: serde_json::Value,
         context: Option<super::pay::ToolsetPaymentContext>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        // Keep signing state machines out of enclosing toolset routing futures.
+        // Boxed to keep the signing state machines out of the enclosing futures.
         Box::pin(async move {
             match tool_name {
                 "stellar_pay_commit" => {
@@ -1405,8 +1207,7 @@ impl WalletServer {
                                 None,
                             )
                         })?;
-                    // Route via invoke_stellar_rule_create_commit_toolset_gated
-                    // which forces RequireApproval unconditionally.
+                    // This entry forces an approval, whatever the policy says.
                     self.invoke_stellar_rule_create_commit_toolset_gated(typed)
                         .await
                 }
@@ -1423,12 +1224,10 @@ impl WalletServer {
     }
 }
 
-/// Describes why tool arguments did not deserialise, by the error class only.
+/// Describes why tool arguments did not deserialize, by the error class only.
 ///
-/// A `serde_json` data error quotes the offending value (an unknown variant,
-/// an invalid string), and the arguments come from the caller, so the
-/// description names the class and never the value. A deserialisation from a
-/// `serde_json::Value` carries no source position, so none is reported.
+/// A `serde_json` data error quotes the offending value. The caller supplied
+/// that value and it can hold a secret, so the text leaves it out.
 fn describe_args_error(error: &serde_json::Error) -> &'static str {
     use serde_json::error::Category;
     match error.classify() {
@@ -1441,21 +1240,16 @@ fn describe_args_error(error: &serde_json::Error) -> &'static str {
 }
 
 impl WalletServer {
-    /// Route to a matrix-listed tool by its `&'static str` name constant.
+    /// Runs the handler of an ungated matrix tool.
     ///
-    /// This is the CLOSED routing mechanism: only names from
-    /// [`stellar_agent_toolsets_runtime::matrix::ALL_MATRIX_ENTRIES`]
-    /// can appear here.  A toolset-supplied `String` cannot become a `&'static str`,
-    /// so no toolset-controlled value can reach a handler here.
-    ///
-    /// Each arm deserialises `args` into the tool's concrete arg type and
-    /// calls the corresponding tool fn directly.  The tool fn may call
-    /// `dispatch_gate` again (additive gate).
+    /// `tool_name` is a constant from
+    /// [`stellar_agent_toolsets_runtime::matrix::ALL_MATRIX_ENTRIES`], so text
+    /// from a toolset cannot select a handler.
     ///
     /// # Errors
     ///
-    /// Returns an MCP error if `args` cannot be deserialised into the
-    /// expected type for the tool, or if the tool itself returns an error.
+    /// The handler's own error, or `invalid_params` for arguments that do not
+    /// deserialize.
     async fn route_to_matrix_tool(
         &self,
         tool_name: &'static str,
@@ -1580,10 +1374,7 @@ impl WalletServer {
                     })?;
                 self.invoke_stellar_rules_get(typed).await
             }
-            // Forward-compat: if the matrix gains a new tool that this binary
-            // does not yet have a routing arm for, fail closed with an internal
-            // error rather than panicking.  This should never happen in a
-            // well-maintained deployment, but is defensively correct.
+            // A tool that a newer matrix names and this build cannot route.
             other => Err(rmcp::ErrorData::internal_error(
                 format!(
                     "toolset.route_missing: no routing arm for matrix tool '{other}'; \
@@ -1603,10 +1394,6 @@ enum GatedResolution {
     },
     Refusal(CallToolResult),
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// JSON value type name helper
-// ─────────────────────────────────────────────────────────────────────────────
 
 fn json_type_name(value: &serde_json::Value) -> &'static str {
     match value {

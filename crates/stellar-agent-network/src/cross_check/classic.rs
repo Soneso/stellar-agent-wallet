@@ -128,6 +128,8 @@ impl ClassicInputs {
     }
 }
 
+/// The distinct keys to request. A payment to oneself observes one account
+/// twice, and [`compare_answer`] refuses a repeated entry.
 pub(super) fn keys(observations: &[Observation]) -> Vec<LedgerKey> {
     let mut keys = Vec::new();
     for observation in observations {
@@ -154,6 +156,11 @@ fn data_matches_key(key: &LedgerKey, data: &LedgerEntryData) -> bool {
     }
 }
 
+/// Compares the oracle's entries with the observations and returns its ledger.
+///
+/// An entry nobody requested, a repeated entry, and an entry whose data names
+/// another key make the answer invalid, so the oracle cannot present one
+/// account's data as another's. A missing entry counts as absent.
 pub(super) fn compare_answer(
     observations: &[Observation],
     requested: &[LedgerKey],
@@ -307,6 +314,7 @@ fn compare(
                 None => None,
                 _ => return Err(invalid()),
             };
+            // The SEP-29 flag has its own code, `network.rpc_divergence`.
             if *primary != normalise_memo_required(&raw) {
                 return Err(NetworkError::RpcDivergence {
                     context: "SEP-29 config.memo_required".to_owned(),

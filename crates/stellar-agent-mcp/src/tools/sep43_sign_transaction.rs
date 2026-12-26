@@ -1,23 +1,9 @@
-//! `stellar_sep43_sign_transaction` MCP tool: SEP-43 `signTransaction`.
+//! `stellar_sep43_sign_transaction` MCP tool: signs a supplied transaction and
+//! returns it without submitting it.
 //!
-//! Signs a base64-encoded `TransactionEnvelope` XDR and returns the signed
-//! envelope with the signer's address.
-//!
-//! Per `sep-0043.md` lines :62-76.
-//!
-//! # Signing path
-//!
-//! The handler builds one `SuppliedCall`; [`crate::tools::sep43_effects`]
-//! gives the order of the shared sequence. Every protected profile is refused
-//! first. Admission charges each payment route and the tool's own count
-//! limits, for every call, identical bytes included. A signer or signing
-//! failure keeps that admitted usage. An approved signature consumes its
-//! approval before the response returns it.
-//!
-//! Loads the signer from `profile.mcp_signer_default` via
-//! `stellar_agent_network::keyring::enrolled_keyring_signer`, then dispatches to
-//! `stellar_agent_sep43::StellarAgentModule::sign_transaction`. The
-//! `opaque_payload_signed` row carries the allowed payment legs.
+//! [`crate::tools::sep43_effects`] gives the order of the checks. Each
+//! admitted repetition counts against applicable limits. An approved call spends
+//! its approval before it returns the signature.
 
 use rmcp::{
     handler::server::wrapper::Parameters, model::CallToolResult, schemars, serde, tool, tool_router,
@@ -29,21 +15,7 @@ use crate::server::WalletServer;
 use crate::tools::common::{SuppliedProof, ToolError};
 use crate::tools::sep43_effects::{SuppliedCall, SuppliedMode};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Argument type
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Arguments for the `stellar_sep43_sign_transaction` MCP tool.
-///
-/// # Schema
-///
-/// - `chain_id`: CAIP-2 chain identifier; validated against the active profile.
-/// - `transaction_xdr`: base64-encoded `TransactionEnvelope` XDR.
-/// - `network_passphrase`: optional; if provided must match profile passphrase.
-/// - `address`: optional signer address (G-strkey); if provided must match
-///   the active signer.
-/// - `approval_nonce`: the approval of the repeat call after an approval
-///   response.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct Sep43SignTransactionArgs {
@@ -66,44 +38,11 @@ pub struct Sep43SignTransactionArgs {
     pub approval_nonce: Option<String>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool router impl block
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Signs a `TransactionEnvelope` XDR (SEP-43 `signTransaction`).
+/// Router of the `stellar_sep43_sign_transaction` tool.
 ///
-/// Loads the signer from the profile's default keyring entry and signs the
-/// provided transaction XDR.  Returns
-/// `{ "signedTxXdr": "...", "signerAddress": "G..." }` on success or a
-/// SEP-43 spec-compliant `{ "code": N, "message": "..." }` error object.
-///
-/// # Tool annotations
-///
-/// - `readOnlyHint = false`: creates a signature over the transaction.
-/// - `destructiveHint = false`: `signTransaction` per SEP-43 does NOT submit;
-///   the `submit?` opt defaults to `false`. Submission is a separate step.
-///
-/// # SEP-43 reference
-///
-/// `sep-0043.md` lines :62-76: `signTransaction(xdr, opts?)`.
-///
-/// # Errors
-///
-/// Returns a tool-level error (not a JSON-RPC error) when:
-/// - `chain_id` does not match the active profile.
-/// - `transaction_xdr` is not valid base64 `TransactionEnvelope`.
-/// - `network_passphrase` is provided but does not match the profile.
-/// - `address` is provided but does not match the active signer.
-/// - The keyring entry for the signer cannot be loaded.
-///
-/// # Examples
-///
-/// ```json
-/// {
-///   "chain_id": "stellar:testnet",
-///   "transaction_xdr": "AAAAAQAA..."
-/// }
-/// ```
+/// A mismatched `chain_id`, an RPC URL the client refuses and an unusable
+/// approval store are JSON-RPC errors. A failed RPC credential and a refused
+/// transaction are tool errors.
 #[mcp_tool_router]
 #[tool_router(router = sep43_sign_transaction_tool_router, vis = "pub(crate)")]
 impl WalletServer {
@@ -143,10 +82,6 @@ impl WalletServer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Test helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[cfg(any(test, feature = "test-helpers"))]
 impl WalletServer {
     /// Calls `stellar_sep43_sign_transaction` with the given args, bypassing the
@@ -177,10 +112,6 @@ impl WalletServer {
             .await
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -1,17 +1,15 @@
-//! Checked-chain requests and admission, resolution and one-use continuation.
+//! Turns checked proofs into one-use authorizations, and authorizations into
+//! consumed evidence, on both checked chains.
 //!
-//! Requests combine proposed work with checked configuration identity. They
-//! grant no approval, freshness, endpoint evidence or signing authority.
-//! Shared checks bind policies, endpoints, decisions, witnesses and final proofs
-//! to protected checked contexts in both builds. Audit evidence cannot be dated
-//! after resolution; enablement must agree with the signed policy before mint.
-//! Classic resolution and atomic canonical mint work on both checked chains, and
-//! so do Soroban intent resolution, intent consumption, submission derivation
-//! and payload-release consumption. These library entries bind the actual
-//! network, payer, invocation, nonce and signature expiration ledger. Message mint,
-//! consumption and receipt validation also bind the checked actual chain.
+//! A request holds proposed work and gives no authority. A resolver checks
+//! every proof against the checked configuration and mints. Only
+//! [`resolve_canonical_tx_sign`] leaves the mint to the start of the attempt.
 //!
-//! Public type controls (no execution or receipt production):
+//! Approval, policy authority and audit proof must hold at one instant. The
+//! classic and intent resolvers read that instant after their last request, so
+//! a slow endpoint cannot stretch a proof.
+//!
+//! The whole public surface exists for both chains:
 //! ```
 //! use stellar_agent_network::{CheckedChain, CheckedWriteContext, Mainnet, Testnet};
 //! use stellar_agent_network::checked::{resolve::*, message::MessageUseReceipt};
@@ -68,7 +66,7 @@
 //! }
 //! ```
 //!
-//! TxSignRequest cannot substitute Mainnet configuration for Testnet:
+//! A request accepts the context of its own chain only:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
 //! use stellar_agent_network::checked::resolve::TxSignRequest;
@@ -77,7 +75,6 @@
 //! }
 //! ```
 //!
-//! TxSignRequest cannot substitute Testnet configuration for Mainnet:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
 //! use stellar_agent_network::checked::resolve::TxSignRequest;
@@ -86,7 +83,6 @@
 //! }
 //! ```
 //!
-//! SorobanIntentRequest cannot substitute Mainnet configuration for Testnet:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
 //! use stellar_agent_network::checked::resolve::SorobanIntentRequest;
@@ -95,7 +91,6 @@
 //! }
 //! ```
 //!
-//! SorobanIntentRequest cannot substitute Testnet configuration for Mainnet:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
 //! use stellar_agent_network::checked::resolve::SorobanIntentRequest;
@@ -104,7 +99,6 @@
 //! }
 //! ```
 //!
-//! MessageSignRequest cannot substitute Mainnet configuration for Testnet:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
 //! use stellar_agent_network::checked::resolve::MessageSignRequest;
@@ -113,7 +107,6 @@
 //! }
 //! ```
 //!
-//! MessageSignRequest cannot substitute Testnet configuration for Mainnet:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
 //! use stellar_agent_network::checked::resolve::MessageSignRequest;
@@ -122,7 +115,6 @@
 //! }
 //! ```
 //!
-//! SorobanSubmitRequest cannot substitute Mainnet configuration for Testnet:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
 //! use stellar_agent_network::checked::resolve::SorobanSubmitRequest;
@@ -131,7 +123,6 @@
 //! }
 //! ```
 //!
-//! SorobanSubmitRequest cannot substitute Testnet configuration for Mainnet:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
 //! use stellar_agent_network::checked::resolve::SorobanSubmitRequest;
@@ -140,7 +131,7 @@
 //! }
 //! ```
 //!
-//! Ordinary configuration cannot replace checked identity:
+//! Unchecked configuration cannot replace the checked context:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{Testnet, checked::resolve::TxSignRequest};
 //! use stellar_agent_network::NetworkContext;
@@ -149,7 +140,6 @@
 //! }
 //! ```
 //!
-//! Ordinary configuration cannot replace checked identity:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{Testnet, checked::resolve::TxSignRequest};
 //! use stellar_agent_core::profile::Profile;
@@ -158,7 +148,6 @@
 //! }
 //! ```
 //!
-//! Ordinary configuration cannot replace checked identity:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{Testnet, checked::resolve::TxSignRequest};
 //! fn substitute<'a>(mut request: TxSignRequest<'a, Testnet>, context: &'a str) {
@@ -166,7 +155,6 @@
 //! }
 //! ```
 //!
-//! Ordinary configuration cannot replace checked identity:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{Testnet, checked::resolve::TxSignRequest};
 //! fn substitute<'a>(mut request: TxSignRequest<'a, Testnet>, context: &'a std::marker::PhantomData<stellar_agent_network::Testnet>) {
@@ -174,7 +162,7 @@
 //! }
 //! ```
 //!
-//! Authenticated continuation requires the request's chain:
+//! A receipt continues work on its own chain only:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{Mainnet, Testnet};
 //! use stellar_agent_network::checked::{resolve::SorobanIntentRequest, message::MessageUseReceipt};
@@ -183,7 +171,6 @@
 //! }
 //! ```
 //!
-//! Submission continuation requires the request's chain:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{Mainnet, Testnet};
 //! use stellar_agent_network::checked::resolve::{SorobanSubmitRequest, IntentUseReceipt};
@@ -192,7 +179,6 @@
 //! }
 //! ```
 //!
-//! Authenticated continuation requires the request's chain:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{Mainnet, Testnet};
 //! use stellar_agent_network::checked::{resolve::SorobanIntentRequest, message::MessageUseReceipt};
@@ -201,7 +187,6 @@
 //! }
 //! ```
 //!
-//! Submission continuation requires the request's chain:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{Mainnet, Testnet};
 //! use stellar_agent_network::checked::resolve::{SorobanSubmitRequest, IntentUseReceipt};
@@ -210,137 +195,121 @@
 //! }
 //! ```
 //!
-//! Receipt ownership cannot be synthesized or copied:
+//! A receipt cannot be created or copied outside its consumption:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::resolve::IntentUseReceipt};
 //! fn required<T: Default>() {}
 //! required::<IntentUseReceipt<Testnet>>();
 //! ```
 //!
-//! Receipt ownership cannot be synthesized or copied:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::resolve::IntentUseReceipt};
 //! fn required<T: Clone>() {}
 //! required::<IntentUseReceipt<Testnet>>();
 //! ```
 //!
-//! Receipt ownership cannot be synthesized or copied:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::resolve::IntentUseReceipt};
 //! fn required<T: Copy>() {}
 //! required::<IntentUseReceipt<Testnet>>();
 //! ```
 //!
-//! Receipt ownership cannot be synthesized or copied:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::resolve::IntentUseReceipt};
 //! fn required<T: serde::Serialize>() {}
 //! required::<IntentUseReceipt<Testnet>>();
 //! ```
 //!
-//! Receipt ownership cannot be synthesized or copied:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::resolve::IntentUseReceipt};
 //! fn required<T: serde::de::DeserializeOwned>() {}
 //! required::<IntentUseReceipt<Testnet>>();
 //! ```
 //!
-//! Receipts expose no raw constructor:
 //! ```compile_fail,E0599
 //! use stellar_agent_network::{Testnet, checked::resolve::IntentUseReceipt};
 //! let _ = IntentUseReceipt::<Testnet>::new;
 //! ```
 //!
-//! Receipt storage remains private:
 //! ```compile_fail,E0616
 //! use stellar_agent_network::{Testnet, checked::resolve::IntentUseReceipt};
 //! fn raw(receipt: IntentUseReceipt<Testnet>) { let _ = receipt.header; }
 //! ```
 //!
-//! Consumed evidence cannot become signing authority:
+//! A receipt gives no authority to sign:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::{resolve::IntentUseReceipt, authorization::{Authorization, Transaction}}};
 //! fn convert(receipt: IntentUseReceipt<Testnet>) -> Authorization<Testnet, Transaction> { receipt.into() }
 //! ```
 //!
-//! Receipt ownership cannot be synthesized or copied:
+//! A message receipt has the same barriers:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::message::MessageUseReceipt};
 //! fn required<T: Default>() {}
 //! required::<MessageUseReceipt<Testnet>>();
 //! ```
 //!
-//! Receipt ownership cannot be synthesized or copied:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::message::MessageUseReceipt};
 //! fn required<T: Clone>() {}
 //! required::<MessageUseReceipt<Testnet>>();
 //! ```
 //!
-//! Receipt ownership cannot be synthesized or copied:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::message::MessageUseReceipt};
 //! fn required<T: Copy>() {}
 //! required::<MessageUseReceipt<Testnet>>();
 //! ```
 //!
-//! Receipt ownership cannot be synthesized or copied:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::message::MessageUseReceipt};
 //! fn required<T: serde::Serialize>() {}
 //! required::<MessageUseReceipt<Testnet>>();
 //! ```
 //!
-//! Receipt ownership cannot be synthesized or copied:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::message::MessageUseReceipt};
 //! fn required<T: serde::de::DeserializeOwned>() {}
 //! required::<MessageUseReceipt<Testnet>>();
 //! ```
 //!
-//! Receipts expose no raw constructor:
 //! ```compile_fail,E0599
 //! use stellar_agent_network::{Testnet, checked::message::MessageUseReceipt};
 //! let _ = MessageUseReceipt::<Testnet>::new;
 //! ```
 //!
-//! Receipt storage remains private:
 //! ```compile_fail,E0616
 //! use stellar_agent_network::{Testnet, checked::message::MessageUseReceipt};
 //! fn raw(receipt: MessageUseReceipt<Testnet>) { let _ = receipt.inner; }
 //! ```
 //!
-//! Consumed evidence cannot become signing authority:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::{message::MessageUseReceipt, authorization::{Authorization, Transaction}}};
 //! fn convert(receipt: MessageUseReceipt<Testnet>) -> Authorization<Testnet, Transaction> { receipt.into() }
 //! ```
 //!
-//! A proposed request is not signing authority:
+//! A request gives no authority to sign:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::{resolve::TxSignRequest, authorization::{Authorization, Transaction}}};
 //! fn convert(request: TxSignRequest<'_, Testnet>) -> Authorization<Testnet, Transaction> { request.into() }
 //! ```
 //!
-//! A proposed request is not signing authority:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::{resolve::SorobanIntentRequest, authorization::{Authorization, Transaction}}};
 //! fn convert(request: SorobanIntentRequest<'_, Testnet>) -> Authorization<Testnet, Transaction> { request.into() }
 //! ```
 //!
-//! A proposed request is not signing authority:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::{resolve::MessageSignRequest, authorization::{Authorization, Transaction}}};
 //! fn convert(request: MessageSignRequest<'_, Testnet>) -> Authorization<Testnet, Transaction> { request.into() }
 //! ```
 //!
-//! A proposed request is not signing authority:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::{Testnet, checked::{resolve::SorobanSubmitRequest, authorization::{Authorization, Transaction}}};
 //! fn convert(request: SorobanSubmitRequest<'_, Testnet>) -> Authorization<Testnet, Transaction> { request.into() }
 //! ```
 //!
-//! The checked chain cannot be implemented by a caller, even for a cloneable marker:
+//! No other crate can add a checked chain:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::CheckedChain;
 //! use stellar_agent_core::profile::caip2::Caip2;
@@ -349,14 +318,14 @@
 //! impl CheckedChain for Other { const CHAIN: Caip2 = Caip2::Testnet; }
 //! ```
 //!
-//! A consumed intent receipt cannot be copied to create another continuation.
+//! The default chain of an intent receipt has the same barrier:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::checked::resolve::IntentUseReceipt;
 //! fn requires_clone<T: Clone>() {}
 //! requires_clone::<IntentUseReceipt>();
 //! ```
 //!
-//! Intent consumption requires the context's chain:
+//! An intent is consumed on its own chain, into a receipt of that chain:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
 //! use stellar_agent_network::checked::authorization::{Authorization, SignedSorobanIntent};
@@ -367,7 +336,6 @@
 //! }
 //! ```
 //!
-//! Intent consumption requires the context's chain:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
 //! use stellar_agent_network::checked::authorization::{Authorization, SignedSorobanIntent};
@@ -378,7 +346,6 @@
 //! }
 //! ```
 //!
-//! Intent consumption returns a receipt of the consumed chain only:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
 //! use stellar_agent_network::checked::authorization::{Authorization, SignedSorobanIntent};
@@ -389,7 +356,7 @@
 //! }
 //! ```
 //!
-//! Intent consumption takes the relinquished signing authority, never the signing authority:
+//! Only a signed intent can be consumed:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{CheckedWriteContext, Testnet};
 //! use stellar_agent_network::checked::authorization::{Authorization, SorobanIntent as IntentUse};
@@ -400,7 +367,7 @@
 //! }
 //! ```
 //!
-//! Payload release requires the context's chain:
+//! A payload is released on its own chain:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
 //! use stellar_agent_network::checked::authorization::{Authorization, X402Submit};
@@ -411,7 +378,7 @@
 //! }
 //! ```
 //!
-//! A release authorization cannot be copied into a second release:
+//! A release happens once:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::Testnet;
 //! use stellar_agent_network::checked::authorization::{Authorization, X402Submit};
@@ -419,7 +386,7 @@
 //! required::<Authorization<Testnet, X402Submit>>();
 //! ```
 //!
-//! A consumed receipt is not release authority:
+//! A receipt gives no authority to release:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::Testnet;
 //! use stellar_agent_network::checked::{authorization::{Authorization, X402Submit}, resolve::IntentUseReceipt};
@@ -445,29 +412,33 @@ use stellar_agent_core::protected::{
 };
 use stellar_xdr::{Preconditions, SorobanAuthorizationEntry, SorobanAuthorizedInvocation};
 
-/// Default lifetime of a checked-chain authorization, in seconds.
+/// The authorization lifetime when the signed policy sets none, in seconds.
 const PROTECTED_AUTHORIZATION_TTL_SECONDS_DEFAULT: u32 = 120;
-/// Maximum on-chain lifetime of a protected-chain classic envelope, in seconds from build time.
-/// This equals the authorization ceiling that `authorization_ttl_seconds` may not exceed.
+/// The longest time from now to the deadline of a classic envelope, in seconds.
+///
+/// It equals the longest authorization lifetime that a protected policy may
+/// set.
 pub const PROTECTED_CLASSIC_DEADLINE_SECONDS: u64 =
     PROTECTED_AUTHORIZATION_TTL_SECONDS_DEFAULT as u64;
-/// The time a classic checked-chain envelope must still have before its deadline
-/// for a send to start, in seconds.
+/// The time that must remain before the deadline of a classic envelope, in
+/// seconds.
 ///
-/// The resolver, MCP commit check, and authorized submit path enforce this
-/// margin to leave time for a send to reach the network.
+/// A transaction sent at the last permitted moment still needs time to reach a
+/// ledger before its deadline passes.
 pub const PROTECTED_SEND_MARGIN_SECONDS: u64 = 30;
 
-/// Checks a classic checked-chain envelope's on-chain deadline and returns its Unix seconds.
+/// Checks the deadline of a classic envelope and returns it in Unix seconds.
 ///
 /// # Errors
 ///
-/// Requires time bounds with a zero minimum and positive maximum;
-/// other preconditions or bounds return [`CheckedPrecondition::DeadlineMissing`].
-/// Millisecond overflow or a deadline beyond the ceiling returns [`CheckedPrecondition::DeadlineTooFar`].
-/// An elapsed deadline returns [`CheckedPrecondition::DeadlineElapsed`].
-/// A deadline within [`PROTECTED_SEND_MARGIN_SECONDS`] of `now_ms`, including equality,
-/// returns [`CheckedPrecondition::DeadlineWithinMargin`].
+/// - [`CheckedPrecondition::DeadlineMissing`] unless the only precondition is a
+///   time bound with a zero minimum and a positive maximum.
+/// - [`CheckedPrecondition::DeadlineElapsed`] at or after the deadline.
+/// - [`CheckedPrecondition::DeadlineWithinMargin`] when at most
+///   [`PROTECTED_SEND_MARGIN_SECONDS`] remain.
+/// - [`CheckedPrecondition::DeadlineTooFar`] when more than
+///   [`PROTECTED_CLASSIC_DEADLINE_SECONDS`] remain, or when the deadline
+///   overflows in milliseconds.
 pub fn check_classic_deadline(
     cond: &Preconditions,
     now_ms: u64,
@@ -493,29 +464,25 @@ pub fn check_classic_deadline(
     Ok(max_time)
 }
 
-/// Maximum age of an audit readiness proof, in seconds.
-///
-/// A proof verified after the current clock is also refused as stale.
+/// The longest age of an audit readiness proof, in seconds.
 pub(in crate::checked) const PROTECTED_AUDIT_READINESS_TTL_SECONDS: u64 = 120;
 
 /// The tools and the approval kind of one classic consumer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ClassicConsumerTools {
-    /// The tool name `decode_authoritative_args` decodes the consumer's
-    /// envelope under.
+    /// The tool name whose decoder reads the envelope.
     pub decoder_tool: &'static str,
-    /// The tool name the policy evaluates the consumer's operation under.
+    /// The tool name whose policy rule decides.
     pub policy_tool: &'static str,
-    /// The approval kind that approves the consumer's operation.
+    /// The kind an approval must have.
     pub approved_kind: ApprovedKind,
 }
 
-/// The consumer table: the tools and the approval kind of each classic
-/// consumer, and `None` for a consumer of another domain.
+/// The tools and the approval kind of a classic consumer, `None` for any other.
 ///
-/// The resolver and the CLI confirmation read the one table, so an approval
-/// the confirmation writes has the kind the resolver expects.
+/// The resolver and the CLI confirmation must both read this table. An approval
+/// that the confirmation writes then has the kind the resolver expects.
 #[must_use]
 pub fn classic_consumer_tools(consumer: CheckedConsumer) -> Option<ClassicConsumerTools> {
     let (decoder_tool, policy_tool, approved_kind) = match consumer {
@@ -560,8 +527,8 @@ pub fn classic_consumer_tools(consumer: CheckedConsumer) -> Option<ClassicConsum
     })
 }
 
-/// The tool name the policy evaluates an x402 consumer's payment under, and
-/// `None` for a classic consumer.
+/// The tool name whose policy rule decides an x402 payment, `None` for any
+/// other consumer.
 #[must_use]
 pub const fn x402_consumer_tool(consumer: CheckedConsumer) -> Option<&'static str> {
     match consumer {
@@ -571,9 +538,8 @@ pub const fn x402_consumer_tool(consumer: CheckedConsumer) -> Option<&'static st
     }
 }
 
-/// Checked configuration and the identity validated at the current resolver stage.
-/// Downstream consumers use this checked consumer. The source is populated only
-/// after authoritative decoding and endpoint checks.
+/// A consumer that passed the check of its resolver. The source is set only
+/// after the envelope and the endpoint were checked.
 struct OperationContext<'a, C: CheckedChain, S = ()> {
     context: &'a CheckedWriteContext<C>,
     consumer: CheckedConsumer,
@@ -598,8 +564,9 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
         ))
     }
 
-    /// Transaction sources must be unmuxed. The decoder normalizes an operation
-    /// override to its account key; a mux ID does not change that signing key.
+    /// Requires the transaction and its operation to use the account of the
+    /// signer. A muxed transaction source refuses. The decoder has already
+    /// reduced a muxed operation source to its account.
     fn classic_source(
         self,
         transaction_source: &stellar_xdr::MuxedAccount,
@@ -625,7 +592,8 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
         })
     }
 
-    /// Returns the context and the tool whose policy rule the operator approved.
+    /// The context of an x402 payment and the tool whose policy rule decides it.
+    /// Refuses a consumer and a message receipt that do not belong together.
     fn intent(
         context: &'a CheckedWriteContext<C>,
         consumer: CheckedConsumer,
@@ -682,7 +650,8 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
         )
     }
 
-    /// The invocation parser supplies the payer. Only a canonical account pays.
+    /// Requires the payer to be the account of the signer, so no contract can
+    /// pay.
     fn payer(
         &self,
         from: &stellar_xdr::ScAddress,
@@ -709,9 +678,7 @@ fn network_id<C: CheckedChain>(context: &CheckedWriteContext<C>) -> [u8; 32] {
     super::soroban::chain_network_id(context.chain())
 }
 
-/// A continuation keeps its consumed header's profile (`ProfileMismatch`) and
-/// actual checked chain (`ChainNotMainnet` for a foreign chain on mainnet,
-/// otherwise `ChainMismatch`).
+/// Requires the profile and the chain of the consumed or signed authorization.
 fn receipt_context<C: CheckedChain>(
     context: &CheckedWriteContext<C>,
     header: &super::authorization::Header<C>,
@@ -730,143 +697,138 @@ impl<C: CheckedChain> OperationContext<'_, C, String> {
     }
 }
 
-/// Proposed classic signing inputs with checked configuration identity.
-/// Construction validates neither the envelope nor the supplied proofs.
+/// The proposed signing of one classic transaction. Nothing is checked yet.
 pub struct TxSignRequest<'a, C: CheckedChain = Mainnet> {
-    /// Checked stored configuration; endpoint evidence is acquired during resolution.
+    /// The checked configuration.
     pub context: &'a CheckedWriteContext<C>,
-    /// The verb that will consume the authorization.
+    /// The command or tool that will consume the authorization.
     pub consumer: CheckedConsumer,
-    /// Unsigned envelope as base64 text.
+    /// The unsigned envelope in base64.
     pub unsigned_envelope_xdr: &'a str,
-    /// The context's primary client.
+    /// A client of the context's primary endpoint.
     pub client: &'a StellarRpcClient,
-    /// Budget for the endpoint identity probe.
+    /// The time limit of the endpoint identity check.
     pub probe_deadline: Duration,
-    /// Independent observation bound to the transaction.
+    /// The second endpoint's observation of this transaction.
+    ///
+    /// It must carry the source account. The policy then judges the more careful
+    /// values of that account and of the resolver's own read.
     pub witness: Option<&'a CrossCheckWitness>,
-    /// Enrolled signer identity, without signing-key access.
+    /// The enrolled signer, without its key.
     pub signer: &'a EnrolledSigner,
-    /// Verified signed policy.
+    /// The verified signed policy.
     pub policy: &'a VerifiedPolicy,
-    /// Enablement bound to the signed policy.
+    /// The enablement that names the same policy.
     pub enablement: &'a EnablementRecord,
-    /// The authority the signing proceeds under: the operator's approval of
-    /// the envelope, or the policy's own decision.
+    /// The operator's approval of the envelope or intent, or the policy's own
+    /// decision.
     pub authority: &'a ProtectedAuthority<'a>,
-    /// Anchored audit writer lease.
+    /// The proof that the audit log was verified.
     pub audit: AuditReadiness,
-    /// Durable holds and authorization store.
+    /// The store that holds the reservations and mints the authorization.
     pub store: &'a PersistedWindowStore,
-    /// The operation attempt the authorization serves: `Some` when the
-    /// signing runs under an operation record, whose next attempt then
-    /// claims this authorization. The ledger stores the link with the
-    /// authorization, and the record admits only an authorization naming
-    /// its next attempt.
+    /// The attempt that the authorization serves. It is required when an
+    /// operation record exists: the record admits only an authorization that
+    /// names its next attempt.
     pub operation: Option<OperationLink>,
-    /// The live toolset grant restricting an MCP payment commit: `Some`
-    /// adds the restriction's binding, the outer `stellar_toolset_invoke`
-    /// evaluation in one private policy frame, and the grant's original
-    /// end. The minted authorization owns it until submission starts;
-    /// submission retains it until it returns.
+    /// The toolset grant that limits an MCP payment.
+    ///
+    /// The policy then also evaluates `stellar_toolset_invoke`, and the
+    /// authorization ends no later than the grant. The authorization holds the
+    /// grant until the submission takes it.
     pub restriction: Option<super::restriction::ToolsetRestriction>,
-    /// The asset and network a contract payment envelope is proven for. Every
-    /// other contract call refuses before any request with its closed
-    /// contract payment reason. It carries no authority.
+    /// The asset and the network that a contract payment is checked against.
+    ///
+    /// A payment consumer needs it for a contract call. Without it, or for any
+    /// call that is not the expected payment, the resolver refuses before its
+    /// first request. It gives no authority.
     pub sac_payment_context: Option<&'a stellar_agent_core::sac_payment::SacPaymentContext>,
 }
 
-/// The network-bound invocation a Soroban payment authorizes.
+/// The token transfer that an x402 payment authorizes.
 pub struct SorobanIntent<'a> {
-    /// The consuming x402 verb.
+    /// The x402 tool that will consume the authorization.
     pub consumer: CheckedConsumer,
-    /// Exactly one token transfer with no sub-invocations.
+    /// One token transfer without sub-invocations.
     pub root_invocation: &'a SorobanAuthorizedInvocation,
-    /// SHA-256 of the network passphrase.
+    /// The SHA-256 of the network passphrase.
     pub network_id: [u8; 32],
 }
 
-/// Proposed Soroban payment inputs with checked configuration identity.
-/// The intent and proofs remain unvalidated until resolution.
+/// The proposed signing of one Soroban payment. Nothing is checked yet.
 pub struct SorobanIntentRequest<'a, C: CheckedChain = Mainnet> {
-    /// Checked stored configuration; endpoint evidence is acquired during resolution.
+    /// The checked configuration.
     pub context: &'a CheckedWriteContext<C>,
-    /// Payment intent derived from the enrolled public key.
+    /// The payment, with the enrolled account as payer.
     pub intent: &'a SorobanIntent<'a>,
-    /// The nonce of the authorization entry the signing must carry.
+    /// The nonce of the entry to sign.
     pub nonce: i64,
-    /// The signature expiration ledger of the authorization entry the
-    /// signing must carry.
+    /// The signature expiration ledger of the entry to sign.
     pub signature_expiration_ledger: u32,
-    /// The context's primary client.
+    /// A client of the context's primary endpoint.
     pub client: &'a StellarRpcClient,
-    /// Budget for the endpoint identity probe.
+    /// The time limit of the endpoint identity check.
     pub probe_deadline: Duration,
-    /// Independent observation bound to the intent.
+    /// The second endpoint's observation of this intent.
     pub witness: Option<&'a CrossCheckWitness>,
-    /// Enrolled signer identity.
+    /// The enrolled signer, without its key.
     pub signer: &'a EnrolledSigner,
-    /// Verified signed policy.
+    /// The verified signed policy.
     pub policy: &'a VerifiedPolicy,
-    /// Enablement bound to the signed policy.
+    /// The enablement that names the same policy.
     pub enablement: &'a EnablementRecord,
-    /// The authority the intent proceeds under: the operator's approval of
-    /// the intent, or the policy's own decision.
+    /// The operator's approval of the intent, or the policy's own decision.
     pub authority: &'a ProtectedAuthority<'a>,
-    /// Anchored audit writer lease.
+    /// The proof that the audit log was verified.
     pub audit: AuditReadiness,
-    /// Durable holds and authorization store.
+    /// The store that holds the reservations and mints the authorization.
     pub store: &'a PersistedWindowStore,
-    /// The consumed SEP-10 message authorization an authenticated payment
-    /// continues: `Some` exactly for the
-    /// [`CheckedConsumer::X402Authenticated`] consumer, whose intent record
-    /// names the used message record as its parent. Borrowed, not consumed.
+    /// The consumed SEP-10 message that an authenticated payment continues.
+    ///
+    /// [`CheckedConsumer::X402Authenticated`] requires it and every other
+    /// consumer refuses it. The intent record names the message record as its
+    /// parent.
     pub authenticated: Option<&'a MessageUseReceipt<C>>,
-    /// The operation attempt the authorization serves: `Some` when the
-    /// payment runs under an operation record, whose next attempt then
-    /// claims this authorization.
+    /// The attempt that the authorization serves. It is required when an
+    /// operation record exists.
     pub operation: Option<OperationLink>,
 }
 
-/// Inputs for resolving one SEP-10 challenge signing for an authenticated
-/// x402 payment.
+/// The proposed signing of one SEP-10 challenge for an authenticated x402
+/// payment.
 ///
-/// The request names no client, endpoint, witness, or enrolled signer: a
-/// message signing reaches no RPC endpoint, binds no endpoint, and its signer
-/// is the ephemeral key the message facts name. The context supplies the
-/// profile name and the stored profile.
+/// It names no endpoint, because resolving it makes no request. The signer is
+/// the ephemeral key that the message names.
 pub struct MessageSignRequest<'a, C: CheckedChain = Mainnet> {
-    /// The operation whose approval authorizes the message mint.
+    /// The operation whose approval permits the message. An approval without it
+    /// refuses.
     pub approval_operation: Option<crate::policy_state::OperationId>,
-    /// Checked stored configuration; the message and proofs remain proposed data.
+    /// The checked configuration.
     pub context: &'a CheckedWriteContext<C>,
-    /// The verb that will consume the authorization.
+    /// Must be [`CheckedConsumer::X402Authenticated`].
     pub consumer: CheckedConsumer,
-    /// The payment intent the operator approved together with the message.
+    /// The payment approved together with the message.
     pub intent: &'a SorobanIntent<'a>,
-    /// The challenge facts the SEP-10 client proposes.
+    /// The challenge as the SEP-10 client read it.
     pub message: &'a MessageFacts,
-    /// Verified signed policy.
+    /// The verified signed policy.
     pub policy: &'a VerifiedPolicy,
-    /// Enablement bound to the signed policy.
+    /// The enablement that names the same policy.
     pub enablement: &'a EnablementRecord,
-    /// The authority the authenticated payment proceeds under: the
-    /// operator's approval, or a policy authority whose scope names the
-    /// challenge's home domain.
+    /// The operator's approval, or the policy's own decision. Either one must
+    /// name the home domain of the challenge.
     pub authority: &'a ProtectedAuthority<'a>,
-    /// Anchored audit writer lease.
+    /// The proof that the audit log was verified.
     pub audit: AuditReadiness,
-    /// Durable authorization store.
+    /// The store that mints the authorization.
     pub store: &'a PersistedWindowStore,
 }
 
-/// Same-chain consumed intent evidence, retaining its audit lease and debit.
+/// The proof that a Soroban intent was consumed, made only by
+/// [`consume_soroban_intent`].
 ///
-/// Only [`consume_soroban_intent`] produces a receipt, on either checked chain.
-/// It keeps the consumed header, whose signer names the enrolled account, and
-/// the intent and root digests, the binding facts, the lifetime, and the
-/// entry's nonce and signature expiration ledger, which
-/// [`resolve_soroban_submit`] compares with the final entry's credentials.
+/// It holds the facts that [`resolve_soroban_submit`] compares with the final
+/// entry, and it keeps the audit writer alive.
 pub struct IntentUseReceipt<C: CheckedChain = Mainnet> {
     header: super::authorization::Header<C>,
     intent: [u8; 32],
@@ -883,24 +845,31 @@ impl<C: CheckedChain> std::fmt::Debug for IntentUseReceipt<C> {
     }
 }
 
-/// Inputs for deriving a final payload authorization from a consumed intent.
+/// The proposed final payload of a consumed intent.
 pub struct SorobanSubmitRequest<'a, C: CheckedChain = Mainnet> {
-    /// Checked stored configuration for the proposed final payload.
+    /// The checked configuration.
     pub context: &'a CheckedWriteContext<C>,
-    /// Same-chain consumed intent, moved into this continuation exactly once.
+    /// The consumed intent. One receipt permits one attempt to derive a
+    /// payload.
     pub receipt: IntentUseReceipt<C>,
-    /// Final envelope as base64 text.
+    /// The final envelope in base64.
     pub final_envelope_xdr: &'a str,
-    /// Signed authorization entries expected in the final envelope.
+    /// The signed entries that the final envelope must contain.
     pub signed_auth_entries: &'a [SorobanAuthorizationEntry],
-    /// Durable authorization store.
+    /// The store that consumed the intent.
     pub store: &'a PersistedWindowStore,
 }
 
-/// Resolves checked proofs into authority to sign one classic transaction.
+/// Mints the authority to sign one classic transaction that has no canonical
+/// operation.
+///
+/// The envelope and its deadline are checked before the first request.
 ///
 /// # Errors
-/// Returns a logged authorization refusal or the policy's denial code.
+///
+/// - The logged precondition that fails, or the denial of the policy.
+/// - [`CheckedPrecondition::IntentMismatch`] for a canonical operation, which
+///   must use [`resolve_canonical_tx_sign`]. Nothing is minted.
 pub async fn resolve_tx_sign<C: CheckedChain>(
     req: TxSignRequest<'_, C>,
 ) -> Result<Authorization<C, Transaction>, CheckedAuthorizationError> {
@@ -915,10 +884,12 @@ pub async fn resolve_tx_sign<C: CheckedChain>(
     report_detail("resolve_tx_sign", result, detail.as_deref())
 }
 
-/// Checked canonical signing inputs, retaining proof and lease ownership.
-/// Resolution performs no mint. The atomic attempt begin consumes this value.
+/// The checked signing of a canonical operation, before its mint.
 ///
-/// Pending authority cannot be constructed, copied, defaulted or deserialized:
+/// The start of the attempt consumes it. The authorization, the use of the
+/// approval and the attempt are then stored together or not at all.
+///
+/// No other crate can construct or copy one:
 /// ```compile_fail,E0451
 /// use stellar_agent_network::{Testnet, checked::resolve::PendingTxSign};
 /// let _ = PendingTxSign::<Testnet> {};
@@ -936,7 +907,7 @@ pub async fn resolve_tx_sign<C: CheckedChain>(
 /// use stellar_agent_network::{Testnet, checked::resolve::PendingTxSign};
 /// let _: PendingTxSign<'static, Testnet> = serde_json::from_str("{}").unwrap();
 /// ```
-/// Its checked chain cannot be substituted:
+/// It keeps its chain:
 /// ```compile_fail,E0308
 /// use stellar_agent_network::{Mainnet, Testnet, checked::resolve::PendingTxSign};
 /// fn substitute(p: PendingTxSign<'_, Testnet>) -> PendingTxSign<'_, Mainnet> { p }
@@ -968,13 +939,21 @@ impl<'a, C: CheckedChain> PendingTxSign<'a, C> {
     }
 }
 
-/// Resolves canonical signing on the checked chain without minting.
-/// The retained intent, predecessor and original execution end are checked
-/// before returning inputs for the atomic attempt begin.
+/// Checks the signing of a canonical operation and mints nothing.
+///
+/// The deadline of the envelope must lie before the end of the authority, of
+/// the operation's execution window and of a toolset grant. A ledger that
+/// closes exactly at the deadline can still include the transaction.
 ///
 /// # Errors
-/// Returns the refusals of ordinary resolution, or intent mismatch for a
-/// request without a canonical operation.
+///
+/// The errors of [`resolve_tx_sign`], except that
+/// [`CheckedPrecondition::IntentMismatch`] refuses a request without a canonical
+/// operation. It also refuses a stored intent that does not fit the request and
+/// a claim record that is invalid. An envelope that differs from the intent
+/// refuses with [`CheckedPrecondition::IntentDivergence`], and a contract payment
+/// that is refused keeps its reason in
+/// [`CheckedAuthorizationError::ContractPayment`].
 pub async fn resolve_canonical_tx_sign<C: CheckedChain>(
     req: TxSignRequest<'_, C>,
 ) -> Result<PendingTxSign<'_, C>, CheckedAuthorizationError> {
@@ -989,43 +968,34 @@ pub async fn resolve_canonical_tx_sign<C: CheckedChain>(
     report_detail("resolve_canonical_tx_sign", result, detail.as_deref())
 }
 
-/// Resolves checked proofs into authority to sign one Soroban payment intent
-/// on the context's checked chain.
+/// Mints the authority to sign one Soroban payment.
 ///
-/// The clock, the policy body, the consumer and its message receipt pairing,
-/// and an authenticated payment's receipt profile, chain and claim store are checked
-/// before the endpoint probe, the payer account read and the floor read. The
-/// network id, the invocation shape and the payer then bind the intent to the
-/// checked network and the enrolled account; the policy evaluates the
-/// consumer's tool under the checked chain after every read.
+/// A policy of another profile or chain, a wrong consumer and a receipt of
+/// another profile, chain or store refuse before the first request. The
+/// authority and the parent record are checked after the reads. The payee is
+/// checked after the endpoint identity, because the network's protocol decides
+/// whether a muxed contract may be paid.
 ///
 /// # Errors
-/// Returns a logged authorization refusal or the policy's denial code.
+///
+/// The logged precondition that fails, or the denial of the policy.
 pub async fn resolve_soroban_intent<C: CheckedChain>(
     req: SorobanIntentRequest<'_, C>,
 ) -> Result<Authorization<C, super::authorization::SorobanIntent>, CheckedAuthorizationError> {
     report("resolve_soroban_intent", enabled::intent(req).await)
 }
 
-/// Consumes a signed intent once and retains its debit before payload
-/// construction.
+/// Consumes a signed intent once. Its spend stays counted from here on, whether
+/// the payment settles or not.
 ///
-/// It takes the relinquished signing authority, which the authorized signing
-/// returns in place of the authorization it signed under; holding it does not
-/// prove that a signature was produced. The checks run in this order: the
-/// header's profile (`ProfileMismatch`) and chain (`ChainNotMainnet` for a
-/// foreign chain on mainnet, otherwise `ChainMismatch`); `store` is the
-/// claim store (`StoreMismatch`); the intent's network id is the context's
-/// (`IntentNetworkMismatch`); the intent's consumer is the bound one
-/// (`ConsumerMismatch`); the intent digest encodes (`IntentShape`) and is
-/// the bound one (`IntentDigest`); the root digest encodes (`IntentShape`);
-/// the audit facts are fresh; then the store's retained-intent consumption.
-/// The receipt keeps the header, the digests, the binding facts, the lifetime
-/// and the entry's nonce and signature expiration ledger. A refusal returns
-/// no receipt.
+/// The caller must do this before it builds the payload, so that a crash cannot
+/// leave a usable payload without its spend. A signed intent does not prove
+/// that a signature exists.
 ///
 /// # Errors
-/// Refuses changed identity, intent or audit facts, and failed store transitions.
+///
+/// The logged precondition that fails. It returns no receipt and the signed
+/// intent is gone.
 pub fn consume_soroban_intent<C: CheckedChain>(
     context: &CheckedWriteContext<C>,
     auth: Authorization<C, SignedSorobanIntent>,
@@ -1038,59 +1008,34 @@ pub fn consume_soroban_intent<C: CheckedChain>(
     )
 }
 
-/// Resolves checked proofs into authority to sign one SEP-10 challenge for an
-/// authenticated x402 payment.
+/// Mints the authority to sign one SEP-10 challenge for an authenticated x402
+/// payment.
 ///
-/// The checks run in this order: the clock; both consumers are
-/// [`CheckedConsumer::X402Authenticated`]; the policy has a protected body
-/// bound to the context's profile, the enablement's sequence, and
-/// loader-checked protected policy scope on the checked chain; the intent is
-/// for the context's network id and its digest encodes; under an approval,
-/// the approval names the context's profile, checked chain, and verified
-/// policy digest, has the x402 kind and the authenticated subject over the
-/// intent digest and the message's home domain, was created no later than now
-/// and is not expired, its bound policy authority names the profile, chain,
-/// and verified policy digest and sequence and is valid at now with an
-/// authenticated x402 scope naming the message's home domain, and the durable
-/// approval facts exist, are live and unrevoked, and agree with the witness
-/// and named operation; under a policy authority, the authority names the
-/// profile, chain, and verified policy digest and sequence, is valid at now,
-/// and its authenticated x402 scope names the message's home domain; the
-/// audit lease is for the profile and fresh (an audit older than 120 seconds
-/// or dated after resolution refuses as `AuditStale`); then enablement
-/// agreement verifies that the context authority, stored primary RPC URL,
-/// enablement primary host, and signed policy primary host agree and that the
-/// enablement's installation nonce digest, oracle host, fee cap, optional
-/// authorization TTL, and optional cross-check thresholds match the signed
-/// body. The mint then records a zero-value message record with no holds and
-/// no parent. The resolver evaluates no policy and makes no network request.
+/// The proof must name the home domain of the challenge, so an approval for one
+/// server cannot sign the challenge of another. The record holds no value and
+/// no policy rule is evaluated here: [`resolve_soroban_intent`] does that for
+/// the payment. No request is made.
 ///
 /// # Errors
-/// Returns a logged authorization refusal: the first failed check, or the
-/// store's refusal of the mint. A store failure refuses with
-/// `StoreUnavailable`.
+///
+/// The logged precondition that fails.
 pub fn resolve_message_sign<C: CheckedChain>(
     req: MessageSignRequest<'_, C>,
 ) -> Result<Authorization<C, super::authorization::MessageSign>, CheckedAuthorizationError> {
     report("resolve_message_sign", enabled::message(req))
 }
 
-/// Consumes a message authorization once and returns the receipt of its
-/// bound facts.
+/// Consumes a message authorization once and returns its facts.
 ///
-/// The consume proves durable single use: it rechecks the audit lease and
-/// moves the record to used with a message consumption binding. It compares
-/// no challenge; the signing point checks the challenge against the receipt.
-/// Profile, chain and claim-store refusals bypass cleanup. After ownership
-/// admission, `UnknownAuthorization` also skips cleanup; other refusals attempt
-/// invalidation with `consume_refused`. Settled targets remain settled, but the
-/// shared invalidation may commit an expiry sweep. Cleanup failure is logged
-/// and never replaces the refusal.
+/// The challenge is not compared here. The signing point must compare it with
+/// the receipt.
 ///
 /// # Errors
-/// Returns the logged refusal: profile, chain or claim-store mismatch before
-/// binding, audit provenance/anchor and locked consume errors. Identity
-/// refusals bypass cleanup.
+///
+/// The logged precondition that fails. An authorization of another profile,
+/// chain or store stays as it is, and an unknown one needs no cleanup. After
+/// every other refusal the wallet tries to invalidate the record. A failed
+/// cleanup is logged and does not replace the refusal.
 pub fn consume_message_sign<C: CheckedChain>(
     context: &CheckedWriteContext<C>,
     auth: Authorization<C, super::authorization::MessageSign>,
@@ -1099,43 +1044,35 @@ pub fn consume_message_sign<C: CheckedChain>(
     enabled::consume_message(context, auth, store)
 }
 
-/// Derives a one-use final payload authorization from the consumed intent.
+/// Mints the authority to release the final payload of a consumed intent.
 ///
-/// The checks run in this order: the receipt header's profile
-/// (`ProfileMismatch`) and chain (`ChainNotMainnet` for a foreign chain on
-/// mainnet, otherwise `ChainMismatch`); `store` is the claim store
-/// (`StoreMismatch`); the final envelope decodes as a transaction with one
-/// contract invocation (`DerivationMismatch`); its authorization entries are
-/// the expected ones (`AuthEntriesMismatch`); there is exactly one entry
-/// (`DerivationMismatch`); its root invocation is the consumed intent under
-/// the context's network, invokes the envelope's function and has the
-/// consumed root digest (`DerivationMismatch`); its credentials are address
-/// credentials (`AuthEntriesMismatch`) of the enrolled account
-/// (`PreimageAddress`) with the consumed nonce (`EntryNonce`) and signature
-/// expiration ledger (`EntryExpiration`). The store's child mint then admits
-/// one child of the used intent record, with no holds and no new debit.
+/// The envelope must contain one contract call with exactly one signed entry.
+/// The entry must have the consumed invocation, account, nonce and expiration
+/// ledger. A payload therefore cannot carry work that nobody approved. The
+/// ledger admits one release per intent and reserves nothing again.
+///
+/// The signatures of the entries are not verified here. The caller must have
+/// authenticated them.
 ///
 /// # Errors
-/// Refuses changed identity, derivation, authorization entries, or parent record.
+///
+/// The logged precondition that fails. The receipt is gone, and the spend of
+/// the intent stays counted.
 pub fn resolve_soroban_submit<C: CheckedChain>(
     req: SorobanSubmitRequest<'_, C>,
 ) -> Result<Authorization<C, X402Submit>, CheckedAuthorizationError> {
     report("resolve_soroban_submit", enabled::submit(req))
 }
 
-/// Consumes the final payload authorization before releasing its bytes.
+/// Consumes the authority to release a payload. The caller must do this before
+/// the bytes leave the wallet.
 ///
-/// The checks run in this order: the header's profile (`ProfileMismatch`) and
-/// chain (`ChainNotMainnet` for a foreign chain on mainnet, otherwise
-/// `ChainMismatch`); `store` is the claim store (`StoreMismatch`); the
-/// binding is a final payload binding (`BindingMismatch`) for this envelope
-/// text (`FinalEnvelope`); the audit facts are fresh; then the store's
-/// payload-release consumption, bound to the used intent record and the root
-/// invocation digest. The release frees no exposure: the intent's spend stays
-/// retained.
+/// The spend of the intent stays counted, because the receiver can settle the
+/// payload at any time until it expires.
 ///
 /// # Errors
-/// Refuses changed identity, payload or audit facts, and failed store transitions.
+///
+/// The logged precondition that fails. The payload must then not be released.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "taking the authorization by value makes it one-use"
@@ -1152,25 +1089,25 @@ pub fn consume_soroban_submit<C: CheckedChain>(
     )
 }
 
-/// The stage at which an unused authorization became unusable.
+/// Where an authorization failed that was not consumed.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum InvalidationStage {
-    /// The signing handle could not be opened.
+    /// The signer cannot be opened.
     SignerUnavailable,
-    /// Signing refused.
+    /// The signing refuses.
     SignRefused,
-    /// Preparation refused before transmission.
+    /// The preparation of the send refuses.
     PreSendRefused,
-    /// The submit gate refused.
+    /// The submission refuses.
     SubmitGateRefused,
-    /// Intent preparation refused before transmission.
+    /// The preparation of an intent refuses.
     IntentPreTransmitRefused,
-    /// Intent consumption refused.
+    /// The consumption of an intent refuses.
     IntentConsumeRefused,
-    /// Final payload release refused.
+    /// The release of a payload refuses.
     PayloadReleaseRefused,
-    /// The consumption of a message authorization refused.
+    /// The consumption of a message refuses.
     ConsumeRefused,
 }
 impl InvalidationStage {
@@ -1188,17 +1125,22 @@ impl InvalidationStage {
     }
 }
 
-/// Invalidates an open authorization before its signing claim and releases its
-/// holds and its native reservation. An exposed authorization keeps the
-/// reservation, and one that links a live operation keeps it until that
-/// operation's own step. A claimed authorization keeps both, and the call
-/// refuses with `NotOpen`.
+/// Gives up an open authorization, frees its holds and releases its native
+/// reservation.
 ///
-/// Logs any refusal once at `warn` with the path, precondition, stage, whether
-/// the record was already settled (`NotOpen`), and the wire code.
+/// The native reservation stays while a committed exposure names the
+/// authorization or a live operation links it. A later sweep can release it when
+/// neither does.
+///
+/// A claimed authorization that has not expired keeps its holds and its
+/// reservation, because a signature may exist. A failure is logged here, so the
+/// caller returns its first error and not this one.
 ///
 /// # Errors
-/// Returns `NotOpen` for a claimed or settled record, or the store's refusal.
+///
+/// - [`CheckedPrecondition::NotOpen`] when the record is claimed, settled or
+///   expired.
+/// - The error of the store.
 pub fn invalidate_unconsumed<C: CheckedChain>(
     store: &PersistedWindowStore,
     context: &CheckedWriteContext<C>,
@@ -1228,8 +1170,7 @@ pub fn invalidate_unconsumed<C: CheckedChain>(
     result
 }
 
-/// The invalidation [`invalidate_unconsumed`] reports: `NotOpen` for a
-/// claimed or settled record, the store's refusal otherwise. Logs nothing.
+/// [`invalidate_unconsumed`] without the log line.
 fn invalidate<C: CheckedChain>(
     store: &PersistedWindowStore,
     context: &CheckedWriteContext<C>,
@@ -1242,15 +1183,11 @@ fn invalidate<C: CheckedChain>(
         .and_then(|changed| super::refusal::require(changed, super::CheckedPrecondition::NotOpen))
 }
 
-/// Invalidates the message record `id` after its consume refused.
+/// Gives up a message record after its consumption refused.
 ///
-/// A settled target stays settled, but shared invalidation may commit expiry
-/// maintenance for other records. A directly supplied unknown ID returns without
-/// commit; the message consumer skips this helper after `UnknownAuthorization`.
-/// `NotOpen` and unknown records are handled silently. Any other failure, such as an I/O,
-/// keyring, lock, or integrity failure of the store, is logged once at warn
-/// as a cleanup failure and leaves the record open until its lifetime ends;
-/// the caller returns its own refusal either way.
+/// A record that is no longer open keeps its state and is no failure. The store
+/// can still save the expiry of other records then. After any other failure the
+/// state of the record is unknown.
 fn invalidate_after_refused_consume<C: CheckedChain>(
     store: &PersistedWindowStore,
     context: &CheckedWriteContext<C>,
@@ -1262,8 +1199,8 @@ fn invalidate_after_refused_consume<C: CheckedChain>(
     match invalidate(store, context, id, InvalidationStage::ConsumeRefused) {
         Ok(()) | Err(CheckedAuthorizationError::Refused(P::NotOpen | P::UnknownAuthorization)) => {}
         Err(error) => {
-            // An invalidation admits no holds, so its only failures are
-            // refusals; the store's own failures arrive as `StoreUnavailable`.
+            // Only a refusal has its own label. An invalidation reserves
+            // nothing, so no accounting error can occur.
             let precondition = match &error {
                 CheckedAuthorizationError::Refused(precondition) => precondition.label(),
                 _ => P::StoreUnavailable.label(),
@@ -1311,7 +1248,7 @@ fn report_detail<T>(
     result
 }
 
-/// Shared admission and final checks bind evidence to a checked protected chain without minting authority.
+/// Checks that both signing resolvers share. None of them mints.
 mod checks {
     use super::super::{
         AccountingRefusal, CheckedPrecondition as P,
@@ -1382,10 +1319,10 @@ mod checks {
         require(scope.chain() == context.chain(), P::ChainMismatch)?;
         Ok(body)
     }
-    /// Probes the endpoint strictly before `deadline` and checks authority and primary-host agreement.
+    /// Requires the endpoint to be on the checked chain and to be the one the
+    /// owner enabled.
     ///
-    /// Refuses with `EndpointUnavailable` when `deadline` has already passed before the probe starts
-    /// or passes before its answer is used.
+    /// An answer after `deadline` is not used.
     pub(super) async fn endpoint<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         client: &StellarRpcClient,
@@ -1418,7 +1355,8 @@ mod checks {
         Ok(identity)
     }
 
-    /// Compares the enabled primary host with the checked snapshot's authority and URL.
+    /// Requires the endpoint of the context and the one in the profile to be
+    /// the one the owner enabled.
     pub(super) fn host_agreement<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         enablement: &EnablementRecord,
@@ -1433,17 +1371,16 @@ mod checks {
         )
     }
 
-    /// The value the resolver sizes, from its own evaluation.
+    /// The value that the resolver reserves.
     ///
-    /// Under an approval, a denial refuses with the policy's code and both
-    /// permitting decisions proceed, as the approval covers the requirement.
-    /// Under a policy authority, only a fresh `Allow` proceeds: an approval
-    /// requirement or a denial needs an approval the action does not carry,
-    /// except that a denial by a limit on the account, `balance_floor` or
-    /// `minimum_reserve`, keeps its reason under either authority. The
-    /// evaluated account can differ from the one the surface evaluated.
-    /// A permitting decision whose rule carries a balance floor refuses as
-    /// [`uncovered_floor_use`] states for the evaluated `account_view`.
+    /// An approval covers a rule that requires one, but not a denial. The
+    /// policy's own authority needs a new `Allow`: the state can have changed
+    /// since its first decision, and the account can be another observation. A
+    /// denial by `balance_floor` or `minimum_reserve` keeps its reason under
+    /// both, except one for an effect of unknown size.
+    ///
+    /// A rule with a balance floor refuses when `account_view` has no complete
+    /// observation, see [`uncovered_floor_use`].
     pub(super) fn check_evaluation(
         engine: &PolicyEngineV1,
         evaluation: &Evaluation,
@@ -1480,7 +1417,7 @@ mod checks {
         }
     }
 
-    /// The refusal of an engine error: an accounting error keeps its code.
+    /// Keeps the code of an accounting error.
     pub(super) fn engine_refusal(error: &PolicyError) -> CheckedAuthorizationError {
         match error {
             PolicyError::AccountingOverflow => {
@@ -1493,9 +1430,8 @@ mod checks {
         }
     }
 
-    /// The checks a policy authority must pass at `now`: it names the
-    /// context's profile and chain and the verified policy's digest and
-    /// sequence, and its governing end lies after `now`.
+    /// Requires the policy's decision to name this profile, chain and policy,
+    /// and to be in force at `now`.
     pub(super) fn check_policy_authority<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         policy: &VerifiedPolicy,
@@ -1522,8 +1458,13 @@ mod checks {
         require(now < authority.governing_until_ms(), P::Expired)
     }
 
-    /// Refuses an absent `witness` where `value` or `memo` requires one under
-    /// the signed thresholds, and a value without a threshold.
+    /// Requires a `witness` when the value, a claim, a trustline or a missing
+    /// memo needs one. A value without a threshold refuses.
+    ///
+    /// `memo` is true for a payment without a memo whose destination can require
+    /// one. That excludes a muxed destination and a contract. The caller must
+    /// pass a supplied witness to [`witness_binding`], even when none is
+    /// required.
     pub(super) fn witness_requirement<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         body: &ProtectionsBody,
@@ -1566,10 +1507,9 @@ mod checks {
         }
     }
 
-    /// Refuses a `witness` of another transaction than `content`, of the
-    /// primary's own host, or of another host than the signed oracle. For a
-    /// `contract` payment, it first refuses a witness that lacks the payer's
-    /// account or the simulation.
+    /// Requires `witness` to describe `content` and to come from the signed
+    /// oracle, on another host than the primary. A contract payment also needs
+    /// the payer's account and the simulation in it.
     pub(super) fn witness_binding<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         body: &ProtectionsBody,
@@ -1589,8 +1529,8 @@ mod checks {
             !same_provider_host(witness.authority(), context.authority()),
             P::WitnessSameHost,
         )?;
-        // The signed oracle host, not the profile's URL, names the only
-        // oracle whose witness a protected signature accepts.
+        // The owner signed the host of the oracle. The profile's URL can be
+        // edited and is not trusted here.
         require(
             normalize_endpoint_host(witness.authority()).is_ok_and(|host| host == body.oracle_host),
             P::WitnessOracleUnbound,
@@ -1601,14 +1541,13 @@ mod checks {
         CheckedAuthorizationError::ContractPayment(SacPaymentError::WitnessUnavailable)
     }
 
-    /// The authority, audit and signer checks every signing resolution ends
-    /// with. An approval must approve `subject` as `kind` for the context's
-    /// profile, actual chain and the verified policy, and be live at `now`.
-    /// Envelope proofs live at most `rule_ttl_ms`, the shortest lifetime the
-    /// evaluated rules permit; intent proofs keep their execution expiry.
-    /// A policy authority passes
-    /// [`check_policy_authority`]; the subject and kind are bound by the
-    /// authorization it mints.
+    /// The checks of authority, audit log and signer for a transaction or an
+    /// intent.
+    ///
+    /// An approval must exist in the store, approve `subject` as `kind`, and be
+    /// in force at `now`. `rule_ttl_ms` is the shortest lifetime that the
+    /// evaluated rules permit. It limits the approval of an envelope. An
+    /// approved intent has its own execution end.
     #[allow(
         clippy::too_many_arguments,
         reason = "authority, audit and signer checks share one clock and context"
@@ -1660,11 +1599,12 @@ mod checks {
         )
     }
 
-    /// Compares a witness with the retained consent after ordered state checks.
+    /// Requires the stored record of an approval to agree with the witness.
     ///
-    /// A missing record refuses `ApprovalNotFound`, so no approval admits on
-    /// inbox material alone. A revoked record refuses `ApprovalRevoked`, also
-    /// for the payment that continues a used message proof of the record.
+    /// A proof without a record refuses, so a file in the approval inbox alone
+    /// permits nothing. A revoked record refuses even for a payment that
+    /// continues a used message. A consumed record serves only its own
+    /// operation.
     pub(super) fn check_approval_facts(
         facts: Option<&ApprovalFacts>,
         approval: &ApprovalWitness,
@@ -1724,7 +1664,7 @@ mod checks {
         )
     }
 
-    /// The checks an approval witness must pass under [`final_checks`].
+    /// Requires the approval to cover this subject and to be in force at `now`.
     pub(super) fn approval_checks<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         policy: &VerifiedPolicy,
@@ -1749,7 +1689,7 @@ mod checks {
         require(lifetime <= rule_ttl_ms, P::ApprovalTtlExceedsRule)
     }
 
-    /// Binds current-policy consent to the checked profile and actual chain.
+    /// Requires the approval to name this profile, chain and policy.
     pub(super) fn approval_scope<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         policy: &VerifiedPolicy,
@@ -1763,9 +1703,8 @@ mod checks {
             approval.chain() == context.chain(),
             P::ApprovalChainMismatch,
         )?;
-        // The consent names the owner-signed policy whose credential it was
-        // verified against; an authorization minted under any other policy
-        // would carry a consent that policy never admitted.
+        // The operator approved under this policy. Another policy could have
+        // refused the approval or its credential.
         require(
             approval.policy_digest() == policy.digest(),
             P::ApprovalPolicyMismatch,
@@ -1773,7 +1712,8 @@ mod checks {
         Ok(())
     }
 
-    /// Audit evidence must name this profile, not be dated after resolution, and be at most 120 seconds old.
+    /// Requires the audit proof to name this profile and to be neither too old
+    /// nor from the future.
     pub(super) fn check_audit<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         audit: &AuditReadiness,
@@ -1790,7 +1730,8 @@ mod checks {
         )
     }
 
-    /// Separately loaded enablement and signed policy must agree before mint.
+    /// Requires the enablement and the signed policy to agree in every value
+    /// they share. A change to only one of them therefore refuses.
     pub(super) fn enablement_agreement<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         body: &ProtectionsBody,
@@ -1824,7 +1765,7 @@ mod checks {
     }
 }
 
-/// Accounting adapters shared by checked protected chains.
+/// Shared accounting steps of the resolvers.
 mod accounting_checks {
     use super::*;
     use crate::checked::{
@@ -1838,7 +1779,6 @@ mod accounting_checks {
         policy::{Evaluation, ToolDescriptor},
     };
 
-    /// Account read failures are unavailable; projection preserves the store refusal.
     pub(super) fn floor_refusal(error: FloorSourceError) -> CheckedAuthorizationError {
         match error {
             FloorSourceError::Read(_) => CheckedAuthorizationError::Refused(P::AccountUnavailable),
@@ -1846,7 +1786,8 @@ mod accounting_checks {
         }
     }
 
-    /// Native payment and creation debit their decoded amount and the envelope fee.
+    /// The native amount and the fee that a classic transaction takes from its
+    /// source.
     pub(super) fn classic_native_reservation(
         asset: Option<&CanonicalAsset>,
         amount: i128,
@@ -1863,7 +1804,8 @@ mod accounting_checks {
         })
     }
 
-    /// Native SAC intent amounts use the checked actual network; the facilitator pays fees.
+    /// The native amount that a Soroban payment takes from its payer. The
+    /// facilitator pays the fee.
     pub(super) fn intent_native_reservation<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         asset: &str,
@@ -1889,8 +1831,8 @@ mod accounting_checks {
         })
     }
 
-    /// Locked admission reprojects the observed source with this request's native amounts.
-    /// Without a floor, the restriction binding and end must still agree in presence.
+    /// Prepares the balance check that the mint repeats under its lock. Another
+    /// process can reserve funds after the account was read.
     pub(super) fn bind_floor<C: CheckedChain>(
         floor: Option<&FloorSource>,
         (context, policy, signer): (&CheckedWriteContext<C>, &VerifiedPolicy, &EnrolledSigner),
@@ -1913,8 +1855,8 @@ mod accounting_checks {
         )
     }
 
-    /// A restricted payment binds both evaluated rules with its checked grant.
-    /// Every no-floor path requires coherent restriction binding and end presence.
+    /// As [`bind_floor`], with the rules of the tool and of the toolset. A
+    /// grant without its evaluation, or the reverse, refuses.
     pub(super) fn bind_classic_floor<C: CheckedChain>(
         floor: Option<&FloorSource>,
         (context, policy, signer): (&CheckedWriteContext<C>, &VerifiedPolicy, &EnrolledSigner),
@@ -2009,7 +1951,6 @@ mod enabled {
         )
         .map_err(|_| refused(p))
     }
-    /// The authority a mint records.
     fn mint_authority(authority: &ProtectedAuthority<'_>) -> MintAuthority {
         match authority {
             ProtectedAuthority::Approval(approval) => MintAuthority::Approval {
@@ -2020,8 +1961,6 @@ mod enabled {
         }
     }
 
-    /// The authority's fact digest in the bindings: the approval witness's
-    /// fact digest or the policy authority digest.
     fn authority_fact(authority: &ProtectedAuthority<'_>) -> [u8; 32] {
         match authority {
             ProtectedAuthority::Approval(approval) => approval.witness().fact_digest(),
@@ -2082,9 +2021,8 @@ mod enabled {
             native_reservation: None,
         }
     }
-    /// One final resolution's evaluation: a private window image hydrated from
-    /// the authenticated store at the evaluation instant, which every
-    /// evaluated descriptor shares.
+    /// One evaluation instant and one image of the stored spend. The rule of
+    /// the tool and the rule of the toolset must see the same state.
     struct EvaluationFrame<'a, C: CheckedChain> {
         engine: &'a PolicyEngineV1,
         context: &'a CheckedWriteContext<C>,
@@ -2114,10 +2052,11 @@ mod enabled {
             })
         }
 
-        /// Evaluates one descriptor for `value`. No identity or cache view is
-        /// supplied: a signed protected policy holds no home-domain criterion.
-        /// The image reserves nothing; the locked mint rechecks durable
-        /// headroom.
+        /// Evaluates one tool for `value`.
+        ///
+        /// The image reserves nothing. The mint checks the limits again under
+        /// its lock. The identity views are absent, because a protected policy
+        /// may not contain a rule on a home domain.
         fn evaluate(
             &self,
             tool: &ToolDescriptor,
@@ -2150,7 +2089,8 @@ mod enabled {
         digest: [u8; 32],
         intent: stellar_agent_core::approval::ClassicIntent,
         predecessor: Option<super::super::AuthorizationId>,
-        /// The record's execution end, once an authority stands.
+        /// The end of the operation's execution window, once an approval or a
+        /// decision set it.
         execution_end_ms: Option<u64>,
     }
 
@@ -2215,12 +2155,10 @@ mod enabled {
             execution_end_ms,
         }))
     }
-    /// Validates classic signing inputs on a checked chain and returns a pending
-    /// authorization before minting.
+    /// Checks a classic signing and returns it before its mint.
     ///
-    /// The envelope's shape, its signatures and its on-chain deadline are
-    /// checked before the endpoint identity probe, so an envelope refused on
-    /// them triggers no request.
+    /// Shape, signatures and deadline are checked first, so an envelope that
+    /// fails them causes no request.
     pub(super) async fn tx<'a, C: CheckedChain>(
         req: TxSignRequest<'a, C>,
         detail: &mut Option<String>,
@@ -2250,7 +2188,7 @@ mod enabled {
             *detail = Some(error.to_string());
             refused(P::EnvelopeShape)
         })?;
-        // The decoder above admits a contract call only as one verified payment.
+        // The decoder admits a contract call only as one checked payment.
         let contract = matches!(
             tx.tx.operations.first().map(|operation| &operation.body),
             Some(OperationBody::InvokeHostFunction(_))
@@ -2277,7 +2215,7 @@ mod enabled {
             req.signer.public_key(),
         )?;
         let source = &identity.source;
-        // The canonical match checks a contract payment's total fee instead.
+        // For a contract payment the canonical match checks the total fee.
         if !contract {
             crate::fees::check_classic_fee_cap_signed(
                 tx.tx.fee,
@@ -2308,9 +2246,10 @@ mod enabled {
             now,
         )
         .await?;
+        // A contract payment needs the record that holds the approved envelope.
         require(!contract || canonical.is_some(), P::IntentMismatch)?;
-        // The witness is proved to be this transaction's before the account
-        // it confirmed bounds the account that every rule below judges.
+        // The witness must belong to this transaction before its account
+        // limits the one that the rules judge.
         let confirmed = match req.witness {
             Some(witness) => {
                 witness_binding(req.context, body, contract, tx_hash, witness)?;
@@ -2348,15 +2287,15 @@ mod enabled {
         })
         .await
         .map_err(floor_refusal)?;
-        // The evaluation instant follows every awaited read.
+        // No request follows, so this instant holds for every proof below.
         let now = self::now()?;
         let adapter = AccountViewAdapter::new(&view);
         let account = FloorSource::view_or(floor.as_ref(), &adapter);
         let frame = EvaluationFrame::hydrate(&engine, req.context, account, req.store, now)?;
         let value = derive_value_class(&descriptor.name, &args);
         let evaluation = frame.evaluate(&descriptor, &args, value.clone())?;
-        // The outer arguments are the authoritative arguments plus the raw
-        // toolset and action; the payment value stays the routed one.
+        // The outer rule sees the same decoded payment, with the toolset and
+        // the action.
         let outer = req
             .restriction
             .as_ref()
@@ -2449,10 +2388,8 @@ mod enabled {
             req.store,
             req.operation,
         )?;
-        // A canonical envelope signs only when its deadline lies strictly
-        // before the end of the live authority, which holds strictly before
-        // that end: a ledger closing at the deadline can still include it.
-        // The record's execution window and the bound grant also limit validity.
+        // The deadline must lie before the end of the authority. A ledger that
+        // closes exactly at the deadline can still include the transaction.
         if let Some(resolution) = &canonical {
             let end_ms = match req.authority {
                 crate::checked::authority::ProtectedAuthority::Approval(approval) => {
@@ -2524,15 +2461,11 @@ mod enabled {
         })
     }
 
-    /// A checked classic signing, before its mint.
     pub(super) enum Resolved<'a, C: CheckedChain> {
-        /// An envelope or unlinked signing, minted by the public mint.
         Envelope(Pending<'a, C>),
-        /// A canonical operation's signing, minted inside its attempt.
         Canonical(Pending<'a, C>),
     }
 
-    /// The checked request and the proofs its header binds.
     pub(super) struct Pending<'a, C: CheckedChain> {
         pub(super) request: MintRequest,
         endpoint: EndpointIdentity,
@@ -2542,13 +2475,12 @@ mod enabled {
         enablement: &'a EnablementRecord,
         witness: Option<&'a CrossCheckWitness>,
         audit: AuditReadiness,
-        /// The toolset restriction the signing was resolved under, which the
-        /// authorization owns until submission starts.
+        /// The toolset grant, which the authorization holds until the
+        /// submission takes it.
         restriction: Option<crate::checked::restriction::ToolsetRestriction>,
     }
 
     impl<C: CheckedChain> Pending<'_, C> {
-        /// Mints through the public mint, then assembles the authorization.
         pub(super) fn mint(
             self,
         ) -> Result<Authorization<C, Transaction>, CheckedAuthorizationError> {
@@ -2561,7 +2493,6 @@ mod enabled {
             self.finish(minted)
         }
 
-        /// The authorization over `minted`, a record of this request.
         pub(super) fn finish(
             self,
             minted: crate::policy_state::MintedRecord,
@@ -2590,8 +2521,7 @@ mod enabled {
     pub(super) use soroban_use::*;
     pub(super) use specialized::*;
 
-    /// Soroban intent resolution, intent consumption, submission derivation
-    /// and payload release on the context's checked chain.
+    /// Signing, consumption and release of a Soroban payment.
     mod soroban_use {
         use super::super::super::{
             AuthorizationDomain, RecomputedFacts,
@@ -2616,8 +2546,8 @@ mod enabled {
                 .map_err(|_| refused(P::IntentShape))
         }
 
-        /// The arguments an intent's policy evaluation reads: the checked
-        /// chain, which the evaluated descriptor names as well.
+        /// The arguments that the policy reads. The payment itself is passed as
+        /// a value.
         pub(in crate::checked::resolve) fn evaluation_args<C: CheckedChain>(
             context: &CheckedWriteContext<C>,
         ) -> serde_json::Value {
@@ -2627,17 +2557,15 @@ mod enabled {
         pub(in crate::checked::resolve) async fn intent<C: CheckedChain>(
             req: SorobanIntentRequest<'_, C>,
         ) -> Result<Authorization<C, IntentUse>, CheckedAuthorizationError> {
-            // An unreadable clock refuses before any request.
+            // A clock that is already unreadable refuses before any request.
             now()?;
             let deadline = tokio::time::Instant::now() + req.probe_deadline;
             let body = policy_body(req.context, req.policy, req.enablement)?;
-            // An authenticated payment continues its consumed message
-            // authorization; a plain payment has none.
             let (identity, tool) =
                 OperationContext::intent(req.context, req.intent.consumer, req.authenticated)?;
             let authenticated = req.authenticated;
-            // The consumed message names this profile, chain and claim store
-            // before any request or store read.
+            // A receipt of another profile, chain or store refuses before any
+            // request.
             if let Some(receipt) = authenticated {
                 receipt.check_owner(req.context, req.store)?;
             }
@@ -2702,7 +2630,7 @@ mod enabled {
             } else {
                 None
             };
-            // The evaluation instant follows every awaited read.
+            // No request follows, so this instant holds for every proof below.
             let now = self::now()?;
             let adapter = AccountViewAdapter::new(&view);
             let account_view = FloorSource::view_or(floor.as_ref(), &adapter);
@@ -2766,8 +2694,8 @@ mod enabled {
                 entries,
                 None,
             );
-            // The ledger checks, under its lock, that the parent is the used
-            // message record of the same approval.
+            // The mint requires the parent to be the used message record of the
+            // same authority.
             request.parent = authenticated.map(MessageUseReceipt::id);
             request.operation = req.operation;
             request.native_reservation =
@@ -2878,8 +2806,7 @@ mod enabled {
                 invoke.auth.as_slice() == req.signed_auth_entries,
                 P::AuthEntriesMismatch,
             )?;
-            // The payload carries the wallet's signed entry and nothing else
-            // the consumed intent did not approve.
+            // A second entry would carry work that nobody approved.
             let [entry] = req.signed_auth_entries else {
                 return Err(refused(P::DerivationMismatch));
             };
@@ -2997,7 +2924,7 @@ mod enabled {
         }
     }
 
-    /// Message execution and receipt production on the context's checked chain.
+    /// Signing and consumption of a SEP-10 message.
     mod specialized {
         use super::super::super::{
             AuthorizationDomain, RecomputedFacts,
@@ -3032,8 +2959,6 @@ mod enabled {
                         approval.kind() == ApprovedKind::X402Payment,
                         P::ApprovalKindMismatch,
                     )?;
-                    // The approval binds the SEP-10 counterparty: a challenge for
-                    // another home domain cannot satisfy it.
                     require(
                         approval.subject()
                             == approval_subject_x402_authenticated(
@@ -3050,8 +2975,7 @@ mod enabled {
                         if *home_domain == req.message.domain.home_domain),
                         P::AuthorityScopeMismatch,
                     )?;
-                    // The message consumes the record of the operation it names;
-                    // without that identity no record matches.
+                    // Without the operation no record matches.
                     let facts = ApprovalStatus::new(req.store, req.context.profile())
                         .facts_by_nonce(approval.nonce())
                         .map_err(crate::checked::refusal::store_error)?;
@@ -3059,9 +2983,6 @@ mod enabled {
                 }
                 ProtectedAuthority::Policy(authority) => {
                     check_policy_authority(req.context, req.policy, authority, now)?;
-                    // The policy authority binds the SEP-10 counterparty through
-                    // its scope: only an authenticated x402 decision for this
-                    // challenge's home domain covers the message.
                     require(
                         matches!(
                             authority.scope(),

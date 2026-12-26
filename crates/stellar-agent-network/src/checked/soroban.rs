@@ -1,20 +1,16 @@
-//! The check a Soroban authorization-entry signing runs against an intent
-//! authorization of a checked chain before any key access.
+//! The check that runs before the wallet signs a Soroban authorization entry on
+//! a checked chain.
 //!
-//! The authorized SEP-43 signing path compares the preimage with the bound
-//! intent here. The preimage's network id must be the checked chain's, and a
-//! type 10 preimage must be bound to the account of the authorization's
-//! signer. A type 9 preimage encodes no address: its payer is bound by the
-//! approved invocation, and the submission check binds the final entry's
-//! credential address. The intent digest is recomputed from the preimage's
-//! invocation under its network id, so the invocation tree, root included, is
-//! bound. The preimage must also carry the entry's nonce and signature
-//! expiration ledger the authorization was resolved for. The host consumes
-//! each nonce once and accepts a signature through its expiration ledger, so
-//! the binding holds the authorization to one settlement within the approved
-//! window.
+//! A type 10 preimage names the address it is for, and that address must be the
+//! signer's account. A type 9 preimage names none. Its payer is bound by the
+//! approved invocation, and the submission check compares the address in the
+//! final entry.
 //!
-//! The checker accepts an intent authorization of either checked chain:
+//! The nonce and the signature expiration ledger must be the approved ones. The
+//! host accepts each nonce once and only up to that ledger, so one
+//! authorization gives at most one settlement within the approved window.
+//!
+//! Both chains accept an intent authorization:
 //! ```
 //! use stellar_agent_network::{Mainnet, Testnet};
 //! use stellar_agent_network::checked::{
@@ -34,7 +30,7 @@
 //! }
 //! ```
 //!
-//! A relinquished signing authority cannot be checked for another signature:
+//! An authorization that already signed cannot be checked again:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::Testnet;
 //! use stellar_agent_network::checked::{
@@ -47,7 +43,7 @@
 //! }
 //! ```
 //!
-//! A relinquished signing authority cannot become one again:
+//! An authorization that already signed cannot become unsigned again:
 //! ```compile_fail,E0277
 //! use stellar_agent_network::Testnet;
 //! use stellar_agent_network::checked::authorization::{Authorization, SignedSorobanIntent, SorobanIntent};
@@ -56,7 +52,7 @@
 //! }
 //! ```
 //!
-//! An intent authorization cannot change its checked chain:
+//! An authorization cannot change its chain:
 //! ```compile_fail,E0308
 //! use stellar_agent_network::{Mainnet, Testnet};
 //! use stellar_agent_network::checked::authorization::{Authorization, SorobanIntent};
@@ -75,33 +71,26 @@ use super::refusal::require;
 use super::{CheckedAuthorizationError, CheckedConsumer, CheckedPrecondition as P};
 use crate::CheckedChain;
 
-/// Requires `preimage` to be the Soroban authorization preimage
-/// `authorization` covers, for `consumer`, at `now_ms`.
+/// Requires `preimage` to be the one that `authorization` was minted for. The
+/// signing point must call this before it reads a key.
 ///
-/// `network_id` is the network id the caller expects, `SHA-256` of its
-/// network passphrase. The checks run in this order:
+/// `network_id` is the network ID the caller expects. The checks run in this
+/// order:
 ///
-/// 1. The preimage is envelope type 9 or 10 (`BindingMismatch`).
-/// 2. The preimage carries `network_id` (`ChainMismatch`).
-/// 3. `network_id` is `SHA-256` of the checked chain's canonical passphrase,
-///    and the authorization's stored chain is the checked chain. On mainnet
-///    a foreign or unknown network or chain refuses `ChainNotMainnet`; on
-///    testnet it refuses `ChainMismatch`, also when the caller and the
-///    preimage agree on an unknown network id.
-/// 4. A type 10 preimage is bound to the account of the authorization's
-///    signer (`PreimageAddress`).
-/// 5. `consumer` is the bound consuming verb (`ConsumerMismatch`).
-/// 6. The authorization is unexpired at `now_ms`, as
-///    `Authorization::check_not_expired` states.
-/// 7. The preimage's invocation encodes (`IntentDigest`) and its intent
-///    digest under `network_id` is the bound one (`IntentDigest`).
-/// 8. The preimage's nonce (`EntryNonce`) and signature expiration ledger
-///    (`EntryExpiration`) are the bound entry's, each compared exactly.
+/// 1. The preimage has envelope type 9 or 10 (`BindingMismatch`).
+/// 2. It carries `network_id` (`ChainMismatch`).
+/// 3. `network_id` and the stored chain are those of `C`. Mainnet refuses with
+///    `ChainNotMainnet` and testnet with `ChainMismatch`.
+/// 4. A type 10 preimage names the signer's account (`PreimageAddress`).
+/// 5. `consumer` is the consumer of the authorization (`ConsumerMismatch`).
+/// 6. The authorization has not expired at `now_ms`.
+/// 7. The invocation has the bound intent digest (`IntentDigest`).
+/// 8. The nonce (`EntryNonce`) and the signature expiration ledger
+///    (`EntryExpiration`) are the bound ones.
 ///
 /// # Errors
 ///
-/// [`CheckedAuthorizationError::Refused`] naming the first broken
-/// precondition.
+/// [`CheckedAuthorizationError::Refused`] with the first failed check.
 pub fn check_preimage_against_authorization<C: CheckedChain>(
     authorization: &Authorization<C, SorobanIntent>,
     consumer: CheckedConsumer,
@@ -137,17 +126,16 @@ pub fn check_preimage_against_authorization<C: CheckedChain>(
     authorization.check_entry(nonce, expiration_ledger)
 }
 
-/// `SHA-256` of the canonical network passphrase of `chain`.
+/// The network ID of `chain`.
 pub(crate) fn chain_network_id(chain: Caip2) -> [u8; 32] {
     use sha2::{Digest as _, Sha256};
     Sha256::digest(chain.network_passphrase().as_bytes()).into()
 }
 
-/// Requires `address` to be the account of the signer key `signer`; any other
-/// account, a contract or a muxed account refuses with `PreimageAddress`.
+/// Requires `address` to be the account of the key `signer`.
 ///
-/// The one address comparison of a type 10 preimage, the checked-chain
-/// signing payload and the final entry's credentials.
+/// A contract and a muxed account refuse with `PreimageAddress`. The preimage,
+/// the signing payload and the final entry all use this one comparison.
 pub(crate) fn check_signer_address(
     address: &ScAddress,
     signer: &[u8; 32],

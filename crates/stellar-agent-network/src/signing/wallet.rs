@@ -1,16 +1,4 @@
-//! Wallet-backed signer resolution with a stable seed home.
-//!
-//! [`signer_from_wallet`] consumes an unlocked wallet and transfers its
-//! `LockedSeed` into [`SoftwareSigningKey`]. The transferred page holds the seed
-//! and its signing key. Signing and public-key reads borrow that key at the same
-//! address, retaining the configured memory lock until drop.
-//! Drop zeroizes before unlocking and freeing, including during panic unwind.
-//!
-//! The wallet's clock checks the TTL at transfer. The signer then owns the
-//! seed and key for its own lifetime. Mainnet refuses environment signers for
-//! transactions; an owner ceremony keeps its page for its operation;
-//! testnet commands can retain their signer beyond the unlock TTL.
-//! The caller verifies the signer's public key against the expected account.
+//! Turns an unlocked wallet into a software signer without copying its seed.
 
 use stellar_agent_core::{
     error::{AuthError, WalletError},
@@ -19,44 +7,26 @@ use stellar_agent_core::{
 
 use super::software::SoftwareSigningKey;
 
-/// Transfer an active wallet's seed home into a signing key.
+/// Moves the seed of an unlocked wallet into a signing key.
 ///
-/// The transfer preserves the seed and key's addresses and lock. The signer
-/// zeroizes both before unlocking their page on drop.
+/// The seed and its signing key keep their memory page, with its lock if the
+/// wallet has one. Drop erases both before it unlocks and frees the page.
+///
+/// The unlock time limit is checked here and not again: the signer stays usable
+/// until it is dropped. The caller compares the signer's public key with the
+/// expected account, for example with
+/// [`require_signer_key`](crate::signing::source::require_signer_key).
 ///
 /// # Errors
 ///
-/// Returns [`AuthError::KeyringLocked`] when the wallet refuses access because
-/// it is disposed, its TTL expires, or its clock fails.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_core::wallet::{Wallet, MlockRequired};
-/// use stellar_agent_network::signing::wallet::signer_from_wallet;
-/// use stellar_agent_network::signing::envelope_signing::attach_signature;
-/// use zeroize::Zeroizing;
-///
-/// # async fn example(unsigned_xdr: &str) -> Result<(), Box<dyn std::error::Error>> {
-/// let seed = Zeroizing::new([0u8; 32]);
-/// let wallet = Wallet::unlock("my-profile".to_owned(), &seed, 30, MlockRequired::False)?;
-/// let signer = signer_from_wallet(wallet)?;
-/// let passphrase = "Test SDF Network ; September 2015";
-/// let signed_xdr = attach_signature(unsigned_xdr, &signer, passphrase).await?;
-/// drop(signer);
-/// # Ok(())
-/// # }
-/// ```
+/// [`AuthError::KeyringLocked`] when the wallet is disposed, its time limit has
+/// passed, or its clock fails. The wallet is consumed and its seed erased.
 pub fn signer_from_wallet(wallet: Wallet) -> Result<SoftwareSigningKey, WalletError> {
     let locked = wallet
         .into_locked_seed()
         .map_err(|_| WalletError::Auth(AuthError::KeyringLocked))?;
     Ok(SoftwareSigningKey::from_locked_seed(locked))
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[allow(

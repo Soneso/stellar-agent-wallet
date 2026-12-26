@@ -1,10 +1,9 @@
-//! Building the durable-submission recorder, and reporting what it refused.
+//! Signing and sending of the classic and DeFi submissions, with the durable
+//! record that precedes each send.
 //!
-//! Every value-moving tool in this server records its submission before the
-//! transaction is sent. The construction is identical across them (the same
-//! stores, the same audit writer, the same policy-sized window entries), so it
-//! lives here once, and so does the mapping that turns the three submission
-//! refusals into a response an agent can act on.
+//! The record holds the receipt, the audit row and the spending-window entry.
+//! A submission the wallet cannot record is refused, because nothing could
+//! later reconcile, cap or audit it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -34,7 +33,6 @@ use super::common::{
 };
 use crate::server::WalletServer;
 
-/// Builds the primary RPC client and, when the call names one, the secondary.
 pub(super) fn defi_rpcs(
     prefix: &str,
     rpc_url: &str,
@@ -57,8 +55,11 @@ pub(super) fn defi_rpcs(
 }
 
 impl WalletServer {
-    /// Contract wallets have no classic reserve or counterparty identity view.
-    /// Both single-shot tools refuse an approval request.
+    /// Runs the policy gate for a DeFi tool and refuses a required approval,
+    /// because these tools have no commit step that could present one.
+    ///
+    /// A smart account has no classic reserve or identity view. The gate gets
+    /// `None` for both, so a rule that needs one of them refuses the call.
     pub(super) async fn defi_policy_gate(
         &self,
         tool: &'static str,
@@ -111,7 +112,7 @@ impl WalletServer {
             }
         };
 
-        // The adapter's failure row and the recorder's rows carry the same ID.
+        // One id joins the adapter's failure row and the recorder's rows.
         let request_id = uuid::Uuid::new_v4().to_string();
         let Ok(GateOutcome::Allow(witness)) = dispatch_gate(verb, request_id.as_str()) else {
             return Err(ToolError::Protocol(rmcp::ErrorData::internal_error(
@@ -185,69 +186,49 @@ impl WalletServer {
     }
 }
 
-/// The tool this server names as the way to reconcile a submission whose
-/// outcome is not known.
+/// The tool that settles a submission of unknown outcome.
 const RECONCILE_TOOL: &str = "stellar_transaction_status";
 
-/// Everything a commit path knows about the submission it is about to make.
-///
-/// Built at the call site and turned into a recorder by
-/// [`build_recorder`]; the split keeps the argument list at the call site
-/// readable and names every value the recorder carries.
 pub(super) struct CommitRecord<'a> {
-    /// The profile the submission is made under.
     pub(super) profile: &'a Profile,
-    /// The profile name, which names the receipt, window and approval files.
+    /// Names the receipt, window and approval files.
     pub(super) profile_name: String,
-    /// The registered tool name, as it appears in the audit log.
     pub(super) tool: &'static str,
-    /// The policy decision that admitted this submission.
     pub(super) policy_decision: stellar_agent_core::audit_log::PolicyDecision,
-    /// CAIP-2 chain identifier for the audit rows.
     pub(super) chain_id: String,
-    /// The value legs the policy gate sized, in their audit-row form.
+    /// The legs the policy gate sized, so that the audit row shows what the
+    /// policy allowed.
     pub(super) legs: Vec<ValueLegRecord>,
-    /// The policy engine that sized the action.
     pub(super) engine: &'a dyn PolicyEngine,
-    /// The tool registry used to bind the accounting descriptor to the profile.
-    /// A missing entry refuses with `submission.record_unavailable`.
     pub(super) registry: &'a HashMap<&'static str, ToolDescriptor>,
-    /// The SAME value class the gate evaluated.
+    /// The class the gate evaluated. A different one would charge the spending
+    /// window for another action.
     pub(super) value_class: ValueClass,
-    /// The audit writer acquired by the value-audit pre-flight.
     pub(super) audit: Arc<Mutex<AuditWriter>>,
-    /// The commit nonce prefix recorded on the audit rows.
     pub(super) nonce_id: Option<String>,
-    /// The approval nonce this commit spends, when it presented one.
     pub(super) approval_nonce: Option<String>,
-    /// The directory holding the profile's pending-approval store, as this
-    /// server resolves it.
     pub(super) approval_dir: Option<std::path::PathBuf>,
-    /// The request ID of the recorder's audit rows, the same as in every other row
-    /// the caller writes for this call.
+    /// The same id as in every other audit row of this call.
     pub(super) request_id: String,
-    /// The caller's clock in unix milliseconds.
+    /// Unix milliseconds.
     pub(super) now_ms: u64,
-    /// The provenance of the governing protected decision, which the pending
-    /// audit row records; `None` on standard testnet.
+    /// Recorded only for a submission under a guard.
     pub(super) provenance: Option<stellar_agent_core::protected::decision::ProtectedProvenance>,
-    /// The contract payment of the envelope being sent, when it is one.
     pub(super) sac_payment: Option<stellar_agent_core::sac_payment::VerifiedSacPayment>,
 }
 
-/// Builds the recorder for one submission.
+/// Builds the recorder of an ordinary submission.
 ///
-/// The window entries come from the policy engine's own accounting for this
-/// action: the SAME derivation the gate evaluated and the audit rows carry.
-/// They are taken here, before the send, because the reservation they become
-/// has to be in place by the time the bytes leave.
+/// The window entry is sized here, before the send, because its reservation
+/// must stand when the bytes leave.
 ///
 /// # Errors
 ///
-/// Returns `submission.record_unavailable` when the receipt store cannot be
-/// opened, the tool has no registry entry, or the policy engine cannot account
-/// for the action. A send the wallet cannot record is one it cannot reconcile,
-/// cap, or audit afterwards.
+/// `submission.record_unavailable` when the receipt store does not open, the
+/// tool has no registry entry, the policy engine cannot size the action, or a
+/// required approval has no nonce or store.
+/// [`SubmissionError::IntentRecordUnavailable`] when the engine returns no
+/// usable size.
 pub(super) fn build_recorder<'a>(
     record: CommitRecord<'a>,
     sequence_floor: Option<&'a dyn SequenceFloorHook>,
@@ -301,7 +282,8 @@ pub(super) fn build_recorder<'a>(
     .with_approval(approval))
 }
 
-/// Builds checked count admission with the server's governing policy.
+/// The count limit of a signature that moves no value, under the server's
+/// policy.
 pub(super) fn no_value_admission(
     server: &crate::server::WalletServer,
     tool: &'static str,
@@ -360,9 +342,8 @@ fn approval_binding(record: &CommitRecord<'_>) -> Result<Option<ApprovalTombston
     Ok(approval)
 }
 
-/// The refusal of a window store that cannot be hydrated: a chain or
-/// total-budget epoch refusal keeps its own code, and every other failure is
-/// `submission.record_unavailable`.
+/// Keeps the code of a chain or total-budget refusal, whose remedy differs from
+/// that of an unusable window store.
 fn window_open_error(error: &stellar_agent_network::policy_state::WindowStoreError) -> WalletError {
     if let Some(refusal) = error
         .chain_validation_error()
@@ -386,28 +367,21 @@ fn sign_failure_stage(
     }
 }
 
-/// Signs and submits the approved bytes under the same client and consumer.
+/// Signs `envelope` and submits it through `client`.
 ///
-/// Under a guard with an operation record, the record's next attempt is
-/// committed as `Sending` after the mint and before the signature; a canonical
-/// record's attempt commits in the same write as its mint. A refusal ends
-/// it as `NotSent` before exposure and `SentOutcomeUnknown` after exposure.
+/// Under a `guard` the authorization is minted before the signature. The mint
+/// repeats the authority, policy and ledger checks. An operation's next
+/// attempt is stored as `Sending` before the signature exists, so a crash
+/// leaves a record that recovery can settle.
 ///
-/// A toolset `restriction` holds its grant lease through the outcome report.
-/// Under a guard it moves into the resolved authorization, and the
-/// submit workflow drops it after the awaited outcome report. Without a guard
-/// this function holds it through the signing and the awaited submission and
-/// drops it after the submission returns. Either way, the approval
-/// consumption a restricted outcome leaves owed completes after the drop.
+/// `consume` spends the caller's single-use nonce, or is `None` for a caller
+/// without one. Only a refusal before it leaves the nonce usable. It can wait
+/// for the replay lock, so the enrollment is checked again after it, and the
+/// mint reads the clock after it.
 ///
-/// `consume` spends the caller's single-use nonce under that restriction. It
-/// runs after every check here that needs no signature and before the
-/// authorization or the signature, so an earlier refusal leaves the nonce
-/// usable. The enrollment is then read again, since the replay store can wait.
-/// The resolver reads the clock after the spend for the same reason: a deadline
-/// that passed during the wait refuses.
-/// A caller without a nonce to spend here passes `None` and has one read.
-/// The mint repeats the authority, policy and ledger checks later.
+/// A toolset `restriction` holds the grant lease until the outcome is
+/// reported. The approval of a restricted submission is marked as consumed
+/// only after the lease is released.
 #[allow(
     clippy::too_many_arguments,
     reason = "one call owns the signing and submission lifecycle"
@@ -439,8 +413,6 @@ where
     let render = |error: WalletError| submission_error_result(&error, "");
     stellar_agent_network::signing::envelope_signing::check_envelope_address_forms(envelope)
         .map_err(render)?;
-    // A restricted submission's outcome leaves the approval consumption owed;
-    // it completes here after the grant lease drops.
     let restricted = restriction.is_some();
     if let Some(guard) = guard {
         let authority = authority.ok_or_else(|| {
@@ -455,17 +427,14 @@ where
                 "audit readiness missing",
             )
         })?;
-        // The oracle confirms a negative answer of the primary endpoint after
-        // the send; a stored oracle URL off the signed oracle host, or a
-        // client that cannot be built, refuses before the signer loads. The
-        // submit path checks the client against the grant's signed oracle
-        // scope again before any oracle request.
+        // Refuses an oracle outside the signed policy before the signer loads.
+        // The submission checks the client again before each oracle request.
         let oracle = guard
             .context()
             .oracle_client(guard.enablement)
             .map_err(render)?;
-        // Mandatory late primary readiness check before resolver/mint: any
-        // failure stops execution before authorization mint or signing.
+        // The preparation's readiness can be old by now. A stalled endpoint
+        // must stop the call before the mint.
         let report = stellar_agent_network::operational::operational_check(
             client,
             stellar_agent_network::operational::readiness_deadline(),
@@ -479,7 +448,6 @@ where
         )
         .map_err(render)?;
         let store = server.window_store.clone();
-        // The recorder follows the checked context that mints the authorization.
         let profile = guard.context().profile();
         let timeout = profile.submit_timeout();
         let unrecorded = |detail| {
@@ -487,7 +455,8 @@ where
                 SubmissionError::RecordUnavailable { detail },
             ))
         };
-        // The verified approval is spent; policy authority owes no tombstone.
+        // An approval is spent by the submission; a policy decision has nothing
+        // to mark as spent.
         let tombstone = match authority {
             ProtectedAuthority::Approval(approval) => Some(ApprovalTombstone {
                 store_dir: record.approval_dir.ok_or_else(|| {
@@ -555,12 +524,11 @@ where
         };
         if let Some(consume) = consume {
             consume(request.restriction.as_ref()).await?;
-            // An enrollment revoked during that wait still blocks the signature.
+            // An enrollment revoked during that wait must stop the signature.
             server.protected_enrolled_signer(guard).map_err(render)?;
         }
-        // A canonical operation's authorization is minted inside its attempt's
-        // begin, so no mint, approval consumption or attempt commits alone; a
-        // refusal there leaves nothing to clean up.
+        // A canonical operation mints inside the begin of its attempt, so the
+        // mint, the approval's consumption and the attempt commit together.
         let canonical = operation.filter(|handle| {
             handle.intent().kind() == stellar_agent_network::policy_state::SlotKind::Canonical
         });
@@ -582,8 +550,8 @@ where
             let authorization = stellar_agent_network::checked::resolve::resolve_tx_sign(request)
                 .await
                 .map_err(|error| render(error.into()))?;
-            // The attempt is committed before the signature exists: a crash from
-            // here on leaves a `Sending` record that recovery reads.
+            // Stored before the signature, so a crash leaves a record that
+            // recovery can settle.
             if let Some(handle) = operation
                 && let Err(error) = stellar_agent_network::operation_entry::begin_classic_attempt(
                     &store,
@@ -604,9 +572,8 @@ where
             }
             authorization
         };
-        // Optional oracle provenance observation runs immediately before
-        // signing, reusing the checked primary report under the authorization-
-        // bounded deadline (at most 2s and half remaining authority).
+        // The observation is optional, so its wait is bounded to leave the
+        // authorization enough time for the send.
         let observation = stellar_agent_network::policy_state::submission_observation(
             oracle.as_ref(),
             &report,
@@ -631,7 +598,7 @@ where
             sign_failure_stage,
         )
         .await;
-        // The submission's scope dropped the restriction, and its lease.
+        // The submission has released the grant lease.
         recorder.complete_owed_approval();
         result.map(|(_, submitted)| submitted).map_err(|failure| {
             policy_denial_result(&failure.error)
@@ -657,7 +624,7 @@ where
             .with_deferred_approval(restricted);
         if let Some(consume) = consume {
             consume(restriction.as_ref()).await?;
-            // An enrollment revoked during that wait still blocks the signature.
+            // An enrollment revoked during that wait must stop the signature.
             stellar_agent_network::keyring::read_and_check_signer_binding(
                 &profile_name,
                 profile,
@@ -677,24 +644,18 @@ where
             Some(&recorder),
         )
         .await;
-        // The caller's restriction held the lease through the awaited
-        // outcome report; the owed approval completes after it drops.
+        // The approval is marked only after the lease is released.
         drop(restriction);
         recorder.complete_owed_approval();
         result.map_err(|error| submission_error_result(&error, &signed).into())
     }
 }
 
-/// Renders a submit-path error as a tool result, attaching the structured
-/// detail the three unknown-outcome codes need.
+/// Renders a submit error as a tool result.
 ///
-/// `submission.tx_timeout`, `submission.tx_already_submitted` and
-/// `submission.hash_mismatch` all describe a transaction whose outcome only
-/// reconciliation can settle, and the agent needs the full transaction hash to
-/// do it. The message stays redacted; the hash travels as data.
-///
-/// A policy denial from the reservation write renders as the dispatch gate
-/// renders one. Every other error renders as a wallet error.
+/// An unknown outcome carries the full transaction hash as data, because the
+/// agent needs it to reconcile and the message redacts it. A policy denial
+/// renders as the policy gate renders one.
 pub(super) fn submission_error_result(err: &WalletError, signed_xdr: &str) -> CallToolResult {
     if let Some(result) = policy_denial_result(err) {
         return result;
@@ -706,14 +667,11 @@ pub(super) fn submission_error_result(err: &WalletError, signed_xdr: &str) -> Ca
     ))
 }
 
-/// The tool result for a policy denial reported by the submit path, or `None`
-/// for every other error.
+/// Renders a policy denial of the submit path as the policy gate renders one,
+/// and returns `None` for another error.
 ///
-/// The spending-window reservation write re-applies the governing criterion's
-/// comparison under its own lock and refuses a submission the window can no
-/// longer admit. That refusal is the same decision the dispatch gate makes, so
-/// it is reported the same way, down to the redaction the reason passes
-/// through on its way to the wire.
+/// The spending-window write compares the limit again under its own lock, so a
+/// submission the gate allowed can still be denied here.
 pub(super) fn policy_denial_result(err: &WalletError) -> Option<CallToolResult> {
     let WalletError::PolicyDenied { reason } = err.inner() else {
         return None;
@@ -726,11 +684,9 @@ pub(super) fn policy_denial_result(err: &WalletError) -> Option<CallToolResult> 
 
 /// Renders a DeFi submit failure as a tool result.
 ///
-/// A policy denial renders as the dispatch gate renders one. A mainnet refusal
-/// reports `network.mainnet_write_forbidden`. A signing refusal keeps its own
-/// code, with no transaction to reconcile. An unresolved submission keeps its
-/// `submission.*` code and its `details`; everything else is reported under
-/// `fallback_code`.
+/// A policy denial, a mainnet refusal, a signing refusal and an unresolved
+/// submission keep their own codes; the last also carries what the agent
+/// needs to reconcile. Any other failure gets `fallback_code`.
 pub(super) fn defi_submit_error_result(
     error: &stellar_agent_defi::adapter::DefiAdapterError,
     fallback_code: &str,

@@ -1,13 +1,10 @@
-//! The business-id entry both binaries share on their value paths.
+//! Links a value call to the durable operation record of its business id.
 //!
-//! Shared entry requires a business id on every protected profile, mainnet or
-//! protected testnet, and accepts an optional id on standard testnet. The
-//! helpers here build the canonical intent of a classic request and the record
-//! slot that binds it, look the record up and open it, and render the answer a
-//! retry of a retained operation receives. Standard testnet echoes supplied
-//! ids. Protected testnet retains operations for CLI `pay`, `claim`,
-//! `trustline` and sponsored `accounts create`, the classic MCP tools and both
-//! x402 payment tools.
+//! The command line and the MCP server share these steps: the canonical intent
+//! of a request, the record that binds it, the attempts of the record, its
+//! approval, and the answer to a retry. Every protected profile requires a
+//! business id, so a retry after a lost reply finds its operation instead of
+//! paying again.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -72,22 +69,22 @@ pub use preparation::{
     require_retained_witnessed_claim, stage_pending,
 };
 
-/// The facts every classic intent shares, as the prepare step knows them.
+/// The facts that every classic intent shares.
 #[derive(Debug, Clone)]
 pub struct IntentBaseFacts<'a> {
     /// The CAIP-2 chain identifier.
     pub chain_id: &'a str,
-    /// The effective source account, a G strkey.
+    /// The effective source account, a `G…` strkey.
     pub source: &'a str,
-    /// The digest of the verified policy the operation runs under.
+    /// The digest of the verified policy in force.
     pub policy_digest: [u8; 32],
-    /// The signed policy's classic fee cap per operation, when it sets one.
+    /// The fee cap per operation in stroops that the signed policy sets.
     pub signed_fee_cap: Option<u32>,
-    /// The profile's classic fee cap per operation, when it sets one.
+    /// The fee cap per operation in stroops that the profile sets.
     pub profile_fee_cap: Option<u32>,
-    /// The cap on the whole fee of a contract payment. `None` on a protected
-    /// profile whose signed policy sets no such cap. Only a contract payment
-    /// reads it.
+    /// The cap on the whole fee of a contract payment, in stroops. `None` when
+    /// a protected profile's signed policy sets none. No other payload reads
+    /// it.
     pub contract_fee_cap: Option<u32>,
     /// The caller's fee choice.
     pub fee_choice: ClassicFeeChoice,
@@ -96,9 +93,10 @@ pub struct IntentBaseFacts<'a> {
 }
 
 impl<'a> IntentBaseFacts<'a> {
-    /// The facts of a request under `policy` from `profile`: the policy's
-    /// digest and signed fee caps, and the profile's fee cap. Without a policy
-    /// the digest is all zero, the value the approval view compares.
+    /// Collects the facts from `profile` and `policy`.
+    ///
+    /// Without a policy the digest is all zero, the value that the approval
+    /// view compares with.
     #[must_use]
     pub fn new<'p>(
         profile: &Profile,
@@ -128,13 +126,16 @@ impl<'a> IntentBaseFacts<'a> {
     }
 }
 
-/// The fee bound of a classic intent: an explicit fee choice, otherwise the
-/// tighter of the profile cap and the signed policy cap.
+/// The fee bound of an intent in stroops per operation: an explicit fee, or the
+/// lower of the two caps.
+///
+/// An explicit fee is not compared with the caps here. The caller must check
+/// it.
 ///
 /// # Errors
 ///
-/// `validation.classic_fee_cap_required` when neither the profile nor the
-/// signed policy sets a cap and the caller chose no explicit fee.
+/// `validation.classic_fee_cap_required` without a cap and without an explicit
+/// fee.
 pub fn fee_bound(
     profile_fee_cap: Option<u32>,
     signed_fee_cap: Option<u32>,
@@ -150,19 +151,22 @@ pub fn fee_bound(
     }
 }
 
-/// The canonical intent of one classic request.
+/// Builds the canonical intent of a classic request.
 ///
-/// The policy digest is [`VerifiedPolicy::digest`]; the fee bound follows
-/// [`fee_bound`], and that of a contract payment is `contract_fee_cap`. Two
-/// requests with the same facts give the same digest whatever sequence, time
-/// bound or exact fee their envelopes carry.
+/// The sequence and the deadline stay outside the intent, and so does a fee that
+/// is chosen below a cap. A retry with a fresh envelope then has the same digest
+/// and can use an approval that is still valid. The fee bound in the intent is an
+/// explicit fee, otherwise the only cap or the lower of two caps. For a contract
+/// payment it is the total fee cap.
 ///
 /// # Errors
 ///
-/// `validation.classic_fee_cap_required` from [`fee_bound`],
-/// `validation.contract_transfer_fee_cap_required` for a contract payment
-/// without a total fee cap, and `internal.unexpected_state` for facts the
-/// argument checks before this call admit but the intent refuses.
+/// - `validation.classic_fee_cap_required` from [`fee_bound`].
+/// - `validation.contract_transfer_fee_cap_required` for a contract payment
+///   without a cap.
+/// - `validation.contract_payment_invalid` for a contract payment with an
+///   invalid chain, source or memo.
+/// - `internal.unexpected_state` for other facts that form no intent.
 pub fn classic_intent(
     base: IntentBaseFacts<'_>,
     payload: IntentPayload,
@@ -202,13 +206,13 @@ pub fn classic_intent(
     ClassicIntent::new(base, payload).map_err(unexpected)
 }
 
-/// The base facts of a contract payment intent, whose fee bound is the total
-/// fee cap and never an explicit inclusion bid.
+/// The shared facts of a contract payment intent. Its fee bound is the total
+/// fee cap, never an inclusion bid.
 ///
 /// # Errors
 ///
-/// `validation.contract_payment_invalid` for a source that is not a
-/// canonical G account or a text memo above 28 bytes.
+/// `validation.contract_payment_invalid` for a source that is not a canonical
+/// `G…` account, or a text memo above 28 bytes.
 pub fn contract_pay_base(
     chain: Caip2,
     source: &str,
@@ -226,11 +230,12 @@ pub fn contract_pay_base(
     .map_err(|_| SacPaymentError::Invalid.into())
 }
 
-/// The identity digest of a contract payment intent: its canonical digest.
+/// The identity digest of a contract payment, which is the digest of its
+/// intent.
 ///
 /// # Errors
 ///
-/// `validation.contract_payment_invalid` for another payload kind.
+/// `validation.contract_payment_invalid` for another payload.
 pub fn contract_pay_identity(intent: &ClassicIntent) -> Result<[u8; 32], WalletError> {
     match intent.payload() {
         IntentPayload::ContractPay { .. } => Ok(*intent.digest().as_bytes()),
@@ -238,30 +243,34 @@ pub fn contract_pay_identity(intent: &ClassicIntent) -> Result<[u8; 32], WalletE
     }
 }
 
-/// The facts a canonical record is used under: the profile's CAIP-2 chain,
-/// the signing account, and the digest of the policy in force.
+/// The chain, account and policy under which a stored intent is about to be
+/// used.
 #[derive(Debug, Clone, Copy)]
 pub struct CanonicalUse<'a> {
     /// The CAIP-2 chain identifier.
     pub chain_id: &'a str,
-    /// The signing account, a G strkey.
+    /// The signing account, a `G…` strkey.
     pub source: &'a str,
     /// The digest of the verified policy in force.
     pub policy_digest: [u8; 32],
 }
 
-/// The validated intent a canonical slot stores, for a use under `admitted`.
+/// Reads and validates the intent of a canonical record before each use.
 ///
-/// The store compares slot kinds and digests and never reads the intent, so
-/// every use rereads it. The stored value must be the JSON form of a valid
-/// [`ClassicIntent`], hash to the slot's digest, and name `admitted`'s chain,
-/// source and policy digest. The check reads and writes no store.
+/// The store compares only kinds and digests and never reads the intent, so
+/// this check is the one that ties the stored facts to their digest. The intent
+/// must also name the chain, source and policy of `admitted`, so a record
+/// cannot be used under another policy.
 ///
 /// # Errors
 ///
-/// [`CanonicalRefusal::NotCanonical`] for another slot kind,
-/// [`CanonicalRefusal::Malformed`], [`CanonicalRefusal::StoredDigest`], and
-/// [`CanonicalRefusal::Mismatch`] naming the chain, source or policy.
+/// - [`CanonicalRefusal::NotCanonical`] for a record that binds one envelope.
+/// - [`CanonicalRefusal::Malformed`] when the stored JSON is not the exact form
+///   of an intent.
+/// - [`CanonicalRefusal::StoredDigest`] when it does not hash to the stored
+///   digest.
+/// - [`CanonicalRefusal::Mismatch`] naming the chain, source or policy that
+///   differs.
 pub fn canonical_slot_intent(
     slot: &IntentSlot,
     admitted: &CanonicalUse<'_>,
@@ -275,7 +284,8 @@ pub fn canonical_slot_intent(
     };
     let parsed = serde_json::from_value::<ClassicIntent>(intent.clone())
         .map_err(|_| CanonicalRefusal::Malformed)?;
-    // Unknown fields and noncanonical spellings parse; the round trip refuses them.
+    // Parsing ignores unknown fields and other spellings. This comparison
+    // refuses them.
     if serde_json::to_value(&parsed).ok().as_ref() != Some(intent) {
         return Err(CanonicalRefusal::Malformed);
     }
@@ -298,38 +308,33 @@ pub fn canonical_slot_intent(
     Ok(parsed)
 }
 
-/// The domain label of a claim's identity digest.
+/// Separates claim identities from every other digest.
 const CLAIM_IDENTITY_DIGEST_LABEL: &[u8] = b"stellar-agent-wallet/claim-identity/v1";
 
-/// The request facts a business id binds.
+/// The request facts that a business id binds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdentityFacts {
-    /// A request whose whole canonical intent is known before any read.
+    /// A request whose complete intent is known before any read.
     Intent(IntentPayload),
-    /// A claim, named by its balance and claimant. The amount and asset
-    /// come from the ledger read at execution, so they stay outside the
-    /// identity and a retry binds the same claim before any read.
+    /// A claim. Its amount and asset come from the ledger, so they stay outside
+    /// the identity, and a retry finds its record before any read.
     Claim {
         /// The balance id, 72 lowercase hexadecimal characters.
         balance_id: String,
-        /// The claimant, the effective source.
+        /// The claimant, which must be the effective source.
         claimant: String,
     },
 }
 
-/// The identity digest a record binds for a classic request under its
-/// business id.
+/// The identity digest that a record binds for a request.
 ///
-/// A request named by its canonical intent binds that intent's digest. A claim
-/// binds the digest of its base facts, balance id and claimant. The digest is
-/// the same for [`IdentityFacts::Claim`] and for a whole claim intent, so the
-/// ledger's amount and asset never change which claim an id names.
+/// A claim has one digest whether `facts` holds its amount and asset or not.
+/// Any other request has the digest of its intent.
 ///
 /// # Errors
 ///
-/// `validation.classic_fee_cap_required` from [`fee_bound`], and
-/// `internal.unexpected_state` for facts the argument checks before this
-/// call admit but the intent refuses.
+/// The errors of [`classic_intent`]. `internal.unexpected_state` for a
+/// malformed balance id or a claimant other than the source.
 pub fn operation_identity(
     base: IntentBaseFacts<'_>,
     facts: IdentityFacts,
@@ -351,8 +356,8 @@ pub fn operation_identity(
     claim_identity(base, &balance_id, &claimant)
 }
 
-/// The identity digest of a claim of `balance_id` by `claimant`: the label,
-/// then the base facts and the two strings in the canonical intent layout.
+/// Every text carries its length, so two different claims never share an
+/// encoding.
 fn claim_identity(
     base: IntentBaseFacts<'_>,
     balance_id: &str,
@@ -415,12 +420,16 @@ fn claim_identity(
     Ok(hash.finalize().into())
 }
 
-/// The SHA-256 digest of an unsigned envelope's base64 text, the digest an
-/// envelope record and its attempts bind.
+/// The SHA-256 of an unsigned envelope's base64 text, which a record and its
+/// attempts bind.
 pub use stellar_agent_core::approval::subject::approval_subject_classic as unsigned_envelope_sha256;
 
-/// Reconstructs the exact unsigned classic envelope identity from an included envelope.
-/// Signatures are removed using the same XDR representation the builders encode.
+/// Recovers the unsigned identity of a V1 envelope found on the ledger: its
+/// digest, source, sequence and `max_time`.
+///
+/// The signatures are removed and the rest is encoded as the builders encode
+/// it, so the digest equals the one that the attempt recorded. `None` for
+/// another envelope form.
 pub(crate) fn recovered_unsigned_identity(
     envelope: &TransactionEnvelope,
 ) -> Option<([u8; 32], String, i64, u64)> {
@@ -439,9 +448,8 @@ pub(crate) fn recovered_unsigned_identity(
     Some((unsigned_envelope_sha256(&text), source, sequence, max_time))
 }
 
-/// The slot a classic record binds: the [`operation_identity`] of the
-/// request facts and the digest and `max_time` of the envelope prepared
-/// for them.
+/// The slot of a record that binds one exact envelope. `identity` comes from
+/// [`operation_identity`].
 #[must_use]
 pub fn envelope_slot(
     identity: &[u8; 32],
@@ -455,7 +463,7 @@ pub fn envelope_slot(
     }
 }
 
-/// The `max_time` of an unsigned envelope in Unix seconds; zero for none.
+/// The `max_time` of an envelope in Unix seconds. Zero means none.
 ///
 /// # Errors
 ///
@@ -466,30 +474,29 @@ pub fn envelope_max_time(unsigned_envelope_b64: &str) -> Result<u64, WalletError
     ))
 }
 
-/// The facts a preparation reports about an envelope it returns. They are
-/// the source sequence before the envelope, the fee per operation and the
-/// total fee, all read from the envelope itself.
+/// The sequence and fees that a prepare step reports, read from the envelope it
+/// returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnvelopeFacts {
-    /// The source account's sequence the envelope builds on, one below the
-    /// envelope's own sequence.
+    /// The sequence of the source account before this transaction, one below
+    /// the envelope's own.
     pub source_sequence: i64,
-    /// The fee per operation in stroops.
+    /// The fee per operation in stroops. For a contract payment, its inclusion
+    /// bid.
     pub fee_per_op_stroops: u32,
-    /// The envelope's total fee in stroops.
+    /// The total fee in stroops.
     pub total_fee_stroops: u32,
 }
 
-/// The [`EnvelopeFacts`] of a stored single-transaction envelope.
+/// Reads the [`EnvelopeFacts`] of a stored V1 envelope.
 ///
-/// The fee per operation of a contract payment is its inclusion bid, taken
-/// from the transfer verified for `context`.
+/// `context` is required for a contract payment, whose transfer is verified
+/// first.
 ///
 /// # Errors
 ///
-/// `internal.unexpected_state` for text that is not a transaction envelope
-/// with at least one operation, and the refusals of [`verify_contract_call`]
-/// for a contract call other than one verified transfer.
+/// `internal.unexpected_state` for text that is not a V1 envelope with an
+/// operation, and the refusals of [`verify_contract_call`].
 pub fn envelope_facts(
     unsigned_envelope_b64: &str,
     context: Option<&SacPaymentContext>,
@@ -515,7 +522,8 @@ pub fn envelope_facts(
 ///
 /// # Errors
 ///
-/// `validation.contract_payment_invalid` for a payment without a fee split.
+/// `validation.contract_payment_invalid` for a payment without a separate
+/// inclusion bid.
 pub fn contract_envelope_facts(payment: &VerifiedSacPayment) -> Result<EnvelopeFacts, WalletError> {
     use stellar_agent_core::envelope_decode::ClassicOperation;
     let summary = payment.summary();
@@ -533,8 +541,8 @@ pub fn contract_envelope_facts(payment: &VerifiedSacPayment) -> Result<EnvelopeF
     })
 }
 
-/// The contract payment context of the operation `handle` holds, from its
-/// stored intent; `None` for every other operation.
+/// The contract payment context from the stored intent of `handle`. `None` for
+/// every other operation.
 #[must_use]
 pub fn operation_payment_context(handle: &OperationHandle) -> Option<SacPaymentContext> {
     let IntentSlot::Canonical { intent, .. } = handle.intent() else {
@@ -547,11 +555,11 @@ pub fn operation_payment_context(handle: &OperationHandle) -> Option<SacPaymentC
     SacPaymentContext::new(intent.base().chain_id().parse().ok()?, asset.clone()).ok()
 }
 
-/// The successor of an account sequence, which is the envelope's sequence.
+/// The sequence number of the next transaction of an account at `sequence`.
 ///
 /// # Errors
 ///
-/// `protocol.xdr_codec_failed` for a sequence with no successor.
+/// `protocol.xdr_codec_failed` when no higher number exists.
 pub fn require_sequence_successor(sequence: i64) -> Result<i64, WalletError> {
     sequence.checked_add(1).ok_or_else(|| {
         WalletError::Protocol(stellar_agent_core::error::ProtocolError::XdrCodecFailed {
@@ -560,16 +568,15 @@ pub fn require_sequence_successor(sequence: i64) -> Result<i64, WalletError> {
     })
 }
 
-/// The unsigned envelope of `intent` on `network_passphrase`: the next
-/// transaction after the account sequence `sequence`, at
-/// `fee_per_op_stroops`, valid from zero through `max_time_s`.
+/// Builds the unsigned envelope of `intent` for an account at `sequence`, valid
+/// until `max_time_s`.
 ///
 /// # Errors
 ///
-/// - `protocol.xdr_codec_failed` for a `sequence` with no successor.
-/// - `validation.contract_payment_invalid` for a contract payment, which
-///   [`crate::sac_payment`] builds and no classic operation does.
-/// - The builder's refusals.
+/// - `protocol.xdr_codec_failed` for a `sequence` without a successor.
+/// - `validation.contract_payment_invalid` for a contract payment.
+///   [`crate::sac_payment`] builds those.
+/// - The refusals of the builder.
 pub fn intent_envelope(
     intent: &ClassicIntent,
     network_passphrase: &str,
@@ -622,10 +629,10 @@ pub fn intent_envelope(
     builder.build()
 }
 
-/// The inputs of [`rebuild_canonical`].
-/// Profile, passphrase and protection scope come only from the checked context.
+/// The inputs of [`rebuild_canonical`]. The profile, passphrase and protection
+/// come only from the checked context.
 ///
-/// The three rebuild entries are available without test helpers:
+/// A raw network context cannot replace the checked one at any stage:
 /// ```no_run
 /// use stellar_agent_network::{CheckedWriteContext, Testnet};
 /// use stellar_agent_network::operation_entry::*;
@@ -637,7 +644,6 @@ pub fn intent_envelope(
 ///     let _ = rebuild_canonical(context, request).await;
 /// }
 /// ```
-/// A raw network cannot substitute for checked identity at any stage:
 /// ```compile_fail,E0308
 /// use stellar_agent_network::{NetworkContext, operation_entry::*};
 /// fn raw(network: &NetworkContext, request: &CanonicalRebuildRequest<'_>) {
@@ -661,75 +667,68 @@ pub fn intent_envelope(
 /// ```
 #[derive(Clone)]
 pub struct CanonicalRebuildRequest<'a> {
-    /// The verified policy for the checked profile and actual chain.
+    /// The verified policy of the checked profile.
     pub policy: &'a VerifiedPolicy,
     /// The primary client.
     pub client: &'a crate::StellarRpcClient,
-    /// The readiness deadline, which also bounds the account read.
+    /// Bounds the readiness check and the account and trustline reads together.
     pub deadline: tokio::time::Instant,
-    /// The retained slot, validated before any rebuild reads.
+    /// The slot of the operation record.
     pub intent: &'a IntentSlot,
-    /// The envelope the record retains. A contract payment signs its
-    /// transaction with a new sequence and deadline; every other operation
-    /// builds a new envelope and does not read it.
+    /// The envelope in the record. A contract payment signs it again with a new
+    /// sequence and deadline. Every other operation ignores it.
     pub retained_envelope: Option<&'a str>,
     /// The caller's fee choice.
     pub fee_choice: ClassicFeeChoice,
-    /// The fee per operation a [`ClassicFeeChoice::ProfileDefault`] gives.
+    /// The fee per operation in stroops for
+    /// [`ClassicFeeChoice::ProfileDefault`].
     pub default_fee_per_op_stroops: u32,
-    /// Where `default_fee_per_op_stroops` comes from, which a fee-cap
-    /// refusal of a [`ClassicFeeChoice::ProfileDefault`] choice names:
-    /// [`FeeSource::CommandDefault`] for a verb's built-in fee,
-    /// [`FeeSource::ProfileDefault`] for the profile's
-    /// `classic_fee_per_op_stroops`, [`FeeSource::Envelope`] for the fee of
-    /// a prepared envelope.
-    ///
-    /// [`FeeSource::CommandDefault`]: stellar_agent_core::error::FeeSource::CommandDefault
-    /// [`FeeSource::ProfileDefault`]: stellar_agent_core::error::FeeSource::ProfileDefault
-    /// [`FeeSource::Envelope`]: stellar_agent_core::error::FeeSource::Envelope
+    /// Where that default comes from. A fee-cap refusal names it.
     pub default_fee_source: stellar_agent_core::error::FeeSource,
-    /// The current effective classic fee cap per operation. A contract
-    /// payment does not read it.
+    /// The fee cap per operation in stroops that applies now. A contract
+    /// payment ignores it.
     pub fee_cap_stroops: u32,
-    /// The oracle observations of the operation; the fresh source read
-    /// replaces their source observation.
+    /// The oracle observations. The fresh read replaces the source account in
+    /// them. [`rebuild_canonical`] also replaces the trustline of a trustline
+    /// change or a contract payment.
     pub witness_inputs: crate::cross_check::ClassicInputs,
     /// The cross-check thresholds.
     pub thresholds: &'a stellar_agent_core::cross_check::ThresholdSet<'a>,
-    /// The policy tool the oracle check is logged under.
+    /// The tool name that the oracle check is logged under.
     pub tool: &'static str,
-    /// The end of the authority the signature proceeds under, in Unix
-    /// milliseconds: an approval's execution end, or a policy decision's
-    /// governing end. The authority holds strictly before it, and a ledger
-    /// whose close time equals an envelope's deadline still includes it, so
-    /// the rebuilt deadline lies strictly before this end.
+    /// When the authority to sign ends, in Unix milliseconds: the end of the
+    /// approval or of the policy decision.
+    ///
+    /// The deadline is strictly earlier, because a ledger that closes exactly
+    /// at the deadline still includes the transaction.
     pub authority_end_ms: u64,
 }
 
-/// An envelope rebuilt from a canonical intent, with the reads behind it.
+/// An envelope rebuilt from a stored intent, with the reads behind it.
 #[derive(Debug, Clone)]
 pub struct CanonicalRebuild {
-    /// The unsigned envelope text.
+    /// The unsigned envelope as base64 XDR.
     pub unsigned_envelope_b64: String,
-    /// The source account read after the readiness check.
+    /// The source account as the rebuild read it.
     pub account: crate::account::AccountView,
-    /// The fee per operation in stroops; the inclusion bid of a contract
-    /// payment.
+    /// The fee per operation in stroops. For a contract payment, its inclusion
+    /// bid.
     pub fee_per_op_stroops: u32,
-    /// The verified contract payment of `unsigned_envelope_b64`, when it is one.
+    /// The verified contract payment of the envelope, when it is one.
     pub sac_payment: Option<VerifiedSacPayment>,
     /// The deadline in Unix seconds.
     pub max_time_s: u64,
-    /// The oracle outcome bound to the rebuilt envelope.
+    /// The oracle outcome, bound to these exact envelope bytes.
     pub cross_check: crate::cross_check::CrossCheckOutcome,
-    /// The primary operational readiness report observed during the rebuild.
+    /// The readiness report of the primary endpoint.
     pub report: crate::operational::OperationalReport,
 }
 
-/// The deadline, in Unix seconds, of a canonical envelope built at `now_ms`
-/// under an authority that ends at `authority_end_ms`: the earlier of
-/// [`PROTECTED_CLASSIC_DEADLINE_SECONDS`] after `now_ms` and the last whole
-/// second strictly before that end, as the resolver requires.
+/// The latest permitted deadline, in Unix seconds, of an envelope built at
+/// `now_ms`.
+///
+/// It is [`PROTECTED_CLASSIC_DEADLINE_SECONDS`] after `now_ms`, or the last
+/// whole second strictly before `authority_end_ms` when that is earlier.
 ///
 /// [`PROTECTED_CLASSIC_DEADLINE_SECONDS`]: crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS
 #[must_use]
@@ -739,33 +738,27 @@ pub fn canonical_max_time_s(now_ms: u64, authority_end_ms: u64) -> u64 {
         .min(authority_end_ms.saturating_sub(1) / 1000)
 }
 
-/// Rebuilds the envelope of a canonical intent from reads made now.
+/// Rebuilds the envelope of a stored intent from reads made now.
 ///
-/// The reads run in order: the readiness check, the source account, the fee
-/// statistics when the choice is a percentile, then the oracle check bound
-/// to the rebuilt envelope. A trustline change reads the source's trustline
-/// after the account. A contract payment does so where its payer needs one,
-/// reads no fee statistics, and keeps the transaction data and the total fee
-/// of the retained envelope.
+/// A waiting approval can outlast the sequence and the deadline of the first
+/// envelope. The order is readiness, source account, trustline, fee, and last the
+/// oracle check, which is bound to the rebuilt bytes. Only a trustline change, and
+/// a contract payment whose payer needs one, read a trustline. Nothing is signed
+/// or stored.
 ///
-/// The envelope takes the account's next sequence, the chosen fee, and a
-/// deadline at the earlier of [`PROTECTED_CLASSIC_DEADLINE_SECONDS`] after the
-/// authorization clock and the last whole second before the request's
-/// `authority_end_ms`, so the transaction cannot land once its authority has
-/// ended. Nothing is signed or stored.
-///
-/// [`PROTECTED_CLASSIC_DEADLINE_SECONDS`]: crate::checked::resolve::PROTECTED_CLASSIC_DEADLINE_SECONDS
+/// A contract payment keeps the transaction data and the total fee that were
+/// confirmed.
 ///
 /// # Errors
 ///
-/// - `network.endpoint_not_ready` and the readiness errors, before any
-///   other read.
-/// - `fees.percentile_exceeds_cap` for a fee above the intent's bound or
-///   the current cap; it names the source
-///   [`classic_fee_source`](crate::fees::classic_fee_source) gives for the
-///   request's fee choice and `default_fee_source`.
-/// - `protocol.xdr_codec_failed` for an account sequence with no successor.
-/// - The account, fee, clock, builder and oracle errors.
+/// - `network.endpoint_not_ready` and the other readiness errors, before the
+///   account read.
+/// - `fees.percentile_exceeds_cap` for a fee above the intent's bound or a
+///   current cap.
+/// - `simulation.divergence` when the stored intent does not fit the context or
+///   the policy.
+/// - `protocol.xdr_codec_failed` for an account sequence without a successor.
+/// - The errors of the account, trustline, fee, clock, builder and oracle steps.
 pub async fn rebuild_canonical<C: crate::CheckedChain>(
     context: &crate::CheckedWriteContext<C>,
     request: &CanonicalRebuildRequest<'_>,
@@ -801,9 +794,10 @@ pub async fn rebuild_canonical<C: crate::CheckedChain>(
     finalize_canonical(context, &request, provisional, request.authority_end_ms).await
 }
 
-/// A canonical candidate before its final deadline and witness are selected.
-/// The private fields retain the checked identity and the source observation.
-/// This data grants no signing authority.
+/// A rebuilt envelope before its final deadline and its oracle check.
+///
+/// Its fields are private, so the checked identity and the account read cannot
+/// be replaced between the two stages. It grants no authority to sign.
 pub struct CanonicalProvisional<C: crate::CheckedChain> {
     chain: C,
     profile: Profile,
@@ -817,13 +811,13 @@ pub struct CanonicalProvisional<C: crate::CheckedChain> {
 }
 
 impl<C: crate::CheckedChain> CanonicalProvisional<C> {
-    /// The account used for construction, including requested trustlines.
+    /// The source account the envelope was built from.
     #[must_use]
     pub fn account(&self) -> &crate::account::AccountView {
         &self.account
     }
 
-    /// The candidate bytes before final deadline clipping.
+    /// The envelope before its final deadline.
     #[must_use]
     pub fn unsigned_envelope_b64(&self) -> &str {
         &self.unsigned_envelope_b64
@@ -860,16 +854,22 @@ pub(crate) fn checked_rebuild_intent<C: crate::CheckedChain>(
     .map_err(|_| stellar_agent_core::error::NetworkError::IntentDivergence.into())
 }
 
-/// Builds a provisional canonical candidate using the caller's fresh account.
-/// The caller obtains readiness before reading that account. This stage validates
-/// the retained identity, selects the fee once, and obtains no witness.
-/// A contract payment takes the retained envelope with the new sequence and
-/// deadline. It selects no fee and simulates nothing.
+/// Builds an envelope from `account`, which the caller read after the readiness
+/// check.
+///
+/// The fee is selected once here, so the second stage cannot change it. No
+/// oracle is asked. A contract payment takes the stored envelope with a new
+/// sequence and deadline; it selects no fee and simulates nothing.
 ///
 /// # Errors
-/// Refuses a foreign stored intent, source observation, absent signed cap,
-/// excessive fee, exhausted sequence or infeasible deadline, and returns the
-/// refusals of [`resequence_sac_payment`].
+///
+/// - `simulation.divergence` when the stored intent or `account` belongs to
+///   another source, chain or policy.
+/// - `validation.classic_fee_cap_required` when the signed policy sets no cap.
+/// - `fees.percentile_exceeds_cap` for a fee above any cap.
+/// - `protocol.xdr_codec_failed` for a sequence without a successor.
+/// - The refusals of [`canonical_candidate_timing`] and of
+///   [`resequence_sac_payment`].
 pub async fn build_canonical_provisional<C: crate::CheckedChain>(
     context: &crate::CheckedWriteContext<C>,
     request: &CanonicalRebuildRequest<'_>,
@@ -923,7 +923,6 @@ pub async fn build_canonical_provisional<C: crate::CheckedChain>(
     })
 }
 
-/// The fee per operation of a classic candidate, selected once within every cap.
 async fn provisional_fee<C: crate::CheckedChain>(
     context: &crate::CheckedWriteContext<C>,
     request: &CanonicalRebuildRequest<'_>,
@@ -946,17 +945,15 @@ async fn provisional_fee<C: crate::CheckedChain>(
     )
     .await?
     .per_op_stroops;
-    // `request.fee_cap_stroops` is the cap the caller passes, bounded by the
-    // profile. Only protected profiles reach this function, and no environment
-    // override changes their cap, so only a direct caller of the library can
-    // pass a tighter one than the cap selected here.
+    // A caller can pass a tighter cap than the profile and the signed policy
+    // set. A refusal names it as the profile's cap.
     let current = if request.fee_cap_stroops < signed_cap {
         (request.fee_cap_stroops, FeeBound::Profile)
     } else {
         (signed_cap, signed_bound)
     };
-    // A new request gets a bound within the current cap, so the approved one
-    // decides only when it lies strictly below that cap.
+    // At equality the refusal names the current cap, because that cap would
+    // refuse a new request too.
     let approved = intent.base().fee_bound_stroops();
     let cap = if approved < current.0 {
         (approved, FeeBound::ApprovedRequest)
@@ -969,8 +966,6 @@ async fn provisional_fee<C: crate::CheckedChain>(
     Ok(fee)
 }
 
-/// The retained contract payment after the sequence of `account`, valid
-/// through `max_time_s`.
 fn retained_payment<C: crate::CheckedChain>(
     context: &crate::CheckedWriteContext<C>,
     request: &CanonicalRebuildRequest<'_>,
@@ -988,12 +983,16 @@ fn retained_payment<C: crate::CheckedChain>(
     )
 }
 
-/// Checks only a rebuilt candidate's timing against its captured authority.
-/// A zero or exhausted end refuses before construction or oracle work.
+/// Checks the deadline of an envelope against the clock and the end of its
+/// authority, and returns it in Unix milliseconds.
+///
+/// The deadline must leave more than the send margin, lie strictly before
+/// `authority_end_ms`, and be at most the protected maximum away.
 ///
 /// # Errors
-/// Returns the existing deadline margin or ceiling refusal. All arithmetic
-/// is widened before the representable millisecond deadline is returned.
+///
+/// `network.protected_authorization_refused` for a deadline within the margin
+/// or too far away, and for an `authority_end_ms` of zero.
 pub fn canonical_candidate_timing(
     max_time_s: u64,
     now_ms: u64,
@@ -1017,13 +1016,18 @@ pub fn canonical_candidate_timing(
     u64::try_from(deadline).map_err(|_| CheckedAuthorizationError::Refused(P::DeadlineTooFar))
 }
 
-/// Clips only the candidate deadline and obtains one witness over the final bytes.
-/// Account, readiness and fee selection are retained from the provisional stage.
-/// The existing witnessed claim comparison runs after that final witness.
+/// Moves a deadline that is not earlier than `authority_end_ms` before it, then
+/// obtains the oracle check over the final bytes.
+///
+/// The account, readiness report and fee come from the first stage. The oracle
+/// check runs last, because any later change of the bytes would escape it. A
+/// claim is then compared with the ledger entry that the oracle confirmed.
 ///
 /// # Errors
-/// Refuses a different checked snapshot or retained intent, insufficient margin,
-/// witness failure, or disagreement between approved and witnessed claim facts.
+///
+/// `simulation.divergence` for another profile, policy or intent than in the
+/// first stage and for a claim that differs. Also the refusals of
+/// [`canonical_candidate_timing`] and of the oracle check.
 pub async fn finalize_canonical<C: crate::CheckedChain>(
     context: &crate::CheckedWriteContext<C>,
     request: &CanonicalRebuildRequest<'_>,
@@ -1135,9 +1139,8 @@ pub async fn finalize_canonical<C: crate::CheckedChain>(
     })
 }
 
-/// The destinations a result shows for `envelope`. One destination shared by
-/// every payment operation gives `Single`, differing destinations give the
-/// whole list, and an envelope without a payment operation gives `None`.
+/// One shared destination gives `Single`. Different destinations give the whole
+/// list.
 #[must_use]
 fn result_destinations(envelope: &TransactionEnvelope) -> PaymentDestinations {
     let entries = crate::submit::payment_operation_destinations(envelope);
@@ -1154,9 +1157,11 @@ fn result_destinations(envelope: &TransactionEnvelope) -> PaymentDestinations {
     }
 }
 
-/// The payment destinations a result shows: the recipient of the contract
-/// `payment`, or else those of base64 envelope XDR (`Single`, `PerOperation`,
-/// or `None`); returns `None` for bytes that do not decode.
+/// The payment destinations that a result shows, from the contract `payment` or
+/// else from the envelope.
+///
+/// An envelope that does not decode or holds no payment gives
+/// [`PaymentDestinations::None`].
 #[must_use]
 pub fn envelope_result_destinations(
     envelope_b64: &str,
@@ -1170,8 +1175,7 @@ pub fn envelope_result_destinations(
     })
 }
 
-/// The envelope of a text from a record or a caller, read within the limits
-/// of [`read_envelope`].
+/// The text can come from a caller, so [`read_envelope`] limits the decoding.
 fn decode_envelope(unsigned_envelope_b64: &str) -> Result<TransactionEnvelope, WalletError> {
     read_envelope(unsigned_envelope_b64)
         .map_err(|error| unexpected_envelope(&format!("it does not decode: {error}")))
@@ -1183,7 +1187,7 @@ fn unexpected_envelope(reason: &str) -> WalletError {
     })
 }
 
-/// The canonical asset of a classic builder asset.
+/// Converts a builder asset to an intent asset.
 #[must_use]
 pub fn intent_asset(asset: &crate::Asset) -> IntentAsset {
     match asset {
@@ -1195,7 +1199,6 @@ pub fn intent_asset(asset: &crate::Asset) -> IntentAsset {
     }
 }
 
-/// The builder asset of an intent asset.
 pub(crate) fn builder_asset(asset: &IntentAsset) -> crate::Asset {
     match asset {
         IntentAsset::Native => crate::Asset::Native,
@@ -1206,7 +1209,6 @@ pub(crate) fn builder_asset(asset: &IntentAsset) -> crate::Asset {
     }
 }
 
-/// The transaction memo of an intent's memo fact.
 pub(crate) fn builder_memo(memo: &MemoFact) -> Result<Memo, WalletError> {
     Ok(match memo {
         MemoFact::None => Memo::None,
@@ -1219,11 +1221,10 @@ pub(crate) fn builder_memo(memo: &MemoFact) -> Result<Memo, WalletError> {
     })
 }
 
-/// The memo fact of a transaction memo.
+/// Converts a transaction memo to an intent memo.
 ///
-/// Text that is not UTF-8 reads with replacement characters, so this serves a
-/// memo that the wallet built from text. `exact_memo` reads one from an
-/// envelope.
+/// Bytes of a text memo that are not UTF-8 are replaced. The caller must
+/// therefore pass a memo that the wallet built, not one of a presented envelope.
 #[must_use]
 pub fn memo_fact(memo: &Memo) -> MemoFact {
     match memo {
@@ -1235,17 +1236,13 @@ pub fn memo_fact(memo: &Memo) -> MemoFact {
     }
 }
 
-/// The identities a classic commit of `kind` with the unsigned envelope
-/// `unsigned_envelope_b64` carries under `policy`: the digests a preparation
-/// of the same facts binds.
+/// The identity digests that a prepare step of the same facts could have bound
+/// to this envelope.
 ///
-/// The envelope names the source, the memo and the facts of its one
-/// operation. Its fee does not tell an explicit fee choice from the cap bound,
-/// so the result holds the identity under each reading. These are the cap
-/// bound a default or percentile choice gives, and the envelope's own fee per
-/// operation as an explicit choice. A reading [`operation_identity`] refuses
-/// gives no identity. An envelope of another shape, or one that decodes to no
-/// classic intent of `kind`, gives none at all, so it matches no record.
+/// The envelope does not show whether its fee was an explicit choice, so there
+/// is one digest for each reading. The result is empty when the envelope is not
+/// one operation of `kind` on the transaction's own source, or when no intent can
+/// hold its asset code or text memo. It then matches no compacted record.
 #[must_use]
 pub fn commit_identities(
     profile: &Profile,
@@ -1266,11 +1263,11 @@ pub fn commit_identities(
     )
 }
 
-/// The digests [`operation_identity`] gives a request under each reading of its
-/// fee: the cap bound, then `fee` per operation as an explicit choice. A
-/// contract payment reads `fee` as its inclusion bid and names it in the payload.
+/// The [`operation_identity`] of a request under each reading of its fee: the
+/// cap, then `fee` as an explicit choice.
 ///
-/// A reading [`operation_identity`] refuses gives no digest.
+/// A contract payment reads `fee` as its inclusion bid. A reading that forms no
+/// identity is left out.
 #[must_use]
 pub fn identity_readings(
     profile: &Profile,
@@ -1297,7 +1294,6 @@ pub fn identity_readings(
         .collect()
 }
 
-/// The request facts an unsigned classic envelope carries.
 struct CommitFacts {
     source: String,
     memo: MemoFact,
@@ -1305,9 +1301,6 @@ struct CommitFacts {
     identity: IdentityFacts,
 }
 
-/// The [`CommitFacts`] of a single-transaction envelope with one operation of
-/// `kind` on the transaction's own source; `None` for any other envelope, for
-/// an asset the network refuses and for a text memo that is not UTF-8.
 fn commit_facts(unsigned_envelope_b64: &str, kind: OperationKind) -> Option<CommitFacts> {
     use stellar_xdr::{ClaimableBalanceId, OperationBody};
     let TransactionEnvelope::Tx(envelope) = decode_envelope(unsigned_envelope_b64).ok()? else {
@@ -1359,8 +1352,6 @@ fn commit_facts(unsigned_envelope_b64: &str, kind: OperationKind) -> Option<Comm
     })
 }
 
-/// The strkey of a transaction account: a G strkey, or an M strkey for a
-/// multiplexed account.
 pub(crate) fn muxed_strkey(account: &stellar_xdr::MuxedAccount) -> String {
     match account {
         stellar_xdr::MuxedAccount::Ed25519(key) => stellar_strkey::ed25519::PublicKey(key.0)
@@ -1377,7 +1368,6 @@ pub(crate) fn muxed_strkey(account: &stellar_xdr::MuxedAccount) -> String {
     }
 }
 
-/// The G strkey of an account id.
 pub(crate) fn account_strkey(account: &stellar_xdr::AccountId) -> String {
     let stellar_xdr::PublicKey::PublicKeyTypeEd25519(key) = &account.0;
     stellar_strkey::ed25519::PublicKey(key.0)
@@ -1386,10 +1376,11 @@ pub(crate) fn account_strkey(account: &stellar_xdr::AccountId) -> String {
         .to_owned()
 }
 
-/// The send-by time an attempt records for an envelope with `max_time_s`:
-/// the authorized submission's own bound, the deadline less the mainnet send
-/// margin. An envelope without a deadline leaves the bound to the
-/// authorization's expiry.
+/// The latest time to send, in Unix milliseconds: `max_time_s` less the
+/// protected send margin.
+///
+/// Without a deadline there is no limit here; the expiry of the authorization
+/// limits the send.
 #[must_use]
 fn attempt_send_by_ms(max_time_s: u64) -> u64 {
     if max_time_s == 0 {
@@ -1400,8 +1391,7 @@ fn attempt_send_by_ms(max_time_s: u64) -> u64 {
         .saturating_sub(crate::checked::resolve::PROTECTED_SEND_MARGIN_SECONDS.saturating_mul(1000))
 }
 
-/// The authorization link of the next attempt of `handle`'s operation, which
-/// the mint of that attempt's authorization carries.
+/// The link that the next attempt's authorization must carry.
 #[must_use]
 pub fn next_attempt_link(handle: &OperationHandle) -> OperationLink {
     OperationLink {
@@ -1410,22 +1400,21 @@ pub fn next_attempt_link(handle: &OperationHandle) -> OperationLink {
     }
 }
 
-/// Opens the next attempt of `handle`'s classic operation for the unsigned
-/// envelope `unsigned_envelope_b64`, under the open authorization the mint
-/// linked to it. The attempt commits as `Sending` before any signature.
+/// Opens the next attempt of a record that binds one envelope. Its
+/// authorization must already be minted and linked to it.
 ///
-/// The attempt's send-by is the submission's own: the envelope's `max_time`
-/// less the mainnet send margin. The writer lock is taken before the window
+/// The attempt is stored as `Sending` before any signature exists, so a crash
+/// cannot hide a signed transaction. The writer lock is taken before the window
 /// lock.
 ///
 /// # Errors
 ///
-/// - `operation.business_id_conflict` for an envelope other than the one the
-///   record binds.
-/// - `operation.attempt_open` and `operation.attempt_limit`.
-/// - The expiry refusal of a record past its window, and the store's other
-///   refusals.
-/// - `submission.record_unavailable` for a poisoned writer.
+/// - `operation.business_id_conflict` for another envelope than the record
+///   binds.
+/// - `operation.attempt_open` while an attempt is open, and
+///   `operation.attempt_limit`.
+/// - `submission.record_unavailable` for a poisoned writer lock.
+/// - The expiry of the record, and the other refusals of the store.
 pub fn begin_classic_attempt(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -1445,12 +1434,8 @@ pub fn begin_classic_attempt(
     )
 }
 
-/// [`begin_classic_attempt`], appending the transitions it commits to
-/// `committed`. An error adds no entries; it does not establish rollback.
-///
-/// # Errors
-///
-/// The errors of [`begin_classic_attempt`].
+/// Runs [`begin_classic_attempt`] and appends its transitions to `committed`.
+/// After an error the list does not show whether the store kept a change.
 fn begin_classic_attempt_committed(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -1476,24 +1461,24 @@ fn begin_classic_attempt_committed(
     })
 }
 
-/// Opens the next attempt of `handle`'s canonical operation for the unsigned
-/// envelope `unsigned_envelope_b64` and mints `pending`'s authorization in
-/// the same commit, so the mint, the approval's consumption and the
-/// `Sending` attempt are durable together or not at all.
+/// Opens the next attempt of a canonical record and mints its authorization in
+/// one commit.
 ///
-/// The attempt's send-by is the one [`begin_classic_attempt`] records. The
-/// writer lock is taken before the window lock.
+/// So the authorization, the use of the approval and the `Sending` attempt are
+/// stored together or not at all. The writer lock is taken before the window
+/// lock.
 ///
 /// # Errors
 ///
-/// The refusals of [`begin_classic_attempt`] and of the mint, which write
-/// nothing. A `pending` resolved for another attempt than the operation's
-/// next one refuses `network.protected_authorization_refused`
-/// (`PredecessorMismatch`) under the window lock before any write. A begin
-/// that commits without returning its minted record refuses
-/// `submission.record_unavailable` after that commit; the `Sending` attempt
-/// and its unclaimed authorization stay until the sweep adopts the
-/// authorization at its expiry. A begin that mints always returns its record.
+/// - `simulation.divergence` when `pending` was resolved for another envelope.
+/// - `network.protected_authorization_refused` when it was resolved for another
+///   attempt, or its deadline is within the send margin.
+/// - The refusals of [`begin_classic_attempt`] and of the mint.
+/// - `submission.record_unavailable` when the commit succeeded without
+///   returning the minted record. The attempt and its authorization then stay
+///   until the authorization expires.
+///
+/// Except for the last, a refusal of these checks writes nothing.
 pub fn begin_canonical_attempt<C: crate::CheckedChain>(
     writer: &AuditWriterHandle,
     request_id: &str,
@@ -1593,10 +1578,10 @@ fn begin_envelope_attempt(
     started.map_err(operation_refusal)
 }
 
-/// What a caller should do next about a retained operation. It is `none` once
-/// the operation ended, `wait` while it is prepared, sending or of unknown
-/// outcome, and `approve` while it awaits approval. It is `retry` while an
-/// authorized or not-included operation may make its next attempt.
+/// The next step for the caller of a stored operation.
+///
+/// `none` after it ended, `approve` while it waits for approval, `retry` while
+/// a new attempt is permitted, and `wait` otherwise.
 #[must_use]
 pub fn replay_next(view: &OperationView) -> &'static str {
     use OperationState as S;
@@ -1610,10 +1595,10 @@ pub fn replay_next(view: &OperationView) -> &'static str {
     }
 }
 
-/// The answer a call under an operation view receives in place of new
-/// work: `{status: "replayed", business_id, operation: {id, state, tx_hash,
-/// ledger, error_code}, next}`. A payment record also carries `destination`
-/// or `destinations`; a tombstone carries neither.
+/// The answer for a call whose operation needs no new work.
+///
+/// It holds `status`, `business_id`, `operation` and `next`. A payment record
+/// adds its destinations. A compacted record no longer has them.
 #[must_use]
 pub fn replay_json(view: &OperationView) -> Value {
     let result = view.result.as_ref();
@@ -1642,17 +1627,13 @@ pub fn replay_json(view: &OperationView) -> Value {
     replay
 }
 
-/// The business id a value call enters with.
-///
-/// Every protected profile (mainnet or protected testnet) requires one. A
-/// standard testnet profile validates a supplied id and returns `None` when
-/// omitted.
+/// Parses the business id of a value call. `None` only for a standard profile
+/// without one.
 ///
 /// # Errors
 ///
-/// `validation.business_id_required` for a protected call without an id or an
-/// explicitly empty id, and `validation.business_id_invalid` for a malformed
-/// one.
+/// `validation.business_id_required` for an empty id, and for a missing one on
+/// a protected profile. `validation.business_id_invalid` for a malformed one.
 pub fn entry_business_id(
     profile: &Profile,
     raw: Option<&str>,
@@ -1664,14 +1645,14 @@ pub fn entry_business_id(
     }
 }
 
-/// How a classic call proceeds under its business id.
+/// How a classic call continues after its lookup.
 #[derive(Debug)]
 pub enum ClassicEntry {
-    /// The id is unknown: build the envelope, then open the record.
+    /// The id is unknown. Build the envelope, then open the record.
     Build,
-    /// The record holds the envelope to sign; nothing is built.
+    /// Sign the envelope in the record. Build nothing.
     Resume(OperationHandle),
-    /// The operation needs no further work; answer with [`replay_json`].
+    /// The operation needs no further work. Answer with [`replay_json`].
     Replay(OperationView),
 }
 
@@ -1697,8 +1678,6 @@ pub fn lookup_classic(
     classic_dispatch(found)
 }
 
-/// How a request proceeds on the envelope record `found`: it signs the
-/// stored envelope, or answers with the replay.
 fn classic_dispatch(found: LookupOutcome) -> Result<ClassicEntry, WalletError> {
     Ok(match found {
         LookupOutcome::Replay(view) => ClassicEntry::Replay(view),
@@ -1706,24 +1685,24 @@ fn classic_dispatch(found: LookupOutcome) -> Result<ClassicEntry, WalletError> {
     })
 }
 
-/// How a classic call proceeds once the record of its envelope is open.
+/// How a classic call continues once its record is open.
 #[derive(Debug)]
 pub enum OpenedEntry {
-    /// The record holds the envelope to sign.
+    /// Sign the envelope in the record.
     Resume(OperationHandle),
-    /// The operation needs no further work; answer with [`replay_json`].
+    /// The operation needs no further work. Answer with [`replay_json`].
     Replay(OperationView),
 }
 
-/// Opens the record of a classic request whose envelope was just built.
+/// Opens the record of a request whose envelope was just built.
 ///
-/// A record another call opened between the lookup and this open returns its
-/// stored envelope or its replay.
+/// When another call opened the record first, its envelope or its answer is
+/// returned. The caller must then sign that envelope and not its own.
 ///
 /// # Errors
 ///
-/// `operation.business_id_conflict`, `operation.capacity` and the store's
-/// refusals.
+/// `operation.business_id_conflict`, `operation.capacity`, and the other
+/// refusals of the store.
 pub fn open_classic(
     recorder: &mut OperationRecorder<'_>,
     request: &OpenRequest,
@@ -1746,8 +1725,11 @@ fn resumable(handle: OperationHandle) -> Result<OperationHandle, WalletError> {
     Ok(handle)
 }
 
-/// The facts of the durable record that the pending inbox `entry` opens for
-/// the operation of `handle`. The record keeps the entry's signed clocks.
+/// The facts of the durable approval record for the inbox `entry`. The record
+/// keeps the entry's own times.
+///
+/// An entry that approves an intent records the intent digest and ignores
+/// `subject`.
 #[must_use]
 pub fn pending_approval_facts(
     entry: &PendingApproval,
@@ -1774,21 +1756,21 @@ pub fn pending_approval_facts(
     }
 }
 
-/// The refusal of an approval open for a handle whose operation is not
-/// `Prepared`, which the open itself would give.
+/// The refusal for an approval of an operation that no longer waits to be
+/// prepared.
 #[must_use]
 pub fn approval_requires_prepared() -> WalletError {
     operation_refusal(crate::policy_state::operations::approval_requires_prepared())
 }
 
-/// A verified consent and the durable record it completes.
+/// A verified consent, ready for [`commit_consent`].
 #[derive(Debug)]
 pub struct ConsentCompletion {
     id: [u8; 32],
     witness: ApprovalWitness,
     payload: ConsentPayload,
-    /// The sink a verified publication handoff proves; `None` on the
-    /// compatibility completion.
+    /// The delivery that a verified publication proves. `None` when nothing
+    /// proves one.
     delivery: Option<ConsentDeliveryV1>,
 }
 
@@ -1801,12 +1783,12 @@ impl ConsentCompletion {
     }
 }
 
-/// The attestation persisted for `nonce` in `pending`.
+/// Reads the attestation of `nonce` from the inbox.
 ///
 /// # Errors
 ///
-/// `approval.attestation_invalid` when it is absent, not base64url, or not
-/// 32 bytes.
+/// `approval.attestation_invalid` when it is missing, is not base64url, or is
+/// not 32 bytes.
 pub fn persisted_attestation(
     pending: &PendingApprovalStore,
     nonce: &str,
@@ -1827,19 +1809,18 @@ pub fn persisted_attestation(
         .map_err(|_| invalid("the persisted attestation has the wrong length"))
 }
 
-/// Verifies the attested inbox entry `nonce` against the durable record that
-/// names it, and builds the consent from a copy of that entry. `row` states
-/// where the consent audit row went.
+/// Verifies the attested inbox entry `nonce` and builds its consent.
 ///
-/// The expectation is the record's kind and subject, so the entry consents
-/// only to what the record opened.
+/// The record supplies the kind and the subject to verify, so an edited inbox
+/// entry cannot consent to anything else. `row` states where the audit row of
+/// the consent went. It proves no delivery.
 ///
 /// # Errors
 ///
-/// `approval.not_found` when no record or entry names the nonce,
-/// `approval.presence_required` for an entry without a receipt, the
-/// refusals of [`persisted_attestation`] and admitted consent verification, and the
-/// store's refusals.
+/// `approval.not_found` when no record or no entry has the nonce,
+/// `approval.presence_required` for an entry without a presence receipt, and
+/// the refusals of [`persisted_attestation`], of the verification and of the
+/// store.
 #[allow(
     clippy::too_many_arguments,
     reason = "completion retains its policy admission"
@@ -1866,13 +1847,17 @@ pub fn consent_completion(
     )
 }
 
-/// Resolves consent intent under the current policy and the original envelope's source.
-/// The durable nonce and operation links of `entry` are authenticated before its intent is returned.
-/// The intent of a contract payment must also give its consent view under the current policy.
+/// Returns the intent that the consent for `entry` covers, checked against the
+/// current policy and the source of the entry. `None` for an entry that
+/// approves one envelope.
+///
+/// A contract payment must also be displayable under the current policy.
 ///
 /// # Errors
-/// Returns inconsistent-entry and authenticated intent lookup refusals, and
-/// for a contract payment the refusals of [`PendingApprovalView::sac_payment`].
+///
+/// `approval.wrong_kind` when the entry and its record disagree,
+/// `approval.revoked`, the refusals of the store, and for a contract payment
+/// those of [`PendingApprovalView::sac_payment`].
 pub fn consent_intent(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -1906,19 +1891,16 @@ pub fn consent_intent(
     Ok(intent)
 }
 
-/// [`consent_completion`] for a strict consent: the sink and queued
-/// reference come only from the entry's verified publication handoff.
+/// Verifies a consent whose audit row must be proven as delivered.
 ///
-/// The handoff must bind the record's subject. A direct anchor completes as
-/// a written row with direct delivery, and a queued sink as its exact
-/// reference with queued delivery. A recovered or written row claim never
-/// supplies either.
+/// The row and the delivery come only from the entry's authenticated
+/// publication, which must name the subject of the record. A claim in the entry
+/// about its own row is not accepted.
 ///
 /// # Errors
 ///
-/// The refusals of [`consent_completion`], the attestation key's refusals,
-/// and `approval.attestation_invalid` for a missing, edited or foreign
-/// handoff.
+/// The refusals of [`consent_completion`] and of the attestation key.
+/// `approval.attestation_invalid` for a missing, edited or foreign publication.
 pub fn publication_completion(
     pending: &PendingApprovalStore,
     store: &PersistedWindowStore,
@@ -1930,12 +1912,14 @@ pub fn publication_completion(
     complete_publication(pending, store, profile, name, nonce, policy, None)
 }
 
-/// Verifies strict publication under the caller's held policy admission.
-/// Retained canonical intents and envelope subjects use their own verifiers.
-/// Release inbox, writer and admission guards before committing the completion.
+/// Runs [`publication_completion`] under a policy admission that the caller
+/// holds, so the policy cannot change during the verification.
+///
+/// Release the inbox, writer and admission guards before [`commit_consent`].
 ///
 /// # Errors
-/// Returns the refusals of [`publication_completion`] and admitted verification.
+///
+/// The refusals of [`publication_completion`] and of the admission.
 #[allow(
     clippy::too_many_arguments,
     reason = "completion retains the caller's admission"
@@ -1998,7 +1982,8 @@ fn complete_publication(
     )
 }
 
-/// Binds the verified handoff to the durable subject and selects its row and delivery.
+/// A publication for another subject is refused, so it cannot be replayed for
+/// this record.
 fn publication_row(
     record: &WireApproval,
     publication: &VerifiedConsentPublication,
@@ -2020,10 +2005,9 @@ fn publication_row(
     })
 }
 
-/// The shared body of the completions: `sink` names the row and delivery
-/// from the authenticated record and the inbox entry. With `admission`, an
-/// authenticated stored intent verifies as an intent consent and any other
-/// entry as an envelope consent, both under that admission.
+/// Without `admission`, the entry is verified as the approval of one envelope
+/// or payload. With it, an entry with a stored intent is verified as a consent
+/// to that intent.
 #[allow(
     clippy::too_many_arguments,
     reason = "the completion inputs and optional admission are explicit"
@@ -2113,16 +2097,15 @@ fn complete(
     })
 }
 
-/// The completion of the durable record that names the nonce of `witness`,
-/// for a consent its caller verified, or `None` when no record names it.
+/// Builds the consent for a `witness` that the caller verified. `None` when no
+/// record has its nonce.
 ///
-/// The read holds no inbox lock. [`commit_consent`] then checks the witness
-/// against the record's kind, subject and clocks. The completion carries no
-/// delivery: the payload's row claim never supplies a sink.
+/// It carries no delivery, because the row that `payload` names proves none.
+/// The witness is checked against the record in [`commit_consent`].
 ///
 /// # Errors
 ///
-/// The store's refusals, rendered through [`operation_refusal`].
+/// The refusals of the store.
 pub fn witnessed_completion(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -2140,14 +2123,17 @@ pub fn witnessed_completion(
         }))
 }
 
-/// Completes a witnessed consent using its verified publication handoff.
-/// The caller verifies both from the same inbox entry under policy admission,
-/// then releases the writer, inbox and admission before calling this builder.
-/// Only the handoff supplies delivery and the exact queued reference.
+/// Builds the consent for a `witness` and `publication` that the caller
+/// verified.
+///
+/// Both must come from the same inbox entry, read under the policy admission.
+/// Release the writer, inbox and admission before this call. The row in
+/// `payload` is replaced by the proven one.
 ///
 /// # Errors
-/// Returns store refusals, `approval.not_found` without a durable record,
-/// and `approval.attestation_invalid` when the handoff names another subject.
+///
+/// `approval.not_found` without a record, `approval.attestation_invalid` for a
+/// publication of another subject, and the refusals of the store.
 pub fn witnessed_publication_completion(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -2183,14 +2169,18 @@ pub fn witnessed_publication_completion(
     })
 }
 
-/// Requires authenticated consent delivery and its fresh evidence floor.
-/// The caller supplies audit acquisition; the function holds the returned
-/// readiness guard until the delivery check ends.
-/// Unenforced kinds acquire no writer. Ended records still require evidence;
-/// the subsequent authorization checks decide expiry and revocation.
+/// Requires proof that the audit row of a consent was delivered before the
+/// consent is used.
+///
+/// `acquire` returns the audit writer and a readiness guard that is held during
+/// the check. It is not called for a kind that enforces no delivery. An ended
+/// record still needs its proof; the authorization checks that follow decide on
+/// expiry and revocation.
 ///
 /// # Errors
-/// Returns authenticated status, acquisition, delivery and evidence-time refusals.
+///
+/// The refusals of the status read, of `acquire`, of the delivery and of its
+/// evidence time.
 pub fn require_consent_delivery<R>(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -2301,8 +2291,8 @@ pub mod consent_test_seam {
     }
 }
 
-/// The audit sink of a consent commit, which appends no row. An append is a
-/// defect and fails the step as `audit.append_failed`.
+/// Refuses every append, because a consent commit writes no audit row of its
+/// own.
 pub(crate) struct ConsentOnlyAudit;
 
 impl OperationAudit for ConsentOnlyAudit {
@@ -2311,22 +2301,19 @@ impl OperationAudit for ConsentOnlyAudit {
     }
 }
 
-/// Commits `completion` to its durable record under the window lock alone.
+/// Stores a verified consent in its record under the window lock.
 ///
-/// The step takes no audit writer, so a process that cannot hold the writer
-/// still commits; the consent audit row keeps its own route. A repeated
-/// commit of the same receipt changes nothing. A completion from
-/// [`publication_completion`] commits its delivery with the consent.
+/// It takes no audit writer, so it works while another process holds the
+/// writer. The audit row of the consent is written on its own route. Repeating
+/// the same consent changes nothing.
 ///
 /// # Errors
 ///
-/// `approval.revoked` when the store refuses because the record is revoked,
-/// at any time after the revocation. `approval.presence_policy_busy` when
-/// another process holds the window lock: nothing is written, and a repeated
-/// commit can succeed. Otherwise the refusals of
-/// [`ApprovalRecorder::record_consent`] and
-/// `ApprovalRecorder::record_consent_with_delivery`, rendered through
-/// [`operation_refusal`].
+/// - `approval.revoked` for a revoked record.
+/// - `approval.presence_policy_busy` while the window lock is held elsewhere.
+///   Nothing is written, and a repeated commit can succeed.
+/// - The other refusals of [`ApprovalRecorder::record_consent`], and one for a
+///   delivery that does not match the record.
 pub fn commit_consent(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -2345,7 +2332,8 @@ pub fn commit_consent(
         None => recorder.record_consent(completion.id, &completion.witness, &completion.payload),
     }
     .map_err(|error| {
-        // A revocation is final, so the record read after the refusal names it.
+        // A revocation is final, so this later read can only name the true
+        // reason.
         let revoked = ApprovalStatus::new(store, profile)
             .view(completion.id)
             .is_ok_and(|view| {
@@ -2365,39 +2353,37 @@ pub fn commit_consent(
     })
 }
 
-/// The stores an integrated approval request is admitted under.
+/// The stores that admit an approval whose audit evidence must have a reserved
+/// place.
 pub struct ConsentAdmission<'a> {
-    /// The policy-window store of the profile.
+    /// The profile's window store.
     pub store: &'a PersistedWindowStore,
     /// The profile of the request.
     pub profile: &'a Profile,
-    /// The keyed audit writer that initializes the owner's evidence.
+    /// The keyed audit writer, which creates the owner's evidence file.
     pub writer: &'a mut AuditWriter,
-    /// The keyed outbox that reserves the evidence slot.
+    /// The keyed outbox, which reserves the evidence slot.
     pub outbox: &'a AuditOutbox,
 }
 
 impl ConsentAdmission<'_> {
-    /// Admits an integrated approval request for `operation`, then runs
-    /// `present` with the committed record and its reservation.
+    /// Commits or finds the approval record of `operation`, reserves its
+    /// evidence slot, and only then runs `present`.
     ///
-    /// In order: the owner-scope readiness proof, the pending record, the
-    /// owner's evidence initialization, the release of evidence whose records
-    /// ended, and the reservation. The record is the one already committed
-    /// for the operation, else the one `open` commits from `facts`, else the
-    /// committed winner of a conflicting open. Its stored nonce, clocks and
-    /// facts govern a retry, never the retry's own facts. Each step after the
-    /// open runs outside the window lock. A refusal keeps the committed
-    /// record and any reservation.
-    /// Authenticated state, origin, live linkage and expiry are checked before
-    /// evidence initialization and again before reservation.
+    /// So nobody is asked for a consent whose audit evidence could not be
+    /// stored. The record that is already committed wins, also after a
+    /// conflicting `open`. `present` receives its stored facts, never those of
+    /// the retry. The record is checked before the evidence file is created and
+    /// again before the reservation.
+    ///
+    /// A refusal keeps the committed record and any reservation, so a retry
+    /// continues with them.
     ///
     /// # Errors
     ///
-    /// The refusals of `require_consent_evidence_inventory`, of `open`
-    /// when no record names the operation, of evidence initialization, of
-    /// [`sweep_ended_consent_evidence`], of [`Self::reacquire`], and those of
-    /// `present`.
+    /// The refusals of the evidence inventory, of `open` when no record exists,
+    /// of the evidence file, of [`sweep_ended_consent_evidence`], of
+    /// [`Self::reacquire`] and of `present`.
     pub fn admit<T>(
         &mut self,
         operation: OperationId,
@@ -2436,19 +2422,21 @@ impl ConsentAdmission<'_> {
         present(&record, &reservation)
     }
 
-    /// Reacquires an existing record's slot without acquiring an audit writer.
-    /// The readiness proof, initialized evidence and authenticated facts must
-    /// all agree. Before the reservation, each migration pin that a live
-    /// authenticated grant's queued reference matches exactly is adopted.
-    /// This path never initializes from absent ownership or evidence files.
-    /// Current approval state and expiry refuse before evidence adoption or reservation.
+    /// Reserves the evidence slot of an existing approval record without an
+    /// audit writer.
+    ///
+    /// An approval that can no longer be used refuses before any evidence is
+    /// adopted or reserved. The call never creates a missing evidence file,
+    /// because a missing file can mean lost evidence. A slot kept from a migration must first be matched
+    /// by a stored grant.
     ///
     /// # Errors
-    /// Returns readiness, adoption, evidence and authenticated record
-    /// refusals, including `approval.evidence_capacity`. Absent evidence
-    /// refuses with `consent evidence not initialized`, and a migration pin
-    /// that no grant adopts refuses with `unresolved migration pin`.
-    /// A missing approval record returns `internal.unexpected_state`.
+    ///
+    /// `internal.unexpected_state` without a record,
+    /// `approval.evidence_capacity` when no slot is free, and the refusals of
+    /// the record check, the inventory and the outbox. Missing evidence reports
+    /// `consent evidence not initialized`, and an unmatched slot `unresolved
+    /// migration pin`.
     pub fn reacquire(
         store: &PersistedWindowStore,
         profile: &Profile,
@@ -2492,27 +2480,29 @@ impl ConsentAdmission<'_> {
     }
 }
 
-/// How a classic commit proceeds under its business id.
+/// How a commit continues under its business id.
 #[derive(Debug)]
 pub enum CommitEntry {
     /// Sign and send under this record.
     Proceed(OperationHandle),
-    /// The operation needs no further work; answer with [`replay_json`].
+    /// The operation needs no further work. Answer with [`replay_json`].
     Replay(OperationView),
 }
 
-/// Looks up the record a commit of `unsigned_envelope_b64` under
-/// `business_id` continues. The record under the id must bind that envelope,
-/// and no record under another id may own it alone. A tombstone under the id
-/// must hold an envelope slot whose digest is one of `identities`, the
-/// [`commit_identities`] of the envelope.
+/// Finds the record that a commit of `unsigned_envelope_b64` under
+/// `business_id` continues.
+///
+/// The record must bind this envelope, so an id cannot be used to send another
+/// one. `identities` comes from [`commit_identities`] and is compared with a
+/// compacted record, which no longer has its envelope.
 ///
 /// # Errors
 ///
-/// `operation.business_id_mismatch` for an id without a record or an
-/// envelope only other ids bind. `operation.business_id_conflict` for a
-/// record that binds another envelope or none, or a tombstone of another
-/// intent. The store's refusals.
+/// - `operation.business_id_mismatch` when the id has no record, or only other
+///   ids bind the envelope.
+/// - `operation.business_id_conflict` when the id belongs to another envelope
+///   or request.
+/// - The refusals of the store.
 pub fn commit_classic(
     store: &PersistedWindowStore,
     recorder: &mut OperationRecorder<'_>,
@@ -2533,35 +2523,30 @@ pub fn commit_classic(
     }
 }
 
-/// What the read of [`commit_preview`] finds for a classic commit.
+/// What [`commit_preview`] found.
 #[derive(Debug)]
 pub enum CommitPreview {
-    /// The operation needs no further work; answer with [`replay_json`].
+    /// The operation needs no further work. Answer with [`replay_json`].
     Replay(Box<OperationView>),
-    /// The record under the id continues as this operation, which the
-    /// commit's approval must name.
+    /// The operation continues. The approval of the commit must name it.
     Continues(OperationId),
-    /// The window could not be read. The gates read the same window and
-    /// refuse it with their own codes.
+    /// The window could not be read. The caller continues to its gates, which
+    /// read the same window and refuse with their own codes.
     Unread,
 }
 
-/// Answers a classic commit of `unsigned_envelope_b64` under `business_id`
-/// from the store, before the commit verifies its approval, rebuilds its
-/// envelope or consumes its nonce.
+/// Answers a commit from the store before its approval is verified, its
+/// envelope rebuilt or its nonce used.
 ///
-/// The read takes no lock and writes nothing. It refuses an envelope the
-/// id does not bind as [`commit_classic`] refuses it, with `identities` the
-/// [`commit_identities`] of the envelope. A record or
-/// tombstone that does no further work answers with its view, so a commit
-/// retried after a lost reply does no new work. A record that continues
-/// gives its operation id: the commit's approval gate compares it with the
-/// approval's record, and [`commit_classic`] then decides under the
-/// recorder.
+/// So a commit that is retried after a lost reply does no new work. The read
+/// takes no lock and writes nothing. When the operation continues, the caller
+/// must compare its approval with the returned id, and [`commit_classic`]
+/// decides again under the lock.
 ///
 /// # Errors
 ///
-/// `operation.business_id_mismatch` and `operation.business_id_conflict`.
+/// `operation.business_id_mismatch` and `operation.business_id_conflict`, as in
+/// [`commit_classic`].
 pub fn commit_preview(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -2583,23 +2568,11 @@ pub fn commit_preview(
     })
 }
 
-/// Admits a classic commit of the unsigned envelope with digest
-/// `envelope_sha256` under `business_id` from the facts of one window read.
-/// It returns the view of the operation the id names.
+/// Checks that `business_id` names the operation of this envelope, from one
+/// window read.
 ///
-/// The preparation of an envelope opened the record that binds it. An
-/// envelope that only records under other ids bind, and an id no record or
-/// tombstone carries, both name an id other than the preparation's. A record
-/// under the id that binds another envelope, or binds none, holds another
-/// intent. A tombstone keeps no envelope binding, only its slot kind and
-/// intent digest. It answers with its view only for an envelope slot whose
-/// digest is one of `identities`; any other tombstone holds another intent.
-///
-/// # Errors
-///
-/// `operation.business_id_mismatch` for an id other than the preparation's,
-/// and `operation.business_id_conflict` for a record or tombstone of another
-/// intent.
+/// A compacted record keeps no envelope, so only its kind and intent digest can
+/// match.
 fn checked_commit_target(
     binding: CommitBinding,
     business_id: &BusinessId,
@@ -2625,8 +2598,6 @@ fn checked_commit_target(
     }
 }
 
-/// Refuses a commit under `business_id` of an envelope that only the
-/// records `owners` under other ids bind.
 fn refuse_foreign_envelope(
     owners: &[OperationView],
     business_id: &BusinessId,
@@ -2641,10 +2612,10 @@ fn refuse_foreign_envelope(
     Ok(())
 }
 
-/// The wallet refusal an operation store failure names. It is the failure's own
-/// operation code, a chain validation refusal, a mainnet precondition or the
-/// store's policy denial. A store the wallet could not read or write gives
-/// `submission.record_unavailable`.
+/// Maps a store failure to the wallet refusal it stands for.
+///
+/// Operation, chain, authorization and policy refusals keep their own codes.
+/// Any other failure gives `submission.record_unavailable`.
 #[must_use]
 pub fn operation_refusal(error: WindowStoreError) -> WalletError {
     if let Some(refusal) = error.operation_error() {
