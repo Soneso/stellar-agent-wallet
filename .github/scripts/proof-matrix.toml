@@ -2506,7 +2506,7 @@ not_applicable = "This claim covers the verified toolset payment adapters."
 [[claim]]
 id = "approval.toolset_exact_muxed_grant"
 family = "approval"
-statement = "An exact M grant permits its full ID and requires first-invoke consent for a different ID."
+statement = "An exact M grant permits its full ID and no other ID."
 applies = ["commit"]
 builds = "feature-on"
 

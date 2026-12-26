@@ -327,8 +327,11 @@ resolver, never the ungated path. The gated resolver enforces, in order:
    lookup.
 
 If no current matching grant exists (first call, expired grant, or a novel
-destination / asset / amount bucket), the gate queues a one-time
-`ToolsetFirstInvokeGate` pending approval and refuses, returning an approval nonce.
+destination / asset / amount bucket), the gate refuses. On a profile with mainnet
+protections it queues nothing and answers the business code
+`toolset.first_invoke_unavailable`, because nobody can approve a grant there. On
+standard testnet it queues a one-time
+`ToolsetFirstInvokeGate` pending approval and returns an approval nonce.
 Every approval surface shows the request's complete destination, because the
 grant covers that exact account, and a G grant covers every M address on it.
 An M destination also shows its base account.
@@ -738,7 +741,8 @@ through the gated resolver instead: `args` must carry the `envelope_xdr` produce
 a prior `stellar_pay` simulate call, and its `asset` with `amount` or
 `amount_in_stroops`. The destination, asset, and amount are decoded authoritatively
 from that envelope. If the first-invoke gate fires, the call returns
-`toolset.first_invoke_approval_required` with the approval nonce; once a grant exists,
+`toolset.first_invoke_approval_required` with the approval nonce on standard testnet,
+and `toolset.first_invoke_unavailable` on a protected profile; once a grant exists,
 the composed payment policies decide whether per-action approval is required. When
 they require it, a gated commit without `approval_nonce` queues that approval and answers
 `policy.approval_required`. `error.details.approval` carries the block that

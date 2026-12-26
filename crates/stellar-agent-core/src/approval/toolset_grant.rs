@@ -6,8 +6,8 @@
 //! # Purpose
 //!
 //! After the operator approves a `ToolsetFirstInvokeGate` approval via
-//! `stellar-agent approve --id <nonce> --profile <name>`, the gated resolver persists a
-//! `ToolsetGrant` record here.  On subsequent invocations the resolver checks
+//! `stellar-agent approve --id <nonce> --profile <name>` or the approval inbox, that
+//! surface persists a `ToolsetGrant` record here.  On subsequent invocations the resolver checks
 //! this store FIRST: if a current, matching grant exists, the first-invoke
 //! gate is short-circuited (the grant suppresses only the re-prompt of the
 //! first-invoke gate; the per-action `PaymentSimulated` approval follows the
@@ -139,7 +139,7 @@ pub const TOOLSET_PACKAGE_SHASUM_HEX_LEN: usize = 64;
 /// After expiry, [`ToolsetGrantStore::open`] drops the grant from its
 /// in-memory writer view, and the removal reaches disk on the next
 /// persisting write. [`ToolsetGrantReader`] prunes nothing; expired grants
-/// fail matching and trigger the first-invoke gate for re-approval.
+/// fail matching, and the first-invoke gate fires again.
 pub const TOOLSET_GRANT_DEFAULT_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -148,8 +148,8 @@ pub const TOOLSET_GRANT_DEFAULT_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 
 /// A persisted first-invoke grant record for a toolset's signing-adjacent capability.
 ///
-/// Created by the gated resolver after the operator approves a
-/// `ToolsetFirstInvokeGate` pending approval.
+/// Persisted by `stellar-agent approve` or the approval inbox when the operator
+/// approves a `ToolsetFirstInvokeGate` pending approval.
 ///
 /// The capability and destination are private, so a grant built or
 /// deserialized outside the store names a destination its capability admits.

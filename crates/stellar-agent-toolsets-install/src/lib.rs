@@ -310,8 +310,8 @@ pub struct InstallOptions {
     ///
     /// Override skips only the INSTALL gate.  A toolset installed under override
     /// still has its `sign-payment` capability persisted INERT in the pin and
-    /// still faces the first-invoke + forced per-action approval at signing
-    /// time.
+    /// still faces the first-invoke gate and the composed payment policies at
+    /// signing time.
     ///
     /// The warn + `overridden` outcome fire ONLY when the override actually
     /// suppressed a firing gate, i.e. a key-touching toolset with no valid

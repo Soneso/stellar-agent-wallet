@@ -47,9 +47,11 @@ envelope itself, never from toolset-supplied text.
 2. Commit: invoke `stellar_pay_commit` with the same payment fields and the
    `nonce`, `expires_at_unix_ms`, and `envelope_xdr` from step 1.
    - On the first commit to a new destination or asset, or for an amount above the
-     granted maximum, the wallet
-     refuses with `toolset.first_invoke_approval_required` and returns an approval
-     nonce. The operator approves out of band with
+     granted maximum, the wallet refuses. On a profile with mainnet protections it
+     answers `toolset.first_invoke_unavailable`: stop, and ask the owner as the message
+     says. On standard testnet it answers
+     `toolset.first_invoke_approval_required` and returns an approval nonce.
+     The operator approves out of band with
      `stellar-agent approve --id <nonce> --profile <name>` in a trusted context. Then re-invoke
      the commit; once a grant exists, the first-invoke re-prompt is suppressed.
    - After a first-invoke grant exists, the payment and outer toolset policies

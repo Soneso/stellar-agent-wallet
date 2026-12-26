@@ -2148,9 +2148,10 @@ mod tests {
         );
     }
 
-    /// A protected testnet payment commits on its own
-    /// chain by business id and through a toolset. The other way then answers
-    /// for the same operation without a second send.
+    /// A protected testnet payment commits on its own chain by business id and
+    /// through a toolset. The other way then answers for the same operation
+    /// without a second send. Before the toolset has a grant, its commit
+    /// refuses and queues nothing.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial(clock)]
@@ -2205,25 +2206,6 @@ mod tests {
             server.set_toolsets_root_for_test(root.path().to_owned());
             server.set_toolset_pin_key_for_test(pin);
             server.set_grant_store_path_for_test(grants.clone());
-            record_first_invoke_grant(
-                name,
-                &stellar_agent_core::approval::fixtures::approval_nonce(),
-                TOOLSET,
-                INSTALL,
-                "1.0.0",
-                &"0".repeat(64),
-                "sign-payment",
-                envelope.destination(),
-                "XLM",
-                1,
-                i64::MAX,
-                &process_uid_for_attestation().unwrap(),
-                stellar_agent_core::timefmt::now_unix_ms().unwrap(),
-                &crate::tools::common::load_attestation_key(server.security_profile()).unwrap(),
-                &AttestationBinding::new(name, chain),
-                Some(grants),
-            )
-            .unwrap();
             let mut args = payment_args(&envelope);
             args["business_id"] = "testnet-commit".into();
             let wire = |result: &CallToolResult| -> serde_json::Value {
@@ -2249,23 +2231,56 @@ mod tests {
                 continue;
             };
             assert_eq!(prepared["ok"], true, "{prepared}");
-            for (index, toolset) in [toolset_first, !toolset_first].into_iter().enumerate() {
+            let toolset_commit = || {
                 let mut args = args.clone();
+                for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                    args[field] = prepared["data"][field].clone();
+                }
+                server.call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                    toolset: TOOLSET.to_owned(),
+                    action: "stellar_pay_commit".to_owned(),
+                    chain_id: Some(chain.to_owned()),
+                    args,
+                })
+            };
+            let refused = toolset_commit().await.unwrap();
+            let (code, message, _) = crate::tools::common::assert_business_envelope(&refused);
+            assert_eq!(code, "toolset.first_invoke_unavailable", "{message}");
+            assert_eq!(message, crate::tools::common::FIRST_INVOKE_UNAVAILABLE_TEXT);
+            let approvals = server
+                .resolve_approval_dir()
+                .unwrap()
+                .join(format!("{name}.toml"));
+            assert!(!approvals.exists(), "no approval is queued");
+            assert_eq!(
+                stellar_agent_test_support::rpc_request_count(&rpc, "sendTransaction").await,
+                0
+            );
+            record_first_invoke_grant(
+                name,
+                &stellar_agent_core::approval::fixtures::approval_nonce(),
+                TOOLSET,
+                INSTALL,
+                "1.0.0",
+                &"0".repeat(64),
+                "sign-payment",
+                envelope.destination(),
+                "XLM",
+                1,
+                i64::MAX,
+                &process_uid_for_attestation().unwrap(),
+                stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+                &crate::tools::common::load_attestation_key(server.security_profile()).unwrap(),
+                &AttestationBinding::new(name, chain),
+                Some(grants),
+            )
+            .unwrap();
+            for (index, toolset) in [toolset_first, !toolset_first].into_iter().enumerate() {
                 let answer = if toolset {
-                    for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
-                        args[field] = prepared["data"][field].clone();
-                    }
-                    server
-                        .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
-                            toolset: TOOLSET.to_owned(),
-                            action: "stellar_pay_commit".to_owned(),
-                            chain_id: Some(chain.to_owned()),
-                            args,
-                        })
-                        .await
+                    toolset_commit().await
                 } else {
                     server
-                        .call_stellar_pay_commit(serde_json::from_value(args).unwrap())
+                        .call_stellar_pay_commit(serde_json::from_value(args.clone()).unwrap())
                         .await
                 };
                 let answer = wire(&answer.unwrap());

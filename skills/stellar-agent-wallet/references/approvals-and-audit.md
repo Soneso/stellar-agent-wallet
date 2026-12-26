@@ -810,8 +810,10 @@ binding differs from a local approval.
 Toolset-routed payments use two distinct controls, and only one is suppressible.
 
 - The first-invoke gate fires the first time a toolset uses a signing-adjacent
-  capability with no matching grant. It queues a one-time `ToolsetFirstInvokeGate`
-  entry. Once the operator approves it, a time-boxed toolset grant is persisted
+  capability with no matching grant. On standard testnet it queues a one-time
+  `ToolsetFirstInvokeGate` entry. On a protected profile it refuses a payment with
+  `toolset.first_invoke_unavailable` and queues nothing. Once the operator approves an
+  entry, a time-boxed toolset grant is persisted
   (default TTL 30 days). Later invocations match the grant by toolset,
   installation, package version and digest, capability, destination, asset,
   amount range, and expiry. The grant suppresses only
