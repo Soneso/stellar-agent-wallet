@@ -696,11 +696,7 @@ mod tests {
                 "audit.rotation_bridge_unusable",
             ),
             (
-                WriterError::ChainBrokenAtOpen {
-                    entry_idx: 7,
-                    expected_hex: "sha256:aa".to_owned(),
-                    got_hex: "sha256:bb".to_owned(),
-                },
+                WriterError::ChainBrokenAtOpen { entry_idx: 7 },
                 "audit.chain_key_unavailable",
                 "audit.chain_broken",
             ),

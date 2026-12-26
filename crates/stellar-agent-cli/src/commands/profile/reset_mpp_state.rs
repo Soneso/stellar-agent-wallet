@@ -1,6 +1,7 @@
 //! Audited MPP recovery that carries authenticated replay history.
 
 use clap::{ArgGroup, Args};
+use stellar_agent_core::audit_log::entry::redact_free_text;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_mpp::{MppAuthorizationStore, MppStateReset};
@@ -38,6 +39,7 @@ pub(super) fn run(args: &ResetMppStateArgs) -> i32 {
         render::render_json(&envelope);
         return 1;
     }
+    let reason = redact_free_text(&args.reason);
 
     let profile_name = args.profile_name();
     let profile = match load_profile_reconciled(&ResolvedProfileName::from_flag(profile_name)) {
@@ -62,7 +64,7 @@ pub(super) fn run(args: &ResetMppStateArgs) -> i32 {
         profile_name,
         &profile,
         stellar_agent_core::audit_log::BindingCheck::Enforce,
-        &args.reason,
+        &reason,
         (now_ms / 1_000).cast_signed(),
     ) {
         Ok(outcome) => {
@@ -74,7 +76,7 @@ pub(super) fn run(args: &ResetMppStateArgs) -> i32 {
                 "carried_generation": outcome.carried_generation,
                 "stale_carry": outcome.stale_carry.is_some(),
                 "warnings": stale_carry_warning(&outcome).into_iter().collect::<Vec<_>>(),
-                "reason": args.reason,
+                "reason": reason,
             })));
             0
         }

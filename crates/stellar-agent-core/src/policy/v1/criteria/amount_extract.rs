@@ -39,7 +39,8 @@ pub(crate) enum AmountTool {
 /// `starting_balance`) only when the resolved key is absent. Payment units
 /// match the asset; starting balances use `XLM`.
 ///
-/// Returns `None` when both keys are absent or a present key does not parse.
+/// Returns `None` when both keys are absent, a present key does not parse, or
+/// its amount is negative.
 pub(in crate::policy::v1) fn resolve_pay_or_create_account_stroops(
     tool: AmountTool,
     args: &serde_json::Value,
@@ -72,7 +73,8 @@ pub(in crate::policy::v1) fn resolve_pay_or_create_account_stroops(
             .parse_amount(v)
             .or_else(|error| StellarAmount::parse_stroops(v).map_err(|_| error))
             .map(|a| a.as_stroops())
-            .ok();
+            .ok()
+            .filter(|stroops| *stroops >= 0);
     }
 
     None
@@ -95,15 +97,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolved_key_negative_value_is_none() {
-        // A negative resolved-key value is malformed (pay and create_account
-        // amounts are never negative); the shared reader's `>= 0` guard causes
-        // this extractor to return `None` rather than a negative stroop amount.
-        let args = json!({ "amount_stroops": "-100000000" });
-        assert_eq!(
-            resolve_pay_or_create_account_stroops(AmountTool::Pay, &args),
-            None
-        );
+    fn a_negative_amount_is_none_under_each_key() {
+        for (tool, args) in [
+            (AmountTool::Pay, json!({ "amount_stroops": "-100000000" })),
+            (AmountTool::Pay, json!({ "amount_stroops": -1 })),
+            (AmountTool::Pay, json!({ "amount": "-1 XLM" })),
+            (AmountTool::Pay, json!({ "amount": "-1" })),
+            (
+                AmountTool::CreateAccount,
+                json!({ "starting_balance_stroops": -1 }),
+            ),
+            (
+                AmountTool::CreateAccount,
+                json!({ "starting_balance": "-1 XLM" }),
+            ),
+        ] {
+            assert_eq!(
+                resolve_pay_or_create_account_stroops(tool, &args),
+                None,
+                "{args}"
+            );
+        }
     }
 
     #[test]

@@ -2537,7 +2537,7 @@ pub enum SaError {
     /// `stellar_agent_core::observability::redact_strkey_first5_last5` at
     /// the call site. A wrapped failure of the submit flow reads
     /// `submit error: <wire code>: <message>` and passes through
-    /// `stellar_agent_core::audit_log::entry::redact_decision_reason` as a whole.
+    /// `stellar_agent_core::audit_log::entry::redact_free_text` as a whole.
     #[error("multicall bundle failed at phase '{phase}': {redacted_reason}")]
     #[serde(rename = "sa.multicall_failed")]
     MulticallFailed {

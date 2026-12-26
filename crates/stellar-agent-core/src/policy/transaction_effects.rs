@@ -1491,6 +1491,7 @@ mod tests {
         }
     }
 
+    /// Only the native asset contract makes the leg a native debit.
     #[test]
     fn a_native_contract_transfer_keeps_its_contract_address() {
         use crate::asset_id::CanonicalAsset;
@@ -1502,6 +1503,7 @@ mod tests {
                     issuer: strkey(THIRD),
                 },
             ] {
+                let native = asset == CanonicalAsset::Native;
                 let asset = asset.sac_contract_id(network).unwrap();
                 let mut root = token("transfer", 5);
                 let SorobanAuthorizedFunction::ContractFn(call) = &mut root.function else {
@@ -1523,7 +1525,10 @@ mod tests {
                     &asset,
                     Some(&strkey(OTHER)),
                 );
-                assert!(!effects.valued[0].value.as_ref().unwrap().legs()[0].is_native_debit());
+                assert_eq!(
+                    effects.valued[0].value.as_ref().unwrap().legs()[0].is_native_debit(network),
+                    native
+                );
             }
         }
     }

@@ -181,7 +181,7 @@ use stellar_agent_core::approval::toolset_grant::{
     TOOLSET_INSTALL_ID_HEX_LEN, TOOLSET_PACKAGE_SHASUM_HEX_LEN,
 };
 use stellar_agent_core::audit_log::outbox::sync_parent_dir;
-use stellar_agent_core::regular_file::{FinalLink, open_regular_file};
+use stellar_agent_core::regular_file::{FileAccess, FinalLink, open_regular_file};
 use stellar_strkey::ed25519::PublicKey as StrPublicKey;
 use tracing::{debug, info, warn};
 
@@ -844,7 +844,7 @@ pub fn install_toolset_from_path(
     pin_key: &PinKey,
 ) -> Result<AttestationOutcome, ToolsetInstallError> {
     // Do NOT call metadata().len(): the source is untrusted.
-    let file = open_regular_file(package_path, FinalLink::Follow)
+    let file = open_regular_file(package_path, FinalLink::Follow, FileAccess::Read)
         .map_err(|e| ToolsetInstallError::from_io(e.into()))?;
     let buf = hash::read_capped(file)?;
 

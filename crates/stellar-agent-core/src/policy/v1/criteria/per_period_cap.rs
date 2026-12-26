@@ -262,7 +262,8 @@ impl Criterion for PerPeriodCapCriterion {
     /// Returns [`PolicyError::CriterionEvaluationFailed`] when a debit leg
     /// lacks `asset` or a matching debit leg lacks `amount`, or when the state
     /// store returns an error other than `SumOverflow` (such as lock poisoning,
-    /// clock skew, or horizon overflow).
+    /// clock skew, or horizon overflow). Returns
+    /// [`PolicyError::AccountingInvalid`] when a matching amount is negative.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let sum =
             match checked_asset_debit_sum(ctx, &self.asset, self.kind(), &self.overflow_refusal())?

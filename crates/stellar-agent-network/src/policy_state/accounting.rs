@@ -507,11 +507,14 @@ pub enum PayerView {
 }
 
 impl AccountReservesView for PayerView {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, stellar_agent_core::policy::v1::AccountReserveLookupError> {
         match self {
-            Self::Floor(floor) => floor.reserves_stroops(base_reserve_stroops),
+            Self::Floor(floor) => floor.unspendable_native_stroops(base_reserve_stroops),
             Self::Plain(view) => crate::policy_view::AccountViewAdapter::new(view)
-                .reserves_stroops(base_reserve_stroops),
+                .unspendable_native_stroops(base_reserve_stroops),
         }
     }
 
@@ -537,6 +540,14 @@ impl AccountReservesView for PayerView {
         match self {
             Self::Floor(floor) => floor.effective_native_reservations_stroops(),
             Self::Plain(_) => None,
+        }
+    }
+
+    fn holds_trustline(&self, asset: &str, network_passphrase: &str) -> Option<bool> {
+        match self {
+            Self::Floor(floor) => floor.holds_trustline(asset, network_passphrase),
+            Self::Plain(view) => crate::policy_view::AccountViewAdapter::new(view)
+                .holds_trustline(asset, network_passphrase),
         }
     }
 }
@@ -898,8 +909,12 @@ impl FloorSource {
 
 /// The [`FloorInput`] of the observed account and its reservations.
 impl AccountReservesView for FloorSource {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        self.input().reserves_stroops(base_reserve_stroops)
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, stellar_agent_core::policy::v1::AccountReserveLookupError> {
+        self.input()
+            .unspendable_native_stroops(base_reserve_stroops)
     }
 
     fn balance_stroops(
@@ -1068,8 +1083,12 @@ mod floor_source_tests {
             {
                 Ok(100)
             }
-            fn reserves_stroops(&self, _: i64) -> i64 {
-                0
+            fn unspendable_native_stroops(
+                &self,
+                _: i64,
+            ) -> Result<i128, stellar_agent_core::policy::v1::AccountReserveLookupError>
+            {
+                Ok(0)
             }
             fn observation(&self) -> Option<AccountObservation> {
                 self.0.then_some(AccountObservation {
@@ -1329,7 +1348,10 @@ mod floor_source_tests {
         .unwrap()
         .unwrap();
         assert_eq!(floor.balance_stroops().unwrap(), 40_000_000);
-        assert_eq!(floor.reserves_stroops(5_000_000), 10_000_000);
+        assert_eq!(
+            floor.unspendable_native_stroops(5_000_000).unwrap(),
+            10_000_000
+        );
         assert_eq!(
             floor.effective_native_reservations_stroops(),
             Some(3_000_000)
@@ -1446,9 +1468,10 @@ mod floor_source_tests {
         assert_eq!(sum, i128::MAX);
     }
 
-    /// The floor source answers the trustline question of the account it read.
+    /// Both payer views answer the trustline question of the account they
+    /// read, for a held and for an absent trustline.
     #[test]
-    fn the_floor_source_answers_the_observed_trustlines() {
+    fn payer_views_answer_the_observed_trustlines() {
         const ISSUER: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
         let trustline = BalanceView::new(
             AssetView::credit("USDC", ISSUER),
@@ -1457,7 +1480,7 @@ mod floor_source_tests {
             "0".to_owned(),
             "0".to_owned(),
         );
-        let view = AccountView::new(
+        let mut view = AccountView::new(
             ISSUER.to_owned(),
             1,
             1,
@@ -1467,8 +1490,12 @@ mod floor_source_tests {
             None,
             None,
         );
-        let source = FloorSource {
-            observed: ObservedAccount::new(view, 100, 1_000, 900),
+        view.requested_trustlines = vec![
+            AssetView::credit("USDC", ISSUER),
+            AssetView::credit("EURC", ISSUER),
+        ];
+        let floor = FloorSource {
+            observed: ObservedAccount::new(view.clone(), 100, 1_000, 900),
             reserved_stroops: 0,
             readiness: crate::operational::OperationalReport {
                 latest_ledger: 100,
@@ -1477,9 +1504,14 @@ mod floor_source_tests {
             },
         };
         let passphrase = stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
-        assert_eq!(
-            source.holds_trustline(&format!("USDC:{ISSUER}"), passphrase),
-            Some(true)
-        );
+        for payer in [PayerView::Floor(floor), PayerView::Plain(view)] {
+            for (code, held) in [("USDC", true), ("EURC", false)] {
+                assert_eq!(
+                    payer.holds_trustline(&format!("{code}:{ISSUER}"), passphrase),
+                    Some(held),
+                    "{code} of {payer:?}"
+                );
+            }
+        }
     }
 }

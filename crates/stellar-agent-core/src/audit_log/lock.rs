@@ -39,13 +39,14 @@
 //! second holder of the same role.
 
 use sha2::{Digest as _, Sha256};
-use std::fs::OpenOptions;
 use std::path::Path;
 
 use super::outbox::{OutboxLoss, OutboxState};
 use super::tip_anchor::{CarrierRecord, TipAnchorStore, TipAnchorStoreError};
+use super::verify::open_regular_file_io;
 use super::writer::WriterError;
 use crate::file_lock::{FileIdentity, HeldFileLock};
+use crate::regular_file::FileAccess;
 
 /// The protected coordination role of a lock file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,52 +144,25 @@ impl AuditWriterLock {
     /// Opens (or creates) the file at `path` with mode `0o600`, then calls
     /// `File::try_lock()`. If another holder already owns the lock,
     /// `try_lock` returns `WouldBlock`, mapped to [`WriterError::FileLocked`].
+    /// The content of the file is irrelevant and stays as it is.
+    ///
+    /// A link at the path is never followed and a FIFO never waited for: a link
+    /// would let two paths name one lock, or create a file elsewhere.
     ///
     /// The file opens for reading and writing on every platform: Windows reads
     /// the identity through `GetFileInformationByHandle`, which needs a handle
-    /// with read access. On Windows the share mode omits delete sharing, so a
-    /// held carrier cannot be renamed or deleted.
+    /// with read access. On Windows a held carrier cannot be renamed or deleted
+    /// (see [`FileAccess::Lock`]).
     ///
     /// # Errors
     ///
     /// - [`WriterError::FileLocked`]: another process or task holds the
     ///   exclusive lock.
     /// - [`WriterError::Io`]: the lock file could not be created, opened, or
-    ///   locked for a reason other than contention.
+    ///   locked for a reason other than contention. The kind is `InvalidInput`
+    ///   when something other than a regular file stands at the path.
     pub(super) fn acquire(path: &Path) -> Result<Self, WriterError> {
-        #[cfg(unix)]
-        let file = {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                // Do NOT truncate: the lock file is only an advisory-lock
-                // carrier; its content is irrelevant.
-                .truncate(false)
-                .mode(crate::file_lock::OWNER_READ_WRITE_MODE)
-                .open(path)?
-        };
-        #[cfg(windows)]
-        let file = {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            const FILE_SHARE_READ: u32 = 1;
-            const FILE_SHARE_WRITE: u32 = 2;
-            OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .open(path)?
-        };
-        #[cfg(not(any(unix, windows)))]
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(path)?;
+        let file = open_regular_file_io(path, FileAccess::Lock)?;
 
         // acquire_bound checks the carrier-record identity after taking this lock.
         let file = HeldFileLock::try_lock(file).map_err(|e| match e {
@@ -459,6 +433,66 @@ mod tests {
             AuditWriterLock::acquire(&path),
             Err(WriterError::FileLocked)
         ));
+    }
+
+    /// A link at a lock file's path is refused, whether its target exists or not:
+    /// nothing is created or locked at the target. A FIFO there never waits. A
+    /// directory and a socket, whose open fails, are named as the others are. A
+    /// regular file keeps the error of its open.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_that_is_not_a_regular_file_refuses() {
+        use crate::audit_log::writer::audit_log_unusable_detail;
+        use std::os::unix::fs::PermissionsExt as _;
+        let refuses = |result: Result<AuditWriterLock, WriterError>| {
+            let detail = audit_log_unusable_detail(&result.unwrap_err()).unwrap();
+            assert!(
+                detail.ends_with(
+                    ".lock' is not a regular file; move it away and run the command again"
+                ),
+                "{detail}"
+            );
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("other.lock");
+        let link = dir.path().join("audit.lock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        refuses(AuditWriterLock::acquire(&link));
+        assert!(!target.exists());
+        let _held = AuditWriterLock::acquire(&target).unwrap();
+        refuses(AuditWriterLock::acquire(&link));
+
+        let fifo = dir.path().join("fifo.lock");
+        let path = fifo.clone();
+        refuses(stellar_agent_test_support::fifo::read_planted_fifo(
+            &fifo,
+            move || AuditWriterLock::acquire(&path),
+        ));
+
+        let folder = dir.path().join("folder.lock");
+        std::fs::create_dir(&folder).unwrap();
+        refuses(AuditWriterLock::acquire(&folder));
+        let socket = dir.path().join("socket.lock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        refuses(AuditWriterLock::acquire(&socket));
+
+        let read_only = dir.path().join("read_only.lock");
+        std::fs::write(&read_only, b"").unwrap();
+        std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o400)).unwrap();
+        // A process with CAP_DAC_OVERRIDE opens the file despite its mode.
+        let opens_anyway = std::fs::File::options()
+            .write(true)
+            .open(&read_only)
+            .is_ok();
+        let acquired = AuditWriterLock::acquire(&read_only);
+        if opens_anyway {
+            acquired.unwrap();
+        } else {
+            assert!(
+                matches!(&acquired, Err(WriterError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+                "{acquired:?}"
+            );
+        }
     }
 
     #[cfg(windows)]

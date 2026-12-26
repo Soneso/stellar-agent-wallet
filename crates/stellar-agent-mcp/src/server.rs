@@ -3928,8 +3928,10 @@ pub(crate) mod tests {
                     let rule = rule.replace("stellar_pay", tool);
                     body.push_str(&format!("\n[[rules]]{rule}decision = \"allow\"\n"));
                 }
+                // Without `minimum_reserve` the balance check after the policy decides.
                 for tool in ["stellar_create_account", "stellar_create_account_commit"] {
                     let rule = rule
+                        .replace("{ kind = \"minimum_reserve\", margin_stroops = 1 },", "")
                         .replace("stellar_pay", tool)
                         .replace("max_stroops = \"100\"", "max_stroops = \"10000000\"")
                         .replace("max_stroops = \"200\"", "max_stroops = \"100000000\"");
@@ -4596,8 +4598,8 @@ reason = "operator review"
                     );
                     // The fee of the stored or winning envelope decides policy and cap.
                     let cases = [
-                        ("cap", 501, "fees.percentile_exceeds_cap"),
                         ("reserve", 200, "policy.deny.minimum_reserve_breached"),
+                        ("cap", 501, "fees.percentile_exceeds_cap"),
                         ("race", 501, "fees.percentile_exceeds_cap"),
                         ("balance", 158, "ledger.insufficient_balance"),
                     ];
@@ -4646,7 +4648,7 @@ reason = "operator review"
                                     // The need holds the stored bid, not the 100 of the call.
                                     assert_eq!(
                                         refused["error"]["message"],
-                                        "insufficient balance: have 10000155 XLM, need 10000158 XLM"
+                                        "insufficient balance: have 1.0000155 XLM, need 1.0000158 XLM"
                                     );
                                 }
                                 // The race opens its record during the call.
@@ -4853,7 +4855,7 @@ reason = "operator review"
                         .unwrap();
                     drop(clock);
                     // A creation of 1 XLM leaves the same 160 stroops as the payment. Selling
-                    // liabilities hold 5 of them, which the reserve policy does not subtract.
+                    // liabilities hold 5 of them, which the balance check subtracts.
                     use stellar_xdr::{
                         AccountEntryExt, AccountEntryExtensionV1, AccountEntryExtensionV1Ext,
                         LedgerEntryData, Liabilities, Limits, ReadXdr as _, WriteXdr as _,
@@ -4907,7 +4909,7 @@ reason = "operator review"
                         OperationTool::StellarCreateAccount,
                         OperationKind::CreateAccount,
                     );
-                    stored_fee(action, tool, create, &cases, &funded).await;
+                    stored_fee(action, tool, create, &cases[1..], &funded).await;
                 }
                 let mut overlay = profile.clone();
                 overlay.secondary_rpc_url = Some("https://override.example.invalid".into());

@@ -2404,7 +2404,7 @@ impl<'a> X402AuthorizationAudit<'a> {
     }
 
     /// The `x402_authorization_withheld` row for `stage`, carrying this
-    /// payment's request id.
+    /// payment's request id and policy decision.
     fn withheld_row(&self, stage: &str) -> AuditEntry {
         AuditEntry::new_x402_authorization_withheld(
             self.tool,
@@ -2412,6 +2412,7 @@ impl<'a> X402AuthorizationAudit<'a> {
             self.network.as_str(),
             self.scheme.as_str(),
             stage,
+            self.decision.clone(),
             self.request_id.as_str(),
         )
     }

@@ -8,7 +8,7 @@ For the cryptographic detail behind these states see [Security internals](securi
 
 **Wire code:** `audit.tip_anchor_mismatch`
 
-**What it means.** The keyring holds a tip anchor for the log file: the number of entries in it, the SHA-256 hash of its last entry, and the byte offset just past that entry. The log at that path diverges from that tip. It is shorter than the anchor, or the entry ending at the anchored offset is not the anchored entry. A live writer also refuses growth beyond its own last append offset, including complete foreign rows or a torn prefix. Once the log holds its `audit_entry_tags_started` row, a keyed writer also refuses a log that grew past the anchor when an entry of that tail carries no valid entry tag; the reason is `unauthenticated_tail`.
+**What it means.** The keyring holds a tip anchor for the log file: the number of entries in it, the SHA-256 hash of its last entry, and the byte offset just past that entry. The log at that path diverges from that tip. It is shorter than the anchor, the entry ending at the anchored offset is not the anchored entry, or the entries up to that offset are not as many as the anchor says. A live writer also refuses growth beyond its own last append offset, including complete foreign rows or a torn prefix. Once the log holds its `audit_entry_tags_started` row, a keyed writer also refuses a log that grew past the anchor when an entry of that tail carries no valid entry tag; the reason is `unauthenticated_tail`.
 
 **Why it is checked at all.** The hash chain links each entry to its predecessor, and each file's `.root_hmac` sidecar signs that file's first entry. Both verify a prefix. Restoring yesterday's copy of the active log, or truncating the last few entries off it, leaves a log that passes the chain walk and the root signature and looks clean. The anchor is the only thing that knows how far the log had got. The anchor, the re-anchor counter, and the audit binding live in the keyring, outside the log file. Anyone who can restore the keyring's own storage together with the log can restore an older state. With a headless keyring backend these entries are kept in a file on the same host. Anyone who can write that file can restore older entries or delete one, which needs no key material. A deleted binding is recorded again from the profile file at the next keyed use. A deleted anchor is refused while anything shows it was written (section 1.1). Protected write readiness refuses a headless backend, because a restored copy of its file can make a truncated log and its anchor agree.
 
@@ -42,7 +42,7 @@ When the profile's audit binding has also changed, the verb needs `--acknowledge
 
 The reporting form prints the anchor in force and the anchor it would write, both as `<entry count>:<byte offset>`, and exits 1. A stored anchor that cannot be parsed at all is reported as `unusable (<field count> colon-separated fields, <n> bytes)` rather than echoed. This includes a corrupted value and a value in another format. The acknowledging form replaces it. Every other verb refuses on such a value: reading it as "nothing is anchored" would turn a corrupted anchor into a silently disarmed guard. The reporting form writes no row and no anchor; at an absent path it creates the empty log (section 11). The acknowledging form replays the whole log first (a log whose own chain is broken is refused here, not blessed). It writes the current tip as the anchor, increments a monotonic per-path re-anchor counter in the keyring, and appends an `audit_tip_anchored` row naming the superseded anchor. That row is permanent: the log carries its own record that a rollback was accepted, including how far back it went.
 
-**Growth underneath a live writer** refuses with the reason "the log is longer than the writer's last append". The writer stays latched after that refusal. Stop the process, preserve a copy of the log, and inspect the added bytes. Restore the last known intact prefix only after establishing which bytes are foreign or torn. Verify the repaired chain, then use the reporting and acknowledging `audit reanchor` forms above if the owed-row anchor requires repair. A chain that does not verify needs its bytes repaired first; re-anchoring cannot fix a splice. An intact tail ahead of the anchor at open remains acceptable, including a tail left by an anchor-write outage.
+**Growth underneath a live writer** refuses with the reason "the log is longer than the writer's last append". The writer stays latched after that refusal. Stop the process, preserve a copy of the log, and inspect the added bytes. They can be the writer's own: a write that failed after its row reached the file leaves that row in the log, and the next append refuses it as growth. The anchor then names the row that was refused, not the one in the log, so the two counts can be equal while the last entries differ. An intact row of the writer stays in the log. Restore the last known intact prefix only after establishing which bytes are foreign or torn. Verify the repaired chain, then use the reporting and acknowledging `audit reanchor` forms above if the owed-row anchor requires repair. A chain that does not verify needs its bytes repaired first, because re-anchoring cannot fix a splice, unless `audit verify` reports only `rotation_handoff_in_active_file` and that handoff is the intact last line of the log: `audit reanchor` then finishes the rotation. An intact tail ahead of the anchor at open remains acceptable, including a tail left by an anchor-write outage.
 
 **A log replaced underneath a live writer** can also cause this refusal.
 The MCP server normally caches an acquired writer until process exit.
@@ -104,13 +104,15 @@ The reporting form prints the anchor in force as `none`. The acknowledging form 
 
 **Wire code:** `audit.partial_rotation`. A writer open on a value verb reports it as a detail sub-code under `audit.chain_key_unavailable`.
 
-Rotation renames the active log to an archive, renames its `.root_hmac` sidecar alongside, and creates a fresh active file. A crash part-way through leaves a directory state the writer refuses to open, rather than guessing. Three shapes are detected.
+Rotation renames the active log to an archive, renames its `.root_hmac` sidecar alongside, and creates a fresh active file. A crash part-way through leaves a directory state the writer refuses to open, rather than guessing. Sections 2.1 to 2.3 describe the three shapes an open detects. A failed creation of the new active file is the state of section 2.6.
 
 ### 2.1 Orphan sidecar
 
-A `<stem>.<timestamp>.root_hmac` sidecar exists with no matching `<stem>.<timestamp>` log file: the sidecar rename completed, the log rename did not.
+A `<stem>.<timestamp>.root_hmac` sidecar exists with no matching `<stem>.<timestamp>` log file: the sidecar rename completed, the log rename did not, and the process ended in between. A log rename that fails while the process runs does not leave this state behind on its own: the rotation renames the sidecar back.
 
-Recovery: confirm the archive log really is absent rather than moved elsewhere. If it is absent, the rotation never happened and the sidecar belongs to the still-active file. Move the orphan sidecar out of the audit directory to a location outside it, then reopen. The active file's sidecar is rewritten on its next first-entry write, and `profile rotate-audit-key` re-signs every sidecar in the chain deterministically.
+A prune that stopped after it deleted an archive leaves the same shape. The next keyed open removes such a sidecar without a refusal. It does so only when the `<log>.pruned` marker verifies under the profile's key and names a later archive as the oldest one kept. An open without the key, and one whose marker is missing, unreadable, or signed under another key, refuses as above. `stellar-agent audit reanchor` accepts the sidecar and leaves it in place.
+
+Recovery: confirm the archive log really is absent rather than moved elsewhere. If it is absent, the rotation never happened and the sidecar belongs to the still-active file. Move the orphan sidecar out of the audit directory to a location outside it, then reopen. The next keyed open writes the active file's missing sidecar again once the tip anchor proves the file. `profile rotate-audit-key` re-signs every sidecar in the chain deterministically.
 
 ### 2.2 Mid-rename temporary file
 
@@ -124,25 +126,31 @@ Recovery: preserve and inspect the named `.tmp` entry for this log. Move it out 
 
 ### 2.3 Truncated last entry
 
-The active log's last line is not parseable JSON: the process died mid-append, before `fsync` completed.
+The active log's last line is not parseable JSON: the process died mid-append, before `fsync` completed. A writer without a tip anchor also refuses with this state at the append after one that failed part-way.
+
+A complete last row that lacks only its newline is not torn. The writer adds the newline before it appends, once its checks accept the file. A file that ends before its anchored offset still refuses as a tip-anchor mismatch (section 1), also when only the newline is missing.
 
 Recovery: the entries before it are intact. Truncate the file to the end of the last complete line, then reopen. `stellar-agent audit verify <log-path>` confirms the result. Expect a tip-anchor mismatch on the next acquisition if the truncation removed a row the anchor had already counted; section 1 applies.
+
+A row with whitespace before or after its JSON refuses with `audit.parse_error` in the writer and in `audit verify`. The writer never writes one; a text editor that ends lines with `\r\n` does. Recovery: restore the file from a copy with its original bytes, then reopen.
 
 ### 2.4 Unusable rotation bridge
 
 **Detail sub-code:** `audit.rotation_bridge_unusable` (under `audit.chain_key_unavailable`, or `internal.unexpected_state` from the audit verbs)
 
-A file created by a rotation chains its first entry off the outgoing file's rotation-handoff entry, so opening the active file means reading that handoff out of the newest archive. This state means the archive's last entry is not a handoff naming that archive.
+A file created by a rotation chains its first entry off the outgoing file's rotation-handoff entry, so opening the active file means reading that handoff out of the newest archive. This state means the archive's last entry is not a handoff naming that archive, or its line is not a valid row.
 
-Causes: the archive was truncated mid-entry, or something that is not a rotated sibling of this log was placed in the audit directory under a name matching the rotated-sibling pattern (`<stem>.<compact timestamp>`).
+Causes: the archive was truncated mid-entry, its last line was changed (whitespace around the JSON, a `\r\n` line end, or a malformed timestamp), or something that is not a rotated sibling of this log was placed in the audit directory under a name matching the rotated-sibling pattern (`<stem>.<compact timestamp>`).
 
 The same code, with the reason "a file already exists under the rotation's archive name", refuses a rename onto an existing file. A rotation renames the active file and its sidecar only to names that are free. The writer names each archive so it sorts after every existing archive of the log. A fresh rotation therefore finds its name taken only by a stray `<name>.root_hmac` sidecar without its archive. An open, or an append after a failed handoff write, whose active file ends on a rotation handoff naming an existing file refuses before anything is written. Recovery: identify the file under that name. Move a stray sidecar without its archive out of the directory. If it is a genuine archive of this log, the handoff at the end of the active file was not written by the writer; investigate it as tampering (section 1).
 
 The same code, with the reason "the archive names after the newest archive are exhausted", means the rotation found no name that sorts after the newest archive, which the message names. The writer takes the current millisecond when that sorts after the archive. Otherwise it continues from the archive's name with a six-digit counter, so a clock set back or standing still keeps the names in creation order. The names run out only after 999,999 rotations while the clock stays behind the newest archive. A file placed in the directory under a name ending in a counter of six nines exhausts them at once. The rotation writes nothing. Recovery: check the system clock and the newest archive, and move a file that is not a genuine archive of this log out of the directory.
 
-The writer refuses rather than seeding the replay from an unverified hash. Recovery: list the audit directory, identify the file the message names, and confirm it is a genuine archive of this log. If it is not, move it out of the directory and reopen. If it is, it was truncated; `stellar-agent audit verify <log-path>` reports where.
+The writer refuses rather than seeding the replay from an unverified hash. Recovery: list the audit directory, identify the file the message names, and confirm it is a genuine archive of this log. If it is not, move it out of the directory and reopen. If it is, it was truncated or changed; `stellar-agent audit verify <log-path>` reports where.
 
 The check is structural: it confirms the shape, not the archive's chain or its signature. `audit verify` is what establishes the bridge's integrity, walking every file and requiring each one's chain-root signature under the profile's key.
+
+A newest archive that is present and is no regular file, such as a directory or a link, refuses the open with `audit.non_regular_file_log_path`. Recovery: move the entry out of the directory and restore the archive.
 
 ### 2.5 Rotation and the anchor
 
@@ -157,6 +165,12 @@ both the handoff and first new-file anchor fail. The live writer retains the
 repair coordinates. After process exit, open and `audit verify` report
 `audit.tip_anchor_mismatch` on this honest log. Verify the chain and investigate
 the outage, then use `audit reanchor --profile <name> --acknowledge-rollback`.
+
+### 2.6 Failed creation of the new active file
+
+Both renames completed, and the writer could not create the new active file. The message names the archive and the kind of the I/O failure. The writer refuses every later append and acquisition with the same message until its process ends.
+
+Recovery: end the process and start again. The next open creates the active file and continues the chain from the archive. When the message says that the file already exists, first inspect the file at the active path, because the writer did not create it. Move it out of the audit directory unless you can account for it, then start again.
 
 ## 3. What the anchor and the entry tags do not protect
 
@@ -346,13 +360,13 @@ It reports `outbox_pending` separately and warns about torn, unparseable, or unr
 
 **Detail sub-code:** `audit.outbox_unusable` (under `audit.chain_key_unavailable`)
 
-**What it means.** A queued line of `<log>.outbox` does not parse, does not authenticate, sits out of place, or holds a row that is not an operator row. The error's reason names the class. Every drain refuses, so every keyed acquisition refuses too, and the outbox is left unchanged. `audit verify` lists unparseable line numbers under an `outbox_unparseable` warning.
+**What it means.** A queued line of `<log>.outbox` does not parse, does not authenticate, sits out of place, or holds a row that is not an operator row. The error's reason names the class. The reason `queue that is not a regular file` means that a link, a directory, or another special entry stands at the path. The reason `queue file over the read limit` means that the file is larger than 64 rows of 1 MiB and a generation line of 110 bytes. Every append to such an outbox refuses as well. Every drain refuses, so every keyed acquisition refuses too, and the outbox is left unchanged. `audit verify` lists unparseable line numbers under an `outbox_unparseable` warning, and an outbox it cannot count, for either of the two reasons above too, under an `outbox_unreadable` warning. With `--profile` on the profile's own log it fails with `audit.outbox_unusable` instead.
 
 **Recovery.** These steps apply to a queue without owner state.
 When the first line of `<log>.outbox` is a generation line, follow section 8.6 instead.
 
 1. Stop the processes that use the profile: the MCP server, `approve serve`, and any CLI verb.
-2. Inspect the file: `cat -n <log>.outbox`. Each intact line is one operator row, with its `kind`, `ts`, and `request_id`; a consent row also carries `nonce_prefix`.
+2. Inspect the file. For the two reasons above, look at the entry with `ls -l <log>.outbox` and do not print it. Otherwise run `cat -n <log>.outbox`. Each intact line is one operator row, with its `kind`, `ts`, and `request_id`; a consent row also carries `nonce_prefix`.
 3. Move the file out of the audit directory: `mv <log>.outbox <somewhere-else>/outbox.saved`. The keyring still records the committed rows, so the next acquisition reports `audit.outbox_rows_missing`.
 4. Follow section 8.3. The acknowledgement records the loss, removes every decided approval from the approval inbox, revokes every toolset grant, appends no queued row, and resets the commitment. Approve the affected actions again.
 

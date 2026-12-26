@@ -1842,7 +1842,7 @@ async fn claim_prepare_fee_above_cap_refuses() {
             Some(u32::MAX),
             None,
             "ledger.insufficient_balance",
-            "need 4294967295 XLM",
+            "need 429.4967295 XLM",
         ),
     ] {
         let (rpc, claimant_g) = claim_endpoint([0x48; 32], balance).await;

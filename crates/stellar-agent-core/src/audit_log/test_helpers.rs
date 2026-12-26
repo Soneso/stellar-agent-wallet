@@ -249,7 +249,7 @@ pub fn append_forged_entry(
     let tip = match super::writer::read_last_line_before(&file, len)
         .expect("the active file must be readable")
     {
-        Some(line) => {
+        Some((_, line)) => {
             let last: AuditEntry =
                 serde_json::from_slice(&line).expect("the last entry must parse");
             let body = last

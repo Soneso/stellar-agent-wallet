@@ -200,7 +200,10 @@ pub fn create_policy_args(
 /// );
 /// let adapter = AccountViewAdapter::new(&view);
 /// // (2 + 3) * 5_000_000 = 25_000_000
-/// assert_eq!(adapter.reserves_stroops(BASE_RESERVE_STROOPS), 25_000_000);
+/// assert_eq!(
+///     adapter.unspendable_native_stroops(BASE_RESERVE_STROOPS).unwrap(),
+///     25_000_000
+/// );
 /// let stroops = adapter.balance_stroops();
 /// assert!(stroops.is_ok());
 /// assert_eq!(stroops.unwrap(), 1_000_000_000); // 100 XLM in stroops
@@ -241,36 +244,29 @@ impl<'a> AccountViewAdapter<'a> {
 }
 
 impl AccountReservesView for AccountViewAdapter<'_> {
-    /// Delegates to [`AccountView::reserves_stroops`], which computes
-    /// `(2 + subentry_count) * base_reserve_stroops` with saturating arithmetic.
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        self.0.reserves_stroops(base_reserve_stroops)
+    /// Delegates to [`AccountView::unspendable_native_stroops`].
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, AccountReserveLookupError> {
+        self.0
+            .unspendable_native_stroops(base_reserve_stroops)
+            .map_err(|error| lookup_error(&error))
     }
 
-    /// Returns the native XLM balance in stroops from the first native entry
-    /// in `AccountView.balances`.
+    /// Returns the native XLM balance in stroops from the first entry of
+    /// `AccountView.balances`.
     ///
     /// # Errors
     ///
-    /// - Returns [`AccountReserveLookupError`] with detail `"no native balance
-    ///   entry"` if `balances` is empty or if the first entry is not a native
-    ///   XLM entry.
-    /// - Returns [`AccountReserveLookupError`] with the parse error detail if
-    ///   `BalanceView::balance_stroops()` fails (malformed balance string or
-    ///   negative value).
+    /// [`AccountReserveLookupError`] when the first entry is missing or not
+    /// native, and when [`BalanceView::balance_stroops`](crate::BalanceView::balance_stroops)
+    /// refuses the amount.
     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
         self.0
-            .balances
-            .first()
-            .filter(|b| b.asset.asset_type == crate::account::AssetType::Native)
-            .ok_or_else(|| AccountReserveLookupError {
-                detail: "no native balance entry".to_owned(),
-            })
-            .and_then(|b| {
-                b.balance_stroops().map_err(|e| AccountReserveLookupError {
-                    detail: e.to_string(),
-                })
-            })
+            .native_balance()
+            .and_then(crate::BalanceView::balance_stroops)
+            .map_err(|error| lookup_error(&error))
     }
 
     /// `Some(true)` when a non-native entry of `AccountView.balances` is
@@ -303,12 +299,21 @@ impl AccountReservesView for AccountViewAdapter<'_> {
     }
 }
 
+fn lookup_error(error: &stellar_agent_core::error::WalletError) -> AccountReserveLookupError {
+    AccountReserveLookupError {
+        detail: error.to_string(),
+    }
+}
+
 /// An owned account view, the form an
 /// [`ObservedAccount`](stellar_agent_core::policy::v1::ObservedAccount) keeps
 /// after one live read. Each fact delegates to [`AccountViewAdapter`].
 impl AccountReservesView for AccountView {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        AccountViewAdapter(self).reserves_stroops(base_reserve_stroops)
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, AccountReserveLookupError> {
+        AccountViewAdapter(self).unspendable_native_stroops(base_reserve_stroops)
     }
 
     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
@@ -350,6 +355,12 @@ pub(crate) mod tests {
     use super::*;
     use crate::{AssetView, BalanceView, ThresholdsView};
     use stellar_agent_core::BASE_RESERVE_STROOPS;
+    use stellar_agent_core::policy::v1::criteria::{
+        Criterion as _, minimum_reserve::MinimumReserveCriterion,
+    };
+    use stellar_agent_core::policy::v1::value::derive_value_class;
+    use stellar_agent_core::policy::v1::{EvalContext, PolicyStateStore};
+    use stellar_agent_core::policy::{DenyReason, PolicyError};
 
     /// The observed account answers from its one read: the owned view's
     /// facts equal the adapter's, and the observation is the read's own.
@@ -391,8 +402,12 @@ pub(crate) mod tests {
             adapter.balance_stroops().unwrap()
         );
         assert_eq!(
-            observed.reserves_stroops(BASE_RESERVE_STROOPS),
-            adapter.reserves_stroops(BASE_RESERVE_STROOPS)
+            observed
+                .unspendable_native_stroops(BASE_RESERVE_STROOPS)
+                .unwrap(),
+            adapter
+                .unspendable_native_stroops(BASE_RESERVE_STROOPS)
+                .unwrap()
         );
         assert_eq!(observed.view().balance_stroops().unwrap(), 70_000_000);
         let observation = observed.observation().unwrap();
@@ -540,16 +555,98 @@ pub(crate) mod tests {
         );
     }
 
-    // ── account_view_adapter_reserves_stroops_passes_through ─────────────────
+    /// The account of `make_view` with `net_sponsoring` and selling liabilities.
+    fn encumbered_view(
+        balance: i64,
+        subentries: u32,
+        net_sponsoring: i64,
+        selling: i64,
+    ) -> AccountView {
+        let decimal = |stroops| {
+            stellar_agent_core::StellarAmount::from_stroops(stroops).as_xlm_decimal_string()
+        };
+        let mut view = make_view(&decimal(balance), subentries);
+        view.net_sponsoring = net_sponsoring;
+        view.balances[0].selling_liabilities = decimal(selling);
+        view
+    }
 
-    /// Verifies that `AccountViewAdapter::reserves_stroops` passes the call
-    /// through to `AccountView::reserves_stroops` unchanged.
+    /// The decision of a `minimum_reserve` with `margin` on a native payment
+    /// of `amount` without a fee from the account of `view`.
+    fn reserve_decision(
+        view: &AccountView,
+        margin: i64,
+        amount: i64,
+    ) -> Result<Option<DenyReason>, PolicyError> {
+        let tool = tool_descriptor("stellar_pay", ToolValueKind::MovesValue, "stellar:testnet");
+        let args = serde_json::json!({
+            "asset": "native", "amount_stroops": amount.to_string(), "total_fee_stroops": 0,
+        });
+        let profile = stellar_agent_core::profile::schema::Profile::builder_testnet(
+            "svc", "acct", "n-svc", "n-acct",
+        )
+        .build();
+        let store = PolicyStateStore::new();
+        let adapter = AccountViewAdapter::new(view);
+        let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000)
+            .with_value(derive_value_class("stellar_pay", &args))
+            .with_account_view(&adapter);
+        MinimumReserveCriterion::new(margin).evaluate(&ctx)
+    }
+
+    /// `minimum_reserve` without a margin and the balance check before signing
+    /// decide alike on sponsored reserves and selling liabilities.
     #[test]
-    fn account_view_adapter_reserves_stroops_passes_through() {
-        let view = make_view("100.0000000", 5);
-        let adapter = AccountViewAdapter::new(&view);
-        // (2 + 5) * 5_000_000 = 35_000_000
-        assert_eq!(adapter.reserves_stroops(BASE_RESERVE_STROOPS), 35_000_000);
+    #[serial_test::serial]
+    fn the_reserve_criterion_and_the_balance_check_decide_alike() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        const BALANCE: i64 = 100_000_000;
+        for (subentries, net_sponsoring, selling, spendable) in [
+            // The account sponsors two entries of others.
+            (0, 2, 0, 80_000_000),
+            // Another account sponsors both of its own entries.
+            (2, -2, 0, 90_000_000),
+            (0, 0, 7, 89_999_993),
+        ] {
+            let view = encumbered_view(BALANCE, subentries, net_sponsoring, selling);
+            assert_eq!(reserve_decision(&view, 0, spendable).unwrap(), None);
+            view.check_native_spendable(spendable).unwrap();
+            assert_eq!(
+                reserve_decision(&view, 0, spendable + 1).unwrap(),
+                Some(DenyReason::MinimumReserveBreached {
+                    reserve_required_stroops: i128::from(BALANCE - spendable),
+                    balance_stroops: i128::from(BALANCE),
+                })
+            );
+            assert_eq!(
+                view.check_native_spendable(spendable + 1)
+                    .unwrap_err()
+                    .code(),
+                "ledger.insufficient_balance"
+            );
+        }
+
+        // Liabilities do not hide a reserve below zero.
+        let oversponsored = encumbered_view(BALANCE, 1, -4, 50_000_000);
+        let malformed = encumbered_view(BALANCE, 1, 0, -1);
+        for view in [oversponsored, malformed] {
+            assert!(matches!(
+                reserve_decision(&view, 0, 0),
+                Err(PolicyError::CriterionEvaluationFailed { .. })
+            ));
+            assert!(view.check_native_spendable(0).is_err());
+        }
+
+        // The requirement exceeds an `i64` and is not clamped to one.
+        let full = encumbered_view(i64::MAX, 0, 0, i64::MAX);
+        assert_eq!(
+            reserve_decision(&full, 1, 0).unwrap(),
+            Some(DenyReason::MinimumReserveBreached {
+                reserve_required_stroops: i128::from(i64::MAX) + 10_000_001,
+                balance_stroops: i128::from(i64::MAX),
+            })
+        );
     }
 
     // ── account_view_adapter_balance_stroops_native_only ─────────────────────

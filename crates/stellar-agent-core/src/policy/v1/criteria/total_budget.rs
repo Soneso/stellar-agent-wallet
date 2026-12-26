@@ -137,8 +137,9 @@ impl Criterion for TotalBudgetCriterion {
     /// # Errors
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] for an all-zero
-    /// policy digest, whatever the call, an unresolvable debit, a
-    /// state-store failure other than an overflowing amount sum.
+    /// policy digest, whatever the call, an unresolvable debit, or a
+    /// state-store failure other than an overflowing amount sum, and
+    /// [`PolicyError::AccountingInvalid`] when a matching amount is negative.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let epoch = epoch(ctx)?;
         let exhausted = || DenyReason::TotalBudgetExhausted {
@@ -226,7 +227,8 @@ impl Criterion for TotalBudgetCriterion {
     ///
     /// Returns [`PolicyError::CriterionEvaluationFailed`] under an all-zero
     /// policy digest, whatever the call, and when the matching legs overflow
-    /// their sum.
+    /// their sum, and [`PolicyError::AccountingInvalid`] when a matching
+    /// amount is negative.
     fn size(&self, ctx: &EvalContext<'_>, now_ms: u64) -> Result<Option<WindowEntry>, PolicyError> {
         let epoch = epoch(ctx)?;
         let Some(sum) = super::size_matching_debit(ctx, &self.asset, self.kind())? else {

@@ -57,6 +57,7 @@ use stellar_agent_core::profile::loader::save_new_to_dir;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::keyring::{KeyringAuditBindingStore, keyed_audit_access};
 use stellar_agent_test_support::ConnectionCounter;
+use stellar_agent_test_support::rejected_value::{assert_no_marker_in_text, seed_marker};
 
 use super::mpp_first_run_vs_unavailable_state as mpp;
 
@@ -1234,24 +1235,29 @@ fn halt_and_resume_write_verified_audit_rows_and_show_reports_the_state() {
     );
     assert!(shown.envelope["data"]["halted_at"].is_null());
 
+    // Every surface that shows the reason shows it without the secret key.
+    let secret = seed_marker();
+    let redacted = "key leak [REDACTED]";
     let halt = f.run(&[
         "profile",
         "halt",
         "--profile",
         PROFILE,
         "--reason",
-        "key leak",
+        &format!("key leak {secret}"),
     ]);
     assert_eq!(halt.code, 0, "{}", halt.describe());
     assert_eq!(halt.envelope["data"]["halted"], true);
-    assert_eq!(halt.envelope["data"]["reason"], "key leak");
+    assert_eq!(halt.envelope["data"]["reason"], redacted);
     assert_eq!(
         halt.envelope["data"]["audit_row"],
         "written",
         "{}",
         halt.describe()
     );
-    assert!(f.marker().is_file());
+    assert_no_marker_in_text(&halt.describe(), &secret);
+    let marker = std::fs::read_to_string(f.marker()).unwrap();
+    assert!(marker.contains(redacted));
     let halted_at = halt.envelope["data"]["halted_at"]
         .as_str()
         .unwrap()
@@ -1268,7 +1274,7 @@ fn halt_and_resume_write_verified_audit_rows_and_show_reports_the_state() {
         shown.envelope["data"]["halted_at"].as_str(),
         Some(halted_at.as_str())
     );
-    assert_eq!(shown.envelope["data"]["halt_reason"], "key leak");
+    assert_eq!(shown.envelope["data"]["halt_reason"], redacted);
 
     let resume = f.run(&["profile", "resume", "--profile", PROFILE]);
     assert_eq!(resume.code, 0, "{}", resume.describe());
@@ -1307,7 +1313,7 @@ fn halt_and_resume_write_verified_audit_rows_and_show_reports_the_state() {
         .collect();
     assert_eq!(rows[1]["profile"], PROFILE);
     assert_eq!(rows[1]["halted_at"].as_str(), Some(halted_at.as_str()));
-    assert_eq!(rows[1]["reason"], "key leak");
+    assert_eq!(rows[1]["reason"], redacted);
     assert_eq!(rows[2]["profile"], PROFILE);
     assert_eq!(rows[2]["was_halted"], true);
 

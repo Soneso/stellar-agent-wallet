@@ -774,8 +774,11 @@ fn assert_decision(
 struct Balance(i64);
 
 impl AccountReservesView for Balance {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        2 * base_reserve_stroops
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, AccountReserveLookupError> {
+        Ok(i128::from(2 * base_reserve_stroops))
     }
 
     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {

@@ -665,8 +665,11 @@ fn sac(asset: &str, passphrase: &str) -> String {
 struct Balance(i64);
 
 impl AccountReservesView for Balance {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        2 * base_reserve_stroops
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, AccountReserveLookupError> {
+        Ok(i128::from(2 * base_reserve_stroops))
     }
 
     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
@@ -678,8 +681,11 @@ impl AccountReservesView for Balance {
 struct Unreadable;
 
 impl AccountReservesView for Unreadable {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        2 * base_reserve_stroops
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, AccountReserveLookupError> {
+        Ok(i128::from(2 * base_reserve_stroops))
     }
 
     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
@@ -1142,7 +1148,7 @@ fn unlisted_tables_require_per_rule_uniqueness_and_cross_rule_equality() {
 
     refused(
         &v2(&rule(&format!("{approval}, {deny}"), "allow")),
-        "rule[0].criteria[1]: a policy carries at most one `unlisted` table; \
+        "rule[0].criteria[1]: a rule carries at most one `unlisted` table; \
          rule[0].criteria[0] carries the first",
     );
     refused(
@@ -1164,7 +1170,7 @@ fn unlisted_tables_require_per_rule_uniqueness_and_cross_rule_equality() {
     // Two equal tables in one rule refuse with the same text.
     refused(
         &v2(&rule(&format!("{approval}, {approval}"), "allow")),
-        "rule[0].criteria[1]: a policy carries at most one `unlisted` table; \
+        "rule[0].criteria[1]: a rule carries at most one `unlisted` table; \
          rule[0].criteria[0] carries the first",
     );
     // The second table of a later rule names the first table of that rule.
@@ -1179,9 +1185,35 @@ fn unlisted_tables_require_per_rule_uniqueness_and_cross_rule_equality() {
                 "allow"
             ),
         )),
-        "rule[1].criteria[1]: a policy carries at most one `unlisted` table; \
+        "rule[1].criteria[1]: a rule carries at most one `unlisted` table; \
          rule[1].criteria[0] carries the first",
     );
+}
+
+/// A `counterparty_allowlist` without a kind checks no recipient, so it does
+/// not load; one without a recipient denies every recipient.
+#[test]
+#[serial_test::serial]
+fn empty_kinds_refuse_and_an_empty_allowlist_denies() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let criterion = |kinds: &str, allowlist: &str| {
+        format!(
+            "{{ kind = \"counterparty_allowlist\", kinds = [{kinds}], allowlist = [{allowlist}] }}"
+        )
+    };
+    refused(
+        &v2(&rule(&criterion("", &format!("\"{LISTED}\"")), "allow")),
+        "rule[0].criteria[0]: `kinds` is empty, so the criterion would check no recipient; \
+         accepted: G_ACCOUNT, C_ACCOUNT, KNOWN_ISSUER, SEP10_IDENTITY, HOME_DOMAIN, \
+         ONE_TIME_ADDRESS",
+    );
+    let engine = engine(&v2(&rule(&criterion("\"G_ACCOUNT\"", ""), "allow")));
+    assert!(matches!(
+        decide(&engine, payment(1, LISTED)),
+        Decision::Deny(DenyReason::CounterpartyDenied { .. })
+    ));
 }
 
 /// An `unlisted` budget table with each field spelled out.
@@ -3997,7 +4029,7 @@ fn memo_binding_grammar_and_matching() {
         refused(
             &v2(&rule(&memo_criterion(&id_binding(&destination)), "allow")),
             &format!(
-                "{loc}.bindings[0]: `destination` must be a G-strkey; M and C addresses are refused"
+                "{loc}.bindings[0]: `destination` must be a G-strkey; every other form is refused"
             ),
         );
     }
@@ -4124,10 +4156,17 @@ fn memo_binding_grammar_and_matching() {
         memo_decision(&criterion, vec![pay_to(&muxed(UNLISTED, 42))], None).unwrap(),
         None
     );
-    assert_eq!(
-        memo_decision(&criterion, vec![pay_to(&contract(3))], None).unwrap(),
-        None
-    );
+    let muxed_contract = stellar_strkey::MuxedContract {
+        contract_id: [3; 32],
+        id: 42,
+    };
+    for destination in [contract(3), format!("{muxed_contract}")] {
+        assert_eq!(
+            memo_decision(&criterion, vec![pay_to(&destination)], None).unwrap(),
+            None,
+            "{destination}"
+        );
+    }
     assert_eq!(
         memo_decision(
             &criterion,
@@ -4141,15 +4180,18 @@ fn memo_binding_grammar_and_matching() {
         memo_decision(&criterion, vec![pay_to(UNLISTED), pay_to(LISTED)], None).unwrap(),
         mismatch("id")
     );
-    for destination in [None, Some("GBAD")] {
-        assert!(matches!(
-            memo_decision(
-                &criterion,
-                vec![leg(ActionKind::Payment, 5, "native", destination)],
-                id7.clone()
-            ),
-            Err(PolicyError::CriterionEvaluationFailed { .. })
-        ));
+    for (destination, reason) in [
+        (None, "carries no destination"),
+        (Some("GBAD"), "is not a G, M, C, or W strkey"),
+    ] {
+        let Err(PolicyError::CriterionEvaluationFailed { detail, .. }) = memo_decision(
+            &criterion,
+            vec![leg(ActionKind::Payment, 5, "native", destination)],
+            id7.clone(),
+        ) else {
+            panic!("{destination:?} ends in an evaluation error");
+        };
+        assert!(detail.contains(reason), "{destination:?}: {detail}");
     }
 
     // The loaded criterion matches as the constructed one does.

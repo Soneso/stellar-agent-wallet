@@ -3818,6 +3818,8 @@ pub(crate) mod tests {
                     sequence: 0,
                     native_balance: 0,
                     subentry_count: 0,
+                    net_sponsoring: 0,
+                    selling_liabilities: 0,
                     flags: None,
                 },
                 trustline: None,
@@ -5358,6 +5360,8 @@ pub(crate) mod tests {
             sequence: 1,
             native_balance: 0,
             subentry_count: 0,
+            net_sponsoring: 0,
+            selling_liabilities: 0,
             flags: None,
         };
         let slot = IntentSlot::Canonical {
@@ -5728,6 +5732,8 @@ pub(crate) mod tests {
                             sequence: 1,
                             native_balance: 0,
                             subentry_count: 0,
+                            net_sponsoring: 0,
+                            selling_liabilities: 0,
                             flags: None,
                         },
                         destination: DestinationObservation::from_view(source.destination(), None),

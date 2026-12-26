@@ -404,6 +404,10 @@ pub enum WitnessField {
     NativeBalance,
     /// Account subentry count.
     SubentryCount,
+    /// Entries an account sponsors minus its own sponsored entries.
+    NetSponsoring,
+    /// Selling liabilities of the native balance.
+    SellingLiabilities,
     /// Account or trustline flags.
     Flags,
     /// Trustline balance.
@@ -445,6 +449,8 @@ impl fmt::Display for WitnessField {
             Self::Sequence => "sequence",
             Self::NativeBalance => "native balance",
             Self::SubentryCount => "subentry count",
+            Self::NetSponsoring => "net sponsoring",
+            Self::SellingLiabilities => "selling liabilities",
             Self::Flags => "flags",
             Self::Balance => "balance",
             Self::Limit => "limit",
@@ -791,6 +797,26 @@ mod tests {
             WitnessEntry::SorobanSimulation.to_string(),
             "soroban simulation"
         );
+    }
+
+    /// The reserve fields keep their wire names and their labels.
+    #[test]
+    fn reserve_fields_have_their_names() {
+        for (field, wire, label) in [
+            (
+                WitnessField::NetSponsoring,
+                "net_sponsoring",
+                "net sponsoring",
+            ),
+            (
+                WitnessField::SellingLiabilities,
+                "selling_liabilities",
+                "selling liabilities",
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(field).unwrap(), wire);
+            assert_eq!(field.to_string(), label);
+        }
     }
 
     #[test]

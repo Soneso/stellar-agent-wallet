@@ -1313,8 +1313,11 @@ impl ResolverFixture {
         /// reservations, so a floor rule decides as funded.
         struct Funded(u64);
         impl AccountReservesView for Funded {
-            fn reserves_stroops(&self, _: i64) -> i64 {
-                10_000_000
+            fn unspendable_native_stroops(
+                &self,
+                _: i64,
+            ) -> Result<i128, AccountReserveLookupError> {
+                Ok(10_000_000)
             }
             fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
                 Ok(i64::MAX)

@@ -205,6 +205,11 @@ pub enum CounterpartyKind {
     OneTimeAddress,
 }
 
+/// The kinds [`CounterpartyKind::parse`] accepts, as its refusal and those of
+/// the loader list them.
+pub(in crate::policy::v1) const ACCEPTED_KINDS: &str =
+    "G_ACCOUNT, C_ACCOUNT, KNOWN_ISSUER, SEP10_IDENTITY, HOME_DOMAIN, ONE_TIME_ADDRESS";
+
 impl CounterpartyKind {
     /// Parses a kind string from TOML.
     ///
@@ -231,10 +236,7 @@ impl CounterpartyKind {
             "HOME_DOMAIN" => Ok(Self::HomeDomain),
             "ONE_TIME_ADDRESS" => Ok(Self::OneTimeAddress),
             _ => Err(PolicyError::PolicyFileParseFailed {
-                detail: "counterparty_allowlist: unknown kind; \
-                     accepted: G_ACCOUNT, C_ACCOUNT, KNOWN_ISSUER, \
-                     SEP10_IDENTITY, HOME_DOMAIN, ONE_TIME_ADDRESS"
-                    .into(),
+                detail: format!("counterparty_allowlist: unknown kind; accepted: {ACCEPTED_KINDS}"),
             }),
         }
     }
@@ -835,13 +837,8 @@ impl Criterion for CounterpartyAllowlistCriterion {
             let Some(amount) = leg.amount else {
                 continue;
             };
-            if amount < 0 {
-                return Err(PolicyError::AccountingInvalid);
-            }
             matched = true;
-            sum = sum
-                .checked_add(amount)
-                .ok_or(PolicyError::AccountingOverflow)?;
+            sum = super::add_debit(sum, amount)?.ok_or(PolicyError::AccountingOverflow)?;
         }
         if !matched {
             return Ok(None);
@@ -948,11 +945,7 @@ impl CounterpartyAllowlistCriterion {
                         ctx.tool.name
                     ),
                 })?;
-            if amount < 0 {
-                return Err(PolicyError::AccountingInvalid);
-            }
-            attempted_stroops = attempted_stroops
-                .checked_add(amount)
+            attempted_stroops = super::add_debit(attempted_stroops, amount)?
                 .ok_or(PolicyError::AccountingOverflow)?;
         }
 

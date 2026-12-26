@@ -17,13 +17,16 @@
 //! move is not a native debit and does not reduce the native reserve.
 //!
 //! ```text
-//! reserve_required = account.reserves_stroops(BASE_RESERVE_STROOPS)
+//! reserve_required = account.unspendable_native_stroops(BASE_RESERVE_STROOPS)
 //!                  + opened_subentries * BASE_RESERVE_STROOPS
 //!                  + margin_stroops
 //! post_balance     = pre_balance - (amount_stroops + total_fee_stroops) [checked]
 //!
 //! if post_balance < reserve_required → DenyReason::MinimumReserveBreached
 //! ```
+//!
+//! `unspendable_native_stroops` is the account's reserve, sponsorship
+//! included, plus its selling liabilities: the network lets neither be spent.
 //!
 //! `opened_subentries` counts the trustline legs whose asset the account
 //! view does not show a trustline for, including a view that cannot tell.
@@ -45,13 +48,12 @@
 //! # CAP-0073 note
 //!
 //! If CAP-0073 is accepted by the Stellar protocol, the reserve formula
-//! `(2 + subentries) * base_reserve` may change.  Update
-//! `AccountReservesView::reserves_stroops` at protocol release.
+//! `(2 + subentries + net_sponsoring) * base_reserve` may change.  Update
+//! `AccountReservesView::unspendable_native_stroops` at protocol release.
 
-use crate::policy::v1::asset_equivalence::assets_equivalent;
 use crate::policy::v1::criteria::Criterion;
 use crate::policy::v1::value::{ActionKind, ValueEffects, ValueGate, classify_value};
-use crate::policy::v1::{AccountReservesView, EvalContext};
+use crate::policy::v1::{AccountReserveLookupError, AccountReservesView, EvalContext};
 use crate::policy::{DenyReason, PolicyError};
 use crate::protocol_consts::BASE_RESERVE_STROOPS;
 
@@ -62,8 +64,8 @@ use crate::protocol_consts::BASE_RESERVE_STROOPS;
 /// Minimum-reserve guard criterion.
 ///
 /// Checks that the account balance after the transaction will be at least
-/// `reserves_stroops(BASE_RESERVE_STROOPS) + margin_stroops`, plus one
-/// `BASE_RESERVE_STROOPS` for each trustline the call opens.
+/// `unspendable_native_stroops(BASE_RESERVE_STROOPS) + margin_stroops`, plus
+/// one `BASE_RESERVE_STROOPS` for each trustline the call opens.
 ///
 /// # Missing account view (fail-closed)
 ///
@@ -80,8 +82,8 @@ use crate::protocol_consts::BASE_RESERVE_STROOPS;
 /// # CAP-0073 note
 ///
 /// If CAP-0073 is accepted by the Stellar protocol, the reserve formula
-/// `(2 + subentries) * base_reserve` may change.  Update
-/// `AccountReservesView::reserves_stroops` at protocol release.
+/// `(2 + subentries + net_sponsoring) * base_reserve` may change.  Update
+/// `AccountReservesView::unspendable_native_stroops` at protocol release.
 ///
 /// # Examples
 ///
@@ -102,9 +104,9 @@ pub struct MinimumReserveCriterion {
 impl MinimumReserveCriterion {
     /// Constructs a new [`MinimumReserveCriterion`].
     ///
-    /// `margin_stroops` is added to the protocol-computed
-    /// `(2 + subentries + opened_subentries) * BASE_RESERVE_STROOPS` floor,
-    /// where `opened_subentries` counts the trustlines the call opens.
+    /// `margin_stroops` is added to the reserve and selling liabilities of the
+    /// account and to one `BASE_RESERVE_STROOPS` for each trustline the call
+    /// opens.
     ///
     /// # Examples
     ///
@@ -134,7 +136,7 @@ impl Criterion for MinimumReserveCriterion {
     /// Evaluates the minimum-reserve guard.
     ///
     /// Returns `Ok(None)` when the post-transaction balance is at or above the
-    /// required reserve (`reserves_stroops + opened_subentries *
+    /// required reserve (`unspendable_native_stroops + opened_subentries *
     /// BASE_RESERVE_STROOPS + margin_stroops`), where `opened_subentries`
     /// counts the trustlines the call opens.
     ///
@@ -152,8 +154,9 @@ impl Criterion for MinimumReserveCriterion {
     /// - [`PolicyError::CriterionEvaluationFailed`] when `ctx.account_view`
     ///   is `None` for a call whose value is sized or read only.
     /// - [`PolicyError::CriterionEvaluationFailed`] when
-    ///   `account_view.balance_stroops()` returns an error (balance
-    ///   unreadable or parse failure).
+    ///   `account_view.balance_stroops()` or
+    ///   `account_view.unspendable_native_stroops()` returns an error
+    ///   (amount unreadable or parse failure, or no valid reserve).
     /// - [`PolicyError::CriterionEvaluationFailed`] when a native-XLM debit leg
     ///   of the value descriptor carries no resolvable amount; an unresolvable
     ///   native debit refuses rather than passing as a zero debit.
@@ -185,23 +188,27 @@ impl Criterion for MinimumReserveCriterion {
                     ),
                 })?;
 
-        let pre_balance =
-            account_view
-                .balance_stroops()
-                .map_err(|e| PolicyError::CriterionEvaluationFailed {
-                    detail: format!(
-                        "minimum_reserve: failed to read account balance for tool '{}': {e}",
-                        ctx.tool.name
-                    ),
-                })?;
+        let read_failed =
+            |what: &str, e: AccountReserveLookupError| PolicyError::CriterionEvaluationFailed {
+                detail: format!(
+                    "minimum_reserve: failed to read account {what} for tool '{}': {e}",
+                    ctx.tool.name
+                ),
+            };
+        let pre_balance = account_view
+            .balance_stroops()
+            .map_err(|e| read_failed("balance", e))?;
+        let unspendable_stroops = account_view
+            .unspendable_native_stroops(BASE_RESERVE_STROOPS)
+            .map_err(|e| read_failed("reserve", e))?;
 
         let amount_stroops = extract_amount_stroops(ctx, effects)?;
         let total_fee_stroops = extract_total_fee_stroops(ctx)?;
 
         // The reserve compare and the `DenyReason` payload are i128 end to end.
-        // `amount_stroops` may carry an i128 token quantity. The balance, the fee,
-        // and the reserve requirement are i64 at their sources and are promoted
-        // here, so the debit is never narrowed.
+        // `amount_stroops` may carry an i128 token quantity. The balance, the
+        // fee, the opened reserve, and the margin are i64 at their sources and
+        // are promoted here, so no term is narrowed or clamped.
         let pre_balance = i128::from(pre_balance);
         let debit = amount_stroops
             .checked_add(i128::from(total_fee_stroops))
@@ -217,13 +224,10 @@ impl Criterion for MinimumReserveCriterion {
                 ctx.profile.chain_id.network_passphrase(),
             )
         });
-        let opened_reserve_stroops = opened.saturating_mul(BASE_RESERVE_STROOPS);
-        let reserve_required_stroops = i128::from(
-            account_view
-                .reserves_stroops(BASE_RESERVE_STROOPS)
-                .saturating_add(opened_reserve_stroops)
-                .saturating_add(self.margin_stroops),
-        );
+        let reserve_required_stroops = unspendable_stroops
+            .checked_add(i128::from(opened) * i128::from(BASE_RESERVE_STROOPS))
+            .and_then(|required| required.checked_add(i128::from(self.margin_stroops)))
+            .ok_or(PolicyError::AccountingOverflow)?;
 
         if post_balance < reserve_required_stroops {
             return Ok(Some(DenyReason::MinimumReserveBreached {
@@ -267,11 +271,7 @@ pub(super) fn extract_amount_stroops(
 
     let mut sum: i128 = 0;
     for leg in effects.legs() {
-        if !leg.kind.carries_debit()
-            || !leg.asset.as_deref().is_some_and(|asset| {
-                assets_equivalent(asset, "native", ctx.profile.chain_id.network_passphrase())
-            })
-        {
+        if !leg.is_native_debit(ctx.profile.chain_id.network_passphrase()) {
             // A non-native debit (or a non-debit leg such as Claim/Trustline)
             // does not reduce the native reserve.
             continue;
@@ -284,12 +284,7 @@ pub(super) fn extract_amount_stroops(
                     ctx.tool.name
                 ),
             })?;
-        if amount < 0 {
-            return Err(PolicyError::AccountingInvalid);
-        }
-        sum = sum
-            .checked_add(amount)
-            .ok_or(PolicyError::AccountingOverflow)?;
+        sum = super::add_debit(sum, amount)?.ok_or(PolicyError::AccountingOverflow)?;
     }
 
     Ok(sum)
@@ -368,7 +363,6 @@ mod tests {
     use crate::policy::v1::criteria::test_fixtures::{
         make_derived_ctx, make_profile, make_tool, make_tool_with_kind,
     };
-    use crate::policy::v1::{AccountReserveLookupError, AccountReservesView, EvalContext};
     use crate::profile::schema::Profile;
 
     // ── Test double ──────────────────────────────────────────────────────────
@@ -391,8 +385,11 @@ mod tests {
     }
 
     impl AccountReservesView for MockAccountView {
-        fn reserves_stroops(&self, base_reserve: i64) -> i64 {
-            (2 + self.subentries).saturating_mul(base_reserve)
+        fn unspendable_native_stroops(
+            &self,
+            base_reserve: i64,
+        ) -> Result<i128, AccountReserveLookupError> {
+            Ok(i128::from((2 + self.subentries) * base_reserve))
         }
 
         fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {

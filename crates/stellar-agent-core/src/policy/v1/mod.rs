@@ -391,11 +391,25 @@ pub trait Sep45SessionView: Send + Sync {
 /// (re-exported by `stellar_agent_mcp::policy_adapter`). This local trait
 /// avoids a circular dependency.
 pub trait AccountReservesView: Send + Sync {
-    /// Returns the total reserves locked in stroops:
-    /// `(2 + subentry_count) × base_reserve_stroops`.
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64;
+    /// Returns the part of the native balance the network does not let the
+    /// account spend, in stroops: `(2 + subentries + entries it sponsors -
+    /// own entries others sponsor) × base_reserve_stroops`, plus its selling
+    /// liabilities.
+    ///
+    /// The method has no default, so that no wrapper drops either part.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccountReserveLookupError`] when the account answer gives no
+    /// valid reserve or liability. The rule of [`Self::balance_stroops`] for
+    /// `detail` applies.
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, AccountReserveLookupError>;
 
-    /// Returns the account's current XLM balance in stroops.
+    /// Returns the account's current XLM balance in stroops. A view that
+    /// subtracts earlier debits returns a negative amount when they exceed it.
     ///
     /// # Errors
     ///
@@ -482,8 +496,11 @@ pub struct AccountObservation {
 ///
 /// struct Balance(i64);
 /// impl AccountReservesView for Balance {
-///     fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-///         2 * base_reserve_stroops
+///     fn unspendable_native_stroops(
+///         &self,
+///         base_reserve_stroops: i64,
+///     ) -> Result<i128, AccountReserveLookupError> {
+///         Ok(i128::from(2 * base_reserve_stroops))
 ///     }
 ///     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
 ///         Ok(self.0)
@@ -532,8 +549,11 @@ impl<V: AccountReservesView> ObservedAccount<V> {
 }
 
 impl<V: AccountReservesView> AccountReservesView for ObservedAccount<V> {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        self.view.reserves_stroops(base_reserve_stroops)
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, AccountReserveLookupError> {
+        self.view.unspendable_native_stroops(base_reserve_stroops)
     }
 
     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
@@ -569,8 +589,11 @@ impl<V: AccountReservesView> AccountReservesView for ObservedAccount<V> {
 ///
 /// struct Balance(i64);
 /// impl AccountReservesView for Balance {
-///     fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-///         2 * base_reserve_stroops
+///     fn unspendable_native_stroops(
+///         &self,
+///         base_reserve_stroops: i64,
+///     ) -> Result<i128, AccountReserveLookupError> {
+///         Ok(i128::from(2 * base_reserve_stroops))
 ///     }
 ///     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
 ///         Ok(self.0)
@@ -592,8 +615,12 @@ pub struct FloorInput<'a, V: AccountReservesView> {
 }
 
 impl<V: AccountReservesView> AccountReservesView for FloorInput<'_, V> {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        self.observed.reserves_stroops(base_reserve_stroops)
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, AccountReserveLookupError> {
+        self.observed
+            .unspendable_native_stroops(base_reserve_stroops)
     }
 
     fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
@@ -2460,8 +2487,11 @@ mod tests {
     struct TrustingView;
 
     impl AccountReservesView for TrustingView {
-        fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-            base_reserve_stroops.saturating_mul(3)
+        fn unspendable_native_stroops(
+            &self,
+            base_reserve_stroops: i64,
+        ) -> Result<i128, AccountReserveLookupError> {
+            Ok(i128::from(3 * base_reserve_stroops))
         }
 
         fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
@@ -2488,8 +2518,11 @@ mod tests {
     }
 
     impl AccountReservesView for ReserveOnlyView {
-        fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-            base_reserve_stroops.saturating_mul(2)
+        fn unspendable_native_stroops(
+            &self,
+            base_reserve_stroops: i64,
+        ) -> Result<i128, AccountReserveLookupError> {
+            Ok(i128::from(2 * base_reserve_stroops))
         }
 
         fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
@@ -2530,8 +2563,11 @@ mod tests {
         let view = ReserveOnlyView;
         // `ReserveOnlyView` implements `AccountReservesView` without any
         // `home_domain()` method.
-        let _reserves = view.reserves_stroops(5_000_000);
-        assert_eq!(_reserves, 10_000_000, "2 × base_reserve stroops");
+        assert_eq!(
+            view.unspendable_native_stroops(5_000_000).unwrap(),
+            10_000_000,
+            "2 × base_reserve stroops"
+        );
     }
 
     /// Verifies that `AccountIdentityView::home_domain` returns the expected

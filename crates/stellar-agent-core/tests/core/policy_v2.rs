@@ -4387,7 +4387,7 @@ fn approval_fields_validate_at_policy_boundaries() {
     let mut unknown = bootstrap_doc;
     unknown["mainnet"]["mode"] = value("remote");
     assert!(
-        matches!(bootstrap(&unknown), Err(PolicyError::PolicyFileParseFailed { ref detail }) if detail.starts_with("unknown key; the table of the mainnet protections accepts "))
+        matches!(bootstrap(&unknown), Err(PolicyError::PolicyFileParseFailed { ref detail }) if detail.starts_with("unknown key; the [protections] or [mainnet] table accepts "))
     );
 }
 
@@ -4515,7 +4515,7 @@ fn approval_origin_closed_keys_precede_signature() {
         )
         .unwrap_err();
         assert!(
-            matches!(error, PolicyError::PolicyFileParseFailed { ref detail } if detail.starts_with("unknown key; the table of the mainnet protections accepts ")),
+            matches!(error, PolicyError::PolicyFileParseFailed { ref detail } if detail.starts_with("unknown key; the [protections] or [mainnet] table accepts ")),
             "{error:?}"
         );
     }

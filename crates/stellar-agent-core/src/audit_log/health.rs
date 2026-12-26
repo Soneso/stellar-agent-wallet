@@ -128,9 +128,9 @@ fn mark_degraded_flag(degraded: &AtomicBool) {
     if !degraded.swap(true, Ordering::Relaxed) {
         warn!(
             target: "stellar_agent::audit",
-            "audit-log structurally degraded during this session (one or more audit rows \
-             were dropped due to writer poison). See `wallet audit-log verify` for forensic \
-             integrity check."
+            "audit-log structurally degraded during this session: this process lost one or \
+             more audit rows, and its poisoned audit writer never recovers. Restart the \
+             process. `stellar-agent audit verify` checks only the rows that were written."
         );
     }
 }
@@ -277,8 +277,13 @@ mod tests {
                      per instance: {logs}"
                 );
                 assert!(
-                    logs.contains("audit rows"),
-                    "warning must explain that rows were dropped: {logs}"
+                    logs.contains("this process lost one or more audit rows")
+                        && logs.contains("Restart the process.")
+                        && logs.contains(
+                            "`stellar-agent audit verify` checks only the rows that were written"
+                        ),
+                    "the warning must name the loss, the restart, and what the \
+                     verification covers: {logs}"
                 );
                 return;
             }

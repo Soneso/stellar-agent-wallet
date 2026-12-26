@@ -1,6 +1,6 @@
-//! Witness digest byte layout, version 1.
+//! Witness digest byte layout, version 2.
 //!
-//! SHA-256 starts with `b"stellar-agent/cross-check/v1\0"`.
+//! SHA-256 starts with `b"stellar-agent/cross-check/v2\0"`.
 //! A classic witness digests ledger observations; a Soroban witness digests
 //! one simulation, as the last paragraph below describes.
 //!
@@ -10,7 +10,8 @@
 //! Lengths are u32 big-endian; signed i64 and unsigned u32 fields are big-endian.
 //! Options use a zero byte for absence or a one byte followed by their value.
 //! Strings use a u32 byte length followed by UTF-8 bytes; booleans use one byte.
-//! Accounts encode presence, sequence, native balance, subentry count, and optional flags.
+//! Accounts encode presence, sequence, native balance, subentry count, net sponsoring,
+//! selling liabilities, and optional flags.
 //! Flags encode required, revocable, immutable, and clawback booleans in that order.
 //! Trustlines encode presence followed by balance, limit, and raw u32 flags.
 //! Destinations encode presence, optional home domain, and optional flags.
@@ -44,8 +45,9 @@ use stellar_xdr::{
     TransactionEnvelope, WriteXdr,
 };
 
-/// Domain prefix of every witness digest.
-const PREFIX: &[u8] = b"stellar-agent/cross-check/v1\0";
+/// Domain prefix of every witness digest. Its version names the byte layout, so
+/// digests of two layouts never compare equal.
+const PREFIX: &[u8] = b"stellar-agent/cross-check/v2\0";
 
 fn bytes(out: &mut Vec<u8>, value: &[u8]) -> Result<(), WalletError> {
     let len = u32::try_from(value.len()).map_err(|_| invalid_observation())?;
@@ -94,6 +96,8 @@ pub(super) fn inputs_digest(
                 out.extend_from_slice(&v.sequence.to_be_bytes());
                 out.extend_from_slice(&v.native_balance.to_be_bytes());
                 out.extend_from_slice(&v.subentry_count.to_be_bytes());
+                out.extend_from_slice(&v.net_sponsoring.to_be_bytes());
+                out.extend_from_slice(&v.selling_liabilities.to_be_bytes());
                 flags(&mut out, &v.flags);
             }
             Observed::Trustline(v) => {

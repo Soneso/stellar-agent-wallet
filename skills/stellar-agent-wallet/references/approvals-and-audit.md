@@ -351,7 +351,7 @@ A timelock schedule also needs its terminal witness, and an intent without an au
 A confirmed call counts only in the window it was recorded under.
 `bundle_rate_limit` counts each inner call of a multicall bundle.
 
-`minimum_reserve` counts the envelope fee with the debit. MCP pay/create-account/trustline/claim commits supply it, as do CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` for the envelope they select. The required reserve is the account's reserve plus margin plus one base reserve for each trustline the call opens, two for a liquidity pool share trustline. A trustline the account read shows as held opens none, so removing it or changing its limit adds nothing; one the read cannot show counts as opened. The trustline commands judge the asset the transaction carries, the resolved `CODE:ISSUER`, whatever spelling the caller used. In SEP-43 signing, the `stellar_trustline_commit` rule judges each wallet-sourced pool share `ChangeTrust` as its own trustline operation, with or without other operations, and one with a limit of 0 opens nothing. Its leg carries no asset, so an `asset_allowlist` on that rule refuses it with `policy.deny.asset_not_allowlisted`. A balance after the debit and fee below that requirement refuses with `policy.deny.minimum_reserve_breached`; equality passes. MCP classic preparation selects the fee before the policy gate, so its `minimum_reserve` check counts `total_fee_stroops`. Its paired commit check counts the encoded envelope fee and can refuse preparation on mainnet.
+`minimum_reserve` counts the envelope fee with the debit. MCP pay/create-account/trustline/claim commits supply it, as do CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` for the envelope they select. The required reserve is the account's reserve, sponsorship included, plus its selling liabilities, plus margin plus one base reserve for each trustline the call opens, two for a liquidity pool share trustline. A trustline the account read shows as held opens none, so removing it or changing its limit adds nothing; one the read cannot show counts as opened. The trustline commands judge the asset the transaction carries, the resolved `CODE:ISSUER`, whatever spelling the caller used. In SEP-43 signing, the `stellar_trustline_commit` rule judges each wallet-sourced pool share `ChangeTrust` as its own trustline operation, with or without other operations, and one with a limit of 0 opens nothing. Its leg carries no asset, so an `asset_allowlist` on that rule refuses it with `policy.deny.asset_not_allowlisted`. A balance after the debit and fee below that requirement refuses with `policy.deny.minimum_reserve_breached`; equality passes. MCP classic preparation selects the fee before the policy gate, so its `minimum_reserve` check counts `total_fee_stroops`. Its paired commit check counts the encoded envelope fee and can refuse preparation on mainnet.
 
 ### Version 2 additions
 
@@ -839,11 +839,15 @@ rotate at a size bound with a fixed number of rotated files retained.
 
 Each entry carries: a timestamp, the tool name, the chain id, the argument key
 names (`arg_keys`), the envelope hash, the nonce id, the policy decision
-(`allow` / `deny:<reason>` / `require_approval`), an optional decision reason, a
+(`allow` / `{"deny": "<code>"}` / `require_approval`), an optional decision reason, a
 request id, the event kind, and the previous entry's hash. Argument values are
-never logged; only their key names are. Strkeys in a decision reason are redacted to
-first-five-last-five and transaction hashes to first-eight-last-eight; the
-envelope hash is left intact (it is a SHA-256 digest carrying no user data).
+never logged; only their key names are. In a decision reason, a secret key becomes
+`[REDACTED]`, an account keeps its first and last five characters, and a
+transaction hash its first and last eight. The reason an operator gives
+`profile halt`, `profile reset-window-state`, `profile reset-mpp-state`, or
+`audit acknowledge-outbox-loss` is redacted the same way wherever it is
+recorded or shown. The envelope hash is left intact (it is a SHA-256 digest
+carrying no user data).
 
 The log records `value_action_pending` before every
 value-moving submit that runs with an audit writer (carrying the gate-sized
@@ -859,13 +863,16 @@ A failed release write counts as `release_record` after re-simulation. The walle
 At `anchor_unavailable`, the signed
 authorization stays in the wallet. On standard testnet, the admitted spend remains
 recorded. The `x402_payment_authorized` rows record the governing Allow or RequireApproval decision, the payment value leg, network, scheme, any required witness, and `signature_expiration_ledger`.
+The withheld row carries the same decision as its authorized row.
 That ledger bounds the signed authorization's validity. On mainnet, three
 consumption boundaries apply. The Message authorization of an authenticated
 payment is consumed before the SEP-10 signature. The payment intent is consumed
 before the signed simulation. The submit authorization is consumed before
 payload release. MPP adds
 `mpp_charge_authorized`, `mpp_authorization_withheld`, `mpp_receipt_observed`,
-and `mpp_settlement_reconciled`; these carry only hashes, redacted references,
+and `mpp_settlement_reconciled`. An `mpp_authorization_withheld` row records
+`allow`, or `{"deny": "<code>"}` when the policy refused the charge. The MPP
+rows carry only hashes, redacted references,
 the exact policy-sized legs, and closed status labels, never a credential,
 challenge, receipt, XDR, or signature.
 
@@ -1230,7 +1237,7 @@ A `pruned_prefix` warning reports `first_file`, the oldest file walked, and
 entry and is authenticated when an audit key is supplied. Verification checks
 every retained entry and bridge, and the warning leaves the verdict successful.
 
-`outbox_pending` counts complete queued consent, rejection, halt, and resume lines. With `--profile` and the profile's log path, verification checks the keyring commitment under the outbox lock after the chain walk. A missing or changed committed prefix, or a complete line past it, fails with `audit.outbox_rows_missing`; a held lock fails with `audit.outbox_busy`. Verification authenticates tagged rows, owner state, and both evidence files under the stored key. An unusable row fails with `audit.outbox_unusable`. Unusable evidence fails with `audit.outbox_evidence_unusable`. The outbox lock is taken through the carrier record, so the check also fails with `audit.carrier_replaced`, `audit.carriers_unbound`, or `audit.carrier_identity_unavailable`. It fails with `audit.outbox_rows_missing` when the retired generation's watched owner state or legacy commitment changed. Under owner state, a dropped tail of queued rows that carry no reference, such as halt and resume rows, passes this check. Without a profile, no commitment is checked. The separate count inspection can report `outbox_torn_tail`, `outbox_unparseable`, or `outbox_unreadable` warnings.
+`outbox_pending` counts complete queued consent, rejection, halt, and resume lines. With `--profile` and the profile's log path, verification checks the keyring commitment under the outbox lock after the chain walk. A missing or changed committed prefix, or a complete line past it, fails with `audit.outbox_rows_missing`; a held lock fails with `audit.outbox_busy`. Verification authenticates tagged rows, owner state, and both evidence files under the stored key. An unusable row, or an outbox that is not a regular file or is over the read limit, fails with `audit.outbox_unusable`. Unusable evidence fails with `audit.outbox_evidence_unusable`. The outbox lock is taken through the carrier record, so the check also fails with `audit.carrier_replaced`, `audit.carriers_unbound`, or `audit.carrier_identity_unavailable`. It fails with `audit.outbox_rows_missing` when the retired generation's watched owner state or legacy commitment changed. Under owner state, a dropped tail of queued rows that carry no reference, such as halt and resume rows, passes this check. Without a profile, no commitment is checked. The separate count inspection can report `outbox_torn_tail`, `outbox_unparseable`, or `outbox_unreadable` warnings.
 
 An `outbox_loss_acknowledged` warning names each loss acknowledgement's file, line, `expected_rows`, and `found_rows`. It leaves the chain verdict unchanged.
 

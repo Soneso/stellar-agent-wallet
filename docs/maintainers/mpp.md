@@ -421,7 +421,11 @@ The four typed charge events are `mpp_charge_authorized`,
 and `mpp_state_reset`. Authorization audit append is a mandatory delivery
 gate. Withheld audit is best-effort after the primary failure: the primary
 error is returned unchanged, and a withheld row that cannot be written is
-logged at `error` with its code. Receipt and
+logged at `error` with its code. A withheld row records the policy's decision on
+the charge, not the withholding: `allow` when a later step failed. At the stages
+`policy_refusal` and `policy_refusal_persist_failed` the policy refused the
+charge, and the row records `{"deny": "<code>"}` with the refusal's code, or the
+stage when the refusal has none. Receipt and
 reconciliation events state observation provenance but never conflate it with
 settlement. Explicit pruning emits a normal tool-invocation row carrying only
 the bounded reason SHA-256.

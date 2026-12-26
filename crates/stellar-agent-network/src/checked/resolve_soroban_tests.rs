@@ -179,8 +179,11 @@ fn native_sac() -> [u8; 32] {
 struct Funded(u64);
 
 impl stellar_agent_core::policy::v1::AccountReservesView for Funded {
-    fn reserves_stroops(&self, _: i64) -> i64 {
-        10_000_000
+    fn unspendable_native_stroops(
+        &self,
+        _: i64,
+    ) -> Result<i128, stellar_agent_core::policy::v1::AccountReserveLookupError> {
+        Ok(10_000_000)
     }
 
     fn balance_stroops(

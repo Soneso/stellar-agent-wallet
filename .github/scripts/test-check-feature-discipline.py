@@ -2648,6 +2648,7 @@ MUTATIONS.update({
     "fold-manifest-rename": ("d15_refuses_a_manifest_storage_rename", "if value.get('package') in storage_packages and name != value['package']:", "if False:", "D15 accepts a manifest storage rename"),
     "fold-extern-alias": ("d15_refuses_an_extern_crate_resolver_alias", "ProjectDirs|BaseDirs|UserDirs|directories\\s*::|dirs\\s*::|home_dir\\s*\\()|\\bextern\\s+crate\\s+(?:directories|dirs)\\b", "ProjectDirs|directories\\s*::|dirs\\s*::|home_dir\\s*\\()", "D15 accepts an extern crate resolver alias"),
     "fold-platform-suffix": ("d15_refuses_a_hand_built_platform_wallet_path", "if component or any(suffix in literal for suffix in ('Soneso.stellar-agent', '.local/share/stellar-agent')):", "if False:", "D15 accepts a hand built platform wallet path"),
+    "fold-account-home": ("d15_allows_the_home_lookup_only_in_account_home", "regions[resolver] = body(production_resolvers[relative])", "regions[resolver] = (0, len(bare))", "D15 accepts a home lookup beside account_home"),
     "fold-lexical-boundaries": ("d15_keeps_fixture_and_lexical_boundaries", "|dbus)\\b", "|unused_dbus)\\b", "D15 accepts storage escape: fn test() { dbus::Connection::new_session(); }"),
 })
 
@@ -2871,8 +2872,8 @@ def case_d14_live_execution(m, tmp, checker):
     assert any('live execution outside acceptance' in e for e in c.errors), 'D14 accepts live execution outside acceptance'
 
 
-def d15_fixture(m, tmp, source, manifest=None):
-    path = tmp / 'crates/fx/tests/planted.rs'
+def d15_fixture(m, tmp, source, manifest=None, relative='crates/fx/tests/planted.rs'):
+    path = tmp / relative
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(source, encoding='utf-8', newline='\n')
     if manifest is not None:
@@ -2983,6 +2984,17 @@ fn test() { tempfile::tempdir(); TempDir::new(); tempfile::Builder::new(); std::
                    'pub use live::init_platform_keyring_store_live as grant;',
                    'use live::*; fn test() { init_platform_keyring_store_live(permit); }'):
         assert d15_fixture(m, tmp, source).errors, f'D15 accepts storage escape: {source}'
+
+
+@unit('d15_allows_the_home_lookup_only_in_account_home')
+def case_d15_account_home(m, tmp, checker):
+    observability = 'crates/stellar-agent-core/src/observability/mod.rs'
+    lookup = 'fn account_home() -> Option<PathBuf> { directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) }\n'
+    other = lookup.replace('account_home', 'other')
+    assert d15_fixture(m, tmp, lookup + other, relative=observability).errors, \
+        'D15 accepts a home lookup beside account_home'
+    assert not d15_fixture(m, tmp, lookup, relative=observability).errors, 'D15 rejects account_home'
+    assert d15_fixture(m, tmp, lookup).errors, 'D15 accepts account_home in another file'
 
 
 @unit('d15_platform_target_keeps_shared_and_offline_boundaries')

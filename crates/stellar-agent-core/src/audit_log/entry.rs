@@ -43,7 +43,8 @@
 //!   `arg_keys`.
 //! - A strkey in `decision_reason` that `audit_log::redact` validates as one
 //!   of the kinds it accepts is reduced to its first and last five characters;
-//!   prefix-only text stays unchanged.
+//!   prefix-only text stays unchanged. A secret key and a hash-x signer become
+//!   `[REDACTED]`.
 //! - Tx-hashes in `decision_reason`: first-8-last-8 redaction.
 //! - `envelope_hash` is included unredacted (SHA-256 digest; no user data).
 
@@ -220,8 +221,9 @@ impl NewToolInvocation {
 /// # Redaction
 ///
 /// - `arg_keys` contains argument key names only; values are never logged.
-/// - `decision_reason` has account-IDs redacted to first-5-last-5 and
-///   tx-hashes to first-8-last-8 (see [`redact_decision_reason`]).
+/// - `decision_reason` has account-IDs redacted to first-5-last-5, secret keys
+///   replaced, and tx-hashes redacted to first-8-last-8 (see
+///   [`redact_free_text`]).
 /// - `envelope_hash` is unredacted (SHA-256 digest; no user data).
 ///
 /// # Examples
@@ -300,14 +302,15 @@ pub struct AuditEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonce_id: Option<String>,
 
-    /// Policy-engine decision serialised as a display string.
+    /// Policy-engine decision that governed the recorded action.
     ///
-    /// Values: `"allow"`, `"deny:<reason>"`, or `"require_approval"`.
+    /// Values: `"allow"`, `{"deny": "<code>"}`, or `"require_approval"`.
     pub policy_decision: PolicyDecision,
 
     /// Human-readable explanation of the decision (redacted).
     ///
-    /// Account-IDs are first-5-last-5; tx-hashes are first-8-last-8.
+    /// Account-IDs are first-5-last-5, tx-hashes are first-8-last-8, and secret
+    /// keys and hash-x signers are `[REDACTED]`; see [`redact_free_text`].
     /// `None` when no explanation is available.
     #[serde(skip_serializing_if = "Option::is_none")]
     decision_reason: Option<String>,
@@ -376,7 +379,7 @@ impl AuditEntry {
             envelope_hash: params.envelope_hash,
             nonce_id: params.nonce_id,
             policy_decision: params.policy_decision,
-            decision_reason: params.decision_reason.map(|r| redact_decision_reason(&r)),
+            decision_reason: params.decision_reason.map(|r| redact_free_text(&r)),
             request_id: params.request_id,
             event_kind: EventKind::ToolInvocation,
             previous_entry_hash: String::new(),
@@ -2797,10 +2800,9 @@ impl AuditEntry {
     /// Written after an `x402_payment_authorized` row when the payment then
     /// failed. `request_id` MUST be that row's, which pairs the two.
     /// See [`EventKind::X402AuthorizationWithheld`] for the failure stages.
-    /// The outer fields are those `x402_payment_authorized` writes:
-    /// empty `arg_keys` and an `Allow` policy decision, since the gate allowed
-    /// the payment and the event kind records the withholding. `network` and
-    /// `scheme` are bounded the way that constructor bounds them.
+    /// `policy_decision` is also that row's: the gate released the payment, and
+    /// the event kind records the withholding. `network` and `scheme` are
+    /// bounded the way that constructor bounds them.
     #[must_use]
     pub fn new_x402_authorization_withheld(
         tool: impl Into<String>,
@@ -2808,6 +2810,7 @@ impl AuditEntry {
         network: impl Into<String>,
         scheme: impl Into<String>,
         failure_stage: impl Into<String>,
+        policy_decision: PolicyDecision,
         request_id: impl Into<String>,
     ) -> Self {
         Self {
@@ -2819,7 +2822,7 @@ impl AuditEntry {
             truncated: false,
             envelope_hash: None,
             nonce_id: None,
-            policy_decision: PolicyDecision::Allow,
+            policy_decision,
             decision_reason: None,
             request_id: request_id.into(),
             // network and scheme originate in the facilitator-supplied 402
@@ -2881,6 +2884,10 @@ impl AuditEntry {
     }
 
     /// Constructs an `MppAuthorizationWithheld` audit entry.
+    ///
+    /// `policy_decision` is `Deny` only when the policy refused the charge.
+    /// After any other failure it is the decision that allowed the charge, and
+    /// the event kind records the withholding.
     #[must_use]
     pub fn new_mpp_authorization_withheld(
         authorization_id_hash: impl Into<String>,
@@ -2888,6 +2895,7 @@ impl AuditEntry {
         failure_stage: impl Into<String>,
         key_access_began: bool,
         policy_budget_consumed: bool,
+        policy_decision: PolicyDecision,
         request_id: impl Into<String>,
     ) -> Self {
         Self {
@@ -2899,7 +2907,7 @@ impl AuditEntry {
             truncated: false,
             envelope_hash: None,
             nonce_id: None,
-            policy_decision: PolicyDecision::Deny("mpp.authorization_withheld".to_owned()),
+            policy_decision,
             decision_reason: None,
             request_id: request_id.into(),
             event_kind: EventKind::MppAuthorizationWithheld {
@@ -3109,6 +3117,9 @@ impl AuditEntry {
     }
 
     /// Records `profile halt` after the halt marker was written.
+    ///
+    /// `reason` is redacted before it is bounded, so the bound cuts no secret
+    /// key in two.
     #[must_use]
     pub fn new_profile_halted(
         profile: impl Into<String>,
@@ -3131,7 +3142,9 @@ impl AuditEntry {
             event_kind: EventKind::ProfileHalted {
                 profile: profile.into(),
                 halted_at: halted_at.into(),
-                reason: reason.map(crate::audit_log::schema::bound_recorded_str),
+                reason: reason.map(|reason| {
+                    crate::audit_log::schema::bound_recorded_str(&redact_free_text(reason))
+                }),
             },
             previous_entry_hash: String::new(),
             entry_tag: None,
@@ -3199,7 +3212,7 @@ impl AuditEntry {
     /// `carried_generation` is the generation of the authenticated snapshot
     /// the reset carries, `None` when it discards the history, and
     /// `stale_carry` whether the committed counter proves that snapshot older
-    /// than the last committed one.
+    /// than the last committed one. `reason` is redacted before it is bounded.
     #[must_use]
     pub fn new_mpp_state_reset(
         profile: impl Into<String>,
@@ -3226,7 +3239,7 @@ impl AuditEntry {
                 discarded_generation,
                 carried_generation,
                 stale_carry,
-                reason: crate::audit_log::schema::bound_recorded_str(reason),
+                reason: crate::audit_log::schema::bound_recorded_str(&redact_free_text(reason)),
             },
             previous_entry_hash: String::new(),
             entry_tag: None,
@@ -3270,8 +3283,8 @@ impl AuditEntry {
 
     /// Constructs the forensic record of an acknowledged outbox loss.
     ///
-    /// Sets `truncated` to `true` when `reason` is shortened to the
-    /// recorded-string bound.
+    /// `reason` is redacted first. Sets `truncated` to `true` when the redacted
+    /// reason is shortened to the recorded-string bound.
     #[must_use]
     pub fn new_audit_outbox_loss_acknowledged(
         expected_rows: u64,
@@ -3280,9 +3293,9 @@ impl AuditEntry {
         revoked_approvals: usize,
         revoked_grants: usize,
     ) -> Self {
-        let bounded_reason = super::schema::bound_recorded_str(reason);
-        let truncated = bounded_reason != reason;
-        let reason = bounded_reason;
+        let redacted = redact_free_text(reason);
+        let reason = super::schema::bound_recorded_str(&redacted);
+        let truncated = reason != redacted;
         Self {
             ts: current_iso8601_utc(),
             tool: "audit.acknowledge_outbox_loss".to_owned(),
@@ -4487,18 +4500,23 @@ fn validate_plugin_name(plugin_name: &str) -> Result<(), ValidationError> {
 
 // ── Redaction helpers ─────────────────────────────────────────────────────────
 
-/// Apply `decision_reason` redaction.
+/// Redacts text the wallet records or shows and does not choose itself: a
+/// decision reason, the reason an operator types, or a server's message.
 ///
 /// - Any strkey that `audit_log::redact` validates as one of the kinds it
 ///   accepts is reduced to its first and last five characters; prefix-only text
 ///   stays unchanged.
+/// - Any secret key (`S...`) and any hash-x signer (`X...`) becomes
+///   `[REDACTED]`. This runs after the step above, so a pre-authorized
+///   transaction (`T...`) keeps its shortened form.
 /// - 64-char lowercase hex transaction hashes: first-8-last-8.
 ///
 /// Returns the redacted string.
 #[must_use]
-pub fn redact_decision_reason(reason: &str) -> String {
+pub fn redact_free_text(reason: &str) -> String {
     let (after_accounts, _) = crate::audit_log::redact::redact_account_strkeys_first5_last5(reason);
-    redact_tx_hashes(&after_accounts)
+    let (after_secrets, _) = crate::observability::redact_strkeys(&after_accounts);
+    redact_tx_hashes(&after_secrets)
 }
 
 /// Replace 64-character lowercase hex transaction hashes with
@@ -5221,27 +5239,27 @@ mod tests {
     }
 
     #[test]
-    fn redact_decision_reason_no_op_on_plain() {
-        let r = redact_decision_reason("operation succeeded");
+    fn redact_free_text_no_op_on_plain() {
+        let r = redact_free_text("operation succeeded");
         assert_eq!(r, "operation succeeded");
     }
 
     #[test]
-    fn redact_decision_reason_redacts_mixed_g_m_p_strkeys() {
+    fn redact_free_text_redacts_mixed_g_m_p_strkeys() {
         let reason = format!("g={ACCOUNT} m={MUXED_ACCOUNT} p={SIGNED_PAYLOAD}");
 
-        let out = redact_decision_reason(&reason);
+        let out = redact_free_text(&reason);
 
         assert_eq!(out, "g=GA5ZS...4KZVN m=MA3D5...ICBKU p=PA7QY...ABNWS");
     }
 
     #[test]
-    fn redact_decision_reason_redacts_pre_auth_tx_strkey() {
+    fn redact_free_text_redacts_pre_auth_tx_strkey() {
         let pre_auth_tx = pre_auth_tx_strkey();
         assert_eq!(pre_auth_tx.len(), 56);
         let reason = format!("signer={pre_auth_tx}");
 
-        let out = redact_decision_reason(&reason);
+        let out = redact_free_text(&reason);
 
         assert_eq!(
             out,
@@ -5250,12 +5268,71 @@ mod tests {
     }
 
     #[test]
-    fn redact_decision_reason_redacts_165_char_signed_payload() {
+    fn redact_free_text_replaces_a_secret_key_beside_an_account() {
+        use stellar_agent_test_support::testnet_strkeys::{
+            TESTNET_FIXTURE_SEED, VERSION_PRIVATE_KEY, strkey_from_seed,
+        };
+        let secret = strkey_from_seed(VERSION_PRIVATE_KEY, &TESTNET_FIXTURE_SEED);
+
+        let out = redact_free_text(&format!("key={secret} account={ACCOUNT}"));
+
+        assert_eq!(out, "key=[REDACTED] account=GA5ZS...4KZVN");
+    }
+
+    /// A secret key an operator types into a reason reaches no row, not even in
+    /// part: each constructor redacts before it bounds.
+    #[test]
+    fn a_secret_key_in_an_operator_reason_is_redacted_before_the_bound() {
+        use crate::audit_log::schema::{
+            PreviousState, RECORDED_STR_MAX, WINDOW_RESET_REASON_MAX, WipedAccrualRecord,
+        };
+        use stellar_agent_test_support::testnet_strkeys::{
+            TESTNET_FIXTURE_SEED, VERSION_PRIVATE_KEY, strkey_from_seed,
+        };
+        let secret = strkey_from_seed(VERSION_PRIVATE_KEY, &TESTNET_FIXTURE_SEED);
+        let halted = |reason: &str| AuditEntry::new_profile_halted("p", "now", Some(reason), "r");
+        let mpp =
+            |reason: &str| AuditEntry::new_mpp_state_reset("p", None, None, false, reason, "r");
+        let window = |reason: &str| {
+            let wiped = WipedAccrualRecord {
+                previous: PreviousState::Verified,
+                entry_count: 0,
+                buckets: Vec::new(),
+                truncated: false,
+                generation_before: None,
+                generation_after: 1,
+                retained_authorizations: 0,
+            };
+            AuditEntry::new_policy_window_state_reset("t", "p", reason, "r", "c", wiped, None)
+        };
+        let loss =
+            |reason: &str| AuditEntry::new_audit_outbox_loss_acknowledged(2, 1, reason, 0, 0);
+        type Construct<'a> = &'a dyn Fn(&str) -> AuditEntry;
+        let constructors: [(Construct<'_>, usize); 4] = [
+            (&halted, RECORDED_STR_MAX),
+            (&mpp, RECORDED_STR_MAX),
+            (&window, WINDOW_RESET_REASON_MAX),
+            (&loss, RECORDED_STR_MAX),
+        ];
+        for (construct, cap) in constructors {
+            for lead in [0, cap - 20] {
+                let lead = "-".repeat(lead);
+                let entry = construct(&format!("{lead}{secret}"));
+                assert!(!entry.truncated, "{entry:?}");
+                let row = serde_json::to_value(entry).unwrap();
+                assert_eq!(row["reason"], format!("{lead}[REDACTED]"), "{row}");
+            }
+        }
+        assert!(loss(&"-".repeat(RECORDED_STR_MAX + 1)).truncated);
+    }
+
+    #[test]
+    fn redact_free_text_redacts_165_char_signed_payload() {
         let signed_payload = long_signed_payload_strkey();
         assert_eq!(signed_payload.len(), 165);
         let reason = format!("signer={signed_payload}");
 
-        let out = redact_decision_reason(&reason);
+        let out = redact_free_text(&reason);
 
         assert_eq!(
             out,
@@ -6299,7 +6376,7 @@ mod tests {
                 "destination=GA5ZS...4KZVN approved",
             ),
         ] {
-            // The constructor must apply redact_decision_reason before storing.
+            // The constructor must apply redact_free_text before storing.
             let mut params = NewToolInvocation::new(
                 "stellar_pay",
                 "stellar:testnet",
@@ -6332,7 +6409,7 @@ mod tests {
         // Input shorter than 64 chars → returned as-is.
         let short = "abcdef0123456789abcdef01234567890123456789abcdef0123456789abcde";
         assert_eq!(short.len(), 63);
-        let out = redact_decision_reason(short);
+        let out = redact_free_text(short);
         assert_eq!(out, short);
     }
 
@@ -6341,7 +6418,7 @@ mod tests {
         // redact_tx_hashes only matches lowercase hex; uppercase must pass through.
         let upper_hex = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
         assert_eq!(upper_hex.len(), 64);
-        let out = redact_decision_reason(upper_hex);
+        let out = redact_free_text(upper_hex);
         assert_eq!(out, upper_hex, "uppercase 64-char hex must NOT be redacted");
     }
 
@@ -6350,7 +6427,7 @@ mod tests {
         // 65-char lowercase hex: should NOT match the 64-char pattern because the
         // 64-char window is followed by another hex char.
         let long_hex = "a".repeat(65);
-        let out = redact_decision_reason(&long_hex);
+        let out = redact_free_text(&long_hex);
         assert_eq!(
             out, long_hex,
             "65-char lowercase hex run must not be redacted (no isolated 64-char match)"
@@ -6363,7 +6440,7 @@ mod tests {
         let hash = "b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3";
         assert_eq!(hash.len(), 64);
         let reason = format!("tx={hash} done");
-        let out = redact_decision_reason(&reason);
+        let out = redact_free_text(&reason);
         assert!(
             !out.contains(hash),
             "exact 64-char hash must be redacted: {out}"
@@ -6384,7 +6461,7 @@ mod tests {
         let hash = "c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4";
         assert_eq!(hash.len(), 64);
         // No leading text: hash starts at byte 0.
-        let out = redact_decision_reason(hash);
+        let out = redact_free_text(hash);
         assert!(
             !out.contains(hash),
             "hash at position 0 must be redacted: {out}"
@@ -6400,7 +6477,7 @@ mod tests {
         let hash1 = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
         let hash2 = "f1e2d3c4b5a6f1e2d3c4b5a6f1e2d3c4b5a6f1e2d3c4b5a6f1e2d3c4b5a6f1e2";
         let reason = format!("from={hash1} to={hash2}");
-        let out = redact_decision_reason(&reason);
+        let out = redact_free_text(&reason);
         assert!(!out.contains(hash1), "first hash must be redacted");
         assert!(!out.contains(hash2), "second hash must be redacted");
         // Each must produce first-8 in the output.
@@ -8526,6 +8603,7 @@ mod tests {
             oversized.clone(),
             oversized,
             "resimulation",
+            PolicyDecision::RequireApproval,
             "req-1",
         );
         let EventKind::X402AuthorizationWithheld {
@@ -8541,7 +8619,7 @@ mod tests {
         assert_eq!(failure_stage, "resimulation");
         assert_eq!(entry.request_id, "req-1");
         assert_eq!(entry.tool, "stellar_x402_create_payment");
-        assert_eq!(entry.policy_decision, PolicyDecision::Allow);
+        assert_eq!(entry.policy_decision, PolicyDecision::RequireApproval);
         assert!(entry.arg_keys.is_empty());
     }
 
@@ -8572,6 +8650,7 @@ mod tests {
             "x".repeat(RECORDED_STR_MAX * 2),
             true,
             true,
+            PolicyDecision::Allow,
             "request-2",
         );
         let receipt = AuditEntry::new_mpp_receipt_observed(

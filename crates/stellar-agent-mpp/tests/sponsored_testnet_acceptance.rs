@@ -817,6 +817,7 @@ async fn owner_signed_v1_period_cap_refuses_charge_before_signing() {
                     withheld.failure_stage,
                     withheld.key_access_began,
                     withheld.policy_budget_consumed,
+                    PolicyDecision::Deny(withheld.failure_stage.to_owned()),
                     "v1-cap-refusal",
                 ))
                 .expect("withheld audit row");

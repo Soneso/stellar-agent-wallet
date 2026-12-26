@@ -149,6 +149,14 @@ pub(crate) fn payment(destination: MuxedAccount, amount: i64) -> OperationBody {
     })
 }
 
+/// The classic asset `USDC` issued by `OTHER`.
+fn usdc() -> Asset {
+    Asset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
+        asset_code: stellar_xdr::AssetCode4(*b"USDC"),
+        issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(OTHER))),
+    })
+}
+
 fn native_contract() -> [u8; 32] {
     let id = CanonicalAsset::Native
         .sac_contract_id(TESTNET_PASSPHRASE)
@@ -263,6 +271,8 @@ pub(crate) struct Account {
     pub bad_xdr: bool,
     /// The codes of the trustlines it holds on assets issued by `OTHER`.
     pub trustlines: Vec<[u8; 4]>,
+    /// The number of its own entries that others sponsor.
+    pub num_sponsored: u32,
 }
 
 /// The trustline entry of a trustline key `key` the fixture account holds.
@@ -427,7 +437,15 @@ fn account_entry(key: [u8; 32], fixture: &Account) -> String {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap(),
-        ext: AccountEntryExt::V0,
+        ext: AccountEntryExt::V1(stellar_xdr::AccountEntryExtensionV1 {
+            liabilities: stellar_xdr::Liabilities::default(),
+            ext: stellar_xdr::AccountEntryExtensionV1Ext::V2(
+                stellar_xdr::AccountEntryExtensionV2 {
+                    num_sponsored: fixture.num_sponsored,
+                    ..Default::default()
+                },
+            ),
+        }),
     })
     .to_xdr_base64(Limits::none())
     .unwrap()
@@ -2451,28 +2469,83 @@ async fn the_fee_is_subtracted_once() {
     );
 }
 
-/// A native asset contract transfer keeps its contract address and adds no
-/// reserve debit before a later classic payment.
+/// A native asset contract transfer reduces the balance of a later classic
+/// payment and of a later transfer in the same call.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
-async fn a_native_contract_transfer_does_not_count_against_the_reserve() {
+async fn a_native_contract_transfer_counts_against_the_reserve_of_later_payments() {
     let fx = Fixture::new(reserve_rules()).await;
-    fx.account(fx.key, RESERVE + 200 + 10 * XLM, None);
-    signed(
-        &fx.sign(fx.tx(vec![
-            invoke(vec![fx.transfer(A, (10 * XLM).into())]),
-            payment(muxed(A, None), 10 * XLM),
-        ]))
-        .await,
+    let transfer = || fx.transfer(A, (10 * XLM).into());
+    for (case, fee, bodies) in [
+        (
+            "a classic payment",
+            200,
+            vec![invoke(vec![transfer()]), payment(muxed(A, None), 10 * XLM)],
+        ),
+        (
+            "a transfer in the same call",
+            100,
+            vec![invoke(vec![transfer(), transfer()])],
+        ),
+    ] {
+        let exact = RESERVE + fee + 20 * XLM;
+        fx.account(fx.key, exact, None);
+        signed(&fx.sign(fx.tx(bodies.clone())).await);
+        fx.account(fx.key, exact - 1, None);
+        assert_eq!(
+            refused(&fx.sign(fx.tx(bodies)).await).0,
+            "policy.deny.minimum_reserve_breached",
+            "{case}"
+        );
+    }
+}
+
+/// An account whose entries are all sponsored has no reserve, so a balance
+/// that pays the fee signs a payment in another asset. A fee one stroop above
+/// the balance refuses it.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn a_fee_above_the_balance_refuses_without_a_reserve() {
+    let fx = Fixture::new(reserve_rules()).await;
+    let sponsored = |balance| {
+        fx.serve(
+            fx.key,
+            Account {
+                balance,
+                num_sponsored: 2,
+                ..Default::default()
+            },
+        );
+    };
+    let one = || {
+        fx.tx(vec![OperationBody::Payment(PaymentOp {
+            destination: muxed(A, None),
+            asset: usdc(),
+            amount: XLM,
+        })])
+    };
+    sponsored(100);
+    signed(&fx.sign(one()).await);
+    sponsored(99);
+    assert_eq!(
+        refused(&fx.sign(one()).await).0,
+        "policy.deny.minimum_reserve_breached"
     );
 }
 
-struct InnerView;
+/// An account with one subentry and the given selling liabilities.
+struct InnerView {
+    selling_liabilities: i128,
+}
 
 impl AccountReservesView for InnerView {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        3 * base_reserve_stroops
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, stellar_agent_core::policy::v1::AccountReserveLookupError> {
+        Ok(i128::from(3 * base_reserve_stroops) + self.selling_liabilities)
     }
 
     fn balance_stroops(
@@ -2501,8 +2574,13 @@ impl AccountReservesView for InnerView {
 struct BrokenView;
 
 impl AccountReservesView for BrokenView {
-    fn reserves_stroops(&self, _: i64) -> i64 {
-        0
+    fn unspendable_native_stroops(
+        &self,
+        _: i64,
+    ) -> Result<i128, stellar_agent_core::policy::v1::AccountReserveLookupError> {
+        Err(stellar_agent_core::policy::v1::AccountReserveLookupError {
+            detail: "malformed liabilities".into(),
+        })
     }
 
     fn balance_stroops(
@@ -2514,40 +2592,50 @@ impl AccountReservesView for BrokenView {
     }
 }
 
-/// The spent view subtracts exactly, floors at zero, propagates a balance
-/// error and delegates reserves, observation, reservations and trustlines.
-/// The subentries earlier operations open raise its reserve, and their
-/// trustlines and another source's trustline answer held.
+/// The spent view subtracts exactly, also below zero, propagates the errors
+/// of the balance and the reserve, and delegates reserves, observation,
+/// reservations and trustlines. A difference outside `i64` is an error.
+/// The subentries earlier operations open raise its reserve, and a sum above
+/// the largest amount is an error. Their trustlines and another source's
+/// trustline answer held.
 #[test]
 fn spent_view_delegates_and_propagates_errors() {
     use super::SpentAccountView;
+    let inner = InnerView {
+        selling_liabilities: 0,
+    };
     let opened = vec!["EURC:G".to_owned()];
     let view = |spent_stroops| SpentAccountView {
-        inner: &InnerView,
+        inner: &inner,
         spent_stroops,
         opened_subentries: 0,
         opened_trustlines: &[],
         other_source: false,
     };
     assert_eq!(view(30).balance_stroops().unwrap(), 70);
-    assert_eq!(view(101).balance_stroops().unwrap(), 0);
+    assert_eq!(view(101).balance_stroops().unwrap(), -1);
     assert_eq!(view(-1).balance_stroops().unwrap(), 101);
-    assert!(view(i128::MIN).balance_stroops().is_err());
-    assert_eq!(view(0).reserves_stroops(5), 15);
-    assert_eq!(view(0).observation(), InnerView.observation());
+    for unrepresentable in [i128::MIN, i128::MAX] {
+        assert_eq!(
+            view(unrepresentable).balance_stroops().unwrap_err().detail,
+            "the balance after earlier debits is not representable"
+        );
+    }
+    assert_eq!(view(0).unspendable_native_stroops(5).unwrap(), 15);
+    assert_eq!(view(0).observation(), inner.observation());
     assert_eq!(view(0).effective_native_reservations_stroops(), Some(6));
     assert_eq!(
         view(0).holds_trustline("USDC:G", TESTNET_PASSPHRASE),
         Some(false)
     );
     let after = |other_source| SpentAccountView {
-        inner: &InnerView,
+        inner: &inner,
         spent_stroops: 0,
         opened_subentries: 2,
         opened_trustlines: &opened,
         other_source,
     };
-    assert_eq!(after(false).reserves_stroops(5), 25);
+    assert_eq!(after(false).unspendable_native_stroops(5).unwrap(), 25);
     assert_eq!(
         after(false).holds_trustline("EURC:G", TESTNET_PASSPHRASE),
         Some(true)
@@ -2560,6 +2648,23 @@ fn spent_view_delegates_and_propagates_errors() {
         after(true).holds_trustline("USDC:G", TESTNET_PASSPHRASE),
         Some(true)
     );
+    // Three reserves of 5 and the liabilities give the largest amount, so an
+    // opened subentry gives one above it.
+    let largest = InnerView {
+        selling_liabilities: i128::MAX - 15,
+    };
+    let opening = |opened_subentries| SpentAccountView {
+        inner: &largest,
+        spent_stroops: 0,
+        opened_subentries,
+        opened_trustlines: &[],
+        other_source: false,
+    };
+    assert_eq!(opening(0).unspendable_native_stroops(5).unwrap(), i128::MAX);
+    assert_eq!(
+        opening(1).unspendable_native_stroops(5).unwrap_err().detail,
+        "the unspendable native balance after earlier operations is not representable"
+    );
     let broken = SpentAccountView {
         inner: &BrokenView,
         spent_stroops: 0,
@@ -2570,6 +2675,10 @@ fn spent_view_delegates_and_propagates_errors() {
     assert_eq!(
         broken.balance_stroops().unwrap_err().detail,
         "no native balance"
+    );
+    assert_eq!(
+        broken.unspendable_native_stroops(5).unwrap_err().detail,
+        "malformed liabilities"
     );
 }
 
@@ -3480,12 +3589,8 @@ async fn each_approvable_kind_persists_its_own_summary() {
             );
         }
     };
-    let usdc = Asset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
-        asset_code: stellar_xdr::AssetCode4(*b"USDC"),
-        issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(OTHER))),
-    });
     let path = OperationBody::PathPaymentStrictSend(stellar_xdr::PathPaymentStrictSendOp {
-        send_asset: usdc,
+        send_asset: usdc(),
         send_amount: 11 * XLM,
         destination: muxed(A, Some(7)),
         dest_asset: Asset::Native,
@@ -3623,17 +3728,13 @@ async fn an_unusable_recorded_attestation_refuses_uniformly() {
 #[serial_test::serial]
 async fn integration_value_cases_keep_their_outcomes() {
     use stellar_agent_core::policy::v1::criteria::asset_allowlist::AssetAllowlistCriterion;
-    let usdc = Asset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
-        asset_code: stellar_xdr::AssetCode4(*b"USDC"),
-        issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(OTHER))),
-    });
     let allowlist =
         AssetAllowlistCriterion::new(vec![format!("USDC:{}", g(OTHER)), "native".into()]).unwrap();
     let fx = Fixture::new(pay_rule(vec![Box::new(allowlist)])).await;
     signed(
         &fx.sign(fx.tx(vec![OperationBody::Payment(PaymentOp {
             destination: muxed(A, None),
-            asset: usdc,
+            asset: usdc(),
             amount: XLM,
         })]))
         .await,

@@ -655,10 +655,13 @@ pub enum DenyReason {
         /// The raw counterparty value (un-redacted; see module-level note).
         value: String,
     },
-    /// The operation would leave the account below the Stellar minimum reserve.
+    /// The operation would leave the account below what the network does not
+    /// let it spend, its minimum reserve and its selling liabilities, plus any
+    /// configured margin.
     MinimumReserveBreached {
-        /// Required reserve in stroops: the observed account reserve plus
-        /// newly opened subentry reserves and any configured margin.
+        /// Required reserve in stroops: the observed account reserve,
+        /// sponsorship included, and selling liabilities, plus newly opened
+        /// subentry reserves and any configured margin.
         ///
         /// `i128` because the debit that produced this figure may include an
         /// i128 token quantity; serialized as a decimal string at the wire

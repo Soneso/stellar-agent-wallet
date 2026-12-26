@@ -91,7 +91,8 @@ pub(crate) const APPROVAL_ID: &str = "Approval id that the payment command or th
 pub(crate) const AUTHORIZATION_ID: &str =
     "The `authorization_id` that `mpp charge authorize` returned";
 
-pub(crate) const AUDIT_REASON: &str = "Your reason, stored in the audit log";
+pub(crate) const AUDIT_REASON: &str =
+    "Your reason, stored in the audit log; a secret key in it is replaced with `[REDACTED]`";
 
 pub(crate) const HOME_DOMAIN: &str =
     "Domain in lowercase ASCII, for example `testanchor.stellar.org`";

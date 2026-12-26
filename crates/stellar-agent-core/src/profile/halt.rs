@@ -23,7 +23,9 @@
 //! `halted_at` is an RFC 3339 UTC timestamp with second precision, a date
 //! that exists in the calendar, from 1970 to 2099. `reason` is optional; when
 //! present, it must contain non-whitespace text, be at most
-//! [`HALT_REASON_MAX_CHARS`] characters, and hold no control character.
+//! [`HALT_REASON_MAX_CHARS`] characters, and hold no control character. A new
+//! marker holds the reason after [`redact_free_text`], because every refusal
+//! and every status of the halted profile shows it.
 //!
 //! # Fail-closed reads
 //!
@@ -60,6 +62,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::audit_log::entry::redact_free_text;
 use crate::error::{ValidationError, WalletError};
 use crate::profile::name::validate_path_component_ascii_safe;
 use crate::profile::schema::canonical_data_root;
@@ -92,7 +95,7 @@ const HALT_EXTENSION: &str = "halt";
 pub struct HaltMarker {
     /// When the halt was set, RFC 3339 UTC with second precision.
     pub halted_at: String,
-    /// The operator's reason, when one was given.
+    /// The operator's reason, when one was given. [`Self::new`] redacts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -112,7 +115,9 @@ impl HaltMarker {
         )
     }
 
-    /// Builds a marker from its parts, validating both.
+    /// Builds a marker from its parts, validating both. The reason is validated
+    /// as typed and then redacted with [`redact_free_text`], which never makes it
+    /// longer.
     ///
     /// # Errors
     ///
@@ -121,8 +126,9 @@ impl HaltMarker {
     /// exists, and
     /// [`HaltError::InvalidReason`] as for [`Self::now`].
     pub fn new(halted_at: String, reason: Option<String>) -> Result<Self, HaltError> {
-        let marker = Self { halted_at, reason };
+        let mut marker = Self { halted_at, reason };
         marker.validate()?;
+        marker.reason = marker.reason.as_deref().map(redact_free_text);
         Ok(marker)
     }
 
@@ -739,6 +745,30 @@ mod tests {
         ));
         assert!(validate_halt_reason("line\nbreak").is_err());
         assert!(HaltMarker::now(Some("\u{7}".to_owned())).is_err());
+    }
+
+    /// A secret key in the reason reaches neither the marker file nor a refusal.
+    /// The limit counts the reason as typed.
+    #[test]
+    fn a_secret_key_in_the_reason_is_redacted_after_validation() {
+        let secret = stellar_agent_test_support::rejected_value::seed_marker();
+        let root = tempfile::tempdir().unwrap();
+        let halted = marker(Some(&format!("leaked {secret}")));
+        assert_eq!(halted.reason.as_deref(), Some("leaked [REDACTED]"));
+        let path = write_halt(root.path(), "alice", &halted).unwrap();
+        let file = std::fs::read_to_string(path).unwrap();
+        assert!(file.contains("leaked [REDACTED]") && !file.contains(&secret));
+        let refusal = ensure_not_halted_in(root.path(), "alice").unwrap_err();
+        assert!(
+            refusal.to_string().contains("leaked [REDACTED]"),
+            "{refusal}"
+        );
+
+        let filler = "-".repeat(HALT_REASON_MAX_CHARS + 1 - secret.len());
+        assert!(matches!(
+            HaltMarker::now(Some(format!("{filler}{secret}"))),
+            Err(HaltError::InvalidReason(_))
+        ));
     }
 
     #[test]

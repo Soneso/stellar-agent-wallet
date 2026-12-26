@@ -31,7 +31,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use stellar_agent_core::audit_log::verify::read_bounded;
-use stellar_agent_core::regular_file::{FinalLink, open_regular_file};
+use stellar_agent_core::regular_file::{FileAccess, FinalLink, open_regular_file};
 use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::scanner::{ScanError, TScalarStyle};
 
@@ -269,8 +269,12 @@ pub fn read_toolset_md(dir: &Path) -> Result<Vec<u8>, ToolsetFormatError> {
     let io_error = |e: std::io::Error| ToolsetFormatError::Io {
         detail: e.to_string(),
     };
-    let file = open_regular_file(&dir.join(TOOLSET_MD_FILE_NAME), FinalLink::Refuse)
-        .map_err(|e| io_error(e.into()))?;
+    let file = open_regular_file(
+        &dir.join(TOOLSET_MD_FILE_NAME),
+        FinalLink::Refuse,
+        FileAccess::Read,
+    )
+    .map_err(|e| io_error(e.into()))?;
     match read_bounded(&file, MAX_FILE_BYTES).map_err(io_error)? {
         Some(bytes) => Ok(bytes),
         None => Err(ToolsetFormatError::ToolsetFileTooLarge {

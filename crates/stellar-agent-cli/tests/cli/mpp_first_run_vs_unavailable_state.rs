@@ -50,6 +50,7 @@ use serde_json::Value;
 use serial_test::serial;
 use sha2::{Digest as _, Sha256};
 use stellar_agent_test_support::profile_fixtures::noop_profile_toml;
+use stellar_agent_test_support::rejected_value::seed_marker;
 
 /// The profile every test here serves under.
 const PROFILE: &str = "mpp-first-run";
@@ -742,6 +743,7 @@ fn mpp_reset_requires_acknowledgement_and_audits_recovery() {
     assert!(!state_path(home.path()).exists());
     let rollback = run_cli(home.path(), &status_args(), None);
     assert!(rollback.message_field().contains("profile reset-mpp-state"));
+    let reason = format!("recovery {}", seed_marker());
     let reset = run_cli(
         home.path(),
         &[
@@ -750,12 +752,13 @@ fn mpp_reset_requires_acknowledgement_and_audits_recovery() {
             "--profile",
             PROFILE,
             "--reason",
-            "recovery",
+            &reason,
             "--acknowledge",
         ],
         None,
     );
     assert_eq!(reset.code, 0, "{} {}", reset.stdout, reset.stderr);
+    assert_eq!(reset.json()["data"]["reason"], "recovery [REDACTED]");
     assert_eq!(reset.json()["data"]["discarded_generation"], 5);
     assert_eq!(reset.json()["data"]["carried_records"], 0);
     assert!(reset.json()["data"]["carried_generation"].is_null());
@@ -775,7 +778,7 @@ fn mpp_reset_requires_acknowledgement_and_audits_recovery() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["profile"], PROFILE);
     assert_eq!(rows[0]["discarded_generation"], 5);
-    assert_eq!(rows[0]["reason"], "recovery");
+    assert_eq!(rows[0]["reason"], "recovery [REDACTED]");
 }
 
 /// HMAC-SHA256 of the MPP state file: the domain the store authenticates

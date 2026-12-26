@@ -22,6 +22,7 @@ use serde_json::Value;
 
 use crate::envelope_decode::ClassicMemo;
 use crate::policy::v1::EvalContext;
+use crate::policy::v1::asset_equivalence::assets_equivalent;
 use crate::policy::v1::bundle::InnerOpDescriptor;
 use crate::policy::v1::criteria::amount_extract::{
     AmountTool, resolve_pay_or_create_account_stroops,
@@ -324,17 +325,15 @@ impl ActionKind {
 
 impl ValueLeg {
     /// Whether this leg is a native-XLM debit: a debit-carrying leg
-    /// ([`ActionKind::carries_debit`]) whose asset is the canonical `"native"`.
-    ///
-    /// This network-free predicate recognizes native aliases. Account balance
-    /// criteria also recognize the native asset contract on their network.
+    /// ([`ActionKind::carries_debit`]) whose asset is a native alias or the
+    /// native asset contract of the network of `network_passphrase`.
     #[must_use]
-    pub fn is_native_debit(&self) -> bool {
+    pub fn is_native_debit(&self, network_passphrase: &str) -> bool {
         self.kind.carries_debit()
             && self
                 .asset
                 .as_deref()
-                .is_some_and(|a| asset_normalise(a) == "native")
+                .is_some_and(|asset| assets_equivalent(asset, "native", network_passphrase))
     }
 }
 
@@ -637,6 +636,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::profile::caip2::TESTNET_PASSPHRASE;
 
     #[test]
     fn read_only_and_value_and_opaque_construct_and_compare() {
@@ -1047,7 +1047,10 @@ mod tests {
             asset: Some("XLM".into()),
             destination: None,
         };
-        assert!(native.is_native_debit(), "XLM normalises to native debit");
+        assert!(
+            native.is_native_debit(TESTNET_PASSPHRASE),
+            "XLM normalises to native debit"
+        );
 
         let token = ValueLeg {
             kind: ActionKind::Payment,
@@ -1056,7 +1059,7 @@ mod tests {
             destination: None,
         };
         assert!(
-            !token.is_native_debit(),
+            !token.is_native_debit(TESTNET_PASSPHRASE),
             "a token move is not a native debit"
         );
 
@@ -1066,7 +1069,10 @@ mod tests {
             asset: Some("native".into()),
             destination: None,
         };
-        assert!(!claim.is_native_debit(), "an inbound claim is not a debit");
+        assert!(
+            !claim.is_native_debit(TESTNET_PASSPHRASE),
+            "an inbound claim is not a debit"
+        );
     }
 
     #[test]

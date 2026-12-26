@@ -95,11 +95,14 @@ use std::{
 };
 
 use sha2::{Digest as _, Sha256};
+use zeroize::Zeroizing;
 
 use crate::file_lock::FileIdentity;
+use crate::regular_file::FileAccess;
 
 use super::outbox::effective_parent;
 use super::{
+    carriers::entry_exists,
     chain::compute_entry_hash,
     entry::AuditEntry,
     rotation::{oldest_retained_seed, read_prune_marker},
@@ -107,10 +110,10 @@ use super::{
     signer_set::{
         ObservedSignerSet, RuleAccount, SignerSetSnapshotV2, SignerSetView, SignerSetViewPayload,
     },
-    verify::{VerifyError, WalkedRows},
+    verify::{VerifyError, WalkedRows, open_regular_file},
     writer::{
-        AuditWriter, collect_sorted_rotated_siblings, prune_marker_path, utf8_log_file_name,
-        wait_out_transient_rotation_window,
+        AuditWriter, collect_sorted_rotated_siblings, is_blank_line, parse_row, prune_marker_path,
+        utf8_log_file_name, wait_out_transient_rotation_window,
     },
 };
 
@@ -617,7 +620,7 @@ pub struct AuditReader {
     /// When `Some`, every scan checks each walked file's chain-root sidecar
     /// under it, with the check `verify_log` applies. When `None`, the
     /// sidecars are not checked; the hash chain still is.
-    hmac_key: Option<[u8; 32]>,
+    hmac_key: Option<Zeroizing<[u8; 32]>>,
 }
 
 impl AuditReader {
@@ -629,7 +632,10 @@ impl AuditReader {
     /// a poisoned mutex fails that scan with [`AuditLogIntegrityError::Io`].
     #[must_use]
     pub fn new(writer: Arc<Mutex<AuditWriter>>, hmac_key: Option<[u8; 32]>) -> Self {
-        Self { writer, hmac_key }
+        Self {
+            writer,
+            hmac_key: hmac_key.map(Zeroizing::new),
+        }
     }
 
     /// Acquires the shared writer's guard for one scan.
@@ -666,10 +672,10 @@ impl AuditReader {
         let writer = self.lock_writer()?;
         super::verify::verify_log_within(
             writer.path(),
-            self.hmac_key.as_ref(),
+            self.hmac_key.as_deref(),
             writer.end_offset(),
         )?;
-        for file in bounded_files(&writer, self.hmac_key.as_ref())? {
+        for file in bounded_files(&writer, self.hmac_key.as_deref())? {
             let found = file?.rows.iter().any(|(_, entry)| {
                 entry.request_id == request_id
                     && matches!(entry.event_kind, EventKind::ChannelPoolInitialised { .. })
@@ -734,7 +740,7 @@ impl AuditReader {
     /// - [`AuditLogIntegrityError::HmacSidecarMissing`]: HMAC key provided
     ///   but per-file sidecar is absent (integrity violation).
     /// - [`AuditLogIntegrityError::ParseError`]: a log line inside the bound
-    ///   could not be parsed as an [`AuditEntry`], or a version-2 state row
+    ///   is not a row the writer writes, or a version-2 state row
     ///   carries a malformed snapshot.
     /// - [`AuditLogIntegrityError::PathContract`]: the log path is a root or
     ///   empty path, or has no valid UTF-8 file name.
@@ -756,7 +762,7 @@ impl AuditReader {
             smart_account_redacted,
             account_digest,
         };
-        for file in bounded_files(&writer, self.hmac_key.as_ref())? {
+        for file in bounded_files(&writer, self.hmac_key.as_deref())? {
             let file = file?;
             if let Some(payload) = latest_signer_set_view(&file, key)? {
                 return Ok(Some(payload));
@@ -811,7 +817,7 @@ impl AuditReader {
         let account = RowAccount::from(account);
         let writer = self.lock_writer()?;
         let mut without_digest = None;
-        for file in bounded_files(&writer, self.hmac_key.as_ref())? {
+        for file in bounded_files(&writer, self.hmac_key.as_deref())? {
             let latest = latest_pin_records(&file?, rule_id, &account)?;
             if latest.with_digest.is_some() {
                 return Ok(latest.with_digest);
@@ -860,7 +866,7 @@ impl AuditReader {
         &self,
     ) -> Result<Vec<(u32, String, ContextRulePinRecord)>, AuditLogIntegrityError> {
         let writer = self.lock_writer()?;
-        all_pin_records(bounded_files(&writer, self.hmac_key.as_ref())?)
+        all_pin_records(bounded_files(&writer, self.hmac_key.as_deref())?)
     }
 
     /// Returns the set of context-rule IDs that the local audit log records as
@@ -899,7 +905,7 @@ impl AuditReader {
         let writer = self.lock_writer()?;
         let mut created: BTreeSet<(u32, RowAccount)> = BTreeSet::new();
         let mut deleted = DeletedRules::default();
-        for file in bounded_files(&writer, self.hmac_key.as_ref())? {
+        for file in bounded_files(&writer, self.hmac_key.as_deref())? {
             for (_, entry) in &file?.rows {
                 deleted.collect(entry);
                 if matches!(
@@ -958,7 +964,7 @@ impl AuditReader {
             std::collections::HashMap::new();
         let mut cancelled_or_executed: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        for file in bounded_files(&writer, self.hmac_key.as_ref())? {
+        for file in bounded_files(&writer, self.hmac_key.as_deref())? {
             for (_, entry) in &file?.rows {
                 match &entry.event_kind {
                     EventKind::SaTimelockScheduled {
@@ -1107,13 +1113,15 @@ pub(super) fn collect_files_newest_first(
     log_path: &Path,
 ) -> Result<Vec<PathBuf>, AuditLogIntegrityError> {
     let chain = scan_files_newest_first(log_path)?;
-    if chain.len() > 1 && !chain[0].exists() {
-        return wait_out_transient_rotation_window(
-            log_path,
-            chain,
-            |chain: &Vec<PathBuf>| !chain[0].exists(),
-            || scan_files_newest_first(log_path),
-        );
+    let active_is_absent = |chain: &Vec<PathBuf>| {
+        entry_exists(&chain[0])
+            .map(|exists| !exists)
+            .map_err(AuditLogIntegrityError::Io)
+    };
+    if chain.len() > 1 && active_is_absent(&chain)? {
+        return wait_out_transient_rotation_window(log_path, chain, active_is_absent, || {
+            scan_files_newest_first(log_path)
+        });
     }
     Ok(chain)
 }
@@ -1241,6 +1249,10 @@ fn read_audit_dir_for_test(
 /// is not the entry the next newer file chains from, or whose first entry
 /// does not chain from the segment start the writer holds.
 const BRIDGE_MISMATCH_REASON: &str = "bridge_mismatch";
+
+/// [`AuditLogIntegrityError::ChainBroken`] reason for an entry that does not
+/// name the hash of the entry before it, from this reader and from the verifier.
+pub(super) const PREVIOUS_HASH_MISMATCH_REASON: &str = "previous_entry_hash_mismatch";
 
 /// [`AuditLogIntegrityError::ChainBroken`] reason for an active file whose
 /// last entry inside the bound is not the writer's tip.
@@ -1438,7 +1450,7 @@ impl BoundedFiles<'_> {
     /// Reads the active file, the first item of every walk.
     fn read_active(&mut self, path: &Path) -> Result<BoundedFile, AuditLogIntegrityError> {
         let name = basename(path);
-        if !path.exists() {
+        if !entry_exists(path)? {
             // A writer always creates the active file, so its absence beside
             // archives is a gap, never permission to read archived rows as the
             // newest state.
@@ -1480,7 +1492,7 @@ impl BoundedFiles<'_> {
     /// starts.
     fn read_archive(&mut self, path: &Path) -> Result<BoundedFile, AuditLogIntegrityError> {
         let name = basename(path);
-        if !path.exists() {
+        if !entry_exists(path)? {
             return Err(AuditLogIntegrityError::RotationGap { file: name });
         }
         let read = read_file_rows(path, None, None, self.hmac_key)?;
@@ -1529,7 +1541,7 @@ fn read_file_rows(
     let name = basename(path);
     #[cfg(test)]
     row_file_visits::record_open(&name, row_file_visits::LOOKUP_WALK);
-    let file = open_regular_file(path)?;
+    let file = open_regular_file(path, FileAccess::Read)?;
     let mut reader = BufReader::new(file.take(limit.unwrap_or(u64::MAX)));
     let mut rows = Vec::new();
     let mut expected_prev = first_prev.map(str::to_owned);
@@ -1553,7 +1565,7 @@ fn read_file_rows(
         if limit.is_some() && raw.last() != Some(&b'\n') {
             return Err(chain_broken(&name, line_number, TIP_MISMATCH_REASON));
         }
-        if raw.iter().all(u8::is_ascii_whitespace) {
+        if is_blank_line(&raw) {
             continue;
         }
         let parse_error = |detail: String| AuditLogIntegrityError::ParseError {
@@ -1562,12 +1574,8 @@ fn read_file_rows(
         };
         #[cfg(test)]
         row_file_visits::record_row();
-        let entry: AuditEntry = serde_json::from_slice(&raw).map_err(|e| {
-            parse_error(format!(
-                "the entry {}",
-                crate::redact::describe_json_error(&e)
-            ))
-        })?;
+        let (entry, _) =
+            parse_row(&raw).map_err(|detail| parse_error(format!("the entry {detail}")))?;
         let body = entry
             .canonical_json_body()
             .map_err(|e| parse_error(e.to_string()))?;
@@ -1583,7 +1591,7 @@ fn read_file_rows(
             let reason = if rows.is_empty() {
                 BRIDGE_MISMATCH_REASON
             } else {
-                "previous_entry_hash mismatch"
+                PREVIOUS_HASH_MISMATCH_REASON
             };
             return Err(chain_broken(&name, line_number, reason));
         }
@@ -1853,15 +1861,6 @@ fn extract_signer_set_view(kind: &EventKind, key: SignerSetKey<'_>) -> Option<Si
         }
         _ => None,
     }
-}
-
-/// Opens a path as a regular file (rejects symlinks and directories).
-fn open_regular_file(path: &Path) -> Result<std::fs::File, AuditLogIntegrityError> {
-    let metadata = std::fs::symlink_metadata(path).map_err(AuditLogIntegrityError::Io)?;
-    if !metadata.file_type().is_file() {
-        return Err(AuditLogIntegrityError::NonRegularFileLogPath);
-    }
-    std::fs::File::open(path).map_err(AuditLogIntegrityError::Io)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2411,7 +2410,7 @@ impl SettlementIndex {
         // is not the one the tip names, or is shorter than the tip discards
         // the view, and the walk answers with its own refusal.
         let opened = listing.split_first().and_then(|(active, archives)| {
-            open_regular_file(active)
+            open_regular_file(active, FileAccess::Read)
                 .ok()
                 .filter(|opened| tip.names_opened(opened))
                 .map(|opened| (active, archives, opened))
@@ -2549,7 +2548,7 @@ fn read_pending_row(
 
     #[cfg(test)]
     row_file_visits::record_open(&basename(path), row_file_visits::LOOKUP_ROW);
-    let mut file = open_regular_file(path).ok()?;
+    let mut file = open_regular_file(path, FileAccess::Read).ok()?;
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut raw = vec![0u8; usize::try_from(len).ok()?];
     file.read_exact(&mut raw).ok()?;
@@ -3281,7 +3280,11 @@ mod tests {
         std::fs::write(&archive, changed).unwrap();
         assert!(matches!(
             try_value_action_settlement(&guard, SETTLE_ENVELOPE),
-            Err(AuditLogIntegrityError::ChainBroken { line: 3, .. })
+            Err(AuditLogIntegrityError::ChainBroken {
+                line: 3,
+                reason: "previous_entry_hash_mismatch",
+                ..
+            })
         ));
         assert!(matches!(
             try_submission_receipt_cleared_exists(&guard, SETTLE_ENVELOPE),
@@ -6371,29 +6374,52 @@ mod tests {
 
     // ── 34. Non-regular file at log path → NonRegularFileLogPath ──────────────
 
+    /// A link, with or without a target, and a FIFO refuse at the active path,
+    /// with and without archives, and at an archive's path. A link without a
+    /// target is never taken for a missing file.
     #[cfg(unix)]
     #[test]
-    fn symlink_at_log_path_returns_non_regular_file_error() {
+    fn a_walk_refuses_a_log_file_that_is_not_regular() {
         use std::os::unix::fs::symlink;
+        use stellar_agent_test_support::fifo::{make_fifo, run_without_waiting};
 
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("audit.jsonl");
-        let target = dir.path().join("does_not_exist_target");
+        for place in ["active file", "only file", "archive"] {
+            for planted in ["link", "link without a target", "fifo"] {
+                let dir = TempDir::new().unwrap();
+                let path = tmp_log(&dir);
+                let writer = open_writer(path.clone());
+                {
+                    let mut w = writer.lock().unwrap();
+                    write_event(&mut w, baselined_event(1, "CDABC...12345", 2, 2));
+                    if place != "only file" {
+                        w.force_rotate_for_test().unwrap();
+                        write_event(&mut w, baselined_event(1, "CDABC...12345", 3, 2));
+                    }
+                }
+                drop(writer);
+                let replaced = if place == "archive" {
+                    collect_files_newest_first(&path).unwrap().remove(1)
+                } else {
+                    path.clone()
+                };
+                let moved = dir.path().join("moved");
+                std::fs::rename(&replaced, &moved).unwrap();
+                match planted {
+                    "link" => symlink(&moved, &replaced).unwrap(),
+                    "link without a target" => {
+                        symlink(dir.path().join("absent"), &replaced).unwrap();
+                    }
+                    _ => make_fifo(&replaced),
+                }
 
-        // Create a dangling symlink at the log path.
-        symlink(&target, &path).unwrap();
-
-        // Every walk reads a file through `read_file_rows`, which opens it with
-        // `open_regular_file`; that open rejects the symlink.
-        let result = read_file_rows(&path, None, None, None);
-
-        match result {
-            Err(AuditLogIntegrityError::NonRegularFileLogPath) => {}
-            Err(AuditLogIntegrityError::Io(_)) => {
-                // Acceptable: some OS configurations return an Io error when
-                // symlink_metadata fails on a dangling symlink.
+                let refusal = run_without_waiting(&replaced, move || {
+                    unbounded_files(&path).unwrap().find_map(Result::err)
+                });
+                assert!(
+                    matches!(refusal, Some(AuditLogIntegrityError::NonRegularFileLogPath)),
+                    "{planted} at the {place}: {refusal:?}"
+                );
             }
-            other => panic!("expected NonRegularFileLogPath or Io for symlink, got: {other:?}"),
         }
     }
 

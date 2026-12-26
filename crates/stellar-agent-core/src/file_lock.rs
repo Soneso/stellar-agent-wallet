@@ -19,7 +19,7 @@ pub fn try_lock_existing(path: &std::path::Path) -> Result<Option<HeldFileLock>,
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        options.share_mode(1 | 2);
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     }
     let file = match options.open(path) {
         Ok(file) => file,
@@ -28,6 +28,17 @@ pub fn try_lock_existing(path: &std::path::Path) -> Result<Option<HeldFileLock>,
     };
     HeldFileLock::try_lock(file).map(Some)
 }
+
+/// Windows `CreateFileW` share mode that lets other handles read the file.
+///
+/// A handle opened without `FILE_SHARE_DELETE` keeps the file from being
+/// renamed or deleted while it is open.
+#[cfg(windows)]
+pub(crate) const FILE_SHARE_READ: u32 = 1;
+
+/// Windows `CreateFileW` share mode that lets other handles write the file.
+#[cfg(windows)]
+pub(crate) const FILE_SHARE_WRITE: u32 = 2;
 
 /// POSIX owner-only read/write file creation mode (`rw-------`, `0o600`).
 pub const OWNER_READ_WRITE_MODE: u32 = 0o600;

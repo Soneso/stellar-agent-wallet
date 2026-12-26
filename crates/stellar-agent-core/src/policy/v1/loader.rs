@@ -68,8 +68,9 @@ use toml_edit::{DocumentMut, Item, TableLike, Value};
 use crate::counterparty::is_valid_ldh_home_domain;
 use crate::policy::v1::asset_equivalence::assets_equivalent;
 use crate::policy::v1::canonical::{OPTIONAL_RULE_KEYS, canonical_bytes};
-use crate::policy::v1::criteria::counterparty_allowlist::CounterpartyKind;
-use crate::policy::v1::criteria::counterparty_allowlist::{UnlistedBudget, UnlistedMode};
+use crate::policy::v1::criteria::counterparty_allowlist::{
+    ACCEPTED_KINDS, CounterpartyKind, UnlistedBudget, UnlistedMode,
+};
 use crate::policy::v1::criteria::memo_binding::{
     MAX_MEMO_BINDINGS, MemoBinding, MemoBindingCriterion, MemoRequirement,
 };
@@ -910,7 +911,7 @@ fn reject_unequal_unlisted(rules: &[PolicyRule]) -> Result<(), PolicyError> {
             if let Some(rule_first_criterion) = rule_first {
                 return Err(PolicyError::PolicyFileParseFailed {
                     detail: format!(
-                        "rule[{rule_idx}].criteria[{criterion_idx}]: a policy carries at most \
+                        "rule[{rule_idx}].criteria[{criterion_idx}]: a rule carries at most \
                          one `unlisted` table; rule[{rule_idx}].criteria[{rule_first_criterion}] \
                          carries the first"
                     ),
@@ -1293,15 +1294,21 @@ fn parse_criterion(
         }
         "counterparty_allowlist" => {
             let kinds_raw = require_array_of_str(table, "kinds", &loc)?;
+            if kinds_raw.is_empty() {
+                return Err(PolicyError::PolicyFileParseFailed {
+                    detail: format!(
+                        "{loc}: `kinds` is empty, so the criterion would check no recipient; \
+                         accepted: {ACCEPTED_KINDS}"
+                    ),
+                });
+            }
             let mut kinds: Vec<CounterpartyKind> = Vec::with_capacity(kinds_raw.len());
             let mut has_home_domain = false;
             for s in &kinds_raw {
                 let k =
                     CounterpartyKind::parse(s).map_err(|_| PolicyError::PolicyFileParseFailed {
                         detail: format!(
-                            "{loc}: unknown counterparty kind; \
-                         accepted: G_ACCOUNT, C_ACCOUNT, KNOWN_ISSUER, \
-                         SEP10_IDENTITY, HOME_DOMAIN, ONE_TIME_ADDRESS"
+                            "{loc}: unknown counterparty kind; accepted: {ACCEPTED_KINDS}"
                         ),
                     })?;
                 if matches!(k, CounterpartyKind::HomeDomain) {
@@ -2086,7 +2093,7 @@ mod tests {
                 (
                     v2_mainnet("[mainnet]"),
                     format!(
-                        "unknown key; the table of the mainnet protections accepts {}",
+                        "unknown key; the [protections] or [mainnet] table accepts {}",
                         crate::policy::v1::schema::PROTECTIONS_KEYS.join(", ")
                     ),
                 ),
@@ -2168,8 +2175,11 @@ mod tests {
     }
 
     impl AccountReservesView for LoaderTestAccountView {
-        fn reserves_stroops(&self, _base_reserve_stroops: i64) -> i64 {
-            self.reserves
+        fn unspendable_native_stroops(
+            &self,
+            _base_reserve_stroops: i64,
+        ) -> Result<i128, AccountReserveLookupError> {
+            Ok(i128::from(self.reserves))
         }
 
         fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {

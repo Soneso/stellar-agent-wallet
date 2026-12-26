@@ -1,6 +1,6 @@
 //! Shared audit-log redaction helpers for audit decision reasons and
 //! observability fields.  Sibling callers include
-//! [`crate::audit_log::entry::redact_decision_reason`] and the observability
+//! [`crate::audit_log::entry::redact_free_text`] and the observability
 //! redaction layer; candidates are accepted only after `stellar-strkey`
 //! validation, so prefix-only prose such as `"My account is on hold"` is not
 //! redacted.

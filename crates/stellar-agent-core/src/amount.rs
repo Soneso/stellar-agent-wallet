@@ -1134,6 +1134,36 @@ fn format_stroops_as_xlm(stroops: i64) -> String {
     }
 }
 
+/// Formats base units as a decimal amount without trailing zeros.
+///
+/// Every classic asset has [`STELLAR_DECIMALS`] decimals, so the result is in
+/// the unit of the asset that `stroops` counts.
+///
+/// # Examples
+///
+/// ```
+/// use stellar_agent_core::amount::format_amount;
+///
+/// assert_eq!(format_amount(2_000_000), "0.2");
+/// assert_eq!(format_amount(20_000_000), "2");
+/// assert_eq!(format_amount(12_500_000), "1.25");
+/// ```
+#[must_use]
+pub fn format_amount(stroops: i128) -> String {
+    let sign = if stroops < 0 { "-" } else { "" };
+    let magnitude = stroops.unsigned_abs();
+    let unit = u128::from(STROOPS_PER_XLM.unsigned_abs());
+    let whole = magnitude / unit;
+    let fraction = magnitude % unit;
+    if fraction == 0 {
+        format!("{sign}{whole}")
+    } else {
+        let width = STELLAR_DECIMALS as usize;
+        let digits = format!("{fraction:0width$}");
+        format!("{sign}{whole}.{}", digits.trim_end_matches('0'))
+    }
+}
+
 /// Parses a signed decimal string into stroops, validating precision and range.
 fn parse_decimal_to_stroops(numeric_str: &str) -> Result<StellarAmount, ValidationError> {
     // Handle leading sign (only `-` is allowed; `+` is rejected).

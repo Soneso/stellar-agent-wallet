@@ -10,6 +10,8 @@ use std::io;
 use std::path::Path;
 
 use crate::audit_log::verify::read_bounded;
+#[cfg(windows)]
+use crate::file_lock::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 /// What an open does when the last component of its path is a link.
 ///
@@ -17,20 +19,35 @@ use crate::audit_log::verify::read_bounded;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinalLink {
     /// Refuses the link: for a path the wallet builds inside a directory it
-    /// owns, where a link can only redirect the read.
+    /// owns, where a link can only redirect the caller.
     Refuse,
     /// Opens the regular file the link names: for a path the operator gives.
     Follow,
 }
 
+/// What [`open_regular_file`] opens a file for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAccess {
+    /// Reading only.
+    Read,
+    /// Reading and writing a file that exists.
+    ReadWrite,
+    /// Reading and writing a lock file, which is created for its owner alone
+    /// when nothing stands at the path. A final link is refused whatever
+    /// [`FinalLink`] says: creating through a dangling link would make its
+    /// target. On Windows the handle denies renaming and deleting the file
+    /// while it is open.
+    Lock,
+}
+
 /// Why [`open_regular_file`] or [`read_regular_file`] returned no file.
 #[derive(Debug, thiserror::Error)]
 pub enum RegularFileError {
-    /// The path names something other than a regular file, or a link under
-    /// [`FinalLink::Refuse`].
+    /// The path names something other than a regular file, or a link that the
+    /// open refuses.
     #[error("the path must name a regular file")]
     NotRegular,
-    /// The file cannot be opened, examined or read; a missing file is
+    /// The file cannot be created, opened, examined or read; a missing file is
     /// [`io::ErrorKind::NotFound`].
     #[error(transparent)]
     Io(#[from] io::Error),
@@ -45,7 +62,10 @@ impl From<RegularFileError> for io::Error {
     }
 }
 
-/// Opens `path` for reading only when it is a regular file.
+/// Opens `path` with `access` only when it is a regular file.
+///
+/// An existing file keeps its bytes and its mode. [`FileAccess::Lock`] opens as
+/// under [`FinalLink::Refuse`].
 ///
 /// On Unix the open never waits (`O_NONBLOCK`) and under
 /// [`FinalLink::Refuse`] refuses a link itself (`O_NOFOLLOW`). Elsewhere the
@@ -58,10 +78,20 @@ impl From<RegularFileError> for io::Error {
 /// # Errors
 ///
 /// - [`RegularFileError::NotRegular`]: `path` names no regular file.
-/// - [`RegularFileError::Io`]: the open or a metadata read fails.
-pub fn open_regular_file(path: &Path, link: FinalLink) -> Result<File, RegularFileError> {
+/// - [`RegularFileError::Io`]: the open, a creation, or a metadata read fails.
+pub fn open_regular_file(
+    path: &Path,
+    link: FinalLink,
+    access: FileAccess,
+) -> Result<File, RegularFileError> {
+    let create = access == FileAccess::Lock;
+    let link = if create { FinalLink::Refuse } else { link };
     let mut options = OpenOptions::new();
-    options.read(true);
+    options
+        .read(true)
+        .write(access != FileAccess::Read)
+        .create(create)
+        .truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -69,23 +99,35 @@ pub fn open_regular_file(path: &Path, link: FinalLink) -> Result<File, RegularFi
             FinalLink::Refuse => libc::O_NOFOLLOW,
             FinalLink::Follow => 0,
         };
-        options.custom_flags(refuse_link | libc::O_NONBLOCK);
+        options
+            .custom_flags(refuse_link | libc::O_NONBLOCK)
+            .mode(crate::file_lock::OWNER_READ_WRITE_MODE);
     }
     #[cfg(windows)]
-    if link == FinalLink::Refuse {
+    {
         use std::os::windows::fs::OpenOptionsExt as _;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        if link == FinalLink::Refuse {
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        if access == FileAccess::Lock {
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        }
     }
     #[cfg(not(unix))]
-    if !is_regular(&path_metadata(path, link)?, link) {
-        return Err(RegularFileError::NotRegular);
+    match path_metadata(path, link) {
+        Ok(metadata) if !is_regular(&metadata, link) => return Err(RegularFileError::NotRegular),
+        Ok(_) => {}
+        // The open creates the missing file.
+        Err(e) if create && e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(RegularFileError::Io(e)),
     }
 
     let file = match options.open(path) {
         Ok(file) => file,
-        // A link under `O_NOFOLLOW`, a socket, and a FIFO or directory without
-        // read permission fail in the open; their type is the cause to report.
+        // A link under `O_NOFOLLOW`, a socket, a directory opened for writing,
+        // and a FIFO or directory without permission fail in the open; their
+        // type is the cause to report.
         Err(_) if path_metadata(path, link).is_ok_and(|m| !is_regular(&m, link)) => {
             return Err(RegularFileError::NotRegular);
         }
@@ -111,7 +153,10 @@ pub fn read_regular_file(
     link: FinalLink,
     cap: u64,
 ) -> Result<Option<Vec<u8>>, RegularFileError> {
-    Ok(read_bounded(open_regular_file(path, link)?, cap)?)
+    Ok(read_bounded(
+        open_regular_file(path, link, FileAccess::Read)?,
+        cap,
+    )?)
 }
 
 /// The metadata of what `path` names, a link itself under
@@ -165,17 +210,18 @@ mod tests {
 
         std::fs::remove_file(&target).unwrap();
         assert!(matches!(
-            open_regular_file(&link, FinalLink::Follow),
+            open_regular_file(&link, FinalLink::Follow, FileAccess::Read),
             Err(RegularFileError::Io(e)) if e.kind() == io::ErrorKind::NotFound
         ));
         std::fs::create_dir(&target).unwrap();
         assert!(matches!(
-            open_regular_file(&link, FinalLink::Follow),
+            open_regular_file(&link, FinalLink::Follow, FileAccess::Read),
             Err(RegularFileError::NotRegular)
         ));
         std::fs::remove_dir(&target).unwrap();
-        let result =
-            read_planted_fifo(&target, move || open_regular_file(&link, FinalLink::Follow));
+        let result = read_planted_fifo(&target, move || {
+            open_regular_file(&link, FinalLink::Follow, FileAccess::Read)
+        });
         assert!(
             matches!(result, Err(RegularFileError::NotRegular)),
             "{result:?}"
@@ -190,9 +236,39 @@ mod tests {
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         for link in [FinalLink::Refuse, FinalLink::Follow] {
             assert!(matches!(
-                open_regular_file(&socket, link),
+                open_regular_file(&socket, link, FileAccess::Read),
                 Err(RegularFileError::NotRegular)
             ));
         }
+    }
+
+    /// A missing lock file is created for its owner alone, and an existing one
+    /// keeps its bytes.
+    #[test]
+    fn a_lock_file_is_created_private_and_never_emptied() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.lock");
+        let open = || open_regular_file(&path, FinalLink::Refuse, FileAccess::Lock).unwrap();
+        let mode = open().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        std::fs::write(&path, b"bytes").unwrap();
+        drop(open());
+        assert_eq!(std::fs::read(&path).unwrap(), b"bytes");
+    }
+
+    /// Creating through a dangling link would make the file it names.
+    #[test]
+    fn a_lock_file_is_not_created_through_a_followed_link() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(
+            open_regular_file(&link, FinalLink::Follow, FileAccess::Lock),
+            Err(RegularFileError::NotRegular)
+        ));
+        assert!(!target.exists());
     }
 }

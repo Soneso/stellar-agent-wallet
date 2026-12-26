@@ -1051,8 +1051,11 @@ fn contract_summary_wire_facts() {
 struct ObservedBalance(i64);
 
 impl crate::policy::v1::AccountReservesView for ObservedBalance {
-    fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-        2 * base_reserve_stroops
+    fn unspendable_native_stroops(
+        &self,
+        base_reserve_stroops: i64,
+    ) -> Result<i128, crate::policy::v1::AccountReserveLookupError> {
+        Ok(i128::from(2 * base_reserve_stroops))
     }
 
     fn balance_stroops(&self) -> Result<i64, crate::policy::v1::AccountReserveLookupError> {

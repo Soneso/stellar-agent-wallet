@@ -59,14 +59,13 @@ use super::protected_minimum::{
     PROTECTED_VALUE_OUT_TOOLS,
 };
 use super::value::asset_normalise;
-use crate::amount::STELLAR_DECIMALS;
+pub use crate::amount::format_amount;
+use crate::amount::{STELLAR_DECIMALS, STROOPS_PER_XLM};
 use crate::build_info::MAINNET_WRITE;
+use crate::policy::toml_syntax_detail;
 use crate::profile::caip2::Caip2;
 use serde::Serialize;
 use toml_edit::{DocumentMut, InlineTable, Item, Value};
-
-/// Stroops in one unit of an asset.
-const STROOPS_PER_UNIT: i128 = 10_000_000;
 
 /// The fee cap of a preset, in stroops per classic operation: 100 times the
 /// 100-stroop minimum base fee.
@@ -104,7 +103,7 @@ fn total_budget_allocation_note(policy_version: Option<i64>) -> &'static str {
 const TENTH_XLM_STROOPS: i128 = 1_000_000;
 
 /// The rounding step of the recommended balance: 1 XLM.
-const WHOLE_XLM_STROOPS: i128 = STROOPS_PER_UNIT;
+const WHOLE_XLM_STROOPS: i128 = STROOPS_PER_XLM as i128;
 
 const AUXILIARY_PER_MINUTE: u32 = 2;
 const AUXILIARY_PER_HOUR: u32 = 6;
@@ -209,7 +208,7 @@ const fn spec(
     typical_hundredths: i128,
     quantum_hundredths: i128,
 ) -> PresetSpec {
-    const HUNDREDTH: i128 = STROOPS_PER_UNIT / 100;
+    const HUNDREDTH: i128 = STROOPS_PER_XLM as i128 / 100;
     PresetSpec {
         name,
         archetype,
@@ -703,33 +702,6 @@ fn derive_parts<U>(
     ))
 }
 
-/// Formats stroops as a decimal amount without trailing zeros.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::policy::v1::presets::format_amount;
-///
-/// assert_eq!(format_amount(2_000_000), "0.2");
-/// assert_eq!(format_amount(20_000_000), "2");
-/// assert_eq!(format_amount(12_500_000), "1.25");
-/// ```
-#[must_use]
-pub fn format_amount(stroops: i128) -> String {
-    let sign = if stroops < 0 { "-" } else { "" };
-    let magnitude = stroops.unsigned_abs();
-    let unit = STROOPS_PER_UNIT.unsigned_abs();
-    let whole = magnitude / unit;
-    let fraction = magnitude % unit;
-    if fraction == 0 {
-        format!("{sign}{whole}")
-    } else {
-        let width = STELLAR_DECIMALS as usize;
-        let digits = format!("{fraction:0width$}");
-        format!("{sign}{whole}.{}", digits.trim_end_matches('0'))
-    }
-}
-
 fn toml_string(text: &str) -> String {
     Value::from(text).decorated("", "").to_string()
 }
@@ -911,13 +883,16 @@ pub fn policy_body(profile_name: &str, chain: Caip2, derived: &DerivedSpending) 
 /// ```
 pub fn add_recipient(body: &str, recipient: &str) -> Result<String, PresetError> {
     let Some((kind, _)) = destination_form(recipient) else {
-        return Err(PresetError::Invalid(format!(
-            "recipient {recipient:?} is not a G, M, or C address"
-        )));
+        return Err(PresetError::Invalid(
+            "the recipient is not a G, M, C, or W address".to_owned(),
+        ));
     };
     let kind = kind.tag();
     let mut document: DocumentMut = body.parse().map_err(|error| {
-        PresetError::Invalid(format!("the policy body does not parse: {error}"))
+        PresetError::Invalid(format!(
+            "the policy body does not parse: {}",
+            toml_syntax_detail(body, &error)
+        ))
     })?;
     let mut lists = 0;
     let rules = document
@@ -2655,7 +2630,13 @@ fn greedy_reaches(
                 .filter(|(t, _)| cap_span.is_none_or(|s| t.saturating_add(s) >= now));
             let writers = i128::from(cap.writers.max(1));
             let room = match cap.kind {
-                CapKind::Amount => cap.limit - writers * live.clone().map(|(_, a)| a).sum::<i128>(),
+                CapKind::Amount => {
+                    // The sum is at most `target`. A saturated product is at
+                    // least every limit, so no room is left, as without the
+                    // overflow.
+                    let live_sum = live.clone().map(|(_, a)| a).sum::<i128>();
+                    cap.limit.saturating_sub(writers.saturating_mul(live_sum))
+                }
                 CapKind::Calls => {
                     let calls = i128::try_from(live.clone().count()).unwrap_or(i128::MAX);
                     if writers.saturating_mul(calls) < cap.limit {
@@ -3801,8 +3782,6 @@ pub fn plan(derived: &DerivedSpending) -> PresetPlan {
                 derived.fee_per_operation_stroops
             ),
             reserve_note,
-            "These constants are starting values, reviewed with canary data before alpha.15."
-                .to_owned(),
         ],
     }
 }
@@ -4018,8 +3997,11 @@ mod tests {
     struct Balance(i64);
 
     impl AccountReservesView for Balance {
-        fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
-            3 * base_reserve_stroops
+        fn unspendable_native_stroops(
+            &self,
+            base_reserve_stroops: i64,
+        ) -> Result<i128, AccountReserveLookupError> {
+            Ok(i128::from(3 * base_reserve_stroops))
         }
 
         fn balance_stroops(&self) -> Result<i64, AccountReserveLookupError> {
@@ -5353,12 +5335,25 @@ mod tests {
         for other in [pool.as_str(), "not-an-address", ""] {
             assert_eq!(
                 add_recipient(&body, other),
-                Err(PresetError::Invalid(format!(
-                    "recipient {other:?} is not a G, M, or C address"
-                ))),
+                Err(PresetError::Invalid(
+                    "the recipient is not a G, M, C, or W address".to_owned()
+                )),
                 "{other}"
             );
         }
+    }
+
+    /// A body that does not parse refuses with the position of the failure and
+    /// without its line, which can hold a pasted secret.
+    #[test]
+    fn add_recipient_reports_a_syntax_error_without_its_line() {
+        let marker = stellar_agent_test_support::rejected_value::seed_marker();
+        assert_eq!(
+            add_recipient(&format!("version = 2\nseed = {marker}\n"), &account(7)),
+            Err(PresetError::Invalid(
+                "the policy body does not parse: not valid TOML: line 2, column 8".to_owned()
+            ))
+        );
     }
 
     /// The summary lists a recipient as the engine does. G and C kinds are
@@ -6901,7 +6896,6 @@ mod tests {
                  minimum base fee.",
                 "Protocol minimum 1.5 XLM: the account and one trustline at the 0.5 XLM base \
                  reserve.",
-                "These constants are starting values, reviewed with canary data before alpha.15.",
             ])
         );
     }
@@ -7081,6 +7075,39 @@ mod tests {
             label(&spend(&engine, "stellar_pay", &listed, 1, T0, Net::Mainnet)),
             "deny:5m"
         );
+    }
+
+    /// Six equal 1m caps charge one counter six times. Their sum over the
+    /// largest amounts overflows, and the summary states the same bound as for
+    /// amounts far below that.
+    #[test]
+    fn summary_of_the_largest_caps_matches_a_scaled_policy() {
+        let classic = format!("USDC:{ISSUER}");
+        for divisor in [1, 10_i128.pow(20)] {
+            let minute = i128::MAX / 5 / divisor;
+            let mut criteria = vec![period_cap(&classic, "1m", minute); 6];
+            criteria.push(period_cap(&classic, "5m", i128::MAX / divisor));
+            let summary = summary_of(&plain_body(&[plain_rule(
+                "stellar_pay",
+                &classic,
+                &criteria,
+                "allow",
+            )]));
+            let bound = |window: &str, amount: Option<i128>, reachable| PeriodBound {
+                window: window.to_owned(),
+                amount: amount.map(format_amount),
+                reachable,
+            };
+            assert_eq!(
+                tool_limits(&summary, "stellar_pay").bounds,
+                [
+                    bound("1m", Some(minute), true),
+                    bound("5m", Some(5 * minute), true),
+                    bound("total", None, false),
+                ],
+                "divisor {divisor}"
+            );
+        }
     }
 
     /// A `require_approval` rule requires approval for every amount; a `deny`

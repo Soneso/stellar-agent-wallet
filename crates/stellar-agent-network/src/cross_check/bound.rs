@@ -1412,7 +1412,7 @@ pub(crate) mod tests {
             );
             match (outcome, expected) {
                 (Ok(CrossCheckOutcome::Passed(witness)), None) => {
-                    let mut layout = b"stellar-agent/cross-check/v1\0".to_vec();
+                    let mut layout = b"stellar-agent/cross-check/v2\0".to_vec();
                     let payer = LedgerKey::Account(LedgerKeyAccount {
                         account_id: account_id(1),
                     });
@@ -1422,6 +1422,9 @@ pub(crate) mod tests {
                     layout.extend_from_slice(&42_i64.to_be_bytes());
                     layout.extend_from_slice(&100_000_000_000_i64.to_be_bytes());
                     layout.extend_from_slice(&2_u32.to_be_bytes());
+                    // No sponsorship and no selling liabilities.
+                    layout.extend_from_slice(&0_i64.to_be_bytes());
+                    layout.extend_from_slice(&0_i64.to_be_bytes());
                     layout.extend_from_slice(&[1, 0, 0, 0, 0]);
                     layout.extend_from_slice(&entry_ledger.to_be_bytes());
                     layout.push(9);

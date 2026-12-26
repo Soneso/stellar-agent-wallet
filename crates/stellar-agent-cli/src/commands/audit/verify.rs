@@ -175,11 +175,14 @@ struct AuditVerifyResult {
     /// owner state authenticates each row by its tag and commits delivered
     /// batches. With `--profile` on the profile's own log, verification checks
     /// the commitment under the outbox lock and fails when committed rows are
-    /// missing or changed. Under owner state, a dropped tail of queued rows
-    /// that carry no reference, such as halt and resume rows, passes. A torn or unparseable outbox adds a
-    /// warning and leaves the chain verdict unchanged. An outbox that cannot
-    /// be read has no count: the field is omitted, an `outbox_unreadable`
-    /// warning names the condition, and the chain verdict is unchanged.
+    /// missing or changed, or when the outbox cannot be read or is unusable.
+    /// Under owner state, a dropped tail of queued rows that carry no
+    /// reference, such as halt and resume rows, passes.
+    ///
+    /// The count itself leaves the chain verdict unchanged. A torn or
+    /// unparseable outbox adds a warning. An outbox that cannot be read, for a
+    /// log checked without that commitment, has no count: the field is omitted
+    /// and an `outbox_unreadable` warning names the condition.
     #[serde(skip_serializing_if = "Option::is_none")]
     outbox_pending: Option<usize>,
 }
@@ -1951,17 +1954,31 @@ mod tests {
         );
     }
 
-    /// An outbox that cannot be read fails the profile's verification with
-    /// `audit.io_error`, the code of a file the verifier cannot read.
+    /// An outbox file that cannot be opened fails the profile's verification with
+    /// `audit.io_error`, the code of a file the verifier cannot read. The
+    /// refusal is made here, because a file mode stops no privileged user.
+    #[test]
+    fn verify_reports_an_unreadable_outbox_as_io_error() {
+        let refusal = WriterError::Io(std::io::ErrorKind::PermissionDenied.into());
+        let error = outbox_commitment_failure(&refusal, "verify-outbox-unreadable");
+        assert!(
+            matches!(error, VerifyFailure::Raw { code: "audit.io_error", ref message }
+                if message.starts_with("audit.io_error: the audit outbox")),
+            "{error:?}"
+        );
+    }
+
+    /// A directory in the outbox's place fails the profile's verification as an
+    /// unusable outbox, and not as a file the verifier cannot read.
     #[test]
     #[serial]
-    fn verify_reports_an_unreadable_outbox_as_io_error() {
+    fn verify_reports_a_directory_at_the_outbox_path_as_unusable() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         keyring_mock::install().unwrap();
         let dir = TempDir::new().unwrap();
-        let name = "verify-outbox-unreadable";
+        let name = "verify-outbox-directory";
         let profile = keyed_unanchored_profile(name, dir.path(), 0);
         std::fs::create_dir(stellar_agent_core::audit_log::outbox_path(
             &profile.audit_log_path,
@@ -1969,8 +1986,9 @@ mod tests {
         .unwrap();
         let error = verify_profile_log(&profile, name).unwrap_err();
         assert!(
-            matches!(error, VerifyFailure::Raw { code: "audit.io_error", ref message }
-                if message.starts_with("audit.io_error: the audit outbox")),
+            matches!(error, VerifyFailure::Wallet(ref e)
+                if e.to_string().contains("audit.outbox_unusable")
+                    && e.to_string().contains("not a regular file")),
             "{error:?}"
         );
     }

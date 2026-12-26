@@ -1055,7 +1055,7 @@ pub(crate) mod tests {
     #[test]
     fn soroban_digest_known_answer() {
         let envelope = envelope(100);
-        let mut preimage = b"stellar-agent/cross-check/v1\0".to_vec();
+        let mut preimage = b"stellar-agent/cross-check/v2\0".to_vec();
         preimage.push(9);
         framed(
             &mut preimage,
