@@ -50,8 +50,8 @@ use crate::signing::{check_network_passphrase, refuse_mainnet, sign_message_byte
 ///   or does not match the signing key.
 /// - [`Sep43Error::InvalidMessage`]: `message` is empty or exceeds the
 ///   SEP-53 maximum length.
-/// - [`Sep43Error::UserRejected`]: signer user-rejection.
-/// - [`Sep43Error::SignerUnavailable`]: signer wallet-state error.
+/// - [`Sep43Error::UserRejected`]: the user declined on the hardware device.
+/// - [`Sep43Error::SignerUnavailable`]: the signer cannot use its key.
 ///
 /// # Panics
 ///

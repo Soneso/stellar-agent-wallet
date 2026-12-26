@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use stellar_agent_core::error::WalletError;
+use stellar_agent_core::error::{AuthError, WalletError};
 
 use super::{
     MessagePayload, Signer, SmartAccountAuthDigest, SoftwareSigningKey, SorobanAuthPayload,
@@ -40,6 +40,7 @@ pub struct CountingSigner {
     key: Arc<SoftwareSigningKey>,
     key_bytes: [u8; 32],
     corrupt: bool,
+    locked: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     advance_clock: Option<Arc<crate::clock::TestClockGuard>>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -60,6 +61,7 @@ impl CountingSigner {
                 .verifying_key()
                 .to_bytes(),
             corrupt: false,
+            locked: false,
             #[cfg(any(test, feature = "test-hooks"))]
             advance_clock: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -77,6 +79,15 @@ impl CountingSigner {
     pub fn corrupting(seed: [u8; 32]) -> Self {
         Self {
             corrupt: true,
+            ..Self::new(seed)
+        }
+    }
+
+    /// A signer whose keyring is locked: every key access counts and fails with
+    /// [`AuthError::KeyringLocked`].
+    pub fn locked(seed: [u8; 32]) -> Self {
+        Self {
+            locked: true,
             ..Self::new(seed)
         }
     }
@@ -154,10 +165,18 @@ impl CountingSigner {
         }
     }
 
+    fn check_unlocked(&self) -> Result<(), WalletError> {
+        if self.locked {
+            return Err(WalletError::Auth(AuthError::KeyringLocked));
+        }
+        Ok(())
+    }
+
     fn finish(&self, signature: Result<[u8; 64], WalletError>) -> Result<[u8; 64], WalletError> {
         self.signs.fetch_add(1, Ordering::SeqCst);
         #[cfg(any(test, feature = "test-hooks"))]
         self.advance_clock(false);
+        self.check_unlocked()?;
         signature.map(|mut bytes| {
             if self.corrupt {
                 bytes[0] ^= 0x01;
@@ -205,6 +224,7 @@ impl Signer for CountingSigner {
         credential_id: &[u8],
     ) -> Result<WebAuthnAssertion, WalletError> {
         self.signs.fetch_add(1, Ordering::SeqCst);
+        self.check_unlocked()?;
         self.key
             .sign_webauthn_assertion(auth_digest, credential_id)
             .await
@@ -212,6 +232,7 @@ impl Signer for CountingSigner {
 
     async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
         self.public_keys.fetch_add(1, Ordering::SeqCst);
+        self.check_unlocked()?;
         self.key.public_key().await
     }
 }

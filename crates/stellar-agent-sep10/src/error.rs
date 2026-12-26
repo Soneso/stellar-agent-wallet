@@ -191,12 +191,14 @@ pub enum Sep10Error {
     },
 
     // ── Decode ───────────────────────────────────────────────────────────────
-    /// The base64-encoded challenge XDR could not be decoded.
+    /// The base64-encoded challenge XDR could not be decoded, or it is not an
+    /// envelope the client can sign.
     ///
-    /// Covers both base64 decode failures and XDR parse failures.
+    /// Covers base64 decode failures, XDR parse failures, an envelope other
+    /// than V1, and a signature list without a free place.
     #[error("XDR decode error: {detail}")]
     XdrDecodeError {
-        /// Non-secret description of the decode failure.
+        /// Non-secret description of the failure.
         detail: String,
     },
 

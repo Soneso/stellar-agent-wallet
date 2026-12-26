@@ -100,7 +100,7 @@ pub async fn discover_claimed_seps(
 /// 2. Decode the section data as a stream of `SCMetaEntry` XDR values.
 /// 3. Collect all `key == "sep"` values.
 /// 4. Join with `,`, split on `,`, trim, strip leading zeros, deduplicate,
-///    sort numerically.
+///    sort numbers by value before every other identifier.
 ///
 /// Returns an empty Vec if the `contractmetav0` section is absent or has no
 /// `sep` entry.
@@ -191,15 +191,23 @@ fn extract_seps_from_wasm(wasm_bytes: &[u8]) -> Vec<String> {
         .map(strip_leading_zeros)
         .collect();
 
-    seps.sort_by(|a, b| {
-        // Numeric sort: "10" < "41" if both parse, else lexicographic fallback.
-        match (a.parse::<u32>(), b.parse::<u32>()) {
-            (Ok(an), Ok(bn)) => an.cmp(&bn),
-            _ => a.cmp(b),
-        }
-    });
+    seps.sort_by(|a, b| sep_order(a).cmp(&sep_order(b)));
     seps.dedup();
     seps
+}
+
+/// Orders SEP identifiers: numbers first by value, then every other
+/// identifier as text.
+///
+/// A number holds only digits and fits a `u32`; `parse` alone would also take
+/// `+1`.
+fn sep_order(sep: &str) -> (bool, Option<u32>, &str) {
+    let number = if sep.bytes().all(|byte| byte.is_ascii_digit()) {
+        sep.parse::<u32>().ok()
+    } else {
+        None
+    };
+    (number.is_none(), number, sep)
 }
 
 /// Strips leading zeros from a SEP identifier string.
@@ -408,23 +416,32 @@ mod tests {
         );
     }
 
-    /// A non-numeric SEP identifier participates in the lexicographic sort
-    /// fallback (the `_ => a.cmp(b)` arm in the sort closure).
-    ///
-    /// Covers the `_ => a.cmp(b)` arm in the sort closure.
+    /// Every order of the identifiers in the metadata gives one result: numbers
+    /// by value, then the rest as text. `+1` and a value above `u32` are text.
     #[test]
-    fn extract_seps_non_numeric_identifier_uses_lexicographic_sort() {
-        let data = encode_meta_entries(&[("sep", "DRAFT-3,41")]);
-        let wasm = build_wasm_with_custom_section("contractmetav0", &data);
-        let seps = extract_seps_from_wasm(&wasm);
-        // "41" parses as u32; "DRAFT-3" does not. Mixed: numeric come first via
-        // `(Ok, Err)` → the `_` arm fires for that pair; lexicographic comparison
-        // puts "41" before "DRAFT-3" because '4' (0x34) < 'D' (0x44).
-        assert_eq!(
-            seps,
-            vec!["41".to_owned(), "DRAFT-3".to_owned()],
-            "numeric '41' must precede non-numeric 'DRAFT-3' via lexicographic fallback"
-        );
+    fn extract_seps_order_does_not_depend_on_the_metadata_order() {
+        for (seps, expected) in [
+            (["9", "10", "1a"], ["9", "10", "1a"]),
+            (["41", "+1", "DRAFT-3"], ["41", "+1", "DRAFT-3"]),
+            (
+                ["7", "4294967296", "4294967295"],
+                ["7", "4294967295", "4294967296"],
+            ),
+        ] {
+            let [a, b, c] = seps;
+            for order in [
+                [a, b, c],
+                [a, c, b],
+                [b, a, c],
+                [b, c, a],
+                [c, a, b],
+                [c, b, a],
+            ] {
+                let data = encode_meta_entries(&[("sep", &order.join(","))]);
+                let wasm = build_wasm_with_custom_section("contractmetav0", &data);
+                assert_eq!(extract_seps_from_wasm(&wasm), expected, "{order:?}");
+            }
+        }
     }
 
     /// A `contractmetav0` section that exists but contains zero bytes returns an

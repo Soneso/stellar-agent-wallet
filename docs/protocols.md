@@ -90,7 +90,7 @@ The scope table defines mainnet admission for each build configuration. Public S
 - Refusals and constraints:
   - Does not implement the optional `submit`/`submitUrl` options of `signTransaction`; `sign_transaction` returns the transaction signed and never submits it. The separate `stellar_sep43_sign_and_submit_transaction` tool submits through the profile's RPC endpoint.
   - The two MCP transaction tools decide each payment of the transaction under its payment tool's policy rule before signing, and read the wallet and recipient accounts over the profile's RPC endpoint for that decision. They also read the signer set of each other operation source and count its operations only when the set lists the wallet key. The MCP auth-entry tool decides each token transfer its signer's account authorizes under the `stellar_pay_commit` rule and reads the same accounts when the entry holds such a transfer. The library `ModuleInterface` itself evaluates no policy; its `validate_soroban_auth_entry` runs the auth-entry input checks without a signer.
-  - No multi-signer quorum. `sign_auth_entry` signs the base64 `HashIdPreimage` of a single-signer authorization entry with one ed25519 G-key and returns the raw signature; the requester assembles the credentials. Both Soroban authorization preimage types are signed for the wallet's own G-key: envelope type 9 (`SorobanAuthorization`) and envelope type 10 (`SorobanAuthorizationWithAddress`, CAP-71). The preimage does not carry the credential arm: a type 10 preimage is signed only when it is bound to the signing key's `ScAddress::Account`, whichever credential type the entry uses, and a preimage bound to any other address is refused with `sep43.invalid_address`. Every other preimage case is refused with `sep43.malformed_auth_entry`.
+  - No multi-signer quorum. `sign_auth_entry` signs the base64 `HashIdPreimage` of a single-signer authorization entry with one ed25519 G-key and returns the raw signature; the requester assembles the credentials. Both Soroban authorization preimage types are signed for the wallet's own G-key: envelope type 9 (`SorobanAuthorization`) and envelope type 10 (`SorobanAuthorizationWithAddress`, CAP-71). The preimage does not carry the credential arm: a type 10 preimage is signed only when it is bound to the signing key's `ScAddress::Account`, whichever credential type the entry uses, and a preimage bound to any other address is refused with `sep43.invalid_address`. Every other preimage case is refused with `sep43.malformed_auth_entry`, and bytes that are not the canonical XDR encoding with `sep43.invalid_xdr`.
   - The five-method module opens no HTTP/HTTPS connections; interop is stdio via MCP only.
 
 ### SEP-45: Web Authentication for Contract Accounts
@@ -120,6 +120,7 @@ The scope table defines mainnet admission for each build configuration. Public S
 - Refusals and constraints:
   - Does not submit transactions or modify chain state.
   - Does not validate spec semantics beyond a bounded XDR parse; upstream contract specs are treated as trusted.
+  - Refuses a function that declares two parameters of one name with `sep48.render_failed`.
   - The typed preview is non-authoritative display only and does not gate signing.
 
 ### SEP-53: message signing

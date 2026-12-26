@@ -53,7 +53,7 @@ consent, the wallet records a pending approval. The CLI returns
 `mpp.approval_required`. After operator approval, it resumes the stored
 authorization and verifies consent before signing.
 CLI trustline clawback opt-in creates separate pending consent after policy
-allows the action.
+allows the action. A trustline removal needs no opt-in.
 Passkey registration creates a pending ceremony entry too.
 Every transaction-signing or submitting verb checks halt unless it refuses earlier.
 Smart-account writes and `pool init` refuse mainnet and protected testnet.
@@ -539,7 +539,9 @@ stellar-agent balances --account GABC...WXYZ \
 
 ## trustline
 
-`trustline [flags]`: creates or removes a classic trustline (`ChangeTrust`) behind an ordered trust gate. The steps run in this order: denomination resolution (USDT hard-refusal, a known-lookalike denylist, and pinned-issuer checks), the endpoint checks, a live issuer-flag fetch that fail-closes on error, and the source-account read. Fee resolution and the unsigned envelope build follow, then operator policy evaluation, the audit pre-flight, and the clawback gate with its typed preview. The witness, signing, and submission come last. Builds, signs, submits, waits atomically, with no staged pipeline. Network derives from the profile; there is no `--network` flag. USDT cannot be trusted.
+`trustline [flags]`: creates or removes a classic trustline (`ChangeTrust`) behind an ordered trust gate. The steps run in this order: the limit check, denomination resolution (USDT hard-refusal, a known-lookalike denylist, and pinned-issuer checks), the endpoint checks, a live issuer-flag fetch that fail-closes on error, and the source-account read. Fee resolution and the unsigned envelope build follow, then operator policy evaluation, the audit pre-flight, and the clawback gate with its typed preview. The witness, signing, and submission come last. Builds, signs, submits, waits atomically, with no staged pipeline. Network derives from the profile; there is no `--network` flag. A USDT line cannot be opened or changed, only removed.
+
+`--limit-stroops 0` with `CODE:ISSUER` removes a held line of any asset, including USDT, a known lookalike, and a line whose issuer account is gone. It needs no clawback opt-in. A bare `USDT` is refused also with limit 0. An explicit code keeps its case: `yUSDC` and `YUSDC` are different assets.
 
 The command resolves the fee and builds the envelope before policy evaluation,
 so the policy counts the fee. The fee cap applies after the preview gate on
@@ -547,7 +549,7 @@ testnet and before the audit pre-flight on mainnet. After the gate proceeds,
 the command obtains an unvalued witness of the source and issuer flags before
 loading the signer. Its default fee comes from `classic_fee_per_op_stroops`, or 100 when
 unset. Cap refusals distinguish the profile fee from the built-in default.
-Only an absent issuer produces `trustline.gate_refused`; other issuer read
+Only an absent issuer produces `trustline.gate_refused`, except for a removal; other issuer read
 errors retain their own codes and scrubbed messages.
 The issuer and source reads end at the readiness deadline and then refuse with
 `network.endpoint_not_ready`.
@@ -558,7 +560,8 @@ The profile's keyring signer must be the `--from` account. Any other key, such
 as an additional signer of the account, is refused: on standard testnet with
 `auth.signer_key_mismatch` when the signer loads, and on mainnet
 earlier with `auth.enrolled_identity_unusable`, before the confirmation.
-Mainnet reads the clawback opt-in again after the confirmation. When no valid
+For any change except a removal, mainnet reads the clawback opt-in again after
+the confirmation. When no valid
 opt-in is left, the command refuses with
 `trustline.clawback_opt_in_required` before it loads the signer.
 The JSON result includes `cross_check`; the pending row carries a passed
@@ -571,7 +574,7 @@ and the mainnet fee cap run before the gate and carry no preview.
 |---|---|---|
 | `--from <G_STRKEY>` (required) | Account that will hold the trustline | none |
 | `--asset <ASSET>` (required) | `USDC` (bare, pin table), `CODE:ISSUER`, or a `C...` SAC address (deferred, typed error) | none |
-| `--limit-stroops <I64>` | Explicit limit; `0` removes the trustline | unlimited (`i64::MAX`) |
+| `--limit-stroops <I64>` | Explicit limit; `0` removes the trustline, a negative value refuses with `trustline.invalid_limit` | unlimited (`i64::MAX`) |
 | `--profile <NAME>` | Profile to load | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--fee` | shared | profile `classic_fee_per_op_stroops`, else 100 |
 | `--timeout-seconds <SECONDS>` | Send and confirmation poll timeout | profile `submit_timeout_seconds`, else `60` |

@@ -431,13 +431,13 @@ a new `business_id`. A mainnet action without an effective cap returns
 
 ## stellar_trustline
 
-Simulate step: resolves the asset, fetches the issuer's live flags, checks clawback consent and available XLM for the fee, builds a `ChangeTrust` envelope, and mints a single-use nonce. USDT is refused unconditionally. For an envelope commit, pass `envelope_xdr`, `nonce`, and `expires_at_unix_ms` unmodified to `stellar_trustline_commit`.
+Simulate step: resolves the asset, fetches the issuer's live flags, checks clawback consent and available XLM for the fee, builds a `ChangeTrust` envelope, and mints a single-use nonce. USDT is refused, except when `limit_stroops` `"0"` removes a held line named as `CODE:ISSUER`. For an envelope commit, pass `envelope_xdr`, `nonce`, and `expires_at_unix_ms` unmodified to `stellar_trustline_commit`.
 
 **Arguments:**
 - `chain_id` (string, required): CAIP-2 chain identifier.
 - `from` (string, required): G-strkey of the account that holds the trustline.
-- `asset` (string, required): A bare code such as `"USDC"`, resolved through the pin table, or `"CODE:G…ISSUER"`. A SAC `C…` address returns a typed error.
-- `limit_stroops` (string, optional): Trustline limit in stroops as a decimal string. Absent sets the protocol default (`i64::MAX`); `"0"` removes the trustline.
+- `asset` (string, required): A bare code such as `"USDC"`, resolved through the pin table, or `"CODE:G…ISSUER"`, whose code keeps the case as written. A SAC `C…` address returns a typed error.
+- `limit_stroops` (string, optional): Trustline limit in stroops as a decimal string. Absent sets the protocol default (`i64::MAX`); `"0"` removes the trustline, also one of an asset the wallet refuses to open. A removal needs no clawback opt-in.
 - `fee` (string, optional): Classic fee per operation: `<stroops>`, `auto`, or `auto:pNN`. On resume, policy, cap and balance checks use the retained fee.
 - `business_id` (string, required on a protected profile): 1 to 64 printable ASCII characters without a space, naming this value operation. A protected retry with the same id returns the stored operation. On standard testnet a supplied id is validated and echoed.
 
@@ -465,6 +465,7 @@ After compaction, pass the original envelope so the server can compare the holde
 
 `stellar_trustline_commit` reads the issuer again and verifies the stored
 clawback opt-in for that trustline. An absent issuer refuses `trustline.gate_refused`.
+A removal (limit 0) needs neither an existing issuer nor an opt-in.
 Both tools read the issuer under the same deadline as the holder. A timeout
 returns `network.endpoint_not_ready`. Other issuer read errors keep their own codes and scrubbed messages.
 Clawback without a current, verified opt-in refuses

@@ -20,12 +20,14 @@
 //! 10. Scan subsequent ops to locate the `web_auth_domain` ManageData op (required v3.4.1).
 //! 11. If `client_domain` op present, validate source ≠ Server Account.
 //! 12. All other subsequent ops must have source = Server Account.
-//! 13. Verify ≥ 1 signature present; cryptographically verify Server signature
-//!     against `TransactionSignaturePayload` hash.
+//! 13. Verify ≥ 1 signature present and a free place for the client's;
+//!     cryptographically verify Server signature against
+//!     `TransactionSignaturePayload` hash.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
 use sha2::{Digest, Sha256};
+use stellar_agent_core::protocol_consts::MAX_TRANSACTION_SIGNATURES;
 use stellar_xdr::{
     Hash, Limits, MuxedAccount, Operation, OperationBody, ReadXdr, Transaction,
     TransactionEnvelope, TransactionSignaturePayload, TransactionSignaturePayloadTaggedTransaction,
@@ -151,7 +153,8 @@ impl Challenge {
     ///
     /// # Errors
     ///
-    /// - [`Sep10Error::XdrDecodeError`]: base64 or XDR decode failure.
+    /// - [`Sep10Error::XdrDecodeError`]: base64 or XDR decode failure, an
+    ///   envelope other than V1, or no free place for the client's signature.
     /// - [`Sep10Error::InvalidSequenceNumber`]: sequence number is not 0.
     /// - [`Sep10Error::InvalidTimeBounds`]: time bounds absent or malformed.
     /// - [`Sep10Error::ChallengeExpired`]: `now_unix >= max_time`.
@@ -549,6 +552,8 @@ fn scan_subsequent_ops(
 /// Constructs the canonical signing payload
 /// (`SHA-256(network_id_bytes || TaggedTransaction_XDR)`) and verifies that at
 /// least one `DecoratedSignature` in the envelope matches the server public key.
+/// A full signature list is refused before any verification, because the client
+/// could not attach its own signature.
 fn verify_server_signature(
     envelope: &stellar_xdr::TransactionV1Envelope,
     tx: &stellar_xdr::Transaction,
@@ -558,6 +563,15 @@ fn verify_server_signature(
     let sigs = &envelope.signatures;
     if sigs.is_empty() {
         return Err(Sep10Error::MissingServerSignature);
+    }
+    if sigs.len() >= MAX_TRANSACTION_SIGNATURES as usize {
+        return Err(Sep10Error::XdrDecodeError {
+            detail: format!(
+                "SEP-10 challenge must leave a free place for the client's signature, got \
+                 {} of at most {MAX_TRANSACTION_SIGNATURES} signatures",
+                sigs.len()
+            ),
+        });
     }
 
     let tx_hash = signature_payload_hash(tx, network_passphrase).map_err(|e| {
@@ -696,6 +710,8 @@ mod tests {
         include_client_domain: bool,
         client_domain_source: Option<stellar_strkey::ed25519::PublicKey>,
         sign_with: Option<SigningKey>,
+        /// Signatures of other keys beside the server's.
+        other_signatures: usize,
         extra_ops: Vec<Operation>,
     }
 
@@ -717,6 +733,7 @@ mod tests {
                 include_client_domain: false,
                 client_domain_source: None,
                 sign_with: Some(server_signing_key()),
+                other_signatures: 0,
                 extra_ops: Vec::new(),
             }
         }
@@ -802,7 +819,12 @@ mod tests {
                 signature: Signature(sig_bytes.try_into().unwrap()),
             });
         }
-        let sigs_vec: VecM<DecoratedSignature, 20> = signatures.try_into().unwrap();
+        signatures.resize(
+            signatures.len() + p.other_signatures,
+            DecoratedSignature::default(),
+        );
+        let sigs_vec: VecM<DecoratedSignature, MAX_TRANSACTION_SIGNATURES> =
+            signatures.try_into().unwrap();
 
         let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
             tx,
@@ -971,7 +993,7 @@ mod tests {
         let tx_hash: [u8; 32] = Sha256::digest(&payload_bytes).into();
         use ed25519_dalek::Signer as _;
         let sig = sk.sign(&tx_hash);
-        let sigs: VecM<DecoratedSignature, 20> = vec![DecoratedSignature {
+        let sigs: VecM<DecoratedSignature, MAX_TRANSACTION_SIGNATURES> = vec![DecoratedSignature {
             hint: SignatureHint(hint),
             signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
         }]
@@ -1042,7 +1064,7 @@ mod tests {
         let tx_hash: [u8; 32] = Sha256::digest(&payload_bytes).into();
         use ed25519_dalek::Signer as _;
         let sig = sk.sign(&tx_hash);
-        let sigs: VecM<DecoratedSignature, 20> = vec![DecoratedSignature {
+        let sigs: VecM<DecoratedSignature, MAX_TRANSACTION_SIGNATURES> = vec![DecoratedSignature {
             hint: SignatureHint(hint),
             signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
         }]
@@ -1130,7 +1152,7 @@ mod tests {
         let tx_hash: [u8; 32] = Sha256::digest(&payload_bytes).into();
         use ed25519_dalek::Signer as _;
         let sig = sk.sign(&tx_hash);
-        let sigs: VecM<DecoratedSignature, 20> = vec![DecoratedSignature {
+        let sigs: VecM<DecoratedSignature, MAX_TRANSACTION_SIGNATURES> = vec![DecoratedSignature {
             hint: SignatureHint(hint),
             signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
         }]
@@ -1361,6 +1383,36 @@ mod tests {
         assert_eq!(err.wire_code(), "sep10.missing_server_signature");
     }
 
+    /// The client's signature needs a free place: 20 signatures with the
+    /// server's among them are refused, and 19 pass.
+    #[test]
+    fn reject_full_signature_list() {
+        let validate = |other_signatures| {
+            let xdr = build_fixture(FixtureParams {
+                other_signatures,
+                ..Default::default()
+            });
+            Challenge::parse_and_validate(
+                &xdr,
+                TESTNET_PASSPHRASE,
+                HOME_DOMAIN,
+                WEB_AUTH_DOMAIN,
+                &server_strkey(),
+                now_in_window(),
+            )
+        };
+        let err = validate(MAX_TRANSACTION_SIGNATURES as usize - 1).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Sep10Error::XdrDecodeError { detail }
+                    if detail.ends_with("got 20 of at most 20 signatures")
+            ),
+            "got: {err:?}"
+        );
+        validate(MAX_TRANSACTION_SIGNATURES as usize - 2).unwrap();
+    }
+
     #[test]
     fn reject_invalid_server_signature() {
         // Sign with the client key instead of the server key
@@ -1415,7 +1467,8 @@ mod tests {
             TransactionEnvelope::Tx(v1) => v1,
             _ => panic!("expected Tx envelope"),
         };
-        let sigs: VecM<DecoratedSignature, 20> = vec![forged_dec_sig].try_into().unwrap();
+        let sigs: VecM<DecoratedSignature, MAX_TRANSACTION_SIGNATURES> =
+            vec![forged_dec_sig].try_into().unwrap();
         *v1_env = TransactionV1Envelope {
             tx: v1_env.tx.clone(),
             signatures: sigs,
@@ -1659,12 +1712,13 @@ mod tests {
         use ed25519_dalek::Signer as _;
         let sig = sk.sign(&tx_hash);
         let hint: [u8; 4] = vk.to_bytes()[28..32].try_into().unwrap();
-        let sigs_vec: VecM<DecoratedSignature, 20> = vec![DecoratedSignature {
-            hint: SignatureHint(hint),
-            signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
-        }]
-        .try_into()
-        .unwrap();
+        let sigs_vec: VecM<DecoratedSignature, MAX_TRANSACTION_SIGNATURES> =
+            vec![DecoratedSignature {
+                hint: SignatureHint(hint),
+                signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
+            }]
+            .try_into()
+            .unwrap();
 
         let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
             tx,
@@ -1745,12 +1799,13 @@ mod tests {
         use ed25519_dalek::Signer as _;
         let sig = sk.sign(&tx_hash);
         let hint: [u8; 4] = vk.to_bytes()[28..32].try_into().unwrap();
-        let sigs_vec: VecM<DecoratedSignature, 20> = vec![DecoratedSignature {
-            hint: SignatureHint(hint),
-            signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
-        }]
-        .try_into()
-        .unwrap();
+        let sigs_vec: VecM<DecoratedSignature, MAX_TRANSACTION_SIGNATURES> =
+            vec![DecoratedSignature {
+                hint: SignatureHint(hint),
+                signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
+            }]
+            .try_into()
+            .unwrap();
 
         let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
             tx,
@@ -1943,12 +1998,13 @@ mod tests {
         use ed25519_dalek::Signer as _;
         let sig = sk.sign(&tx_hash);
         let hint: [u8; 4] = vk.to_bytes()[28..32].try_into().unwrap();
-        let sigs_vec: VecM<DecoratedSignature, 20> = vec![DecoratedSignature {
-            hint: SignatureHint(hint),
-            signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
-        }]
-        .try_into()
-        .unwrap();
+        let sigs_vec: VecM<DecoratedSignature, MAX_TRANSACTION_SIGNATURES> =
+            vec![DecoratedSignature {
+                hint: SignatureHint(hint),
+                signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
+            }]
+            .try_into()
+            .unwrap();
         let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
             tx,
             signatures: sigs_vec,
@@ -2030,12 +2086,13 @@ mod tests {
         use ed25519_dalek::Signer as _;
         let sig = sk.sign(&tx_hash);
         let hint: [u8; 4] = vk.to_bytes()[28..32].try_into().unwrap();
-        let sigs_vec: VecM<DecoratedSignature, 20> = vec![DecoratedSignature {
-            hint: SignatureHint(hint),
-            signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
-        }]
-        .try_into()
-        .unwrap();
+        let sigs_vec: VecM<DecoratedSignature, MAX_TRANSACTION_SIGNATURES> =
+            vec![DecoratedSignature {
+                hint: SignatureHint(hint),
+                signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
+            }]
+            .try_into()
+            .unwrap();
         let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
             tx,
             signatures: sigs_vec,
@@ -2124,12 +2181,13 @@ mod tests {
         use ed25519_dalek::Signer as _;
         let sig = sk.sign(&tx_hash);
         let hint: [u8; 4] = vk.to_bytes()[28..32].try_into().unwrap();
-        let sigs_vec: VecM<DecoratedSignature, 20> = vec![DecoratedSignature {
-            hint: SignatureHint(hint),
-            signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
-        }]
-        .try_into()
-        .unwrap();
+        let sigs_vec: VecM<DecoratedSignature, MAX_TRANSACTION_SIGNATURES> =
+            vec![DecoratedSignature {
+                hint: SignatureHint(hint),
+                signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
+            }]
+            .try_into()
+            .unwrap();
         let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
             tx,
             signatures: sigs_vec,
@@ -2219,12 +2277,13 @@ mod tests {
         use ed25519_dalek::Signer as _;
         let sig = sk.sign(&tx_hash);
         let hint: [u8; 4] = vk.to_bytes()[28..32].try_into().unwrap();
-        let sigs_vec: VecM<DecoratedSignature, 20> = vec![DecoratedSignature {
-            hint: SignatureHint(hint),
-            signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
-        }]
-        .try_into()
-        .unwrap();
+        let sigs_vec: VecM<DecoratedSignature, MAX_TRANSACTION_SIGNATURES> =
+            vec![DecoratedSignature {
+                hint: SignatureHint(hint),
+                signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
+            }]
+            .try_into()
+            .unwrap();
         let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
             tx,
             signatures: sigs_vec,
@@ -2379,12 +2438,13 @@ mod tests {
         use ed25519_dalek::Signer as _;
         let sig = sk.sign(&tx_hash);
         let hint: [u8; 4] = vk.to_bytes()[28..32].try_into().unwrap();
-        let sigs_vec: VecM<DecoratedSignature, 20> = vec![DecoratedSignature {
-            hint: SignatureHint(hint),
-            signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
-        }]
-        .try_into()
-        .unwrap();
+        let sigs_vec: VecM<DecoratedSignature, MAX_TRANSACTION_SIGNATURES> =
+            vec![DecoratedSignature {
+                hint: SignatureHint(hint),
+                signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
+            }]
+            .try_into()
+            .unwrap();
         let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
             tx,
             signatures: sigs_vec,
@@ -2483,12 +2543,13 @@ mod tests {
         use ed25519_dalek::Signer as _;
         let sig = sk.sign(&tx_hash);
         let hint: [u8; 4] = vk.to_bytes()[28..32].try_into().unwrap();
-        let sigs_vec: VecM<DecoratedSignature, 20> = vec![DecoratedSignature {
-            hint: SignatureHint(hint),
-            signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
-        }]
-        .try_into()
-        .unwrap();
+        let sigs_vec: VecM<DecoratedSignature, MAX_TRANSACTION_SIGNATURES> =
+            vec![DecoratedSignature {
+                hint: SignatureHint(hint),
+                signature: Signature(sig.to_bytes().to_vec().try_into().unwrap()),
+            }]
+            .try_into()
+            .unwrap();
         let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
             tx,
             signatures: sigs_vec,

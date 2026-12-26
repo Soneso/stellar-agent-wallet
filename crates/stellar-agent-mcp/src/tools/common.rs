@@ -934,11 +934,12 @@ pub(crate) fn business_error_result(
     envelope_error_result(&stellar_agent_core::Envelope::err_raw(code, message))
 }
 
-/// Refuses W envelopes with the SEP-43 tool code before persistence or key access.
-pub(super) fn check_sep43_envelope_address_forms(
+/// Refuses W envelopes and full signature lists with the SEP-43 tool code
+/// before persistence or key access.
+pub(super) fn check_sep43_envelope_to_sign(
     envelope_xdr: &str,
 ) -> Result<(), rmcp::model::CallToolResult> {
-    stellar_agent_network::signing::envelope_signing::check_envelope_address_forms(envelope_xdr)
+    stellar_agent_network::signing::envelope_signing::check_envelope_to_sign(envelope_xdr)
         .map_err(|err| business_error_result("sep43.invalid_xdr", err.to_string()))
 }
 

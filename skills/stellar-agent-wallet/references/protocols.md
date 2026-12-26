@@ -136,7 +136,7 @@ Common signing args: `chain_id` (required), the payload field, optional `network
 
 - `get_address` / `get_network`: `chain_id` is optional (chain-agnostic per spec); when omitted, the profile's chain is used. No keyring access.
 - `sign_transaction`: arg `transaction_xdr` (base64 `TransactionEnvelope`). Signs only; the optional SEP-43 `submit`/`submitUrl` opts are NOT implemented here. A transaction with a payment reads the wallet and recipient accounts over the profile's RPC endpoint for its policy decision, and an operation of another source reads that source's signer set; it still never sends the transaction.
-- `sign_auth_entry`: arg `auth_entry_xdr` (the base64 `HashIdPreimage` of the authorization entry, envelope type 9 `SorobanAuthorization` or type 10 `SorobanAuthorizationWithAddress`). Signs the SHA-256 of the received preimage with one ed25519 G-key and returns the raw signature; the requester assembles it into the entry. A type 10 preimage must be bound to the signing key's account; other addresses refuse with `sep43.invalid_address`; other preimage cases refuse with `sep43.malformed_auth_entry`. The preimage does not carry the credential arm, so the address binding is the check whichever credential type the entry uses. No multi-signer quorum. Each token transfer the signing account authorizes is decided by the `stellar_pay_commit` rule; an entry with one reads the wallet and recipient accounts over the profile's RPC endpoint.
+- `sign_auth_entry`: arg `auth_entry_xdr` (the base64 `HashIdPreimage` of the authorization entry, envelope type 9 `SorobanAuthorization` or type 10 `SorobanAuthorizationWithAddress`). Signs the SHA-256 of the received preimage with one ed25519 G-key and returns the raw signature; the requester assembles it into the entry. A type 10 preimage must be bound to the signing key's account; other addresses refuse with `sep43.invalid_address`; other preimage cases refuse with `sep43.malformed_auth_entry`. A preimage whose bytes are not its canonical XDR encoding refuses with `sep43.invalid_xdr`. The preimage does not carry the credential arm, so the address binding is the check whichever credential type the entry uses. No multi-signer quorum. Each token transfer the signing account authorizes is decided by the `stellar_pay_commit` rule; an entry with one reads the wallet and recipient accounts over the profile's RPC endpoint.
 - `sign_message`: arg `message` (non-empty UTF-8). Signs the SEP-53 digest `sha256("Stellar Signed Message:\n" || message_bytes)`; result `signedMessage` is standard base64. Optional `network_passphrase` is a caller-intent gate only: it is not mixed into the signed bytes (message signing is network-independent).
 - `sign_and_submit_transaction`: arg `transaction_xdr`. Signs, submits via Stellar RPC, and polls until ledger confirmation. `status` is `"success"` (confirmed; `txHash` is a hex64) or `"pending"` (the submission ended without a confirmed outcome: the polling deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send; `txHash` is the hex64 the wallet computed before the send, and the tx may still apply). For a pending transaction, settle it by passing `txHash` to `stellar_transaction_status`, and never resubmit. RPC endpoint/timeout errors strip the URL before surfacing.
 
@@ -144,16 +144,18 @@ SEP-43 wire codes (`error.code` under the standard envelope, from `Sep43Error::w
 
 | Code | Meaning |
 |---|---|
-| `sep43.wallet_unlock_failed`, `sep43.signer_unavailable`, `sep43.xdr_serialization_failed`, `sep43.keyring_error` | Internal wallet error |
+| `sep43.wallet_unlock_failed`, `sep43.signer_unavailable`, `sep43.xdr_serialization_failed`, `sep43.keyring_error` | Internal wallet error; `sep43.signer_unavailable` includes a locked keyring |
 | `sep43.horizon_error`, `sep43.rpc_error` | External service error |
 | `sep43.invalid_xdr`, `sep43.invalid_address`, `sep43.invalid_network_passphrase`, `sep43.missing_address`, `sep43.malformed_auth_entry`, `sep43.invalid_message` | Client-invalid request |
-| `sep43.user_rejected` | User rejected |
+| `sep43.user_rejected` | The user declined on the hardware device |
 | `sep43.mainnet_signing_forbidden` | Ordinary library signing path refused mainnet |
 | `sep43.protected_signing_forbidden` | Library `signTransaction`, `signAuthEntry`, or `signMessage` refused a protected testnet profile |
 | `sep43.protected_authorization_refused` | Authorized library signing path refused a checked Testnet or Mainnet authorization |
 
 The transaction and auth-entry tools refuse XDR containing a muxed contract
 address (W) with `sep43.invalid_xdr` before key access or storing a request.
+The transaction tools refuse an envelope that already holds 20 signatures the
+same way.
 
 Every SEP-43 signing tool, the sign-and-submit tool included, refuses a mainnet profile before any key access. This structural refusal carries the canonical `network.mainnet_write_forbidden` code shared with every other signing surface, not a `sep43.*` code. All four SEP-43 signing tools refuse a protected testnet profile at the same point with `profile.protected_writes_unavailable`.
 
@@ -171,7 +173,7 @@ Steps 1 through 12 of the 13-point validation are enforced; step 13 (footprint `
 
 Discovers the SEPs a contract claims to implement by reading the `sep` entry of its `contractmetav0` metadata (comma-separated, leading zeros stripped, e.g. `"41,40"`).
 
-Tool `stellar_sep47_discover` (read-only): args `contract_id` (C-strkey, required), `chain_id` (required, resolves the RPC endpoint). Returns `{ supported_seps: ["40", "41"] }`, sorted numerically without duplicates; returns `{ supported_seps: [] }` (not an error) when the contract has no `contractmetav0` section or no `sep` entry. Errors on invalid C-strkey, unreachable RPC, or unfetchable WASM. Submits nothing; modifies no chain state.
+Tool `stellar_sep47_discover` (read-only): args `contract_id` (C-strkey, required), `chain_id` (required, resolves the RPC endpoint). Returns `{ supported_seps: ["40", "41"] }`, without duplicates, numbers first in numeric order and then other identifiers as text; returns `{ supported_seps: [] }` (not an error) when the contract has no `contractmetav0` section or no `sep` entry. Errors on invalid C-strkey, unreachable RPC, or unfetchable WASM. Submits nothing; modifies no chain state.
 
 ## SEP-48: Contract Interface Specification
 
@@ -186,7 +188,7 @@ Tool `stellar_sep48_preview_invocation` (read-only):
 | `function` | string, optional | Mode B: function name |
 | `chain_id` | string, required | resolves the RPC endpoint |
 
-At least one of `transaction_xdr` or (`contract_id` + `function`) must be supplied; if both, `transaction_xdr` wins. Does NOT submit or modify chain state. Does not validate spec semantics beyond a bounded XDR parse; upstream specs are treated as trusted. The typed preview is non-authoritative display only and does not gate signing.
+At least one of `transaction_xdr` or (`contract_id` + `function`) must be supplied; if both, `transaction_xdr` wins. Does NOT submit or modify chain state. Does not validate spec semantics beyond a bounded XDR parse; upstream specs are treated as trusted. A function that declares two parameters of one name refuses with `sep48.render_failed`. The typed preview is non-authoritative display only and does not gate signing.
 
 ## SEP-53: signed messages
 

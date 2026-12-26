@@ -27,6 +27,7 @@ use stellar_agent_core::approval::witness::ApprovalWitness;
 use stellar_agent_core::approval::{PendingApproval, process_uid_for_attestation};
 use stellar_agent_core::policy::v1::ValueClass;
 use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
+use stellar_agent_core::protocol_consts::MAX_TRANSACTION_SIGNATURES;
 use stellar_agent_network::checked::CheckedConsumer;
 use stellar_agent_network::checked::message::{MessageFacts, MessageUseReceipt};
 use stellar_agent_sep10::Sep10Client;
@@ -1522,25 +1523,36 @@ async fn call_two_refuses_another_home_domain() {
     assert!(authorizations(&run.f).is_empty());
 }
 
-/// A challenge for another client account is a failed login at this server. It
-/// refuses before the mint, so the approval stays unspent and a following
-/// call 2 accepts.
+/// A challenge for another client account, or one with 20 signatures and no
+/// place for the client's, is a failed login at this server. It refuses before
+/// the mint, so the approval stays unspent and a following call 2 accepts, also
+/// with 19 signatures.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
-async fn a_challenge_for_another_account_spends_no_approval() {
+async fn a_refused_challenge_spends_no_approval() {
     let run = Run::new().await;
     let approval = run.prepare().await;
-    *run.double.control.other_account.lock().unwrap() = Some([0x77; 32]);
-    let result = run.pay(HOME, &approval).await;
-    assert_eq!(
-        result["error"]["code"], "identity.sep10_auth_failed",
-        "{result}"
-    );
+    let control = &run.double.control;
+    *control.other_account.lock().unwrap() = Some([0x77; 32]);
+    let other_account = run.pay(HOME, &approval).await;
+    *control.other_account.lock().unwrap() = None;
+    control
+        .extra_signatures
+        .store(MAX_TRANSACTION_SIGNATURES as usize - 1, Ordering::SeqCst);
+    let full = run.pay(HOME, &approval).await;
+    for result in [other_account, full] {
+        assert_eq!(
+            result["error"]["code"], "identity.sep10_auth_failed",
+            "{result}"
+        );
+    }
     assert_eq!(run.double.posts().await, 0);
     assert!(authorizations(&run.f).is_empty());
     assert!(signings().is_empty());
-    *run.double.control.other_account.lock().unwrap() = None;
+    control
+        .extra_signatures
+        .store(MAX_TRANSACTION_SIGNATURES as usize - 2, Ordering::SeqCst);
     let accepted = run.pay(HOME, &approval).await;
     assert_eq!(accepted["ok"], true, "{accepted}");
     assert_eq!(used_message_record(&run.f)["state"], "used");
@@ -2161,32 +2173,6 @@ async fn the_sibling_refuses_a_corrupted_signature() {
             "complete_ephemeral_auth_authorized".to_owned(),
             "signature_invalid".to_owned()
         )]
-    );
-    assert_eq!(signings(), [serde_json::to_value(receipt.id()).unwrap()]);
-    assert_eq!(b.double.posts().await, 0);
-    used_message_record(&b.f);
-}
-
-/// A challenge that already holds twenty signatures cannot take the client
-/// signature: the completion fails after signing and before the POST.
-#[tokio::test]
-#[serial_test::serial(keyring)]
-#[serial_test::serial]
-async fn the_sibling_fails_to_attach_to_a_full_envelope() {
-    let b = Boundary::new().await;
-    b.double
-        .control
-        .extra_signatures
-        .store(19, Ordering::SeqCst);
-    let (prepared, receipt) = b.prepared_with_receipt().await;
-    let error = b.complete(prepared, &receipt).await;
-    assert!(
-        matches!(
-            &error,
-            stellar_agent_sep10::Sep10Error::XdrDecodeError { detail }
-                if detail.contains("VecM<20>")
-        ),
-        "{error:?}"
     );
     assert_eq!(signings(), [serde_json::to_value(receipt.id()).unwrap()]);
     assert_eq!(b.double.posts().await, 0);

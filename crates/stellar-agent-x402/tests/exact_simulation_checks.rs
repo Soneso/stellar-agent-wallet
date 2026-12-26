@@ -30,13 +30,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::cross_check::{CrossCheckValue, WitnessEntry, WitnessField};
-use stellar_agent_core::error::{NetworkError, WalletError, WitnessUnavailableReason};
+use stellar_agent_core::error::{AuthError, NetworkError, WalletError, WitnessUnavailableReason};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::NetworkContext;
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::client::constructions_on_this_thread;
 use stellar_agent_network::cross_check::{CrossCheckOutcome, CrossCheckWitness, SorobanCrossCheck};
 use stellar_agent_network::signing::{Signer, SoftwareSigningKey, WebAuthnAssertion};
+use stellar_agent_sep43::Sep43Error;
 use stellar_agent_test_support::rpc_request_count;
 use stellar_agent_x402::X402Error;
 use stellar_agent_x402::constants::X402_STELLAR_TESTNET;
@@ -527,16 +528,25 @@ impl Respond for PaymentRpc {
 /// The payer's key, recording every signing primitive call.
 struct CountingSigner {
     inner: SoftwareSigningKey,
+    locked: Option<LockedAt>,
     /// Digests passed to `sign_soroban_address_auth_payload`.
     address_auth_digests: Mutex<Vec<[u8; 32]>>,
     /// Calls to every other signing primitive.
     other_signing_calls: AtomicUsize,
 }
 
+/// The call from which the payer's keyring is locked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LockedAt {
+    PublicKey,
+    Signature,
+}
+
 impl CountingSigner {
     fn new() -> Self {
         Self {
             inner: SoftwareSigningKey::new_from_zeroizing(Zeroizing::new(PAYER_SEED)),
+            locked: None,
             address_auth_digests: Mutex::new(Vec::new()),
             other_signing_calls: AtomicUsize::new(0),
         }
@@ -569,6 +579,9 @@ impl Signer for CountingSigner {
             .lock()
             .unwrap()
             .push(*payload.as_bytes());
+        if self.locked == Some(LockedAt::Signature) {
+            return Err(AuthError::KeyringLocked.into());
+        }
         self.inner.sign_soroban_address_auth_payload(payload).await
     }
 
@@ -592,6 +605,9 @@ impl Signer for CountingSigner {
     }
 
     async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
+        if self.locked == Some(LockedAt::PublicKey) {
+            return Err(AuthError::KeyringLocked.into());
+        }
         self.inner.public_key().await
     }
 }
@@ -619,6 +635,8 @@ struct Scenario {
     /// The oracle of a required witness; `None` passes a cross-check that is
     /// not required.
     oracle: Option<OracleScenario>,
+    /// `None` leaves the payer's keyring open.
+    locked: Option<LockedAt>,
 }
 
 impl Scenario {
@@ -658,6 +676,7 @@ impl Scenario {
             resimulation: Box::new(|_| answer(&[])),
             deadline: GENEROUS_DEADLINE,
             oracle: None,
+            locked: None,
         }
     }
 
@@ -722,6 +741,11 @@ impl Scenario {
 
     fn with_ledgers(mut self, ledgers: MethodAnswer) -> Self {
         self.ledgers = Some(ledgers);
+        self
+    }
+
+    fn with_locked_keyring(mut self, at: LockedAt) -> Self {
+        self.locked = Some(at);
         self
     }
 
@@ -838,7 +862,10 @@ async fn run(scenario: Scenario) -> Outcome {
         None => SorobanCrossCheck::NotRequired,
     };
     let client = StellarRpcClient::new(&server.uri()).expect("the loopback URL parses");
-    let signer = CountingSigner::new();
+    let signer = CountingSigner {
+        locked: scenario.locked,
+        ..CountingSigner::new()
+    };
     let gate_calls = AtomicUsize::new(0);
     let gate_witnesses = Mutex::new(Vec::new());
     let constructions_before = constructions_on_this_thread();
@@ -1242,6 +1269,32 @@ async fn an_honest_simulation_signs_the_built_transfer_once() {
     assert_eq!(credentials.signature_expiration_ledger, EXPECTED_EXPIRATION);
     assert_ne!(credentials.signature, ScVal::Void);
     assert_eq!(signed.root_invocation, invocation_of(built_transfer()));
+}
+
+/// A locked keyring is a signing failure with its cause, whether the public key
+/// or the signature meets it, and never a refusal by the user.
+#[tokio::test]
+async fn a_locked_keyring_is_an_unavailable_signer() {
+    for (locked, simulations) in [(LockedAt::PublicKey, 0), (LockedAt::Signature, 1)] {
+        let outcome = run(Scenario::honest().with_locked_keyring(locked)).await;
+
+        let error = outcome.result.unwrap_err();
+        assert_eq!(
+            error.wire_code(),
+            "x402.auth_entry_sign_failed",
+            "{locked:?}"
+        );
+        assert!(
+            matches!(
+                &error,
+                X402Error::AuthEntrySignFailed {
+                    source: Sep43Error::SignerUnavailable { detail }
+                } if detail.contains(&AuthError::KeyringLocked.to_string())
+            ),
+            "{locked:?}: {error:?}"
+        );
+        assert_eq!(outcome.simulate_requests, simulations, "{locked:?}");
+    }
 }
 
 #[tokio::test]

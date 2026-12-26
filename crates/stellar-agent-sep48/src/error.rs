@@ -110,6 +110,17 @@ pub enum Sep48Error {
         /// Number of positional `ScVal` args supplied by the caller.
         actual: usize,
     },
+
+    /// The spec declares two parameters of the invoked function under one name.
+    ///
+    /// A preview names each argument by its parameter, so one of the two
+    /// arguments would be missing from it.
+    #[error("the contract spec declares the parameter \"{parameter}\" more than once")]
+    DuplicateParameterName {
+        /// The repeated name, escaped and bounded, because the contract
+        /// chooses it.
+        parameter: String,
+    },
 }
 
 #[cfg(any(test, feature = "test-helpers"))]

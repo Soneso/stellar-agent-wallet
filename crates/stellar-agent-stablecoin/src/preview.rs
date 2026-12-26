@@ -23,6 +23,7 @@
 use serde::{Deserialize, Serialize};
 use stellar_agent_network::account::AccountFlagsView;
 
+use crate::change::TrustlineChange;
 use crate::flags::{GateDecision, clawback_gate};
 use crate::resolve::ResolvedAsset;
 
@@ -38,7 +39,7 @@ use crate::resolve::ResolvedAsset;
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustlinePreview {
-    /// The asset code, canonical uppercase.
+    /// The asset code of the line, in its exact case.
     pub code: String,
 
     /// The canonical issuer G-strkey.
@@ -70,14 +71,14 @@ pub struct TrustlinePreview {
     /// Live issuer flag disclosure.
     ///
     /// `None` when the issuer account is absent (the `gate_decision` is
-    /// `Refuse`). The caller refuses every other issuer read error with its
-    /// own code before building the preview.
+    /// `Refuse`, or `Proceed` for a removal). The caller refuses every other
+    /// issuer read error with its own code before building the preview.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issuer_flags: Option<AccountFlagsView>,
 
     /// The clawback gate decision for this trustline.
     ///
-    /// Derived from `issuer_flags` and the wallet opt-in state.
+    /// Derived from the change, `issuer_flags` and the wallet opt-in state.
     /// Callers MUST check this field before proceeding to submission.
     pub gate_decision: GateDecisionView,
 }
@@ -89,7 +90,7 @@ pub struct TrustlinePreview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GateDecisionView {
-    /// Trustline creation can proceed.
+    /// The trustline change can proceed.
     Proceed,
     /// Trustline refused with the named clawback warning.
     RefuseWithWarning {
@@ -123,12 +124,13 @@ impl TrustlinePreview {
     /// # Parameters
     ///
     /// - `asset`: denomination-resolved asset from [`crate::resolve::resolve_denomination`].
-    /// - `limit_stroops`: optional explicit trustline limit in stroops.  `None`
-    ///   means the wallet will use `i64::MAX` (the Stellar default unlimited trustline).
+    /// - `change`: whether the line opens or is removed, with its explicit limit in
+    ///   stroops.  No limit means the wallet will use `i64::MAX` (the Stellar
+    ///   default unlimited trustline).
     /// - `flags`: live issuer flag projection from `AccountView.account_flags: Option<AccountFlagsView>`.
     ///   `None` means the issuer account is absent; the caller refuses every
     ///   other issuer read error with its own code before calling this. An
-    ///   absent issuer yields a `Refuse` gate decision.
+    ///   absent issuer yields a `Refuse` gate decision for a line that opens.
     /// - `opt_in_present`: whether a wallet-controlled
     ///   `ApprovalKind::TrustlineClawbackOptIn` record exists.
     ///
@@ -140,6 +142,7 @@ impl TrustlinePreview {
     ///
     /// ```
     /// use stellar_agent_network::account::AccountFlagsView;
+    /// use stellar_agent_stablecoin::change::TrustlineChange;
     /// use stellar_agent_stablecoin::preview::{GateDecisionView, TrustlinePreview};
     /// use stellar_agent_stablecoin::resolve::ResolvedAsset;
     ///
@@ -149,22 +152,23 @@ impl TrustlinePreview {
     ///     is_pinned: true,
     /// };
     /// let flags = AccountFlagsView::from_raw(0x2); // revocable only
-    /// let preview = TrustlinePreview::build(asset, None, Some(&flags), false);
+    /// let change = TrustlineChange::from_limit(None).unwrap();
+    /// let preview = TrustlinePreview::build(asset, change, Some(&flags), false);
     /// assert_eq!(preview.code, "USDC");
     /// assert!(matches!(preview.gate_decision, GateDecisionView::Proceed));
     /// ```
     #[must_use]
     pub fn build(
         asset: ResolvedAsset,
-        limit_stroops: Option<i64>,
+        change: TrustlineChange,
         flags: Option<&AccountFlagsView>,
         opt_in_present: bool,
     ) -> Self {
-        let gate = clawback_gate(flags, opt_in_present);
+        let gate = clawback_gate(change, flags, opt_in_present);
         Self {
             code: asset.code,
             issuer: asset.issuer,
-            limit_stroops,
+            limit_stroops: change.limit_stroops(),
             is_pinned: asset.is_pinned,
             issuer_flags: flags.cloned(),
             gate_decision: gate.into(),
@@ -195,13 +199,17 @@ mod tests {
         }
     }
 
+    fn change(limit: Option<i64>) -> TrustlineChange {
+        TrustlineChange::from_limit(limit).unwrap()
+    }
+
     const TESTNET_USDC_ISSUER: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
 
     #[test]
     fn preview_no_clawback_gate_proceed() {
         let asset = make_asset("USDC", TESTNET_USDC_ISSUER, true);
         let flags = AccountFlagsView::from_raw(0x2); // revocable
-        let preview = TrustlinePreview::build(asset, None, Some(&flags), false);
+        let preview = TrustlinePreview::build(asset, change(None), Some(&flags), false);
         assert_eq!(preview.code, "USDC");
         assert_eq!(preview.issuer, TESTNET_USDC_ISSUER);
         assert!(preview.is_pinned);
@@ -214,7 +222,7 @@ mod tests {
     fn preview_clawback_no_opt_in_refuse_with_warning() {
         let asset = make_asset("MYTOKEN", TESTNET_USDC_ISSUER, false);
         let flags = AccountFlagsView::from_raw(0x8); // clawback only
-        let preview = TrustlinePreview::build(asset, None, Some(&flags), false);
+        let preview = TrustlinePreview::build(asset, change(None), Some(&flags), false);
         assert!(matches!(
             preview.gate_decision,
             GateDecisionView::RefuseWithWarning { .. }
@@ -225,14 +233,14 @@ mod tests {
     fn preview_clawback_with_opt_in_proceed() {
         let asset = make_asset("MYTOKEN", TESTNET_USDC_ISSUER, false);
         let flags = AccountFlagsView::from_raw(0x8); // clawback only
-        let preview = TrustlinePreview::build(asset, None, Some(&flags), true);
+        let preview = TrustlinePreview::build(asset, change(None), Some(&flags), true);
         assert!(matches!(preview.gate_decision, GateDecisionView::Proceed));
     }
 
     #[test]
     fn preview_absent_issuer_refuse() {
         let asset = make_asset("USDC", TESTNET_USDC_ISSUER, true);
-        let preview = TrustlinePreview::build(asset, None, None, false);
+        let preview = TrustlinePreview::build(asset, change(None), None, false);
         assert!(preview.issuer_flags.is_none());
         assert!(matches!(
             preview.gate_decision,
@@ -245,7 +253,7 @@ mod tests {
         let asset = make_asset("USDC", TESTNET_USDC_ISSUER, true);
         let flags = AccountFlagsView::from_raw(0x0);
         let limit = 1_000_000_000i64; // 100 USDC at 7 decimals
-        let preview = TrustlinePreview::build(asset, Some(limit), Some(&flags), false);
+        let preview = TrustlinePreview::build(asset, change(Some(limit)), Some(&flags), false);
         assert_eq!(preview.limit_stroops, Some(1_000_000_000));
 
         let json = serde_json::to_value(&preview).unwrap();
@@ -259,7 +267,7 @@ mod tests {
     fn preview_limit_stroops_omitted_from_json_when_none() {
         let asset = make_asset("USDC", TESTNET_USDC_ISSUER, true);
         let flags = AccountFlagsView::from_raw(0x0);
-        let preview = TrustlinePreview::build(asset, None, Some(&flags), false);
+        let preview = TrustlinePreview::build(asset, change(None), Some(&flags), false);
 
         let json = serde_json::to_value(&preview).unwrap();
         assert!(json.get("limit_stroops").is_none());
@@ -277,7 +285,7 @@ mod tests {
     fn preview_limit_stroops_round_trips_i64_max() {
         let asset = make_asset("USDC", TESTNET_USDC_ISSUER, true);
         let flags = AccountFlagsView::from_raw(0x0);
-        let preview = TrustlinePreview::build(asset, Some(i64::MAX), Some(&flags), false);
+        let preview = TrustlinePreview::build(asset, change(Some(i64::MAX)), Some(&flags), false);
 
         let json = serde_json::to_value(&preview).unwrap();
         assert_eq!(json["limit_stroops"], "9223372036854775807");

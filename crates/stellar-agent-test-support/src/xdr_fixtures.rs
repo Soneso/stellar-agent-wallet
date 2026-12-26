@@ -224,12 +224,36 @@ pub fn account_ledger_key_xdr(account_id: &str) -> String {
         .unwrap_or_else(|err| panic!("account key XDR encoding failed: {err}"))
 }
 
+/// The trustline asset of `asset_code` and `issuer`, in the 4- or 12-character
+/// form its length selects.
+fn trustline_asset(asset_code: &str, issuer: &str) -> stellar_xdr::TrustLineAsset {
+    use stellar_xdr::{
+        AccountId, AlphaNum4, AlphaNum12, AssetCode, PublicKey, TrustLineAsset, Uint256,
+    };
+
+    let issuer = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(public_key_bytes(
+        "issuer", issuer,
+    ))));
+    match asset_code
+        .parse()
+        .unwrap_or_else(|err| panic!("asset code {asset_code} is invalid: {err}"))
+    {
+        AssetCode::CreditAlphanum4(asset_code) => {
+            TrustLineAsset::CreditAlphanum4(AlphaNum4 { asset_code, issuer })
+        }
+        AssetCode::CreditAlphanum12(asset_code) => {
+            TrustLineAsset::CreditAlphanum12(AlphaNum12 { asset_code, issuer })
+        }
+    }
+}
+
 /// Builds a `LedgerEntryData::Trustline` XDR base64 string.
 ///
 /// # Panics
 ///
-/// Panics if `account_id` or `issuer` is not a valid G-strkey, or if XDR
-/// encoding fails.
+/// Panics if `account_id` or `issuer` is not a valid G-strkey, if
+/// `asset_code` is longer than 12 bytes or holds an invalid backslash escape,
+/// or if XDR encoding fails.
 #[must_use]
 pub fn trustline_entry_xdr(
     account_id: &str,
@@ -238,24 +262,15 @@ pub fn trustline_entry_xdr(
     balance: i64,
 ) -> String {
     use stellar_xdr::{
-        AccountId, AlphaNum4, AssetCode4, LedgerEntryData, Limits, PublicKey, TrustLineAsset,
-        TrustLineEntry, TrustLineEntryExt, Uint256, WriteXdr,
+        AccountId, LedgerEntryData, Limits, PublicKey, TrustLineEntry, TrustLineEntryExt, Uint256,
+        WriteXdr,
     };
 
     let pk_bytes = public_key_bytes("account_id", account_id);
-    let issuer_bytes = public_key_bytes("issuer", issuer);
-
-    let mut code = [0u8; 4];
-    let b = asset_code.as_bytes();
-    let copy_len = b.len().min(4);
-    code[..copy_len].copy_from_slice(&b[..copy_len]);
 
     let entry = TrustLineEntry {
         account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-        asset: TrustLineAsset::CreditAlphanum4(AlphaNum4 {
-            asset_code: AssetCode4(code),
-            issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(issuer_bytes))),
-        }),
+        asset: trustline_asset(asset_code, issuer),
         balance,
         limit: i64::MAX,
         flags: 0,
@@ -929,29 +944,20 @@ fn single_entry_response_json(
 ///
 /// # Panics
 ///
-/// Panics if `account_id` or `issuer` is not a valid G-strkey, or if XDR
-/// encoding fails.
+/// Panics if `account_id` or `issuer` is not a valid G-strkey, if
+/// `asset_code` is longer than 12 bytes or holds an invalid backslash escape,
+/// or if XDR encoding fails.
 #[must_use]
 pub fn trustline_ledger_key_xdr(account_id: &str, asset_code: &str, issuer: &str) -> String {
     use stellar_xdr::{
-        AccountId, AlphaNum4, AssetCode4, LedgerKey, LedgerKeyTrustLine, Limits, PublicKey,
-        TrustLineAsset, Uint256, WriteXdr,
+        AccountId, LedgerKey, LedgerKeyTrustLine, Limits, PublicKey, Uint256, WriteXdr,
     };
 
     let pk_bytes = public_key_bytes("account_id", account_id);
-    let issuer_bytes = public_key_bytes("issuer", issuer);
-
-    let mut code = [0u8; 4];
-    let b = asset_code.as_bytes();
-    let copy_len = b.len().min(4);
-    code[..copy_len].copy_from_slice(&b[..copy_len]);
 
     let key = LedgerKey::Trustline(LedgerKeyTrustLine {
         account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-        asset: TrustLineAsset::CreditAlphanum4(AlphaNum4 {
-            asset_code: AssetCode4(code),
-            issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(issuer_bytes))),
-        }),
+        asset: trustline_asset(asset_code, issuer),
     });
     key.to_xdr_base64(Limits::none())
         .unwrap_or_else(|err| panic!("trustline key XDR encoding failed: {err}"))
@@ -1016,6 +1022,21 @@ mod tests {
         let xdr = account_ledger_key_xdr(&g(4));
         let key = stellar_xdr::LedgerKey::from_xdr_base64(&xdr, Limits::none()).unwrap();
         assert!(matches!(key, stellar_xdr::LedgerKey::Account(_)));
+    }
+
+    /// A code of more than four characters keeps all of them.
+    #[test]
+    fn a_long_trustline_code_is_not_cut() {
+        let xdr = trustline_ledger_key_xdr(&g(5), "EURAU", &g(6));
+        let stellar_xdr::LedgerKey::Trustline(key) =
+            stellar_xdr::LedgerKey::from_xdr_base64(&xdr, Limits::none()).unwrap()
+        else {
+            panic!("expected Trustline");
+        };
+        let stellar_xdr::TrustLineAsset::CreditAlphanum12(asset) = key.asset else {
+            panic!("expected a 12-character code");
+        };
+        assert_eq!(asset.asset_code.to_string(), "EURAU");
     }
 
     #[test]

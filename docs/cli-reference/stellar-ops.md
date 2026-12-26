@@ -349,6 +349,7 @@ A version 2 policy's `memo_binding` criterion can also require an exact memo kin
   unless it issued the asset. The fee cap follows. For a C address the order is:
   total cap present, amount and trustline, simulation, total within the cap,
   policy, amount with the total fee.
+- Signature places: `--sign-only` refuses an envelope that already holds 20 signatures with `protocol.xdr_codec_failed`, before the keyring, the policy and any request.
 - Network minimums: `--sign-only` and `--submit-only` refuse an envelope whose fee or payment amount no ledger accepts.
   The refusal is `validation.amount_malformed`, before the keyring, the policy and any request.
   The fee without the resource fee is at least 100 stroops for each operation, and a fee bump counts as one more operation.
@@ -522,6 +523,9 @@ before reservation or submission.
 - Timing: The predicate is evaluated against the local clock; on-chain
   validation uses the apply-ledger close time, so a claim previewed near a
   time-bound boundary can still fail on submit.
+- Signature places: `--sign-only` refuses an envelope that already holds 20
+  signatures with `protocol.xdr_codec_failed`, before the keyring, the policy
+  and any request.
 - Network minimums: `--sign-only` and `--submit-only` refuse an envelope below
   the minimums listed for [`pay`](#stellar-agent-pay-destination-amount-asset-flags) with `validation.amount_malformed`.
 - Fee cap: After policy, the command checks each recognized claim fee
@@ -636,14 +640,15 @@ stellar-agent balances \
 
 ## `stellar-agent trustline [flags]`
 
-Creates or removes a classic trustline (`ChangeTrust`) behind an ordered trust gate. The steps run in this order: denomination resolution (USDT hard-refusal, a known-lookalike denylist, and pinned-issuer checks), the endpoint checks, a live issuer-flag fetch that fail-closes on error, and the source-account read. Fee resolution and the unsigned envelope build follow, then operator policy evaluation, the audit pre-flight, and the clawback gate with its typed preview. The witness, signing, and submission come last.
+Creates or removes a classic trustline (`ChangeTrust`) behind an ordered trust gate. The steps run in this order: the limit check, denomination resolution (USDT hard-refusal, a known-lookalike denylist, and pinned-issuer checks), the endpoint checks, a live issuer-flag fetch that fail-closes on error, and the source-account read. Fee resolution and the unsigned envelope build follow, then operator policy evaluation, the audit pre-flight, and the clawback gate with its typed preview. The witness, signing, and submission come last.
 
 - Signing: Signs with the profile's keyring signer, which must be the `--from` account. Any other key, such as an additional signer of the account, is refused: on standard testnet with `auth.signer_key_mismatch` when the signer loads, and on mainnet earlier with `auth.enrolled_identity_unusable`, before the confirmation. Builds, signs, submits, and waits atomically. There is no staged pipeline.
 - Timeout: `--timeout-seconds`, else the profile's `submit_timeout_seconds`, else 60 seconds, bounds the send and the confirmation poll. Each CLI endpoint identity check and readiness check (including mainnet's post-consent pre-mint readiness check) gets its own fixed 30-second budget. The submit layer's identity probe and signer-set read share a separate 30-second budget. On a protected profile, an earlier signed send-by deadline ends that submission budget with `network.protected_authorization_refused`.
 - Network: Derived from the loaded profile (`rpc_url`, `network_passphrase`, `chain_id`). The profile file supplies the chain identity. There is no `--network` flag: the network comes from the profile configuration. The command goes through the same submit layer as every other verb, so it gets the same binding. The endpoint is asked which network it serves and that answer is authoritative. The envelope's signatures are verified against it. Default builds enable the `mainnet-write` feature, and builds with `--no-default-features` omit it. These builds admit configured mainnet trustline actions through authorized signing and submission. With the feature off, a mainnet profile refuses with `network.mainnet_write_forbidden` before the keyring store, the signer, and any RPC request. See [Submit-layer network binding](index.md#submit-layer-network-binding) for the wire codes.
-- USDT is hard-refused: The denomination resolver rejects USDT outright; the command cannot create a USDT trustline.
-- Limit: `--limit-stroops 0` removes the trustline. When absent the Stellar default (`i64::MAX`, unlimited) applies.
-- Asset grammar: A bare code such as `USDC` resolves through the pin table; `CODE:ISSUER` names an explicit issuer; a 56-char `C...` SAC address is deferred and returns a typed error.
+- USDT is hard-refused: The denomination resolver rejects USDT; the command cannot create a USDT trustline or change its limit. It can only remove a held one.
+- Limit: `--limit-stroops 0` removes the trustline. When absent the Stellar default (`i64::MAX`, unlimited) applies. A negative limit refuses with `trustline.invalid_limit`.
+- Removal: `--limit-stroops 0` with `CODE:ISSUER` removes a held line of any asset, including USDT, a known lookalike, and a line whose issuer account is gone. It needs no clawback opt-in. A bare code still resolves through the pin table, and a bare `USDT` is refused.
+- Asset grammar: A bare code such as `USDC` resolves through the pin table; `CODE:ISSUER` names an explicit issuer, and its code keeps the case as written, because `yUSDC` and `YUSDC` are different assets. `usdc` with the pinned USDC issuer opens `USDC`. A 56-char `C...` SAC address is deferred and returns a typed error.
 - Output: The command prints one JSON envelope. Success echoes a supplied id
   in `data.business_id`, including on mainnet, and omits it when absent.
   The typed preview contains
@@ -659,14 +664,15 @@ testnet and before the audit pre-flight on mainnet. After the gate proceeds,
 the command obtains an unvalued witness of the source and issuer flags before
 loading the signer. Its default fee comes from `classic_fee_per_op_stroops`, or 100 when
 unset. Cap refusals distinguish the profile fee from the built-in default.
-Only an absent issuer produces `trustline.gate_refused`; other issuer read
+Only an absent issuer produces `trustline.gate_refused`, except for a removal; other issuer read
 errors retain their own codes and scrubbed messages.
 The issuer and source reads end at the readiness deadline and then refuse with
 `network.endpoint_not_ready`.
 On standard testnet, when policy supplies value effects, the command reloads the
 signed policy after signing. A changed policy digest refuses with
 `trustline.submit_failed` before reservation or submission.
-Mainnet reads the clawback opt-in again after the confirmation. When no valid
+For any change except a removal, mainnet reads the clawback opt-in again after
+the confirmation. When no valid
 opt-in is left, the command refuses with
 `trustline.clawback_opt_in_required` before it loads the signer.
 The JSON result includes `cross_check`; the pending row carries a passed

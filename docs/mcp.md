@@ -1485,6 +1485,7 @@ Both trustline tools take `business_id` as described under
 
 `stellar_trustline_commit` reads the issuer again and verifies the stored
 clawback opt-in for that trustline. An absent issuer refuses `trustline.gate_refused`.
+A removal (limit 0) needs neither an existing issuer nor an opt-in.
 Both tools read the issuer under the same deadline as the holder. A timeout
 returns `network.endpoint_not_ready`. Other issuer read errors keep their own codes and scrubbed messages.
 Clawback without a current, verified opt-in refuses
@@ -1643,16 +1644,19 @@ auth-entry and message tools always refuse it; the transaction tools refuse it
 for a transaction no approval surface shows.
 The transaction and auth-entry tools refuse XDR containing a muxed contract
 address (W) with `sep43.invalid_xdr` before key access or storing a request.
+The transaction tools refuse an envelope that already holds 20 signatures the
+same way.
 SEP-53 and x402 use the same standard envelope for every business error.
 
 #### SEP-43 transaction effects
 
 After the tool's own rule allows, both transaction tools decode what the
-signature authorizes. The order is: protected-profile refusal, address forms,
-own rule, caller `address`, caller `network_passphrase`, effects decision, RPC
-client of a submission, audit pre-flight, admission, signer, signature. A
-wrong caller value charges nothing. An `address` that is not the signer names
-the signer account only when that account is a G-strkey.
+signature authorizes. The order is: protected-profile refusal, address forms
+and the free place for a signature, own rule, caller `address`, caller
+`network_passphrase`, effects decision, RPC client of a submission, audit
+pre-flight, admission, signer, signature. A wrong caller value charges nothing.
+An `address` that is not the signer names the signer account only when that
+account is a G-strkey.
 
 - Each payment, path payment, claimable-balance claimant, account creation,
   trustline, claim and wallet-authorized token transfer is decided by the rule
@@ -1742,8 +1746,8 @@ admission, signer, signature.
   preimage.
 - The address forms of the preimage are checked before the policy
   (`sep43.invalid_xdr`). The rest of the preimage is checked after it, for the
-  profile signer's G-key and before any account read: base64 and bounded XDR
-  (`sep43.invalid_xdr`), envelope type 9 or 10 (`sep43.malformed_auth_entry`),
+  profile signer's G-key and before any account read: base64 and bounded,
+  canonical XDR (`sep43.invalid_xdr`), envelope type 9 or 10 (`sep43.malformed_auth_entry`),
   the profile network (`sep43.invalid_network_passphrase`) and a type 10
   binding to that account (`sep43.invalid_address`).
 - A profile signer account that is not a G-strkey refuses with

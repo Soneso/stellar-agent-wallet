@@ -357,7 +357,7 @@ The attestation tag is keyed by the live `attestation_key_id` entry. Rotating th
 Four approval kinds bind extra fields by hashing them into the 32-byte slot that `compute_attestation` treats as `envelope_sha256`. Each uses a versioned domain-separation tag. A layout change bumps the tag, and digests under the previous tag do not verify.
 
 - `ToolsetFirstInvokeGate`: `compute_toolset_gate_digest` hashes `TOOLSET_GATE_DOMAIN_TAG` (`stellar-agent-toolset-grant:v2`) first. Length-prefixed `toolset_name`, `install_id`, `package_version`, `package_shasum`, `capability`, `destination`, and `asset` follow, then `amount_min_stroops` and `amount_max_stroops` as fixed-width big-endian `i64`. The destination is the stored text: a G, M, or C address for `sign-payment`, or a C-strkey for `sign-rule-create`. `verify_toolset_gate_attestation` recomputes this digest and feeds it through `verify_attestation`.
-- `TrustlineClawbackOptIn`: `compute_trustline_clawback_opt_in_digest` hashes `TRUSTLINE_CLAWBACK_OPT_IN_DOMAIN_TAG` (`stellar-agent-trustline-clawback-opt-in:v1`) followed by length-prefixed `network`, `code`, `issuer`.
+- `TrustlineClawbackOptIn`: `compute_trustline_clawback_opt_in_digest` hashes `TRUSTLINE_CLAWBACK_OPT_IN_DOMAIN_TAG` (`stellar-agent-trustline-clawback-opt-in:v1`) followed by length-prefixed `network`, `code`, `issuer`. The code is compared exactly, because asset codes are case-sensitive.
 
 - `RuleProposalSimulated`: `rule_proposal_digest` hashes `PROPOSAL_DIGEST_TAG` (`stellar-agent-rule-proposal:v2\0`) followed by account, network passphrase, chain id, summary line, snapshot version, context variant and payload, name, optional expiry, signers, policies, authorization rule ids, then override flags.
   Strings and byte values carry big-endian `u64` lengths; lists carry big-endian `u64` counts and preserve item order.
@@ -997,7 +997,8 @@ explicit mode selects sign, submit or auth entry. It runs:
    `security_profile()`. Mainnet
    refuses with `network.mainnet_write_forbidden`, protected testnet with
    `profile.protected_writes_unavailable`.
-2. Address forms, then `dispatch_gate` with the tool's own rule.
+2. Address forms and, for a transaction, the free place for a signature, then
+   `dispatch_gate` with the tool's own rule.
 3. `sep43_check_caller`: any `address` when the signer account is not a
    G-strkey, then a wrong `address`, then a wrong `network_passphrase`. The
    answer names the signer account only when it is a G-strkey.
@@ -2401,6 +2402,9 @@ keyring access, policy evaluation and audit preparation. These paths identify
 the unsupported W address form. The MCP SEP-43 transaction and auth-entry tools
 answer `sep43.invalid_xdr`. Network-layer envelope signing and submission answer
 `protocol.xdr_codec_failed`.
+The MCP SEP-43 transaction tools and the staged `--sign-only` of pay and claim
+refuse an envelope with 20 signatures at the same place and with the same codes.
+`--submit-only` accepts it, because it adds no signature.
 x402 payee signing admits W only under an admission from an endpoint identity
 at protocol 30 or later; plain SEP-43 signing, envelope signing and submission
 keep refusing W.

@@ -140,7 +140,7 @@ use stellar_agent_network::{
     checked::authorization::{Authorization, SignedSorobanIntent, X402Submit},
 };
 use stellar_agent_network::{EndpointIdentity, PreSendBudget, StellarRpcClient};
-use stellar_agent_sep43::signing::sign_soroban_auth_entry;
+use stellar_agent_sep43::signing::{sign_soroban_auth_entry, wallet_error_to_sep43};
 
 use crate::X402Error;
 use crate::constants::x402_network_to_passphrase;
@@ -737,15 +737,16 @@ enum FailurePoint {
 /// The failure point of an authorized entry-sign refusal, classified as the
 /// classic signing path classifies its attach refusal.
 ///
-/// The keyring handle reports every seed read failure (an absent or unreadable
-/// seed, or one that derives another key) as a `WalletError::Auth`, which the
-/// SEP-43 signer maps to [`stellar_agent_sep43::Sep43Error::UserRejected`]:
-/// that is the signer-unavailable class. Every other SEP-43 refusal, a
-/// `SignerUnavailable` from a wallet-state or other wallet error and an
+/// The SEP-43 signer reports a key it cannot use, such as an absent or
+/// unreadable seed, as [`stellar_agent_sep43::Sep43Error::SignerUnavailable`].
+/// Every other SEP-43 refusal, a refusal on the hardware device and an
 /// authorization refusal included, is a sign refusal.
 fn signing_failure_point(error: &stellar_agent_sep43::Sep43Error) -> FailurePoint {
     FailurePoint::Signing {
-        unavailable: matches!(error, stellar_agent_sep43::Sep43Error::UserRejected { .. }),
+        unavailable: matches!(
+            error,
+            stellar_agent_sep43::Sep43Error::SignerUnavailable { .. }
+        ),
     }
 }
 
@@ -923,15 +924,15 @@ impl<C: CheckedChain> Drop for OpenAuthorization<'_, C> {
 ///   `network.witness_unavailable`, or `network.rpc_credential_refused`.
 /// - [`X402Error::RpcSimulateFailed`]: a simulation request or answer failed
 ///   a check of step 4, 5, or 8 other than the authorization checks, or an
-///   answer held no result or more than one, or a signer public key could not
-///   be read. A failed request's detail carries the scrubbed network
-///   error after a phase prefix.
+///   answer held no result or more than one. A failed request's detail
+///   carries the scrubbed network error after a phase prefix.
 /// - [`X402Error::UnexpectedAuthEntries`]: the first simulation's
 ///   authorization is not the single unsigned payer entry for the built
 ///   `transfer` that step 4 requires, or the re-simulation returned
 ///   authorization entries other than the signed entries. Its `detail` names
 ///   the failed check and carries no value from the answer.
-/// - [`X402Error::AuthEntrySignFailed`]: auth-entry signing failure.
+/// - [`X402Error::AuthEntrySignFailed`]: the signer's public key could not be
+///   read, or the auth-entry signing failed.
 /// - [`X402Error::TransactionBuildFailed`]: XDR envelope build failure, or
 ///   re-simulation transaction data that does not decode.
 /// - Whatever `before_transmit` returns, unchanged, when the gate refuses.
@@ -1573,9 +1574,7 @@ async fn create_payment_inner<M: PaymentMode>(
     let payer_key = signer
         .public_key()
         .await
-        .map_err(|e| X402Error::RpcSimulateFailed {
-            detail: format!("signer public_key fetch failed: {e}"),
-        })?;
+        .map_err(|e| X402Error::from(wallet_error_to_sep43(e)))?;
     let payer_strkey = payer_key.to_string();
 
     let invoke_args = build_sac_transfer_invoke(
@@ -3059,14 +3058,14 @@ mod tests {
         use stellar_agent_sep43::Sep43Error as E;
         let stage = |error: &E| invalidation_stage(signing_failure_point(error));
         assert!(matches!(
-            stage(&E::UserRejected {
-                reason: "signing request rejected".to_owned()
+            stage(&E::SignerUnavailable {
+                detail: "the keyring is locked".to_owned()
             }),
             Some(S::SignerUnavailable)
         ));
         for error in [
-            E::SignerUnavailable {
-                detail: "wallet state error".to_owned(),
+            E::UserRejected {
+                reason: "user declined on hardware device".to_owned(),
             },
             E::ProtectedAuthorizationRefused,
             E::InvalidXdr {

@@ -2715,7 +2715,13 @@ async fn canonical_commits_repeat_the_ledger_gates() {
         tx.seq_num.0 += 1;
     });
     run.control.ledger_keys.lock().unwrap().clear();
-    assert_canonical_refusal(&run, run.args.clone(), clawback, "simulation.divergence").await;
+    assert_canonical_refusal(
+        &run,
+        run.args.clone(),
+        clawback.clone(),
+        "simulation.divergence",
+    )
+    .await;
     let issuer_key = stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr(&issuer);
     assert!(
         !run.control
@@ -2724,6 +2730,21 @@ async fn canonical_commits_repeat_the_ledger_gates() {
             .unwrap()
             .contains(&issuer_key)
     );
+
+    // The removal of the same line needs no consent of its holder.
+    let removal = ClassicRun::build(
+        Tool::Trustline,
+        None,
+        |raw| raw,
+        |_| {},
+        |args| args["limit_stroops"] = json!("0"),
+    )
+    .await;
+    *removal.control.entries.lock().unwrap() = Some(clawback.clone());
+    *removal.oracle_control.entries.lock().unwrap() = Some(clawback);
+    let removed = removal.commit_with(nonce_free(&removal)).await;
+    assert_eq!(removed["ok"], true, "{removed}");
+    assert_eq!(removal.control.count("sendTransaction"), 1);
 
     let run = ClassicRun::allowed(Tool::Claim).await;
     let claimant = |predicate: Option<ClaimPredicate>, destination: Option<&str>| {

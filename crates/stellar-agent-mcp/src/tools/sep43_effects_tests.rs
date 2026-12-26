@@ -22,6 +22,7 @@ use stellar_agent_core::policy::v1::{AccountReservesView, PolicyEngineV1};
 use stellar_agent_core::policy::{Decision, PolicyEngine};
 use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
 use stellar_agent_core::profile::schema::Profile;
+use stellar_agent_core::protocol_consts::MAX_TRANSACTION_SIGNATURES;
 use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_xdr::{
     AccountEntry, AccountEntryExt, AccountId, Asset, ContractId, Hash, HostFunction,
@@ -2805,19 +2806,12 @@ async fn signer_and_signing_failures_keep_admission() {
         .unwrap();
     assert_eq!(refused(&refusal).0, "sep43.invalid_network_passphrase");
     assert_eq!(fx.usage("native"), (0, 0));
-    // An envelope with 20 signatures has no room for the wallet's.
-    let full = TransactionEnvelope::Tx(TransactionV1Envelope {
-        tx: tx(
-            fx.key,
-            100,
-            Memo::None,
-            vec![op(payment(muxed(A, None), 10 * XLM))],
-        ),
-        signatures: vec![Default::default(); 20].try_into().unwrap(),
-    })
-    .to_xdr_base64(Limits::none())
-    .unwrap();
-    assert_eq!(refused(&fx.sign(full).await).0, "sep43.invalid_xdr");
+    // The signer load reads the seed once; the next read fails.
+    fx.fail_seed_read_after(1);
+    assert_eq!(
+        refused(&fx.sign(ten.clone()).await).0,
+        "sep43.signer_unavailable"
+    );
     assert_eq!(fx.usage("native"), (10 * i128::from(XLM), 1));
     fx.restart(rules());
     assert_eq!(
@@ -3145,6 +3139,65 @@ async fn an_escalated_payment_returns_a_pending_approval_and_signs_nothing() {
     assert_eq!(fx.seed_reads(), 0, "no seed read");
     assert_eq!(fx.sends(), 0);
     assert_eq!(fx.usage("native"), (0, 0), "no window entry");
+}
+
+/// An envelope with 20 signatures has no place for the wallet's. Both tools
+/// refuse it before an approval is stored, a spend is admitted, an account is
+/// read or the seed is read. With 19 signatures both work as without any.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn a_full_signature_list_refuses_before_any_effect() {
+    let fx = Fixture::approving(escalating_rules()).await;
+    let envelope = |xlm: i64, signatures: Vec<stellar_xdr::DecoratedSignature>| {
+        TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx: tx(
+                fx.key,
+                100,
+                Memo::None,
+                vec![op(payment(muxed(A, None), xlm * XLM))],
+            ),
+            signatures: signatures.try_into().unwrap(),
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap()
+    };
+    // 10 XLM needs no approval, and 11 XLM does.
+    for xlm in [10, 11] {
+        let full = envelope(
+            xlm,
+            vec![Default::default(); MAX_TRANSACTION_SIGNATURES as usize],
+        );
+        for result in [fx.sign(full.clone()).await, fx.submit(full).await] {
+            let (code, message) = refused(&result);
+            assert_eq!(code, "sep43.invalid_xdr", "{message}");
+            assert!(message.contains("at most 20"), "{message}");
+        }
+    }
+    assert!(
+        !fx.dir.path().join("approvals").exists(),
+        "no pending approval"
+    );
+    assert_eq!(fx.usage("native"), (0, 0), "no admission");
+    assert_eq!(fx.requests().await, 0, "no account read");
+    assert_eq!(fx.seed_reads(), 0, "no seed read");
+
+    // A submission checks every signature, so the 19 are valid copies of one.
+    let once = fx.sign(envelope(10, vec![])).await;
+    let once: Value = serde_json::from_str(&once.content[0].as_text().unwrap().text).unwrap();
+    let TransactionEnvelope::Tx(once) = TransactionEnvelope::from_xdr_base64(
+        once["data"]["signedTxXdr"].as_str().unwrap(),
+        Limits::none(),
+    )
+    .unwrap() else {
+        panic!("a v1 envelope")
+    };
+    let nineteen = vec![once.signatures[0].clone(); MAX_TRANSACTION_SIGNATURES as usize - 1];
+    signed(&fx.sign(envelope(10, nineteen.clone())).await);
+    fx.submit(envelope(10, nineteen.clone())).await;
+    assert_eq!(fx.sends(), 1);
+    pending(&fx.sign(envelope(11, nineteen.clone())).await);
+    pending(&fx.submit(envelope(11, nineteen)).await);
 }
 
 /// The attested repeat submits and spends the approval; the same proof then
@@ -4431,7 +4484,7 @@ async fn auth_failures_and_repeats_keep_authorized_spend() {
     fx.fail_seed_read_after(1);
     assert_eq!(
         auth_refused(&fx.auth(ten.clone()).await),
-        "sep43.user_rejected"
+        "sep43.signer_unavailable"
     );
     assert_eq!(fx.usage("native"), (10 * i128::from(XLM), 1));
     fx.restart(rules());

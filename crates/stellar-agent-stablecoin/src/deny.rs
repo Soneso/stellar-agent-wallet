@@ -2,7 +2,8 @@
 //!
 //! Any trustline whose asset code equals `USDT` (exact canonical-uppercase +
 //! case-variants such as `usdt`, `Usdt`) is refused with the named warning
-//! [`USDT_REFUSAL_WARNING`], regardless of supplied issuer.
+//! [`USDT_REFUSAL_WARNING`], regardless of supplied issuer.  Only the removal
+//! of a held line named as `CODE:ISSUER` passes.
 //!
 //! # Scope (narrow by design)
 //!
@@ -12,7 +13,7 @@
 //! fail-closed via the denomination resolver's default refusal (unpinned bare
 //! code / lookalike denylist) with the denomination-reason error.
 //!
-//! There is no agent-suppliable override for USDT.
+//! There is no agent-suppliable override to open a USDT line.
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Warning constant
@@ -40,7 +41,7 @@ pub(super) const USDT_REFUSAL_WARNING: &str = "USDT-on-Stellar-lookalike-risk";
 /// `USDT0` are distinct assets and are handled by the denomination resolver's
 /// normal unpinned-bare-code / denylist paths.
 ///
-/// There is no agent-suppliable override for USDT.
+/// There is no agent-suppliable override to open a USDT line.
 #[must_use]
 pub(super) fn is_usdt(code: &str) -> bool {
     code.eq_ignore_ascii_case("USDT")

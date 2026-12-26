@@ -2,8 +2,8 @@
 //! payment decision.
 //!
 //! [`WalletServer::sep43_sign_supplied`] runs, in order: protected-profile
-//! refusal, address forms, the tool's own rule, the caller's address and
-//! passphrase, the effects decision, the RPC client of a submission, audit
+//! refusal, address forms and the free place for a signature, the tool's own
+//! rule, the caller's address and passphrase, the effects decision, the RPC client of a submission, audit
 //! pre-flight, admission, signer, signature. Every protected profile, mainnet
 //! or testnet, is refused first, before any effect. The decoder in
 //! [`stellar_agent_core::policy::transaction_effects`] classifies every
@@ -62,7 +62,7 @@ use crate::policy_adapter::AccountViewAdapter;
 use crate::server::WalletServer;
 use crate::tools::common::{
     ApprovalOutcome, DispatchOutcome, GateSnapshot, GatedApprovalKind, LazyPrimaryClient,
-    SuppliedProof, ToolError, business_error_result, check_sep43_envelope_address_forms,
+    SuppliedProof, ToolError, business_error_result, check_sep43_envelope_to_sign,
     ledger_err_result, mainnet_signing_forbidden_result, policy_denial_error_result,
     rpc_client_failure, single_shot_require_approval_error, verify_attestation_gate,
     wallet_error_result,
@@ -415,7 +415,7 @@ impl WalletServer {
         };
         match call.mode {
             SuppliedMode::Sign(_) | SuppliedMode::Submit(_) => {
-                check_sep43_envelope_address_forms(call.xdr).map_err(ToolError::Business)?;
+                check_sep43_envelope_to_sign(call.xdr).map_err(ToolError::Business)?;
             }
             SuppliedMode::AuthEntry => {
                 stellar_agent_sep43::signing::check_preimage_address_forms(call.xdr)

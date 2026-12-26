@@ -2,8 +2,7 @@
 //! `stellar_trustline_commit`.
 //!
 //! `stellar_trustline` has no offline simulate/commit integration coverage
-//! elsewhere in this crate (`trustline.rs`'s own `#[cfg(test)]` module only
-//! covers the pure `parse_denomination_input` helper). This file establishes
+//! elsewhere in this crate. This file establishes
 //! the success-path precedent already present for `stellar_pay` /
 //! `stellar_create_account`: a wiremock RPC server provides deterministic
 //! responses for the wallet source account, the pinned USDC issuer account
@@ -16,6 +15,9 @@
     clippy::panic,
     reason = "test-only; panics and unwraps acceptable in integration tests"
 )]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serial_test::serial;
 use stellar_agent_core::profile::schema::Profile;
@@ -1020,7 +1022,7 @@ async fn trustline_endpoint(seed: [u8; 32]) -> (MockServer, String) {
     (server, source_g)
 }
 
-/// Answers a source read that requests the USDC trustline with the source
+/// Answers a source read that requests the held trustline with the source
 /// account and that trustline, and every other request through `inner`.
 struct HeldTrustlineResponder {
     inner: TrustlineSubmitSuccessRpcResponder,
@@ -1086,10 +1088,6 @@ const TRUSTLINE_FEE: i64 = 100;
 #[tokio::test]
 #[serial]
 async fn trustline_commit_counts_the_opened_reserve() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
     let _data_root = crate::common::isolated_data_root();
     let reads = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&reads);
@@ -1188,27 +1186,131 @@ async fn trustline_commit_counts_the_opened_reserve() {
 
 /// The source holds one USDC trustline: 1.6 XLM against a reserve of
 /// 1.5 XLM. Removing it with limit 0 at margin 0 opens no subentry, so
-/// prepare and commit admit it and the envelope is sent, however the caller
-/// spells the asset the resolver accepts.
+/// prepare and commit admit it and the envelope is sent. That holds for an
+/// asset the wallet refuses to open, for an issuer that allows clawback and for
+/// one that is gone, and no opt-in is read or requested. A bare code reads the
+/// pin in any case, and an explicit code names the line of its exact case.
 #[tokio::test]
 #[serial]
 async fn removing_a_held_trustline_adds_no_reserve() {
     let _data_root = crate::common::isolated_data_root();
-    keyring_mock::install().expect("mock keyring store init");
+    // Reading an opt-in starts with the attestation key.
+    let opt_in_reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&opt_in_reads);
+    let attestation_key = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+        .build()
+        .attestation_key_id;
+    keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
+        &attestation_key.service,
+        &attestation_key.account,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    )])
+    .expect("mock keyring store init");
     install_test_nonce_key(217);
-    // One signer per spelling, so each removal is its own envelope.
-    for (seed, spelling) in [
-        ([0x4f; 32], "USDC".to_owned()),
-        ([0x50; 32], "usdc".to_owned()),
-        ([0x51; 32], format!("usdc:{USDC_TESTNET_ISSUER}")),
+    let usdc = format!("USDC:{USDC_TESTNET_ISSUER}");
+    let lower = format!("usdc:{USDC_TESTNET_ISSUER}");
+    let refused = Some("trustline.denomination_refused");
+    // One signer per case, so each removal is its own envelope.
+    for (seed, spelling, held, issuer_flags, opening_refusal) in [
+        ([0x4f; 32], "USDC", usdc.as_str(), Some(0), None),
+        ([0x50; 32], "usdc", &usdc, Some(0), None),
+        ([0x51; 32], &lower, &lower, Some(0), None),
+        ([0x52; 32], USDT, USDT, Some(0), refused),
+        (
+            [0x53; 32],
+            EURAU_LOOKALIKE,
+            EURAU_LOOKALIKE,
+            Some(0),
+            refused,
+        ),
+        (
+            [0x54; 32],
+            &usdc,
+            &usdc,
+            Some(8),
+            Some("trustline.clawback_opt_in_required"),
+        ),
+        (
+            [0x55; 32],
+            &usdc,
+            &usdc,
+            None,
+            Some("trustline.gate_refused"),
+        ),
     ] {
-        remove_held_trustline(seed, &spelling).await;
+        remove_held_trustline(
+            seed,
+            spelling,
+            held,
+            issuer_flags,
+            opening_refusal,
+            &opt_in_reads,
+        )
+        .await;
     }
 }
 
-/// Prepares and commits the removal of the held USDC trustline of the
-/// signer of `seed`, with the asset spelled `spelling`.
-async fn remove_held_trustline(seed: [u8; 32], spelling: &str) {
+/// A `USDT` line, which the wallet opens for no issuer.
+const USDT: &str = "USDT:GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+/// An entry of the denylist of known lookalikes.
+const EURAU_LOOKALIKE: &str = "EURAU:GCMHTNLK3N2QYQENZTJAKO34J3GGNL26BILAWPWVRB37JLV7TXDBHNFT";
+
+/// A removal still needs an issuer for `USDT`, and no change has a negative
+/// limit. Neither reaches the endpoint.
+#[tokio::test]
+#[serial]
+async fn a_bare_usdt_removal_and_a_negative_limit_refuse() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().expect("mock keyring store init");
+    install_test_nonce_key(218);
+    let (rpc, source) = trustline_endpoint([0x56; 32]).await;
+    let server = WalletServer::new(testnet_profile_with_rpc(&rpc.uri())).unwrap();
+    let mut args = trustline_args(&source);
+    args.asset = "USDT".to_owned();
+    args.limit_stroops = Some("0".to_owned());
+    let refused = server.call_stellar_trustline(args.clone()).await.unwrap();
+    let (code, _, _) = crate::common::assert_business_envelope(&refused);
+    assert_eq!(code, "trustline.denomination_refused");
+    args.limit_stroops = Some("-1".to_owned());
+    let refused = server.call_stellar_trustline(args).await.unwrap_err();
+    assert_eq!(refused.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert!(
+        refused.message.starts_with("limit_stroops must be >= 0"),
+        "{refused:?}"
+    );
+    assert!(crate::common::received_methods(&rpc).await.is_empty());
+}
+
+/// Replaces the limit of the one `ChangeTrust` of `envelope`.
+fn with_limit(envelope: &str, limit: i64) -> String {
+    use stellar_xdr::{Limits, OperationBody, ReadXdr, TransactionEnvelope, WriteXdr};
+    let mut envelope = TransactionEnvelope::from_xdr_base64(envelope, Limits::none()).unwrap();
+    let TransactionEnvelope::Tx(tx) = &mut envelope else {
+        panic!("a V1 transaction is prepared");
+    };
+    let mut operations = tx.tx.operations.to_vec();
+    let OperationBody::ChangeTrust(change) = &mut operations[0].body else {
+        panic!("a ChangeTrust is prepared");
+    };
+    change.limit = limit;
+    tx.tx.operations = operations.try_into().unwrap();
+    envelope.to_xdr_base64(Limits::none()).unwrap()
+}
+
+/// Prepares and commits the removal of the trustline `held` of the signer of
+/// `seed`, with the asset spelled `spelling`. `issuer_flags` is `None` for an
+/// issuer that is gone. With `opening_refusal`, another limit for the same
+/// asset refuses with that code.
+async fn remove_held_trustline(
+    seed: [u8; 32],
+    spelling: &str,
+    held: &str,
+    issuer_flags: Option<u32>,
+    opening_refusal: Option<&str>,
+    opt_in_reads: &AtomicUsize,
+) {
     use stellar_agent_test_support::xdr_fixtures::{
         account_entry_xdr, trustline_entry_xdr, trustline_ledger_key_xdr,
     };
@@ -1218,18 +1320,24 @@ async fn remove_held_trustline(seed: [u8; 32], spelling: &str) {
         .expect("set_password");
     crate::common::store_signer_identity("svc", "acct", seed);
     let source = gstrkey_for_seed(seed);
+    let (code, issuer) = held.split_once(':').unwrap();
+    // No request holds the text `no key`, so a gone issuer answers no entry.
+    let (issuer_key_xdr, issuer_xdr) = issuer_flags.map_or_else(
+        || ("no key".to_owned(), String::new()),
+        |flags| issuer_entry(held, issuer, flags),
+    );
     let rpc = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(HeldTrustlineResponder {
             inner: TrustlineSubmitSuccessRpcResponder {
                 source_key_xdr: account_ledger_key_xdr(&source),
                 source_xdr: account_entry_xdr(&source, 16_000_000, 1),
-                issuer_key_xdr: account_ledger_key_xdr(USDC_TESTNET_ISSUER),
-                issuer_xdr: account_entry_xdr_with_balance(USDC_TESTNET_ISSUER, SOURCE_BALANCE),
+                issuer_key_xdr,
+                issuer_xdr,
                 network: crate::common::EndpointNetwork::testnet(),
             },
-            trustline_key_xdr: trustline_ledger_key_xdr(&source, "USDC", USDC_TESTNET_ISSUER),
-            trustline_xdr: trustline_entry_xdr(&source, "USDC", USDC_TESTNET_ISSUER, 0),
+            trustline_key_xdr: trustline_ledger_key_xdr(&source, code, issuer),
+            trustline_xdr: trustline_entry_xdr(&source, code, issuer, 0),
         })
         .mount(&rpc)
         .await;
@@ -1243,7 +1351,9 @@ async fn remove_held_trustline(seed: [u8; 32], spelling: &str) {
     let mut args = trustline_args(&source);
     args.asset = spelling.to_owned();
     args.limit_stroops = Some("0".to_owned());
-    let prepared = server.call_stellar_trustline(args).await.unwrap();
+    opt_in_reads.store(0, Ordering::SeqCst);
+    let prepared = server.call_stellar_trustline(args.clone()).await.unwrap();
+    assert_eq!(opt_in_reads.load(Ordering::SeqCst), 0, "{spelling}");
     assert_ne!(
         prepared.is_error,
         Some(true),
@@ -1251,19 +1361,44 @@ async fn remove_held_trustline(seed: [u8; 32], spelling: &str) {
         call_result_text(&prepared)
     );
     let data = call_result_json(&prepared)["data"].clone();
-    let committed = server
-        .call_stellar_trustline_commit(StellarTrustlineCommitArgs {
-            chain_id: "stellar:testnet".to_owned(),
-            from: source.clone(),
-            nonce: Some(data["nonce"].as_str().unwrap().to_owned()),
-            expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().unwrap()),
-            envelope_xdr: Some(data["envelope_xdr"].as_str().unwrap().to_owned()),
-            approval_nonce: None,
-            approval_attestation: None,
-            business_id: None,
-        })
+    let preview = &data["preview"];
+    assert_eq!(preview["code"], code, "{preview}");
+    assert_eq!(preview["issuer"], issuer, "{preview}");
+    assert_eq!(preview["limit_stroops"], "0", "{preview}");
+    assert_eq!(preview["gate_decision"]["kind"], "proceed", "{preview}");
+    assert_eq!(
+        preview["issuer_flags"]["auth_clawback_enabled"].as_bool(),
+        issuer_flags.map(|flags| flags == 8),
+        "{preview}"
+    );
+    let envelope = data["envelope_xdr"].as_str().unwrap();
+    let mut commit = StellarTrustlineCommitArgs {
+        chain_id: "stellar:testnet".to_owned(),
+        from: source.clone(),
+        nonce: Some(data["nonce"].as_str().unwrap().to_owned()),
+        expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().unwrap()),
+        envelope_xdr: Some(with_limit(envelope, i64::MAX)),
+        approval_nonce: None,
+        approval_attestation: None,
+        business_id: None,
+    };
+    let changed = server
+        .call_stellar_trustline_commit(commit.clone())
         .await
         .unwrap();
+    let (refusal, _, _) = crate::common::assert_business_envelope(&changed);
+    assert_eq!(
+        refusal,
+        match issuer_flags {
+            Some(0) => "nonce.expired",
+            _ => opening_refusal.unwrap(),
+        },
+        "the nonce of the removal of {spelling} opens no line"
+    );
+    commit.envelope_xdr = Some(envelope.to_owned());
+    opt_in_reads.store(0, Ordering::SeqCst);
+    let committed = server.call_stellar_trustline_commit(commit).await.unwrap();
+    assert_eq!(opt_in_reads.load(Ordering::SeqCst), 0, "{spelling}");
     assert_ne!(
         committed.is_error,
         Some(true),
@@ -1276,6 +1411,17 @@ async fn remove_held_trustline(seed: [u8; 32], spelling: &str) {
         1,
         "{spelling}"
     );
+    let approvals = stellar_agent_core::profile::schema::default_approval_dir()
+        .unwrap()
+        .join(format!("{}.toml", server.profile_name_for_approval()));
+    assert!(!approvals.exists(), "{spelling} parks no opt-in request");
+    if let Some(expected) = opening_refusal {
+        args.limit_stroops = Some("1".to_owned());
+        let refused = server.call_stellar_trustline(args).await.unwrap();
+        let (refusal, _, _) = crate::common::assert_business_envelope(&refused);
+        assert_eq!(refusal, expected, "{spelling}");
+        let _ = std::fs::remove_file(&approvals);
+    }
 }
 
 #[tokio::test]
@@ -1465,9 +1611,14 @@ async fn trustline_commit_fee_above_cap_refuses() {
 }
 
 fn witness_issuer_entry(label: &str, flags: u32) -> (String, String) {
+    issuer_entry(label, USDC_TESTNET_ISSUER, flags)
+}
+
+/// The ledger key and entry of the account `issuer` with `flags`.
+fn issuer_entry(label: &str, issuer: &str, flags: u32) -> (String, String) {
     use stellar_xdr::{LedgerEntryData, Limits, ReadXdr, WriteXdr};
     let mut data = LedgerEntryData::from_xdr_base64(
-        account_entry_xdr_with_balance(USDC_TESTNET_ISSUER, 100_000_000_000),
+        account_entry_xdr_with_balance(issuer, 100_000_000_000),
         Limits::none(),
     )
     .unwrap_or_else(|e| panic!("case {label}: issuer XDR decode failed: {e}"));
@@ -1476,7 +1627,7 @@ fn witness_issuer_entry(label: &str, flags: u32) -> (String, String) {
     };
     account.flags = flags;
     (
-        account_ledger_key_xdr(USDC_TESTNET_ISSUER),
+        account_ledger_key_xdr(issuer),
         data.to_xdr_base64(Limits::none())
             .unwrap_or_else(|e| panic!("case {label}: issuer XDR encode failed: {e}")),
     )

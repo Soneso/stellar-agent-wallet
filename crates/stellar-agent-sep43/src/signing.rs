@@ -65,7 +65,8 @@ use stellar_agent_network::signing::{MessagePayload, Signer, SorobanAuthPayload}
 use stellar_agent_network::{CheckedChain, MuxedContractAdmission};
 use stellar_agent_soroban_auth::{preimage_invocation, preimage_parts};
 use stellar_xdr::{
-    AccountId, HashIdPreimage, PublicKey, ReadXdr, ScAddress, SorobanAuthorizedInvocation, Uint256,
+    AccountId, HashIdPreimage, Limits, PublicKey, ReadXdr, ScAddress, SorobanAuthorizedInvocation,
+    Uint256, WriteXdr,
 };
 
 use crate::error::Sep43Error;
@@ -93,10 +94,10 @@ use crate::error::Sep43Error;
 /// - [`Sep43Error::MainnetSigningForbidden`]: the profile's network is
 ///   mainnet; `attach_signature` refuses it before any key access.
 /// - [`Sep43Error::InvalidXdr`]: `transaction_xdr` is not a valid
-///   base64-encoded `TransactionEnvelope`.
-/// - [`Sep43Error::UserRejected`]: the signer returned a user-rejection error.
-/// - [`Sep43Error::SignerUnavailable`]: the signer returned a
-///   wallet-state error.
+///   base64-encoded `TransactionEnvelope`, is a legacy `TxV0` envelope, or has
+///   no free place for a signature.
+/// - [`Sep43Error::UserRejected`]: the user declined on the hardware device.
+/// - [`Sep43Error::SignerUnavailable`]: the signer cannot use its key.
 ///
 /// # Panics
 ///
@@ -161,7 +162,9 @@ pub fn check_network_passphrase(provided: Option<&str>, expected: &str) -> Resul
 /// 1. If `network_passphrase_override` is `Some`, it must equal
 ///    `expected_network_passphrase`.
 /// 2. The input must be base64 and decode, under untrusted-input limits, as a
-///    `HashIdPreimage`.
+///    `HashIdPreimage`, and the bytes must be the canonical encoding of the
+///    decoded value: they are what the signature covers and what the checks
+///    below read.
 /// 3. The preimage must be envelope type 9 or 10.
 /// 4. Its `network_id` must equal `SHA256(expected_network_passphrase)`.
 /// 5. The network must not be mainnet: a mainnet preimage is signed only by
@@ -175,16 +178,16 @@ pub fn check_network_passphrase(provided: Option<&str>, expected: &str) -> Resul
 ///
 /// - [`Sep43Error::InvalidNetworkPassphrase`]: passphrase override mismatch, or
 ///   the preimage's `network_id` does not match the active network.
-/// - [`Sep43Error::InvalidXdr`]: the input is not valid base64 or not a
-///   well-formed `HashIdPreimage`.
+/// - [`Sep43Error::InvalidXdr`]: the input is not valid base64, not a
+///   well-formed `HashIdPreimage`, or not its canonical encoding.
 /// - [`Sep43Error::MalformedAuthEntry`]: the preimage is neither envelope
 ///   type 9 nor envelope type 10.
 /// - [`Sep43Error::MainnetSigningForbidden`]: the preimage is for mainnet; the
 ///   signer is never called.
 /// - [`Sep43Error::InvalidAddress`]: a type 10 preimage is bound to an address
 ///   other than `ScAddress::Account(expected_signer)`.
-/// - [`Sep43Error::UserRejected`]: signer user-rejection.
-/// - [`Sep43Error::SignerUnavailable`]: signer wallet-state error.
+/// - [`Sep43Error::UserRejected`]: the user declined on the hardware device.
+/// - [`Sep43Error::SignerUnavailable`]: the signer cannot use its key.
 ///
 /// # Panics
 ///
@@ -502,6 +505,17 @@ fn decode_preimage(
     .map_err(|e| Sep43Error::InvalidXdr {
         detail: format!("failed to decode HashIdPreimage: {e}"),
     })?;
+    // The decoder reads some non-canonical bytes, such as a boolean of 2, as a
+    // value whose encoding differs. The requester hashes the received bytes, so
+    // a signature over the decoded value would not cover its request.
+    if !preimage
+        .to_xdr(Limits::none())
+        .is_ok_and(|canonical| canonical == preimage_bytes)
+    {
+        return Err(Sep43Error::InvalidXdr {
+            detail: "the HashIdPreimage encoding is not canonical".to_owned(),
+        });
+    }
     if admission.is_none() && stellar_agent_core::sc_address::preimage_has_muxed_contract(&preimage)
     {
         return Err(Sep43Error::InvalidXdr {
@@ -632,8 +646,8 @@ fn mainnet_signing_forbidden() -> Sep43Error {
 /// - [`Sep43Error::MainnetSigningForbidden`]: `network_passphrase` is the
 ///   mainnet passphrase.
 /// - [`Sep43Error::InvalidMessage`]: `message_bytes` is empty or too large.
-/// - [`Sep43Error::UserRejected`]: signer user-rejection.
-/// - [`Sep43Error::SignerUnavailable`]: signer wallet-state error.
+/// - [`Sep43Error::UserRejected`]: the user declined on the hardware device.
+/// - [`Sep43Error::SignerUnavailable`]: the signer cannot use its key.
 ///
 /// # Panics
 ///
@@ -678,15 +692,16 @@ pub(super) async fn sign_message_bytes(
     Ok((signed_message, signer_address))
 }
 
-/// Maps a [`WalletError`] to a [`Sep43Error`].
-fn wallet_error_to_sep43(e: WalletError) -> Sep43Error {
+/// Maps a signer's [`WalletError`] to a [`Sep43Error`].
+///
+/// Only a refusal on the hardware device is [`Sep43Error::UserRejected`]. Every
+/// other keyring or authentication failure is [`Sep43Error::SignerUnavailable`]
+/// with its cause.
+pub fn wallet_error_to_sep43(e: WalletError) -> Sep43Error {
     use stellar_agent_core::error::{AuthError, NetworkError, WalletError as WE};
     match e {
         WE::Auth(AuthError::HardwareUserRefused) => Sep43Error::UserRejected {
             reason: "user declined on hardware device".to_owned(),
-        },
-        WE::Auth(_) => Sep43Error::UserRejected {
-            reason: "signing request rejected".to_owned(),
         },
         WE::WalletState(ws) => Sep43Error::SignerUnavailable {
             detail: format!("wallet state error: {ws}"),
@@ -1083,6 +1098,52 @@ mod tests {
             assert!(matches!(err, Sep43Error::InvalidXdr { .. }), "got: {err:?}");
             assert_eq!(err.sep43_code(), -3);
         });
+    }
+
+    /// A boolean of 2 decodes, but the decoded value encodes to other bytes. The
+    /// refusal comes before any key access and repeats no received byte.
+    #[tokio::test]
+    async fn a_non_canonical_preimage_is_refused_before_the_signer() {
+        use stellar_xdr::{ScVal, SorobanAuthorizedFunction};
+
+        let mut preimage = HashIdPreimage::from_xdr_base64(
+            minimal_soroban_auth_preimage_xdr(TESTNET),
+            Limits::none(),
+        )
+        .unwrap();
+        let HashIdPreimage::SorobanAuthorization(auth) = &mut preimage else {
+            panic!("a type 9 preimage");
+        };
+        let SorobanAuthorizedFunction::ContractFn(call) = &mut auth.invocation.function else {
+            panic!("a contract call");
+        };
+        call.args = vec![ScVal::Bool(true)].try_into().unwrap();
+        let mut bytes = preimage.to_xdr(Limits::none()).unwrap();
+        // The four-byte count of sub-invocations follows the boolean.
+        let boolean_low_byte = bytes.len() - 5;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let signer = CountingSigner::new([2u8; 32]);
+        let pk = stellar_strkey::ed25519::PublicKey(signer.key_bytes());
+        sign_soroban_auth_entry(&engine.encode(&bytes), &signer, &pk, TESTNET, None)
+            .await
+            .expect("the canonical encoding signs");
+        let accesses = signer.key_accesses();
+
+        assert_eq!(bytes[boolean_low_byte], 1);
+        bytes[boolean_low_byte] = 2;
+        let err = sign_soroban_auth_entry(&engine.encode(&bytes), &signer, &pk, TESTNET, None)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                &err,
+                Sep43Error::InvalidXdr { detail }
+                    if detail == "the HashIdPreimage encoding is not canonical"
+            ),
+            "got: {err:?}"
+        );
+        assert_eq!(signer.key_accesses(), accesses);
     }
 
     /// Valid base64 that is not a well-formed `HashIdPreimage` → `InvalidXdr`.
@@ -1617,15 +1678,19 @@ mod tests {
     }
 
     #[test]
-    fn wallet_error_to_sep43_other_auth_maps_to_user_rejected() {
+    fn wallet_error_to_sep43_other_auth_maps_to_signer_unavailable() {
         use stellar_agent_core::error::{AuthError, WalletError};
 
         let err = wallet_error_to_sep43(WalletError::Auth(AuthError::KeyringLocked));
         assert!(
-            matches!(err, Sep43Error::UserRejected { .. }),
-            "non-hardware AuthError must map to UserRejected, got: {err:?}"
+            matches!(
+                &err,
+                Sep43Error::SignerUnavailable { detail }
+                    if detail.contains(&AuthError::KeyringLocked.to_string())
+            ),
+            "got: {err:?}"
         );
-        assert_eq!(err.sep43_code(), -4);
+        assert_eq!(err.sep43_code(), -1);
     }
 
     #[test]

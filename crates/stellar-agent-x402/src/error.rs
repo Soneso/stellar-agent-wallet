@@ -68,7 +68,8 @@ pub enum X402Error {
     /// wallet, so no submit-layer mainnet gate stands between it and mainnet.
     /// [`crate::exact::create_payment`] raises this variant for a mainnet
     /// passphrase or a mainnet-pattern RPC URL, before any key access and any
-    /// request. MCP payment tools require verified authority for mainnet.
+    /// request. A mainnet refusal of the SEP-43 signer keeps this variant.
+    /// MCP payment tools require verified authority for mainnet.
     /// The `detail` carries the canonical `network.mainnet_write_forbidden`
     /// wire code, so this refusal correlates with the CLI, submit-layer, and
     /// SEP-43 signing guards.
@@ -324,10 +325,12 @@ impl X402Error {
 
 impl From<Sep43Error> for X402Error {
     fn from(source: Sep43Error) -> Self {
-        if matches!(source, Sep43Error::ProtectedAuthorizationRefused) {
-            Self::ProtectedAuthorizationRefused
-        } else {
-            Self::AuthEntrySignFailed { source }
+        match source {
+            Sep43Error::ProtectedAuthorizationRefused => Self::ProtectedAuthorizationRefused,
+            Sep43Error::MainnetSigningForbidden { detail } => {
+                Self::MainnetSigningForbidden { detail }
+            }
+            source => Self::AuthEntrySignFailed { source },
         }
     }
 }
@@ -451,11 +454,12 @@ mod tests {
     }
 
     #[test]
-    fn display_mainnet_signing_forbidden_carries_canonical_wire_code() {
-        let err = X402Error::MainnetSigningForbidden {
+    fn a_mainnet_refusal_of_the_signer_carries_the_canonical_wire_code() {
+        let err = X402Error::from(Sep43Error::MainnetSigningForbidden {
             detail: "signing is structurally refused on mainnet (network.mainnet_write_forbidden)"
                 .to_owned(),
-        };
+        });
+        assert_eq!(err.wire_code(), "network.mainnet_write_forbidden");
         let d = err.to_string();
         assert!(d.contains("mainnet signing forbidden"));
         assert!(

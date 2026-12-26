@@ -2360,9 +2360,10 @@ impl WalletServer {
             CommitAction::Pay(pay) => pay.contract.as_ref(),
             _ => None,
         };
-        let consent = |code: &str, issuer: &str, flags: Option<&AccountFlagsView>| {
-            self.commit_clawback_gate(code, issuer, flags)
-        };
+        let consent =
+            |code: &str, issuer: &str, limit: Option<i64>, flags: Option<&AccountFlagsView>| {
+                self.commit_clawback_gate(code, issuer, limit, flags)
+            };
         let network;
         let terms = match (&guard, &commit.target) {
             (Some(guard), Some(target)) => {

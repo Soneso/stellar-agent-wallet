@@ -303,6 +303,7 @@ comparison supplies an oracle witness.
 
 `stellar_trustline_commit` reads the issuer again and verifies the stored
 clawback opt-in for that trustline. An absent issuer refuses `trustline.gate_refused`.
+A removal (limit 0) needs neither an existing issuer nor an opt-in.
 Both tools read the issuer under the same deadline as the holder. A timeout
 returns `network.endpoint_not_ready`. Other issuer read errors keep their own codes and scrubbed messages.
 Clawback without a current, verified opt-in refuses
@@ -881,8 +882,8 @@ A v1 rule set that names tools explicitly must include `stellar_transaction_stat
 | --- | --- | --- | --- |
 | `chain_id` | string | yes | |
 | `from` | string | yes | G-strkey of the account that will hold the trustline. |
-| `asset` | string | yes | `"USDC"` (bare code, pin-table resolved) or `"USDC:GISSUER"`. A 56-char `C...` SAC address is parsed but deferred and returns a typed error. |
-| `limit_stroops` | decimal string | no | Absent/null → protocol default (unlimited, `"9223372036854775807"`). `"0"` removes the trustline. Accepted range `0..=i64::MAX`. |
+| `asset` | string | yes | `"USDC"` (bare code, pin-table resolved) or `"USDC:GISSUER"`, whose code keeps the case as written. A 56-char `C...` SAC address is parsed but deferred and returns a typed error. |
+| `limit_stroops` | decimal string | no | Absent/null → protocol default (unlimited, `"9223372036854775807"`). `"0"` removes the trustline; with `CODE:ISSUER` also one of an asset the wallet refuses to open, such as USDT. Accepted range `0..=i64::MAX`. |
 | `fee` | string | no | Classic fee selector. |
 | `business_id` | string | on a protected profile | Names the operation; see [Business ids](#business-ids). |
 
