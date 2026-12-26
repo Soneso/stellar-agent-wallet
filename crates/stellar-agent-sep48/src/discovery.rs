@@ -5,10 +5,10 @@
 //! SEP-47 ("Contract Interface Discovery") defines a way for contracts to claim
 //! which Stellar Ecosystem Proposals (SEPs) they implement. A contract stores a
 //! comma-separated list of SEP identifiers in the `sep` key of the SEP-46
-//! `Contract Meta` (`contractmetav0`) custom section of its WASM file.
+//! `Contract Meta` (`contractmetav0`) custom sections of its WASM file.
 //!
 //! This module provides a separate, lighter read path for discovering claimed
-//! SEPs from a contract's `contractmetav0` section. It shares the WASM fetch
+//! SEPs from a contract's `contractmetav0` sections. It shares the WASM fetch
 //! with the spec-section parse but parses a different section, so callers that
 //! only need SEP-47 claim-discovery do not pay the cost of parsing the full
 //! `contractspecv0` section.
@@ -51,7 +51,7 @@ use crate::error::Sep48Error;
 /// Discovers which SEPs a contract claims to implement.
 ///
 /// Resolves the Wasm the contract runs now, fetches it and reads the
-/// `contractmetav0` `sep` meta entry per SEP-47. The result is a sorted,
+/// `sep` meta entries of its `contractmetav0` sections per SEP-47. The result is a sorted,
 /// deduplicated list of SEP identifier strings with leading zeros stripped.
 ///
 /// # Arguments
@@ -89,25 +89,26 @@ pub async fn discover_claimed_seps(
     Ok(seps)
 }
 
-/// Extracts the claimed SEP identifiers from the `contractmetav0` custom
+/// Extracts the claimed SEP identifiers from every `contractmetav0` custom
 /// section of a WASM file.
 ///
 /// Uses `wasmparser` to iterate WASM payloads and find the `contractmetav0`
-/// custom section. `wasmparser::Parser::parse_all` identifies only actual
+/// custom sections. `wasmparser::Parser::parse_all` identifies only actual
 /// custom sections, so a section name marker planted in a data section or
 /// function body is not read.
 ///
 /// # SEP-47 parsing logic
 ///
-/// 1. Iterate WASM payloads via `wasmparser::Parser::parse_all` matching
-///    `Payload::CustomSection { name: "contractmetav0", .. }`.
-/// 2. Decode the section data as a stream of `SCMetaEntry` XDR values.
+/// 1. Iterate WASM payloads via `wasmparser::Parser::parse_all` and join the
+///    data of each custom section named `contractmetav0` in file order. A parse
+///    error ends the search and keeps the sections before it.
+/// 2. Decode the joined data as one stream of `SCMetaEntry` XDR values. The
+///    first malformed entry ends the reading and keeps the entries before it.
 /// 3. Collect all `key == "sep"` values.
 /// 4. Join with `,`, split on `,`, trim, strip leading zeros, deduplicate,
 ///    sort numbers by value before every other identifier.
 ///
-/// Returns an empty Vec if the `contractmetav0` section is absent or has no
-/// `sep` entry.
+/// Returns an empty Vec if no `contractmetav0` section holds a `sep` entry.
 ///
 /// # UNVERIFIED SELF-CLAIM
 ///
@@ -117,10 +118,10 @@ pub async fn discover_claimed_seps(
 /// # Why `soroban_spec_tools::contract::Spec::new` is NOT used here
 ///
 /// `soroban_spec_tools::contract::Spec::new` is intentionally not reused for
-/// the meta section because it decodes with `Limits::none()` (unbounded
-/// depth/length, the untrusted-XDR DoS vector this crate guards against) and
-/// fails hard on a malformed tail, whereas this function applies
-/// `untrusted_decode_limits` and tolerates a malformed tail.
+/// the meta sections. It limits the decode depth but not the length, also
+/// decodes the environment and spec sections, and fails on a malformed tail.
+/// This function applies `untrusted_decode_limits` to both and tolerates a
+/// malformed tail.
 ///
 /// # KMP reference
 ///
@@ -132,31 +133,20 @@ fn extract_seps_from_wasm(wasm_bytes: &[u8]) -> Vec<String> {
     use stellar_xdr::{ReadXdr, ScMetaEntry, ScMetaV0};
     use wasmparser::{Parser, Payload};
 
-    // ── 1. Find the contractmetav0 custom section via wasmparser ─────────────
-    // `wasmparser::Parser::parse_all` correctly iterates all WASM sections
-    // without false-positives from data sections or function bodies.
-    let parser = Parser::new(0);
-    let mut meta_data: Option<Vec<u8>> = None;
-    for payload in parser.parse_all(wasm_bytes) {
-        let payload = match payload {
-            Ok(p) => p,
-            Err(_) => break, // malformed WASM: stop iteration, return empty
-        };
+    // ── 1. Join the contractmetav0 custom sections via wasmparser ────────────
+    let mut meta_data: Vec<u8> = Vec::new();
+    for payload in Parser::new(0).parse_all(wasm_bytes) {
+        // Malformed WASM ends the search; the sections before it stay.
+        let Ok(payload) = payload else { break };
         if let Payload::CustomSection(section) = payload
             && section.name() == "contractmetav0"
         {
-            meta_data = Some(section.data().to_vec());
-            break;
+            meta_data.extend_from_slice(section.data());
         }
     }
 
-    let meta_data = match meta_data {
-        Some(d) if !d.is_empty() => d,
-        _ => return vec![],
-    };
-
     // ── 2. Decode SCMetaEntry XDR stream ─────────────────────────────────────
-    // The section is a stream of XDR-encoded `SCMetaEntry` values appended
+    // The sections are one stream of XDR-encoded `SCMetaEntry` values appended
     // with no frame, identical to the contractspecv0 section encoding per the
     // SEP-48 specification §"XDR Encoding".
     // The meta section bytes originate from the network (untrusted on-chain
@@ -167,11 +157,9 @@ fn extract_seps_from_wasm(wasm_bytes: &[u8]) -> Vec<String> {
     let mut limited =
         stellar_xdr::Limited::new(&mut cursor, untrusted_decode_limits(meta_data.len()));
 
-    // Iterate the XDR stream; stop on the first parse error or non-V0 entry.
-    // Malformed tail entries are common in real contracts and should not abort
-    // the whole read. `while let` terminates on Err OR on a non-ScMetaV0
-    // variant (unknown/future entry types), which is the safe default per the
-    // SEP-47 spec's "stop on unknown" convention.
+    // Iterate the XDR stream; stop on the first entry that does not decode, an
+    // unknown entry kind included. The entries have no frame, so nothing after
+    // it can be located. The entries before it stay.
     while let Ok(ScMetaEntry::ScMetaV0(ScMetaV0 { key, val })) = ScMetaEntry::read_xdr(&mut limited)
     {
         if key.to_utf8_string_lossy() == "sep" {
@@ -449,8 +437,7 @@ mod tests {
     }
 
     /// A `contractmetav0` section that exists but contains zero bytes returns an
-    /// empty SEP list. This covers the `Some(d) if !d.is_empty()` guard
-    /// which returns `vec![]` for an empty data slice.
+    /// empty SEP list.
     #[test]
     fn extract_seps_empty_meta_section_data_returns_empty() {
         // Build WASM with contractmetav0 section but no data bytes.
@@ -515,6 +502,43 @@ mod tests {
             seps,
             vec!["41".to_owned()],
             "valid entry before garbage tail must be included in result"
+        );
+    }
+
+    /// The sections of one file are one stream: a second section adds its
+    /// entries, an entry may continue in it, and a damaged entry or a damaged
+    /// file after the first section keeps what the first one said.
+    #[test]
+    fn extract_seps_reads_every_meta_section() {
+        let first = encode_meta_entries(&[("sep", "41")]);
+        let second = encode_meta_entries(&[("sep", "40")]);
+        let section = |data: &[u8]| build_wasm_with_custom_section("contractmetav0", data);
+        // The magic and the version precede the sections once per file.
+        let header = b"\0asm\x01\x00\x00\x00".len();
+        let two_sections =
+            |a: &[u8], b: &[u8]| [section(a), section(b)[header..].to_vec()].concat();
+
+        assert_eq!(
+            extract_seps_from_wasm(&two_sections(&first, &second)),
+            ["40", "41"]
+        );
+        let (head, tail) = second.split_at(second.len() / 2);
+        assert_eq!(
+            extract_seps_from_wasm(&two_sections(&[&first, head].concat(), tail)),
+            ["40", "41"],
+            "an entry across two sections"
+        );
+        assert_eq!(
+            extract_seps_from_wasm(&two_sections(&first, b"\xff\xfe\xfd\xfc")),
+            ["41"],
+            "a damaged entry in the second section"
+        );
+        let mut cut = two_sections(&first, &second);
+        cut.pop();
+        assert_eq!(
+            extract_seps_from_wasm(&cut),
+            ["41"],
+            "a second section shorter than its size"
         );
     }
 

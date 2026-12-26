@@ -33,6 +33,7 @@ use stellar_agent_core::profile::{
 use thiserror::Error;
 
 use self::cache::COUNTERPARTY_KEY_FIELD;
+use crate::redact::quote_server_text;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Submodules
@@ -207,6 +208,23 @@ pub enum CounterpartyError {
     /// A failure inside the wallet, such as a key read that did not finish.
     #[error(transparent)]
     Internal(WalletError),
+}
+
+impl CounterpartyError {
+    /// The cause as quoted, bounded text, for an error that names the fetch or
+    /// the parse of a `stellar.toml` itself.
+    ///
+    /// [`Self::FetchFailed`] and [`Self::TomlInvalid`] give their detail, and
+    /// every other variant its display text, through [`quote_server_text`].
+    #[must_use]
+    pub fn quoted_cause(&self) -> String {
+        match self {
+            Self::FetchFailed { detail, .. } | Self::TomlInvalid { detail } => {
+                quote_server_text(detail)
+            }
+            other => quote_server_text(&other.to_string()),
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -513,6 +531,40 @@ mod tests {
             .await
             .expect("list_cached cannot fail");
         assert!(entries.is_empty(), "Noop resolver must report empty cache");
+    }
+
+    /// The cause has no prefix for a failed fetch or parse, names no part of a
+    /// URL but its host, and is quoted and bounded.
+    #[test]
+    fn the_quoted_cause_is_bounded_and_holds_no_url() {
+        let fetch = |detail: String| CounterpartyError::FetchFailed {
+            detail,
+            transient: false,
+        };
+        assert_eq!(
+            fetch("fetch timed out".to_owned()).quoted_cause(),
+            "\"fetch timed out\""
+        );
+        assert_eq!(
+            CounterpartyError::TomlInvalid {
+                detail: "SIGNING_KEY: must be a string".to_owned(),
+            }
+            .quoted_cause(),
+            "\"SIGNING_KEY: must be a string\""
+        );
+        assert_eq!(
+            CounterpartyError::WriterLocked.quoted_cause(),
+            "\"counterparty cache writer is locked by another process\""
+        );
+        let url = fetch("https://user:SECRET@example.com/path?token=SECRET".to_owned());
+        for leaked in ["https:", "user", "SECRET", "/path"] {
+            assert!(!url.quoted_cause().contains(leaked), "{leaked}");
+        }
+        let bound = crate::redact::MAX_SERVER_TEXT_CHARS;
+        assert_eq!(
+            fetch("x".repeat(bound + 1)).quoted_cause(),
+            format!("\"{}\"...", "x".repeat(bound))
+        );
     }
 
     /// A profile name that leaves the cache directory gets no resolver over the

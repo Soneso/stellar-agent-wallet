@@ -20,20 +20,26 @@ pub enum IdentityError {
     /// refused. An answer that is too large or not UTF-8 text also counts here.
     #[error(
         "x402-identity: home domain unreachable: stellar.toml fetch failed \
-         (authority: {authority})"
+         (authority: {authority}): {reason}"
     )]
     HomeDomainUnresolvable {
         /// Host and optional port of the request.
         authority: String,
+        /// Why the fetch failed, as
+        /// [`CounterpartyError::quoted_cause`](stellar_agent_network::counterparty::CounterpartyError::quoted_cause)
+        /// gives it, or the text of the test transport.
+        reason: String,
     },
 
     /// The `stellar.toml` was fetched but does not parse, or a field has a value
-    /// that breaks a rule.
+    /// that breaks a rule. A TOML syntax error is reported by line and column,
+    /// never by its line.
     #[error("x402-identity: stellar.toml parse failed (authority: {authority}): {reason}")]
     TomlFetchFailed {
         /// Host and optional port of the request.
         authority: String,
-        /// The parser's error, escaped and bounded, or a fixed text.
+        /// The parser's error, as `CounterpartyError::quoted_cause` gives it, or
+        /// a fixed text.
         reason: String,
     },
 
@@ -184,6 +190,7 @@ mod tests {
             (
                 IdentityError::HomeDomainUnresolvable {
                     authority: "example.com".to_owned(),
+                    reason: "\"HTTP 404\"".to_owned(),
                 },
                 "identity.home_domain_unresolvable",
             ),
@@ -252,6 +259,7 @@ mod tests {
     fn home_domain_unresolvable_display_is_authority_only() {
         let err = IdentityError::HomeDomainUnresolvable {
             authority: "example.com".to_owned(),
+            reason: "\"HTTP 404\"".to_owned(),
         };
         let msg = err.to_string();
         assert!(

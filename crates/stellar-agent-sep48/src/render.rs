@@ -101,10 +101,26 @@ pub fn render_typed_args(
     function_name: &str,
     args: &[stellar_xdr::ScVal],
 ) -> Result<TypedPreview, Sep48Error> {
-    let spec = Spec::new(entries);
+    // `Spec` looks a nested type up by the first entry of any kind with its
+    // name, so it gets only the types: a function or an event of that name
+    // would hide the type.
+    let spec = Spec(Some(
+        entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    ScSpecEntry::UdtStructV0(_)
+                        | ScSpecEntry::UdtUnionV0(_)
+                        | ScSpecEntry::UdtEnumV0(_)
+                        | ScSpecEntry::UdtErrorEnumV0(_)
+                )
+            })
+            .cloned()
+            .collect(),
+    ));
 
-    // `Spec::find_function` stops at the first entry of any kind with the name,
-    // so a type of the same name would hide the function.
+    // The function is looked up among the functions for the same reason.
     let func: &ScSpecFunctionV0 = entries
         .iter()
         .find_map(|entry| match entry {
@@ -157,14 +173,10 @@ pub fn render_typed_args(
     let mut args_map = Map::new();
     for (i, (val, param)) in args.iter().zip(func.inputs.iter()).enumerate() {
         let param_type = &param.type_;
-        let val_clone = val.clone();
-        let type_clone = param_type.clone();
-        let spec_clone = spec.clone();
-        // `soroban_spec_tools::Spec` is not `UnwindSafe` because it contains `Vec<ScSpecEntry>`.
-        // `AssertUnwindSafe` is sound here: on Err(_panic) we return an error immediately
-        // without touching any partially-updated state, so the args_map is still coherent.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            spec_clone.xdr_to_json(&val_clone, &type_clone)
+        // `AssertUnwindSafe` is sound here: the call only reads what it borrows, and a
+        // panic returns an error without touching `args_map`.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            spec.xdr_to_json(val, param_type)
         }));
         let json_val = match result {
             Ok(Ok(v)) => v,
@@ -320,6 +332,65 @@ mod tests {
         ];
         let preview = render_typed_args(&entries, "CTEST...", "approve", &args).unwrap();
         assert_eq!(preview.args["amount"], "7");
+    }
+
+    /// A function or an event that carries the name of an argument's struct and
+    /// precedes it in the spec does not hide the struct.
+    #[test]
+    fn a_function_or_event_of_the_same_name_does_not_hide_a_struct() {
+        use stellar_xdr::{
+            ScMap, ScMapEntry, ScSpecEventV0, ScSpecTypeDef, ScSpecTypeUdt, ScSpecUdtStructFieldV0,
+            ScSpecUdtStructV0, ScSymbol, ScVal,
+        };
+        let namesakes = [
+            ScSpecEntry::FunctionV0(ScSpecFunctionV0 {
+                name: "Order".try_into().unwrap(),
+                ..Default::default()
+            }),
+            ScSpecEntry::EventV0(ScSpecEventV0 {
+                name: "Order".try_into().unwrap(),
+                ..Default::default()
+            }),
+        ];
+        let order = ScSpecEntry::UdtStructV0(ScSpecUdtStructV0 {
+            name: "Order".try_into().unwrap(),
+            fields: vec![ScSpecUdtStructFieldV0 {
+                name: "size".try_into().unwrap(),
+                type_: ScSpecTypeDef::U32,
+                ..Default::default()
+            }]
+            .try_into()
+            .unwrap(),
+            ..Default::default()
+        });
+        let place = ScSpecEntry::FunctionV0(ScSpecFunctionV0 {
+            name: "place".try_into().unwrap(),
+            inputs: vec![ScSpecFunctionInputV0 {
+                doc: StringM::default(),
+                name: "order".try_into().unwrap(),
+                type_: ScSpecTypeDef::Udt(ScSpecTypeUdt {
+                    name: "Order".try_into().unwrap(),
+                }),
+            }]
+            .try_into()
+            .unwrap(),
+            ..Default::default()
+        });
+        let value = ScVal::Map(Some(ScMap(
+            vec![ScMapEntry {
+                key: ScVal::Symbol(ScSymbol("size".try_into().unwrap())),
+                val: ScVal::U32(7),
+            }]
+            .try_into()
+            .unwrap(),
+        )));
+        for namesake in namesakes {
+            let entries = [namesake, order.clone(), place.clone()];
+            let preview =
+                render_typed_args(&entries, "CTEST...", "place", std::slice::from_ref(&value))
+                    .unwrap();
+            assert_eq!(preview.args["order"], serde_json::json!({ "size": 7 }));
+        }
     }
 
     /// Verifies that supplying fewer args than spec params (or zero args) returns

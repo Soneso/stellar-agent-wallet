@@ -219,10 +219,12 @@ fn sep7_error_to_wire(err: &stellar_agent_sep7::Sep7Error) -> (&'static str, Str
             format!("chain depth {depth} exceeds maximum of {MAX_CHAIN_DEPTH}"),
         ),
         Sep7Error::InvalidOriginDomain { detail } => ("sep7.invalid_origin_domain", detail.clone()),
-        Sep7Error::TomlFetchFailed { authority_hint } => (
+        Sep7Error::TomlFetchFailed {
+            authority_hint,
+            reason,
+        } => (
             "sep7.toml_fetch_failed",
-            // Redacted: only the authority hint, not the full URL.
-            format!("stellar.toml fetch failed: {authority_hint}"),
+            format!("stellar.toml fetch failed: {authority_hint}: {reason}"),
         ),
         Sep7Error::SigningKeyNotInToml => (
             "sep7.signing_key_not_in_toml",
@@ -520,5 +522,24 @@ mod tests {
             &capture.captured_str(),
             "CREDMARKER7",
         );
+    }
+
+    /// The answer names why the stellar.toml of a domain failed.
+    #[test]
+    fn the_toml_refusal_carries_its_cause() {
+        for reason in ["\"fetch timed out\"", "\"SIGNING_KEY: must be a string\""] {
+            assert_eq!(
+                sep7_error_to_wire(&stellar_agent_sep7::Sep7Error::TomlFetchFailed {
+                    authority_hint: "example.com/.well-known/stellar.toml".to_owned(),
+                    reason: reason.to_owned(),
+                }),
+                (
+                    "sep7.toml_fetch_failed",
+                    format!(
+                        "stellar.toml fetch failed: example.com/.well-known/stellar.toml: {reason}"
+                    )
+                )
+            );
+        }
     }
 }

@@ -1,0 +1,1 @@
+- `stellar_sep47_discover` lists the SEPs of every metadata section of a contract, not only of the first one. `stellar_sep48_preview_invocation` shows an argument whose type has the same name as a function or an event of the contract.

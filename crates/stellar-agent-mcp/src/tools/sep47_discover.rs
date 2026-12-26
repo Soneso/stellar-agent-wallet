@@ -1,8 +1,8 @@
 //! `stellar_sep47_discover` MCP tool: SEP-47 Contract Interface Discovery.
 //!
 //! Returns the list of SEPs a contract claims to implement by reading the
-//! SEP-46 `Contract Meta` `sep` entry from the WASM's `contractmetav0` custom
-//! section.
+//! SEP-46 `Contract Meta` `sep` entries from every `contractmetav0` custom
+//! section of the WASM.
 //!
 //! # SEP-47 reference
 //!
@@ -68,8 +68,8 @@ pub struct Sep47DiscoverArgs {
 /// - The RPC endpoint refuses the credential or is unreachable.
 /// - The WASM cannot be fetched.
 ///
-/// Returns `{ "supported_seps": [] }` (not an error) when the contract has no
-/// `contractmetav0` section or no `sep` meta entry.
+/// Returns `{ "supported_seps": [] }` (not an error) when no
+/// `contractmetav0` section of the contract holds a `sep` meta entry.
 ///
 /// # Examples
 ///
