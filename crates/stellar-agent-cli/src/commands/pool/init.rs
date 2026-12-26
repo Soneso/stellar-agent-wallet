@@ -99,6 +99,11 @@ pub(super) struct PoolInitArgs {
     output: OutputFormat,
 }
 
+/// The `note` of every successful `pool init`. The creation transaction gives each
+/// channel a balance of zero, and a channel pays the fee of what it sends.
+const CHANNEL_FEE_NOTE: &str = "each channel starts without XLM and cannot pay a transaction fee \
+     until someone sends XLM to it";
+
 /// Completed sponsored pool creation. Secret material is never returned.
 #[derive(Debug, serde::Serialize)]
 struct PoolInitResult {
@@ -121,6 +126,8 @@ struct PoolInitResult {
     /// Witness outcome when this invocation sends the initialization transaction.
     #[serde(skip_serializing_if = "Option::is_none")]
     cross_check: Option<CrossCheckView>,
+    /// [`CHANNEL_FEE_NOTE`].
+    note: &'static str,
 }
 
 fn unavailable(detail: impl Into<String>) -> WalletError {
@@ -450,9 +457,12 @@ async fn initialize(
     }
     if args.resume && profile.pool_initialization.is_none() {
         return match profile.pool_config {
-            Some(config) => Ok(
-                serde_json::json!({"initialised":true,"channel_count":config.pool_size,"channels":config.channels}),
-            ),
+            Some(config) => Ok(serde_json::json!({
+                "initialised": true,
+                "channel_count": config.pool_size,
+                "channels": config.channels,
+                "note": CHANNEL_FEE_NOTE,
+            })),
             None => Err(unavailable("there is no pool initialization to resume")),
         };
     }
@@ -625,6 +635,7 @@ async fn initialize(
         chain_id: context.chain_id.caip2_str(),
         effects: None,
         audit: Some(audit.clone()),
+        request_id: uuid::Uuid::new_v4().to_string(),
         now_ms: stellar_agent_core::timefmt::now_unix_ms()
             .map_err(|error| unavailable(error.to_string()))?,
         sac_payment: None,
@@ -951,6 +962,7 @@ fn complete(
         pool_master_keyring_service: master.service.clone(),
         pool_master_keyring_account: master.account.clone(),
         cross_check,
+        note: CHANNEL_FEE_NOTE,
     })
     .map_err(|error| unavailable(error.to_string()))
 }
@@ -1463,7 +1475,10 @@ mod tests {
         };
 
         let (created, built) = crate::test_rpc::clients_built_by(execute(&args, || Ok(()))).await;
-        created.expect("the fresh initialization completes");
+        let created = created.expect("the fresh initialization completes");
+        let note = "each channel starts without XLM and cannot pay a transaction fee until \
+                    someone sends XLM to it";
+        assert_eq!(created["note"], note, "{created}");
         let methods = crate::test_rpc::methods(&server).await;
         assert_eq!(built, 1, "one client reads and sends: {methods:?}");
         assert_eq!(methods.first().map(String::as_str), Some("getNetwork"));
@@ -1478,6 +1493,7 @@ mod tests {
         let (resumed, built) = crate::test_rpc::clients_built_by(execute(&args, || Ok(()))).await;
         let resumed = resumed.expect("a completed pool resumes from the profile");
         assert_eq!(resumed["initialised"], true, "{resumed}");
+        assert_eq!(resumed["note"], note, "{resumed}");
         assert_eq!(built, 0, "a completed resume builds no client");
         assert_eq!(
             crate::test_rpc::methods(&server).await.len(),
@@ -1586,6 +1602,7 @@ mod tests {
             pool_master_keyring_service: "pool-json".to_owned(),
             pool_master_keyring_account: "master".to_owned(),
             cross_check: None,
+            note: CHANNEL_FEE_NOTE,
         };
         assert!(
             serde_json::to_value(result)

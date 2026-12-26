@@ -880,7 +880,15 @@ pub(crate) mod tests {
         let rpc =
             StellarRpcClient::new(&format!("http://{}", silent.local_addr().unwrap())).unwrap();
         let pin = test_pin();
-        let mut ctx = DefiAdapterCtx::new_with_submit_ctx(&pin, &rpc, None, None, None, None, None);
+        let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
+            &pin,
+            &rpc,
+            None,
+            None,
+            Some("stellar:testnet"),
+            None,
+            None,
+        );
         ctx.timeout = Some(Duration::from_millis(100));
         let refusal = tokio::time::timeout(
             Duration::from_secs(30),

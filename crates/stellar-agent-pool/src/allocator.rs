@@ -6,9 +6,6 @@
 //!
 //! - **Immediate exhaustion**: `acquire` returns [`PoolError::PoolExhausted`]
 //!   IMMEDIATELY when no free channel is available; it NEVER queues.
-//! - **Sequence re-fetch on `tx_bad_seq`**: when `release` is called with
-//!   [`TerminalOutcome::TxBadSeq`] and no `fresh_sequence`, the allocator
-//!   schedules an on-demand re-fetch via [`stellar_agent_network::fetch_account`].
 //! - **Audit emission**: `acquire` emits `ChannelAcquired` and `release` emits
 //!   `ChannelReleased` into the caller-supplied optional audit writer.
 //!
@@ -23,8 +20,7 @@
 //!
 //! Both `acquire` and `release` accept an optional `Arc<Mutex<AuditWriter>>`
 //! by reference.  When `None` the emit is skipped silently.  The writer is
-//! locked for the minimal duration of constructing and appending the entry;
-//! no lock is held across any `.await` boundary.  This follows the same
+//! locked for the minimal duration of appending the entry.  This follows the same
 //! optional-writer threading pattern used in `stellar-agent-smart-account`.
 
 use std::sync::{Arc, Mutex};
@@ -32,7 +28,6 @@ use std::sync::{Arc, Mutex};
 use stellar_agent_core::audit_log::entry::AuditEntry;
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
-use stellar_agent_network::{StellarRpcClient, fetch_account};
 
 use crate::error::PoolError;
 use crate::pool::{ChannelLease, ChannelPool, TerminalOutcome};
@@ -88,65 +83,33 @@ pub fn acquire(
 /// Releases a channel lease back to the pool, optionally emitting a
 /// `ChannelReleased` audit event.
 ///
-/// On [`TerminalOutcome::TxBadSeq`] without a `fresh_sequence`, this function
-/// asynchronously re-fetches the channel's sequence from the network and
-/// updates the pool.  The channel is marked `Free` before the re-fetch so
-/// that other callers can acquire it immediately (even with a potentially
-/// stale sequence; the next submission will either succeed or trigger another
-/// re-fetch).
+/// See [`ChannelPool::release`] for the effect of `outcome` on the channel.
 ///
 /// `audit_writer`: when `Some`, a `ChannelReleased` entry is appended after the
 /// channel transitions back to `Free`.  Write errors are logged at `warn` and
 /// do NOT abort the release.
-///
-/// # Errors
-///
-/// Returns [`PoolError::SequenceFetchFailed`] if the re-fetch fails (only when
-/// `outcome == TxBadSeq && fresh_sequence.is_none()`).
-///
-/// # Panics
-///
-/// Never panics.
-pub async fn release(
+pub fn release(
     pool: &ChannelPool,
-    client: &StellarRpcClient,
     lease: ChannelLease,
     outcome: TerminalOutcome,
-    fresh_sequence: Option<i64>,
     audit_writer: Option<&Arc<Mutex<AuditWriter>>>,
     request_id: &str,
-) -> Result<(), PoolError> {
+) {
     let index = lease.index();
     let public_key = lease.public_key().to_owned();
 
-    // Release into the pool immediately (mark Free, update seq per outcome).
-    pool.release(lease, outcome, fresh_sequence);
+    pool.release(lease, outcome);
 
     // Emit ChannelReleased after the channel transitions back to Free.
     if let Some(writer) = audit_writer {
-        let outcome_str = terminal_outcome_str(outcome);
         let entry = AuditEntry::new_channel_released(
             redact_strkey_first5_last5(&public_key),
             index,
-            outcome_str,
+            terminal_outcome_str(outcome),
             request_id,
         );
         emit_audit(writer, entry);
     }
-
-    // On tx_bad_seq without a caller-supplied fresh sequence, re-fetch.
-    if outcome == TerminalOutcome::TxBadSeq && fresh_sequence.is_none() {
-        let view = fetch_account(client, &public_key, &[]).await.map_err(|e| {
-            PoolError::SequenceFetchFailed {
-                channel_index: index,
-                channel_redacted: redact_strkey_first5_last5(&public_key),
-                reason: format!("{e}"),
-            }
-        })?;
-        pool.update_sequence(index, view.sequence_number);
-    }
-
-    Ok(())
 }
 
 /// Appends `entry` to `writer`, logging at `warn` level on failure.
@@ -250,29 +213,22 @@ mod tests {
     }
 
     /// `release` emits exactly one `ChannelReleased` row with the correct outcome.
-    #[tokio::test]
-    async fn release_emits_channel_released_with_outcome() {
-        use stellar_agent_network::StellarRpcClient;
-
+    #[test]
+    fn release_emits_channel_released_with_outcome() {
         let pool = make_pool();
         let (_dir, writer) = open_writer();
 
         // Acquire first (no writer for acquire in this test).
         let lease = pool.acquire().unwrap();
-        let client = StellarRpcClient::new("https://soroban-testnet.stellar.org").unwrap();
 
         // Release with Success outcome, with audit writer.
         release(
             &pool,
-            &client,
             lease,
             TerminalOutcome::Success,
-            None,
             Some(&writer),
             "req-test-rel",
-        )
-        .await
-        .unwrap();
+        );
 
         let w = writer.lock().unwrap();
         let path = w.path().to_path_buf();

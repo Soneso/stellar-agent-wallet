@@ -3037,6 +3037,7 @@ decision = "allow"
             effects: None,
             unvalued: Some(stellar_agent_core::policy::v1::OpaqueReason::UnvaluedContractCall),
             audit: None,
+            request_id: "request".to_owned(),
             now_ms: stellar_agent_core::timefmt::now_unix_ms().unwrap(),
             sac_payment: None,
         }

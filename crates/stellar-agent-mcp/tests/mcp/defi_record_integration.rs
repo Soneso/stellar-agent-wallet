@@ -793,6 +793,16 @@ async fn exercise(
         let pending_rows = crate::common::rows_of_kind(&rows, "value_action_pending");
         assert_eq!(pending_rows.len(), 1, "case {case}");
         assert_eq!(pending_rows[0]["tool"], tool.name(), "case {case}");
+        // The adapter's failure row belongs to the same request as the recorder's row.
+        let failure_rows = crate::common::rows_of_kind(&rows, "sa_raw_invocation");
+        assert_eq!(failure_rows.len(), 1, "case {case}");
+        let request_id = &pending_rows[0]["request_id"];
+        assert_eq!(failure_rows[0]["request_id"], *request_id, "case {case}");
+        let contract_address = match tool {
+            Tool::Trade => SOROSWAP_ROUTER_ADDRESS_TESTNET.to_owned(),
+            Tool::Deposit | Tool::Withdraw => contract(VAULT),
+        };
+        assert_ne!(*request_id, contract_address, "case {case}");
         assert!(
             crate::common::rows_of_kind(&rows, "value_action_submitted").is_empty(),
             "case {case}"

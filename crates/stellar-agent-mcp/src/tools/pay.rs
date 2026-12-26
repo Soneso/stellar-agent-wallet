@@ -2672,6 +2672,7 @@ impl WalletServer {
                             nonce_id: nonce_id.clone(),
                             approval_nonce: proof.nonce.clone(),
                             approval_dir: self.resolve_approval_dir().ok(),
+                            request_id: uuid::Uuid::new_v4().to_string(),
                             now_ms,
                             provenance: outcome.protected_decision().map(ProtectedDecision::provenance),
                             sac_payment: candidate.sac_payment.clone(),

@@ -101,7 +101,7 @@ pub use account::{
     ThresholdsView, fetch_account, fetch_claimable_balance_entry, fetch_data_entry,
     fetch_trustline_entry, read_balances,
 };
-pub use builder::{Asset, ClassicOpBuilder};
+pub use builder::{Asset, ClassicOpBuilder, total_classic_fee};
 pub(crate) use client::ObservedTransaction;
 pub use client::{PreparedSigningLedgerRead, StellarRpcClient, TransactionStatusView};
 pub use context::{
@@ -166,7 +166,8 @@ pub use submit::{
 };
 pub use transaction_record::TransactionRecord;
 pub use wasm_hash::{
-    ExternalRefExecutable, FetchContractWasmHashError, MalformedEntryReason,
-    WasmHashDivergenceError, WasmHashFetch, executable_tag_ledger_key, fetch_contract_wasm_hash,
-    fetch_contract_wasm_hashes,
+    EntryFetchError, ExternalRefExecutable, FetchContractWasmHashError, MalformedEntryReason,
+    WasmHashDivergenceError, WasmHashFetch, contract_instance_ledger_key,
+    executable_tag_ledger_key, fetch_contract_wasm_hash, fetch_contract_wasm_hashes,
+    fetch_entry_for_key,
 };

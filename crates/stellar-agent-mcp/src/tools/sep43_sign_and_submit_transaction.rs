@@ -292,6 +292,7 @@ impl WalletServer {
                 nonce_id: None,
                 approval_nonce: effects.approval_nonce,
                 approval_dir: self.resolve_approval_dir().ok(),
+                request_id: uuid::Uuid::new_v4().to_string(),
                 now_ms,
                 provenance: None,
                 sac_payment: None,

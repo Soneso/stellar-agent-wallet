@@ -60,6 +60,13 @@ pub enum AuthGuardError {
         reason: String,
     },
 
+    /// The router address is not a valid C-strkey.
+    #[error("multi-auth guard: router address is not a valid C-strkey: {reason}")]
+    InvalidRouterAddress {
+        /// Non-sensitive reason.
+        reason: String,
+    },
+
     /// The simulate call failed.
     #[error("multi-auth guard: simulate failed: {reason}")]
     SimulateFailed {
@@ -119,7 +126,7 @@ pub enum AuthGuardError {
 /// # Errors
 ///
 /// Returns [`AuthGuardError`] when:
-/// - `wallet_address` is not a valid C-strkey.
+/// - `wallet_address` or `router_address` is not a valid C-strkey.
 /// - The simulate call fails.
 /// - The auth-entry count is not exactly 1.
 pub async fn count_wallet_auth_entries(
@@ -138,7 +145,7 @@ pub async fn count_wallet_auth_entries(
 
     // Parse router address (invocation target for ROUTER-DIRECT).
     let router_sc_addr = contract_strkey_to_sc_address(router_address).map_err(|e| {
-        AuthGuardError::InvalidWalletAddress {
+        AuthGuardError::InvalidRouterAddress {
             reason: format!("router address parse failed: {e}"),
         }
     })?;
@@ -446,6 +453,26 @@ mod tests {
             assert_eq!(reason, &expected);
             assert_eq!(requests.get(), if refused { 1 } else { 4 });
         }
+    }
+
+    /// Each address that does not parse is refused by its own name.
+    #[tokio::test]
+    async fn an_unparsable_address_names_the_router_or_the_wallet() {
+        let refusal = async |wallet: &str, router: &str| {
+            count_wallet_auth_entries(wallet, router, &[], "http://127.0.0.1:1")
+                .await
+                .unwrap_err()
+        };
+        let router = refusal(TEST_WALLET, "not-a-strkey").await;
+        assert!(
+            matches!(router, AuthGuardError::InvalidRouterAddress { .. }),
+            "{router:?}"
+        );
+        let wallet = refusal("not-a-strkey", TEST_WALLET).await;
+        assert!(
+            matches!(wallet, AuthGuardError::InvalidWalletAddress { .. }),
+            "{wallet:?}"
+        );
     }
 
     /// Exactly 1 wallet-credentialled entry → count = 1 (pass).

@@ -53,9 +53,7 @@ pub struct SwapPreview {
     network: String,
     /// Expected output amount from the on-chain quote, if available.
     ///
-    /// `None` when the quote was not fetched at preview time (e.g. quote-only
-    /// flow with no pre-sign re-verify).  The pre-sign reverify fills this for
-    /// the signing flow.
+    /// `None` when the caller built the preview without a quote.
     expected_out: Option<i128>,
 }
 
@@ -115,11 +113,16 @@ pub fn build_swap_preview(
 
 /// Returns a human-readable one-line summary of a [`SwapPreview`].
 ///
-/// Used as the `summary` field in [`stellar_agent_defi::adapter::DefiPreview`].
+/// It names the quoted output beside the minimum when there is a quote. Used as the
+/// `summary` field in [`stellar_agent_defi::adapter::DefiPreview`].
 #[must_use]
 fn preview_summary(preview: &SwapPreview) -> String {
+    let expected = preview
+        .expected_out
+        .map(|out| format!("expected out: {out}, "))
+        .unwrap_or_default();
     format!(
-        "Swap {} (min out: {}) via Soroswap ({}-hop path) on {}",
+        "Swap {} ({expected}min out: {}) via Soroswap ({}-hop path) on {}",
         preview.amount_in,
         preview.amount_out_min,
         preview.path_redacted.len().saturating_sub(1),
@@ -288,14 +291,26 @@ mod tests {
     #[test]
     fn expected_out_is_propagated() {
         let args = make_trade_args();
-        let (preview, _) = build_swap_preview(
-            &args,
-            "CCJUD55AG6W5HAI5LRVNKAE5WDP5XGZBUDS5WNTIVDU7O264UZZE7BRD",
-            &args.path,
-            9_999_999_999,
-            "stellar:testnet",
-            Some(995_000_000),
-        );
-        assert_eq!(preview.expected_out, Some(995_000_000));
+        for (expected_out, amounts) in [
+            (None, "(min out: 990000000)"),
+            (
+                Some(995_000_000),
+                "(expected out: 995000000, min out: 990000000)",
+            ),
+        ] {
+            let (preview, defi_preview) = build_swap_preview(
+                &args,
+                "CCJUD55AG6W5HAI5LRVNKAE5WDP5XGZBUDS5WNTIVDU7O264UZZE7BRD",
+                &args.path,
+                9_999_999_999,
+                "stellar:testnet",
+                expected_out,
+            );
+            assert_eq!(preview.expected_out, expected_out);
+            assert_eq!(
+                defi_preview.summary,
+                format!("Swap 1000000000 {amounts} via Soroswap (1-hop path) on stellar:testnet")
+            );
+        }
     }
 }

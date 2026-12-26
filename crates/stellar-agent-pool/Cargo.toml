@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Channel-account pool with sponsored-reserve funded initialisation and exhaustion-typed errors for concurrent transaction submission in the Stellar agent wallet."
+description = "Channel-account pool with sponsored-reserve initialisation and exhaustion-typed errors for concurrent transaction submission in the Stellar agent wallet."
 readme = "README.md"
 keywords = ["stellar", "channel-account", "pool", "wallet", "soroban"]
 categories = ["cryptography::cryptocurrencies"]
@@ -35,7 +35,7 @@ stellar-agent-network = { workspace = true }
 stellar-agent-sep5  = { workspace = true }
 
 [dev-dependencies]
-tokio                      = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
+tokio                      = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
 serde_json                 = { workspace = true }
 stellar-agent-test-support = { path = "../stellar-agent-test-support", features = ["test-helpers"] }
 stellar-xdr                = { workspace = true }

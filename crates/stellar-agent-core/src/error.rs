@@ -2349,6 +2349,22 @@ pub enum ValidationError {
         op_count: u32,
     },
 
+    /// A classic transaction holds more operations than the protocol allows.
+    ///
+    /// # Wire code
+    ///
+    /// `"validation.operation_count_exceeded"`.
+    #[error(
+        "a transaction holds at most {max_ops} operations and this one has {op_count}; \
+         split it into several transactions."
+    )]
+    OperationCountExceeded {
+        /// Operations in the transaction.
+        op_count: usize,
+        /// The most operations a transaction can hold.
+        max_ops: u32,
+    },
+
     /// The persisted policy window-state of a protected profile cannot be
     /// verified, so neither its spend history nor its authorizations are
     /// known.
@@ -2900,6 +2916,7 @@ impl ValidationError {
             // the subsystem (fees.*) while the category stays Validation.
             Self::FeeAboveCap { .. } => "fees.percentile_exceeds_cap",
             Self::FeeTotalOverflow { .. } => "validation.fee_total_overflow",
+            Self::OperationCountExceeded { .. } => "validation.operation_count_exceeded",
             Self::WindowChainMismatch => "policy.window_chain_mismatch",
             Self::WindowChainUnverifiable => "policy.window_chain_unverifiable",
             Self::ResetWindowStateOwnerRequired { .. } => {
@@ -5346,6 +5363,13 @@ mod tests {
             (
                 ValidationError::FeeTotalOverflow { op_count: 3 },
                 "validation.fee_total_overflow",
+            ),
+            (
+                ValidationError::OperationCountExceeded {
+                    op_count: 101,
+                    max_ops: 100,
+                },
+                "validation.operation_count_exceeded",
             ),
             (
                 ValidationError::ResetWindowStateOwnerRequired {

@@ -5,10 +5,8 @@
 //! - Acquiring N leases from an N-channel pool succeeds.
 //! - The (N+1)th acquire returns `PoolError::PoolExhausted` IMMEDIATELY.
 //! - Releasing one lease allows a subsequent acquire to succeed.
-//! - Releasing with `TerminalOutcome::Success` advances the cached sequence.
-//! - Releasing with `TerminalOutcome::TxBadSeq` + `fresh_sequence` updates
-//!   the cached sequence to the supplied value.
-//! - Releasing with `TerminalOutcome::Failed` leaves the sequence unchanged.
+//! - Releasing with `TerminalOutcome::Success` advances the sequence number.
+//! - Every other end of a lease, a drop included, makes the number unknown.
 //!
 //! The (N+1)th acquire must return `PoolExhausted` IMMEDIATELY and NOT block.
 //! Non-blocking behaviour is asserted by wrapping the acquire call in a
@@ -31,8 +29,6 @@ use stellar_agent_pool::pool::{ChannelPool, TerminalOutcome};
 // ─────────────────────────────────────────────────────────────────────────────
 // Test helpers
 // ─────────────────────────────────────────────────────────────────────────────
-
-use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
 /// Known-valid G-strkeys verified against stellar-agent-network builder.rs +
 /// stellar-agent-sep5 SEP-5 test vectors.
@@ -134,7 +130,7 @@ fn release_allows_next_acquire() {
     assert!(pool.acquire().is_err());
 
     // Release lease0.
-    pool.release(lease0, TerminalOutcome::Success, None);
+    pool.release(lease0, TerminalOutcome::Success);
 
     // Now one slot is free.
     let lease2 = pool.acquire().expect("should succeed after release");
@@ -153,62 +149,46 @@ fn success_advances_cached_sequence() {
     // Channel 0: index=1, seq=100.
     let lease = pool.acquire().unwrap();
     let seq_before = lease.sequence_number();
-    assert_eq!(seq_before, 100);
+    assert_eq!(seq_before, Some(100));
 
-    pool.release(lease, TerminalOutcome::Success, None);
+    pool.release(lease, TerminalOutcome::Success);
 
     // Acquire again; sequence should be 101.
     let lease2 = pool.acquire().unwrap();
     assert_eq!(
         lease2.sequence_number(),
-        seq_before + 1,
+        Some(101),
         "sequence should advance by 1 on Success"
     );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// TxBadSeq with fresh_sequence updates the cached sequence
+// Every other end of a lease makes the sequence number unknown
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// A lease that ends without a success frees its channel, and the number the
+/// channel had is not used again.
 #[test]
-fn tx_bad_seq_with_fresh_sequence_updates_cache() {
-    let pool = make_test_pool(1);
+fn every_other_end_makes_the_sequence_unknown() {
+    for outcome in [
+        Some(TerminalOutcome::TxBadSeq),
+        Some(TerminalOutcome::Failed),
+        None,
+    ] {
+        let pool = make_test_pool(1);
+        let lease = pool.acquire().unwrap();
+        match outcome {
+            Some(outcome) => pool.release(lease, outcome),
+            None => drop(lease),
+        }
 
-    // Channel 0: index=1, seq=100.
-    let lease = pool.acquire().unwrap();
+        let lease = pool.acquire().expect("the channel must be free");
+        assert_eq!(lease.sequence_number(), None, "{outcome:?}");
 
-    // Simulate tx_bad_seq — network tells us the real sequence is 200.
-    let fresh = 200i64;
-    pool.release(lease, TerminalOutcome::TxBadSeq, Some(fresh));
-
-    // Re-acquire; sequence should be 200 (not 100+1).
-    let lease2 = pool.acquire().unwrap();
-    assert_eq!(
-        lease2.sequence_number(),
-        fresh,
-        "sequence should be updated to fresh value on TxBadSeq"
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Failed outcome leaves sequence unchanged
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[test]
-fn failed_outcome_leaves_sequence_unchanged() {
-    let pool = make_test_pool(1);
-
-    let lease = pool.acquire().unwrap();
-    let seq = lease.sequence_number();
-
-    pool.release(lease, TerminalOutcome::Failed, None);
-
-    let lease2 = pool.acquire().unwrap();
-    assert_eq!(
-        lease2.sequence_number(),
-        seq,
-        "sequence should not change on Failed"
-    );
+        // A success of a holder that never learned the number teaches nothing.
+        pool.release(lease, TerminalOutcome::Success);
+        assert_eq!(pool.acquire().unwrap().sequence_number(), None);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -247,73 +227,5 @@ fn size_19_accepted() {
     assert!(
         ChannelPool::from_records(channels, seqs).is_ok(),
         "size 19 (boundary: 20 sigs total) must be accepted"
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// allocator::release tx_bad_seq re-fetch error path
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Drives the async `allocator::release` `tx_bad_seq` re-fetch branch with an
-/// injected error server.
-///
-/// When `release` is called with `TxBadSeq` and no `fresh_sequence`, the
-/// allocator calls `fetch_account` against the RPC client.  If that RPC call
-/// fails, `allocator::release` returns `PoolError::SequenceFetchFailed`.
-/// This test asserts:
-///
-/// 1. The channel is freed (InFlight → Free) even when the re-fetch fails.
-/// 2. The error variant is `PoolError::SequenceFetchFailed` with the correct
-///    `channel_index` matching the acquired lease.
-#[tokio::test]
-async fn tx_bad_seq_refetch_error_maps_to_sequence_fetch_failed() {
-    // Use wiremock to serve an HTTP 500 error for the getAccount RPC call.
-    // `jsonrpsee-http-client` will parse the HTTP 500 as a transport error.
-    let mock_server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(500))
-        .mount(&mock_server)
-        .await;
-
-    use stellar_agent_network::StellarRpcClient;
-    let client = StellarRpcClient::new(&mock_server.uri()).expect("mock server URI must be valid");
-
-    let pool = make_test_pool(1);
-    let lease = pool.acquire().expect("should acquire from 1-channel pool");
-    // Capture the expected channel index before consuming the lease.
-    let expected_index = lease.index();
-
-    // Call allocator::release with TxBadSeq and no fresh_sequence.
-    // The allocator will attempt to re-fetch the sequence, which will fail.
-    let result = stellar_agent_pool::allocator::release(
-        &pool,
-        &client,
-        lease,
-        TerminalOutcome::TxBadSeq,
-        None,
-        None,
-        "",
-    )
-    .await;
-
-    // The re-fetch failed — result must be SequenceFetchFailed.
-    match result {
-        Err(PoolError::SequenceFetchFailed {
-            channel_index,
-            channel_redacted: _,
-            reason: _,
-        }) => {
-            assert_eq!(
-                channel_index, expected_index,
-                "channel_index in SequenceFetchFailed must match the acquired lease index"
-            );
-        }
-        other => panic!("expected SequenceFetchFailed, got {:?}", other),
-    }
-
-    // Regardless of re-fetch failure, the channel must have been freed.
-    assert!(
-        pool.acquire().is_ok(),
-        "channel must be free even when re-fetch fails"
     );
 }

@@ -149,7 +149,7 @@ the `channel_pool_initialised` event.
 
 The funder signer comes from the keyring. The profile's audit chain key must be minted with `profile rotate-audit-key`; the command acquires the audit writer before generating the pool seed or submitting the transaction. It persists the seed in the keyring and a public `[pool_initialization]` checkpoint in the profile before any send. The profile stores channel identities and submission hashes, never seed bytes. Persistence patches only the pool keys (`pool_master_key_id`, `[pool_initialization]`, `[pool_config]`); other stored values are preserved and environment overrides remain transient.
 
-`pool init --resume` loads the saved seed and verifies that it derives the recorded channels. When all channel accounts exist, it completes config and audit persistence without another send. An attempt the durable send barrier proves unsent is retired, with one `submission.not_transmitted` row when its `pool init` pending row is still open, and retried with the same keys and a distinct attempt memo. An endpoint failure report, an unknown outcome, or a partial account observation remains pending and leaves the checkpoint unchanged. `pool status` names the transaction hash and completion command. A repeated resume of a completed pool returns its channel summary.
+`pool init --resume` loads the saved seed and verifies that it derives the recorded channels. When all channel accounts exist, it completes config and audit persistence without another send. An attempt the durable send barrier proves unsent is retired, with one `submission.not_transmitted` row when its `pool init` pending row is still open, and retried with the same keys and a distinct attempt memo. An endpoint failure report, an unknown outcome, or a partial account observation remains pending and leaves the checkpoint unchanged. `pool status` names the transaction hash and completion command. A repeated resume of a completed pool returns its channel summary and the `note` of the success result.
 
 A sent creation the endpoint reports as failed, or whose outcome is unknown, holds resume there: that is the state where a second envelope could create the channels twice. An endpoint failure report is unauthenticated, so it releases nothing. Releasing it takes the operator's decision, recorded by `tx receipt clear <ENVELOPE_HASH> --acknowledge`; clearing establishes no chain outcome. `pool status` names that command in the pending checkpoint's `clear_with` field. The clear reconciles first and writes its clear row before it marks the receipt. The creation envelope carries no time bound, so the clear does not wait on one. Resume retries, with the same channel keys and the next attempt memo, only when the verified audit history holds that clear row; a receipt status alone authorizes no send. `--force` is not an escape from this state: it replaces the seed.
 
@@ -159,7 +159,7 @@ After checking size, `pool init` checks the profile before creating or taking th
 
 The command reloads and checks the profile under the lock in case it changed. The lock file stays on disk. A second run that passes the profile checks while the lock is held refuses with `submission.record_unavailable` and `another pool initialization is running`.
 
-An existing pool seed requires `--force` for replacement. Replacing a completed pool's seed makes its funded channels unreachable through that seed. While initialization is pending, `--force` refuses: use `--resume` to complete it. An ambiguous keyring existence probe also refuses replacement.
+An existing pool seed requires `--force` for replacement. Replacing a completed pool's seed makes its channels, and any XLM they hold, unreachable through that seed. While initialization is pending, `--force` refuses: use `--resume` to complete it. An ambiguous keyring existence probe also refuses replacement.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
@@ -176,7 +176,7 @@ Example:
 stellar-agent pool init --size 5 --profile default
 ```
 
-The success result reports the channel count, the channel records (BIP-44 index plus public G-strkey), a redacted transaction hash when a submission was recorded, the confirmation or account-observation ledger, a redacted funder address, and the keyring service and account where the master seed is stored. No seed bytes appear in the output.
+The success result reports the channel count, the channel records (BIP-44 index plus public G-strkey), a redacted transaction hash when a submission was recorded, the confirmation or account-observation ledger, a redacted funder address, and the keyring service and account where the master seed is stored. Its `note` says that a channel starts without XLM and cannot pay a transaction fee until someone sends XLM to it. No seed bytes appear in the output.
 
 The profile's per-operation fee is capped before a sending path obtains its
 unvalued witness. The total fee is that fee times three operations per channel.

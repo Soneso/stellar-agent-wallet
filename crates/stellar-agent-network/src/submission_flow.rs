@@ -110,6 +110,9 @@ pub struct SubmitRecord<'a> {
     /// A synthesized profile attempts a keyed open and can return `None`
     /// when the key or writer is unavailable; a changed audit binding refuses.
     pub audit: Option<Arc<Mutex<AuditWriter>>>,
+    /// The request ID of the recorder's audit rows, the same as in every other row
+    /// the caller writes for this call.
+    pub request_id: String,
     /// The caller's clock in unix milliseconds.
     pub now_ms: u64,
     /// The contract payment of the envelope being sent, when it is one.
@@ -199,6 +202,7 @@ pub fn build_recorder<'a>(
             legs,
             audit: record.audit,
             nonce_id: None,
+            request_id: record.request_id,
             now_ms: record.now_ms,
             provenance: None,
             pre_exposure_ledger: None,
@@ -364,6 +368,8 @@ pub struct RecorderInputs<'a> {
     pub audit: Option<Arc<Mutex<AuditWriter>>>,
     /// The commit nonce prefix for audit rows.
     pub nonce_id: Option<String>,
+    /// The request ID of the recorder's rows.
+    pub request_id: String,
     /// The caller's Unix clock in milliseconds.
     pub now_ms: u64,
     /// The mainnet policy provenance the pending row records, when the
@@ -400,7 +406,7 @@ pub fn assemble_recorder(
         window,
         inputs.audit,
         inputs.nonce_id,
-        uuid::Uuid::new_v4().to_string(),
+        inputs.request_id,
         inputs.now_ms,
     );
     let recorder = attach_submission(

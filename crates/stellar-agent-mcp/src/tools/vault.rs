@@ -64,7 +64,7 @@ use stellar_agent_core::policy::v1::ValueEffects;
 use stellar_agent_core::profile::caip2::validate_chain_id_matches_profile;
 use stellar_agent_defi::adapter::DefiAdapterCtx;
 
-use super::submission_record::defi_rpcs;
+use super::submission_record::{defi_rpcs, defi_submit_error_result};
 use stellar_agent_defindex::{
     abi::{VaultCall, VaultDepositArgs, VaultWithdrawArgs, WalletAssetStrategySet},
     adapter::{DefindexVaultAdapter, refuse_request},
@@ -325,10 +325,7 @@ impl WalletServer {
         );
 
         if let Err(e) = refuse_request(call.source_address(), &ctx) {
-            return Ok(crate::tools::submission_record::defi_submit_error_result(
-                &e,
-                "vault.submit_failed",
-            ));
+            return Ok(defi_submit_error_result(&e, "vault.submit_failed"));
         }
 
         let early_gate = if Call::LEGS_NAME_ASSETS {
@@ -462,6 +459,10 @@ async fn inspect_for_tool<Call: VaultCall>(
     let vault_redacted = redact_strkey_first5_last5(call.vault_address());
     let inspection = inspect_vault(call, ctx).await.map_err(|error| {
         let (code, message) = match &error {
+            // The refusal of a profile, rendered as `refuse_request` is.
+            VaultInspectionError::UnknownChain => {
+                return defi_submit_error_result(&error.into(), "vault.submit_failed");
+            }
             VaultInspectionError::Pin(_) => (
                 "vault.wasm_pin_failed",
                 "vault WASM hash does not match the pinned DeFindex set".to_owned(),

@@ -247,6 +247,7 @@ pub(super) async fn run(args: &ExecuteArgs) -> i32 {
             chain_id,
             effects: None,
             audit: Some(std::sync::Arc::clone(&audit_writer)),
+            request_id: request_id.clone(),
             now_ms,
             sac_payment: None,
         },

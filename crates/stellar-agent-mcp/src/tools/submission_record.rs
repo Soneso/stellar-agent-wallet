@@ -108,7 +108,9 @@ impl WalletServer {
             }
         };
 
-        let Ok(GateOutcome::Allow(witness)) = dispatch_gate(verb, &ctx.pin.contract_address) else {
+        // The adapter's failure row and the recorder's rows carry the same ID.
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let Ok(GateOutcome::Allow(witness)) = dispatch_gate(verb, request_id.as_str()) else {
             return Err(ToolError::Protocol(rmcp::ErrorData::internal_error(
                 format!("{prefix}.gate_error"),
                 None,
@@ -164,6 +166,7 @@ impl WalletServer {
                 nonce_id: None,
                 approval_nonce: None,
                 approval_dir: None,
+                request_id,
                 now_ms,
                 provenance: None,
                 sac_payment: None,
@@ -221,6 +224,9 @@ pub(super) struct CommitRecord<'a> {
     /// The directory holding the profile's pending-approval store, as this
     /// server resolves it.
     pub(super) approval_dir: Option<std::path::PathBuf>,
+    /// The request ID of the recorder's audit rows, the same as in every other row
+    /// the caller writes for this call.
+    pub(super) request_id: String,
     /// The caller's clock in unix milliseconds.
     pub(super) now_ms: u64,
     /// The provenance of the governing protected decision, which the pending
@@ -282,6 +288,7 @@ pub(super) fn build_recorder<'a>(
             legs: record.legs,
             audit: Some(record.audit),
             nonce_id: record.nonce_id,
+            request_id: record.request_id,
             now_ms: record.now_ms,
             provenance: None,
             pre_exposure_ledger: None,
@@ -514,7 +521,7 @@ where
             receipts,
             window: store.clone(),
             audit: record.audit,
-            request_id: uuid::Uuid::new_v4().to_string(),
+            request_id: record.request_id,
             witness,
             tombstone,
             sequence_floor: floor,
@@ -1058,6 +1065,7 @@ mod tests {
                     nonce_id: None,
                     approval_nonce: None,
                     approval_dir: None,
+                    request_id: "request".to_owned(),
                     now_ms: now,
                     provenance: None,
                     sac_payment: None,
@@ -1457,6 +1465,7 @@ mod tests {
                 nonce_id: None,
                 approval_nonce: None,
                 approval_dir: None,
+                request_id: "request".to_owned(),
                 now_ms: 0,
                 provenance: None,
                 sac_payment: None,
@@ -1494,6 +1503,7 @@ mod tests {
                 nonce_id: None,
                 approval_nonce: Some("approval-binding".to_owned()),
                 approval_dir: None,
+                request_id: "request".to_owned(),
                 now_ms: 0,
                 provenance: None,
                 sac_payment: None,
@@ -1530,6 +1540,7 @@ mod tests {
                 nonce_id: None,
                 approval_nonce: None,
                 approval_dir: Some(dir.path().to_path_buf()),
+                request_id: "request".to_owned(),
                 now_ms: 0,
                 provenance: None,
                 sac_payment: None,
@@ -1665,6 +1676,7 @@ mod tests {
                     approval_nonce: Some("approval-binding".to_owned()),
                     approval_dir: (!matches!(defect, "approval_dir" | "policy"))
                         .then(|| f.server.resolve_approval_dir().unwrap()),
+                    request_id: "request".to_owned(),
                     now_ms: stellar_agent_core::timefmt::now_unix_ms().unwrap(),
                     provenance: Some(decision.provenance()),
                     sac_payment: None,
@@ -1795,6 +1807,7 @@ mod tests {
             nonce_id: None,
             approval_nonce: None,
             approval_dir: None,
+            request_id: "request".to_owned(),
             now_ms: stellar_agent_core::timefmt::now_unix_ms().unwrap(),
             provenance: Some(decision.provenance()),
             sac_payment: None,
@@ -2106,6 +2119,7 @@ mod tests {
                     nonce_id: None,
                     approval_nonce: None,
                     approval_dir: None,
+                    request_id: "request".to_owned(),
                     now_ms,
                     provenance: Some(decision.provenance()),
                     sac_payment: None,

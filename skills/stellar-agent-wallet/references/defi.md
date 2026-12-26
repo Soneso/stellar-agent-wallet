@@ -289,6 +289,8 @@ signs from the keyring. The seed is persisted before sending, with a public
 `[pool_initialization]` checkpoint in the profile. The checkpoint contains
 channel identities and submission hashes, never seed bytes.
 Use `--resume` to recover it; `--force` cannot replace a pending initialization.
+Each channel starts with zero XLM and cannot pay a transaction fee until someone
+sends XLM to it. The `note` of every successful result says so.
 
 The profile's per-operation fee is capped before a sending path obtains its
 unvalued witness. The total fee is that fee times three operations per channel.
@@ -331,14 +333,14 @@ typed codes. If a pool master key already exists for the profile, `pool init` re
 (`pool.already_initialised:`) unless `--force` is given. The existence probe
 fails closed: an ambiguous keyring backend error (as opposed to a definite
 "absent") also refuses, even without `--force`. Using `--force` to overwrite the
-master orphans all previously funded channels.
+master orphans all previously created channels.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
 | `--size <N>` | Channels to create (`1..=19`) | Fresh runs | none |
 | `--resume` | Recover the saved initialization; excludes `--size` and `--force` | Recovery | `false` |
 | `--profile <NAME>` | Profile for the funder key and RPC endpoint | Optional | `STELLAR_AGENT_PROFILE`, else `default` |
-| `--force` | Overwrite an existing pool master key (orphans previously funded channels) | Optional | `false` |
+| `--force` | Overwrite an existing pool master key (orphans previously created channels) | Optional | `false` |
 | `--timeout-seconds <N>` | Deadline for the endpoint identity check and, separately, for confirming the creation transaction | Optional | `120` |
 | `--output <FORMAT>` | `json` or `table`; both emit JSON | Optional | `json` |
 
