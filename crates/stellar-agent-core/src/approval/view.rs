@@ -283,8 +283,8 @@ pub enum ApprovalSummaryView {
         network: String,
         /// Asset code.
         code: String,
-        /// First-5-last-5 redacted issuer G-strkey.
-        issuer_redacted: String,
+        /// Full issuer G-strkey whose clawback the operator accepts.
+        asset_issuer: String,
     },
 
     /// [`ApprovalKind::RuleProposalSimulated`] summary fields.
@@ -944,7 +944,7 @@ impl PendingApprovalView {
                 } => ApprovalSummaryView::TrustlineClawbackOptIn {
                     network: network.clone(),
                     code: code.clone(),
-                    issuer_redacted: redact_g_strkey(issuer),
+                    asset_issuer: issuer.clone(),
                 },
                 ApprovalKind::RuleProposalSimulated {
                     smart_account_redacted,
@@ -1792,11 +1792,8 @@ mod tests {
         let views = store.snapshot(TEST_NOW_MS);
         assert_eq!(views[0].kind_name, "TrustlineClawbackOptIn");
         match &views[0].summary {
-            ApprovalSummaryView::TrustlineClawbackOptIn {
-                issuer_redacted, ..
-            } => {
-                assert!(issuer_redacted.contains("..."));
-                assert!(!issuer_redacted.contains(TESTNET_USDC_ISSUER));
+            ApprovalSummaryView::TrustlineClawbackOptIn { asset_issuer, .. } => {
+                assert_eq!(asset_issuer, TESTNET_USDC_ISSUER);
             }
             other => panic!("expected TrustlineClawbackOptIn summary, got {other:?}"),
         }

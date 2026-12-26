@@ -1,16 +1,20 @@
-//! The shared sink for the operator rows the CLI writes: the consent and
-//! rejection rows of the approval surfaces, and the halt and resume rows of
-//! `profile halt` and `profile resume`.
+//! The shared sink for the operator rows the CLI writes: the consent,
+//! rejection and revocation rows of the approval surfaces, and the halt and
+//! resume rows of `profile halt` and `profile resume`.
 
 use std::sync::Arc;
 use stellar_agent_core::approval::{
     DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, OperatorRowSink,
 };
 use stellar_agent_core::audit_log::{
-    AuditOutbox, BindingCheck, KeyedAuditAccess, drain_lock_is_held, writer::WriterError,
+    AuditEntry, AuditOutbox, BindingCheck, KeyedAuditAccess, audit_writer_refusal,
+    drain_lock_is_held, writer::WriterError,
 };
-use stellar_agent_core::{error::WalletError, profile::schema::Profile};
-use stellar_agent_network::audit_acquisition::KeyedAcquireError;
+use stellar_agent_core::{
+    error::{AUDIT_OUTBOX_QUEUED, WalletError},
+    profile::schema::Profile,
+};
+use stellar_agent_network::audit_acquisition::{self, KeyedAcquireError};
 
 /// The keyed outbox for reservation and publication under this profile.
 pub(crate) fn consent_outbox(profile: &Profile, name: &str) -> Result<AuditOutbox, WalletError> {
@@ -134,6 +138,64 @@ pub(crate) fn acquire_operator_row_sink(
         ))),
         Ok(false) => Err(contention.into_wallet_error(profile_name)),
         Err(error) => Err(KeyedAcquireError::Writer(error).into_wallet_error(profile_name)),
+    }
+}
+
+/// Where an operator row went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OperatorRowOutcome {
+    /// Appended to the audit log through this process's writer.
+    Written,
+    /// Queued in the audit outbox for the draining writer of another process.
+    /// A protected consumption refuses until its queued consent row is
+    /// delivered.
+    Queued,
+}
+
+impl OperatorRowOutcome {
+    /// The word a result reports, equal to the serialized form.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Written => "written",
+            Self::Queued => "queued",
+        }
+    }
+
+    /// The diagnostic code of a queued row; a written row has none.
+    pub(crate) fn code(self) -> Option<&'static str> {
+        match self {
+            Self::Written => None,
+            Self::Queued => Some(AUDIT_OUTBOX_QUEUED),
+        }
+    }
+}
+
+/// Appends `entry` through `sink` and reports where it went.
+///
+/// # Errors
+///
+/// The [`WalletError`] of a poisoned writer mutex, of a refused append to the
+/// log, or of a refused append to the outbox.
+pub(crate) fn append_operator_row(
+    sink: &OperatorRowSink,
+    profile_name: &str,
+    entry: AuditEntry,
+) -> Result<OperatorRowOutcome, WalletError> {
+    match sink {
+        OperatorRowSink::Writer(writer) => {
+            let mut guard = writer
+                .lock()
+                .map_err(|_| audit_acquisition::writer_open_failed(profile_name))?;
+            audit_acquisition::append_strict(&mut guard, profile_name, entry)?;
+            Ok(OperatorRowOutcome::Written)
+        }
+        OperatorRowSink::Outbox(outbox) => {
+            outbox
+                .append(&entry)
+                .map_err(|error| audit_writer_refusal(profile_name, &error))?;
+            Ok(OperatorRowOutcome::Queued)
+        }
     }
 }
 

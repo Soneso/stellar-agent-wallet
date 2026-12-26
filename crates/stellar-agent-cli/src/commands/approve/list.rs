@@ -320,10 +320,8 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             base_account_note(destination_base.as_deref())
         ),
         ApprovalSummaryView::TrustlineClawbackOptIn {
-            code,
-            issuer_redacted,
-            ..
-        } => format!("clawback opt-in for {code}:{issuer_redacted}"),
+            code, asset_issuer, ..
+        } => format!("clawback opt-in for {code}:{asset_issuer}"),
         ApprovalSummaryView::RuleProposal {
             smart_account_redacted,
             summary_line,
@@ -1627,6 +1625,20 @@ mod tests {
         let mut sink = Vec::new();
         crate::commands::approve::run::write_summary(entry, &consent_context(), &mut sink).unwrap();
         (view, html, line, String::from_utf8(sink).unwrap())
+    }
+
+    /// The `approve list` row of a clawback opt-in shows the whole issuer.
+    #[test]
+    fn clawback_opt_in_row_shows_the_whole_issuer() {
+        let entry = stellar_agent_core::approval::fixtures::clawback_opt_in_pending(
+            "stellar:testnet",
+            CONSENT_G,
+        );
+        let (_, _, line, _) = rendered(&entry);
+        assert!(
+            line.contains(&format!("clawback opt-in for USDC:{CONSENT_G}")),
+            "{line}"
+        );
     }
 
     /// A toolset grant to G or to the maximum-ID M shows the complete

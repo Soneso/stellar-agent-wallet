@@ -446,6 +446,7 @@ impl crate::decision::RevocationAccess for CountingRevocations {
             consent_at_ms: None,
             revoked_at_ms: None,
             closed_at_ms: None,
+            audit_row: None,
         })
     }
     fn revoke(
@@ -811,7 +812,7 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "app_shared.js",
-        "d138cdda1b39c57f5ca00fe2355313fe5facd9919f148fec484898ce80bf6bb4",
+        "5e484b6f400a1958dfe5627c460478725f507dd62ec48830125af6033bfd5089",
     ),
     (
         "mainnet-presence.js",

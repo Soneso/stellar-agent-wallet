@@ -138,8 +138,11 @@ pub(crate) enum CliAuthorityRefusal {
 }
 
 /// The last line of the rendered summary: what records consent to it.
+/// [`SIGNED_CONSENT_LINE`] takes its place under a signed approval origin.
 pub(crate) const CONSENT_LINE: &str =
     "Review this transaction in the local browser and approve with a pinned passkey.";
+/// [`CONSENT_LINE`] for a policy that names a signed approval origin, whose page
+/// is not in the local browser.
 pub(crate) const SIGNED_CONSENT_LINE: &str =
     "Review this transaction at the signed approval origin and approve with a policy passkey.";
 
@@ -536,7 +539,8 @@ pub(crate) async fn confirm_protected_write(
     }
     let integrated = delivery_enforced(name, summary.kind);
     if !integrated {
-        show_summary(&rendered)?;
+        show_summary(&rendered)
+            .map_err(|_| WalletError::Approval(ApprovalFailure::PresenceUnavailable))?;
     }
     let uid = process_uid_for_attestation().map_err(store_error)?;
     let mut entry = summary.pending(uid, ttl_ms)?;
@@ -596,7 +600,8 @@ pub(crate) async fn confirm_protected_write(
         }
     };
     if integrated {
-        show_summary(&rendered)?;
+        show_summary(&rendered)
+            .map_err(|_| WalletError::Approval(ApprovalFailure::PresenceUnavailable))?;
     }
     let approval_context = ApprovalContext::from_profile(name, profile);
     // Boxed so callers' futures do not carry the presence ceremony's state.
@@ -1094,14 +1099,17 @@ fn clock_now() -> Result<u64, WalletError> {
     })
 }
 
-/// Writes the rendered summary to stderr.
+/// Writes the rendered summary, or a consent line, to stderr.
+///
+/// # Errors
+///
+/// The I/O error when stderr does not take it, such as a broken pipe. A caller
+/// that waits for the owner next refuses with it, because the owner did not see
+/// what they consent to.
 #[cfg(not(test))]
-pub(crate) fn show_summary(rendered: &[u8]) -> Result<(), WalletError> {
+pub(crate) fn show_summary(rendered: &[u8]) -> std::io::Result<()> {
     let mut stderr = std::io::stderr();
-    stderr
-        .write_all(rendered)
-        .and_then(|()| stderr.flush())
-        .map_err(|_| WalletError::Approval(ApprovalFailure::PresenceUnavailable))
+    stderr.write_all(rendered).and_then(|()| stderr.flush())
 }
 
 #[cfg(test)]
@@ -1109,20 +1117,48 @@ thread_local! {
     /// The summaries the confirmation showed on this thread, oldest first.
     static SHOWN_SUMMARIES: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// How many further summaries this thread shows before one fails.
+    static SUMMARY_FAILURE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Records the rendered summary on this thread in place of stderr.
+/// Clears the failure [`fail_summary_after`] installed when dropped, whether
+/// or not a summary reached it.
 #[cfg(test)]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "the signature of the stderr implementation"
+pub(crate) struct SummaryFailureGuard(());
+
+#[cfg(test)]
+impl Drop for SummaryFailureGuard {
+    fn drop(&mut self) {
+        SUMMARY_FAILURE.set(None);
+    }
+}
+
+/// Makes one [`show_summary`] of this thread fail as a broken stderr does,
+/// after `shown` further ones succeed.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn fail_summary_after(shown: usize) -> SummaryFailureGuard {
+    SUMMARY_FAILURE.set(Some(shown));
+    SummaryFailureGuard(())
+}
+
+/// Records the rendered summary on this thread and prints it through the test
+/// harness's stderr capture. Fails once under [`fail_summary_after`].
+#[cfg(test)]
+#[allow(
+    clippy::print_stderr,
+    reason = "the harness captures the macro and not a write to the handle"
 )]
-pub(crate) fn show_summary(rendered: &[u8]) -> Result<(), WalletError> {
-    SHOWN_SUMMARIES.with(|shown| {
-        shown
-            .borrow_mut()
-            .push(String::from_utf8_lossy(rendered).into_owned());
-    });
+pub(crate) fn show_summary(rendered: &[u8]) -> std::io::Result<()> {
+    if let Some(before) = SUMMARY_FAILURE.take() {
+        if before == 0 {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        SUMMARY_FAILURE.set(Some(before - 1));
+    }
+    let rendered = String::from_utf8_lossy(rendered).into_owned();
+    eprint!("{rendered}");
+    SHOWN_SUMMARIES.with_borrow_mut(|shown| shown.push(rendered));
     Ok(())
 }
 

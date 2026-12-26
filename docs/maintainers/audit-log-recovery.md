@@ -72,7 +72,7 @@ profile's writer, repair, and start it again. `profile rotate-audit-key`
 refuses a held writer with `internal.unexpected_state`, whose detail begins
 `audit.writer_locked`.
 
-**Queued operator rows.** After its `audit_tip_anchored` rows, the acknowledging repair drains the audit outbox (section 8), so rows `stellar-agent approve`, `profile halt`, and `profile resume` queued while the log was refused follow the repair rows. If the drain refuses, the repair still stands: the verb exits 0, omits `outbox_drained`, and lists the refusal under `warnings` (`audit.outbox_unusable`, `audit.outbox_busy`, `audit.outbox_rows_missing`, or the condition an append refused on, such as `audit.io_error`). Every queued row stays queued for the next drain, which appends again any row the refused drain had appended. The reporting form leaves the log, the anchor, and the outbox unchanged.
+**Queued operator rows.** After its `audit_tip_anchored` rows, the acknowledging repair drains the audit outbox (section 8), so rows `stellar-agent approve`, `approve revoke`, `profile halt`, and `profile resume` queued while the log was refused follow the repair rows. If the drain refuses, the repair still stands: the verb exits 0, omits `outbox_drained`, and lists the refusal under `warnings` (`audit.outbox_unusable`, `audit.outbox_busy`, `audit.outbox_rows_missing`, or the condition an append refused on, such as `audit.io_error`). Every queued row stays queued for the next drain, which appends again any row the refused drain had appended. The reporting form leaves the log, the anchor, and the outbox unchanged.
 
 ### 1.1 Missing tip anchor
 
@@ -303,15 +303,15 @@ Three more rows record the entry tags:
 
 ## 8. The audit outbox
 
-`stellar-agent approve --id` writes its `approval_attested` row before it persists the approval. When a running MCP server holds the audit writer, the command cannot append to the log itself. It queues the row in the audit outbox, and the server appends it. An `approve serve` inbox acquires the log for each decision and queues its approval and rejection rows the same way. `stellar-agent profile halt` and `stellar-agent profile resume` queue their `profile_halted` and `profile_resumed` rows the same way.
+`stellar-agent approve --id` writes its `approval_attested` row before it persists the approval. When a running MCP server holds the audit writer, the command cannot append to the log itself. It queues the row in the audit outbox, and the server appends it. An `approve serve` inbox acquires the log for each decision and queues its approval, rejection, and revocation rows the same way. `stellar-agent approve revoke` queues its `approval_revoked` row the same way, after the revocation takes effect. `stellar-agent profile halt` and `stellar-agent profile resume` queue their `profile_halted` and `profile_resumed` rows the same way.
 
 **Files beside the log.**
 
 | File | Purpose |
 | --- | --- |
-| `<log>.outbox` | Queued rows: JSON lines, mode `0600`. A line holds an audit entry, a tagged row `{"k":"row",...}`, or a generation line `{"k":"gen",...}`. Each entry carries the timestamp of the consent, rejection, halt, or resume it records. |
+| `<log>.outbox` | Queued rows: JSON lines, mode `0600`. A line holds an audit entry, a tagged row `{"k":"row",...}`, or a generation line `{"k":"gen",...}`. Each entry carries the timestamp of the consent, rejection, revocation, halt, or resume it records. |
 | `<log>.outbox.lock` | Held by every append and every drain while it touches the outbox. Waited on for up to 2 s, then `audit.outbox_busy`. |
-| `<log>.drain.lock` | Held for its whole life by every writer that drains: in the MCP server, in every keyed CLI verb, and in `approve serve` during one decision. `approve --id` and each inbox decision read it once to tell a draining holder from one that does not drain. |
+| `<log>.drain.lock` | Held for its whole life by every writer that drains: in the MCP server, in every keyed CLI verb, and in `approve serve` during one decision. `approve --id`, `approve revoke`, `profile halt`, `profile resume`, and each inbox decision read it to tell a draining holder from one that does not drain. |
 
 **Legacy state only.** **Keyring commitment.** These rules hold while the log has no owner item.
 The audit key's service stores the queue's count and SHA-256 chain head for each outbox generation. Below, `<tip-account>` stands for `<audit-account>-tip-<path-digest>`.
@@ -326,7 +326,7 @@ It then refuses with `audit.outbox_rows_missing` when a committed row is missing
 
 **Legacy state only.** **Drain order.** A draining writer checks the commitment, appends committed rows, stores zero state, then truncates the outbox.
 Section 8.6 describes owner-state drains, including the validated tagged generation-zero suffix beyond a raw committed legacy prefix.
-Only operator rows (`approval_attested`, `approval_attested_remote`, `approval_rejected`, `approval_rejected_remote`, `profile_halted`, `profile_resumed`) drain; other committed kinds refuse with `audit.outbox_unusable` (section 8.1).
+Only operator rows (`approval_attested`, `approval_attested_remote`, `approval_rejected`, `approval_rejected_remote`, `approval_revoked`, `profile_halted`, `profile_resumed`) drain; other committed kinds refuse with `audit.outbox_unusable` (section 8.1).
 **Drain points for both states.** Drains run:
 
 - when it opens, right after the tip-anchor check;
@@ -358,6 +358,7 @@ A line past the commitment is one an append left after a crash between its line 
 An interrupted append can leave an uncommitted operator row.
 Approval consent and resuming a halted profile require the row to commit first, so such a row records an approval or a resume that never took effect.
 A halt marker takes effect before its audit row is queued, so an uncommitted `profile_halted` row can record a halt that is in effect; `stellar-agent profile show <name>` reports the halt state from the marker.
+A revocation also takes effect before its row, so an uncommitted `approval_revoked` row records a revocation that is in effect.
 Until the acknowledgement, `approve --id` refuses, and so does `profile resume` on a halted profile.
 An absent keyring state reads as zero for an outbox without a commitment.
 Raw deletion or restoration of keyring entries rests on the [platform keyring's access controls](#1-tip-anchor-mismatch).

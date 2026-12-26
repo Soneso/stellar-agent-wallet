@@ -95,8 +95,9 @@ pub const INBOX_STYLE: &str = r"
 .empty { text-align: center; padding: 28px 0 6px; }
 .empty .buddy { width: 64px; margin: 0 auto; }
 .empty p { font-size: 13px; color: var(--muted-blue); margin-top: 8px; }
+.ap-meta.muxed,
+.ap-meta.clawback-opt-in,
 .ap-meta.toolset-gate { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
-.ap-meta.muxed { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
 ";
 
 /// The approval detail page's own rules: the decision card, its amount
@@ -1390,16 +1391,12 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
         ApprovalSummaryView::TrustlineClawbackOptIn {
             network,
             code,
-            issuer_redacted,
+            asset_issuer,
         } => {
             let mut rows = String::new();
             rows.push_str(&fact_row("Network", network));
             rows.push_str(&fact_row("Asset code", code));
-            format!(
-                "{}{}",
-                address_block("Issuer", issuer_redacted),
-                facts(&rows)
-            )
+            format!("{}{}", address_block("Issuer", asset_issuer), facts(&rows))
         }
         ApprovalSummaryView::RuleProposal {
             smart_account_redacted,
@@ -2768,9 +2765,27 @@ mod tests {
     #[test]
     fn render_summary_html_covers_trustline_clawback_opt_in() {
         let dir = TempDir::new().unwrap();
-        let html = render_summary_html(&trustline_clawback_opt_in_view(&dir));
+        let mut view = trustline_clawback_opt_in_view(&dir);
+        let html = render_summary_html(&view);
         assert!(html.contains("Network"));
-        assert!(html.contains("Issuer"));
+        assert!(
+            html.contains(
+                "<div class=\"addr-label\">Issuer</div>\n      <div class=\"addr\">\
+                 GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5</div>"
+            ),
+            "{html}"
+        );
+        // Markup and a right-to-left override in the issuer show as text.
+        let ApprovalSummaryView::TrustlineClawbackOptIn { asset_issuer, .. } = &mut view.summary
+        else {
+            panic!("clawback opt-in summary: {:?}", view.summary)
+        };
+        *asset_issuer = "<b>\u{202e}GBBD".to_owned();
+        let html = render_summary_html(&view);
+        assert!(
+            html.contains("<div class=\"addr\">&lt;b&gt;\\u{202e}GBBD</div>"),
+            "{html}"
+        );
     }
 
     #[test]

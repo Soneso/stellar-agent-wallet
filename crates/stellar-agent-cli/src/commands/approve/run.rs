@@ -96,7 +96,7 @@ use stellar_agent_core::approval::{
 use stellar_agent_core::audit_log::audit_writer_refusal;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::envelope_decode::ClassicOperation;
-use stellar_agent_core::error::{ApprovalFailure, ValidationError, WalletError};
+use stellar_agent_core::error::{ApprovalFailure, InternalError, ValidationError, WalletError};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::timefmt;
 use stellar_agent_network::keyring::init_platform_keyring_store;
@@ -108,10 +108,11 @@ use stellar_agent_network::policy_state::{
 };
 
 use super::common::approval_store_path;
-use crate::common::consent::{WriterHold, acquire_operator_row_sink};
+use crate::common::consent::{OperatorRowOutcome, WriterHold, acquire_operator_row_sink};
 use crate::common::help;
 use crate::common::presence::{OpenMode, acquire_presence_with_mode};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
+use crate::common::protected_confirm::{CONSENT_LINE, SIGNED_CONSENT_LINE, show_summary};
 use crate::common::{render, resolve_profile_name};
 
 /// Arguments for `stellar-agent approve --id <nonce> --profile <name>`.
@@ -155,7 +156,7 @@ struct ApproveRunData {
     /// Where the consent row went: `"written"` to the audit log, or `"queued"`
     /// in the audit outbox for the draining writer of a running MCP server or
     /// approval inbox.
-    audit: ConsentRowOutcome,
+    audit: OperatorRowOutcome,
     /// The queued-row diagnostic; omitted for a directly written row.
     #[serde(skip_serializing_if = "Option::is_none")]
     audit_code: Option<&'static str>,
@@ -172,7 +173,7 @@ impl ApproveRunData {
         process_uid: String,
         expires_at_unix_ms: u64,
         approval_attestation: Option<String>,
-        audit: ConsentRowOutcome,
+        audit: OperatorRowOutcome,
         presence: Option<PresenceData>,
     ) -> Self {
         Self {
@@ -190,10 +191,12 @@ impl ApproveRunData {
 
 /// Tells the owner on stderr how the agent goes on. The attestation of a rule
 /// proposal stands in the JSON instead, because the owner hands it over.
-#[allow(clippy::print_stderr, reason = "CLI operator consent instructions")]
+///
+/// The approval is stored, so a stderr that cannot be written changes neither
+/// the envelope nor the exit code.
 fn print_approved_notice(attestation: Option<&str>) {
     if attestation.is_none() {
-        eprintln!("{APPROVED_MESSAGE}");
+        let _ = writeln!(std::io::stderr(), "{APPROVED_MESSAGE}");
     }
 }
 
@@ -429,19 +432,21 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
 /// A recorded protected consent.
 struct PresenceApproved {
     attestation: Option<String>,
-    audit: ConsentRowOutcome,
+    audit: OperatorRowOutcome,
     presence: PresenceData,
 }
 
 /// Records the protected consent of `entry`.
 ///
-/// The summary is rendered and the entry checked as on standard testnet; the kind
-/// must have a protected consent path, and the pending store is released
-/// before the presence wait. The attestation key loads after that wait and
-/// before the policy guard and the store are taken. Then the entry is read and
-/// checked again, the current policy is read under the held admission, and the
-/// version 5 or 6 consent is recorded; the attester rechecks the entry, the
-/// policy and the ceremony's deadlines under the store lock.
+/// The entry is checked as on standard testnet and its summary shown on stderr;
+/// a summary or consent line that cannot be shown refuses, so no owner consents
+/// to a summary they did not see. The kind must have a protected consent path,
+/// and the pending store is released before the presence wait. The attestation
+/// key loads after that wait and before the policy guard and the store are
+/// taken. Then the entry is read and checked again, the current policy is read
+/// under the held admission, and the version 5 or 6 consent is recorded; the
+/// attester rechecks the entry, the policy and the ceremony's deadlines under
+/// the store lock.
 /// A linked value approval releases the inbox and commits durable consent
 /// before this function returns success.
 ///
@@ -453,12 +458,13 @@ struct PresenceApproved {
 /// # Errors
 ///
 /// `approval.wrong_kind` for a kind without a protected consent path,
-/// `approval.not_found` for a value entry that no durable record names, the
-/// refusals of [`validate_durable_approval`] for that entry's record, the
-/// presence refusals of [`acquire_presence_with_mode`],
-/// `approval.presence_changed` for an entry that changed since it was shown, and
-/// the policy, key, sink, attester and durable store refusals. An integrated kind also refuses
-/// with `audit.outbox_evidence_unusable` for an unready scope or unusable
+/// `approval.presence_unavailable` when the summary or the consent line cannot
+/// be shown, `approval.not_found` for a value entry that no durable record
+/// names, the refusals of [`validate_durable_approval`] for that entry's
+/// record, the presence refusals of [`acquire_presence_with_mode`],
+/// `approval.presence_changed` for an entry that changed since it was shown,
+/// and the policy, key, sink, attester and durable store refusals. An
+/// integrated kind also refuses with `audit.outbox_evidence_unusable` for an unready scope or unusable
 /// evidence and `approval.evidence_capacity` for a full scope.
 async fn approve_with_presence(
     store: PendingApprovalStore,
@@ -476,15 +482,15 @@ async fn approve_with_presence(
     let current = authority.load_current()?;
     context.check_policy(&current)?;
     let intent = crate::common::presence::stored_intent(entry, &context.profile_name, &current)?;
-    if let Some(intent) = intent.as_ref() {
+    let shown = if let Some(intent) = intent.as_ref() {
         let mut rendered = Vec::new();
         let envelope = classic_entry_summary(&entry.kind).and_then(Result::ok);
-        if crate::common::intent_summary::write(intent, envelope.as_ref(), &mut rendered).is_ok() {
-            let _ = crate::common::protected_confirm::show_summary(&rendered);
-        }
+        crate::common::intent_summary::write(intent, envelope.as_ref(), &mut rendered)
+            .and_then(|()| show_summary(&rendered))
     } else {
-        render_summary(entry, context);
-    }
+        render_summary(entry, context)
+    };
+    shown.map_err(|_| WalletError::Approval(ApprovalFailure::PresenceUnavailable))?;
     let window = PersistedWindowStore::for_profile(&context.profile_name);
     let durable = durable_approval(&window, profile, context, entry, intent.as_ref())?;
     let integrated = durable.as_ref().is_some_and(|view| {
@@ -507,21 +513,15 @@ async fn approve_with_presence(
             )
         })
         .transpose()?;
-    #[allow(clippy::print_stderr, reason = "CLI operator consent instructions")]
-    {
-        let signed = crate::commands::profile::policy_check::has_signed_origin(
-            &context.profile_name,
-            profile,
-        );
-        eprintln!(
-            "{}",
-            if signed {
-                crate::common::protected_confirm::SIGNED_CONSENT_LINE
-            } else {
-                crate::common::protected_confirm::CONSENT_LINE
-            }
-        );
-    }
+    let signed =
+        crate::commands::profile::policy_check::has_signed_origin(&context.profile_name, profile);
+    let consent_line = if signed {
+        SIGNED_CONSENT_LINE
+    } else {
+        CONSENT_LINE
+    };
+    show_summary(format!("{consent_line}\n").as_bytes())
+        .map_err(|_| WalletError::Approval(ApprovalFailure::PresenceUnavailable))?;
     let presence = acquire_presence_with_mode(entry, context, &authority, store_path, mode).await?;
     let data = PresenceData {
         method: "webauthn_uv",
@@ -816,29 +816,6 @@ fn recover_durable_consent(
         .map_err(|error| super::common::approval_store_open_error(&error))
 }
 
-/// Where `approve --id` wrote its consent row, reported as the success
-/// envelope's `audit` field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ConsentRowOutcome {
-    /// Appended to the audit log through this process's writer.
-    Written,
-    /// Queued in the audit outbox for the draining writer of another process,
-    /// which appends it before any process loads a signing key for the
-    /// approved action, unless the drain defers the batch; a protected
-    /// consumption then refuses.
-    Queued,
-}
-
-impl ConsentRowOutcome {
-    fn code(self) -> Option<&'static str> {
-        match self {
-            Self::Written => None,
-            Self::Queued => Some(stellar_agent_core::error::AUDIT_OUTBOX_QUEUED),
-        }
-    }
-}
-
 /// Writes the consent row and persists the testnet approval of the local
 /// operator, in that order.
 ///
@@ -851,7 +828,7 @@ fn approve_with_consent_row(
     key_bytes: &[u8],
     context: &ApprovalContext,
     profile: &Profile,
-) -> Result<(Option<String>, ConsentRowOutcome), WalletError> {
+) -> Result<(Option<String>, OperatorRowOutcome), WalletError> {
     record_consent(
         store,
         entry,
@@ -886,7 +863,7 @@ fn record_consent(
 ) -> Result<
     (
         Option<String>,
-        ConsentRowOutcome,
+        OperatorRowOutcome,
         Option<stellar_agent_core::audit_log::OutboxRowRef>,
     ),
     WalletError,
@@ -917,8 +894,8 @@ fn record_consent(
     let sink = acquire_operator_row_sink(profile, profile_name, WriterHold::Process)?
         .with_evidence_reservation(reservation);
     let outcome = match &sink {
-        OperatorRowSink::Writer(_) => ConsentRowOutcome::Written,
-        OperatorRowSink::Outbox(_) => ConsentRowOutcome::Queued,
+        OperatorRowSink::Writer(_) => OperatorRowOutcome::Written,
+        OperatorRowSink::Outbox(_) => OperatorRowOutcome::Queued,
     };
     let mut guard = None;
     let audit = sink
@@ -1000,12 +977,33 @@ fn check_entry_terms(entry: &PendingApproval) -> Result<(), WalletError> {
 /// A classic entry that fails [`classic_entry_summary`] is refused with
 /// `approval.entry_inconsistent` after its summary, before any prompt and
 /// whatever `auto_approve` says.
+///
+/// # Errors
+///
+/// Without `auto_approve`, `internal.unexpected_state` with
+/// `approve.summary_unwritable` and the error kind when stderr does not take
+/// the summary, because the owner did not see what the prompt asks about.
+/// Otherwise the refusal of [`check_entry_terms`].
 fn prompt_approval(
     entry: &PendingApproval,
     context: &stellar_agent_core::approval::ApprovalContext,
     auto_approve: bool,
 ) -> Result<bool, WalletError> {
-    render_summary(entry, context);
+    let shown = render_summary(entry, context);
+    // With `--yes` the caller has decided and nobody reads the summary, so a
+    // failed write does not stop the approval.
+    if !auto_approve {
+        shown.map_err(|error| {
+            WalletError::Internal(InternalError::UnexpectedState {
+                detail: format!(
+                    "approve.summary_unwritable: the approval summary could not be written to \
+                     stderr: {}; nothing was approved. Run the command again with stderr on a \
+                     terminal",
+                    error.kind()
+                ),
+            })
+        })?;
+    }
     check_entry_terms(entry)?;
     if auto_approve {
         return Ok(true);
@@ -1154,9 +1152,9 @@ fn render_rule_proposal_definition(definition: &ContextRuleProposalSnapshot) -> 
 /// Writes the wallet-controlled approval summary to `out`.
 ///
 /// Formats the pending approval details in a human-readable block. Production
-/// wires `out` to stderr (see [`render_summary`]) so stdout carries only the
-/// single terminal JSON envelope; factored out so the block formatting is
-/// unit-testable against an in-memory sink.
+/// shows it on stderr (see [`render_summary`] and [`show_summary`]) so stdout
+/// carries only the single terminal JSON envelope; factored out so the block
+/// formatting is unit-testable against an in-memory sink.
 ///
 /// Every kind opens with the context's profile, network, endpoint, and signer
 /// rows. A payment, claim, or trustline entry is rendered from its envelope
@@ -1439,7 +1437,6 @@ pub(super) fn write_summary(
             },
             None,
         ) => {
-            let issuer_redacted = stellar_agent_core::approval::store::redact_g_strkey(issuer);
             format!(
                 "  Kind:              TrustlineClawbackOptIn\n  \
                  Network:           {}\n  \
@@ -1449,7 +1446,7 @@ pub(super) fn write_summary(
                  The issuer may reclaim tokens from this trustline.",
                 esc(network),
                 esc(code),
-                esc(&issuer_redacted)
+                esc(issuer)
             )
         }
         (
@@ -1594,23 +1591,23 @@ fn stroop_amount(amount_stroops: i64, asset: &str) -> String {
     }
 }
 
-/// Renders the wallet-controlled approval summary to stderr.
+/// Shows the summary of [`write_summary`] on stderr.
 ///
-/// Thin production wrapper over [`write_summary`]: routes the human-readable
-/// block to STDERR so STDOUT carries only the single terminal JSON envelope
-/// (the documented programmatic contract: `approve ... > out.json` must yield
-/// exactly one parseable envelope). Always called regardless of `--yes` so
-/// there is a visible record.
+/// STDOUT carries only the single terminal JSON envelope (the documented
+/// programmatic contract: `approve ... > out.json` must yield exactly one
+/// parseable envelope). Runs with and without `--yes`, so there is a visible
+/// record.
+///
+/// # Errors
+///
+/// The I/O error of [`show_summary`].
 fn render_summary(
     entry: &PendingApproval,
     context: &stellar_agent_core::approval::ApprovalContext,
-) {
-    let mut err = std::io::stderr();
-    // The summary is advisory; the JSON envelope on stdout is the authoritative
-    // result, so a stderr write failure must not abort the approval.
-    let _ = write_summary(entry, context, &mut err);
-    // Flush stderr so the summary is visible before the prompt blocks on read.
-    let _ = err.flush();
+) -> std::io::Result<()> {
+    let mut rendered = Vec::new();
+    write_summary(entry, context, &mut rendered)?;
+    show_summary(&rendered)
 }
 
 /// Prompts `Approve? [y/N]: ` on stderr and reads a line from stdin.
@@ -1671,7 +1668,7 @@ fn unix_ms_to_rfc3339(unix_ms: u64) -> String {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -2865,6 +2862,51 @@ mod tests {
             }
         }
 
+        /// Without `--yes`, a standard approval whose summary cannot be shown
+        /// ends before the question and stores nothing. With `--yes` it is
+        /// stored and its envelope is printed. The test runs itself in a child
+        /// whose stderr is a pipe without a reader, so any other line on stderr
+        /// that must not stop the approval fails too.
+        #[tokio::test]
+        #[serial]
+        async fn an_unshown_summary_ends_a_standard_approval() {
+            if crate::common::test_support::passes_with_broken_stderr(
+                "commands::approve::run::tests::durable::an_unshown_summary_ends_a_standard_approval",
+            ) {
+                return;
+            }
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = StellarAgentHomeGuard::new(sandbox.path());
+            keyring_mock::install().unwrap();
+            let dir = TempDir::new().unwrap();
+            let name = "approve-unshown-standard";
+            let (profile, entry) = standard_entry(name, &dir);
+            let _question = answer_next(|| panic!("no question follows an unshown summary"));
+            for yes in [false, true] {
+                let _failure = crate::common::protected_confirm::fail_summary_after(0);
+                let (code, output) = invoke(name, &entry.approval_nonce, yes).await;
+                let rows = consent_rows(&profile).len();
+                let store = PendingApprovalStore::open(approval_store_path(name).unwrap()).unwrap();
+                if yes {
+                    assert_eq!((code, rows), (0, 1), "{output}");
+                    let attested = store.get(&entry.approval_nonce).unwrap();
+                    assert!(attested.attestation_blob_b64.is_some());
+                } else {
+                    assert_eq!((code, rows), (1, 0), "{output}");
+                    assert_eq!(output["error"]["code"], "internal.unexpected_state");
+                    let message = output["error"]["message"].as_str().unwrap();
+                    assert!(
+                        message.contains(
+                            "approve.summary_unwritable: the approval summary could not be \
+                             written to stderr: broken pipe; nothing was approved"
+                        ),
+                        "{message}"
+                    );
+                    assert_nothing_persisted(&store, &entry.approval_nonce);
+                }
+            }
+        }
+
         /// A saved standard testnet profile with its keys, and a pending payment
         /// in its approval store.
         fn standard_entry(name: &str, dir: &TempDir) -> (Profile, PendingApproval) {
@@ -3318,6 +3360,60 @@ mod tests {
             audit
         );
         assert_eq!(std::fs::read(fixture.store_path()).unwrap(), stored);
+    }
+
+    /// Requires that the approval of `entry` refuses when stderr takes only
+    /// `shown` of its summary and its consent line: no ceremony starts, and the
+    /// inbox stays as it is.
+    pub(crate) async fn assert_unshown_summary_refuses(
+        fixture: &stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
+        entry: &PendingApproval,
+        shown: usize,
+    ) {
+        use crate::common::presence::driver;
+        use crate::common::protected_confirm::{
+            clear_shown_summaries, fail_summary_after, shown_summaries,
+        };
+        let before = std::fs::read(fixture.store_path()).unwrap();
+        let _driver = driver::install(driver::fixture_credential());
+        clear_shown_summaries();
+        let _failure = fail_summary_after(shown);
+        let error = approve_with_presence(
+            PendingApprovalStore::open(fixture.store_path()).unwrap(),
+            &fixture.store_path(),
+            entry,
+            &ApprovalContext::from_profile(fixture.name(), fixture.profile()),
+            fixture.profile(),
+            OpenMode::Private,
+        )
+        .await
+        .err()
+        .expect("an unshown summary refuses the approval");
+        assert_eq!(error.code(), "approval.presence_unavailable");
+        assert_eq!(shown_summaries().len(), shown);
+        assert!(driver::ceremonies().is_empty(), "no ceremony starts");
+        assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
+    }
+
+    /// Protected consent starts no ceremony when the summary of an envelope
+    /// entry or the consent line after it cannot be shown.
+    #[tokio::test]
+    #[serial]
+    async fn an_unshown_envelope_summary_starts_no_ceremony() {
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+        let fixture = ProtectedConsentFixture::on_chain(
+            "unshown-envelope",
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        let _unpublished =
+            stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(
+                fixture.name(),
+            );
+        let entry = fixture.payment(DEFAULT_TTL_MS);
+        park(&fixture, &entry);
+        for shown in [0, 1] {
+            assert_unshown_summary_refuses(&fixture, &entry, shown).await;
+        }
     }
 
     /// A testnet CLI approval of a payment whose stored summary destination
@@ -3914,10 +4010,10 @@ mod tests {
         assert!(s.contains(&format!("  Proposal digest:   {digest}")), "{s}");
     }
 
-    /// A clawback opt-in summary shows the issuer first-5-last-5.
+    /// A clawback opt-in summary shows the whole issuer.
     #[test]
     #[serial_test::serial]
-    fn clawback_opt_in_summary_redacts_the_issuer() {
+    fn clawback_opt_in_summary_shows_the_whole_issuer() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3933,10 +4029,9 @@ mod tests {
         write_summary(&entry, &test_context(), &mut sink).unwrap();
         let text = String::from_utf8(sink).unwrap();
         assert!(
-            text.contains("  Issuer:            GBBD4...LFLA5\n"),
+            text.contains(&format!("  Issuer:            {USDC_ISSUER_G}\n")),
             "{text}"
         );
-        assert!(!text.contains(USDC_ISSUER_G), "{text}");
     }
 
     #[test]
@@ -4348,7 +4443,7 @@ mod tests {
         profile: &Profile,
         store: &mut PendingApprovalStore,
         entry: &PendingApproval,
-    ) -> Result<(Option<String>, ConsentRowOutcome), WalletError> {
+    ) -> Result<(Option<String>, OperatorRowOutcome), WalletError> {
         let context = stellar_agent_core::approval::ApprovalContext::from_profile(name, profile);
         approve_with_consent_row(store, entry, &[0x42; 32], &context, profile)
     }
@@ -4433,8 +4528,8 @@ mod tests {
     #[test]
     fn the_success_envelope_names_where_the_row_went() {
         for (outcome, wire) in [
-            (ConsentRowOutcome::Written, "written"),
-            (ConsentRowOutcome::Queued, "queued"),
+            (OperatorRowOutcome::Written, "written"),
+            (OperatorRowOutcome::Queued, "queued"),
         ] {
             // The mainnet data names its sink's code exactly as the testnet
             // data does, beside an unchanged request and presence.
@@ -4471,7 +4566,7 @@ mod tests {
                 ApproveRunData::attested("n".to_owned(), "501".to_owned(), 1, None, outcome, None);
             let value = serde_json::to_value(&data).unwrap();
             assert_eq!(value["audit"], wire);
-            let suffix = if outcome == ConsentRowOutcome::Queued {
+            let suffix = if outcome == OperatorRowOutcome::Queued {
                 ",\"audit_code\":\"audit.outbox_queued\""
             } else {
                 ""
@@ -4501,7 +4596,7 @@ mod tests {
         let (mut store, entry) = pending_store(&dir);
         let (attestation, audit) =
             approve_in_process("approve-free", &profile, &mut store, &entry).unwrap();
-        assert_eq!(audit, ConsentRowOutcome::Written);
+        assert_eq!(audit, OperatorRowOutcome::Written);
         assert_eq!(attestation, None, "a payment approval returns no string");
         assert_eq!(consent_rows(&profile).len(), 1);
         assert!(
@@ -4562,7 +4657,7 @@ mod tests {
             &profile.audit_log_path,
             &reference,
         );
-        assert_eq!(audit, ConsentRowOutcome::Queued);
+        assert_eq!(audit, OperatorRowOutcome::Queued);
         assert_eq!(attestation, None, "a payment approval returns no string");
         assert!(
             store
@@ -4756,7 +4851,7 @@ mod tests {
         holder.join().unwrap();
 
         let (attestation, audit) = result.unwrap();
-        assert_eq!(audit, ConsentRowOutcome::Written);
+        assert_eq!(audit, OperatorRowOutcome::Written);
         assert_eq!(attestation, None, "a payment approval returns no string");
         assert!(
             store

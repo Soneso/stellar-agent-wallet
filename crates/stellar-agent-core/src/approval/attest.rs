@@ -685,9 +685,9 @@ impl PreparedConsentAudit<'_> {
 }
 
 /// The sink an operator row is written through: the consent row of
-/// `approve --id` and of the mainnet confirmation, the decision rows of the
-/// approval inbox, and the halt and resume rows of `profile halt` and
-/// `profile resume`.
+/// `approve --id` and of the protected confirmation, the decision rows of the
+/// approval inbox, the revocation row of `approve revoke` and of the inbox,
+/// and the halt and resume rows of `profile halt` and `profile resume`.
 #[cfg_attr(
     windows,
     allow(

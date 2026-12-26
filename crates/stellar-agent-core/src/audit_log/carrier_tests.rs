@@ -986,13 +986,7 @@ fn owner_loss_validates_before_revocation() {
                 "queue generation overflows"
             }
             _ => {
-                let entry = AuditEntry::new_approval_revoked(
-                    "PaymentSimulated",
-                    "secret",
-                    crate::approval::Surface::Cli,
-                    None,
-                    "forbidden",
-                );
+                let entry = super::tests::make_entry();
                 let mut bytes = test_seam::generation_line(&[0x42; 32], 1);
                 bytes.extend_from_slice(
                     &test_seam::tagged_row(&[0x42; 32], 1, 1, 0, &entry).unwrap(),
@@ -1767,13 +1761,7 @@ pub(super) fn owner_diagnostic_failures() -> Vec<(WriterError, String)> {
         ));
     }
     let (_dir, path, store) = owned_fixture(false);
-    let entry = AuditEntry::new_approval_revoked(
-        "PaymentSimulated",
-        "secret",
-        crate::approval::Surface::Cli,
-        None,
-        "forbidden",
-    );
+    let entry = super::tests::make_entry();
     let mut bytes = test_seam::generation_line(&[0x42; 32], 1);
     bytes.extend_from_slice(&test_seam::tagged_row(&[0x42; 32], 1, 1, 0, &entry).unwrap());
     bytes.push(b'\n');

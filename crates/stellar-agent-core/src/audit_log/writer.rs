@@ -7752,11 +7752,9 @@ pub enum WriterError {
     /// A row at a complete line of the audit outbox, or a row to append to it,
     /// is no operator row.
     ///
-    /// The outbox carries only `approval_attested`,
-    /// `approval_attested_remote`, `approval_rejected`,
-    /// `approval_rejected_remote`, `profile_halted`, and `profile_resumed`
-    /// rows. A drain refuses any other kind, so an append does too. Both leave
-    /// the outbox unchanged. Recovery for a row on disk is in
+    /// `is_operator_row` in `outbox.rs` decides which kinds the outbox carries.
+    /// A drain refuses any other kind, so an append does too. Both leave the
+    /// outbox unchanged. Recovery for a row on disk is in
     /// `docs/maintainers/audit-log-recovery.md`.
     #[error(
         "audit.outbox_unusable: line {line} of the audit outbox can hold only an operator row, \
@@ -8600,11 +8598,11 @@ impl AuditWriterRegistry {
     ///
     /// The MCP server calls this when it exits: on client EOF, on SIGINT, on
     /// SIGTERM on Unix, and on Ctrl-Break and console close on Windows. An
-    /// operator row queued by `profile halt`, `profile resume`, `approve --id`
-    /// or the approval inbox while the server held the writer then reaches the
-    /// log before the process ends. Until a draining writer runs, `audit verify`
-    /// reports such a row as `outbox_pending`, and a halted profile may see no
-    /// further keyed command for a long time.
+    /// operator row queued by `profile halt`, `profile resume`, `approve --id`,
+    /// `approve revoke` or the approval inbox while the server held the writer
+    /// then reaches the log before the process ends. Until a draining writer
+    /// runs, `audit verify` reports such a row as `outbox_pending`, and a halted
+    /// profile may see no further keyed command for a long time.
     ///
     /// # Only cached writers
     ///
@@ -8975,7 +8973,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
-    fn make_entry() -> AuditEntry {
+    /// A row of the running process, which no operator queues.
+    pub(super) fn make_entry() -> AuditEntry {
         AuditEntry::new_tool_invocation(NewToolInvocation::new(
             "stellar_pay_commit",
             "stellar:testnet",

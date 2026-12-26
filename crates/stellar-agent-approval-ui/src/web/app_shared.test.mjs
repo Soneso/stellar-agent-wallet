@@ -172,16 +172,18 @@ test("toolset gate row names the version, the shasum prefix and the install iden
   assert.deepEqual(row.metaClasses, ["ap-meta", "toolset-gate"]);
 });
 
-// The inbox rules as the server serves them, from `INBOX_STYLE`.
+// The inbox rules as the server serves them, from `INBOX_STYLE`, one per
+// selector of a list.
 function inboxRules() {
   const source = readFileSync(new URL("../templates.rs", import.meta.url), "utf8");
   const start = source.indexOf('pub const INBOX_STYLE: &str = r"') + 'pub const INBOX_STYLE: &str = r"'.length;
   const css = source.slice(start, source.indexOf('";', start));
-  return [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].map(([, selector, body]) => ({
-    selector: selector.trim(),
-    declarations: Object.fromEntries(body.split(";").map((d) => d.trim()).filter(Boolean)
-      .map((d) => [d.slice(0, d.indexOf(":")).trim(), d.slice(d.indexOf(":") + 1).trim()])),
-  }));
+  return [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].flatMap(([, selectors, body]) =>
+    selectors.split(",").map((selector) => ({
+      selector: selector.trim(),
+      declarations: Object.fromEntries(body.split(";").map((d) => d.trim()).filter(Boolean)
+        .map((d) => [d.slice(0, d.indexOf(":")).trim(), d.slice(d.indexOf(":") + 1).trim()])),
+    })));
 }
 
 // The value of `property` for an element with `classes`, applying every
@@ -230,6 +232,17 @@ test("toolset inbox keeps the full muxed destination", () => {
     assert.equal(resolved(row.classes, "text-overflow"), "clip");
     assert.equal(resolved(row.classes, "white-space"), "normal");
   }
+});
+
+test("clawback opt-in inbox row shows the whole issuer", () => {
+  const issuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+  const rows = renderedMain({ kind_name: "TrustlineClawbackOptIn", summary: {
+    kind: "trustline_clawback_opt_in", network: "stellar:testnet", code: "USDC", asset_issuer: issuer,
+  }});
+  assert.deepEqual(rows, [{ text: "USDC · " + issuer, classes: ["ap-meta", "clawback-opt-in"] }]);
+  assert.equal(resolved(rows[0].classes, "overflow"), "visible");
+  assert.equal(resolved(rows[0].classes, "white-space"), "normal");
+  assert.equal(resolved(rows[0].classes, "overflow-wrap"), "anywhere");
 });
 
 const MUX_MAX = "MDK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5L7777777777774ZMO";

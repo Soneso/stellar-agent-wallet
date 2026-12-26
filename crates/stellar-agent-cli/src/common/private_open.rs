@@ -26,11 +26,14 @@
 //! still need it; the caller holds it until the ceremony or the server ends.
 //! [`PrivateOpen::close`] and its `Drop` remove the file and the directory.
 //! Every failure removes whatever was created and returns an error whose text
-//! never contains the URL; the caller then falls back to its printed manual
-//! handoff. There is no retry that passes the bearer URL to the launcher.
+//! never contains the URL. A caller that printed the URL then points the
+//! operator to it; a caller that keeps the URL private refuses. [`Handoff`]
+//! names which of the two a caller is, and the redirect page says what the
+//! operator can do in each. There is no retry that passes the bearer URL to
+//! the launcher.
 //!
-//! A platform without a private-directory implementation refuses, so the
-//! manual handoff is the only path there.
+//! A platform without a private-directory implementation refuses, so only a
+//! caller that prints the URL works there.
 
 #[cfg(any(unix, windows))]
 use std::fs::{File, OpenOptions};
@@ -53,6 +56,39 @@ const DIRECTORY_PREFIX: &str = "stellar-agent-open-";
 /// OS random source, hex-encoded into the name, so the name cannot be guessed
 /// and pre-placed.
 const DIRECTORY_SUFFIX_BYTES: usize = 16;
+
+/// What the operator of a [`Handoff::PrintedUrl`] page does when the redirect
+/// does not happen.
+#[cfg(any(unix, windows))]
+const PRINTED_URL_HINT: &str =
+    "If it does not open, use the address the command printed in the terminal.";
+
+/// What the operator of a [`Handoff::Private`] page does when the redirect does
+/// not happen. The terminal shows no address there, and a new run makes a new
+/// one.
+#[cfg(any(unix, windows))]
+const PRIVATE_HINT: &str =
+    "If it does not open, press Ctrl-C in the terminal and run the command again.";
+
+/// Whether the command that opens a private redirect file also printed its URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Handoff {
+    /// The command printed the URL in the terminal.
+    PrintedUrl,
+    /// The URL reaches the browser only through the redirect file.
+    Private,
+}
+
+#[cfg(any(unix, windows))]
+impl Handoff {
+    /// The sentence of the redirect page for a redirect that does not happen.
+    fn hint(self) -> &'static str {
+        match self {
+            Self::PrintedUrl => PRINTED_URL_HINT,
+            Self::Private => PRIVATE_HINT,
+        }
+    }
+}
 
 /// Owns a private redirect file and its directory.
 ///
@@ -116,7 +152,8 @@ fn remove_if_present(result: io::Result<()>) -> io::Result<()> {
 }
 
 /// Opens `url` through a private redirect file in the system temporary
-/// directory, giving `opener` only the file's `file://` URL.
+/// directory, giving `opener` only the file's `file://` URL. `handoff` selects
+/// what the redirect page tells the operator to do when nothing opens.
 ///
 /// # Errors
 ///
@@ -126,23 +163,24 @@ fn remove_if_present(result: io::Result<()>) -> io::Result<()> {
 /// `url`.
 pub(crate) fn open_private(
     url: &str,
+    handoff: Handoff,
     opener: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<PrivateOpen> {
-    open_private_in(&std::env::temp_dir(), url, opener)
+    open_private_in(&std::env::temp_dir(), url, handoff, opener)
 }
 
 /// Opens `url` through [`open_private`] and returns the guard, or, when the
-/// open fails, tells the operator on stderr to use `handoff`, the place the
-/// command printed the URL, and returns `None`.
+/// open fails, tells the operator on stderr to use `printed_at`, the place
+/// the command printed the URL, and returns `None`.
 ///
-/// The notice names only the error kind, never the URL; the manual handoff is
+/// The notice names only the error kind, never the URL; the printed URL is
 /// the only fallback.
 pub(crate) fn open_or_point_to_handoff(
     url: &str,
     opener: impl FnOnce(&str) -> io::Result<()>,
-    handoff: &str,
+    printed_at: &str,
 ) -> Option<PrivateOpen> {
-    match open_private(url, opener) {
+    match open_private(url, Handoff::PrintedUrl, opener) {
         Ok(guard) => Some(guard),
         Err(error) => {
             #[allow(
@@ -151,7 +189,7 @@ pub(crate) fn open_or_point_to_handoff(
             )]
             {
                 eprintln!(
-                    "stellar-agent: could not open the browser ({}); open {handoff}.",
+                    "stellar-agent: could not open the browser ({}); open {printed_at}.",
                     error.kind()
                 );
             }
@@ -170,12 +208,13 @@ pub(crate) fn browser_opener(file_url: &str) -> io::Result<()> {
 fn open_private_in(
     base: &Path,
     url: &str,
+    handoff: Handoff,
     opener: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<PrivateOpen> {
     let mut suffix = [0u8; DIRECTORY_SUFFIX_BYTES];
     OsRng.fill_bytes(&mut suffix);
     let directory = base.join(format!("{DIRECTORY_PREFIX}{}", hex::encode(suffix)));
-    open_private_at(&directory, url, opener)
+    open_private_at(&directory, url, handoff, opener)
 }
 
 /// [`open_private_in`] with an explicit directory path, which must not exist.
@@ -185,12 +224,13 @@ fn open_private_in(
 fn open_private_at(
     directory: &Path,
     url: &str,
+    handoff: Handoff,
     opener: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<PrivateOpen> {
     let target = loopback_destination(url)?;
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (directory, opener, target);
+        let _ = (directory, handoff, opener, target);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "a private browser handoff is not available on this platform",
@@ -210,7 +250,7 @@ fn open_private_at(
         verify_private(&guard.directory, &guard.file)?;
         #[cfg(test)]
         tests::run_before_write(&guard.directory, &guard.file);
-        file.write_all(redirect_page(&target).as_bytes())?;
+        file.write_all(redirect_page(&target, handoff).as_bytes())?;
         file.flush()?;
         file.sync_all()?;
         drop(file);
@@ -261,9 +301,11 @@ fn loopback_destination(url: &str) -> io::Result<Url> {
 }
 
 /// The redirect page: a meta refresh to `target`, a `no-referrer` policy, and
-/// a content security policy that loads nothing.
+/// a content security policy that loads nothing. The text names the way
+/// `handoff` leaves when the refresh does not happen.
 #[cfg(any(unix, windows))]
-fn redirect_page(target: &Url) -> String {
+fn redirect_page(target: &Url, handoff: Handoff) -> String {
+    let hint = handoff.hint();
     let target = stellar_agent_loopback_http::escape::html_escape(target.as_str());
     format!(
         r#"<!DOCTYPE html>
@@ -276,7 +318,7 @@ fn redirect_page(target: &Url) -> String {
 <title>Opening the wallet page</title>
 </head>
 <body>
-<p>Opening the wallet page. If it does not open, use the address the command printed in the terminal.</p>
+<p>Opening the wallet page. {hint}</p>
 </body>
 </html>
 "#
@@ -363,6 +405,12 @@ pub(crate) mod handoff_probe {
     use std::io;
     use std::path::PathBuf;
 
+    /// The redirect page at `file_url`, or `None` when the file is absent.
+    pub(crate) fn page_at(file_url: &str) -> Option<String> {
+        let file = url::Url::parse(file_url).ok()?.to_file_path().ok()?;
+        std::fs::read_to_string(file).ok()
+    }
+
     /// Records what a phase's opener receives and what the redirect file held
     /// while the phase waited.
     #[derive(Default)]
@@ -386,13 +434,7 @@ pub(crate) mod handoff_probe {
         /// An interrupt that, once the phase waits on it, records the redirect
         /// file's content (`None` when the file is absent) and resolves.
         pub(crate) async fn interrupt(&self) -> io::Result<()> {
-            let page = self
-                .launched
-                .borrow()
-                .first()
-                .and_then(|launched| url::Url::parse(launched).ok())
-                .and_then(|launched| launched.to_file_path().ok())
-                .and_then(|file| std::fs::read_to_string(file).ok());
+            let page = self.launched.borrow().first().and_then(|url| page_at(url));
             *self.during_wait.borrow_mut() = Some(page);
             Ok(())
         }
@@ -520,7 +562,7 @@ mod tests {
     fn private_open_hides_bearer_and_keeps_file_alive() {
         let base = tempfile::tempdir().unwrap();
         let seen = RefCell::new(Vec::<String>::new());
-        let guard = open_private_in(base.path(), &bearer_url(), |arg| {
+        let guard = open_private_in(base.path(), &bearer_url(), Handoff::Private, |arg| {
             seen.borrow_mut().push(arg.to_owned());
             Ok(())
         })
@@ -586,7 +628,8 @@ mod tests {
                 std::fs::read(file).unwrap(),
             ));
         });
-        let guard = open_private_in(base.path(), &bearer_url(), |_| Ok(())).unwrap();
+        let guard =
+            open_private_in(base.path(), &bearer_url(), Handoff::Private, |_| Ok(())).unwrap();
         let (dir_mode, file_mode, len, content) = observed.take().expect("hook ran");
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
@@ -618,7 +661,7 @@ mod tests {
             let _hook = set_before_write(move |_, _| {
                 panic!("nothing may be written under {}", refused.display())
             });
-            let error = open_private_at(path, &bearer_url(), |_| {
+            let error = open_private_at(path, &bearer_url(), Handoff::Private, |_| {
                 *launched.borrow_mut() = true;
                 Ok(())
             })
@@ -645,17 +688,19 @@ mod tests {
     fn private_open_cleans_up_on_all_exits() {
         let base = tempfile::tempdir().unwrap();
 
-        let closed = open_private_in(base.path(), &bearer_url(), |_| Ok(())).unwrap();
+        let closed =
+            open_private_in(base.path(), &bearer_url(), Handoff::Private, |_| Ok(())).unwrap();
         assert_eq!(entries(base.path()).len(), 1);
         closed.close().unwrap();
         assert!(entries(base.path()).is_empty());
 
-        let dropped = open_private_in(base.path(), &bearer_url(), |_| Ok(())).unwrap();
+        let dropped =
+            open_private_in(base.path(), &bearer_url(), Handoff::Private, |_| Ok(())).unwrap();
         assert_eq!(entries(base.path()).len(), 1);
         drop(dropped);
         assert!(entries(base.path()).is_empty());
 
-        let failed = open_private_in(base.path(), &bearer_url(), |_| {
+        let failed = open_private_in(base.path(), &bearer_url(), Handoff::Private, |_| {
             Err(io::Error::other("no browser"))
         })
         .unwrap_err();
@@ -667,7 +712,8 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let guard = open_private_in(base.path(), &bearer_url(), |_| Ok(())).unwrap();
+            let guard =
+                open_private_in(base.path(), &bearer_url(), Handoff::Private, |_| Ok(())).unwrap();
             let task = tokio::spawn(async move {
                 let _held = guard;
                 std::future::pending::<()>().await;
@@ -706,7 +752,7 @@ mod tests {
             TOKEN.to_owned(),
         ] {
             let launched = RefCell::new(false);
-            let error = open_private_in(base.path(), &refused, |_| {
+            let error = open_private_in(base.path(), &refused, Handoff::Private, |_| {
                 *launched.borrow_mut() = true;
                 Ok(())
             })
@@ -718,10 +764,46 @@ mod tests {
         assert!(entries(base.path()).is_empty());
     }
 
+    /// The redirect page names what the operator can do in each handoff, after
+    /// the same opening sentence. A command that printed its URL points to it.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn the_redirect_page_names_the_way_its_handoff_leaves() {
+        let target = Url::parse(&bearer_url()).unwrap();
+        for (handoff, hint) in [
+            (
+                Handoff::PrintedUrl,
+                "If it does not open, use the address the command printed in the terminal.",
+            ),
+            (
+                Handoff::Private,
+                "If it does not open, press Ctrl-C in the terminal and run the command again.",
+            ),
+        ] {
+            let page = redirect_page(&target, handoff);
+            assert!(
+                page.contains(&format!("<p>Opening the wallet page. {hint}</p>")),
+                "{page}"
+            );
+        }
+        let page = RefCell::new(String::new());
+        let guard = open_or_point_to_handoff(
+            &bearer_url(),
+            |file_url| {
+                *page.borrow_mut() = handoff_probe::page_at(file_url).unwrap();
+                Ok(())
+            },
+            "the URL printed above",
+        );
+        assert!(guard.is_some());
+        assert!(page.borrow().contains(PRINTED_URL_HINT), "{page:?}");
+    }
+
     #[test]
     fn private_open_debug_is_redacted() {
         let base = tempfile::tempdir().unwrap();
-        let guard = open_private_in(base.path(), &bearer_url(), |_| Ok(())).unwrap();
+        let guard =
+            open_private_in(base.path(), &bearer_url(), Handoff::Private, |_| Ok(())).unwrap();
         let rendered = format!("{guard:?}");
         assert_eq!(rendered, "PrivateOpen { .. }");
     }

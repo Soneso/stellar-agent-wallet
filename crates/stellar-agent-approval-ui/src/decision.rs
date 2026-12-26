@@ -24,7 +24,13 @@
 //! unchanged. Both decisions finish the sink's waits first and then check the
 //! authorization, the entry's origin or presence, and a durable revocation, so
 //! nothing revoked during a wait decides. A refused decision owes no row: its
-//! prepared sink writes and anchors nothing. The decision releases its sink before a durable consent
+//! prepared sink writes and anchors nothing.
+//!
+//! A revocation takes effect before its row, because it only takes authority
+//! away. Its row goes through the same sink, and a row that neither the log nor
+//! the outbox takes answers a failure that states the committed revocation.
+//!
+//! The decision releases its sink before a durable consent
 //! completes and before it answers, so the log is free between decisions.
 //!
 //! # Remote authorization
@@ -224,6 +230,11 @@ pub struct RevocationView {
     pub revoked_at_ms: Option<u64>,
     /// The durable record's closure time, when closed.
     pub closed_at_ms: Option<u64>,
+    /// `"queued"` when this request revoked the record and its audit row waits
+    /// in the audit outbox. Absent after a direct write and in a view that
+    /// wrote no row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_row: Option<&'static str>,
 }
 
 impl RevocationView {
@@ -256,7 +267,8 @@ impl RevocationView {
 pub struct RevocationFailure {
     /// The mapped error code.
     pub code: String,
-    /// A secret-free diagnostic, including whether revocation succeeds before an audit failure.
+    /// A secret-free diagnostic. After an audit failure it states that the
+    /// record is revoked and names the cause.
     pub message: String,
 }
 
@@ -271,7 +283,8 @@ pub trait RevocationAccess: Send + Sync {
     /// Revokes an existing record and appends its surface audit row.
     ///
     /// # Errors
-    /// Returns a mapped facade refusal or an audit failure stating that the record is revoked.
+    /// Returns a mapped facade refusal, or the code of an audit failure with a
+    /// message stating that the record is revoked.
     fn revoke(
         &self,
         nonce: &str,
@@ -774,7 +787,8 @@ pub struct DecisionContext {
     ///
     /// Every approve and reject acquires a sink and writes its row through it
     /// before the decision is persisted. A refused sink or row refuses the
-    /// decision with [`Outcome::Unavailable`].
+    /// decision with [`Outcome::Unavailable`]. A revocation acquires its sink
+    /// after the record is revoked.
     pub row_sink: OperatorRowSinkSource,
     /// Optional grant-store path override for the `ToolsetFirstInvokeGate`
     /// branch. Production passes `None` (the path is resolved from the profile
@@ -1255,7 +1269,7 @@ pub(crate) fn apply_admitted_decision(
 
 /// Revokes `nonce` under one exclusive policy-state guard, taken before the
 /// pending store. A request that holds `admission` passes it; otherwise a
-/// mainnet decision takes its own. The policy read and the durable write both
+/// protected decision takes its own. The policy read and the durable write both
 /// run under that guard, so the lock is taken once and held throughout.
 fn apply_revoke(
     ctx: &DecisionContext,

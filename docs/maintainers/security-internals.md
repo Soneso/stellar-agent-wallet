@@ -3638,8 +3638,10 @@ The record's closure time takes the revocation time. Consent, both window clocks
 The surface appends `approval_revoked` through tool `approval.revoked` after the state commit.
 The row carries the durable record's approval kind, nonce prefix and origin, plus a credential pseudonym for signed-origin requests only.
 Every surface names the kind from the authenticated record, so inbox collection leaves the row's kind intact.
-The operator outbox refuses this event. No operation notification accompanies revocation.
-If append fails, the error states that the record is revoked. A retry neither appends nor repairs the row.
+The revocation takes effect before its row because it only takes authority away: a process that holds the audit log cannot stop it.
+The row goes through the operator-row sink of the consent rows: the keyed writer, or the audit outbox beside a draining holder. A queued row is reported as `audit_row: queued`.
+No operation notification accompanies revocation.
+If neither the log nor the outbox takes the row, the error carries the code and the cause of that failure and states that the record is revoked. A retry neither appends nor repairs the row.
 Concurrent calls can each append because the recorder returns no changed flag.
 
 The CLI mainnet ceremony under an approval rule produces these records.

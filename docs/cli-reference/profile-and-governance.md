@@ -1624,7 +1624,7 @@ Other codes include `approval.writer_locked`, `approval.store_open_failed`, `app
 `approval.presence_changed`: The pending request or policy differs from the displayed consent; reload it.
 `approval.presence_expired`: The presence deadline expires; start a fresh consent.
 `approval.presence_consumed`: The challenge is consumed; start a fresh consent.
-`approval.presence_unavailable`: The presence ceremony cannot complete; check the local browser and authenticator.
+`approval.presence_unavailable`: The presence ceremony cannot complete, or the approval summary cannot be shown on stderr; check the terminal, the local browser and the authenticator.
 `approval.presence_canceled`: The presence ceremony is canceled; no approval is recorded.
 `approval.presence_browser_required`: The ceremony requires a local browser; no approval is recorded.
 `approval.listener_policy_stale`: The approval listener serves an earlier owner-signed protected policy; restart it under the current policy.
@@ -1650,11 +1650,11 @@ With `--open-by-operator`, a signed-origin policy on either protected chain refu
 - `--open-by-operator`: Protected local consent only. Prints the presence URL once on stderr; conflicts with `--yes`.
 - `--id <NONCE>` (required in this form): the approval nonce printed in the agent surface's simulate response.
 - `--profile <NAME>`: the profile whose attestation key and pending-approval store to use. Optional; resolves from `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
-- `--yes`: non-interactive auto-approve. Bypasses the stdin prompt; the wallet-controlled summary is still printed so there is a visible record. Intended for trusted automation and tests, not routine operator use.
+- `--yes`: non-interactive auto-approve. Bypasses the stdin prompt; the wallet-controlled summary is still printed so there is a visible record, and a stderr that cannot be written does not stop the approval. Intended for trusted automation and tests, not routine operator use.
   It applies to standard testnet only. Mainnet refuses it before store access with `approve.yes_refused_on_mainnet`; protected testnet refuses with `approval.presence_required`.
 
 On a protected profile the command prints the summary and reads no terminal input.
-It opens the local passkey page, or prints the signed-origin approval link to stderr when policy configures that origin. On a standard-testnet profile, interactively, the command prints the summary and prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. It exits `1` when the nonce is unknown, expired, already attested, created by a different local user, inconsistent, denied at the prompt, or on an I/O error.
+It opens the local passkey page, or prints the signed-origin approval link to stderr when policy configures that origin. On a standard-testnet profile, interactively, the command prints the summary and prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. When the summary cannot be written to stderr, the command refuses before the prompt with `internal.unexpected_state` and `approve.summary_unwritable` in the message. It exits `1` when the nonce is unknown, expired, already attested, created by a different local user, inconsistent, denied at the prompt, or on an I/O error.
 On a protected profile, a payment, claim, trustline, or x402 approval without an authenticated durable record refuses with `approval.not_found`.
 A revoked, spent, or expired durable record refuses with `approval.revoked`, `approval.consumed`, or `approval.expired`.
 
@@ -1771,8 +1771,12 @@ It does not affect any other authorization minted before it, which keeps its lif
 After a revocation commits, the wallet appends an `approval_revoked` audit event with tool `approval.revoked`.
 It carries the durable record's approval kind, eight-character nonce prefix and origin, also after inbox collection.
 Only signed-origin rows carry a credential pseudonym.
-An append failure returns `audit.append_failed`, exit 1, and this message:
-"The approval record is revoked, but its audit row cannot be appended. Retrying does not repair the audit row."
+While a running MCP server holds the audit writer, the row is queued in the audit outbox and the server appends it.
+The result then adds `audit_row: queued`. A row written to the log adds no field.
+A row that neither the log nor the outbox takes exits 1 with the code of that failure.
+A full outbox returns `audit.outbox_full`. A busy outbox, or a writer held by a process that does not drain it, returns `audit.chain_key_unavailable`, with `audit.outbox_busy` or `audit.writer_locked` in the cause.
+The message is:
+"The approval record is revoked, but its audit row cannot be appended: {cause}. Retrying does not repair the audit row."
 The state remains revoked. Retrying returns the view without another revocation or append.
 
 ### `approve gc`
@@ -1879,6 +1883,12 @@ A signed origin refuses with `approval.origin_signed_remote`; an invalid body re
 Protected local `--no-open` refuses before presence state is loaded or policy pins advance. Protected-testnet `--remote` uses verified signed authority and requires explicit exposure consent.
 Shutdown prints one JSON envelope in operator-open mode.
 
+Ctrl-C stops the inbox, and a clean shutdown exits `0`. The command exits `1`
+when the wait for Ctrl-C fails, the server does not stop cleanly, or the private
+redirect file is not removed. It then prints `approve serve: <cause>` on stderr,
+also with `--remote`. In operator-open mode the JSON envelope carries the cause
+instead.
+
 Each decision writes its audit row (`approval_attested` or `approval_rejected`)
 before it takes effect. The inbox opens the audit log for each decision and
 releases it before it answers. While a running MCP server holds the audit
@@ -1889,9 +1899,11 @@ start, with exit code `1`, while a process that does not drain the outbox holds
 the audit writer (`audit.chain_key_unavailable` with the sub-code
 `audit.writer_locked` in its message).
 
-The outbox takes no revocation row. A revocation in the inbox while a running
-MCP server holds the audit writer takes effect and answers
-`audit.append_failed`.
+A revocation in the inbox takes effect before its row, because it only takes
+authority away. Its row is written or queued the same way, and the answer adds
+`audit_row: queued` for a queued row. When the row can be neither written nor
+queued, the approval is revoked and the answer carries the code and the cause
+of the failure.
 
 On a protected profile, `approve serve` needs a V1 profile that `profile enable-protections` has enabled (compatibility alias `enable-mainnet`). Without an enablement record the local inbox exits `1` with `approval.presence_policy_unavailable` before it binds a port.
 On a protected profile, Approve with passkey requests a fresh verified assertion.
@@ -2292,7 +2304,7 @@ A `pruned_prefix` warning reports `first_file`, the oldest file walked, and
 entry and is authenticated when an audit key is supplied. Verification checks
 every retained entry and bridge, and the warning leaves the verdict successful.
 
-`outbox_pending` counts complete queued consent, rejection, halt, and resume lines. With `--profile` and the profile's log path, verification checks the keyring commitment under the outbox lock after the chain walk. A missing or changed committed prefix, or a complete line past it, fails with `audit.outbox_rows_missing`; a held lock fails with `audit.outbox_busy`. Verification authenticates tagged rows, owner state, and both evidence files under the stored key. An unusable row, or an outbox that is not a regular file or is over the read limit, fails with `audit.outbox_unusable`, and unusable evidence fails with `audit.outbox_evidence_unusable`. The outbox lock is taken through the carrier record, so the check also fails with `audit.carrier_replaced`, `audit.carriers_unbound`, or `audit.carrier_identity_unavailable`. It fails with `audit.outbox_rows_missing` when the retired generation's watched owner state or legacy commitment changed. Under owner state, a dropped tail of queued rows that carry no reference, such as halt and resume rows, passes this check. Without a profile, no commitment is checked. The separate count inspection can report `outbox_torn_tail`, `outbox_unparseable`, or `outbox_unreadable` warnings.
+`outbox_pending` counts complete queued consent, rejection, revocation, halt, and resume lines. With `--profile` and the profile's log path, verification checks the keyring commitment under the outbox lock after the chain walk. A missing or changed committed prefix, or a complete line past it, fails with `audit.outbox_rows_missing`; a held lock fails with `audit.outbox_busy`. Verification authenticates tagged rows, owner state, and both evidence files under the stored key. An unusable row, or an outbox that is not a regular file or is over the read limit, fails with `audit.outbox_unusable`, and unusable evidence fails with `audit.outbox_evidence_unusable`. The outbox lock is taken through the carrier record, so the check also fails with `audit.carrier_replaced`, `audit.carriers_unbound`, or `audit.carrier_identity_unavailable`. It fails with `audit.outbox_rows_missing` when the retired generation's watched owner state or legacy commitment changed. Under owner state, a dropped tail of queued rows that carry no reference, such as halt and resume rows, passes this check. Without a profile, no commitment is checked. The separate count inspection can report `outbox_torn_tail`, `outbox_unparseable`, or `outbox_unreadable` warnings.
 
 An `outbox_loss_acknowledged` warning names each loss acknowledgement's file, line, `expected_rows`, and `found_rows`. It leaves the chain verdict unchanged.
 
@@ -2327,7 +2339,7 @@ A flag the matrix does not require is ignored. The binding and the flags are che
 
 After the operator investigates, reanchor accepts an intact prefix with the required flags. It replays the whole log first and refuses a broken chain. It repairs a log unkeyed only when no audit key is stored; a key that cannot be read or used refuses with the code of that read. It writes the current tip as the anchor, bumps the current path's re-anchor counter held in the keyring once, and appends the rows, each carrying that count. `rollback_acknowledged` names the superseded anchor. `binding_changed` names the anchor of the log path the previous binding named, or none when the record was unreadable. The rows are permanent: the log carries its own record that a rollback or a binding change was accepted. The new binding is stored last, so a run that stops earlier leaves the refusal in place, and an absent binding is recorded after a rollback repair. The envelope lists the conditions acknowledged and how the recorded binding compared.
 
-Queued consent, rejection, halt, and resume rows follow the repair rows and are counted in `outbox_drained`. A drain refusal leaves the repair in force and exits `0`. It omits `outbox_drained`, since every queued row stays queued, and lists the refusal under `warnings`: `audit.outbox_unusable`, `audit.outbox_busy`, `audit.outbox_rows_missing`, or the condition an append refused on, such as `audit.io_error`.
+Queued consent, rejection, revocation, halt, and resume rows follow the repair rows and are counted in `outbox_drained`. A drain refusal leaves the repair in force and exits `0`. It omits `outbox_drained`, since every queued row stays queued, and lists the refusal under `warnings`: `audit.outbox_unusable`, `audit.outbox_busy`, `audit.outbox_rows_missing`, or the condition an append refused on, such as `audit.io_error`.
 
 Recovery takes all three audit carriers with immediate try-locks and refuses with `audit.carriers_busy` when any is held. Stop an MCP server that holds this profile's writer before a rollback repair. See [Key-rotation subcommands](#key-rotation-subcommands) for acquisition and replacement eviction. A binding change needs no stop: a server running the edited profile refuses before it opens the new path, so it holds no lock there. A server still running the old profile refuses after the acknowledgement until it restarts.
 

@@ -287,8 +287,8 @@ var stellarAgentApproval = (function () {
     }
   }
 
-  // The row's identifying detail: toolset gates and muxed destinations wrap;
-  // other kinds truncate.
+  // The row's identifying detail: toolset gates, clawback opt-ins and muxed
+  // destinations wrap; other kinds truncate.
   function metaText(view) {
     var s = view.summary || {};
     switch (s.kind) {
@@ -321,7 +321,7 @@ var stellarAgentApproval = (function () {
           " install " + s.install_id + " " + MIDDOT + " requests " + s.capability +
           " " + MIDDOT + " to " + s.destination;
       case "trustline_clawback_opt_in":
-        return s.code + " " + MIDDOT + " " + s.issuer_redacted;
+        return s.code + " " + MIDDOT + " " + s.asset_issuer;
       case "inconsistent":
         return "cannot be approved";
       case "rejected":
@@ -404,9 +404,11 @@ var stellarAgentApproval = (function () {
     title.textContent = headlineText(view);
     main.appendChild(title);
     var meta = document.createElement("div");
-    var gate = view.summary && view.summary.kind === "toolset_first_invoke_gate";
+    var kindName = (view.summary || {}).kind;
     var base = muxedBase(view);
-    meta.className = "ap-meta" + (gate ? " toolset-gate" : base ? " muxed" : "");
+    meta.className = "ap-meta" + (kindName === "toolset_first_invoke_gate" ? " toolset-gate"
+      : kindName === "trustline_clawback_opt_in" ? " clawback-opt-in"
+      : base ? " muxed" : "");
     meta.textContent = metaText(view);
     main.appendChild(meta);
     if (base) {

@@ -2,7 +2,8 @@
 //! writer in another process holds the log's sidecar lock.
 //!
 //! The rows queued here are the consent rows of `stellar-agent approve`, the
-//! approval and rejection rows of the `approve serve` inbox, and the halt and
+//! approval and rejection rows of the `approve serve` inbox, the revocation
+//! rows of `stellar-agent approve revoke` and of the inbox, and the halt and
 //! resume rows of `stellar-agent profile halt` and
 //! `stellar-agent profile resume`, each queued while a running MCP server
 //! holds the log.
@@ -28,16 +29,16 @@
 //!
 //! # Locks
 //!
-//! Normal operator-row appends acquire the approval-store lock before the
-//! outbox lock. Recovery holds all three audit carriers and uses nonblocking
-//! acquisition of the permission stores. The outbox lock waits for up to
-//! [`OUTBOX_LOCK_WAIT`] in 20 ms steps and then refuses with
-//! [`WriterError::OutboxBusy`], whose detail is `audit.outbox_busy`. Every
-//! writer open takes the writer's sidecar lock with one `try_lock`; only the
-//! acquisition for an operator row retries it, within the approval store's
-//! retry bound. A draining writer then takes the drain lock with a short bounded
-//! retry. Neither lock is waited on indefinitely, so no cycle of waiters can
-//! form.
+//! An operator-row append whose caller holds the approval store or the
+//! policy-state guard acquires those locks before the outbox lock. Recovery
+//! holds all three audit carriers and uses nonblocking acquisition of the
+//! permission stores. The outbox lock waits for up to [`OUTBOX_LOCK_WAIT`] in
+//! 20 ms steps and then refuses with [`WriterError::OutboxBusy`], whose detail
+//! is `audit.outbox_busy`. Every writer open takes the writer's sidecar lock
+//! with one `try_lock`; only the acquisition for an operator row retries it,
+//! within the approval store's retry bound. A draining writer then takes the
+//! drain lock with a short bounded retry. Neither lock is waited on
+//! indefinitely, so no cycle of waiters can form.
 //!
 //! # Carriers and generations
 //!
@@ -207,10 +208,10 @@
 //! zero state, and truncates the outbox to zero. A complete line that does
 //! not parse, or that holds a row other than an operator row
 //! (`approval_attested`, `approval_attested_remote`, `approval_rejected`,
-//! `approval_rejected_remote`, `profile_halted`, `profile_resumed`), refuses
-//! the drain with `audit.outbox_unusable` and leaves the file unchanged. A
-//! refused append also leaves the file unchanged, and the entries appended
-//! before it are appended again by the next drain.
+//! `approval_rejected_remote`, `approval_revoked`, `profile_halted`,
+//! `profile_resumed`), refuses the drain with `audit.outbox_unusable` and
+//! leaves the file unchanged. A refused append also leaves the file unchanged,
+//! and the entries appended before it are appended again by the next drain.
 //!
 //! # Delivery and its limits
 //!
@@ -241,8 +242,9 @@
 //! An interrupted append can leave an uncommitted operator row. Approval
 //! consent and resuming a halted profile require the row to commit first, so
 //! such a row records an approval or a resume that never took effect. A halt
-//! marker takes effect before its audit row is queued, so an uncommitted
-//! `profile_halted` row can record a halt that is in effect.
+//! marker and a revocation take effect before their audit row is queued, so an
+//! uncommitted `profile_halted` or `approval_revoked` row can record a halt or
+//! a revocation that is in effect.
 //!
 //! Delivery is at least once, for the legacy drain and the owner drain alike.
 //! A retried row repeats with the same `request_id` and, for a tagged row,
@@ -775,8 +777,8 @@ fn decode_raw(line: &[u8], number: usize) -> Result<AuditEntry, WriterError> {
 ///
 /// The CLI queues exactly these when a draining writer in another process
 /// holds the log: the attested approval and the rejection, each local or
-/// remote, and the halt and resume rows of `profile halt` and
-/// `profile resume`.
+/// remote, the revocation of an approval, and the halt and resume rows of
+/// `profile halt` and `profile resume`.
 fn is_operator_row(entry: &AuditEntry) -> bool {
     matches!(
         entry.event_kind,
@@ -784,6 +786,7 @@ fn is_operator_row(entry: &AuditEntry) -> bool {
             | EventKind::ApprovalAttestedRemote { .. }
             | EventKind::ApprovalRejected { .. }
             | EventKind::ApprovalRejectedRemote { .. }
+            | EventKind::ApprovalRevoked { .. }
             | EventKind::ProfileHalted { .. }
             | EventKind::ProfileResumed { .. }
     )
@@ -7416,12 +7419,10 @@ mod tests {
         assert_eq!(store.load_outbox_state(1).unwrap(), state);
     }
 
+    /// The revocation row `approve revoke` and the inbox queue beside a draining
+    /// writer drains, untagged and tagged.
     #[test]
-    fn revocation_row_refuses_operator_outbox() {
-        let dir = TempDir::new().unwrap();
-        let path = log_path(&dir);
-        let store = bound_store(&path);
-        let mut writer = open_draining(&path, &store);
+    fn a_queued_revocation_row_drains() {
         let entry = AuditEntry::new_approval_revoked(
             "PaymentSimulated",
             "abcdefgh-secret",
@@ -7429,18 +7430,20 @@ mod tests {
             None,
             "revoke",
         );
-        plant_uncommitted(&path, &serde_json::to_vec(&entry).unwrap());
-        commit_every_line(&path, store.as_ref()).unwrap();
-        let outbox = outbox_bytes(&path);
-        let log = fs::read(&path).unwrap();
-        let state = store.load_outbox_state(1).unwrap();
-        assert!(matches!(
-            writer.drain_outbox(),
-            Err(WriterError::OutboxRowKindRefused { line: 1 })
-        ));
-        assert_eq!(outbox_bytes(&path), outbox);
-        assert_eq!(fs::read(&path).unwrap(), log);
-        assert_eq!(store.load_outbox_state(1).unwrap(), state);
+        let dir = TempDir::new().unwrap();
+        let path = log_path(&dir);
+        let store = bound_store(&path);
+        let mut writer = open_draining(&path, &store);
+        AuditOutbox::for_log(&path, store.clone())
+            .append(&entry)
+            .unwrap();
+        assert_eq!(writer.drain_outbox().unwrap(), 1);
+        assert_eq!(request_ids(&path), ["revoke"]);
+
+        let (_dir, path, store, mut writer) = keyed_fixture();
+        keyed_outbox(&path, &store).append(&entry).unwrap();
+        assert_eq!(writer.drain_outbox().unwrap(), 1);
+        assert_eq!(request_ids(&path).last().unwrap(), "revoke");
     }
 
     /// A committed line of a kind other than an operator row refuses the drain

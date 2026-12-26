@@ -1013,20 +1013,14 @@ mod tests {
     /// without a reader.
     #[test]
     fn unwritable_guidance_changes_nothing() {
-        use crate::common::test_support::{CHILD, child_command};
-        const NAME: &str = "common::protected_write::tests::unwritable_guidance_changes_nothing";
-        if std::env::var(CHILD).as_deref() == Ok(NAME) {
-            let probe = std::io::stderr().write_all(b"x").unwrap_err();
-            assert_eq!(probe.kind(), std::io::ErrorKind::BrokenPipe);
-            emit_observation_guidance("ab");
+        if crate::common::test_support::passes_with_broken_stderr(
+            "common::protected_write::tests::unwritable_guidance_changes_nothing",
+        ) {
             return;
         }
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
-        let child = child_command(NAME, &[]).stderr(writer).output().unwrap();
-        let stdout = String::from_utf8_lossy(&child.stdout);
-        assert!(child.status.success(), "{stdout}");
-        assert!(stdout.contains("1 passed"), "{stdout}");
+        let probe = std::io::stderr().write_all(b"x").unwrap_err();
+        assert_eq!(probe.kind(), std::io::ErrorKind::BrokenPipe);
+        emit_observation_guidance("ab");
     }
 
     /// Summary validation precedes authority selection under either decision.
