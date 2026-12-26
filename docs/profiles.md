@@ -155,7 +155,8 @@ A profile is selected by name (the file stem). The CLI and the MCP server resolv
 the same way: an explicit `--profile <NAME>`, then the `STELLAR_AGENT_PROFILE`
 environment variable, then `default`. When no name was given and no
 `default.toml` exists yet, both fall back to an in-memory testnet
-configuration. The fallback lets the MCP server serve read-only requests and
+configuration. A `default.toml` that exists but cannot be read is refused, and so
+is a link without a target at `default.toml` or at the `profiles` directory. The fallback lets the MCP server serve read-only requests and
 the CLI run `pay`, `claim`, and `accounts create` before any profile is
 authored. This fallback is never written to disk. A profile that was named but
 has no file is refused by the CLI and the MCP server rather than replaced by that fallback:
@@ -260,7 +261,17 @@ binaries validate it before building any path. A name must be:
   two console devices on the whole name only, so `conin$.toml` and `myconin$`
   stay valid names.
 
-The last three rules refuse names that work on one host and not on another.
+Two valid names can share state files. In the names of the audit log, the
+spending-window file, and the profile lock, each character other than a letter,
+a digit, `_`, or `-` becomes `_`. The profiles `a.b` and `a_b` therefore share
+`audit/a_b.jsonl` and `policy/a_b.window`. `profile init` refuses a new name whose
+state files another profile uses, with `validation.profile_state_name_taken`.
+Choose another name. While an interrupted deletion still holds those files, it
+refuses with `profile.deletion_pending`; finish that deletion first. For a pair
+that exists already, see
+[Retire a profile](#retire-a-profile).
+
+The last three rules in the list refuse names that work on one host and not on another.
 `<profile_dir>/NUL.toml` opens the NUL device on Windows rather than a file, so
 a write to that path is discarded and a read returns nothing, while the path
 itself still reports as present. A name beginning with `-` is read as the next
@@ -369,11 +380,18 @@ After merging, the loader resolves derived fields and validates:
   inheriting a default engine.
 
 Overlays are load-time-only. Commands that update an existing profile
-(`profile enroll-signer`, `pool init`) change only the keys they own in the
-on-disk document, then write the whole file again: keys come out sorted within
-each table, and comments are dropped. The merged view is never written back,
+(`profile enroll-signer`, `profile enroll-rpc-credential`,
+`profile apply-fragment`, `pool init`) change only the keys they own in the
+on-disk document. Every other line stays as it is, with its comments, its order,
+and its line endings. The changed file must load without environment overrides;
+otherwise the command refuses and writes nothing. The merged view is never written back,
 so a transient override cannot become persistent configuration and derived
 defaults are not materialized into the stored file.
+
+One command at a time changes a profile file. A command that finds the lock of the
+file held tries again for a moment, then exits `1` with `profile.busy` and does not
+write its change. Run it again. After `pool init` has stored a checkpoint, run the
+`--resume` command that the message names.
 
 Enabled writes require an explicit nondefault mainnet profile whose stored
 chain, normalized endpoint host, and oracle host match its installation
@@ -754,22 +772,25 @@ A client reads the key from the keyring when it is built for the role's URL from
 A URL that differs by any byte, such as a CLI flag or the `stellar_fee_stats` `rpc_url` input, gets no credential, and no keyring entry is opened.
 A standard testnet environment overlay of the role's URL keeps the credential, because the loader checked the record against the merged URL.
 
-These commands send the primary credential: `pay`, `claim`, `accounts create --sponsor`, `trustline`, `pool init`, `pool list`, `tx status`, `tx receipt clear`, and `fees stats` when `--profile` or `STELLAR_AGENT_PROFILE` names a profile.
+These commands send the primary credential: `pay`, `claim`, `accounts create --sponsor`, `trustline`, `pool init`, `pool list`, `mpp charge authorize`, `mpp settlement reconcile`, `tx status`, `tx receipt clear`, and `fees stats` when `--profile` or `STELLAR_AGENT_PROFILE` names a profile.
 The MCP classic tools send it too: `stellar_pay`, `stellar_create_account`, `stellar_trustline`, `stellar_claim` and their commits, `stellar_balances`, `stellar_transaction_status`, `stellar_fee_stats`, and the x402 tools.
+`stellar_sep47_discover`, `stellar_sep48_preview_invocation`, `stellar_mpp_charge_prepare`, `stellar_mpp_charge_commit`, and `stellar_mpp_reconcile_transaction` send it on every read.
 The SEP-43 transaction and auth-entry tools send the primary credential on their endpoint probe, signer-set reads, and account reads, and `stellar_sep43_sign_and_submit_transaction` sends it with its submission.
 The cross-check witness sends the oracle credential.
 `balances` takes `--rpc-url` without a profile and sends none.
-The Friendbot path of `accounts create`, `stellar_friendbot`, and the smart-account, DeFi, and MPP commands and tools send none either.
+The Friendbot path of `accounts create`, `stellar_friendbot`, and the smart-account and DeFi commands and tools send none either.
 
 A missing entry reports `auth.keyring_not_found`.
 A stored value that is empty, longer than 1024 bytes, or holds a control character reports `network.rpc_credential_refused`.
-An HTTP 401 or 403 on the endpoint identity check, account read, signer-set read, or fee-stats read reports the same code without retrying.
+So does a value of `.` or `..` for a path placement, because a URL path drops it.
+An HTTP 401 or 403 on a read or a simulation reports the same code without retrying.
+The send reports `submission.tx_timeout` instead, which names the transaction hash, and the confirmation poll asks again until the submit timeout.
 The readiness check instead reports `network.endpoint_not_ready` for HTTP 401 or 403, also without retrying.
 The network layer reports a JSON-RPC error object from the primary endpoint as `network.rpc_unreachable` on a read before a submission is recorded.
 A command or tool that wraps such a read reports its own code instead, for example `trustline.source_account_fetch_failed` for the source account read of CLI `trustline`.
 On the endpoint identity check the network layer reports `network.endpoint_identity_unavailable`, and from the oracle `network.witness_unavailable`.
 On the shared readiness check before classic prepares, classic commits, CLI value writes, and both x402 payment tools, the network layer reports `network.endpoint_not_ready` when the endpoint is not healthy or its latest ledger closed more than 60 seconds from the host clock, and `wallet.clock_error` when the host clock is unavailable.
-The network layer reports a recorded send whose outcome it cannot determine as `submission.tx_timeout`.
+The network layer reports a send whose outcome it cannot determine as `submission.tx_timeout`.
 The confirmation poll retries a JSON-RPC error until the submit timeout, which reports the same code.
 The network layer reports a server hash that differs from the local one as `submission.hash_mismatch`.
 The client removes the stored value and the form it sends from every error text it returns, before it shortens URLs to host and port.
@@ -777,8 +798,8 @@ A key the endpoint re-encodes, truncates, or splits is not caught.
 
 ### Channel-pool state
 
-`pool init` writes these three fields and changes no other key. It writes the
-whole file again, with keys sorted within each table and comments dropped.
+`pool init` writes these three fields and changes no other key. The rest of the
+file keeps its comments and its order.
 They hold public data; the pool master seed stays in the keyring.
 
 | Field | Type | Required | Default | Description |
@@ -999,9 +1020,20 @@ digit, `_`, or `-` becomes `_`.
 | `mpp/<digest>.state` | MPP state, where `<digest>` is the lowercase hex SHA-256 of the profile name |
 
 Lock files whose names begin with `<name>.` sit in the same directories, such as
-`receipts/<name>.json.lock` and `profiles/<name>.pool-init.lock`. A
-`policy/policy-state-<digest>.lock` file takes its name from the window key, not
-from the profile.
+`receipts/<name>.json.lock` and `profiles/<name>.pool-init.lock`. The lock of the
+profile file is `profiles/<name>.profile.lock`, with the character rule of the
+audit and window file names. A `policy/policy-state-<digest>.lock` file takes its
+name from the window key, not from the profile.
+
+Profiles whose names differ only in replaced characters, such as `a.b` and `a_b`,
+share one window file and one default audit log. Their limits never mix, because
+each window starts with a tag under the window key of its own profile. Only the
+profile that wrote the window can use it. The other one refuses: with
+`policy.window_state_unverifiable` when it is protected, and with the
+authentication error of the window when it is standard, which payments report as
+`policy.engine_unavailable`. The audit log is keyed per profile in the same way.
+To end the sharing, create a profile under another name and retire one of the
+pair.
 
 The keyring entries under their default coordinates:
 
@@ -1646,7 +1678,7 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `audit.outbox_queued` | Consent succeeded and its audit row is queued. Exit status is zero; consumers establish delivery before use when the kind enforces it. |
 | `approval.presence_required` | Protected consent requires a verified assertion from an approval credential in the owner-signed policy. On protected testnet, `approve --yes` refuses before store access in either build. An ordinary approval also refuses with it when the stored profile was protected after the prompt or page was opened. |
 | `approval.presence_policy_unavailable` | The current owner-signed protected policy cannot be verified, lists no approval credential, or changed since the consent was recorded. |
-| `approval.presence_policy_busy` | The policy-state lock or the passkey records stay in use by another request through the retries. Retry the operation. With a busy policy-state lock, freshness cannot be checked. A writer causes it, and so does a reader when the load must advance the pin. The signature and body checks may already have passed. The approval listener returns HTTP 503 `store_busy`. No busy answer grants a session, a consent, or a pin change. |
+| `approval.presence_policy_busy` | The policy-state lock, the passkey records or the approval store stay in use by another request through the retries. Retry the operation. With a busy policy-state lock, freshness cannot be checked. A writer causes it, and so does a reader when the load must advance the pin. The signature and body checks may already have passed. The approval listener returns HTTP 503 `store_busy`. No busy answer grants a session, a consent, or a pin change. |
 | `approval.listener_policy_stale` | The approval listener serves an earlier owner-signed protected policy; restart it under the current policy. |
 | `approval.origin_signed_remote` | The owner-signed policy serves protected consent at its approval origin; approve there. |
 | `approval.presence_remote_unsupported` | Protected remote approval requires a signed approval origin. |

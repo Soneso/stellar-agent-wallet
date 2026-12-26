@@ -14,7 +14,9 @@ use stellar_agent_core::audit_log::AuditWriter;
 use stellar_agent_core::audit_log::schema::{
     PreviousState, WipedAccrualRecord, WipedBucket, bound_window_reset_reason,
 };
-use stellar_agent_core::error::{AuthError, InternalError, ValidationError, WalletError};
+use stellar_agent_core::error::{
+    AuthError, InternalError, NetworkError, ValidationError, WalletError,
+};
 use stellar_agent_core::policy::DenyReason;
 use stellar_agent_core::policy::pin::{self, PinError, PinScope, PinState};
 use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -166,14 +168,11 @@ impl ReconcilePass {
         }
     }
 
-    /// Records an endpoint failure, keeping the first one the pass met.
-    fn fail(&mut self, client: &crate::client::StellarRpcClient, reason: String) {
+    /// Records the failed read of an endpoint, keeping the first one the pass
+    /// met.
+    fn fail(&mut self, client: &crate::client::StellarRpcClient, error: NetworkError) {
         if self.failure.is_none() {
-            self.failure = Some(ReconcileFailure {
-                endpoint: client.url.authority().to_owned(),
-                reason,
-                kind: ReconcileFailureKind::Unreachable,
-            });
+            self.failure = Some(ReconcileFailure::of_read(client, error));
         }
     }
 
@@ -204,7 +203,7 @@ impl ReconcilePass {
             Ok(health) => health,
             Err(error) => {
                 tracing::debug!(%error, "window reconcile: retention observation unavailable; reservation stands");
-                self.fail(client, network_failure_reason(error));
+                self.fail(client, error);
                 return;
             }
         };
@@ -221,7 +220,11 @@ impl ReconcilePass {
             ),
         )
         .await;
-        let reason = match answer {
+        let unreachable = |reason: String| NetworkError::RpcUnreachable {
+            url: client.url.authority(),
+            reason,
+        };
+        let error = match answer {
             Ok(Ok(answer))
                 if answer.latest_ledger_close_time > 0
                     && answer.latest_ledger_close_time >= answer.oldest_ledger_close_time
@@ -232,32 +235,26 @@ impl ReconcilePass {
                 self.chain = Some((answer.latest_ledger, answer.latest_ledger_close_time as u64));
                 return;
             }
-            Ok(Ok(_)) => "getLedgers answered without a valid ledger close time".to_owned(),
-            Ok(Err(error)) => format!("getLedgers failed: {}", client.url.scrub_display(&error)),
-            Err(_) => format!(
+            Ok(Ok(_)) => {
+                unreachable("getLedgers answered without a valid ledger close time".to_owned())
+            }
+            Ok(Err(error)) => {
+                crate::client::rpc_call_error(&client.url, GET_LEDGERS_FAILED, &error)
+            }
+            Err(_) => unreachable(format!(
                 "getLedgers did not answer within {}s",
                 LEDGER_OBSERVATION_TIMEOUT.as_secs()
-            ),
+            )),
         };
         tracing::debug!(
             "window reconcile: valid ledger close time unavailable; time-bound release stays closed"
         );
-        self.ledger_failure = Some(ReconcileFailure {
-            endpoint: client.url.authority().to_owned(),
-            reason,
-            kind: ReconcileFailureKind::Unreachable,
-        });
+        self.ledger_failure = Some(ReconcileFailure::of_read(client, error));
     }
 }
 
-/// The reason text of a failed endpoint read, without the endpoint's
-/// authority, which [`ReconcileFailure::endpoint`] carries.
-fn network_failure_reason(error: stellar_agent_core::error::NetworkError) -> String {
-    match error {
-        stellar_agent_core::error::NetworkError::RpcUnreachable { reason, .. } => reason,
-        other => other.to_string(),
-    }
-}
+/// The reason prefix of a failed `getLedgers` call.
+const GET_LEDGERS_FAILED: &str = "getLedgers failed: ";
 
 /// Legacy wire version without authorization history.
 const WIRE_VERSION_COMPACT: u32 = 3;
@@ -1177,24 +1174,58 @@ pub struct ReconcileFailure {
 pub enum ReconcileFailureKind {
     /// A transaction, health, account or ledger-time read of the testnet primary was unusable.
     Unreachable,
+    /// The testnet primary refused the credential of such a read.
+    CredentialRejected {
+        /// The HTTP status of the answer, 401 or 403.
+        status: u16,
+    },
     /// Represents a missing oracle; the legacy mainnet reconciliation pass sends no chain request and does not emit this variant.
     OracleNotConfigured,
 }
 
 impl ReconcileFailure {
+    /// The failure of the read of `client` that ended with `error`.
+    ///
+    /// The kind is decided here, from the typed error. The reason leaves out
+    /// the endpoint's authority of an unreachable endpoint, because
+    /// [`Self::endpoint`] holds it.
+    fn of_read(client: &crate::client::StellarRpcClient, error: NetworkError) -> Self {
+        let kind = match &error {
+            NetworkError::RpcCredentialRejected { status, .. } => {
+                ReconcileFailureKind::CredentialRejected { status: *status }
+            }
+            _ => ReconcileFailureKind::Unreachable,
+        };
+        Self {
+            endpoint: client.url.authority(),
+            reason: match error {
+                NetworkError::RpcUnreachable { reason, .. } => reason,
+                other => other.to_string(),
+            },
+            kind,
+        }
+    }
+
     /// The error the wallet reports for the failure.
     ///
-    /// An endpoint that cannot be read reports `network.rpc_unreachable`,
-    /// the code the status surfaces use for an unanswered transaction read.
+    /// An endpoint that cannot be read reports `network.rpc_unreachable`, and
+    /// one that refuses the credential `network.rpc_credential_refused`: the
+    /// codes the status surfaces use for the same transaction read.
     /// The `OracleNotConfigured` variant maps to `network.witness_unavailable`, the code the cross-check uses.
     #[must_use]
-    pub fn to_network_error(&self) -> stellar_agent_core::error::NetworkError {
-        use stellar_agent_core::error::{NetworkError, WitnessUnavailableReason as Reason};
+    pub fn to_network_error(&self) -> NetworkError {
+        use stellar_agent_core::error::WitnessUnavailableReason as Reason;
         match self.kind {
             ReconcileFailureKind::Unreachable => NetworkError::RpcUnreachable {
                 url: self.endpoint.clone(),
                 reason: self.reason.clone(),
             },
+            ReconcileFailureKind::CredentialRejected { status } => {
+                NetworkError::RpcCredentialRejected {
+                    url: self.endpoint.clone(),
+                    status,
+                }
+            }
             ReconcileFailureKind::OracleNotConfigured => NetworkError::WitnessUnavailable {
                 reason: Reason::OracleNotConfigured,
             },
@@ -4585,18 +4616,15 @@ impl PersistedWindowStore {
         if !pass.charge() {
             return Ok(Settlement::KeptPending);
         }
-        let record = match client.get_transaction_record(&tx_hash).await {
+        let record = match client.get_transaction_raw(&tx_hash).await {
             Ok(r) => r,
-            Err(e) => {
+            Err(error) => {
                 tracing::debug!(
                     tx_hash = %crate::submit::redact_tx_hash(&reservation.tx_hash),
-                    error = %client.url.scrub_display(&e),
+                    %error,
                     "window reconcile: getTransaction failed; reservation stands"
                 );
-                pass.fail(
-                    client,
-                    format!("getTransaction failed: {}", client.url.scrub_display(&e)),
-                );
+                pass.fail(client, error);
                 return Ok(Settlement::KeptPending);
             }
         };
@@ -4771,7 +4799,7 @@ impl PersistedWindowStore {
         let account = match crate::account::fetch_account(client, &reservation.source, &[]).await {
             Ok(a) => a,
             Err(stellar_agent_core::error::WalletError::Network(
-                stellar_agent_core::error::NetworkError::AccountNotFound { .. },
+                NetworkError::AccountNotFound { .. },
             )) => return Ok(Settlement::KeptPending),
             Err(e) => {
                 tracing::debug!(
@@ -4781,10 +4809,11 @@ impl PersistedWindowStore {
                 pass.fail(
                     client,
                     match e {
-                        stellar_agent_core::error::WalletError::Network(error) => {
-                            network_failure_reason(error)
-                        }
-                        other => format!("the source account could not be read: {other}"),
+                        stellar_agent_core::error::WalletError::Network(error) => error,
+                        other => NetworkError::RpcUnreachable {
+                            url: client.url.authority(),
+                            reason: format!("the source account could not be read: {other}"),
+                        },
                     },
                 );
                 return Ok(Settlement::KeptPending);
@@ -4818,18 +4847,12 @@ impl PersistedWindowStore {
         if !pass.charge() {
             return Ok(Settlement::KeptPending);
         }
-        let record = match client
-            .get_transaction_record(&stellar_xdr::Hash(hash))
-            .await
-        {
+        let record = match client.get_transaction_raw(&stellar_xdr::Hash(hash)).await {
             Ok(record) => record,
-            Err(e) => {
-                tracing::debug!(error = %client.url.scrub_display(&e),
+            Err(error) => {
+                tracing::debug!(%error,
                     "window reconcile: confirmation query failed; reservation stands");
-                pass.fail(
-                    client,
-                    format!("getTransaction failed: {}", client.url.scrub_display(&e)),
-                );
+                pass.fail(client, error);
                 return Ok(Settlement::KeptPending);
             }
         };
@@ -5377,7 +5400,7 @@ impl PersistedWindowStore {
 
     fn write_atomic(&self, key: &[u8; 32], wire: &WireFile) -> Result<(), WindowStoreError> {
         let body = serde_json::to_vec(wire).map_err(|e| WindowStoreError::Invalid {
-            detail: format!("failed to serialise store body: {e}"),
+            detail: format!("failed to serialize store body: {e}"),
         })?;
         let tag = compute_tag(key, &body)?;
         self.write_atomic_raw(&tag, &body)
@@ -5679,7 +5702,7 @@ fn increment_generation(generation: u64) -> Result<u64, WindowStoreError> {
 /// stays identical across the prepared and compacted representations.
 fn body_digest(wire: &WireFile) -> Result<String, WindowStoreError> {
     let body = serde_json::to_vec(wire).map_err(|e| WindowStoreError::Invalid {
-        detail: format!("failed to serialise committed store body: {e}"),
+        detail: format!("failed to serialize committed store body: {e}"),
     })?;
     Ok(stellar_agent_core::hex::encode(
         &<Sha256 as sha2::Digest>::digest(&body),
@@ -5694,7 +5717,7 @@ fn write_generation(entry_ref: &KeyringEntryRef, wire: &WireFile) -> Result<(), 
         body_sha256: body_digest(wire)?,
     };
     let value = serde_json::to_string(&committed).map_err(|e| WindowStoreError::Invalid {
-        detail: format!("failed to serialise generation commitment: {e}"),
+        detail: format!("failed to serialize generation commitment: {e}"),
     })?;
     let entry = keyring_core::Entry::new(&entry_ref.service, &entry_ref.account).map_err(|e| {
         WindowStoreError::Keyring {

@@ -34,7 +34,7 @@
 //! This is the CLI user-tty half of the wallet-owned approval spine.
 
 mod common;
-pub(crate) use common::{approval_store_dir, approval_store_open_error};
+pub(crate) use common::{approval_store_dir, approval_store_open_error, reopen_shown_entry};
 mod consent_record;
 pub mod credential;
 mod gc;

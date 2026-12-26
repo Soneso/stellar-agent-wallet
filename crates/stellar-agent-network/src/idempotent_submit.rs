@@ -47,14 +47,14 @@ use stellar_agent_core::profile::receipt::{
     BeginOutcome, PaymentDestinations, ReceiptStatus, ReceiptStore, SubmissionReceipt,
 };
 use stellar_rpc_client::GetHealthResponse;
-use stellar_xdr::{Preconditions, ReadXdr, TransactionEnvelope};
+use stellar_xdr::{Operation, Preconditions, ReadXdr, TransactionEnvelope};
 
 use crate::StellarRpcClient;
-use crate::client::{RpcEndpoint, STALE_PENDING_RECOVERY, rpc_unreachable, unexpected_status};
+use crate::client::{RpcEndpoint, STALE_PENDING_RECOVERY, rpc_call_error, unexpected_status};
 use crate::retry::{
     RetryPolicy, is_retryable_poll_error, is_retryable_send_error, retry_with_backoff,
 };
-use crate::submit::{SubmissionResult, map_failed_record, redact_tx_hash};
+use crate::submit::{SubmissionResult, envelope_operations, map_failed_record, redact_tx_hash};
 use crate::transaction_record::TransactionRecord;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -98,7 +98,9 @@ pub(crate) const LOSER_MAX_POLLS: u32 = 120; // 60 seconds at 500 ms intervals
 ///
 /// Send or transaction-read failures, ambiguous outcomes and an exhausted concurrent-winner wait
 /// return [`NetworkError::RpcUnreachable`]. The retention-poll deadline also
-/// returns that error after attempting to finalize `Ambiguous`.
+/// returns that error after attempting to finalize `Ambiguous`. A stale-receipt
+/// read answered with HTTP 401 or 403 returns
+/// [`NetworkError::RpcCredentialRejected`].
 /// A receipt that cannot be marked submitted refuses the send, and one that
 /// cannot be finalized after a confirmed success returns an error although the
 /// transaction landed; both return [`WalletError::Internal`]. Failures to
@@ -230,6 +232,7 @@ pub async fn submit_transaction_idempotent(
             stale_receipt,
             &envelope_hash,
             envelope_xdr,
+            envelope_operations(&envelope),
             timeout,
             network_passphrase,
             max_time,
@@ -393,7 +396,8 @@ pub(crate) fn extract_max_time(envelope: &TransactionEnvelope) -> u64 {
     }
 }
 
-/// Handles a stale Pending receipt (crash-recovery path).
+/// Handles a stale Pending receipt (crash-recovery path). `operations` are
+/// those of the envelope in `envelope_xdr`.
 ///
 /// Polls `getTransaction` once to determine if the previous submission landed.
 /// If terminal → finalises and returns.
@@ -414,6 +418,7 @@ async fn handle_stale_pending(
     receipt: SubmissionReceipt,
     envelope_hash: &str,
     envelope_xdr: &str,
+    operations: &[Operation],
     timeout: Duration,
     network_passphrase: &str,
     max_time: u64,
@@ -459,14 +464,9 @@ async fn handle_stale_pending(
 
     match record.status() {
         "SUCCESS" => {
-            let ledger = record.ledger().unwrap_or(0);
+            let ledger = record.ledger();
             store
-                .finalize_to(
-                    envelope_hash,
-                    ReceiptStatus::Success,
-                    Some(ledger),
-                    destinations,
-                )
+                .finalize_to(envelope_hash, ReceiptStatus::Success, ledger, destinations)
                 .map_err(|e| {
                     WalletError::Internal(
                         stellar_agent_core::error::InternalError::UnexpectedState {
@@ -476,7 +476,7 @@ async fn handle_stale_pending(
                 })?;
             Ok(SubmissionResult {
                 tx_hash: receipt.tx_hash.clone(),
-                ledger,
+                ledger: ledger.unwrap_or(0),
                 signer_kind: None,
             })
         }
@@ -490,7 +490,7 @@ async fn handle_stale_pending(
             // The resulting `WalletError::code()` is the stable wire code
             // stored in `Failed { code }`, the same path as the winner path in
             // `submit_with_retention_poll`, keeping both paths consistent.
-            let err = map_failed_record(&record);
+            let err = map_failed_record(&record, operations);
             let code = err.code().to_owned();
             tracing::warn!(
                 envelope_hash = %redact_tx_hash(envelope_hash),
@@ -876,6 +876,7 @@ pub(crate) async fn submit_with_retention_poll(
                 || client.get_health(),
                 RetentionPoll {
                     destinations,
+                    operations: envelope_operations(&envelope),
                     store,
                     url: &client.url,
                     envelope_hash,
@@ -971,6 +972,9 @@ const FINAL_RETENTION_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 /// What [`poll_with_retention`] needs besides its two reads.
 struct RetentionPoll<'a> {
     destinations: &'a PaymentDestinations,
+    /// The operations of the envelope that was sent, which name the asset of a
+    /// failed payment.
+    operations: &'a [Operation],
     /// The store holding the submission's receipt.
     store: &'a ReceiptStore,
     /// The endpoint, for error construction; redacted before use.
@@ -1029,6 +1033,7 @@ where
 {
     let RetentionPoll {
         destinations,
+        operations,
         store,
         url,
         envelope_hash,
@@ -1099,7 +1104,7 @@ where
 
         match record.status() {
             "SUCCESS" => {
-                let ledger = record.ledger().unwrap_or(0);
+                let ledger = record.ledger();
                 tracing::info!(
                     envelope_hash = %redacted,
                     tx_hash = %redacted_tx,
@@ -1107,17 +1112,15 @@ where
                     "submit_with_retention_poll: confirmed SUCCESS"
                 );
                 store
-                    .finalize_to(
-                        envelope_hash,
-                        ReceiptStatus::Success,
-                        Some(ledger),
-                        destinations,
-                    )
+                    .finalize_to(envelope_hash, ReceiptStatus::Success, ledger, destinations)
                     .map_err(|e| {
+                        let confirmed = ledger
+                            .map(|ledger| format!(" in ledger {ledger}"))
+                            .unwrap_or_default();
                         WalletError::Internal(
                             stellar_agent_core::error::InternalError::UnexpectedState {
                                 detail: format!(
-                                    "transaction confirmed in ledger {ledger}, but receipt \
+                                    "transaction confirmed{confirmed}, but receipt \
                                      finalize failed: {e}"
                                 ),
                             },
@@ -1125,7 +1128,7 @@ where
                     })?;
                 return Ok(SubmissionResult {
                     tx_hash: tx_hash_hex,
-                    ledger,
+                    ledger: ledger.unwrap_or(0),
                     signer_kind: None,
                 });
             }
@@ -1139,7 +1142,7 @@ where
                 // Both this path and the stale-Pending recovery path in
                 // handle_stale_pending call map_failed_record, ensuring
                 // consistent Failed{code} receipts.
-                let err = map_failed_record(&record);
+                let err = map_failed_record(&record, operations);
                 let code = err.code().to_owned();
                 tracing::warn!(
                     envelope_hash = %redacted,
@@ -1453,7 +1456,9 @@ where
 ///
 /// `SUCCESS` clears the first-miss anchor and returns `Success`.
 /// After `NOT_FOUND`, health determines whether the confirmation ledger
-/// remains within the endpoint's retention window.
+/// remains within the endpoint's retention window. A receipt without that
+/// ledger gives nothing to compare, so it returns `Ambiguous` without the
+/// health read.
 /// Retention loss, implausible health or a confirmation ledger beyond the
 /// reported latest ledger returns advisory `Ambiguous`, preserving stored Success.
 ///
@@ -1470,7 +1475,8 @@ where
 ///
 /// # Errors
 ///
-/// A `getTransaction` failure returns [`NetworkError::RpcUnreachable`].
+/// A `getTransaction` failure returns [`NetworkError::RpcCredentialRejected`]
+/// for an HTTP 401 or 403 answer and [`NetworkError::RpcUnreachable`] otherwise.
 /// Recognized mainnet URLs refuse before receipt access or RPC with
 /// [`NetworkError::MainnetWriteForbidden`].
 /// A `getHealth` failure returns `Ok(ReceiptStatus::Ambiguous)` without
@@ -1556,7 +1562,14 @@ pub async fn reconcile_receipt(
             // A miss alone cannot distinguish replica lag from a reorganization.
             // Reconciliation requires a within-window first-miss anchor and
             // a later within-window miss after the reported ledger advances.
-            let prior_ledger = receipt.ledger; // the former Success confirmation ledger
+            let Some(prior) = receipt.ledger else {
+                tracing::warn!(
+                    envelope_hash = %redact_tx_hash(envelope_hash),
+                    "reconcile_receipt: NOT_FOUND and the receipt names no confirmation \
+                     ledger; retention cannot be judged; returning Ambiguous"
+                );
+                return Ok(ReceiptStatus::Ambiguous);
+            };
             let first_miss = receipt.reorg_pending_at_ledger; // None on first visit
             match client.get_health().await {
                 Ok(health) => {
@@ -1575,8 +1588,6 @@ pub async fn reconcile_receipt(
                         );
                         return Ok(ReceiptStatus::Ambiguous);
                     }
-
-                    let prior = prior_ledger.unwrap_or(0);
 
                     // ── Retention-drop check ────────────────────────────────
                     if prior < health.oldest_ledger {
@@ -1636,7 +1647,7 @@ pub async fn reconcile_receipt(
                         Some(first_miss_ledger) => {
                             // Second (or later) NOT_FOUND.  Check whether at
                             // least one ledger has closed since the first miss.
-                            if health.latest_ledger >= first_miss_ledger.saturating_add(1) {
+                            if health.latest_ledger > first_miss_ledger {
                                 // Ledger advance makes the repeated miss a plausible reorganization.
                                 tracing::warn!(
                                     envelope_hash = %redact_tx_hash(envelope_hash),
@@ -1701,14 +1712,14 @@ pub async fn reconcile_receipt(
     }
 }
 
-/// Maps an RPC call that failed against `endpoint` to
-/// [`NetworkError::RpcUnreachable`], with the server text scrubbed.
+/// Maps an RPC call that failed against `endpoint` with [`rpc_call_error`],
+/// which scrubs the server text.
 ///
 /// The stale-Pending recovery read, the send, the non-retryable confirmation
 /// poll, and the reconciliation read all report their transport failures this
 /// way.
 fn transport_failure(endpoint: &RpcEndpoint, e: &stellar_rpc_client::Error) -> WalletError {
-    WalletError::Network(rpc_unreachable(endpoint, "", e))
+    WalletError::Network(rpc_call_error(endpoint, "", e))
 }
 
 /// Decodes a 64-character ASCII hex string to a 32-byte array.
@@ -2163,6 +2174,7 @@ mod tests {
             receipt,
             &envelope_hash,
             &xdr,
+            &[],
             Duration::from_secs(30),
             "Test SDF Network ; September 2015",
             0,
@@ -2250,12 +2262,26 @@ mod tests {
         let client = crate::StellarRpcClient::new(&server.uri()).unwrap();
 
         let receipt = store.get(&envelope_hash).unwrap().unwrap();
+        let payment = Operation {
+            source_account: None,
+            body: stellar_xdr::OperationBody::Payment(stellar_xdr::PaymentOp {
+                destination: stellar_xdr::MuxedAccount::Ed25519(stellar_xdr::Uint256([2; 32])),
+                asset: stellar_xdr::Asset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
+                    asset_code: stellar_xdr::AssetCode4(*b"USDC"),
+                    issuer: stellar_xdr::AccountId(stellar_xdr::PublicKey::PublicKeyTypeEd25519(
+                        stellar_xdr::Uint256([9; 32]),
+                    )),
+                }),
+                amount: 1,
+            }),
+        };
         let result = handle_stale_pending(
             &client,
             &store,
             receipt,
             &envelope_hash,
             &xdr,
+            std::slice::from_ref(&payment),
             Duration::from_secs(30),
             "Test SDF Network ; September 2015",
             0,
@@ -2269,6 +2295,13 @@ mod tests {
             err.code(),
             "ledger.insufficient_balance",
             "TxFailed([Payment(Underfunded)]) must map to insufficient_balance; got: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "insufficient balance of USDC:{}",
+                stellar_strkey::ed25519::PublicKey([9; 32])
+            )
         );
         let finalised = store.get(&envelope_hash).unwrap().unwrap();
         assert!(
@@ -2319,6 +2352,7 @@ mod tests {
             receipt,
             &envelope_hash,
             &xdr,
+            &[],
             Duration::from_secs(30),
             "Test SDF Network ; September 2015",
             0,
@@ -2505,6 +2539,7 @@ mod tests {
             receipt,
             &envelope_hash,
             xdr,
+            &[],
             Duration::from_secs(5),
             TESTNET_PASSPHRASE,
             0,
@@ -2658,6 +2693,7 @@ mod tests {
         fn poll(&self, deadline: tokio::time::Instant) -> RetentionPoll<'_> {
             RetentionPoll {
                 destinations: &PaymentDestinations::None,
+                operations: &[],
                 store: &self.store,
                 url: &self.endpoint,
                 envelope_hash: &self.envelope_hash,

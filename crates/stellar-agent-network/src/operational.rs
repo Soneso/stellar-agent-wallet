@@ -209,7 +209,12 @@ async fn single_readiness(
     let health = await_before_deadline(deadline, client.get_health())
         .await
         .ok_or_else(|| not_ready("health read exceeded the readiness deadline".to_owned()))?
-        .map_err(|error| not_ready(network_failure_reason(error)))?;
+        .map_err(|error| {
+            not_ready(network_failure_reason(
+                error,
+                crate::client::GET_HEALTH_FAILED,
+            ))
+        })?;
     readiness_after_health(client, deadline, health, now_unix, 1).await
 }
 
@@ -234,7 +239,12 @@ async fn operational_check_at(
     let health = await_before_deadline(deadline, client.get_health_within(deadline))
         .await
         .ok_or_else(|| not_ready("health read exceeded the readiness deadline".to_owned()))?
-        .map_err(|error| not_ready(network_failure_reason(error)))?;
+        .map_err(|error| {
+            not_ready(network_failure_reason(
+                error,
+                crate::client::GET_HEALTH_FAILED,
+            ))
+        })?;
     readiness_after_health(client, deadline, health, now_unix, LEDGER_READ_MAX_ATTEMPTS).await
 }
 
@@ -410,15 +420,19 @@ where
         .unwrap_or_else(|| Err(not_ready(ACCOUNT_READ_PAST_DEADLINE.to_owned()).into()))
 }
 
-fn not_ready(reason: String) -> WalletError {
+pub(crate) fn not_ready(reason: String) -> WalletError {
     WalletError::Network(NetworkError::EndpointNotReady { reason })
 }
 
-/// The reason text of a failed `getHealth` read, without the endpoint's
-/// authority. The client's read already scrubs the reason.
-fn network_failure_reason(error: NetworkError) -> String {
+/// The reason text of a failed read, without the endpoint's authority. The
+/// client's read already scrubs the reason and starts it with `failed_call`,
+/// which a refused credential takes from here.
+pub(crate) fn network_failure_reason(error: NetworkError, failed_call: &str) -> String {
     match error {
         NetworkError::RpcUnreachable { reason, .. } => reason,
+        NetworkError::RpcCredentialRejected { status, .. } => {
+            format!("{failed_call}HTTP {status}")
+        }
         other => other.code().to_owned(),
     }
 }

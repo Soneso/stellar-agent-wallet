@@ -36,6 +36,7 @@ use stellar_xdr::{
     LedgerKeyClaimableBalance, Limits, PublicKey, Uint256, WriteXdr as _,
 };
 
+use super::output_failure_exit_code::assert_output_failure;
 use crate::classic_ledger::{ACCOUNT_BALANCE, ClassicLedger};
 use crate::v1_ceremony::{IsolatedHome, Keypair, policy_document, policy_rule};
 
@@ -174,17 +175,16 @@ fn claimable_entry(claimant: &str) -> (String, String) {
     (key, entry)
 }
 
-/// Masks the one value that varies between invocations: the generated
-/// correlation id. The signer keys are fixed and a testnet envelope carries
-/// no time bound, so the envelope and its hash are stable.
-fn normalize(text: &str) -> String {
-    let value: Value = serde_json::from_str(text.trim_end()).unwrap();
-    let id = value["request_id"].as_str().unwrap();
-    assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
-    text.replace(id, "REQUEST_ID")
-}
-
-async fn check(verb: Verb) {
+/// A home with an enabled policy for `verb`, the endpoint it uses and the
+/// arguments of one run.
+async fn provisioned(
+    verb: Verb,
+) -> (
+    IsolatedHome,
+    ClassicLedger,
+    wiremock::MockServer,
+    Vec<String>,
+) {
     let signer = Keypair::from_seed(SIGNER_SEED);
     let owner = Keypair::from_seed(OWNER_SEED);
     let issuer = Keypair::from_seed(ISSUER_SEED);
@@ -206,6 +206,22 @@ async fn check(verb: Verb) {
     );
     let mut args = verb.args(signer.public(), issuer.public());
     args.extend(["--profile".to_owned(), PROFILE.to_owned()]);
+    (home, ledger, rpc, args)
+}
+
+/// Masks the one value that varies between invocations: the generated
+/// correlation id. The signer keys are fixed and a testnet envelope carries
+/// no time bound, so the envelope and its hash are stable.
+fn normalize(text: &str) -> String {
+    let value: Value = serde_json::from_str(text.trim_end()).unwrap();
+    let id = value["request_id"].as_str().unwrap();
+    assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+    text.replace(id, "REQUEST_ID")
+}
+
+async fn check(verb: Verb) {
+    let signer = Keypair::from_seed(SIGNER_SEED);
+    let (home, ledger, _rpc, args) = provisioned(verb).await;
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     let run = home.run(
         &argv,
@@ -216,6 +232,21 @@ async fn check(verb: Verb) {
     assert_eq!(ledger.sends(), 1, "the transaction is sent once");
     let actual = normalize(&run.stdout);
     assert_eq!(actual, verb.expected(), "{actual}");
+}
+
+/// A sent transaction whose table line cannot be written exits `1` and names
+/// the output failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sent_transaction_without_a_written_line_exits_one() {
+    let signer = Keypair::from_seed(SIGNER_SEED);
+    for verb in [Verb::Pay, Verb::Create] {
+        let (home, ledger, _rpc, mut args) = provisioned(verb).await;
+        let format = args.iter_mut().find(|arg| *arg == "json").unwrap();
+        *format = "table".to_owned();
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_output_failure(home.command(&argv).env(SIGNER_ENV, signer.secret()));
+        assert_eq!(ledger.sends(), 1, "the transaction is sent once");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

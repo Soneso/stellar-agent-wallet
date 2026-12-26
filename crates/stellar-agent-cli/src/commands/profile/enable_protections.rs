@@ -275,8 +275,9 @@ fn admit_stored_scope(name: &str, profile: &Profile, dir: &Path) -> Result<(), F
     {
         return Err(("profile.name_mismatch", error.to_string()));
     }
-    let raw = std::fs::read_to_string(dir.join(format!("{name}.toml")))
-        .map_err(|_| precondition("stored profile identity cannot be read"))?;
+    let raw =
+        std::fs::read_to_string(dir.join(format!("{name}.{}", loader::PROFILE_FILE_EXTENSION)))
+            .map_err(|_| precondition("stored profile identity cannot be read"))?;
     let stored =
         loader::stored_requirements(name, &raw).map_err(|e| precondition(e.to_string()))?;
     let doc = raw

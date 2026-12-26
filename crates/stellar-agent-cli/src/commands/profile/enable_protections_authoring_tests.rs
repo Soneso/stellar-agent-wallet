@@ -228,6 +228,7 @@ fn read_pin_checked_refuses_missing_lock() {
             std::path::PathBuf::from(stellar_agent_test_support::sandbox::MARKER),
             std::path::PathBuf::from("policy.toml"),
             "profiles".into(),
+            "profiles/operator.profile.lock".into(),
             "profiles/operator.toml".into()
         ]
     );

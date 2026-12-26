@@ -1,5 +1,6 @@
 //! Stable, redacted MPP errors.
 
+use stellar_agent_core::error::{NetworkError, RPC_CREDENTIAL_REFUSED};
 use thiserror::Error;
 
 /// Stable MPP error code used by CLI and MCP adapters.
@@ -34,7 +35,8 @@ pub enum MppErrorCode {
     EntryInconsistent,
     /// No authorization matches the supplied identifier.
     AuthorizationNotFound,
-    /// This authorization has already been consumed.
+    /// The state of the authorization does not allow the step: it was already
+    /// consumed, or a ledger result names a charge that was never signed.
     AuthorizationReplayed,
     /// Authorization outcome cannot safely be retried.
     AuthorizationIndeterminate,
@@ -48,7 +50,7 @@ pub enum MppErrorCode {
     CredentialTooLarge,
     /// A receipt was malformed.
     ReceiptInvalid,
-    /// A receipt contradicted a previously recorded receipt.
+    /// A receipt or a ledger result contradicted the recorded one.
     ReceiptConflict,
     /// Ledger reconciliation could not establish an outcome.
     ReconciliationUnavailable,
@@ -103,6 +105,21 @@ impl MppError {
             code: code.as_str(),
             message,
             request: None,
+        }
+    }
+
+    /// The error of a failed RPC read. A credential that the endpoint refused
+    /// keeps the code of `error`, and every other failure gives `otherwise`.
+    ///
+    /// The message leaves out the endpoint, because MPP errors name no URL.
+    pub(crate) fn from_read(error: &NetworkError, otherwise: fn() -> Self) -> Self {
+        match error {
+            NetworkError::RpcCredentialRejected { .. } => Self {
+                code: error.code(),
+                message: RPC_CREDENTIAL_REFUSED,
+                request: None,
+            },
+            _ => otherwise(),
         }
     }
 
@@ -219,10 +236,20 @@ impl MppError {
     }
 }
 
+/// The refusal of a step that the state of the authorization no longer allows.
 pub(crate) const fn replay_error() -> MppError {
     MppError::new(
         MppErrorCode::AuthorizationReplayed,
         "MPP authorization has already been consumed",
+    )
+}
+
+/// The refusal of a ledger result for a charge that has no signature of this
+/// wallet, so no transaction can have settled it.
+pub(crate) const fn never_signed_error() -> MppError {
+    MppError::new(
+        MppErrorCode::AuthorizationReplayed,
+        "this MPP charge was never signed",
     )
 }
 

@@ -44,6 +44,8 @@
 //! actually implements the SEP's interface. Callers MUST NOT trust the SEP
 //! list as a security gate without independent verification.
 
+use stellar_agent_network::StellarRpcClient;
+
 use crate::error::Sep48Error;
 
 /// Discovers which SEPs a contract claims to implement.
@@ -54,7 +56,8 @@ use crate::error::Sep48Error;
 ///
 /// # Arguments
 ///
-/// * `rpc_url`: the Stellar RPC endpoint to query.
+/// * `client`: the RPC client to query; build it from the wallet profile, so it
+///   carries the profile's RPC credential.
 /// * `contract_strkey`: the C-strkey of the contract.
 ///
 /// # Returns
@@ -71,16 +74,17 @@ use crate::error::Sep48Error;
 /// # Errors
 ///
 /// - [`Sep48Error::InvalidContractAddress`]: invalid C-strkey.
+/// - [`Sep48Error::RpcCredentialRefused`]: the endpoint answered a read with
+///   HTTP 401 or 403.
 /// - [`Sep48Error::RpcFetchFailure`]: the Wasm hash could not be resolved
 ///   (absent contract, Stellar Asset Contract, external reference with no
 ///   live tag entry, or a failed fetch) or the code fetch failed.
 pub async fn discover_claimed_seps(
-    rpc_url: &str,
+    client: &StellarRpcClient,
     contract_strkey: &str,
 ) -> Result<Vec<String>, Sep48Error> {
-    let client = crate::spec::rpc_client(rpc_url)?;
-    let wasm_hash = crate::spec::resolve_wasm_hash(&client, contract_strkey).await?;
-    let wasm_bytes = crate::spec::fetch_wasm_bytes_by_hash(&client, &wasm_hash).await?;
+    let wasm_hash = crate::spec::resolve_wasm_hash(client, contract_strkey).await?;
+    let wasm_bytes = crate::spec::fetch_wasm_bytes_by_hash(client, &wasm_hash).await?;
     let seps = extract_seps_from_wasm(&wasm_bytes);
     Ok(seps)
 }

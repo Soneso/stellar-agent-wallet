@@ -5,8 +5,8 @@
 //! verification from an approval credential in the owner-signed policy,
 //! over a challenge the core issues for one pending entry. Bare `approve`
 //! and the direct confirmation of a protected classic write call it after
-//! they release the pending store, then reopen the store, read the current
-//! policy again and attest.
+//! they release the pending store, then load the attestation key, reopen the
+//! store, check the entry and the current policy again and attest.
 //!
 //! The local page obtains a signed assertion through WebAuthn user verification.
 //! Terminal input and the process identity supply no presence.
@@ -46,7 +46,12 @@ impl stellar_agent_approval_ui::decision::IntentLookup for StoredIntents {
             stellar_agent_core::approval::DEFAULT_RETRY_ATTEMPTS,
             stellar_agent_core::approval::DEFAULT_RETRY_BACKOFF,
         )
-        .map_err(|error| stellar_agent_core::approval::attest::record_error(&error))?;
+        .map_err(|error| {
+            stellar_agent_core::approval::store_busy_or(
+                &error,
+                stellar_agent_core::approval::attest::record_error,
+            )
+        })?;
         let entry = pending.get(nonce).cloned();
         drop(pending);
         entry
@@ -297,7 +302,7 @@ async fn signed_presence_until_done(
                 signed_approval_link(handle.public_origin(), nonce)
             );
         }
-        let deadline = presence_deadline(expires_at)?;
+        let deadline = presence_deadline(expires_at);
         tokio::select! {
             result = completion.await_presence(deadline) => result,
             _ = interrupt => Err(WalletError::Approval(ApprovalFailure::PresenceCanceled)),
@@ -313,13 +318,12 @@ async fn signed_presence_until_done(
 
 /// The monotonic deadline of a ceremony that expires at `expires_at`, in
 /// Unix milliseconds. An unreadable clock leaves no time.
-fn presence_deadline(expires_at: u64) -> Result<std::time::Instant, WalletError> {
+///
+/// The sum cannot overflow: an `Instant` counts at least `i64::MAX` seconds,
+/// and `u64::MAX` milliseconds are below 2^55 seconds.
+fn presence_deadline(expires_at: u64) -> std::time::Instant {
     let now = stellar_agent_core::timefmt::now_unix_ms().unwrap_or(u64::MAX);
-    std::time::Instant::now()
-        .checked_add(std::time::Duration::from_millis(
-            expires_at.saturating_sub(now),
-        ))
-        .ok_or(WalletError::Approval(ApprovalFailure::PresenceUnavailable))
+    std::time::Instant::now() + std::time::Duration::from_millis(expires_at.saturating_sub(now))
 }
 
 /// The variable that, in a `test-helpers` or unit-test build, reports the
@@ -359,7 +363,7 @@ async fn presence_until_done(
             ));
         }
     };
-    let deadline = presence_deadline(expires_at)?;
+    let deadline = presence_deadline(expires_at);
     #[cfg(test)]
     expiry_trace::arm(deadline);
     let result = tokio::select! {
@@ -733,6 +737,27 @@ mod tests {
 
     fn context(fixture: &ProtectedConsentFixture) -> ApprovalContext {
         ApprovalContext::from_profile(fixture.name(), fixture.profile())
+    }
+
+    /// The intent lookup of the serving command reports a held store as busy
+    /// and an unreadable one as unusable.
+    #[test]
+    #[serial]
+    fn stored_intents_report_a_held_store_as_busy() {
+        use stellar_agent_approval_ui::decision::IntentLookup as _;
+        let fixture = ProtectedConsentFixture::new("stored-intents-busy");
+        let current = fixture.authority().load_current().unwrap();
+        let lookup = |path: &Path| StoredIntents::new(path, fixture.name()).lookup("n", &current);
+        let path = fixture.store_path();
+        let held = stellar_agent_core::approval::PendingApprovalStore::open(path.clone()).unwrap();
+        let code = |result: Result<_, WalletError>| result.map(drop).unwrap_err().code();
+        assert_eq!(code(lookup(&path)), "approval.presence_policy_busy");
+        drop(held);
+        assert!(lookup(&path).unwrap().is_none());
+        assert_ne!(
+            code(lookup(fixture.home())),
+            "approval.presence_policy_busy"
+        );
     }
 
     #[tokio::test]

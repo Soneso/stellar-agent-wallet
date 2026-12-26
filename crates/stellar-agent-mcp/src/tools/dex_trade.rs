@@ -730,7 +730,7 @@ pub(crate) mod secondary_rule_tests {
             crate::tools::common::assert_business_envelope(&result).0,
             "profile.protected_writes_unavailable"
         );
-        let server = testnet_server(&format!("{}/pubnet", rpc.uri()));
+        let server = testnet_server(&rpc.uri().replace("127.0.0.1", "pubnet.localhost"));
         let secondary = stellar_agent_test_support::second_loopback_host(&rpc.uri());
         let result = server
             .call_stellar_dex_trade(trade_args("stellar:testnet", Some(&secondary)))

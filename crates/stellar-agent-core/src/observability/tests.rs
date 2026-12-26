@@ -2388,6 +2388,58 @@ fn installed_formats_hide_every_secret() {
     );
 }
 
+/// A record of the `log` crate shows the target it was logged with in both
+/// formats, and its message is redacted.
+#[test]
+fn a_log_record_shows_its_own_target_in_both_formats() {
+    let Ok(format) = std::env::var(CHILD_SCENARIO) else {
+        for format in ["json", "pretty"] {
+            let log = child_stderr(child_command(
+                "a_log_record_shows_its_own_target_in_both_formats",
+                format,
+            ));
+            assert_no_secret_bytes(log.as_bytes());
+            let line = log
+                .lines()
+                .find(|line| line.contains("log record"))
+                .expect("the record reaches the output");
+            assert!(line.contains(REDACTED), "{line}");
+            if format == "json" {
+                let event: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(event["target"], "reqwest::connect", "{line}");
+            } else {
+                assert!(line.contains(" reqwest::connect: "), "{line}");
+            }
+        }
+        return;
+    };
+    install_subscriber(&format);
+    let seed = strkey_from_seed(VERSION_PRIVATE_KEY, &TESTNET_FIXTURE_SEED);
+    tracing_log::log::info!(target: "reqwest::connect", "log record {seed}");
+}
+
+/// A directive for the crate that wrote a `log` record selects the record.
+#[test]
+fn a_directive_selects_log_records_by_their_own_target() {
+    if std::env::var_os(CHILD_SCENARIO).is_none() {
+        let log = child_stderr(child_command(
+            "a_directive_selects_log_records_by_their_own_target",
+            "directive",
+        ));
+        assert!(log.contains("selected record"), "{log}");
+        assert!(!log.contains("other record"), "{log}");
+        return;
+    }
+    init_subscriber_with(
+        SubscriberConfig::default()
+            .with_format_override(Some(FormatChoice::Json))
+            .with_filter_override(Some(EnvFilter::new("warn,reqwest=debug"))),
+    )
+    .unwrap();
+    tracing_log::log::debug!(target: "reqwest::connect", "selected record");
+    tracing_log::log::debug!(target: "hyper", "other record");
+}
+
 /// A secret recorded into the entered span is masked with one warning. The
 /// warning must wait for the span's lock: logged under it, the process hangs.
 #[test]

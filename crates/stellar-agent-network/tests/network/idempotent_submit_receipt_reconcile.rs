@@ -495,8 +495,19 @@ async fn reconcile_receipt_missing_entry_returns_pending() {
         "no RPC calls for a missing entry"
     );
 
-    for pattern in ["mainnet.stellar", "horizon.stellar.org", "PUBNET"] {
-        let client = StellarRpcClient::new(&format!("{}/{pattern}", server.uri())).unwrap();
+    // A name in the path says nothing about the network of the host.
+    let client = StellarRpcClient::new(&format!("{}/pubnet", server.uri())).unwrap();
+    let status = reconcile_receipt(&client, &store, FAKE_TX_HASH)
+        .await
+        .unwrap();
+    assert_eq!(status, ReceiptStatus::Pending);
+
+    for host in [
+        "mainnet.stellar.invalid",
+        "horizon.stellar.org.invalid",
+        "PUBNET.invalid",
+    ] {
+        let client = StellarRpcClient::new(&format!("http://{host}")).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let store = open_store(&dir, "mainnet-reconcile-refusal");
         for state in ["missing", "success", "unreadable"] {
@@ -519,10 +530,9 @@ async fn reconcile_receipt_missing_entry_returns_pending() {
                         stellar_agent_core::error::NetworkError::MainnetWriteForbidden
                     ))
                 ),
-                "{pattern}/{state}: {result:?}"
+                "{host}/{state}: {result:?}"
             );
             assert_eq!(std::fs::read(store.file_path().unwrap()).ok(), before);
-            assert!(server.received_requests().await.unwrap().is_empty());
         }
     }
 }
@@ -700,18 +710,126 @@ async fn reconcile_receipt_impossible_prior_ledger_returns_ambiguous() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// reconcile_receipt: Success receipt without a ledger → Ambiguous
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Retention cannot be judged without the confirmation ledger, so a miss on a
+/// receipt that holds none, or a stored 0, returns `Ambiguous` and asks for no
+/// health.
+#[tokio::test]
+async fn reconcile_receipt_without_a_ledger_returns_ambiguous() {
+    let hash = "e6".repeat(32);
+    for zero in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir, "reconcile-no-ledger");
+        store
+            .try_begin(&hash, FAKE_TX_HASH, "", 0, 0, RECORDED_AT_LEDGER)
+            .unwrap();
+        store
+            .finalize(&hash, ReceiptStatus::Success, zero.then_some(FAKE_LEDGER))
+            .unwrap();
+        let store = if zero {
+            let path = store.file_path().unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut stored: serde_json::Value = serde_json::from_str(&text).unwrap();
+            fn clear_ledger(value: &mut serde_json::Value) -> usize {
+                match value {
+                    serde_json::Value::Object(map) => map
+                        .iter_mut()
+                        .map(|(key, value)| {
+                            if key == "ledger" {
+                                *value = json!(0);
+                                1
+                            } else {
+                                clear_ledger(value)
+                            }
+                        })
+                        .sum(),
+                    serde_json::Value::Array(items) => items.iter_mut().map(clear_ledger).sum(),
+                    _ => 0,
+                }
+            }
+            assert_eq!(clear_ledger(&mut stored), 1, "{text}");
+            std::fs::write(&path, stored.to_string()).unwrap();
+            open_store(&dir, "reconcile-no-ledger")
+        } else {
+            store
+        };
+        assert_eq!(store.get(&hash).unwrap().unwrap().ledger, None);
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_partial_json(json!({"method": "getTransaction"})))
+            .respond_with(EchoIdResponder::new(json!({
+                "status": "NOT_FOUND",
+                "latestLedger": 500,
+                "oldestLedger": 50,
+            })))
+            .mount(&server)
+            .await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+
+        let status = reconcile_receipt(&client, &store, &hash).await.unwrap();
+
+        assert_eq!(status, ReceiptStatus::Ambiguous);
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "only the transaction is asked for"
+        );
+        assert_eq!(
+            store.get(&hash).unwrap().unwrap().status,
+            ReceiptStatus::Success
+        );
+    }
+}
+
+/// An endpoint that refuses the credential refuses the reconciliation with the
+/// credential code.
+#[tokio::test]
+async fn reconcile_receipt_reports_a_refused_credential() {
+    for status in [401, 403] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir, "reconcile-credential");
+        store
+            .try_begin(FAKE_TX_HASH, FAKE_TX_HASH, "", 0, 0, RECORDED_AT_LEDGER)
+            .unwrap();
+        store
+            .finalize(FAKE_TX_HASH, ReceiptStatus::Success, Some(FAKE_LEDGER))
+            .unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let error = reconcile_receipt(&client, &store, FAKE_TX_HASH)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "network.rpc_credential_refused");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // reconcile_receipt: second NOT_FOUND with no ledger advance → Success (2-poll rule)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the first-miss anchor is set and a second NOT_FOUND arrives with
 /// `latest_ledger` equal to the anchor (no new ledger has closed), the 2-poll
 /// confirmation rule is not yet satisfied: `reconcile_receipt` returns
-/// `Success` without demoting to `Reorged`.
-///
-/// Exercises the `health.latest_ledger < first_miss_ledger.saturating_add(1)`
-/// branch in `reconcile_receipt`'s NOT_FOUND arm.
+/// `Success` without demoting to `Reorged`, also at the highest ledger number.
 #[tokio::test]
 async fn reconcile_receipt_second_not_found_no_ledger_advance_returns_success() {
+    for anchor in [3000, u32::MAX] {
+        assert_no_demotion_without_a_ledger_advance(anchor).await;
+    }
+}
+
+/// Reconciles a receipt whose first miss and second miss are both at ledger
+/// `anchor`.
+async fn assert_no_demotion_without_a_ledger_advance(anchor: u32) {
     let dir = tempfile::tempdir().unwrap();
     let store = open_store(&dir, "reconcile-no-ledger-advance");
 
@@ -723,12 +841,11 @@ async fn reconcile_receipt_second_not_found_no_ledger_advance_returns_success() 
         .finalize(hash, ReceiptStatus::Success, Some(FAKE_LEDGER))
         .unwrap();
 
-    // Pre-set the first-miss anchor to ledger 3000.
-    store.mark_reorg_pending(hash, 3000).unwrap();
+    store.mark_reorg_pending(hash, anchor).unwrap();
     let mid = store.get(hash).unwrap().unwrap();
-    assert_eq!(mid.reorg_pending_at_ledger, Some(3000));
+    assert_eq!(mid.reorg_pending_at_ledger, Some(anchor));
 
-    // Second NOT_FOUND with latest_ledger=3000 (same as anchor; no ledger closed).
+    // The second NOT_FOUND names the anchor as the latest ledger: none closed.
     let server = MockServer::start().await;
 
     Mock::given(method("POST"))
@@ -736,7 +853,7 @@ async fn reconcile_receipt_second_not_found_no_ledger_advance_returns_success() 
         .and(body_partial_json(json!({"method": "getTransaction"})))
         .respond_with(EchoIdResponder::new(json!({
             "status": "NOT_FOUND",
-            "latestLedger": 3000,
+            "latestLedger": anchor,
             "latestLedgerCloseTime": "1700000002",
             "oldestLedger": 50,
             "ledgerRetentionWindow": 2950
@@ -750,7 +867,7 @@ async fn reconcile_receipt_second_not_found_no_ledger_advance_returns_success() 
         .and(body_partial_json(json!({"method": "getHealth"})))
         .respond_with(EchoIdResponder::new(json!({
             "status": "healthy",
-            "latestLedger": 3000,
+            "latestLedger": anchor,
             "oldestLedger": 50,
             "ledgerRetentionWindow": 2950
         })))

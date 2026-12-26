@@ -66,7 +66,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use axum::{Router, extract::DefaultBodyLimit};
-use stellar_agent_loopback_http::{LoopbackPair, PairServer};
+use stellar_agent_loopback_http::{LoopbackPair, PairServer, join_or_abort};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use tokio::task::JoinHandle;
@@ -94,7 +94,7 @@ mod trace_capture;
 
 pub use decision::{
     Decision, DecisionContext, Outcome, RequestIdentity, apply_decision, consent_changed,
-    shown_view_digest,
+    is_policy_busy, shown_view_digest,
 };
 pub use error::{PresenceStartRefusal, ServeShutdownError, ServeStartError};
 pub use stellar_agent_loopback_http::brand::PageIdentity;
@@ -130,7 +130,8 @@ use auth::{AuthState, SessionPurpose};
 /// `axum::extract::DefaultBodyLimit`.
 pub const BODY_LIMIT_BYTES: usize = 16 * 1024;
 
-/// Deadline for a server's shutdown to await each spawned task.
+/// Deadline for a server's shutdown to await each spawned task; a task that
+/// runs longer is aborted.
 pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Shared axum state for all handlers.
@@ -242,7 +243,8 @@ enum InboxServer {
 
 impl InboxServer {
     /// Asks the listeners to stop and waits for them within
-    /// [`SHUTDOWN_DEADLINE`].
+    /// [`SHUTDOWN_DEADLINE`]. A listener task that runs longer is aborted and
+    /// has ended when this returns.
     async fn shutdown(self) -> Result<(), ServeShutdownError> {
         match self {
             Self::Single { shutdown_tx, join } => {
@@ -251,18 +253,25 @@ impl InboxServer {
             }
             Self::Pair(server) => {
                 server.shutdown();
-                join_within_deadline(server.join()).await
+                shutdown_result(server.join_with_timeout(SHUTDOWN_DEADLINE).await)
             }
         }
     }
 }
 
-/// Waits for `joined` within [`SHUTDOWN_DEADLINE`]; its error becomes the
-/// detail of [`ServeShutdownError::JoinFailed`].
-async fn join_within_deadline<E: std::fmt::Display>(
-    joined: impl Future<Output = Result<(), E>>,
+/// Waits for `task` within [`SHUTDOWN_DEADLINE`], and aborts it and waits for
+/// its end when it runs longer.
+async fn join_within_deadline(task: JoinHandle<()>) -> Result<(), ServeShutdownError> {
+    let abort = task.abort_handle();
+    shutdown_result(join_or_abort(task, [abort], SHUTDOWN_DEADLINE).await)
+}
+
+/// The shutdown result of a timed join; a join error becomes the detail of
+/// [`ServeShutdownError::JoinFailed`].
+fn shutdown_result<E: std::fmt::Display>(
+    joined: Result<Result<(), E>, tokio::time::error::Elapsed>,
 ) -> Result<(), ServeShutdownError> {
-    match tokio::time::timeout(SHUTDOWN_DEADLINE, joined).await {
+    match joined {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(ServeShutdownError::JoinFailed {
             detail: error.to_string(),
@@ -320,10 +329,14 @@ impl ServeHandle {
 
     /// Trigger graceful shutdown of the server and watcher, awaiting both.
     ///
+    /// A listener or watcher task that outlives the deadline is aborted, and it
+    /// has ended when this returns. A request handler that already runs has its
+    /// own connection task and ends by itself.
+    ///
     /// # Errors
     ///
     /// - [`ServeShutdownError::Timeout`]: a task did not stop within the
-    ///   deadline.
+    ///   deadline and was aborted.
     /// - [`ServeShutdownError::JoinFailed`]: a task panicked, or a listener
     ///   of a protected inbox ended with an I/O error.
     pub async fn shutdown(self) -> Result<(), ServeShutdownError> {

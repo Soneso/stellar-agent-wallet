@@ -16,7 +16,7 @@
 use std::time::Duration;
 
 use serde_json::json;
-use stellar_agent_core::error::{NetworkError, SubmissionError, WalletError};
+use stellar_agent_core::error::NetworkError;
 use stellar_agent_core::profile::schema::RpcCredentialPlacement;
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::submit::submit_transaction_and_wait;
@@ -308,23 +308,22 @@ async fn credential_is_scrubbed_from_json_rpc_transport_and_simulate_errors() {
             .respond_with(echo_error(&send_server, wire))
             .mount(&send_server)
             .await;
+        let log = super::OutcomeLog::default();
         let err = submit_transaction_and_wait(
             &client(&format!("{}/rpc/", send_server.uri()), &placement),
             envelope.envelope_xdr(),
             Duration::from_secs(30),
             TESTNET_PASSPHRASE,
             None,
-            None,
+            Some(&log),
         )
         .await
         .err()
         .unwrap();
-        super::assert_sent(&err, envelope.envelope_xdr());
-        let WalletError::Submission(SubmissionError::TxMalformed { detail }) = err.inner() else {
-            panic!("{case}: expected a malformed transaction, got {err:?}");
-        };
-        assert!(detail.contains("bad key [redacted]"), "{case}: {detail}");
-        assert_no_credential(&case, &format!("{err} {err:?}"));
+        super::assert_outcome_unknown(&err, &envelope);
+        let reason = log.lost_answer();
+        assert!(reason.contains("bad key [redacted]"), "{case}: {reason}");
+        assert_no_credential(&case, &format!("{err} {err:?} {reason}"));
 
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = closed.local_addr().unwrap().port();

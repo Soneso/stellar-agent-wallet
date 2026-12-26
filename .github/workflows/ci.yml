@@ -972,7 +972,7 @@ jobs:
         run: |
           set -euo pipefail
           timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --bin stellar-agent -- commands::profile::delete:: 2>&1 | tee windows-profile-delete-off.log
-          grep -q 'test result: ok. 35 passed' windows-profile-delete-off.log
+          grep -q 'test result: ok. 38 passed' windows-profile-delete-off.log
       - name: Portable CLI integration regressions, feature off
         shell: bash
         run: |

@@ -19,12 +19,13 @@
 //!
 //! # Errors
 //!
-//! Returns exit code `1` when the OS-conventional state directory cannot be
-//! determined.  The error is emitted as a JSON envelope on stdout.
+//! Returns exit code `1` with `validation.config_invalid` when the state
+//! directory cannot be determined, or when the profiles directory or one of its
+//! entries cannot be read. A partial list is never printed.
 
 use clap::Args;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{InternalError, WalletError};
+use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::loader;
 
 use crate::common::render;
@@ -48,10 +49,9 @@ pub(super) fn run(_args: &ListArgs) -> i32 {
             0
         }
         Err(err) => {
-            let wallet_err = WalletError::Internal(InternalError::UnexpectedState {
-                detail: format!("profile list failed: {err}"),
-            });
-            render::render_json(&Envelope::err(&wallet_err));
+            render::render_json(&Envelope::err(&WalletError::Validation(
+                err.to_validation_error(),
+            )));
             1
         }
     }

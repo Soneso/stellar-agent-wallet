@@ -57,12 +57,7 @@ pub mod sep6;
 
 // Internal modules, not part of the public API.
 pub(crate) mod client;
-// ssrf is pub(crate) in production; pub when test-helpers is enabled so
-// integration tests can directly call assert_same_domain_or_https_fqdn.
-#[cfg(not(any(test, feature = "test-helpers")))]
 pub(crate) mod ssrf;
-#[cfg(any(test, feature = "test-helpers"))]
-pub mod ssrf;
 
 /// Test helpers, exposed only under `test-helpers` feature or `#[cfg(test)]`.
 ///
@@ -70,18 +65,11 @@ pub mod ssrf;
 /// `#[cfg(any(test, feature = "test-helpers"))]` to keep them out of the
 /// production API surface.
 ///
-/// The `ssrf` module is made public under `test-helpers` (see `lib.rs`), so
-/// integration tests can call
-/// `stellar_agent_anchor::ssrf::assert_same_domain_or_https_fqdn` directly.
-///
 /// `AnchorClient::new_without_https_enforcement` is exposed here for wiremock
 /// integration tests that target a local HTTP server.  Production code must
 /// use `AnchorClient::new()`.
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_helpers {
-    // Re-exports the same-domain SSRF bind for adversarial integration tests.
-    pub use crate::ssrf::assert_same_domain_or_https_fqdn;
-
     // Re-exports the test-only HTTP-capable constructor for wiremock tests.
     pub use crate::client::AnchorClient;
 }
@@ -90,6 +78,7 @@ pub mod test_helpers {
 pub use error::AnchorError;
 pub use sep6::{AssetInfo, Features, Sep6Info, get_sep6_info};
 pub use sep24::{Sep24InteractiveResult, Sep24Operation, Sep24Params, start_sep24_interactive};
+pub use ssrf::assert_same_domain_or_https_fqdn;
 
 /// Test-helper re-exports, available under `test-helpers` feature or `#[cfg(test)]`.
 #[cfg(any(test, feature = "test-helpers"))]

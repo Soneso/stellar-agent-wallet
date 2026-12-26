@@ -77,8 +77,7 @@ Before signing, each one:
    for the ledger rules.
 
 These commands do not accept `--output`; they always emit JSON. The `pool`
-subcommands accept `--output` (`json` or `table`). `pool init` emits JSON for both
-values.
+subcommands accept `--output` (`json` or `table`).
 
 Shared guardrails: no raw-vector or opaque-calldata signing; a venue/WASM pin is
 verified before any signing. Predicted post-op figures are display-only and
@@ -280,7 +279,7 @@ seed, used to submit transactions concurrently. It is not a DeFi venue. Channel
 accounts derive deterministically at the SEP-5 path `m/44'/148'/<index>'`. The
 pool master seed lives only in the OS keyring; channel private keys are never
 persisted and are re-derived on demand. The `pool` subcommands accept
-`--output` (`json` or `table`). `pool init` emits JSON for both values.
+`--output` (`json` or `table`).
 
 ### `stellar-agent pool init`
 
@@ -328,8 +327,10 @@ The lock file stays on disk.
 Size and existing-pool refusals use `internal.unexpected_state`, with the pool
 reason (such as `pool.size_out_of_range:` or `pool.already_initialised:`) in
 `error.message`. Recovery-checkpoint failures use
-`submission.record_unavailable`. Keyring and network failures retain their
-typed codes. If a pool master key already exists for the profile, `pool init` refuses
+`submission.record_unavailable`. A checkpoint that the profile file refuses
+keeps the code of that refusal: `profile.busy` while another command changes the
+file, `profile.deletion_pending`, or the load code of the file. Keyring and
+network failures retain their typed codes. If a pool master key already exists for the profile, `pool init` refuses
 (`pool.already_initialised:`) unless `--force` is given. The existence probe
 fails closed: an ambiguous keyring backend error (as opposed to a definite
 "absent") also refuses, even without `--force`. Using `--force` to overwrite the
@@ -342,7 +343,7 @@ master orphans all previously created channels.
 | `--profile <NAME>` | Profile for the funder key and RPC endpoint | Optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--force` | Overwrite an existing pool master key (orphans previously created channels) | Optional | `false` |
 | `--timeout-seconds <N>` | Deadline for the endpoint identity check and, separately, for confirming the creation transaction | Optional | `120` |
-| `--output <FORMAT>` | `json` or `table`; both emit JSON | Optional | `json` |
+| `--output <FORMAT>` | `json` or `table` | Optional | `json` |
 
 ```bash
 stellar-agent pool init --size 5 --profile default

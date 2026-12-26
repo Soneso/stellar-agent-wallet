@@ -95,11 +95,11 @@ require distinct checked evidence. Sequence release alone grants no retry or bud
 
 With `table`, a refusal prints as one line, `Error: <code> — <message>`. These refusals stay JSON in both formats:
 
-- every refusal of `pool init`, `profile init` and the `smart-account` commands other than `execute`;
+- every refusal of `profile init` and the `smart-account` commands other than `execute`;
 - a `smart-account execute` submission whose outcome is unknown;
 - a usage error of the option parser.
 
-`audit verify`, `tx status` and `tx receipt clear` print a result as one `name: value` line per field of `data`. A dot joins nested names, list elements count from 0 as in `per_file.0.path`, and null or an empty list prints as `-`. Control characters in a value print as visible escapes.
+`audit verify`, `pool init`, `tx status` and `tx receipt clear` print a result as one `name: value` line per field of `data`. A dot joins nested names, list elements count from 0 as in `per_file.0.path`, and null or an empty list prints as `-`. Control characters in a value print as visible escapes.
 
 ### Signer source
 

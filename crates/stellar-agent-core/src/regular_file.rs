@@ -35,8 +35,10 @@ pub enum FileAccess {
     /// Reading and writing a lock file, which is created for its owner alone
     /// when nothing stands at the path. A final link is refused whatever
     /// [`FinalLink`] says: creating through a dangling link would make its
-    /// target. On Windows the handle denies renaming and deleting the file
-    /// while it is open.
+    /// target. On Windows [`HeldFileLock::identity`] needs the read access, and
+    /// the handle denies renaming and deleting the file while it is open.
+    ///
+    /// [`HeldFileLock::identity`]: crate::file_lock::HeldFileLock::identity
     Lock,
 }
 

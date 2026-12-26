@@ -641,7 +641,9 @@ mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         let rpc = MockServer::start().await;
         let other_host = Some(second_loopback_host(&rpc.uri()));
-        let mainnet_host = other_host.as_ref().map(|host| format!("{host}/pubnet"));
+        let mainnet_host = other_host
+            .as_ref()
+            .map(|host| host.replace("localhost", "pubnet.localhost"));
         for (from, amount, floor, secondary, code, texts) in [
             (
                 "invalid",

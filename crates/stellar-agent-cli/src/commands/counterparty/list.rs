@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::error::{InternalError, WalletError};
+use stellar_agent_core::error::WalletError;
 use stellar_agent_core::timefmt::format_rfc3339_utc;
 use stellar_agent_network::counterparty::CounterpartyResolver as _;
 use stellar_agent_network::counterparty::cache::refuse_reserved_cache_key;
@@ -72,18 +72,13 @@ struct ListData {
 ///
 /// # Errors
 ///
-/// Returns a [`WalletError`] when the OS-conventional state directory cannot
-/// be determined.
+/// The loader's validation error when `profile_name` is not safe as a path
+/// component or the state directory cannot be determined.
 pub(in crate::commands) fn counterparty_cache_dir(
     profile_name: &str,
 ) -> Result<PathBuf, WalletError> {
-    stellar_agent_core::profile::schema::default_counterparty_cache_dir(profile_name).map_err(
-        |_| {
-            WalletError::Internal(InternalError::UnexpectedState {
-                detail: "OS-conventional state directory cannot be determined".to_owned(),
-            })
-        },
-    )
+    stellar_agent_core::profile::schema::default_counterparty_cache_dir(profile_name)
+        .map_err(|error| WalletError::Validation(error.to_validation_error()))
 }
 
 /// Runs `stellar-agent counterparty list [--profile <name>]`.
@@ -209,6 +204,14 @@ mod tests {
         fixture.assert_refusal(
             Some("validation.profile_not_found"),
             &["the requested profile was not found"],
+        );
+    }
+
+    #[test]
+    fn a_name_that_leaves_the_cache_directory_is_a_validation_error() {
+        assert_eq!(
+            counterparty_cache_dir("../x").unwrap_err().code(),
+            "validation.config_invalid"
         );
     }
 

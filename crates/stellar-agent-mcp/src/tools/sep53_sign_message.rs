@@ -159,17 +159,24 @@ impl WalletServer {
             }
         }
 
-        // A bad encoding reports its own code before the pre-signing checks.
+        // A refusal of the call alone comes before the count and the key load.
         let encoding = args.message_encoding.as_deref().unwrap_or("utf8");
         let message_bytes = match decode_sep53_message(&args.message, encoding) {
             Ok(bytes) => bytes,
             Err(refusal) => return Ok(refusal),
         };
+        if let Err(error) = stellar_agent_sep53::check_message_length(&message_bytes) {
+            return Ok(sign_failed(&error));
+        }
 
         let audit_writer = match self.message_signing_preflight() {
             Ok(writer) => writer,
             Err(refusal) => return Ok(refusal),
         };
+
+        if let Err(error) = self.admit_own_rule("stellar_sep53_sign_message") {
+            return error.into_result();
+        }
 
         use std::sync::Arc;
         use stellar_agent_network::keyring::enrolled_keyring_signer;
@@ -209,9 +216,6 @@ impl WalletServer {
         let signer: Arc<dyn stellar_agent_network::signing::Signer + Send + Sync> =
             Arc::new(signer_handle);
 
-        if let Err(error) = self.admit_own_rule("stellar_sep53_sign_message") {
-            return error.into_result();
-        }
         match stellar_agent_sep53::sign_message(
             &message_bytes,
             signer.as_ref(),
@@ -276,12 +280,14 @@ impl WalletServer {
             Err(stellar_agent_sep53::Sep53Error::MainnetSigningForbidden { .. }) => {
                 Ok(crate::tools::common::sep53_mainnet_signing_forbidden_result())
             }
-            Err(err) => Ok(crate::tools::common::business_error_result(
-                "sep53.sign_failed",
-                err.to_string(),
-            )),
+            Err(err) => Ok(sign_failed(&err)),
         }
     }
+}
+
+/// The refusal of a message that is too long or that the signer did not sign.
+fn sign_failed(error: &stellar_agent_sep53::Sep53Error) -> CallToolResult {
+    crate::tools::common::business_error_result("sep53.sign_failed", error.to_string())
 }
 
 /// Decodes a SEP-53 `message` in its `message_encoding`: `"utf8"` yields the
@@ -425,9 +431,8 @@ mod tests {
     /// envelope carrying the canonical `network.mainnet_write_forbidden` wire
     /// code, and it MUST NOT contain a `signature`.
     ///
-    /// The keyring mock is intentionally NOT installed, and the envelope asserts
-    /// the refusal did not reach the keyring (no `keyring`/`unlock` string), so a
-    /// regressed guard that let signing proceed via a leaked key path fails here.
+    /// The mock keyring is empty, so a call that passes the guard reports a
+    /// keyring fault. The answer names none (no `keyring`/`unlock` string).
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]

@@ -3647,7 +3647,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let mock = wiremock::MockServer::start().await;
-        let primary = format!("{}/pubnet", mock.uri());
+        let primary = mock.uri().replace("127.0.0.1", "pubnet.localhost");
         let args = mainnet_refusal_args(
             stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
             &primary,

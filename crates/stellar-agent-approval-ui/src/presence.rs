@@ -23,7 +23,14 @@
 //! the pending store: a route takes it while it holds no pending store, and
 //! reads the policy under a pending store only through a guard it holds. No
 //! route holds the policy-state lock across a browser wait. The attestation
-//! key a page view needs loads while no pending-store lock is held.
+//! key of a page view and of an approve loads while no pending-store lock is
+//! held, because its keyring can ask the owner for a password.
+//!
+//! Other keyring reads stay under the pending-store lock: each policy read
+//! through a guard, the durable origin, precheck and revocation reads of the
+//! [`DecisionContext`]'s recording, the attestation key a published completion
+//! verifies its handoff with, and the audit anchor of a row. A consent route that
+//! meets the held lock answers `approval.presence_policy_busy`, never unavailable.
 
 use crate::{
     PageIdentity, PresenceStartRefusal, ServeStartError,
@@ -61,7 +68,8 @@ use stellar_agent_core::{
         PendingPresence, PresenceApprovalAuthority, PresenceAssertionWire, PresenceListener,
         VerifiedPresence, approval_view_digest, issue_intent_presence, load_and_validate_entry,
         open_with_retry, presence_intent_consent_view_digest, presence_origin,
-        presence_policy::PolicyAdmission, process_uid_for_attestation, verify_presence,
+        presence_policy::PolicyAdmission, process_uid_for_attestation, store_busy_or,
+        verify_presence,
     },
 };
 use stellar_agent_loopback_http::brand::{TRUST_LINE_LOOPBACK, TRUST_LINE_SELF_HOSTED};
@@ -382,7 +390,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
             Mode::Inbox(context) => context.lookup_intent(nonce, &current)?,
             Mode::OneShot { intent, .. } => intent.as_deref().cloned(),
         };
-        let store = self.open_store()?;
+        let store = open_store(&self.store_path)?;
         // The installed inbox lookup already refuses an intent of another
         // chain or policy; the chain and policy clause holds the same for a
         // one-shot intent, which no lookup checked.
@@ -392,15 +400,6 @@ impl<G: ConsentSessionGate> PresenceState<G> {
             return Err(failure(Failure::PresenceChanged));
         }
         Ok((store, current, intent))
-    }
-
-    fn open_store(&self) -> Result<PendingApprovalStore, WalletError> {
-        open_with_retry(
-            &self.store_path,
-            DEFAULT_RETRY_ATTEMPTS,
-            DEFAULT_RETRY_BACKOFF,
-        )
-        .map_err(|_| failure(Failure::PresenceUnavailable))
     }
 
     /// The refusal `error` of an inbox assertion for `nonce`. An assertion
@@ -425,7 +424,7 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         };
         if !store.get(nonce).is_some_and(|entry| {
             entry.attestation_blob_b64.is_some()
-                && crate::decision::needs_durable_consent(context, &entry.kind)
+                && crate::decision::needs_durable_consent(&context.context, &entry.kind)
         }) {
             return error;
         }
@@ -456,10 +455,12 @@ impl<G: ConsentSessionGate> PresenceState<G> {
         nonce: &str,
         admission: &PolicyAdmission,
     ) -> Result<Option<impl std::ops::Deref<Target = Vec<u8>>>, WalletError> {
-        let attested_opt_in = self.open_store()?.get(nonce).is_some_and(|entry| {
-            entry.attestation_blob_b64.is_some()
-                && matches!(entry.kind, ApprovalKind::TrustlineClawbackOptIn { .. })
-        });
+        let attested_opt_in = open_store(&self.store_path)?
+            .get(nonce)
+            .is_some_and(|entry| {
+                entry.attestation_blob_b64.is_some()
+                    && matches!(entry.kind, ApprovalKind::TrustlineClawbackOptIn { .. })
+            });
         if !attested_opt_in {
             return Ok(None);
         }
@@ -541,6 +542,20 @@ impl<G: ConsentSessionGate> PresenceState<G> {
     }
 }
 
+/// Opens the pending store of a consent route or of a ceremony's start.
+///
+/// # Errors
+/// `approval.presence_policy_busy` while another request holds the store, and
+/// `approval.presence_unavailable` for a store that cannot be read.
+fn open_store(path: &std::path::Path) -> Result<PendingApprovalStore, WalletError> {
+    open_with_retry(path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF).map_err(|error| {
+        store_busy_or(&error, |error| {
+            tracing::warn!(%error, "presence: approval store open failed");
+            failure(Failure::PresenceUnavailable)
+        })
+    })
+}
+
 /// A private listener whose completion carries verified presence to its owner.
 ///
 /// The listener holds `127.0.0.1` and `[::1]` on one port for as long as the
@@ -596,6 +611,8 @@ impl PresenceHandle {
     }
 
     /// Stops both loopback listeners and waits for them within five seconds.
+    /// Listener tasks that run longer are aborted, and both have ended when this
+    /// returns.
     ///
     /// # Errors
     /// Returns presence unavailable if shutdown fails or exceeds its deadline;
@@ -603,7 +620,7 @@ impl PresenceHandle {
     pub async fn shutdown(&mut self) -> Result<(), WalletError> {
         if let Some(server) = self.server.take() {
             server.shutdown();
-            match tokio::time::timeout(crate::SHUTDOWN_DEADLINE, server.join()).await {
+            match server.join_with_timeout(crate::SHUTDOWN_DEADLINE).await {
                 Ok(Ok(())) => {}
                 _ => return Err(failure(Failure::PresenceUnavailable)),
             }
@@ -623,8 +640,8 @@ async fn await_completion(
         .map_err(|_| failure(Failure::PresenceUnavailable))?
 }
 
-/// The start refusal of a snapshot or entry check: the policy, store,
-/// signed-origin and changed-entry refusals keep their codes. An entry
+/// The start refusal of a snapshot or entry check: the policy, busy-lock,
+/// signed-origin, stale-listener and changed-entry refusals keep their codes. An entry
 /// that is not pending as presented is a changed entry.
 fn start_refusal(error: &WalletError) -> ServeStartError {
     let refusal = match error {
@@ -634,6 +651,9 @@ fn start_refusal(error: &WalletError) -> ServeStartError {
         WalletError::Approval(Failure::PresencePolicyBusy) => PresenceStartRefusal::PolicyBusy,
         WalletError::Approval(Failure::OriginSignedRemote) => {
             PresenceStartRefusal::OriginSignedRemote
+        }
+        WalletError::Approval(Failure::ListenerPolicyStale) => {
+            PresenceStartRefusal::ListenerPolicyStale
         }
         WalletError::Approval(
             Failure::PresenceChanged
@@ -667,8 +687,10 @@ fn start_refusal(error: &WalletError) -> ServeStartError {
 /// policy cannot be verified for the profile.
 /// [`PresenceStartRefusal::OriginSignedRemote`] when it names an approval
 /// origin. [`PresenceStartRefusal::Changed`] when the stored entry is not the
-/// presented one. [`PresenceStartRefusal::Unavailable`] when the store
-/// cannot be read. [`ServeStartError::LoopbackPair`] when both loopback
+/// presented one. [`PresenceStartRefusal::PolicyBusy`] when another request
+/// holds the policy-state lock or the store, and
+/// [`PresenceStartRefusal::Unavailable`] when the store cannot be read.
+/// [`ServeStartError::LoopbackPair`] when both loopback
 /// addresses cannot be held on one port.
 pub async fn start_presence(config: PresenceConfig) -> Result<PresenceHandle, ServeStartError> {
     start_presence_with(config, || LoopbackPair::bind(0)).await
@@ -685,12 +707,7 @@ where
     F: Future<Output = Result<LoopbackPair, PairBindError>>,
 {
     let current = local_policy(&config.context, Some(&config.authority))?;
-    let store = open_with_retry(
-        &config.store_path,
-        DEFAULT_RETRY_ATTEMPTS,
-        DEFAULT_RETRY_BACKOFF,
-    )
-    .map_err(|_| ServeStartError::Presence(PresenceStartRefusal::Unavailable))?;
+    let store = open_store(&config.store_path).map_err(|error| start_refusal(&error))?;
     check_presented_entry(
         &config.context,
         &store,
@@ -911,7 +928,10 @@ impl PresenceCompletion {
 /// a mainnet authority. A ceremony also refuses with
 /// [`PresenceStartRefusal::PolicyUnavailable`] when the current signed policy
 /// cannot be verified for the profile. [`PresenceStartRefusal::Changed`]
-/// applies when the stored entry is not the presented one, and
+/// applies when the stored entry is not the presented one,
+/// [`PresenceStartRefusal::ListenerPolicyStale`] when the policy was signed
+/// again since `listener` was captured, [`PresenceStartRefusal::PolicyBusy`]
+/// when another request holds the policy-state lock or the store, and
 /// [`PresenceStartRefusal::Unavailable`] when the store cannot be read.
 pub fn signed_origin_consent<G: ConsentSessionGate>(
     mode: SignedOriginMode,
@@ -1201,7 +1221,7 @@ fn render_detail<G: ConsentSessionGate>(
             Mode::Inbox(context)
                 if consent != ConsentState::NotSettled
                     && store.get(nonce).is_some_and(|entry| {
-                        crate::decision::needs_durable_consent(context, &entry.kind)
+                        crate::decision::needs_durable_consent(&context.context, &entry.kind)
                     }) =>
             {
                 // The inbox shows a value approval only once its durable
@@ -1217,6 +1237,8 @@ fn render_detail<G: ConsentSessionGate>(
                     crate::decision::ConsentRowSource::Recovered,
                 ) {
                     Ok(()) => consent,
+                    // The next load of the page completes the consent.
+                    Err(error) if crate::decision::is_policy_busy(&error) => return Err(error),
                     Err(error) => {
                         tracing::warn!(code = %error.code(), "stored page: consent completion failed");
                         ConsentState::NotSettled
@@ -1394,18 +1416,19 @@ fn verified_consent_state<G: ConsentSessionGate>(
         return Err(failure(Failure::PresenceInvalid));
     }
     match &entry.kind {
-        ApprovalKind::TrustlineClawbackOptIn { code, issuer, .. } => {
+        ApprovalKind::TrustlineClawbackOptIn { .. } => {
             // The entry became an attested opt-in after the key was read:
             // the page is stale.
             let key: &[u8; 32] = key
                 .ok_or_else(|| failure(Failure::PresenceChanged))?
                 .try_into()
                 .map_err(|_| failure(Failure::PresenceInvalid))?;
-            if !store.verify_protected_trustline_clawback_opt_in_admitted(
+            // The page shows this entry's receipt, so another valid opt-in for
+            // the same asset does not count here.
+            if !store.verify_protected_opt_in_entry_admitted(
+                nonce,
                 key,
                 &state.context.binding(),
-                code,
-                issuer,
                 current.policy(),
                 now_ms()?,
                 admission,

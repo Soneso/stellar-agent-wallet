@@ -13,6 +13,7 @@ use stellar_agent_core::{
         store::{PendingApproval, PendingApprovalStore},
     },
     audit_log::{AuditEntry, BindingCheck, PolicyDecision, ValueLegRecord},
+    envelope::Envelope,
     error::WalletError,
     observability::RedactedStrkey,
     policy::{
@@ -123,7 +124,8 @@ impl fmt::Debug for AuthorizationPreview {
 pub struct AuthorizationStatusView {
     /// Opaque durable authorization identifier.
     pub authorization_id: String,
-    /// Current lifecycle status.
+    /// Lifecycle status at the time of the read. An expired charge shows the
+    /// status that closes it, also before a prune stores that.
     pub status: AuthorizationStatus,
     /// Last state update as Unix seconds.
     pub updated_at_unix: i64,
@@ -574,7 +576,9 @@ pub fn open_and_verify_approval(
 /// Fails closed on missing/invalid approval, replay, policy/accounting gate,
 /// signing/re-simulation, state persistence, or delivery-audit failure. The
 /// error is the one that stopped the commit: a transition that fails while
-/// that outcome is saved is logged and does not replace it.
+/// that outcome is saved is logged and does not replace it. A verified ledger
+/// result that is stored while the commit runs closes the record: the commit
+/// then returns `mpp.authorization_replayed` and no credential.
 #[allow(
     clippy::too_many_arguments,
     reason = "security gates are explicit injected boundaries"
@@ -1014,6 +1018,7 @@ pub async fn commit_with_audit(
 /// # Errors
 ///
 /// Returns every [`WalletError`] reported by [`audit_acquisition::write_strict`].
+/// The receipt is stored by then: answer with [`stored_without_audit_row`].
 pub fn write_receipt_row(
     profile: &Profile,
     profile_name: &str,
@@ -1048,6 +1053,7 @@ pub fn write_receipt_row(
 /// # Errors
 ///
 /// Returns every [`WalletError`] reported by [`audit_acquisition::write_strict`].
+/// The outcome is stored by then: answer with [`stored_without_audit_row`].
 pub fn write_settlement_row(
     profile: &Profile,
     profile_name: &str,
@@ -1062,6 +1068,54 @@ pub fn write_settlement_row(
         uuid::Uuid::new_v4().to_string(),
     );
     audit_acquisition::write_strict(profile, profile_name, audit_binding, entry)
+}
+
+/// What a call stored before its audit row failed, with the name of the tool or
+/// command its caller uses next.
+#[derive(Clone, Copy, Debug)]
+pub enum StoredChange<'a> {
+    /// A receipt. The caller reconciles the payment with `reconcile`.
+    Receipt {
+        /// The tool or command that reconciles a transaction.
+        reconcile: &'a str,
+    },
+    /// The outcome of a reconciled transaction. The caller reads it with
+    /// `status`.
+    LedgerOutcome {
+        /// The tool or command that shows the status of an authorization.
+        status: &'a str,
+    },
+}
+
+/// Renders the `error` of [`write_receipt_row`] or [`write_settlement_row`]
+/// after `change` is stored under `authorization_id`.
+///
+/// The answer keeps the audit code and text, and says that the state is stored
+/// and how to write the missing row. Its details carry `state_stored: true` and
+/// `authorization_id`, so a caller does not take the call for undone.
+#[must_use]
+pub fn stored_without_audit_row(
+    error: &WalletError,
+    authorization_id: &str,
+    change: StoredChange<'_>,
+) -> Envelope<()> {
+    let audit = error.message();
+    let message = match change {
+        StoredChange::Receipt { reconcile } => format!(
+            "{audit}. The receipt is stored; its audit row is not confirmed. When the audit log \
+             works again, repeat this call with the same receipt to write the row. Then call \
+             {reconcile}."
+        ),
+        StoredChange::LedgerOutcome { status } => format!(
+            "{audit}. The outcome is stored; its audit row is not confirmed. Read it with \
+             {status}. When the audit log works again, repeat this call to write the row."
+        ),
+    };
+    Envelope::err_raw_with_details(
+        error.code(),
+        message,
+        serde_json::json!({ "state_stored": true, "authorization_id": authorization_id }),
+    )
 }
 
 /// Returns the checked record without changing its state. Every commit checks
@@ -1339,6 +1393,20 @@ mod tests {
             at: i64,
             rpc: &(dyn crate::SponsoredRpc + Send + Sync),
         ) -> (Result<CredentialOutput, MppError>, Vec<WithheldEvent>) {
+            let (result, events, booked) = self.commit_with(binding, at, rpc, || {}).await;
+            assert_eq!(booked, result.is_ok(), "only a signed charge books budget");
+            (result, events)
+        }
+
+        /// Commits as [`Self::commit`] and runs `at_delivery` at the delivery
+        /// gate. Returns also whether the policy booked the charge.
+        async fn commit_with(
+            &self,
+            binding: &AttestationBinding<'_>,
+            at: i64,
+            rpc: &(dyn crate::SponsoredRpc + Send + Sync),
+            at_delivery: impl Fn(),
+        ) -> (Result<CredentialOutput, MppError>, Vec<WithheldEvent>, bool) {
             let open = || open_approvals(&self.approvals);
             let mut booked = false;
             let mut events = Vec::new();
@@ -1356,7 +1424,10 @@ mod tests {
                     booked = true;
                     Ok(())
                 },
-                |_| Ok(()),
+                |_| {
+                    at_delivery();
+                    Ok(())
+                },
                 |event| {
                     open().expect("the store is closed before the withheld row is written");
                     events.push((
@@ -1367,8 +1438,7 @@ mod tests {
                 },
             )
             .await;
-            assert_eq!(booked, result.is_ok(), "only a signed charge books budget");
-            (result, events)
+            (result, events, booked)
         }
     }
 
@@ -1588,6 +1658,64 @@ mod tests {
             "absent_nonce_value_123",
             &[1; 32]
         ));
+    }
+
+    /// The endpoint sees the signed entry before the commit ends, so a ledger
+    /// result can arrive while the commit runs. The commit then returns no
+    /// credential, keeps the settled record, and gives back neither the budget
+    /// nor the approval.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_ledger_result_during_a_commit_ends_it_without_a_credential() {
+        use AuthorizationStatus::{Authorizing, DeliveryPending};
+
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        for (interrupted, stage) in [
+            (Authorizing, "delivery_state"),
+            (DeliveryPending, "final_state"),
+        ] {
+            let charge = ApprovedCharge::new(APPROVAL_TTL_SECS).await;
+            let id = &charge.preview.authorization_id;
+            let saved = || {
+                serde_json::to_value(charge.state.load(id).expect("record")).expect("record JSON")
+            };
+            let settled = Mutex::new(None);
+            let settle = |at: AuthorizationStatus| {
+                if at != interrupted {
+                    return;
+                }
+                assert_eq!(charge.status(), interrupted);
+                let settlement = crate::LedgerOutcome::Settled {
+                    ledger: 1_234,
+                    reconciled_at: charge.now + 1,
+                };
+                charge
+                    .state
+                    .record_ledger_outcome(id, &"a".repeat(64), settlement, charge.now + 1)
+                    .expect("the result is stored");
+                *settled.lock().expect("settled") = Some(saved());
+            };
+            let rpc = SteppedRpc {
+                inner: &charge.rpc,
+                on_ledger_read: &|| {},
+                on_simulation: &|| settle(Authorizing),
+            };
+
+            let (result, events, booked) = charge
+                .commit_with(&binding(), charge.now + 1, &rpc, || settle(DeliveryPending))
+                .await;
+            assert_eq!(
+                result.expect_err("no credential").code(),
+                "mpp.authorization_replayed"
+            );
+            assert!(booked);
+            assert_eq!(events, [(stage, true, true)]);
+            let record = saved();
+            assert_eq!(Some(&record), settled.lock().expect("settled").as_ref());
+            assert_eq!(record["status"], "settled");
+            assert_eq!(record["policy_accounted"], true);
+            assert_eq!(charge.entry().kind.kind_name(), "Consumed");
+        }
     }
 
     /// Preparing a charge removes the expired spent approval of an earlier one.

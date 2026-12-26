@@ -3110,8 +3110,8 @@ impl WalletServer {
     /// Counts one call of `tool`, which acts without moving value, against the
     /// `rate_limit` criteria of its own rule.
     ///
-    /// A handler calls this after its own refusals and directly before the
-    /// signature or request. A failure after it stays counted.
+    /// A handler calls this after its own refusals and directly before the key
+    /// load, signature or request. A failure after it stays counted.
     ///
     /// # Errors
     ///

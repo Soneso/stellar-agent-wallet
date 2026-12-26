@@ -12,7 +12,7 @@ use crate::error::ValidationError;
 use crate::observability::redact_path_in_message;
 
 use super::caip2::Caip2;
-use super::loader::{guard_name_for_load, list_profiles_in_dir};
+use super::loader::{PROFILE_FILE_EXTENSION, guard_name_for_load, list_profiles_in_dir, stands_at};
 use super::protections::ProtectionSetting;
 use super::schema::{
     KeyringEntryRef, Profile, ProviderRole, TOOLSET_PIN_KEY_SERVICE, WALLET_KEY_REFERENCE_FIELDS,
@@ -109,12 +109,12 @@ pub enum KeyScopeKind {
     },
     /// A sibling cannot be compared.
     SiblingUnreadable {
-        /// Bounded sibling name; absent for a directory entry that is not a file.
+        /// Bounded sibling name; absent when the name does not lead to a file.
         sibling: Option<String>,
     },
     /// The selected document exists but cannot be read again.
     SelectedDocumentUnreadable,
-    /// The profiles directory cannot be listed.
+    /// The profiles directory, or one of its entries, cannot be read.
     ProfilesDirUnreadable,
 }
 
@@ -304,12 +304,13 @@ const MPP_STATE: &str = "mpp state (derived)";
 const MPP_GENERATION: &str = "mpp state (generation)";
 const MPP_GENERATION_INTENT: &str = "mpp state (generation intent)";
 
+/// Reads the key references of the profile file at `path`; `None` when no file
+/// is there. A dangling link is a file that cannot be read.
 fn read_document(path: &Path) -> Result<Option<ExplicitFields>, ()> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(()),
-    };
+    if !stands_at(path).map_err(|_| ())? {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path).map_err(|_| ())?;
     let text = std::str::from_utf8(&bytes).map_err(|_| ())?;
     let fields: toml::Table = toml::from_str(text).map_err(|_| ())?;
     parse_document(&fields).map(Some)
@@ -527,7 +528,7 @@ fn scope_findings_in_dir(
     if guard_name_for_load(name).is_err() {
         return vec![finding(KeyScopeKind::SelectedDocumentUnreadable)];
     }
-    let path = dir.join(format!("{name}.toml"));
+    let path = dir.join(format!("{name}.{PROFILE_FILE_EXTENSION}"));
     let names = match list_profiles_in_dir(dir) {
         Ok(names) => names,
         Err(_) => {
@@ -592,16 +593,8 @@ fn scope_findings_in_dir(
             }
         }
     }
-    // Preserve unreadable directory entries that the profile-name listing skips.
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries {
-            if entry.is_err() {
-                findings.push(finding(KeyScopeKind::SiblingUnreadable { sibling: None }));
-            }
-        }
-    }
     for sibling in names {
-        let sibling_path = dir.join(format!("{sibling}.toml"));
+        let sibling_path = dir.join(format!("{sibling}.{PROFILE_FILE_EXTENSION}"));
         if sibling == name
             || guard_name_for_load(&sibling).is_err()
             || same_file::is_same_file(&path, &sibling_path).unwrap_or(false)

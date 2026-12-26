@@ -75,6 +75,7 @@ use stellar_agent_network::policy_engine::{
 use stellar_agent_network::policy_state::refuse_uncovered_floor;
 use stellar_agent_network::{CheckedChain, CheckedWriteContext, CounterpartyCacheSnapshot};
 
+use crate::commands::submission_record::denial_envelope;
 use crate::common::protected_confirm::{CliAuthorityRefusal, render_authority_refusal};
 
 /// A policy build refusal with its stable business code.
@@ -908,10 +909,7 @@ fn evaluation_to_result(
     match result {
         Ok(evaluation) => match evaluation.decision {
             Decision::Allow => Ok(evaluation.value_effects),
-            Decision::Deny(reason) => Err(Envelope::<()>::err_raw(
-                reason.wire_code(),
-                format!("{verb} operation denied by operator policy"),
-            )),
+            Decision::Deny(reason) => Err(denial_envelope(&reason, verb)),
             Decision::RequireApproval(_) => {
                 let message = if include_mcp_approval_hint {
                     format!(
@@ -3828,6 +3826,41 @@ decision = "allow"
                 .code,
             "policy.engine_required"
         );
+    }
+
+    /// A gate denial that time alone resolves says when to repeat it, and an
+    /// evaluation error names its cause.
+    #[test]
+    #[serial_test::serial]
+    fn a_gate_denial_shows_the_retry_hint_and_the_cause() {
+        use stellar_agent_core::policy::{DenyReason, NoopPolicyEngine};
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let profile = Profile::builder_testnet("s", "a", "n", "a").build();
+        let tool = tool_descriptor("stellar_pay", ToolValueKind::MovesValue, "stellar:testnet");
+        let args = serde_json::json!({});
+        for (reason, end) in [
+            (
+                DenyReason::AccountCoveragePending,
+                "; the operation can be repeated after 300 seconds",
+            ),
+            (
+                DenyReason::EvaluationError {
+                    detail: "no quorum".to_owned(),
+                },
+                ": no quorum",
+            ),
+        ] {
+            let mut evaluation = NoopPolicyEngine
+                .evaluate_full(&tool, &args, &profile, None, None, None, None, None, 0)
+                .unwrap();
+            evaluation.decision = Decision::Deny(reason);
+            let refusal = evaluation_to_result(Ok(evaluation), "pay", true).unwrap_err();
+            assert_eq!(
+                refusal.error.unwrap().message,
+                format!("pay operation denied by operator policy{end}")
+            );
+        }
     }
 
     /// Off mainnet an accounting error keeps its own code, as it does on

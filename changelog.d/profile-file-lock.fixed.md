@@ -1,0 +1,7 @@
+- A `default.toml` whose path cannot be reached, such as a link without a target or a folder without access, is refused. Before, the MCP server, `pay`, `claim`, and `accounts create` took it for a missing file and ran on the testnet profile without a policy engine.
+- Commands that change a profile file no longer lose each other's edits. A command that finds the file locked exits with `profile.busy`; run it again. Every change is flushed to disk before the command reports success.
+- `profile enroll-signer` and `pool init` keep the comments and the order of the profile file.
+- A change that leaves a profile file unusable without `STELLAR_AGENT_*` variables is refused, and the file stays as it is.
+- `profile enroll-signer` no longer replaces a signer address that another command pinned during the enrollment.
+- `profile init` refuses a new name whose audit log and spending window another profile uses, such as `a_b` beside `a.b`, or an interrupted deletion of one still holds.
+- `profile list` and the MCP profile resources report a profiles directory that cannot be read instead of an incomplete list.

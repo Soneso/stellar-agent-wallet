@@ -5702,7 +5702,7 @@ decision = "allow"
                     result.envelope["error"]["message"]
                         .as_str()
                         .unwrap()
-                        .contains("claimable balance answer carries another kind or balance ID"),
+                        .contains("carries the data of an entry other than the requested one"),
                     "{}",
                     result.envelope
                 );

@@ -19,7 +19,7 @@ Every command emits a JSON envelope on stdout by default and returns exit code `
 4. Evaluates the operator policy engine for the corresponding tool descriptor. A `Deny` decision refuses with `policy.deny.<code>`. A `RequireApproval` decision refuses with `policy.approval_required`. Neither the CLI nor the MCP server has an approval path for these verbs: the MCP tools refuse the same decision with `policy.approval_required_unsupported`. A policy engine that is configured but cannot be built refuses with its own code, such as `policy.engine_selection_unsigned`, or with `policy.engine_unavailable`. The value-moving operation never runs permissively. After the policy gate and before the signer load, each command acquires the audit writer.
 5. Loads the signing key from the OS keyring entry named by the profile, then signs and submits through the venue adapter. Signing requires a secondary endpoint on the same network and on a host other than the primary's; absence refuses with `smart_account.ledger_witness_unavailable`. Endpoint disagreement beyond two ledgers refuses with `simulation.divergence.ledger_skew`. The simulated ledger height must lie between the lower observation minus two and the higher observation plus two, inclusive. A height below this range permits one unsigned re-simulation against the same pair. A height above it, or a replacement outside it, refuses with `simulation.divergence.ledger_skew`. Recovery runs within the same pre-submit deadline.
 
-These commands do not accept `--output`; they always emit JSON. The `pool` subcommands accept `--output` (`json` or `table`). `pool init` emits JSON for both values.
+These commands do not accept `--output`; they always emit JSON. The `pool` subcommands accept `--output` (`json` or `table`).
 
 ### Network constraint
 
@@ -153,7 +153,7 @@ The funder signer comes from the keyring. The profile must have its audit chain 
 
 A sent creation the endpoint reports as failed, or whose outcome is unknown, holds resume there: that is the state where a second envelope could create the channels twice. An endpoint failure report is unauthenticated, so it releases nothing. Releasing it takes the operator's decision, recorded by `tx receipt clear <ENVELOPE_HASH> --acknowledge`; clearing establishes no chain outcome. `pool status` names that command in the pending checkpoint's `clear_with` field. The clear reconciles first and writes its clear row before it marks the receipt. The creation envelope carries no time bound, so the clear does not wait on one. Resume retries, with the same channel keys and the next attempt memo, only when the verified audit history holds that clear row; a receipt status alone authorizes no send. `--force` is not an escape from this state: it replaces the seed.
 
-`--size` must be in `1..=19`; the funder plus the channels must fit the 20-signature cap. Size and existing-pool refusals use `internal.unexpected_state`, with the pool reason in the message. Recovery-checkpoint failures use `submission.record_unavailable`; keyring and network failures retain their typed codes when available.
+`--size` must be in `1..=19`; the funder plus the channels must fit the 20-signature cap. Size and existing-pool refusals use `internal.unexpected_state`, with the pool reason in the message. Recovery-checkpoint failures use `submission.record_unavailable`. A checkpoint that the profile file refuses keeps the code of that refusal: `profile.busy` while another command changes the file, `profile.deletion_pending`, or the load code of the file. Keyring and network failures retain their typed codes when available.
 
 After checking size, `pool init` checks the profile before creating or taking the advisory lock at `profiles/<name>.pool-init.lock`. This applies to fresh runs, `--resume` and `--force`. Mainnet returns `network.mainnet_write_forbidden` and protected testnet returns `profile.protected_writes_unavailable`.
 
@@ -168,7 +168,7 @@ An existing pool seed requires `--force` for replacement. Replacing a completed 
 | `--resume` | Complete pending initialization using the saved seed; excludes `--size` and `--force` | Optional | `false` |
 | `--profile <NAME>` | Profile for the funder key and RPC endpoint | Optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--force` | Replace a completed pool seed; refuses while pending | Optional | `false` |
-| `--output <FORMAT>` | Output format: `json` or `table`; both emit JSON | Optional | `json` |
+| `--output <FORMAT>` | Output format: `json` or `table` | Optional | `json` |
 
 Example:
 

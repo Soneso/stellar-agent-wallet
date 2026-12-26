@@ -177,7 +177,9 @@ On startup the process, in order:
 3. Installs the redacting log subscriber on `stderr`.
 4. Loads the selected profile. When no profile was named (neither `--profile`
    nor `STELLAR_AGENT_PROFILE`) and no profile file exists yet, it synthesizes
-   a testnet fallback profile (the first-run case). A profile that was named but
+   a testnet fallback profile (the first-run case). A `default.toml` that exists
+   but cannot be read, or a link without a target in its place, is refused and
+   never replaced by the fallback. A profile that was named but
    has no file is refused: the fallback is a testnet, `noop`-engine
    configuration, so substituting it would answer on the wrong network and
    downgrade the profile's policy engine.
@@ -1818,7 +1820,9 @@ the signature. A post-signature append failure warns and preserves the result.
 | `stellar_sep53_sign_message` | Sign a prefixed message: `SHA-256('Stellar Signed Message:\n' + message)` then ed25519; return the base64 signature and signer public key. Uses the same digest and signature bytes as SEP-43 `signMessage`. | Signs; does not submit. Refuses an overlaid or out-of-scope signer. Requires the audit chain key (refuses `audit.chain_key_unavailable` before signing) and records an `opaque_payload_signed` audit row. |
 | `stellar_sep53_verify_message` | Verify a SEP-53 base64 signature against a G-strkey public key and message. | Read-only; no keyring. |
 
-`stellar_sep47_discover` returns `sep47.discovery_failed` when it cannot read the contract Wasm. This covers an invalid address, a missing contract, a Stellar Asset Contract, an external reference without a live tag, a Wasm hash mismatch, or an RPC read error.
+`stellar_sep47_discover` returns `sep47.discovery_failed` when it cannot read the contract Wasm. This covers an invalid address, a missing contract, a Stellar Asset Contract, an external reference without a live tag, a Wasm hash mismatch, or an RPC read error. A failed read in `stellar_sep48_preview_invocation` returns `sep48.spec_fetch_failed`.
+
+`stellar_sep47_discover` and `stellar_sep48_preview_invocation` read with the RPC credential of the profile. A missing credential refuses with `auth.keyring_not_found`, and an unusable one with `network.rpc_credential_refused`. Both refuse before any request. An endpoint that answers HTTP 401 or 403 also refuses with `network.rpc_credential_refused`.
 
 An empty `supported_seps` list is a successful result. It means the tool found no usable `sep` entries, for example when metadata is absent or parsing stops before any usable entry.
 
@@ -1830,9 +1834,15 @@ that `stellar_sep24_interactive_url` consumes; it has no standalone tool. See
 
 | Tool | Purpose | Gating |
 | --- | --- | --- |
-| `stellar_sep6_deposit_info` | SEP-6 anchor capability discovery: `GET /info` only. Returns the decoded anchor capabilities, including `authentication_required` per asset. Never calls `/deposit`, `/withdraw`, or any KYC endpoint. | Read-only. |
+| `stellar_sep6_deposit_info` | SEP-6 anchor capability discovery: `GET /info` only. Returns the decoded anchor capabilities, including `authentication_required` per asset, and `warnings`. Never calls `/deposit`, `/withdraw`, or any KYC endpoint. | Read-only. |
 | `stellar_sep7_parse_uri` | Parse an inbound `web+stellar:tx?...` or `web+stellar:pay?...` URI into a structured preview, optionally fetching the `stellar.toml` and verifying the ed25519 origin signature. The preview names the origin domain only when that signature is verified. Never auto-signs or auto-POSTs. | Read-only. |
-| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the SEP-24 transfer server, POST the interactive endpoint with a SEP-10/45 JWT, and return the interactive URL, transaction id, and a hand-off note. The URL is HTTPS; the note names a host outside the anchor domain. The wallet never opens or scrapes the URL and never transmits KYC fields. | This tool neither signs nor submits. It has no approval route: when the policy requires approval, it returns `policy.approval_required_unsupported` before any anchor request. It works only on standard testnet. There, under a last rule that requires approval for every tool, it needs an `allow` rule before that rule, because the first match wins. Mainnet and protected testnet profiles refuse it before any anchor request: with `network.protected_write_refused` without write evidence, as on mainnet in builds without `mainnet-write`, and with `policy.deny.no_matching_rule` otherwise, because no policy can enable this tool for them. |
+| `stellar_sep24_interactive_url` | SEP-24 interactive deposit/withdraw hand-off: resolve the SEP-24 transfer server, POST the interactive endpoint with a SEP-10/45 JWT, and return the interactive URL, transaction id, a hand-off note, and `warnings`. The URL is HTTPS; the note names a host outside the anchor domain. The wallet never opens or scrapes the URL and never transmits KYC fields. | This tool neither signs nor submits. It has no approval route: when the policy requires approval, it returns `policy.approval_required_unsupported` before any anchor request. It works only on standard testnet. There, under a last rule that requires approval for every tool, it needs an `allow` rule before that rule, because the first match wins. Mainnet and protected testnet profiles refuse it before any anchor request: with `network.protected_write_refused` without write evidence, as on mainnet in builds without `mainnet-write`, and with `policy.deny.no_matching_rule` otherwise, because no policy can enable this tool for them. |
+
+Both anchor tools compare the `NETWORK_PASSPHRASE` of the anchor's stellar.toml with `chain_id`.
+Another network refuses with `sep24.chain_anchor_network_mismatch`, before `GET /info` and before the interactive session.
+`warnings` is an array of strings and is empty after a match.
+A direct transfer-server URL or a stellar.toml without the field gives one warning: the network of the anchor was not checked.
+Confirm the network with the anchor then. Show the `warnings` of `stellar_sep24_interactive_url` to the person before they open the URL.
 
 ### x402
 
@@ -2207,9 +2217,13 @@ returns `mpp.approval_invalid`, including on a retry.
 | --- | --- | --- |
 | `stellar_mpp_charge_prepare` | `profile`, tagged `challenge` | Strictly validate and context-bind an HTTP/native-MCP challenge, simulate, evaluate policy, and persist a preview plus nonce. Never signs. |
 | `stellar_mpp_charge_commit` | `authorization_id`, `nonce`, `expires_at_unix_ms` (prepare's `nonce_expires_at_unix_ms`) | Load only stored exact terms, verify approval/policy, sign once, re-simulate, audit, and return one sensitive credential. |
-| `stellar_mpp_record_receipt` | `authorization_id`, tagged `receipt` | Record a trusted-host receipt digest without claiming ledger settlement. |
-| `stellar_mpp_reconcile_transaction` | `authorization_id`, lowercase `transaction_hash` | Verify the exact final transaction, transfer, payer authorization and signature through RPC. |
+| `stellar_mpp_record_receipt` | `authorization_id`, tagged `receipt` | Record a trusted-host receipt digest without claiming ledger settlement. An audit error with `state_stored` means that the receipt is stored. |
+| `stellar_mpp_reconcile_transaction` | `authorization_id`, lowercase `transaction_hash` | Verify the exact final transaction, transfer, payer authorization and signature through RPC. An audit error with `state_stored` means that the outcome is stored. |
 | `stellar_mpp_authorization_status` | `authorization_id` | Return redacted lifecycle, accounting, receipt, and ledger-outcome state. |
+
+An audit error with `details.state_stored: true` means that the receipt or the
+outcome is stored and only its audit row is not confirmed.
+[Agent payments](agent-payments.md#failures-after-the-state-is-stored) describes the repeat.
 
 Commit accepts no replacement payment terms. The trusted host must use the exact
 bound request context over TLS, keep credentials and receipts out of logs, avoid

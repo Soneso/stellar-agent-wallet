@@ -7907,7 +7907,7 @@ pub(super) fn basename_lossy_path(path: &Path) -> String {
 ///
 /// # Detection rules (in precedence order)
 ///
-/// 1. **[`PartialRotationState::OrphanSidecar`]**: a `.root_hmac` sidecar
+/// 1. **[`PartialRotationState::OrphanSidecar`](super::verify::PartialRotationState::OrphanSidecar)**: a `.root_hmac` sidecar
 ///    for a rotated archive exists (matching the `<stem>.<ts>.root_hmac`
 ///    pattern) but the corresponding `<stem>.<ts>` log file does not.  Caused
 ///    by the process ending between the two renames of
@@ -7915,12 +7915,12 @@ pub(super) fn basename_lossy_path(path: &Path) -> String {
 ///    left behind has the same shape. It is no anomaly when
 ///    [`is_pruned_sidecar`] proves it under `hmac_key`, and is returned.
 ///
-/// 2. **[`PartialRotationState::MidRename`]**: a temporary entry belongs to this
+/// 2. **[`PartialRotationState::MidRename`](super::verify::PartialRotationState::MidRename)**: a temporary entry belongs to this
 ///    log's lineage: the active log, a rotated archive, either root HMAC
 ///    sidecar, or the pruning marker, with `.tmp` appended to its exact name.
 ///    Such an entry indicates an interrupted operation for this log.
 ///
-/// 3. **[`PartialRotationState::PartialHandoffWrite`]**: the active log file
+/// 3. **[`PartialRotationState::PartialHandoffWrite`](super::verify::PartialRotationState::PartialHandoffWrite)**: the active log file
 ///    holds a line that is not blank, and the last such line fails JSON
 ///    parsing.  Caused by a write that stopped after a partial entry byte
 ///    sequence, because the process was killed or the write failed.

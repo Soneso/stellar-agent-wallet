@@ -2513,6 +2513,9 @@ pub enum RpcCredentialDefect {
     /// The endpoint URL carries a username or password.
     #[error("would travel with a username or password in the URL")]
     Userinfo,
+    /// The value of a path placement is `.` or `..`.
+    #[error("is only dots, which a URL path drops")]
+    DotSegment,
 }
 
 /// Checks an RPC credential value: not empty, at most
@@ -2543,6 +2546,42 @@ pub fn check_rpc_credential_value(value: &str) -> Result<(), RpcCredentialDefect
     }
     if value.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
         return Err(RpcCredentialDefect::ControlCharacter);
+    }
+    Ok(())
+}
+
+/// Checks an RPC credential value for the placement that carries it.
+///
+/// The value passes [`check_rpc_credential_value`]. A path placement also
+/// refuses `.` and `..`: a URL path drops both segments, so the request would
+/// go out without the credential.
+///
+/// # Errors
+///
+/// Returns the first [`RpcCredentialDefect`] of
+/// [`check_rpc_credential_value`], or [`RpcCredentialDefect::DotSegment`].
+///
+/// # Examples
+///
+/// ```
+/// use stellar_agent_core::profile::schema::{
+///     RpcCredentialDefect, RpcCredentialPlacement, check_placed_rpc_credential,
+/// };
+///
+/// let path = RpcCredentialPlacement::Path {};
+/// assert!(check_placed_rpc_credential("a.b", &path).is_ok());
+/// assert_eq!(
+///     check_placed_rpc_credential("..", &path),
+///     Err(RpcCredentialDefect::DotSegment)
+/// );
+/// ```
+pub fn check_placed_rpc_credential(
+    value: &str,
+    placement: &RpcCredentialPlacement,
+) -> Result<(), RpcCredentialDefect> {
+    check_rpc_credential_value(value)?;
+    if matches!(placement, RpcCredentialPlacement::Path {}) && matches!(value, "." | "..") {
+        return Err(RpcCredentialDefect::DotSegment);
     }
     Ok(())
 }
@@ -3923,9 +3962,15 @@ pub fn default_operator_approval_credentials_dir() -> Result<PathBuf, StateDirEr
 ///
 /// # Errors
 ///
-/// Returns [`StateDirError`] when the platform directories library cannot
-/// determine the user's data-local directory.
-pub fn default_counterparty_cache_dir(profile_name: &str) -> Result<PathBuf, StateDirError> {
+/// - [`ProfileLoadError::InvalidName`](super::loader::ProfileLoadError::InvalidName)
+///   when `profile_name` is not safe as a path component.
+/// - [`ProfileLoadError::NoStateDir`](super::loader::ProfileLoadError::NoStateDir)
+///   when the platform directories library cannot determine the user's
+///   data-local directory.
+pub fn default_counterparty_cache_dir(
+    profile_name: &str,
+) -> Result<PathBuf, super::loader::ProfileLoadError> {
+    super::loader::guard_name_for_load(profile_name)?;
     Ok(canonical_data_root()?
         .join("counterparty")
         .join(profile_name))
@@ -4011,6 +4056,21 @@ mod tests {
             let _env = ScopedEnvVar::new("STELLAR_AGENT_HOME", Some(links.path().as_os_str()));
             assert!(canonical_data_root().is_err());
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_counterparty_cache_name_that_leaves_the_directory_is_refused() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        assert!(matches!(
+            default_counterparty_cache_dir("../x"),
+            Err(crate::profile::loader::ProfileLoadError::InvalidName { .. })
+        ));
+        assert_eq!(
+            default_counterparty_cache_dir("x").unwrap(),
+            sandbox.path().join("counterparty").join("x")
+        );
     }
 
     #[test]
@@ -6255,6 +6315,29 @@ mod tests {
         for value in ["Bearer abc", "k\u{e9}y", "a b+c/d%e", "~"] {
             assert_eq!(check_rpc_credential_value(value), Ok(()), "{value:?}");
         }
+    }
+
+    /// Only a path placement refuses `.` and `..`, after the value rules.
+    #[test]
+    fn a_path_placement_refuses_dot_segments() {
+        let path = RpcCredentialPlacement::Path {};
+        let query = RpcCredentialPlacement::Query {
+            name: "key".to_owned(),
+        };
+        for value in [".", ".."] {
+            assert_eq!(
+                check_placed_rpc_credential(value, &path),
+                Err(RpcCredentialDefect::DotSegment)
+            );
+            assert_eq!(check_placed_rpc_credential(value, &query), Ok(()));
+        }
+        for value in ["...", ".a", "%2e"] {
+            assert_eq!(check_placed_rpc_credential(value, &path), Ok(()), "{value}");
+        }
+        assert_eq!(
+            check_placed_rpc_credential("", &path),
+            Err(RpcCredentialDefect::Empty)
+        );
     }
 
     #[test]

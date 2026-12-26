@@ -625,11 +625,17 @@ fn classify_read(error: &stellar_rpc_client::Error) -> ReadFailure {
     match error {
         error if crate::retry::is_preflight_busy(error) => ReadFailure::Transport,
         // The HTTP transport reads the whole body before the JSON-RPC layer
-        // sees it. It reports a body that is not JSON as `Malformed` and an
-        // oversized body as `TooLarge`. Both indicate unusable answers.
+        // sees it. It reports a body that is not JSON as `Malformed`, and an
+        // oversized body as `TooLarge` or, when the body passes the limit
+        // while it streams, as a stream error. All are unusable answers.
         stellar_rpc_client::Error::JsonRpc(ClientError::Transport(source)) => {
             match source.downcast_ref::<HttpTransportError>() {
                 Some(HttpTransportError::Http(HttpError::Malformed | HttpError::TooLarge)) => {
+                    ReadFailure::InvalidAnswer
+                }
+                Some(HttpTransportError::Http(HttpError::Stream(error)))
+                    if crate::retry::stream_is_length_limit(error.as_ref()) =>
+                {
                     ReadFailure::InvalidAnswer
                 }
                 _ => ReadFailure::Transport,

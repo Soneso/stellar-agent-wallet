@@ -77,6 +77,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
+use stellar_agent_loopback_http::join_or_abort;
 use stellar_agent_loopback_http::security_headers::SecurityHeadersLayer;
 use stellar_agent_loopback_http::signed_origin::{SignedHostLayer, SignedOriginLayer};
 
@@ -107,7 +108,7 @@ pub use stellar_agent_approval_ui::BODY_LIMIT_BYTES;
 /// Time that open connections get to finish once a shutdown starts; then they are closed.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Extra time for the server task to end after [`SHUTDOWN_DEADLINE`].
+/// Extra time for the server task to end after [`SHUTDOWN_DEADLINE`]; then it is aborted.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 struct ShutdownGuard(ServerHandle);
@@ -154,10 +155,13 @@ impl ListenerServer {
         Self { name, guard, task }
     }
 
+    /// Stops the server and waits for its task. A task that outlives the
+    /// deadline and its grace is aborted and has ended when this returns.
     pub(crate) async fn shutdown(self) -> Result<(), String> {
         let name = self.name;
         self.guard.0.graceful_shutdown(Some(SHUTDOWN_DEADLINE));
-        tokio::time::timeout(SHUTDOWN_DEADLINE + SHUTDOWN_GRACE, self.task)
+        let task = self.task.abort_handle();
+        join_or_abort(self.task, [task], SHUTDOWN_DEADLINE + SHUTDOWN_GRACE)
             .await
             .map_err(|_| format!("{name} did not stop within the shutdown deadline"))?
             .map_err(|error| format!("{name} task panicked: {error}"))
@@ -960,6 +964,25 @@ mod presence_tests {
         assert_eq!(
             expected_https_origin("wallet.internal", 8443),
             "https://wallet.internal:8443"
+        );
+    }
+
+    /// A server task that outlives the deadline and its grace has ended when the
+    /// shutdown returns.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_ends_a_server_task_that_outlives_the_deadline() {
+        let server = ListenerServer {
+            name: "test listener",
+            guard: ShutdownGuard(ServerHandle::new()),
+            task: tokio::spawn(std::future::pending()),
+        };
+        let task = server.abort_handle();
+        let error = server.shutdown().await.unwrap_err();
+        // Checked without yielding, so the shutdown itself waited for the end.
+        assert!(task.is_finished());
+        assert_eq!(
+            error,
+            "test listener did not stop within the shutdown deadline"
         );
     }
 

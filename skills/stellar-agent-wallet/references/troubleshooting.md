@@ -465,7 +465,7 @@ Other build failures use `policy.engine_unavailable` or `trustline.policy_engine
 | `policy.reset_consent_replayed` | The latest reset already consumes this request id. Run the reset again; each run signs a fresh reset statement with a fresh request id. |
 | `approval.presence_required` | Protected consent requires a verified assertion from an approval credential in the owner-signed policy. Protected testnet refuses `approve --yes` with this code before store access. An ordinary approval also refuses with it when the stored profile was protected after the prompt or page was opened. |
 | `approval.presence_policy_unavailable` | The current owner-signed protected policy cannot be verified, lists no approval credential, or changed since the consent was recorded. |
-| `approval.presence_policy_busy` | `approval.presence_policy_busy` means another request keeps the policy-state lock or the passkey records in use; the listener returns retriable HTTP 503 `store_busy`; retry the operation. |
+| `approval.presence_policy_busy` | `approval.presence_policy_busy` means another request keeps the policy-state lock, the passkey records or the approval store in use; the listener returns retriable HTTP 503 `store_busy`; retry the operation. |
 | `approval.listener_policy_stale` | The approval listener serves an earlier owner-signed protected policy; restart it under the current policy. |
 | `approval.origin_signed_remote` | The owner-signed policy serves protected consent at its approval origin; approve there. |
 | `approval.presence_remote_unsupported` | Protected remote approval requires a signed approval origin. |
@@ -553,9 +553,13 @@ the signed SEP-10 challenge. A payment refusal alone cannot tell you that.
 | `network.envelope_unsigned` | The envelope carries no signature, or on a fee-bump the outer or the inner transaction carries none; typically a build-only envelope handed straight to a submit step. | Sign the envelope first, then submit. On a fee-bump, both the inner transaction and the fee source must sign. |
 | `network.account_not_found` | A transaction-source or operation-source account on the envelope is absent from the ledger, so its signer set cannot be read. Both SEP-43 transaction tools read it before the policy decision. The SEP-43 transaction and auth-entry tools also refuse with it when the wallet account of a payment decision is absent. An absent recipient does not refuse. | For SEP-43, these checks precede signing. Confirm the account exists and is funded on the target network. |
 
-`network.rpc_credential_refused` means the credential is empty, exceeds 1024 bytes,
-holds a control character, or an endpoint answers a request with HTTP 401 or 403.
-A rejected request is not retried. A signed request may already have reached the endpoint.
+`network.rpc_credential_refused` means that the credential is empty, exceeds 1024
+bytes, or holds a control character. For a path placement it also means a value of
+`.` or `..`, which a URL path drops. An endpoint that answers a read or a simulation
+with HTTP 401 or 403 reports the same code, and the read is not retried.
+A send answered that way reports `submission.tx_timeout` with the transaction hash.
+The confirmation poll asks again until the submit timeout and then reports that code.
+A signed request may already have reached the endpoint.
 Report it to the operator, who reruns
 `stellar-agent profile enroll-rpc-credential --role <role> --force` and checks the
 placement against the provider's documentation.
@@ -749,13 +753,16 @@ missing or invalid. It then asks the oracle the enablement binds. An oracle
 that cannot be reached, or does not answer by
 the verb's deadline, refuses with `network.rpc_unreachable`, and the message
 names the cause: wait, or ask the operator to check the oracle. An oracle
+that answers HTTP 401 or 403 refuses with `network.rpc_credential_refused`. An oracle
 that reports another network or an unsupported protocol refuses with
 `submission.not_clearable`: its answer does not count. The verb also refuses
 the oracle's `SUCCESS`, and its `FAILED` for a held reservation, with
 `submission.not_clearable`. A failed ledger-time read
 refuses sent, timed
 submissions with `network.rpc_unreachable`; other failed reconciliation reads
-also refuse. Both are operator conditions: wait, or ask the operator. An
+also refuse. An HTTP 401 or 403 answer to such a read refuses with
+`network.rpc_credential_refused`, and so does one to the first transaction
+lookup or to the retention check. All are operator conditions: wait, or ask the operator. An
 authenticated hold without a time bound needs `--acknowledge-unbounded` as well
 on every network, whatever its record says and whatever the endpoint or the
 oracle reports; without it the clear refuses with
@@ -1162,6 +1169,9 @@ sub-code. A rotation-spanning outage can require `audit reanchor` after restart.
 | `validation.asset_invalid` | `{field} is not a valid asset descriptor`. The message names the argument or check. | Supply a supported asset descriptor. |
 | `validation.profile_not_found` | ``the requested profile was not found in the wallet configuration; `stellar-agent profile list` shows the profiles``. | List profiles and select the intended one. |
 | `profile.load_failed` | `the requested profile failed to load: ...`. A syntax error says `the profile file is not valid TOML: line N, column N`. A schema error says `the profile document is not valid: ...` and names a safe key path when available. The profile the operator names through `--profile` or `STELLAR_AGENT_PROFILE` cannot load. Most often no such file exists. On the value-moving verbs (`pay`, `claim`, `accounts create`, `accounts deploy-c`, `trade`, `vault`, and the four `smart-account deploy-*` commands; `trustline` uses `trustline.profile_load_failed`) a malformed TOML or an unsupported schema version produces this same code with a different cause in the message. Every other command reports those two as `validation.config_invalid` and an absent file as `validation.profile_not_found`; the smart-account verbs report both, and an absent file, as `io.audit_writer_setup`. Do not treat this code as the only shape a load failure takes. On every command, a mainnet profile without `rpc_url` reports `validation.mainnet_rpc_url_required`, and an endpoint URL that breaks the endpoint rule reports `validation.config_invalid`. So do a mainnet file with `protections = "standard"` and a `version` that does not fit the chain and `protections` setting. An invalid provider attestation reports `validation.provider_attestation_invalid`. `pay`, `claim`, and `accounts create` substitute the in-memory zero-config profile ONLY when no name was given at all. So a named profile is never silently replaced by it, including `--profile default` on a host with no `default.toml`. | Not agent-recoverable by retry. Report the selected profile and the safe diagnostic to the operator. Either it is a typo (or a stale `STELLAR_AGENT_PROFILE`) and the correct name should be used. Or the profile has not been created yet and the operator must run `stellar-agent profile init --profile <name>`. Do not re-run without a name to make the error go away. That silently switches which policy engine governs the call. |
+| `profile.busy` | `another command is changing this profile; run the command again`. The command did not write its change to the profile file. A checkpoint that `pool init` stored before stays. | Run the command again. After `pool init` has stored a checkpoint, the message names `pool init --resume`; run that command. |
+| `profile.signer_already_pinned` | `the profile already names another signer`. Another command pinned a different address during the enrollment. | Report it to the operator, who checks `mcp_signer_default.account` in the profile file. |
+| `validation.profile_state_name_taken` | The new profile name would use the audit log and spending window of another profile, as `a.b` and `a_b` do. | Report it to the operator, who chooses another `--profile` name. |
 | `profile.non_overlayable_field` | A profile field was supplied outside the file (an environment variable, an overlay, or a command-line flag) that its class does not allow there, including a value equal to the file's. Overlays may set `submit_timeout_seconds` on every chain; `rpc_url`, `secondary_rpc_url`, `oracle_provider_url`, `mcp_signer_default`, the threshold, fee, and scan-bound keys on standard testnet profiles only; and `mcp_disabled` only to `true`. Every other key (`chain_id`, `protections`, keyring coordinates, and `audit_log_path` included) comes from the file only. The two message-signing tools refuse an `mcp_signer_default` overlay on testnet too. The message names the field. | Not agent-recoverable by retry. Drop the flag or input that supplies the field; the value comes from the profile file only. Report an environment variable or overlay to the operator. |
 | `profile.network_flag_mismatch` | `--network` names a chain other than the loaded profile's. The flag asserts the chain and never selects one. | Remove `--network`, or select a profile on that chain with `--profile <name>`. |
 | `auth.enrolled_signer_unpinned` | The protected profile's `mcp_signer_default.account` is the placeholder or malformed, so the profile has no enrolled signer identity. | Not agent-recoverable. Report it to the operator, who corrects a malformed `mcp_signer_default.account` and runs `stellar-agent profile enroll-signer --profile <name>`. |
@@ -1191,8 +1201,8 @@ sub-code. A rotation-spanning outage can require `audit reanchor` after restart.
 
 `stellar_sep24_interactive_url` performs the interactive deposit/withdraw
 hand-off by `POST .../transactions/{op}/interactive` with a caller-supplied
-SEP-10/45 JWT, and returns the interactive URL, transaction id, and a hand-off
-note. The wallet never opens, scrapes, or follows the URL and transmits no KYC
+SEP-10/45 JWT, and returns the interactive URL, transaction id, a hand-off note,
+and `warnings`. The wallet never opens, scrapes, or follows the URL and transmits no KYC
 field.
 
 `anchor.sep24_invalid_interactive_url` means that the anchor returned an address
@@ -1200,6 +1210,12 @@ that is not HTTPS or carries a user name or password. Do not open an address
 from another source instead; report the refusal to the anchor. When
 `handoff_note` names a host outside the anchor domain, the person confirms that
 host with the anchor before they enter data.
+
+`sep24.chain_anchor_network_mismatch` from either anchor tool means that the
+stellar.toml of the anchor declares another network than `chain_id`. Use an
+anchor of the profile's network, or ask the operator for a profile of the other
+one. When `warnings` says that the network was not checked, confirm the network
+with the anchor before the person opens the URL.
 
 Wire-contract note for anyone building the request the wallet relays: the
 interactive POST body must be sent as `application/json` (form-urlencoded is
@@ -1232,9 +1248,17 @@ the approval again. A missing, expired, rejected or replaced approval returns
 `mpp.approval_invalid`. The same code covers a different transport, authority,
 target or simulated fee. Check the approval and prepared charge before proceeding.
 
-A commit that cannot read the latest ledger returns `mpp.simulation_failed`
+The MPP calls that read the ledger, `stellar_sep47_discover` and
+`stellar_sep48_preview_invocation` send the RPC credential of the profile.
+`auth.keyring_not_found` means that its keyring entry is missing, and
+`network.rpc_credential_refused` that its value cannot be used or that the
+endpoint answered HTTP 401 or 403.
+Ask the operator to store it with `stellar-agent profile enroll-rpc-credential`.
+
+A commit that cannot read the latest ledger returns `mpp.simulation_failed`, or
+`network.rpc_credential_refused` for HTTP 401 or 403,
 before it claims the authorization, so the authorization stays usable. A failed
-simulation after the claim returns the same code and leaves the charge
+simulation after the claim returns the same codes and leaves the charge
 `indeterminate`. Check the authorization status before you retry.
 
 `mpp.authorization_not_found` means no authorization matches the identifier
@@ -1272,6 +1296,21 @@ code rather than `mpp.state_unavailable`. The remedy is a different one: the MPP
 `audit.chain_key_unavailable`, `audit.tip_anchor_mismatch` (reason
 `unauthenticated_tail` included), `audit.tip_anchor_missing`, and
 `audit.log_binding_changed` from an MPP verb exactly as the rows above say.
+
+An audit error of `stellar_mpp_record_receipt` or
+`stellar_mpp_reconcile_transaction` with `details.state_stored: true` means that
+the receipt or the outcome is stored; only its audit row is not confirmed. The
+commands `mpp receipt record` and `mpp settlement reconcile` answer alike. When
+the audit log works again, repeat the call:
+
+- The same receipt changes no state and writes the row. Another receipt refuses
+  with `mpp.receipt_conflict`. Then reconcile the transaction.
+- A repeated reconciliation asks the RPC server again and writes the row. If the
+  server no longer holds the transaction, it answers
+  `mpp.reconciliation_unavailable`, and the stored outcome stays. Read it with
+  `stellar_mpp_authorization_status`.
+
+If the failed write reached the log file, the repeat adds a second row.
 
 `mpp state prune` on a profile with no MPP history succeeds with `pruned: 0`
 once the profile's audit key is minted (`stellar-agent profile

@@ -22,7 +22,9 @@
 //! - [`get_network_result`] — the `getNetwork` result body for a passphrase.
 //! - [`mpp_server_envelope`]: the envelope an MPP server signs for a credential,
 //!   with [`MPP_SERVER_SEED`], [`MPP_TX_HASH`] and [`MPP_RECEIPT`] for the same
-//!   settlement.
+//!   settlement. [`serve_mpp_settlement`] lets an endpoint report it once it is
+//!   signed.
+//! - [`MPP_CHALLENGE_LIFETIME_SECS`]: the lifetime of a test challenge.
 //! - [`sha256_hex`]: the digest form of the identifiers in audit rows.
 //!
 //! All helpers are test-only and panic on malformed input per each item's
@@ -837,6 +839,10 @@ fn payload_hash(
     Sha256::digest(&bytes).into()
 }
 
+/// The lifetime of an MPP challenge in the tests: long enough that no test run
+/// expires it, and below the six minutes that the wallet accepts.
+pub const MPP_CHALLENGE_LIFETIME_SECS: u64 = 300;
+
 /// Signing seed of the MPP server that settles a credential.
 pub const MPP_SERVER_SEED: [u8; 32] = [3; 32];
 
@@ -888,6 +894,33 @@ pub fn mpp_server_envelope(authorization: &str) -> String {
     TransactionEnvelope::Tx(envelope)
         .to_xdr_base64(Limits::none())
         .unwrap_or_else(|err| panic!("TransactionEnvelope XDR encoding failed: {err}"))
+}
+
+/// Lets `server` report the testnet settlement `signed_xdr`, the signed form of
+/// an [`mpp_server_envelope`], in ledger 1234 and returns its transaction hash.
+///
+/// The caller signs, because the wallet's signing code is in a crate that
+/// depends on this one in its tests.
+///
+/// # Panics
+///
+/// Panics if `signed_xdr` is not a decodable v1 or fee-bump envelope.
+pub async fn serve_mpp_settlement(server: &wiremock::MockServer, signed_xdr: &str) -> String {
+    let hash = transaction_hash_hex(signed_xdr, TESTNET_PASSPHRASE);
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"method": "getTransaction"}),
+        ))
+        .respond_with(crate::EchoIdResponder::new(json!({
+            "status": "SUCCESS",
+            "txHash": hash,
+            "ledger": 1_234,
+            "envelopeXdr": signed_xdr,
+        })))
+        .with_priority(1)
+        .mount(server)
+        .await;
+    hash
 }
 
 /// Computes the transaction hash a Stellar endpoint reports for

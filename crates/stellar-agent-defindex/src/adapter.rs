@@ -597,12 +597,12 @@ pub(crate) mod tests {
             ),
             (deposit(|_| {}), Some(MAINNET_PASSPHRASE), "", MAINNET),
             (withdraw(|_| {}), Some(MAINNET_PASSPHRASE), "", MAINNET),
-            (deposit(|_| {}), TESTNET, "/pubnet", MAINNET),
-            (withdraw(|_| {}), TESTNET, "/pubnet", MAINNET),
+            (deposit(|_| {}), TESTNET, "pubnet.", MAINNET),
+            (withdraw(|_| {}), TESTNET, "pubnet.", MAINNET),
             (
                 deposit(|_| {}),
                 None,
-                "/pubnet",
+                "pubnet.",
                 [
                     MAINNET[0],
                     "invalid adapter arguments: submit ctx missing network_passphrase",
@@ -686,8 +686,9 @@ pub(crate) mod tests {
         let endpoint = stellar_agent_test_support::ConnectionCounter::start().unwrap();
         let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([0x61; 32]);
         let pin = test_pin();
-        for (args, passphrase, url_suffix, texts) in cases {
-            let url = format!("{}{url_suffix}", endpoint.https_uri());
+        for (args, passphrase, host_prefix, texts) in cases {
+            let host = format!("{host_prefix}localhost");
+            let url = endpoint.https_uri().replace("127.0.0.1", &host);
             let rpc = StellarRpcClient::new(&url).unwrap();
             let mut ctx = DefiAdapterCtx::new_with_submit_ctx(
                 &pin,
@@ -722,7 +723,7 @@ pub(crate) mod tests {
         let primary = endpoint.https_uri();
         let other_host = StellarRpcClient::new("https://secondary.example.invalid").unwrap();
         let same_host = StellarRpcClient::new(&primary).unwrap();
-        let mainnet = format!("{}/pubnet", second_loopback_host(&primary));
+        let mainnet = second_loopback_host(&primary).replace("localhost", "pubnet.localhost");
         let mainnet = StellarRpcClient::new(&mainnet).unwrap();
         let rpc = StellarRpcClient::new(&primary).unwrap();
         for (chain, secondary, text) in [

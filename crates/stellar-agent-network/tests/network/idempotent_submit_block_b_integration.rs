@@ -892,9 +892,9 @@ async fn winner_path_failed_with_decodable_xdr_finalises_failed_code() {
     assert!(
         matches!(
             err.inner(),
-            WE::Ledger(LedgerError::InsufficientBalance { .. })
+            WE::Ledger(LedgerError::PaymentUnderfunded { asset: Some(asset) }) if asset == "XLM"
         ),
-        "FAILED+Underfunded must return WalletError::Ledger::InsufficientBalance; got: {err:?}"
+        "FAILED+Underfunded must name the asset of the payment; got: {err:?}"
     );
     assert_eq!(err.code(), "ledger.insufficient_balance");
 
@@ -1542,7 +1542,7 @@ async fn reconcile_receipt_degraded_health_returns_ambiguous() {
 // (g) FAILED arm produces typed wire code, not hardcoded "ledger.op_failed"
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A payment-underfunded FAILED result returns `LedgerError::InsufficientBalance`
+/// A payment-underfunded FAILED result returns `LedgerError::PaymentUnderfunded`
 /// and records `ledger.insufficient_balance` in the receipt.
 #[tokio::test]
 async fn failed_arm_records_real_typed_code_not_op_failed() {
@@ -1590,7 +1590,7 @@ async fn failed_arm_records_real_typed_code_not_op_failed() {
         .mount(&server)
         .await;
 
-    // getTransaction → FAILED with real txInsufficientBalance XDR.
+    // getTransaction → FAILED with the result of the underfunded payment.
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_partial_json(json!({
@@ -1645,16 +1645,16 @@ async fn failed_arm_records_real_typed_code_not_op_failed() {
 
     let err = result.unwrap_err();
 
-    // Must be WalletError::Ledger (InsufficientBalance), NOT RpcUnreachable.
+    // The ledger error of the payment, not a read failure.
     use stellar_agent_core::error::{LedgerError, WalletError};
     super::assert_sent(&err, signed_xdr);
     assert!(
         matches!(
             err.inner(),
-            WalletError::Ledger(LedgerError::InsufficientBalance { .. })
+            WalletError::Ledger(LedgerError::PaymentUnderfunded { asset: Some(asset) })
+                if asset == "XLM"
         ),
-        "FAILED getTransaction (txInsufficientBalance) must return \
-         WalletError::Ledger::InsufficientBalance, not RpcUnreachable; got: {err:?}"
+        "FAILED getTransaction must name the asset of the payment; got: {err:?}"
     );
 
     // The error code must be the real wire code, not the fallback.

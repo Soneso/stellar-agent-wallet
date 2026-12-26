@@ -1236,6 +1236,51 @@ mod tests {
         ));
         assert_eq!(methods(&server).await, ["getNetwork", "getLedgerEntries"]);
     }
+    /// An answer that passes the transport's length limit while it streams is
+    /// an unusable answer, so the witness asks once.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn invalid_answer_beyond_the_length_limit_is_witness_unavailable_without_retry() {
+        /// More than the ten MiB the HTTP client accepts for one answer.
+        const PADDING: usize = 11 * 1024 * 1024;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let server = oracle(network()).await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "getLedgerEntries"})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("transfer-encoding", "chunked")
+                    .set_body_string(format!("{{\"padding\":\"{}\"}}", "x".repeat(PADDING))),
+            )
+            .mount(&server)
+            .await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let raw = client
+            .inner
+            .get_ledger_entries(&[account_key(&address(7)).unwrap()])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{raw:?}").contains("Stream("),
+            "the premise: the limit ends a stream: {raw:?}"
+        );
+        let error = run(&server, pay()).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                WalletError::Network(NetworkError::WitnessUnavailable {
+                    reason: Reason::InvalidAnswer { .. }
+                })
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            methods(&server).await,
+            ["getLedgerEntries", "getNetwork", "getLedgerEntries"]
+        );
+    }
     #[tokio::test]
     #[serial_test::serial]
     async fn classic_oracle_on_mainnet_from_testnet_profile_is_identity_mismatch() {

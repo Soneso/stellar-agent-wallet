@@ -1228,8 +1228,10 @@ async fn spec_follows_the_repoint_and_defi_gates_refuse_the_reference() {
     let ed25519_offline = offline_spec(ED25519_VERIFIER_WASM);
     let webauthn_offline = offline_spec(WEBAUTHN_VERIFIER_WASM);
 
+    let client = StellarRpcClient::new(TESTNET_RPC_URL).expect("testnet RPC URL must be valid");
+
     // ── Before the repoint ──────────────────────────────────────────────────
-    let before = fetch_contract_spec(TESTNET_RPC_URL, &fixture.proxy)
+    let before = fetch_contract_spec(&client, &fixture.proxy)
         .await
         .expect("SEP-48 spec fetch through the reference must succeed");
     assert_eq!(
@@ -1259,7 +1261,7 @@ async fn spec_follows_the_repoint_and_defi_gates_refuse_the_reference() {
         "get_ref must return the hash the repoint published"
     );
 
-    let after = fetch_contract_spec(TESTNET_RPC_URL, &fixture.proxy)
+    let after = fetch_contract_spec(&client, &fixture.proxy)
         .await
         .expect("SEP-48 spec fetch after the repoint must succeed");
     assert_eq!(

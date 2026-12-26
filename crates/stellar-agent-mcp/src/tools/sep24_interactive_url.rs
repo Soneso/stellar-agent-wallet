@@ -1,12 +1,14 @@
 //! `stellar_sep24_interactive_url` MCP tool: SEP-24 interactive hand-off.
 //!
 //! Resolves the anchor's `TRANSFER_SERVER_SEP0024` (from stellar.toml or a
-//! direct input), obtains a SEP-10/-45 Bearer JWT, and POSTs to
+//! direct input) and POSTs with the SEP-10/-45 Bearer JWT of the call to
 //! `{transfer_server_sep0024}/transactions/{deposit|withdraw}/interactive`.
 //!
 //! Returns the interactive URL + transaction ID + a hand-off note for the
 //! operator.  The URL is HTTPS without a user name or password; the note names
-//! its host when the host is outside the anchor's domain.
+//! its host when the host is outside the anchor's domain.  `warnings` says when
+//! the network of the anchor could not be checked; an anchor that declares
+//! another network than the profile's is refused before the session starts.
 //!
 //! # No KYC field transmission
 //!
@@ -36,13 +38,17 @@ use rmcp::{
 use serde_json::json;
 use stellar_agent_mcp_macros::mcp_tool_router;
 
-use stellar_agent_anchor::{Sep24Operation, Sep24Params, start_sep24_interactive};
+use stellar_agent_anchor::{
+    Sep24InteractiveResult, Sep24Operation, Sep24Params, start_sep24_interactive,
+};
 use stellar_agent_core::amount::AnchorAmount;
-use stellar_agent_core::profile::caip2::Caip2;
+use stellar_agent_network::counterparty::{CounterpartyError, fetch::fetch_stellar_toml};
 
 use super::help;
 use crate::server::WalletServer;
-use crate::tools::sep6_deposit_info::{anchor_error_to_wire, resolve_transfer_server};
+use crate::tools::sep6_deposit_info::{
+    anchor_refusal, check_transfer_server, resolve_transfer_server,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Argument type
@@ -132,6 +138,8 @@ impl WalletServer {
             transaction_id: it is the anchor's own id, not a transaction hash. A withdrawal later \
             needs a payment to the anchor: take its recipient and memo from the owner and use \
             stellar_pay. ",
+            help::anchor_network!(),
+            " ",
             help::no_approval_route!(),
         ),
         annotations(read_only_hint = false, destructive_hint = false)
@@ -139,6 +147,19 @@ impl WalletServer {
     pub(super) async fn stellar_sep24_interactive_url(
         &self,
         Parameters(args): Parameters<Sep24InteractiveUrlArgs>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        self.sep24_interactive_url_with(args, fetch_stellar_toml)
+            .await
+    }
+}
+
+impl WalletServer {
+    /// Runs the tool with the caller's stellar.toml fetch; production supplies
+    /// [`fetch_stellar_toml`].
+    async fn sep24_interactive_url_with(
+        &self,
+        args: Sep24InteractiveUrlArgs,
+        fetch: impl AsyncFnOnce(&str) -> Result<String, CounterpartyError>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         // The policy gate sees only non-secret fields; the JWT stays out.
         let args_value = json!({
@@ -174,33 +195,31 @@ impl WalletServer {
             }
         };
 
+        let input = match check_transfer_server(
+            args.anchor_domain.as_deref(),
+            args.transfer_server_sep0024.as_deref(),
+            "transfer_server_sep0024",
+        ) {
+            Ok(input) => input,
+            Err(refusal) => return Ok(refusal),
+        };
+
         if let Err(error) = self.admit_own_rule("stellar_sep24_interactive_url") {
             return error.into_result();
         }
-        let (transfer_server_sep0024, anchor_domain_str, anchor_network_passphrase) =
-            match resolve_transfer_server(
-                args.anchor_domain.as_deref(),
-                args.transfer_server_sep0024.as_deref(),
-                "TRANSFER_SERVER_SEP0024",
-                "transfer_server_sep0024",
-                |sep1| sep1.transfer_server_sep0024.take(),
-            )
-            .await
-            {
-                Ok(resolved) => resolved,
-                Err(e) => {
-                    let (code, detail) = anchor_error_to_wire(&e);
-                    return Ok(crate::tools::common::business_error_result(code, detail));
-                }
-            };
         // The dispatch gate above matched `chain_id` to the profile's chain.
-        if let Err(result) = validate_sep24_chain_binding(
-            &args.chain_id,
-            &self.security_profile().chain_id,
-            anchor_network_passphrase.as_deref(),
-        ) {
-            return Ok(result);
-        }
+        let server = match resolve_transfer_server(
+            input,
+            self.security_profile().chain_id,
+            "TRANSFER_SERVER_SEP0024",
+            |sep1| sep1.transfer_server_sep0024.take(),
+            fetch,
+        )
+        .await
+        {
+            Ok(server) => server,
+            Err(refusal) => return Ok(refusal),
+        };
 
         // Build SEP-24 params: ONLY non-PII fields.
         // deposit_hint (AnchorAmount) maps to the SEP-24 wire `amount` parameter.
@@ -218,8 +237,8 @@ impl WalletServer {
         };
 
         let result = match start_sep24_interactive(
-            &transfer_server_sep0024,
-            anchor_domain_str.as_deref(),
+            &server.url,
+            server.anchor_domain.as_deref(),
             operation,
             &params,
             &args.jwt,
@@ -227,21 +246,11 @@ impl WalletServer {
         .await
         {
             Ok(result) => result,
-            Err(e) => {
-                let (code, detail) = anchor_error_to_wire(&e);
-                return Ok(crate::tools::common::business_error_result(code, detail));
-            }
+            Err(error) => return Ok(anchor_refusal(&error)),
         };
 
-        let output = json!({
-            "interactive_url": result.interactive_url,
-            "transaction_id": result.transaction_id,
-            "handoff_note": result.handoff_note,
-            "will_auto_open": false,
-            "operation": args.operation,
-            "asset_code": args.asset_code,
-        });
-
+        let output =
+            build_sep24_output(&result, &args.operation, &args.asset_code, &server.warnings);
         let envelope = stellar_agent_core::envelope::Envelope::ok(output);
         let json_str = envelope
             .to_json_pretty()
@@ -254,30 +263,23 @@ impl WalletServer {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Validates the resolved anchor's network passphrase against the requested
-/// chain, `requested_chain` parsed from the caller's `chain_id`.
-///
-/// Returns `Err(result)` with a ready-to-return business-error `CallToolResult`
-/// on an anchor/chain network mismatch (never a JSON-RPC protocol error).
-fn validate_sep24_chain_binding(
-    chain_id: &str,
-    requested_chain: &Caip2,
-    anchor_network_passphrase: Option<&str>,
-) -> Result<(), CallToolResult> {
-    let Some(anchor_passphrase) = anchor_network_passphrase else {
-        return Ok(());
-    };
-    let expected = requested_chain.network_passphrase();
-    if anchor_passphrase != expected {
-        return Err(crate::tools::common::business_error_result(
-            "sep24.chain_anchor_network_mismatch",
-            format!(
-                "chain_id {chain_id:?} expects network passphrase {expected:?}, \
-                 anchor declared {anchor_passphrase:?}"
-            ),
-        ));
-    }
-    Ok(())
+/// Builds the JSON output of a started session. `warnings` is always an array,
+/// empty when the anchor declares the chain of the call.
+fn build_sep24_output(
+    result: &Sep24InteractiveResult,
+    operation: &str,
+    asset_code: &str,
+    warnings: &[String],
+) -> serde_json::Value {
+    json!({
+        "interactive_url": result.interactive_url,
+        "transaction_id": result.transaction_id,
+        "handoff_note": result.handoff_note,
+        "will_auto_open": false,
+        "operation": operation,
+        "asset_code": asset_code,
+        "warnings": warnings,
+    })
 }
 
 #[cfg(test)]
@@ -290,7 +292,11 @@ mod tests {
     )]
 
     use super::*;
+    use crate::tools::common::assert_business_envelope;
+    use crate::tools::message_signing_tests::assert_refusal;
+    use crate::tools::sep6_deposit_info::tests::{ANCHOR, anchor_toml};
     use crate::tools::sep43_effects::tests::{Fixture, rate, rule};
+    use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 
     #[test]
     fn the_schema_offers_the_deposit_hint_and_claimable_balances_fields() {
@@ -328,15 +334,30 @@ mod tests {
             .stellar_sep24_interactive_url(Parameters(args))
             .await
             .unwrap();
-        crate::tools::message_signing_tests::assert_refusal(&result, "sep24.invalid_operation");
+        assert_refusal(&result, "sep24.invalid_operation");
         let json = serde_json::to_string(&result).unwrap();
         assert!(!json.contains("CREDMARKER7"));
         assert!(json.contains("operation must be 'deposit' or 'withdraw'"));
         assert_eq!(fx.usage("rate_limit").1, 0);
     }
 
-    /// With `max_calls = 1` a session whose transfer server does not resolve
-    /// stays counted, and the next call refuses before the resolution.
+    /// The arguments of a deposit with `anchor` as its one more argument.
+    fn deposit_args(anchor: Option<(&str, &str)>) -> Sep24InteractiveUrlArgs {
+        let mut args = json!({
+            "chain_id": "stellar:testnet",
+            "operation": "deposit",
+            "asset_code": "USDC",
+            "jwt": "fixture-token"
+        });
+        if let Some((field, value)) = anchor {
+            args[field] = json!(value);
+        }
+        serde_json::from_value(args).unwrap()
+    }
+
+    /// With `max_calls = 1` a call that asked an anchor stays counted when the
+    /// anchor declares another network, and the next call refuses before it
+    /// asks the anchor.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
@@ -347,76 +368,100 @@ mod tests {
             false,
         )])
         .await;
-        for code in ["anchor.invalid_domain", "policy.deny.rate_limit_exceeded"] {
-            let args = serde_json::from_value(serde_json::json!({
-                "chain_id": "stellar:testnet",
-                "operation": "deposit",
-                "asset_code": "USDC",
-                "jwt": "fixture-token"
-            }))
-            .unwrap();
+        let mut fetches = 0;
+        for code in [
+            "sep24.chain_anchor_network_mismatch",
+            "policy.deny.rate_limit_exceeded",
+        ] {
             let result = fx
                 .server
-                .stellar_sep24_interactive_url(Parameters(args))
+                .sep24_interactive_url_with(
+                    deposit_args(Some(("anchor_domain", ANCHOR))),
+                    async |_: &str| {
+                        fetches += 1;
+                        Ok(anchor_toml(Some(MAINNET_PASSPHRASE)))
+                    },
+                )
                 .await
                 .unwrap();
-            crate::tools::message_signing_tests::assert_refusal(&result, code);
+            assert_refusal(&result, code);
             assert_eq!(fx.usage("rate_limit").1, 1, "{code}");
+            assert_eq!(fetches, 1, "{code}");
         }
     }
 
-    /// Without an anchor domain or a direct URL the refusal names the argument
-    /// that supplies the transfer server.
+    /// A call that names no usable transfer server refuses with its code and
+    /// costs no quota.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
-    async fn a_missing_transfer_server_names_its_argument() {
-        stellar_agent_test_support::keyring_mock::install().unwrap();
-        let fixture = crate::tools::message_signing_tests::Fixture::new();
-        let args: Sep24InteractiveUrlArgs = serde_json::from_value(serde_json::json!({
-            "chain_id": "stellar:testnet",
-            "operation": "deposit",
-            "asset_code": "USDC",
-            "jwt": "fixture-token"
-        }))
-        .unwrap();
-        let result = fixture
-            .server()
-            .stellar_sep24_interactive_url(Parameters(args))
-            .await
-            .unwrap();
-        let (code, message, _text) = crate::tools::common::assert_business_envelope(&result);
-        assert_eq!(code, "anchor.invalid_domain");
-        assert_eq!(
-            message,
-            "either anchor_domain or transfer_server_sep0024 must be provided"
-        );
+    async fn a_refused_transfer_server_costs_no_quota() {
+        let fx = Fixture::new(vec![rule(
+            "stellar_sep24_interactive_url",
+            vec![rate(1)],
+            false,
+        )])
+        .await;
+        let no_public_name = "fetch failed at anchor_domain: the value must be a public host \
+                              name in lowercase, such as testanchor.stellar.org";
+        for (anchor, code, message) in [
+            (
+                None,
+                "anchor.invalid_domain",
+                "either anchor_domain or transfer_server_sep0024 must be provided",
+            ),
+            (
+                Some(("transfer_server_sep0024", "http://example.invalid")),
+                "anchor.invalid_direct_url",
+                "transfer server URL must use https://",
+            ),
+            (
+                Some(("anchor_domain", "bad/domain")),
+                "anchor.fetch_failed",
+                no_public_name,
+            ),
+            (
+                Some(("anchor_domain", "localhost")),
+                "anchor.fetch_failed",
+                no_public_name,
+            ),
+            (
+                Some(("anchor_domain", "127.0.0.1")),
+                "anchor.fetch_failed",
+                no_public_name,
+            ),
+        ] {
+            let result = fx
+                .server
+                .stellar_sep24_interactive_url(Parameters(deposit_args(anchor)))
+                .await
+                .unwrap();
+            let (got, text, _) = assert_business_envelope(&result);
+            assert_eq!((got.as_str(), text.as_str()), (code, message), "{anchor:?}");
+            assert_eq!(fx.usage("rate_limit").1, 0, "{anchor:?}");
+        }
     }
 
-    /// A direct transfer server URL is used as given, so a non-HTTPS URL is
-    /// refused by the anchor's URL guard before any request.
-    #[tokio::test]
-    #[serial_test::serial(keyring)]
-    #[serial_test::serial]
-    async fn a_direct_transfer_server_reaches_the_https_guard() {
-        stellar_agent_test_support::keyring_mock::install().unwrap();
-        let fixture = crate::tools::message_signing_tests::Fixture::new();
-        let args: Sep24InteractiveUrlArgs = serde_json::from_value(serde_json::json!({
-            "chain_id": "stellar:testnet",
-            "transfer_server_sep0024": "http://example.invalid",
-            "operation": "deposit",
-            "asset_code": "USDC",
-            "jwt": "fixture-token"
-        }))
-        .unwrap();
-        let result = fixture
-            .server()
-            .stellar_sep24_interactive_url(Parameters(args))
-            .await
-            .unwrap();
-        let (code, message, _text) = crate::tools::common::assert_business_envelope(&result);
-        assert_eq!(code, "anchor.invalid_direct_url");
-        assert_eq!(message, "transfer server URL must use https://");
+    /// The answer carries the session of the anchor and every warning.
+    #[test]
+    fn the_output_carries_the_session_and_the_warnings() {
+        let result = Sep24InteractiveResult {
+            interactive_url: "https://anchor.example/page".to_owned(),
+            transaction_id: "82fhs729f63dh0v4".to_owned(),
+            handoff_note: "note".to_owned(),
+        };
+        assert_eq!(
+            build_sep24_output(&result, "deposit", "USDC", &["not checked".to_owned()]),
+            json!({
+                "interactive_url": "https://anchor.example/page",
+                "transaction_id": "82fhs729f63dh0v4",
+                "handoff_note": "note",
+                "will_auto_open": false,
+                "operation": "deposit",
+                "asset_code": "USDC",
+                "warnings": ["not checked"],
+            })
+        );
     }
 
     /// The policy verdict precedes the operation and the anchor: each call here
@@ -427,8 +472,7 @@ mod tests {
     #[serial_test::serial]
     async fn a_policy_refusal_precedes_the_anchor_checks() {
         use crate::tools::{
-            common::{assert_business_envelope, tests::MockPolicyEngine},
-            message_signing_tests::{Fixture, assert_refusal},
+            common::tests::MockPolicyEngine, message_signing_tests::Fixture,
             vault::shared_step_tests::RequireApprovalEngine,
         };
         use std::sync::Arc;
@@ -551,39 +595,5 @@ mod tests {
         let wire_amount: Option<String> =
             hint.as_ref().map(AnchorAmount::as_str).map(str::to_owned);
         assert_eq!(wire_amount.as_deref(), Some("99.99"));
-    }
-
-    // ── chain binding tests ──────────────────────────────────────────────────
-
-    #[test]
-    fn sep24_chain_binding_allows_matching_anchor_network() {
-        let result = validate_sep24_chain_binding(
-            "stellar:testnet",
-            &Caip2::Testnet,
-            Some("Test SDF Network ; September 2015"),
-        );
-
-        assert!(
-            result.is_ok(),
-            "matching testnet chain_id and anchor passphrase must pass"
-        );
-    }
-
-    #[test]
-    fn sep24_chain_binding_rejects_testnet_chain_with_mainnet_anchor() {
-        let result = match validate_sep24_chain_binding(
-            "stellar:testnet",
-            &Caip2::Testnet,
-            Some("Public Global Stellar Network ; September 2015"),
-        ) {
-            Ok(()) => panic!("mainnet anchor passphrase must not satisfy stellar:testnet"),
-            Err(result) => result,
-        };
-
-        let (code, _message, _text) = crate::tools::common::assert_business_envelope(&result);
-        assert_eq!(
-            code, "sep24.chain_anchor_network_mismatch",
-            "mismatch must produce the typed SEP-24 chain-binding business error"
-        );
     }
 }

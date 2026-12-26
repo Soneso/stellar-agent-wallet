@@ -13,6 +13,7 @@ use stellar_agent_core::{
     },
 };
 use stellar_agent_network::{
+    StellarRpcClient, operational,
     sep41::build_sep41_transfer_invoke,
     signing::Signer,
     simulated_resources::{
@@ -26,7 +27,7 @@ use stellar_baselib::{
     transaction::TransactionBehavior,
     transaction_builder::{TransactionBuilder, TransactionBuilderBehavior},
 };
-use stellar_rpc_client::{Client, SimulateTransactionResponse};
+use stellar_rpc_client::SimulateTransactionResponse;
 use stellar_strkey::Strkey;
 use stellar_xdr::{
     AccountId, ContractId, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization, HostFunction,
@@ -53,7 +54,8 @@ pub trait SponsoredRpc: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns a bounded, redacted simulation error.
+    /// Returns `network.rpc_credential_refused` when the endpoint refuses the
+    /// credential, and a bounded, redacted simulation error otherwise.
     async fn simulate(
         &self,
         envelope: &TransactionEnvelope,
@@ -67,20 +69,17 @@ pub trait SponsoredRpc: Send + Sync {
     async fn latest_ledger(&self) -> Result<u32, MppError>;
 }
 
-/// Production [`SponsoredRpc`] backed by `stellar-rpc-client`.
+/// Production [`SponsoredRpc`] backed by the wallet's Stellar RPC client.
 pub struct StellarSponsoredRpc {
-    client: Client,
+    client: StellarRpcClient,
 }
 
 impl StellarSponsoredRpc {
-    /// Creates a client for the profile-selected RPC URL.
-    ///
-    /// # Errors
-    ///
-    /// Returns `mpp.simulation_failed` when the URL cannot construct a client.
-    pub fn new(rpc_url: &str) -> Result<Self, MppError> {
-        let client = Client::new(rpc_url).map_err(|_error| simulation_error())?;
-        Ok(Self { client })
+    /// Wraps `client`. The caller builds it from the wallet profile, so it
+    /// carries the profile's RPC credential.
+    #[must_use]
+    pub const fn new(client: StellarRpcClient) -> Self {
+        Self { client }
     }
 }
 
@@ -90,19 +89,18 @@ impl SponsoredRpc for StellarSponsoredRpc {
         &self,
         envelope: &TransactionEnvelope,
     ) -> Result<SimulateTransactionResponse, MppError> {
-        stellar_agent_network::retry::retry_preflight_busy(None, || {
-            self.client.simulate_transaction_envelope(envelope, None)
-        })
-        .await
-        .map_err(|_error| simulation_error())
+        // The client retries a busy endpoint itself.
+        self.client
+            .simulate_transaction_envelope(envelope)
+            .await
+            .map_err(|error| MppError::from_read(&error, simulation_error))
     }
 
     async fn latest_ledger(&self) -> Result<u32, MppError> {
         self.client
-            .get_latest_ledger()
+            .read_latest_ledger(operational::readiness_deadline())
             .await
-            .map(|latest| latest.sequence)
-            .map_err(|_error| simulation_error())
+            .map_err(|error| MppError::from_read(&error, simulation_error))
     }
 }
 
@@ -936,9 +934,8 @@ pub(crate) mod tests {
                 .build_for_simulation()
                 .to_envelope()
                 .expect("envelope");
-            let rpc = StellarSponsoredRpc {
-                client: stellar_rpc_client::Client::new(&server.uri()).expect("client"),
-            };
+            let rpc =
+                StellarSponsoredRpc::new(StellarRpcClient::new(&server.uri()).expect("client"));
             let result = rpc.simulate(&envelope).await;
             if busy == 1 {
                 assert_eq!(result.expect("simulation").latest_ledger, 123);

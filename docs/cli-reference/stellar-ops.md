@@ -98,6 +98,8 @@ Staged `pay` and `claim` check floors only on standard testnet.
 The additional trustline floor read includes the requested trustline.
 Typed classic floor denials retain their code and use
 `<verb> operation denied by operator policy` as the CLI message.
+The message of an `account.unread` denial adds
+`; the operation can be repeated after 300 seconds`.
 At the mainnet signature stage, the message also says:
 `The signature was withheld and nothing was sent.`
 
@@ -171,7 +173,7 @@ Creates a new Stellar account in one of two mutually exclusive modes: a sponsore
 - Policy (sponsored mode only): After `--starting-balance`, the new account's public key and `--sponsor` are validated and before signing, the sponsored `CreateAccount` is evaluated against `--profile`'s policy engine. This is the same evaluation the `stellar_create_account` MCP tool runs. When no profile was named and no `default.toml` exists, an in-memory `Noop`-engine testnet profile is synthesized. So sponsored mode works without an authored profile file until an operator opts into `policy.engine = "v1"`. A profile named through `--profile` or `STELLAR_AGENT_PROFILE` whose file does not exist is refused (`profile.load_failed`). A profile file whose owner-key coordinate names a different profile is refused (`profile.name_mismatch`). Friendbot mode is not gated: it debits no wallet-held funds.
 - Network: Default builds enable the `mainnet-write` feature and admit configured mainnet sponsored creation. Builds with `--no-default-features` refuse it with `network.mainnet_write_forbidden`. Both builds admit configured protected testnet sponsorship. Friendbot mode refuses mainnet with `network.friendbot_mainnet_forbidden` and protected testnet with `profile.protected_writes_unavailable`. Friendbot funding is testnet-only. The Friendbot server pays its starting balance to an existing account below it. An HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case, exits `1` with `network.friendbot_account_already_funded`. The latter can follow an earlier creation attempt. Check the account balance before continuing.
 - Account identity: Provide the new account's G-strkey as the positional argument, or pass `--generate` to mint a fresh ed25519 keypair in-process. Exactly one is required.
-- Secret-key discipline: `--generate` returns the new S-strkey only in the `data.secret_key` field of a successful JSON output. It is never logged. `--generate` with `--output table` refuses with `accounts.create.generate_requires_json`, because the table does not show the secret. A run that fails after the send returns no secret, although the account can exist. To exclude that loss, create and save the key first and pass its G-strkey. Capture the secret from the JSON output and store it securely. The command output holds the seed, so do not write it to a log or a shared terminal.
+- Secret-key discipline: `--generate` returns the new S-strkey only in JSON output: in `data.secret_key`, or in `error.details.secret_key` when the run fails after its request was sent. It is never logged. `--generate` with `--output table` refuses with `accounts.create.generate_requires_json`, because the table does not show the secret. A run that fails after the send or the Friendbot request can still create the account. Its error then holds the secret in `error.details.secret_key` and the G-strkey in `error.details.account_id`. An earlier failure returns no key. An interrupted run and an output that cannot be written lose the secret. To exclude that loss, create and save the key first and pass its G-strkey. Capture the secret from the JSON output and store it securely. The command output holds the seed, so do not write it to a log or a shared terminal.
 
 Sponsored creation on a protected profile requires an existing destination G-strkey,
 because a retry with `--generate` would name another account.
@@ -192,7 +194,7 @@ Argument groups (enforced by the parser):
 | Flag / arg | Meaning | Required | Default |
 |---|---|---|---|
 | `<NEW_G_STRKEY>` (positional) | G-strkey of the account to create | one of the account group | none |
-| `--generate` | Generate a fresh ed25519 keypair in-process; only successful JSON output returns the S-strkey, so `--output table` is refused | one of the account group | `false` |
+| `--generate` | Generate a fresh ed25519 keypair in-process; only JSON output returns the S-strkey, so `--output table` is refused | one of the account group | `false` |
 | `--profile <NAME>` | Profile supplying the chain and endpoints for either funding mode | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--sponsor <G_STRKEY>` | Sponsor/source account for the `CreateAccount` op | one of the mode group | none |
 | `--starting-balance <AMOUNT>` | Starting balance with explicit units, e.g. `"5 XLM"` (bare numbers rejected); at least two base reserves (1 XLM) | sponsored mode | none |
@@ -706,6 +708,7 @@ Funds a testnet or futurenet account via the Stellar Friendbot HTTP endpoint.
 - Signing: No local signing or key access; Friendbot funds the account.
 - Network: `mainnet` is refused at dispatch with `network.friendbot_mainnet_forbidden` before any HTTP call.
 - Results: Funding success exits `0`; funding errors exit `1` with the error code in a JSON envelope for `--output json` or the [error line](index.md#output-format) for `--output table`. Unless `--friendbot-url-unchecked` is set, the URL must use HTTPS on `friendbot.stellar.org` or `friendbot-futurenet.stellar.org`, without embedded credentials.
+  The command follows no redirect: a redirecting endpoint returns `network.rpc_unreachable` with its HTTP status.
   A successful response must contain a 64-digit hexadecimal transaction hash; otherwise the command returns `network.rpc_unreachable`.
   It then polls the account through RPC, returning `network.friendbot_funding_not_confirmed` if the final poll finds no account; other errors propagate unchanged.
   `data.funding_confirmed_after_ms` measures this verification time, excluding the Friendbot request; it does not measure a balance increase or transaction finality.
@@ -1206,7 +1209,8 @@ to the endpoint check. Then the verb asks the endpoint what became of the transa
 A `FAILED` answer without a held reservation is an unauthenticated report, so
 the clear proceeds on the acknowledgement. An endpoint that cannot answer is
 refused under the same code: a transaction still in flight is exactly the case
-in which an operator's decision can be wrong. For a protected exposure, every
+in which an operator's decision can be wrong. An endpoint that answers HTTP 401
+or 403 refuses with `network.rpc_credential_refused` instead. For a protected exposure, every
 mainnet one and a protected testnet one, the verb first requires the
 profile's enablement to verify once the target is selected. Without it, for
 example when the signed policy has no `[protections]` or `[mainnet]` table or the stored `rpc_url` or
@@ -1218,7 +1222,8 @@ stays uncleared after its profile is switched to standard. The verb then asks th
 enablement binds, first for its network identity and then about the
 transaction. An oracle that cannot be reached, or does not answer by the
 verb's deadline, refuses with `network.rpc_unreachable`, and the message names
-the cause. An oracle that answers with a network other than the exposure's
+the cause. An oracle that answers HTTP 401 or 403 refuses with
+`network.rpc_credential_refused`. An oracle that answers with a network other than the exposure's
 chain, or an unsupported protocol, refuses with `submission.not_clearable`. The verb also refuses an
 oracle's `SUCCESS`, and its `FAILED` for a held reservation, with
 `submission.not_clearable`. A reservation with
@@ -1239,9 +1244,11 @@ On either network, a recorded zero bound requires `--acknowledge-unbounded` besi
 `--acknowledge`. Without a window record, a protected exposure needs both flags
 for a sent `pending`, `ambiguous` or `failed` receipt without a time bound.
 This states that the transaction can still apply and its unlinked untimed window entries stop counting.
-The clear row records `unbounded_exposure: true`. Otherwise, while a sent
-`pending` transaction's bound is still open, wait for it to pass or run `tx status`.
-Every other record takes `--acknowledge`.
+The clear row records `unbounded_exposure: true`. Otherwise, while the bound of a
+sent `pending`, `ambiguous` or unheld `failed` receipt is still open, wait for it to
+pass or run `tx status`. The same applies to a hold without a receipt.
+Every other record takes `--acknowledge`. So does an `ambiguous` receipt without a
+hold that carries the accounting expiry of the verified window: it clears without a wait.
 
 With `--acknowledge`, after any operation preflight, the verb takes the audit writer, restores a missing
 receipt from its reservation, reconciles the submission the way `tx status`
@@ -1251,7 +1258,7 @@ does, and decides:
 |---|---|
 | The reconciled outcome could not be recorded on its receipt | Refused with `submission.record_unavailable`, naming the receipt-store error. Run `stellar-agent tx status` again. |
 | The receipt disagrees with its reconciliation or with the verified accounting decision | Refused with `submission.record_unavailable`. Run `stellar-agent tx status` again. |
-| For an ordinary testnet exposure, a reconciliation read of the endpoint failed, a ledger-time read failed for a sent submission whose hold or receipt carries a time bound, and the reservation stood | Refused with `network.rpc_unreachable`. Nothing changes. |
+| For an ordinary testnet exposure, a reconciliation read of the endpoint failed, a ledger-time read failed for a sent submission whose hold or receipt carries a time bound, and the reservation stood | Refused with `network.rpc_unreachable`, or with `network.rpc_credential_refused` for an HTTP 401 or 403 answer. Nothing changes. |
 | An authenticated hold without a time bound, whatever its receipt records, without `--acknowledge-unbounded` | Refused with `submission.unbounded_exposure`. Pass both acknowledgement flags to clear and record the exposure. |
 | An authenticated hold without a time bound, with both acknowledgement flags | The receipt is cleared and the hold's entries marked cleared, whatever the endpoint or the oracle reported. Unlinked untimed window entries stop counting; bound signed-intent legs stay charged. A receipt that records an outcome keeps it until the clear, and an endpoint answer reconciliation did not record is the row's `evidence`. |
 | Authenticated accounting expiry, identified by its decision identifier. | Accounting expiry leaves the chain outcome unknown. Its audit event uses the authenticated decision identifier. The expiry commits the accounting disposition before the clear, and the clear row records the acknowledgement. |
@@ -1263,8 +1270,8 @@ does, and decides:
 Every oracle read of the verb ends by one deadline: the profile's
 `submit_timeout_seconds`, counted from before the verb's first endpoint
 request. A timeout no deadline can represent refuses with
-`validation.config_invalid` naming `submit_timeout_seconds` before any
-request. For a protected exposure the pre-check sends three kinds of request.
+`validation.config_invalid` naming `submit_timeout_seconds` before the verb
+opens the receipt store or sends a request. For a protected exposure the pre-check sends three kinds of request.
 It sends `getTransaction` to the primary endpoint, then `getNetwork` to the
 oracle, retried until the deadline, then `getTransaction` to the oracle. The
 oracle must report the exposure's chain: mainnet, or testnet under the

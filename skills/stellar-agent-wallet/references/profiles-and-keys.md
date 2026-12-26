@@ -98,7 +98,9 @@ and `profile enable-mainnet` require an explicit `--profile <NAME>`. `fees stats
 was given and no `default.toml` exists yet, both fall back to an in-memory
 testnet configuration: the MCP server so it can still serve read-only
 requests, the CLI so `pay`, `claim`, and `accounts create` work before any
-profile is authored. This fallback is never written to disk, and a profile that
+profile is authored. A `default.toml` that exists but cannot be read, or a link
+without a target in its place, is refused and never replaced by the fallback.
+This fallback is never written to disk, and a profile that
 was named but has no file is refused by the CLI and the MCP server rather than replaced by
 it.
 
@@ -120,6 +122,18 @@ file carrying such a name cannot be selected. Recover with
 steps that command prints. The signer binding, keyring coordinates, and signed
 policy scope name the profile they serve. Renaming or copying the file does not
 transfer them to the new profile.
+
+Two valid names can share state files. In the names of the audit log, the
+spending-window file, and the profile lock, each character other than a letter,
+a digit, `_`, or `-` becomes `_`, so `a.b` and `a_b` share them. `profile init`
+refuses a new name whose state files another profile uses, with
+`validation.profile_state_name_taken`, or with `profile.deletion_pending` while an
+interrupted deletion still holds those files. In a pair that exists already, only the
+profile that wrote the spending window can use it.
+
+One command at a time changes a profile file. A command that finds the lock of the
+file held tries again for a moment, then exits `1` with `profile.busy` and does
+not write its change. The changes keep the comments and the order of the file.
 
 A profile file is bound to its name by its keyring coordinates. Renaming or
 copying `<a>.toml` to `<b>.toml` does not create profile `b`; the CLI and the
@@ -596,22 +610,25 @@ A client reads the key from the keyring when it is built for the role's URL from
 A URL that differs by any byte, such as a CLI flag or the `stellar_fee_stats` `rpc_url` input, gets no credential, and no keyring entry is opened.
 A standard testnet environment overlay of the role's URL keeps the credential, because the loader checked the record against the merged URL.
 
-These commands send the primary credential: `pay`, `claim`, `accounts create --sponsor`, `trustline`, `pool init`, `pool list`, `tx status`, `tx receipt clear`, and `fees stats` when `--profile` or `STELLAR_AGENT_PROFILE` names a profile.
+These commands send the primary credential: `pay`, `claim`, `accounts create --sponsor`, `trustline`, `pool init`, `pool list`, `mpp charge authorize`, `mpp settlement reconcile`, `tx status`, `tx receipt clear`, and `fees stats` when `--profile` or `STELLAR_AGENT_PROFILE` names a profile.
 The MCP classic tools send it too: `stellar_pay`, `stellar_create_account`, `stellar_trustline`, `stellar_claim` and their commits, `stellar_balances`, `stellar_transaction_status`, `stellar_fee_stats`, and the x402 tools.
+`stellar_sep47_discover`, `stellar_sep48_preview_invocation`, `stellar_mpp_charge_prepare`, `stellar_mpp_charge_commit`, and `stellar_mpp_reconcile_transaction` send it on every read.
 The cross-check witness sends the oracle credential.
 `balances` takes `--rpc-url` without a profile and sends none.
-The Friendbot path of `accounts create`, `stellar_friendbot`, and the smart-account, DeFi, and MPP commands and tools send none either.
+The Friendbot path of `accounts create`, `stellar_friendbot`, and the smart-account and DeFi commands and tools send none either.
 The SEP-43 transaction and auth-entry tools send the primary credential on their endpoint probe, signer-set reads, and account reads, and `stellar_sep43_sign_and_submit_transaction` sends it with its submission.
 
 A missing entry reports `auth.keyring_not_found`.
 A stored value that is empty, longer than 1024 bytes, or holds a control character reports `network.rpc_credential_refused`.
-An HTTP 401 or 403 on the endpoint identity check, account read, signer-set read, or fee-stats read reports the same code without retrying.
+So does a value of `.` or `..` for a path placement, because a URL path drops it.
+An HTTP 401 or 403 on a read or a simulation reports the same code without retrying.
+The send reports `submission.tx_timeout` instead, which names the transaction hash, and the confirmation poll asks again until the submit timeout.
 The readiness check instead reports `network.endpoint_not_ready` for HTTP 401 or 403, also without retrying.
 The network layer reports a JSON-RPC error object from the primary endpoint as `network.rpc_unreachable` on a read before a submission is recorded.
 A command or tool that wraps such a read reports its own code instead, for example `trustline.source_account_fetch_failed` for the source account read of CLI `trustline`.
 On the endpoint identity check the network layer reports `network.endpoint_identity_unavailable`, and from the oracle `network.witness_unavailable`.
 The readiness check before a classic write also reports `network.endpoint_not_ready` when the endpoint is unhealthy or its latest ledger closed more than 60 seconds from the host clock.
-The network layer reports a recorded send whose outcome it cannot determine as `submission.tx_timeout`.
+The network layer reports a send whose outcome it cannot determine as `submission.tx_timeout`.
 The confirmation poll retries a JSON-RPC error until the submit timeout, which reports the same code.
 The network layer reports a server hash that differs from the local one as `submission.hash_mismatch`.
 The client removes the stored value and the form it sends from every error text it returns, before it shortens URLs to host and port.
@@ -619,8 +636,8 @@ A key the endpoint re-encodes, truncates, or splits is not caught.
 
 ### Channel-pool state
 
-`pool init` writes these three fields and changes no other key. It writes the
-whole file again, with keys sorted within each table and comments dropped.
+`pool init` writes these three fields and changes no other key. The rest of the
+file keeps its comments and its order.
 They hold public data; the pool master seed stays in the keyring.
 
 | Field | Type | Required | Default | Description |
@@ -1034,9 +1051,9 @@ environment snapshot. Local expected-address and raw-pin refusals precede keyrin
 initialization. Repair classifies its single stored identity snapshot before
 reading any seed. A profile without an enrolled signer holds the placeholder `"default"` in
 `mcp_signer_default.account`; enrollment replaces it with the derived address
-before it writes the keyring entry. That write changes only `account` and
-writes the whole profile file again, with keys sorted within each table and
-comments dropped. A refused keyring write leaves `account` set to the new
+before it writes the keyring entry. That write changes only `account`; comments
+and order of the file stay. While another command changes the file, it refuses
+with `profile.busy`; run the command again. A refused keyring write leaves `account` set to the new
 address; once the keyring is reachable, a re-run with the same seed completes
 the enrollment. A profile whose `account` already pins a G-strkey, from a
 prior enrollment or set by hand, is left untouched, and enrollment refuses if

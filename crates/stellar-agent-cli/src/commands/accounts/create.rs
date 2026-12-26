@@ -59,10 +59,13 @@
 //! in-process: `OsRng` fills a 32-byte seed held in `Zeroizing`, and
 //! `SigningKey::from_bytes` builds the key from it. The output envelope
 //! carries the G-strkey (public) in `data.account_id` and the S-strkey
-//! (secret) in `data.secret_key`. The S-strkey is NEVER emitted in table-mode
-//! output or in any `tracing` event, so `--generate` with `--output table`
-//! refuses with `accounts.create.generate_requires_json` before the profile is
-//! loaded.
+//! (secret) in `data.secret_key`. A failure after the send or the Friendbot
+//! request can leave a created account, so its envelope carries both in
+//! `error.details`; an earlier failure carries neither. An interrupted run and
+//! a stdout that cannot be written still lose the key. The S-strkey is NEVER
+//! emitted in table-mode output or in any `tracing` event, so `--generate` with
+//! `--output table` refuses with `accounts.create.generate_requires_json`
+//! before the profile is loaded.
 //!
 //! ## Mutual exclusivity
 //!
@@ -151,13 +154,15 @@ use stellar_agent_core::error::{NetworkError, ValidationError, WalletError};
 use stellar_agent_core::profile::protections::refuse_unsupported_write;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::cross_check::{CrossCheckOutcome, CrossCheckView};
-use stellar_agent_network::payment::{Creation, Request};
+use stellar_agent_network::payment::{Creation, PaymentError, Request};
 use stellar_agent_network::{
-    FriendbotResult, NetworkContext, fund_with_friendbot, init_platform_keyring_store,
+    FriendbotError, FriendbotResult, NetworkContext, fund_with_friendbot,
+    init_platform_keyring_store,
 };
 use zeroize::Zeroizing;
 
 use crate::commands::pay::{PaymentFlags, payment_error, run_payment};
+use crate::commands::submission_record::RECONCILE_VERB;
 use crate::common::business_entry::{entry_business_id, print_replay};
 use crate::common::help;
 use crate::common::network::{
@@ -167,7 +172,9 @@ use crate::common::profile_access::{
     ProfileOrigin, injected_profile_load, load_profile_or_synthesize_testnet_with,
 };
 use crate::common::protected_write::mainnet_write_build_refusal;
-use crate::common::render::{print_error, render_json};
+use crate::common::render::{
+    details_object, print_error, print_success, push_sentence, render_json,
+};
 use crate::common::{ResolvedProfileName, resolve_profile_name};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -186,8 +193,8 @@ const DEFAULT_FRIENDBOT_URL: &str = "https://friendbot.stellar.org";
 /// Serialises to `"sponsored"` / `"friendbot"` (lowercase). Round-trip tests
 /// verify the serialised form.
 ///
-/// The table arm of `print_success` matches every variant without a `_` arm,
-/// so a new variant needs its own table rendering.
+/// `render_table` matches every variant without a `_` arm, so a new variant
+/// needs its own table rendering.
 #[non_exhaustive]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -229,8 +236,8 @@ struct CreateAccountResult {
     ///
     /// This field is the operator's only copy of the newly-generated private
     /// key. On its way to the operator it transits multiple non-zeroised
-    /// heap allocations (serde serialisation buffers, the `String` passed
-    /// to `println!`, OS stdout buffers). Operational consequences:
+    /// heap allocations (this field, the serialized JSON, its escaped copy,
+    /// the stdout buffer). Operational consequences:
     ///
     /// - **Terminal scrollback** retains the S-strkey until cleared.
     /// - **Log aggregators** that ingest stdout keep the secret indefinitely.
@@ -572,14 +579,12 @@ fn resolve_new_account(args: &CreateArgs) -> Result<NewAccount, WalletError> {
         .to_string()
         .to_string();
 
-    // The seed copy is held in `Zeroizing`, and `PrivateKey` zeroizes its
-    // bytes on drop; they are also cleared explicitly below. The S-strkey is
-    // copied into a `Zeroizing<String>`. The encoded string that `to_string`
-    // returns is a separate stack temporary that is not zeroized.
     let seed: Zeroizing<[u8; 32]> = Zeroizing::new(signing_key.to_bytes());
     let mut private_key = stellar_strkey::ed25519::PrivateKey(*seed);
-    let s_strkey: Zeroizing<String> =
-        Zeroizing::new(private_key.as_unredacted().to_string().as_str().to_owned());
+    let mut encoded = Zeroizing::new(Default::default());
+    private_key.as_unredacted().write_string(&mut encoded);
+    let mut s_strkey = Zeroizing::new(String::with_capacity(encoded.len()));
+    s_strkey.push_str(&encoded);
     zeroize::Zeroize::zeroize(&mut private_key.0);
     // signing_key drops here via ZeroizeOnDrop.
     drop(signing_key);
@@ -624,7 +629,7 @@ async fn run_friendbot(
 
 async fn run_friendbot_with<F>(context: &NetworkContext, args: &CreateArgs, fund: F) -> i32
 where
-    F: AsyncFnOnce(&str, &str, &str, &str) -> Result<FriendbotResult, WalletError>,
+    F: AsyncFnOnce(&str, &str, &str, &str) -> Result<FriendbotResult, FriendbotError>,
 {
     // No operator-policy gate here: Friendbot mode funds the account from
     // the external testnet faucet and debits no wallet-held funds, so there is
@@ -654,14 +659,19 @@ where
         Ok(fb_result) => {
             let mut result = build_friendbot_result(&new_account, &fb_result);
             result.business_id.clone_from(&args.business_id);
-            let envelope = Envelope::ok(result);
-            print_success(&envelope, args.output);
-            0
+            print_success(&mut std::io::stdout(), result, args.output, render_table)
         }
-        Err(e) => {
-            let envelope = Envelope::<()>::err(&e);
-            print_error(&envelope, args.output);
-            1
+        Err(FriendbotError {
+            error,
+            request_sent,
+        }) => {
+            let envelope = Envelope::<()>::err(&error);
+            if request_sent {
+                print_unsettled_failure(envelope, &new_account, args.output)
+            } else {
+                print_error(&envelope, args.output);
+                1
+            }
         }
     }
 }
@@ -792,12 +802,24 @@ pub(crate) async fn run_admitted(
                 cross_check: created.cross_check.as_ref().map(CrossCheckOutcome::view),
                 business_id: args.business_id.clone(),
             };
-            print_success(&Envelope::ok(result), args.output);
-            0
+            print_success(&mut std::io::stdout(), result, args.output, render_table)
         }
         Err(error) => {
-            print_error(&payment_error(error, "accounts create"), args.output);
-            1
+            // From the send on, every failure names the signed envelope. A
+            // refusal or a FAILED report is one endpoint's word, so it counts
+            // as unsettled too.
+            let sent = matches!(
+                &error,
+                PaymentError::Submission(e, _)
+                    if e.signed_request().is_some_and(|request| request.envelope_hash.is_some())
+            );
+            let envelope = payment_error(error, "accounts create");
+            if sent {
+                print_unsettled_failure(envelope, &made.take(), args.output)
+            } else {
+                print_error(&envelope, args.output);
+                1
+            }
         }
     }
 }
@@ -806,66 +828,76 @@ pub(crate) async fn run_admitted(
 // Output helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn sponsored_success_lines(result: &CreateAccountResult) -> Vec<String> {
+/// Renders a result as its `--output table` lines, with the transaction hash
+/// as first-8-last-8. The secret key is never among them.
+fn render_table(result: &CreateAccountResult) -> std::io::Result<String> {
     let hash = result
         .tx_hash
         .as_deref()
         .map(stellar_agent_network::submit::redact_tx_hash)
         .unwrap_or_default();
-    let ledger = result.ledger.unwrap_or_default();
-    let mut lines = vec![
-        format!(
-            "Account created (sponsored): {}  tx_hash {hash}  ledger {ledger}",
+    let mut lines = match result.mode {
+        CreateMode::Sponsored => vec![
+            format!(
+                "Account created (sponsored): {}  tx_hash {hash}  ledger {}",
+                result.account_id,
+                result.ledger.unwrap_or_default()
+            ),
+            crate::render::table::render_selected_fee_line(
+                result.selected_fee_per_op_stroops,
+                result.selected_fee_percentile.as_deref(),
+            ),
+        ],
+        CreateMode::Friendbot => vec![format!(
+            "Account created (friendbot): {}  tx_hash {hash}",
             result.account_id
-        ),
-        crate::render::table::render_selected_fee_line(
-            result.selected_fee_per_op_stroops,
-            result.selected_fee_percentile.as_deref(),
-        ),
-    ];
+        )],
+    };
     if let Some(cross_check) = &result.cross_check {
         lines.push(cross_check.text_line());
     }
     if let Some(business_id) = &result.business_id {
         lines.push(format!("business_id {business_id}"));
     }
-    lines
+    Ok(lines.join("\n"))
 }
 
-fn print_success(envelope: &Envelope<CreateAccountResult>, format: OutputFormat) {
-    match format {
-        OutputFormat::Table => {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            if let Some(result) = &envelope.data {
-                match &result.mode {
-                    CreateMode::Sponsored => {
-                        println!("{}", sponsored_success_lines(result).join("\n"));
-                    }
-                    CreateMode::Friendbot => {
-                        use stellar_agent_network::submit::redact_tx_hash;
-                        let hash = result
-                            .tx_hash
-                            .as_deref()
-                            .map(redact_tx_hash)
-                            .unwrap_or_default();
-                        println!(
-                            "Account created (friendbot): {}  tx_hash {}",
-                            result.account_id, hash
-                        );
-                        if let Some(business_id) = &result.business_id {
-                            println!("business_id {business_id}");
-                        }
-                        // secret_key is NEVER emitted in table mode.
-                    } // `CreateMode` is `#[non_exhaustive]` but defined same-crate;
-                      // the compiler enforces exhaustiveness here without a `_` arm.
-                      // A future variant added in this crate forces an explicit
-                      // table-arm decision rather than silently falling through to
-                      // JSON.
-                }
-            }
-        }
-        _ => render_json(envelope),
-    }
+/// Prints the failure `envelope` of a run that asked for the account to be
+/// created, and returns the exit code `1`.
+///
+/// The request can still take effect, so a key that `--generate` made goes
+/// out with the failure, in `error.details`, and the message says to store
+/// it. The key is added to a serialized copy: [`Envelope`] derives `Debug`,
+/// so the key never enters one. No event may carry that copy.
+fn print_unsettled_failure(
+    mut envelope: Envelope<()>,
+    account: &NewAccount,
+    output: OutputFormat,
+) -> i32 {
+    let (Some(secret), Some(error)) = (&account.secret, envelope.error.as_mut()) else {
+        print_error(&envelope, output);
+        return 1;
+    };
+    let details = details_object(error.details.take());
+    let next = match details.get("tx_hash").and_then(serde_json::Value::as_str) {
+        Some(hash) => format!("run `{RECONCILE_VERB} {hash}`"),
+        None => "check the transaction or the account".to_owned(),
+    };
+    push_sentence(
+        &mut error.message,
+        &format!(
+            "The transaction can still take effect. Store `error.details.secret_key` now, then \
+             {next}. A new run creates another key."
+        ),
+    );
+    error.details = Some(details.into());
+    let mut failure = serde_json::json!(envelope);
+    let details = &mut failure["error"]["details"];
+    details["account_id"] = account.g_strkey.as_str().into();
+    details["secret_key"] = secret.as_str().into();
+    // `--generate` refuses table output, so a run with a key prints JSON.
+    render_json(&failure);
+    1
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2346,14 +2378,265 @@ pub(crate) mod tests {
             run_with_dependencies(&args, crate::test_rpc::absent_profile_file, || Ok(())).await;
         let data = &crate::test_rpc::last_rendered()["data"];
         assert_eq!(code, 0, "{data}");
-        let secret = data["secret_key"].as_str().expect("the generated secret");
+        assert_carries_the_key(data);
+        let sent = crate::test_rpc::sent_envelopes(&server).await;
+        assert_eq!(funded_account(&sent[0]), data["account_id"]);
+    }
+
+    /// Asserts that `value` names an account and the secret key that opens it.
+    fn assert_carries_the_key(value: &serde_json::Value) {
+        let secret = value["secret_key"].as_str().expect("the generated secret");
         let secret = stellar_strkey::ed25519::PrivateKey::from_string(secret).unwrap();
-        let account = data["account_id"].as_str().unwrap();
+        let account = value["account_id"].as_str().unwrap();
         let account = stellar_strkey::ed25519::PublicKey::from_string(account).unwrap();
         let derived = ed25519_dalek::SigningKey::from_bytes(&secret.0).verifying_key();
         assert_eq!(derived.to_bytes(), account.0);
-        let sent = crate::test_rpc::sent_envelopes(&server).await;
-        assert_eq!(funded_account(&sent[0]), data["account_id"]);
+    }
+
+    /// Runs a failing `--generate` command under a capture of every event, and
+    /// returns its envelope. No event holds the key the envelope carries.
+    fn logged_failure<F: Future<Output = i32>>(run: impl FnOnce() -> F) -> serde_json::Value {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        crate::common::render::take_rendered_for_test();
+        let mut code = 0;
+        let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
+            code = runtime.block_on(run());
+        });
+        let value = crate::test_rpc::last_rendered();
+        assert_eq!(code, 1, "{value}");
+        if let Some(secret) = value["error"]["details"]["secret_key"].as_str() {
+            assert!(!logs.is_empty(), "the capture sees the events of the run");
+            assert!(!logs.contains(secret), "an event holds the key");
+        }
+        value
+    }
+
+    /// Asserts whether the failure `value` keeps the generated key, and that
+    /// its message says to store it, then to take the step `next`.
+    fn assert_failure_keeps_the_key(case: &str, value: &serde_json::Value, next: Option<&str>) {
+        let error = &value["error"];
+        let message = error["message"].as_str().unwrap();
+        let Some(next) = next else {
+            assert!(
+                error["details"].get("secret_key").is_none(),
+                "{case}: {message}"
+            );
+            assert!(!message.contains("secret_key"), "{case}: {message}");
+            return;
+        };
+        assert_carries_the_key(&error["details"]);
+        assert!(
+            message.ends_with(&format!(
+                ". The transaction can still take effect. Store `error.details.secret_key` now, \
+                 then {next}. A new run creates another key."
+            )),
+            "{case}: {message}"
+        );
+    }
+
+    /// Every failure from the send on keeps the generated key: a timeout, and
+    /// a refusal or a `FAILED` report, which are one endpoint's word. The
+    /// submission's own endpoint check and signer read precede the send, and
+    /// their failures end as `PaymentError::Submission` too, but keep no key.
+    #[test]
+    #[serial_test::serial]
+    fn a_sponsored_failure_keeps_the_key_from_the_send_on() {
+        use serde_json::json;
+        use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+        use stellar_agent_test_support::signed_envelope::send_transaction_hash_hex;
+
+        /// The request of the submission after the one of the build, which
+        /// asks the same method first.
+        const IN_SUBMISSION: usize = 1;
+
+        let seed = [0x86; 32];
+        let answers = [
+            (
+                "getTransaction",
+                0,
+                json!({ "status": "NOT_FOUND", "latestLedger": 1006, "oldestLedger": 1 }),
+                "submission.tx_timeout",
+                true,
+            ),
+            (
+                "sendTransaction",
+                0,
+                json!({ "status": "ERROR", "latestLedger": 1001,
+                    "latestLedgerCloseTime": "1700000000",
+                    // `txBAD_SEQ`
+                    "errorResultXdr": "AAAAAAAAAGT////7AAAAAA==" }),
+                "submission.tx_malformed",
+                true,
+            ),
+            (
+                "getTransaction",
+                0,
+                json!({ "status": "FAILED", "ledger": 1005, "latestLedger": 1006,
+                    "oldestLedger": 1 }),
+                "ledger.op_failed",
+                true,
+            ),
+            (
+                "getNetwork",
+                IN_SUBMISSION,
+                json!({}),
+                "network.endpoint_identity_unavailable",
+                false,
+            ),
+            (
+                "getLedgerEntries",
+                IN_SUBMISSION,
+                json!({}),
+                "network.rpc_unreachable",
+                false,
+            ),
+        ];
+        for (method, first, answer, code, sent) in answers {
+            let _zero_config = crate::test_rpc::zero_config();
+            let sponsor = crate::test_rpc::EnvSigner::new(seed, "CREATE_KEPT_KEY_SK");
+            let mut args = minimal_sponsored_args();
+            args.new_account = None;
+            args.generate = true;
+            args.sponsor = Some(sponsor.g.clone());
+            args.secret_env = Some(sponsor.var.to_owned());
+            args.timeout_seconds = Some(1);
+            let mut requested = Vec::new();
+            let mut envelopes = Vec::new();
+            let value = logged_failure(async || {
+                let server = crate::test_rpc::ClassicRpc::testnet(&[&sponsor.g])
+                    .with_script(move |asked, index, body| {
+                        (asked == method && index >= first).then(|| {
+                            let mut answer = answer.clone();
+                            if asked == "sendTransaction" {
+                                answer["hash"] =
+                                    send_transaction_hash_hex(body, TESTNET_PASSPHRASE).into();
+                            }
+                            answer
+                        })
+                    })
+                    .serve()
+                    .await;
+                args.rpc_url = Some(server.uri());
+                let code =
+                    run_with_dependencies(&args, crate::test_rpc::absent_profile_file, || Ok(()))
+                        .await;
+                requested = crate::test_rpc::methods(&server).await;
+                envelopes = crate::test_rpc::sent_envelopes(&server).await;
+                code
+            });
+            assert_eq!(value["error"]["code"], code, "{method}: {value}");
+            assert_eq!(!envelopes.is_empty(), sent, "{method}: {requested:?}");
+            let details = &value["error"]["details"];
+            let hash = details["tx_hash"].as_str();
+            let next = hash.map_or_else(
+                || "check the transaction or the account".to_owned(),
+                |hash| format!("run `stellar-agent tx status {hash}`"),
+            );
+            assert_failure_keeps_the_key(method, &value, sent.then_some(next.as_str()));
+            if sent {
+                assert_eq!(funded_account(&envelopes[0]), details["account_id"]);
+            }
+        }
+    }
+
+    /// A Friendbot failure keeps the generated key unless the Friendbot
+    /// cannot have received the request.
+    #[test]
+    #[serial_test::serial]
+    fn a_friendbot_failure_keeps_the_key_once_the_request_is_out() {
+        use serde_json::json;
+        use stellar_agent_core::profile::caip2::Caip2;
+        use stellar_agent_network::friendbot::fund_with_friendbot_unchecked_development;
+
+        /// A port no server listens on.
+        const CLOSED: &str = "http://127.0.0.1:1";
+        /// Refused as an endpoint before any connection.
+        const NO_URL: &str = "not a URL";
+
+        let answer = |status: u16| ResponseTemplate::new(status);
+        let hash = "ab".repeat(32);
+        for (case, answer, url, kept) in [
+            ("HTTP 500", Some(answer(500)), "", true),
+            ("bad body", Some(answer(200).set_body_string("{")), "", true),
+            (
+                "redirect",
+                Some(answer(302).insert_header("location", CLOSED)),
+                "",
+                true,
+            ),
+            (
+                "already funded",
+                Some(answer(400).set_body_json(json!({
+                    "detail": "account already funded to starting balance"
+                }))),
+                "",
+                true,
+            ),
+            // The run then fails on the RPC endpoint.
+            (
+                "valid hash",
+                Some(answer(200).set_body_json(json!({ "hash": hash }))),
+                "",
+                true,
+            ),
+            ("refused URL", None, NO_URL, false),
+            ("closed port", None, CLOSED, false),
+        ] {
+            let value = logged_failure(async || {
+                let server = MockServer::start().await;
+                let mut friendbot_url = url.to_owned();
+                if let Some(answer) = answer {
+                    Mock::given(method("GET"))
+                        .respond_with(answer)
+                        .expect(1)
+                        .mount(&server)
+                        .await;
+                    friendbot_url = server.uri();
+                }
+                let args = try_parse_create(&[
+                    "create",
+                    "--generate",
+                    "--fund-with-friendbot",
+                    "--friendbot-url",
+                    &friendbot_url,
+                ])
+                .unwrap();
+                let context = NetworkContext::new(Caip2::Testnet, NO_URL.to_owned());
+                run_friendbot_with(&context, &args, fund_with_friendbot_unchecked_development).await
+            });
+            assert_failure_keeps_the_key(
+                case,
+                &value,
+                kept.then_some("check the transaction or the account"),
+            );
+        }
+
+        // The funding deadline is too long for a test. The network crate shows
+        // that a request it ends counts as sent.
+        let value = logged_failure(async || {
+            let args =
+                try_parse_create(&["create", "--generate", "--fund-with-friendbot"]).unwrap();
+            let context = NetworkContext::new(Caip2::Testnet, NO_URL.to_owned());
+            run_friendbot_with(&context, &args, async |_, _, _, _| {
+                tracing::debug!("the request timed out");
+                Err(FriendbotError {
+                    error: WalletError::Network(NetworkError::RpcUnreachable {
+                        url: DEFAULT_FRIENDBOT_URL.to_owned(),
+                        reason: "the request timed out".to_owned(),
+                    }),
+                    request_sent: true,
+                })
+            })
+            .await
+        });
+        assert_failure_keeps_the_key(
+            "timeout",
+            &value,
+            Some("check the transaction or the account"),
+        );
     }
 
     /// The account that the creation in `envelope` funds.
@@ -2554,7 +2837,12 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let view = result.cross_check.as_ref().unwrap();
-        assert!(sponsored_success_lines(&result).contains(&view.text_line()));
+        assert!(
+            render_table(&result)
+                .unwrap()
+                .lines()
+                .any(|line| line == view.text_line())
+        );
         assert_eq!(
             serde_json::to_value(&result).unwrap()["cross_check"]["status"],
             "passed"
@@ -4196,10 +4484,13 @@ pub(crate) mod tests {
 
         crate::common::render::take_rendered_for_test();
         let err_exit = run_friendbot_with(&context, &args, async |_, _, _, _| {
-            Err(WalletError::Network(NetworkError::RpcUnreachable {
-                url: "the friendbot endpoint".to_owned(),
-                reason: "the friendbot URL must use HTTPS".to_owned(),
-            }))
+            Err(FriendbotError {
+                error: WalletError::Network(NetworkError::RpcUnreachable {
+                    url: "the friendbot endpoint".to_owned(),
+                    reason: "the friendbot URL must use HTTPS".to_owned(),
+                }),
+                request_sent: false,
+            })
         })
         .await;
         assert_eq!(err_exit, 1);

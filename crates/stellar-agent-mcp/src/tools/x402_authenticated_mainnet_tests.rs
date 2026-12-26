@@ -4122,12 +4122,13 @@ async fn x402_resolver_budget_expiry_invalidates_returned_authorization() {
 /// - in-budget read error -> `network.endpoint_not_ready` (Readiness), unexposed;
 /// - equality/timeout -> `network.protected_authorization_refused` (Deadline), unexposed;
 /// - below-six headroom -> `network.protected_authorization_refused` (Margin), unexposed;
-/// - exact 6-ledger post-sign control when wall-clock permits -> succeeds!
-#[tokio::test]
+/// - exactly 6 ledgers left after signing -> succeeds.
+#[tokio::test(start_paused = true)]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(clock)]
 #[serial_test::serial]
 async fn x402_post_sign_headroom_refusal_is_unexposed() {
+    let _hold = ClockHold::new();
     for authenticated in [false, true] {
         // 1. Exact request-count & 6-ledger post-sign control (sig_exp = 112, advance to 106 -> 6 remaining).
         {
@@ -4191,29 +4192,32 @@ async fn x402_post_sign_headroom_refusal_is_unexposed() {
                 },
             )
             .await;
-            let control = Arc::clone(&run.control);
-            let reads = Arc::new(AtomicUsize::new(0));
-            let reads_hook = Arc::clone(&reads);
-            run.control.on_request(move |method| {
-                if method == "getLatestLedger" {
-                    let n = reads_hook.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n == 2 {
-                        match case {
-                            "rpc_error" => {
-                                control.latest_ledger_error.store(true, Ordering::SeqCst)
-                            }
-                            "timeout" => control
-                                .latest_ledger_delay_ms
-                                .store(1_500, Ordering::SeqCst),
-                            "margin_5" => {
-                                control.latest_ledger_override.store(107, Ordering::SeqCst)
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            });
-            let res = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            let read_time = if case == "timeout" {
+                PAST_SUBMIT_TIMEOUT
+            } else {
+                Duration::ZERO
+            };
+            let res = call_with_held_answers(
+                &run,
+                authenticated,
+                run.args(HOME, None),
+                &[
+                    // The first read precedes the mint, the second follows the signature.
+                    HeldStep::new("getLatestLedger", Duration::ZERO),
+                    HeldStep::new("getLatestLedger", read_time).then(&|| match case {
+                        "rpc_error" => run
+                            .control
+                            .latest_ledger_error
+                            .store(true, Ordering::SeqCst),
+                        "margin_5" => run
+                            .control
+                            .latest_ledger_override
+                            .store(107, Ordering::SeqCst),
+                        _ => {}
+                    }),
+                ],
+            )
+            .await;
             assert_eq!(
                 res["ok"], false,
                 "auth={authenticated} post-sign {case}: {res}"

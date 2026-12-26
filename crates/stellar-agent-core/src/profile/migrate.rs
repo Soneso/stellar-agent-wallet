@@ -7,36 +7,17 @@
 //!
 //! # Atomicity contract
 //!
-//! Atomic write uses `tempfile::NamedTempFile::persist` which resolves to
-//! `rename(2)` on POSIX.  A failed migration leaves the original file in place
-//! because the rename only occurs after the migration function completes
-//! successfully.
+//! The file is written as every save of a profile is; see
+//! [`crate::profile::loader::save`] for the guarantee and its limit on
+//! networked filesystems and Windows. A failed migration leaves the original
+//! file in place, because the rename comes after the migration function
+//! completes.
 //!
-//! **Networked filesystem caveat:** `rename(2)` is atomic on single-host POSIX
-//! filesystems (local ext4, APFS, NTFS via WSL). NFSv3 and SMB mounts may
-//! have weaker rename semantics; NFSv4 typically provides atomic rename, but
-//! client-cache races can still occur. The keyring backend holds key material,
-//! though an endpoint URL in the TOML file can still embed a credential on
-//! standard testnet profiles without a provider credential. On Windows,
-//! `tempfile::persist` uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`, which is
-//! not strictly atomic against a crash between write and rename. See also
-//! [`crate::profile::loader::save`].
+//! # Concurrent commands
 //!
-//! # TOCTOU accepted limitation
-//!
-//! The migration path contains a time-of-check / time-of-use window: the
-//! profile file is read once at step 1, its version and v1 fields are taken
-//! from that one body at step 2, and the result is written at step 3 (save).
-//! A concurrent writer replacing the file between steps 1 and 3 is
-//! overwritten by a migration derived from the body read at step 1.
-//!
-//! **Accepted limitation:** `stellar-agent profile migrate` is an
-//! operator-driven CLI command, invoked interactively or in a maintenance
-//! script.  Concurrent profile writes during a deliberate, attended migration
-//! are outside the operational threat model.  Adding `flock` or advisory
-//! locking here is deferred; operators who run migrations against shared
-//! state directories should ensure single-writer discipline at the
-//! infrastructure level.
+//! [`migrate`] holds the profile lock from the read of the file to its write,
+//! so it cannot overwrite an edit of another wallet command. A program that
+//! does not take the lock, such as an editor, is not held back.
 //!
 //! # Supported migrations
 //!
@@ -46,7 +27,9 @@
 
 use std::path::{Path, PathBuf};
 
-use super::loader::{ProfileLoadError, ProfileSaveError, save_to_dir};
+use super::loader::{
+    ProfileLoadError, ProfileSaveError, lock_stored_profile, replace_profile_file,
+};
 use super::protections::{PROTECTED_SCHEMA_VERSION, STANDARD_SCHEMA_VERSION};
 use super::schema::{KeyringEntryRef, PolicyConfig, PolicyEngineKind, Profile};
 
@@ -117,7 +100,8 @@ pub enum MigrateError {
         source: Box<ProfileLoadError>,
     },
 
-    /// The profile could not be saved after migration.
+    /// Another command holds the profile lock, or the profile could not be
+    /// saved after migration.
     #[error("migration failed to save the profile: {source}")]
     Save {
         /// The underlying save error.
@@ -182,28 +166,29 @@ const CURRENT_VERSION: u32 = STANDARD_SCHEMA_VERSION;
 /// # Errors
 ///
 /// - [`MigrateError::Load`] if the profile file does not exist
-///   ([`ProfileLoadError::NotFound`]), cannot be read, names no `rpc_url` on
+///   ([`ProfileLoadError::NotFound`]), cannot be read, is being deleted, names no `rpc_url` on
 ///   mainnet ([`ProfileLoadError::MainnetRpcUrlRequired`]), or carries an
 ///   endpoint URL that breaks
 ///   [`check_endpoint_url`](super::schema::check_endpoint_url)
 ///   ([`ProfileLoadError::InvalidEndpointUrl`]).  Nothing is written, and the
 ///   file stays as it was.
-/// - [`MigrateError::Save`]: the migrated profile could not be saved.
+/// - [`MigrateError::Save`]: another command holds the profile lock
+///   ([`ProfileSaveError::Busy`]), or the migrated profile could not be saved.
 /// - [`MigrateError::UnknownVersion`]: no migration path exists from the
 ///   profile's current version (can only happen when the profile is at a
 ///   version the wallet does not know how to migrate from).
 pub fn migrate(name: &str, profile_dir: &Path) -> Result<MigrateOutcome, MigrateError> {
-    super::loader::ensure_no_deletion_record(name, profile_dir).map_err(load_refusal)?;
-    let path = profile_dir.join(format!("{name}.toml"));
-
-    // A missing file is a NotFound refusal, distinct from an unreadable one.
-    if !path.exists() {
-        return Err(load_refusal(ProfileLoadError::NotFound));
-    }
-
     // The file is read once; the version peek and the v1 extraction both
     // work on this body, so they cannot observe two different files.
-    let body = super::loader::read_profile_toml(&path).map_err(load_refusal)?;
+    let (_lock, _, body) = lock_stored_profile(name, profile_dir).map_err(|error| match error {
+        ProfileSaveError::Load(source) | ProfileSaveError::DeletionPending(source) => {
+            load_refusal(source)
+        }
+        ProfileSaveError::InvalidName { reason } => {
+            load_refusal(ProfileLoadError::InvalidName { reason })
+        }
+        source => MigrateError::Save { source },
+    })?;
 
     // Peek at the version field without requiring v2-specific fields.
     let raw_version = peek_version(&body)?;
@@ -221,7 +206,7 @@ pub fn migrate(name: &str, profile_dir: &Path) -> Result<MigrateOutcome, Migrate
 
     let migrated = apply_migrations(name, &body, from_version)?;
 
-    let dest = save_to_dir(name, &migrated, profile_dir)
+    let dest = replace_profile_file(name, &migrated, profile_dir)
         .map_err(|source| MigrateError::Save { source })?;
 
     Ok(MigrateOutcome::Migrated {

@@ -1,5 +1,6 @@
 //! The error type of previews and claim discovery.
 
+use stellar_agent_core::error::{NetworkError, RPC_CREDENTIAL_REFUSED};
 use thiserror::Error;
 
 /// Why a preview or a list of claims could not be produced.
@@ -21,6 +22,16 @@ pub enum Sep48Error {
     RpcFetchFailure {
         /// What failed, with endpoint URLs redacted.
         reason: String,
+    },
+
+    /// The endpoint refused the RPC credential of a request.
+    ///
+    /// The text names the remedy and no endpoint; `source` holds the endpoint's
+    /// authority and the HTTP status.
+    #[error("{}", RPC_CREDENTIAL_REFUSED)]
+    RpcCredentialRefused {
+        /// The [`NetworkError::RpcCredentialRejected`] of the request.
+        source: NetworkError,
     },
 
     /// The spec in the Wasm could not be parsed.
@@ -81,6 +92,18 @@ pub enum Sep48Error {
         /// chooses it.
         parameter: String,
     },
+}
+
+impl Sep48Error {
+    /// The wire code of a refused RPC credential, or `None` for every other
+    /// error, which the calling tool reports under its own code.
+    #[must_use]
+    pub fn refused_credential_code(&self) -> Option<&'static str> {
+        match self {
+            Self::RpcCredentialRefused { source } => Some(source.code()),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-helpers"))]

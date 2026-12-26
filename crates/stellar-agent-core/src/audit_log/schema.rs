@@ -3166,15 +3166,16 @@ pub enum EventKind {
 
     /// A pending approval was attested (approved) by the operator.
     ///
-    /// Emitted from the shared `stellar_agent_core::approval::attest` path
-    /// after the entry's HMAC attestation (`PaymentSimulated` /
-    /// `ClaimSimulated` / `TrustlineSimulated` / `TrustlineClawbackOptIn` /
-    /// `RuleProposalSimulated` / `MppChargeSimulated`) or recorded consent
-    /// (`ToolsetFirstInvokeGate`) is durably persisted to the pending-approval
-    /// store. The `stellar-agent approve --id <nonce> --profile <name>` CLI path and
-    /// server-driven approval surfaces emit this same event. Emission is
-    /// non-fatal: a failure to write this row never unwinds a successful
-    /// attestation.
+    /// The shared `stellar_agent_core::approval::attest` path writes the row
+    /// before it stores the entry's HMAC attestation, or the grant of a
+    /// `ToolsetFirstInvokeGate`. A row that cannot be written refuses the
+    /// approval, and nothing is stored. A row can therefore stand for an
+    /// approval whose store write failed, never the reverse.
+    ///
+    /// The `stellar-agent approve --id <nonce> --profile <name>` CLI path, the
+    /// protected confirmation of a write command, the loopback inbox and the
+    /// listener of a signed approval origin write this event. The
+    /// standard-testnet remote listener writes `ApprovalAttestedRemote`.
     ///
     /// # Field redaction
     ///
@@ -3182,8 +3183,8 @@ pub enum EventKind {
     /// eight characters. Constructors preserve malformed inputs when byte eight
     /// is not a character boundary.
     /// `envelope_sha256_hex` is a SHA-256 digest (no user data) and is
-    /// carried in full; it is `None` for kinds with no signed transaction
-    /// envelope (`ToolsetFirstInvokeGate`, `TrustlineClawbackOptIn`).
+    /// carried in full; it is `None` for `ToolsetFirstInvokeGate` and
+    /// `TrustlineClawbackOptIn`, which have no such digest.
     ///
     /// # Schema additivity
     ///
@@ -3202,6 +3203,9 @@ pub enum EventKind {
         gated_tool: String,
         /// Hex-encoded SHA-256 of the envelope XDR bytes, for
         /// `PaymentSimulated`, `ClaimSimulated`, and `TrustlineSimulated` entries.
+        /// It is the intent digest of an `X402Payment`, the proposal digest of a
+        /// `RuleProposalSimulated` and the prepared artifact hash of an
+        /// `MppChargeSimulated`.
         #[serde(skip_serializing_if = "Option::is_none")]
         envelope_sha256_hex: Option<String>,
         /// First eight characters of a valid base64url approval nonce.
@@ -3217,8 +3221,12 @@ pub enum EventKind {
 
     /// A pending approval was rejected by the operator.
     ///
-    /// Emitted after the entry is replaced by a short-TTL
-    /// `ApprovalKind::Rejected` tombstone (`crate::approval::store`).
+    /// The approval inbox writes the row before it replaces the entry with a
+    /// short-TTL `ApprovalKind::Rejected` tombstone (`crate::approval::store`).
+    /// A row that cannot be written refuses the rejection, and the entry stays
+    /// pending. A rejection that a passkey authorized writes
+    /// `ApprovalRejectedRemote`.
+    ///
     /// Its required fields mirror `ApprovalAttested` without the
     /// attestation-specific fields; any later optional field must default and
     /// skip serialization when absent so older rows keep their hashes.
@@ -3232,7 +3240,8 @@ pub enum EventKind {
         approval_kind: String,
         /// First eight characters of a valid base64url approval nonce.
         nonce_prefix: String,
-        /// Which origin rejected the entry: `"cli"` or `"serve"`.
+        /// Which origin rejected the entry: `"serve"`. Retained logs can also
+        /// hold `"serve-remote"`.
         origin: String,
     },
 
@@ -3282,6 +3291,9 @@ pub enum EventKind {
         gated_tool: String,
         /// Hex-encoded SHA-256 of the envelope XDR bytes, for
         /// `PaymentSimulated`, `ClaimSimulated`, and `TrustlineSimulated` entries.
+        /// It is the intent digest of an `X402Payment`, the proposal digest of a
+        /// `RuleProposalSimulated` and the prepared artifact hash of an
+        /// `MppChargeSimulated`.
         #[serde(skip_serializing_if = "Option::is_none")]
         envelope_sha256_hex: Option<String>,
         /// First eight characters of a valid base64url approval nonce.
@@ -3293,7 +3305,11 @@ pub enum EventKind {
     },
 
     /// A pending approval was rejected by an operator authenticated over the
-    /// remote-approval HTTP surface via a WebAuthn passkey assertion.
+    /// remote-approval HTTP surface via a WebAuthn passkey assertion: an
+    /// operator credential of the standard-testnet listener, or an approval
+    /// credential of the owner-signed policy at its signed origin.
+    ///
+    /// The row precedes the stored rejection, as for `ApprovalRejected`.
     ///
     /// Its required fields mirror `ApprovalAttestedRemote` without the
     /// attestation-specific fields; any later optional field must default and
@@ -3309,7 +3325,7 @@ pub enum EventKind {
         /// First eight characters of a valid base64url approval nonce.
         nonce_prefix: String,
         /// First 8 hex characters of `SHA-256(credential_id_b64url)` of the
-        /// operator credential that rejected; see
+        /// credential that rejected; see
         /// [`Self::ApprovalAttestedRemote`] for the pseudonym's stability
         /// and non-reversibility properties.
         operator_credential_id_redacted: String,

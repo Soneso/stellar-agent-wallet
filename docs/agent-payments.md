@@ -162,8 +162,8 @@ server, never through installed toolsets.
 |---|---|---|
 | `stellar_mpp_charge_prepare` | `profile`, tagged `challenge` | Validates, simulates, evaluates policy, persists exact terms, and returns a preview plus commit nonce. Never signs. |
 | `stellar_mpp_charge_commit` | `authorization_id`, `nonce`, `expires_at_unix_ms` (prepare's `nonce_expires_at_unix_ms`) | Reloads stored terms, verifies approval and policy, signs once, re-simulates, audits, and returns one credential. |
-| `stellar_mpp_record_receipt` | `authorization_id`, tagged `receipt` | Records a trusted-host observation. It does not prove settlement. |
-| `stellar_mpp_reconcile_transaction` | `authorization_id`, `transaction_hash` | Queries RPC and independently verifies the exact final direct or fee-bump transaction and payer signature. |
+| `stellar_mpp_record_receipt` | `authorization_id`, tagged `receipt` | Records a trusted-host observation. It does not prove settlement. An audit error with `state_stored` means that the receipt is stored. |
+| `stellar_mpp_reconcile_transaction` | `authorization_id`, `transaction_hash` | Queries RPC and independently verifies the exact final direct or fee-bump transaction and payer signature. An audit error with `state_stored` means that the outcome is stored. |
 | `stellar_mpp_authorization_status` | `authorization_id` | Returns redacted lifecycle, policy-accounting, receipt-observation, and ledger-outcome state. |
 
 The commit schema deliberately has no amount, asset, recipient, payer, challenge,
@@ -239,6 +239,13 @@ interrupted.
 In both cases, inspect status and audit records and reconcile any known
 transaction. Never sign again for the same charge.
 
+Reconciliation stores a verified result for each charge that the wallet may have
+signed. That includes `authorized_withheld` and `indeterminate`, and a signed
+charge that `mpp state prune` closed as `expired_unresolved`. The status then
+reads `settled` or `failed`. A charge that was never signed takes no result and
+returns `mpp.authorization_replayed` with the message "this MPP charge was never
+signed". A result that contradicts the stored one returns `mpp.receipt_conflict`.
+
 Profile refusals include `network.mainnet_write_forbidden` and
 `profile.protected_writes_unavailable`. MPP errors include `mpp.challenge_invalid`,
 `mpp.challenge_ambiguous`, `mpp.challenge_mismatch`, `mpp.challenge_expired`,
@@ -249,6 +256,13 @@ Profile refusals include `network.mainnet_write_forbidden` and
 `mpp.state_unavailable`, `mpp.simulation_failed`, `mpp.signing_failed`,
 `mpp.credential_too_large`, `mpp.receipt_invalid`, `mpp.receipt_conflict`, and
 `mpp.reconciliation_unavailable`.
+
+The commands and tools that read the ledger send the RPC credential of the
+profile. A missing credential refuses with `auth.keyring_not_found`, and an
+unusable one with `network.rpc_credential_refused`, before any request. An
+endpoint that answers HTTP 401 or 403 refuses with
+`network.rpc_credential_refused` too. This can happen after the signature, so
+check the authorization status before you retry.
 
 Approval surfaces report `approval.entry_inconsistent` when the displayed
 terms fail the fingerprint check. A charge with an approval nonce requires a
@@ -262,9 +276,10 @@ as `spent`, and `approve status` reports the state `consumed`. A rejection that 
 commit reads the ledger still stops the charge with `mpp.approval_invalid`.
 
 A commit reads the latest ledger before it claims the authorization. If that
-read fails, the commit returns `mpp.simulation_failed`, books no budget and
+read fails, the commit returns `mpp.simulation_failed`, or
+`network.rpc_credential_refused` for HTTP 401 or 403. It books no budget and
 leaves the authorization usable. Check the authorization status before you
-retry, because a failed simulation after the claim returns the same code and
+retry, because a failed simulation after the claim returns the same codes and
 leaves the charge `indeterminate`. Over MCP the nonce of that commit is spent,
 so prepare the same challenge again.
 
@@ -389,3 +404,22 @@ the profile's audit chain-root key (`stellar-agent profile rotate-audit-key
 <profile>`); a profile without one refuses with
 `audit.chain_key_unavailable`, because the row the operation must record is a
 prerequisite it cannot meet.
+
+### Failures after the state is stored
+
+Recording a receipt and reconciling a transaction store the state first and then
+write the audit row. If the row fails, the answer keeps the `audit.*` code, and
+its `details` hold `state_stored: true` and the `authorization_id`. The state is
+stored. Do not take the call for undone. When the audit log works again, repeat
+the call:
+
+- Receipt: the same receipt changes no state and writes the row, also after a
+  settlement. Another receipt refuses with `mpp.receipt_conflict`. Then reconcile
+  the transaction.
+- Reconciliation: `stellar_mpp_authorization_status` or
+  `stellar-agent mpp authorization status` shows the stored outcome. The repeat
+  asks the RPC server again. The same outcome and ledger change no state and
+  write the row. If the server no longer holds the transaction, the repeat
+  answers `mpp.reconciliation_unavailable`, and the stored outcome stays.
+
+If the failed write reached the log file, the repeat adds a second row.

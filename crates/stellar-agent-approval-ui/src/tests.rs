@@ -52,6 +52,88 @@ use crate::auth::{
 use crate::decision::DecisionContext;
 use crate::{PageIdentity, ServeConfig, ServeStartError, ServeState, build_router, start_serve};
 
+/// A pair with one connection whose request never ends, so it outlives every
+/// graceful shutdown. The connection stays open while the stream lives.
+pub(crate) async fn stalled_pair() -> (
+    stellar_agent_loopback_http::PairServer,
+    tokio::net::TcpStream,
+) {
+    use tokio::io::AsyncWriteExt as _;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let handler_entered = Arc::clone(&entered);
+    let router = Router::new().fallback(move || async move {
+        handler_entered.notify_one();
+        std::future::pending::<()>().await;
+    });
+    let pair = stellar_agent_loopback_http::LoopbackPair::bind(0)
+        .await
+        .unwrap();
+    let address = pair.v4_addr();
+    let server = pair.serve(router);
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    entered.notified().await;
+    (server, stream)
+}
+
+/// A listener or watcher task that outlives the shutdown deadline has ended
+/// when the shutdown returns, for the single listener, the pair and the watcher.
+#[tokio::test]
+async fn shutdown_ends_a_task_that_outlives_the_deadline() {
+    use crate::{InboxServer, ServeHandle, ServeShutdownError};
+    for stalled in ["single listener", "pair", "watcher"] {
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+        let (watcher_shutdown_tx, _watcher_rx) = tokio::sync::oneshot::channel();
+        let single = |stalls: bool| InboxServer::Single {
+            shutdown_tx,
+            join: tokio::spawn(async move {
+                if stalls {
+                    std::future::pending::<()>().await;
+                }
+            }),
+        };
+        let stalls = stalled == "watcher";
+        let watcher_join = tokio::spawn(async move {
+            if stalls {
+                std::future::pending::<()>().await;
+            }
+        });
+        let watcher = watcher_join.abort_handle();
+        // The stream keeps the connection of the pair open until the end.
+        let (server, _stream) = if stalled == "pair" {
+            let (pair, stream) = stalled_pair().await;
+            (InboxServer::Pair(pair), Some(stream))
+        } else {
+            (single(stalled == "single listener"), None)
+        };
+        let handle = ServeHandle {
+            local_addr: "127.0.0.1:0".parse().unwrap(),
+            bootstrap_host: "localhost",
+            bootstrap_token_hex: String::new(),
+            server,
+            watcher_shutdown_tx,
+            watcher_join,
+        };
+        let mut tasks = handle.listener_tasks();
+        tasks.push(watcher);
+        tokio::time::pause();
+        let result = handle.shutdown().await;
+        // Checked without yielding, so the shutdown itself waited for the end.
+        assert!(
+            tasks.iter().all(tokio::task::AbortHandle::is_finished),
+            "{stalled}"
+        );
+        assert!(
+            matches!(result, Err(ServeShutdownError::Timeout)),
+            "{stalled}: {result:?}"
+        );
+        tokio::time::resume();
+    }
+}
+
 /// The approve body a freshly loaded detail page sends: the view digest of
 /// the entry the store holds for `nonce` now, or `null` when the page would
 /// carry none. `the_detail_page_carries_the_digest_of_the_entry_it_renders`
@@ -3324,7 +3406,7 @@ async fn an_approve_of_a_replaced_entry_answers_changed_consent() {
     let path = h.store_path.clone();
     let fired = std::rc::Rc::new(std::cell::Cell::new(false));
     let hook_fired = fired.clone();
-    crate::decision::wait_hook::install(move || {
+    crate::decision::wait_hook::install(crate::decision::wait_hook::Wait::Key, move || {
         hook_fired.set(true);
         let text = std::fs::read_to_string(&path).unwrap();
         let before = format!("expires_at_unix_ms = {}", entry.expires_at_unix_ms);

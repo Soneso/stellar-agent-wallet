@@ -23,7 +23,8 @@ use stellar_agent_core::audit_log::{
 use stellar_agent_core::cross_check::CrossCheckValue;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{
-    AuthError, InternalError, NetworkError, SubmissionError, WalletError,
+    AuthError, InternalError, NetworkError, PROFILE_BUSY_REASON, SubmissionError, ValidationError,
+    WalletError,
 };
 use stellar_agent_core::file_lock::HeldFileLock;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
@@ -42,6 +43,7 @@ use stellar_agent_network::cross_check::{
 use stellar_agent_network::fees::{
     PROFILE_FEE_FIELD, check_classic_fee_cap, default_classic_fee, require_minimum_fee,
 };
+use stellar_agent_network::submit::checked_timeout_deadline;
 use stellar_agent_network::{
     SoftwareSigningKey, StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
     WalletSubmissionRecorder, fetch_account,
@@ -55,12 +57,13 @@ use stellar_agent_pool::{
 use stellar_agent_sep5::Sep5Wallet;
 use zeroize::Zeroizing;
 
-use super::pool_err_to_wallet_err;
+use super::{pool_err_to_wallet_err, print_error};
 use crate::commands::submission_record::{SubmitRecord, build_recorder};
 use crate::common::help;
-use crate::common::network::check_endpoint_identity;
+use crate::common::network::{TIMEOUT_FLAG, check_endpoint_identity};
 use crate::common::profile_access::{ensure_cli_write_supported, load_profile_reconciled};
-use crate::common::{render::render_json, resolve_profile_name};
+use crate::common::render::{print_success, render_field_lines};
+use crate::common::resolve_profile_name;
 
 /// Default deadline for the endpoint check and for confirming the creation
 /// transaction, in seconds.
@@ -94,9 +97,7 @@ pub(super) struct PoolInitArgs {
     /// Seconds to wait for the endpoint check, and again for the confirmation.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECONDS, value_name = "SECONDS")]
     timeout_seconds: u64,
-    // The command parses the option and never reads it.
-    /// Accepts `json` and `table`; the output is JSON with both.
-    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT")]
+    #[arg(long, default_value_t = OutputFormat::DEFAULT, value_name = "FORMAT", help = help::OUTPUT)]
     output: OutputFormat,
 }
 
@@ -166,18 +167,18 @@ fn persist(
 ) -> Result<(), WalletError> {
     loader::set_pool_initialization(name, master, Some(pending))
         .map(|_| ())
-        .map_err(map_pool_save_error)
+        .map_err(|error| map_pool_save_error(&error))
 }
 
-fn map_pool_save_error(error: loader::ProfileSaveError) -> WalletError {
-    match error {
-        loader::ProfileSaveError::DeletionPending(error) => {
-            WalletError::Validation(error.to_validation_error())
-        }
-        error => unavailable(format!(
-            "pool state could not be saved; resume initialization: {error}"
-        )),
-    }
+fn map_pool_save_error(error: &loader::ProfileSaveError) -> WalletError {
+    error.to_validation_error().map_or_else(
+        || {
+            unavailable(format!(
+                "pool state could not be saved; resume initialization: {error}"
+            ))
+        },
+        WalletError::Validation,
+    )
 }
 
 /// Serializes seed replacement, recovery and completion across processes.
@@ -207,7 +208,7 @@ fn fresh_seed() -> Zeroizing<[u8; BIP39_SEED_LEN]> {
     seed
 }
 
-fn channels(
+pub(super) fn channels(
     seed: &Zeroizing<[u8; BIP39_SEED_LEN]>,
     size: usize,
 ) -> Result<Vec<PoolChannelRecord>, WalletError> {
@@ -331,7 +332,7 @@ pub(super) fn resume_command(name: &str) -> String {
     )
 }
 
-/// The JSON result of a pending initialization of the pool of `name`.
+/// The result of a pending initialization of the pool of `name`.
 fn pending_data(name: &str, pending: &PoolInitialization) -> serde_json::Value {
     serde_json::json!({
         "initialised": false, "pending": true,
@@ -356,38 +357,53 @@ pub(super) async fn run(args: &PoolInitArgs) -> i32 {
 /// [`stellar_agent_network::keyring::init_platform_keyring_store`]. Tests
 /// substitute an initialiser that panics, so a refusal ahead of it is shown to
 /// leave the keyring untouched.
-async fn run_with_dependencies<InitKeyring>(args: &PoolInitArgs, init_keyring: InitKeyring) -> i32
+pub(super) async fn run_with_dependencies<InitKeyring>(
+    args: &PoolInitArgs,
+    init_keyring: InitKeyring,
+) -> i32
 where
     InitKeyring: Fn() -> Result<(), WalletError>,
 {
     match execute(args, init_keyring).await {
-        Ok(value) => {
-            render_json(&Envelope::ok(value));
-            0
-        }
-        Err(error) => {
-            render_json(&init_error_envelope(args, &error));
-            1
-        }
+        Ok(value) => print_success(
+            &mut std::io::stdout(),
+            value,
+            args.output,
+            render_field_lines,
+        ),
+        Err(error) => print_error(
+            &mut std::io::stdout(),
+            &init_error_envelope(args, &error),
+            args.output,
+        ),
     }
 }
 
 /// The error envelope of a failed run. It names [`resume_command`] in the details
-/// while the stored profile holds a pending initialization, and in the message
-/// when a signed request left the wallet.
+/// while the stored profile holds a pending initialization. The message names it
+/// too when another command then holds the profile file, and always when a signed
+/// request left the wallet.
 fn init_error_envelope(args: &PoolInitArgs, error: &WalletError) -> Envelope<()> {
     let resolved = resolve_profile_name(args.profile.as_deref());
-    let mut envelope = match load_profile_reconciled(&resolved) {
-        Ok(profile) if profile.pool_initialization.is_some() => Envelope::<()>::err_with_details(
-            error,
-            serde_json::json!({ "resume_with": resume_command(&resolved.name) }),
-        ),
-        _ => Envelope::<()>::err(error),
+    let resume = resume_command(&resolved.name);
+    let pending = load_profile_reconciled(&resolved)
+        .is_ok_and(|profile| profile.pool_initialization.is_some());
+    let mut envelope = if pending {
+        Envelope::<()>::err_with_details(error, serde_json::json!({ "resume_with": resume }))
+    } else {
+        Envelope::<()>::err(error)
     };
-    if let (WalletError::AfterSignedRequest(..), Some(detail)) = (error, &mut envelope.error) {
-        detail
-            .message
-            .push_str(&format!(" Run `{}`.", resume_command(&resolved.name)));
+    if let Some(detail) = &mut envelope.error {
+        match error {
+            WalletError::AfterSignedRequest(..) => {
+                detail.message.push_str(&format!(" Run `{resume}`."));
+            }
+            // The same command without `--resume` refuses a pending creation.
+            WalletError::Validation(ValidationError::ProfileBusy) if pending => {
+                detail.message = format!("{PROFILE_BUSY_REASON}; run `{resume}`");
+            }
+            _ => {}
+        }
     }
     envelope
 }
@@ -404,6 +420,9 @@ where
     {
         return Err(pool_err_to_wallet_err(&PoolError::SizeOutOfRange));
     }
+    // Refused here, before the lock, the checkpoint and the seed. The endpoint
+    // check computes its deadline again when its time starts.
+    checked_timeout_deadline(Duration::from_secs(args.timeout_seconds), TIMEOUT_FLAG)?;
     let resolved = resolve_profile_name(args.profile.as_deref());
     let mut sent = None;
     let result = async {
@@ -740,9 +759,9 @@ fn precheck_init_fee(count: usize, profile: &Profile, name: &str) -> Result<(), 
 fn map_init_error(error: PoolError, resume: Option<&str>) -> WalletError {
     match error {
         // Nothing was built, signed, or sent: the operator lowers the fee.
-        PoolError::FeeOverflow { op_count } => WalletError::Validation(
-            stellar_agent_core::error::ValidationError::FeeTotalOverflow { op_count },
-        ),
+        PoolError::FeeOverflow { op_count } => {
+            WalletError::Validation(ValidationError::FeeTotalOverflow { op_count })
+        }
         other => WalletError::Internal(InternalError::UnexpectedState {
             detail: match resume {
                 Some(name) => {
@@ -800,9 +819,6 @@ async fn settle_record(
             .map_err(|error| unavailable(error.to_string()))?,
         _ => {}
     }
-    let _ = receipts
-        .get(&submission.envelope_hash)
-        .map_err(|error| unavailable(error.to_string()))?;
     Ok(())
 }
 
@@ -930,7 +946,7 @@ fn complete(
         master,
         &PoolConfig::new(pending.channels.len(), pending.channels.clone()),
     )
-    .map_err(map_pool_save_error)?;
+    .map_err(|error| map_pool_save_error(&error))?;
     let key = crate::commands::profile::audit_emit::load_audit_hmac_key(profile, name)?;
     let reader = AuditReader::new(audit.clone(), Some(*key));
     let tx_hash_redacted = pending
@@ -958,7 +974,8 @@ fn complete(
                 unavailable(format!("pool completion audit could not be saved: {error}"))
             })?;
     }
-    loader::set_pool_initialization(name, master, None).map_err(map_pool_save_error)?;
+    loader::set_pool_initialization(name, master, None)
+        .map_err(|error| map_pool_save_error(&error))?;
     serde_json::to_value(PoolInitResult {
         profile: name.to_owned(),
         channel_count: pending.channels.len(),
@@ -1119,6 +1136,14 @@ mod tests {
         texts.push(refusal["message"].clone());
         texts.push(refusal["details"]["resume_with"].clone());
 
+        let busy = ValidationError::ProfileBusy.into();
+        texts.push(
+            init_error_envelope(&args, &busy)
+                .error
+                .unwrap()
+                .message
+                .into(),
+        );
         let failure = || PoolError::InitFailed {
             detail: "refused".to_owned(),
         };
@@ -1174,6 +1199,47 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code(), "profile.deletion_pending");
         assert_eq!(crate::common::test_support::tree(home.path()), before);
+    }
+
+    #[test]
+    #[serial]
+    fn a_held_profile_lock_during_pool_persist_reports_busy_and_the_next_command() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let dir = home.path().join("profiles");
+        let profile = Profile::builder_testnet_named("pending", "s", "a", "n", "a").build();
+        loader::save_to_dir("pending", &profile, &dir).unwrap();
+        let master = KeyringEntryRef::default_pool_master_key("pending");
+        let pending = super::super::output_tests::pending(None);
+        let args = PoolInitArgs {
+            size: Some(1),
+            profile: Some("pending".to_owned()),
+            force: false,
+            resume: false,
+            timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+            output: OutputFormat::DEFAULT,
+        };
+        // The first checkpoint finds the lock held, then a later one.
+        for (checkpoint_stored, next) in [
+            (false, "run the command again"),
+            (
+                true,
+                "run `stellar-agent pool init --resume --profile pending`",
+            ),
+        ] {
+            if checkpoint_stored {
+                persist("pending", &master, &pending).unwrap();
+            }
+            let _held = loader::lock_profile_for_deletion("pending", &dir).unwrap();
+            let error = persist("pending", &master, &pending).unwrap_err();
+            assert_eq!(error.code(), "profile.busy");
+            let detail = init_error_envelope(&args, &error).error.unwrap();
+            assert_eq!(detail.code, "profile.busy");
+            assert_eq!(
+                detail.message,
+                format!("another command is changing this profile; {next}")
+            );
+        }
     }
 
     #[test]
@@ -1509,7 +1575,9 @@ mod tests {
     /// A fresh `pool init` builds one client: the endpoint check is its first
     /// request, the channel and funder reads follow, and the creation is sent
     /// through it, whose submit layer checks it again. A `--resume` once the
-    /// pool is complete answers from the profile and builds no client.
+    /// pool is complete answers from the profile and builds no client. A
+    /// timeout that no deadline can represent refuses first and leaves no lock,
+    /// no checkpoint and no seed.
     #[tokio::test]
     #[serial]
     async fn a_fresh_init_sends_through_one_checked_client_and_a_completed_resume_makes_no_request()
@@ -1563,9 +1631,24 @@ mod tests {
             profile: Some(NAME.to_owned()),
             force: false,
             resume: false,
-            timeout_seconds: 5,
+            timeout_seconds: u64::MAX,
             output: OutputFormat::Json,
         };
+
+        let refused = execute(&args, || Ok(())).await.unwrap_err();
+        assert_eq!(refused.code(), "validation.config_invalid");
+        assert!(refused.message().contains(TIMEOUT_FLAG), "{refused}");
+        assert!(crate::test_rpc::methods(&server).await.is_empty());
+        let profiles = dir.path().join("profiles");
+        assert!(!profiles.join(format!("{NAME}.pool-init.lock")).exists());
+        let stored = loader::load_from_path(NAME, &profiles.join(format!("{NAME}.toml")), None);
+        assert_eq!(stored.unwrap().pool_initialization, None);
+        let master = KeyringEntryRef::default_pool_master_key(NAME);
+        assert!(matches!(
+            probe_keyring_entry(&master.service, &master.account),
+            KeyringProbe::Absent
+        ));
+        args.timeout_seconds = 5;
 
         let (created, built) = crate::test_rpc::clients_built_by(execute(&args, || Ok(()))).await;
         let created = created.expect("the fresh initialization completes");
@@ -2014,9 +2097,9 @@ mod tests {
                 .await;
                 let error = execute(&args, || Ok(())).await.unwrap_err();
                 assert!(sent(&primary).await);
-                let check = |args: &PoolInitArgs, error: WalletError| {
+                let check = |args: &PoolInitArgs, error: WalletError, code: &str| {
                     let reply = init_error_envelope(args, &error).error.unwrap();
-                    assert_eq!(reply.code, "submission.record_unavailable");
+                    assert_eq!(reply.code, code);
                     assert!(
                         reply.message.contains("A signed object left the wallet"),
                         "{reply:?}"
@@ -2024,7 +2107,7 @@ mod tests {
                     assert!(reply.message.contains("pool init --resume"));
                     assert!(reply.details.unwrap()["envelope_hash"].is_string());
                 };
-                check(&args, error);
+                check(&args, error, "validation.profile_not_found");
                 std::fs::rename(profile_path.with_extension("saved"), &profile_path).unwrap();
                 args.resume = true;
                 args.size = None;
@@ -2033,6 +2116,7 @@ mod tests {
                     execute(&args, || Err(unavailable("resume probe")))
                         .await
                         .unwrap_err(),
+                    "submission.record_unavailable",
                 );
                 return;
             }

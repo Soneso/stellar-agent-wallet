@@ -178,6 +178,20 @@ fn check_operations(
             ensure(
                 op_source_is(op, source) && v.balance.as_ref().is_none_or(|b| b.balance_id == id.0),
                 "operation",
+            )?;
+            // A claim of XLM, of an asset the source issues, or without a
+            // record observes no line. A line that is there must be the
+            // source's line for the asset of the record.
+            let Some(trustline) = &v.trustline else {
+                return Ok(());
+            };
+            let asset = match v.balance.as_ref().and_then(|b| b.entry.as_ref()) {
+                Some(record) => canonical_asset(&record.asset)?,
+                None => None,
+            };
+            ensure(
+                trustline.account_id == source && asset.as_ref() == Some(&trustline.asset),
+                "operation",
             )
         }
         ClassicInputs::PoolInit(v) => {
@@ -2095,6 +2109,85 @@ pub(crate) mod tests {
             ops[index].source_account = Some(muxed(6));
             assert!(check_operations(&inputs, &ops, &address(7)).is_err());
         }
+    }
+
+    /// A claim may observe no trustline. One that is there must be the source's
+    /// line for the asset of the observed record.
+    #[test]
+    fn a_claim_binds_the_trustline_to_the_source_and_the_record() {
+        let record = |asset| stellar_xdr::ClaimableBalanceEntry {
+            balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([5; 32])),
+            claimants: vec![].try_into().unwrap(),
+            asset,
+            amount: 1,
+            ext: stellar_xdr::ClaimableBalanceEntryExt::V0,
+        };
+        let line = |account, asset| {
+            Some(TrustlineObservation {
+                account_id: address(account),
+                asset,
+                state: None,
+            })
+        };
+        let other_asset = CanonicalAsset::classic("USDC", &address(8)).unwrap();
+        for (case, entry, trustline, accepted) in [
+            ("match", Some(record(usdc_xdr())), line(7, usdc()), true),
+            ("absent line", Some(record(usdc_xdr())), None, true),
+            (
+                "absent line, XLM",
+                Some(record(XdrAsset::Native)),
+                None,
+                true,
+            ),
+            ("absent line and record", None, None, true),
+            ("account", Some(record(usdc_xdr())), line(8, usdc()), false),
+            (
+                "asset",
+                Some(record(usdc_xdr())),
+                line(7, other_asset),
+                false,
+            ),
+            (
+                "XLM",
+                Some(record(XdrAsset::Native)),
+                line(7, usdc()),
+                false,
+            ),
+            ("no record", None, line(7, usdc()), false),
+        ] {
+            let inputs = ClaimWitnessInputs {
+                source: source(7),
+                trustline,
+                balance: Some(ClaimableBalanceObservation {
+                    balance_id: [5; 32],
+                    entry,
+                }),
+            }
+            .into();
+            let checked = check_operations(&inputs, &[claim(5)], &address(7));
+            if accepted {
+                checked.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            } else {
+                assert!(
+                    matches!(
+                        checked,
+                        Err(WalletError::Network(NetworkError::WitnessUnavailable {
+                            reason: WitnessUnavailableReason::EnvelopeMismatch {
+                                part: "operation"
+                            }
+                        }))
+                    ),
+                    "{case}: {checked:?}"
+                );
+            }
+        }
+        let inputs = ClaimWitnessInputs {
+            source: source(7),
+            trustline: line(7, usdc()),
+            balance: None,
+        }
+        .into();
+        assert!(check_operations(&inputs, &[claim(5)], &address(7)).is_err());
     }
 
     #[test]

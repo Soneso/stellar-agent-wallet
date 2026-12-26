@@ -20,27 +20,31 @@ pub use stellar_agent_core::redact::{redact_url_authority, redact_url_userinfo};
 /// `https:\/\/`, `ws:\/\/`, and `wss:\/\/`. It keeps only `host[:port]` of
 /// each URL and strips the scheme, `userinfo@`, path, query, and fragment.
 ///
-/// The authority ends at the first `/`, `?`, `#`, `'`, `)`, space, comma, or
-/// `"`. After an escaped scheme it also ends at the backslash of the first
-/// `\/`. Userinfo ends at the last `@` inside the authority.
+/// The authority ends at the first `/`, `?`, `#`, space, or `"`. After an
+/// escaped scheme it also ends at the backslash of the first `\/`. Userinfo
+/// ends at the last `@` before that point. A comma, `'`, or `)` may stand in a
+/// password, so each ends the authority only after that `@`.
 ///
-/// The stripped token ends at a space or either quote character. A closing
-/// parenthesis ends it only when no opening parenthesis remains unmatched since
-/// the scheme. Commas, tabs, newlines, and `\/` stay in the token. Output
-/// resumes at the character that ends the token.
+/// The stripped token starts at the end of the authority. It ends at a space or
+/// either quote character. A closing parenthesis ends it only when no opening
+/// parenthesis remains unmatched since the start of the host. Commas, tabs,
+/// newlines, and `\/` stay in the token. Output resumes at the character that
+/// ends the token.
 ///
 /// Percent-encoded URLs, query fragments without a scheme such as a bare
 /// `?token=...`, and doubly escaped forms such as `https:\\/\\/` pass
 /// through unchanged.
 #[must_use]
 pub fn redact_rpc_error(err_display: &str) -> String {
-    // INVARIANT: Every character that ends a token (a space, either quote
-    // character, and the closing parenthesis) is in `AUTHORITY_TERMINATORS`,
-    // as are the URL separators `/`, `?`, and `#`. An escaped scheme can only
-    // end its authority earlier. The token end never precedes the authority
-    // end, so output never resumes inside a stripped userinfo, path, query, or
-    // fragment.
-    const AUTHORITY_TERMINATORS: [char; 8] = ['/', '?', '#', '\'', ')', ' ', ',', '"'];
+    // INVARIANT: Output never resumes inside a stripped userinfo, path, query,
+    // or fragment. The search for the token's end starts at the authority's
+    // end, and the authority reaches past the last `@` before the first of
+    // these characters, so the whole userinfo lies before both ends. An escaped
+    // scheme can only end its authority earlier.
+    const AUTHORITY_TERMINATORS: [char; 5] = ['/', '?', '#', ' ', '"'];
+
+    /// Characters that end the host but may stand in a userinfo.
+    const HOST_TERMINATORS: [char; 3] = [',', '\'', ')'];
 
     /// The two-byte JSON escape of a slash.
     const ESCAPED_SLASH: &str = "\\/";
@@ -85,13 +89,15 @@ pub fn redact_rpc_error(err_display: &str) -> String {
                 if escaped && let Some(slash_at) = after_scheme.find(ESCAPED_SLASH) {
                     auth_end = auth_end.min(slash_at);
                 }
-                let authority = &after_scheme[..auth_end];
-                let host_port = authority
-                    .rsplit_once('@')
-                    .map_or(authority, |(_userinfo, host)| host);
+                let host_start = after_scheme[..auth_end].rfind('@').map_or(0, |at| at + 1);
+                if let Some(end) = after_scheme[host_start..auth_end].find(HOST_TERMINATORS) {
+                    auth_end = host_start + end;
+                }
+                let host_port = &after_scheme[host_start..auth_end];
                 out.push_str(host_port);
-                let mut open_parens = 0_usize;
-                let tok_end = after_scheme
+                let mut open_parens = host_port.matches('(').count();
+                let after_authority = &after_scheme[auth_end..];
+                let tok_end = after_authority
                     .find(|ch: char| match ch {
                         '(' => {
                             open_parens += 1;
@@ -104,8 +110,8 @@ pub fn redact_rpc_error(err_display: &str) -> String {
                         ')' | '\'' | '"' => true,
                         _ => ch == ' ',
                     })
-                    .unwrap_or(after_scheme.len());
-                rest = &after_scheme[tok_end..];
+                    .unwrap_or(after_authority.len());
+                rest = &after_authority[tok_end..];
             }
             None => {
                 out.push_str(rest);
@@ -608,6 +614,21 @@ mod tests {
                 raw: "echo https://h.example/p?token=SECRET",
                 expected: RedactExpectation::Exact("echo h.example"),
             },
+            RedactRpcErrorCase {
+                name: "keeps_a_parenthesis_around_a_bare_host",
+                raw: "url (https://rpc.example.com) end",
+                expected: RedactExpectation::Exact("url (rpc.example.com) end"),
+            },
+            RedactRpcErrorCase {
+                name: "strips_the_second_of_two_joined_urls",
+                raw: "https://a.example,https://b.example end",
+                expected: RedactExpectation::Exact("a.example end"),
+            },
+            RedactRpcErrorCase {
+                name: "keeps_the_opening_parenthesis_count_of_the_host",
+                raw: "https://host(x)y?token=SECRET end",
+                expected: RedactExpectation::Exact("host(x end"),
+            },
         ];
 
         for case in CASES {
@@ -657,6 +678,37 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// Characters that may stand in a password do not end the authority before
+    /// the `@` that ends the userinfo.
+    #[test]
+    fn redact_rpc_error_strips_userinfo_with_host_terminators() {
+        for userinfo in [
+            "user:PASS,WORD",
+            "user:PASS'WORD",
+            "user:PASS)WORD",
+            "user:PASS(WORD",
+            "user:PASS@WORD",
+            "user:PASS,'()@WORD",
+        ] {
+            for (raw, expected) in [
+                (
+                    format!("url (https://{userinfo}@rpc.example.com:8443/rpc?k=PASS) end"),
+                    "url (rpc.example.com:8443) end",
+                ),
+                (
+                    format!("url 'https://{userinfo}@rpc.example.com' end"),
+                    "url 'rpc.example.com' end",
+                ),
+                (
+                    format!(r#"{{"u":"https:\/\/{userinfo}@rpc.example.com\/rpc?k=PASS"}} end"#),
+                    r#"{"u":"rpc.example.com"} end"#,
+                ),
+            ] {
+                assert_eq!(redact_rpc_error(&raw), expected, "{raw}");
             }
         }
     }

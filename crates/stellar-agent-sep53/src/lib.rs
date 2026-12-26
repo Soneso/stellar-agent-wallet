@@ -39,7 +39,7 @@
 //! | Module | Contents |
 //! |--------|----------|
 //! | [`error`] | [`Sep53Error`] typed error enum |
-//! | Root | [`sign_message`], [`verify_message`], [`PREFIX`] |
+//! | Root | [`sign_message`], [`verify_message`], [`check_message_length`], [`message_digest`], [`PREFIX`], [`MAX_MESSAGE_BYTES`] |
 //!
 //! Spec authority: the SEP-53 specification (`sep-0053.md`).
 
@@ -111,6 +111,26 @@ pub fn message_digest(message: &[u8]) -> [u8; 32] {
 // ─────────────────────────────────────────────────────────────────────────────
 // Public API
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Refuses a `message` longer than [`MAX_MESSAGE_BYTES`]; an empty message
+/// passes.
+///
+/// [`sign_message`] and [`verify_message`] run this check. A caller that loads
+/// a key or counts the call runs it earlier, so an oversized message costs
+/// neither.
+///
+/// # Errors
+///
+/// [`Sep53Error::MessageTooLarge`] with the length and the limit.
+pub fn check_message_length(message: &[u8]) -> Result<(), Sep53Error> {
+    if message.len() > MAX_MESSAGE_BYTES {
+        return Err(Sep53Error::MessageTooLarge {
+            len: message.len(),
+            max: MAX_MESSAGE_BYTES,
+        });
+    }
+    Ok(())
+}
 
 /// Signs `message` using the SEP-53 prefixed scheme.
 ///
@@ -184,12 +204,7 @@ pub async fn sign_message(
             detail: MAINNET_SIGNING_REFUSAL_DETAIL.to_owned(),
         });
     }
-    if message.len() > MAX_MESSAGE_BYTES {
-        return Err(Sep53Error::MessageTooLarge {
-            len: message.len(),
-            max: MAX_MESSAGE_BYTES,
-        });
-    }
+    check_message_length(message)?;
 
     // The SEP-53 digest, SHA-256("Stellar Signed Message:\n" ‖ message)
     // (sep-0053.md, single-round SHA256), signed in the message domain.
@@ -256,12 +271,7 @@ pub fn verify_message(
     signature: &[u8; 64],
     public_key: &stellar_strkey::ed25519::PublicKey,
 ) -> Result<(), Sep53Error> {
-    if message.len() > MAX_MESSAGE_BYTES {
-        return Err(Sep53Error::MessageTooLarge {
-            len: message.len(),
-            max: MAX_MESSAGE_BYTES,
-        });
-    }
+    check_message_length(message)?;
 
     let digest = message_digest(message);
 

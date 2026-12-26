@@ -134,9 +134,9 @@ async fn a_401_or_403_answer_is_not_retried() {
             .await
             .expect_err("a refused request fails the read");
 
-        assert_eq!(
-            unreachable_reason(err),
-            format!("getHealth failed: \"Request rejected `{status}`\"")
+        assert!(
+            matches!(&err, NetworkError::RpcCredentialRejected { status: got, .. } if *got == status),
+            "{err:?}"
         );
         assert_eq!(rpc_request_count(&server, "getHealth").await, 1, "{status}");
     }

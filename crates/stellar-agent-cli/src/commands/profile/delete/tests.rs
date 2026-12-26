@@ -202,6 +202,7 @@ impl Fixture {
         ]);
         inventory.locks.extend([
             root.join("profiles").join(format!("{name}.pool-init.lock")),
+            loader::profile_lock_path(&root.join("profiles"), name),
             root.join("policies")
                 .join(format!("{name}.toml.authoring.lock")),
             root.join("approvals").join(format!("{name}.producer.lock")),
@@ -1222,6 +1223,7 @@ async fn resume_refusals_decline_and_held_lock_preserve_the_matching_document() 
         "decline",
         "tty",
         "held",
+        "held profile",
         "backend",
         "scope",
         "changed",
@@ -1259,6 +1261,9 @@ async fn resume_refusals_decline_and_held_lock_preserve_the_matching_document() 
             .then(|| EnvGuard::set("STELLAR_AGENT_KEYRING_BACKEND".into(), "headless-env"));
         let _held =
             (refusal == "held").then(|| try_lock_existing(&inventory.locks[0]).unwrap().unwrap());
+        let _held_profile = (refusal == "held profile").then(|| {
+            loader::lock_profile_for_deletion("resume", document.parent().unwrap()).unwrap()
+        });
         if refusal == "changed" {
             let body = std::fs::read_to_string(&document).unwrap();
             std::fs::write(&document, format!("{body}\n# changed\n")).unwrap();
@@ -1284,7 +1289,7 @@ async fn resume_refusals_decline_and_held_lock_preserve_the_matching_document() 
         let before = tree(fixture.home.path());
         let mutations = keyring_mock::record_mutations().unwrap();
         let _tty = test_tty(refusal != "tty", true);
-        let result = if matches!(refusal, "decline" | "held") {
+        let result = if matches!(refusal, "decline" | "held" | "held profile") {
             let mut stderr = Vec::new();
             execute(
                 "resume",
@@ -1305,7 +1310,7 @@ async fn resume_refusals_decline_and_held_lock_preserve_the_matching_document() 
         let expected = match refusal {
             "decline" => "profile.delete_canceled",
             "tty" => "profile.delete_interactive_required",
-            "held" => "profile.delete_locked",
+            "held" | "held profile" => "profile.delete_locked",
             "backend" | "scope" => "profile.delete_backend_mismatch",
             "changed" => "profile.delete_changed",
             "protected" => "profile.delete_requires_protected",
@@ -3286,12 +3291,88 @@ async fn linked_profile_document_refuses() {
 #[tokio::test]
 #[serial_test::serial]
 async fn linked_lock_file_refuses() {
-    let fixture = Fixture::new("linked", Caip2::Testnet, false);
-    fixture.populate("linked");
-    let root = fixture.home.path();
-    let link = root.join("approvals").join("linked.producer.lock");
-    fixture.replace_with_link(&link);
-    Fixture::refuse_link(fixture.home.path(), "linked", "recorded location is a link").await;
+    for (directory, file, detail) in [
+        (
+            "approvals",
+            "linked.producer.lock",
+            "recorded location is a link",
+        ),
+        ("profiles", "linked.profile.lock", "profile lock is a link"),
+    ] {
+        let fixture = Fixture::new("linked", Caip2::Testnet, false);
+        fixture.populate("linked");
+        let root = fixture.home.path();
+        fixture.replace_with_link(&root.join(directory).join(file));
+        Fixture::refuse_link(root, "linked", detail).await;
+    }
+}
+
+/// Every stage of a deletion meets an editor. None brings a file back.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_editor_during_a_deletion_brings_no_file_back() {
+    let fixture = Fixture::new("edited", Caip2::Testnet, false);
+    fixture.populate("edited");
+    let dir = fixture.home.path().join("profiles");
+    let _tty = test_tty(true, true);
+    let result = execute(
+        "edited",
+        false,
+        &mut Vec::new(),
+        || async { Ok(Some("edited".into())) },
+        std::future::pending(),
+        |stage| {
+            let edit = loader::save_to_dir("edited", &fixture.profile, &dir);
+            assert!(
+                matches!(edit, Err(ProfileSaveError::DeletionPending(_))),
+                "{stage}: {edit:?}"
+            );
+            Ok(())
+        },
+    )
+    .await;
+    assert!(result.ok, "{}", serde_json::to_string(&result).unwrap());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+/// `a.b` and `a_b` share one profile lock. The deletion of one takes it and
+/// leaves it for the other.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_shared_profile_lock_is_taken_and_stays() {
+    let fixture = Fixture::new("a.b", Caip2::Testnet, false);
+    let dir = fixture.home.path().join("profiles");
+    let sibling = Profile::builder_testnet_named("a_b", "s", "default", "n", "default")
+        .with_noop_engine()
+        .build();
+    loader::save_to_dir("a_b", &sibling, &dir).unwrap();
+    let _tty = test_tty(true, true);
+
+    let held = loader::lock_profile_for_deletion("a_b", &dir).unwrap();
+    let refused = accept("a.b", false).await;
+    assert_eq!(code(&refused), "profile.delete_locked");
+    assert!(dir.join("a.b.toml").exists() && !dir.join("a.b.delete.json").exists());
+    drop(held);
+
+    let deleted = accept("a.b", false).await;
+    assert!(deleted.ok, "{}", serde_json::to_string(&deleted).unwrap());
+    assert!(!dir.join("a.b.toml").exists());
+    assert!(loader::profile_lock_path(&dir, "a_b").exists());
+}
+
+/// A profile from before the lock has no lock file. The deletion creates one
+/// and removes it again.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_deletion_leaves_no_profile_lock_behind_when_the_file_never_existed() {
+    let fixture = Fixture::new("fresh", Caip2::Testnet, false);
+    let dir = fixture.home.path().join("profiles");
+    let lock = loader::profile_lock_path(&dir, "fresh");
+    std::fs::remove_file(&lock).unwrap();
+    let _tty = test_tty(true, true);
+    let deleted = accept("fresh", false).await;
+    assert!(deleted.ok, "{}", serde_json::to_string(&deleted).unwrap());
+    assert!(!lock.exists());
 }
 
 #[cfg(unix)]

@@ -759,6 +759,75 @@ fn protection_load_errors_report_config_invalid_on_every_write_surface() {
     }
 }
 
+/// Runs `pay` with no profile named.
+fn unnamed_pay(home: &Path, rpc_url: &str) -> Run {
+    run_in(
+        home,
+        &[
+            "pay",
+            ACCOUNT_G,
+            "1 XLM",
+            "--source",
+            ACCOUNT_G,
+            "--secret-env",
+            UNSET_SECRET_ENV,
+            "--rpc-url",
+            rpc_url,
+        ],
+    )
+}
+
+/// Something at the place of the default profile that is no readable file
+/// refuses. It never selects the first-run testnet profile.
+#[test]
+fn an_unusable_default_profile_file_refuses_pay() {
+    for state in stellar_agent_test_support::profile_fixtures::UnusableDefaultProfile::ALL
+        .iter()
+        .copied()
+    {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        state.create(home.path()).unwrap();
+        let counter = ConnectionCounter::start().unwrap();
+        let rpc_url = counter.https_uri().replacen("https://", "http://", 1);
+        let run = unnamed_pay(home.path(), &rpc_url);
+        assert_eq!(
+            (run.code, run.error_code()),
+            (1, Some("profile.load_failed")),
+            "{state:?}: stdout={} stderr={}",
+            run.stdout,
+            run.stderr
+        );
+        assert_eq!(counter.accepted().unwrap(), 0, "{state:?}");
+    }
+}
+
+/// Neither command answers with an empty list when the profiles cannot be read.
+#[test]
+fn an_unreadable_profiles_directory_refuses_the_list_commands() {
+    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    std::fs::write(home.path().join("profiles"), "no directory").unwrap();
+    let list = run_in(home.path(), &["profile", "list"]);
+    assert_eq!(
+        (list.code, list.error_code()),
+        (1, Some("validation.config_invalid")),
+        "{}",
+        list.stdout
+    );
+    assert!(
+        list.stdout
+            .contains("the profiles directory cannot be read"),
+        "{}",
+        list.stdout
+    );
+    let cached = run_in(home.path(), &["counterparty", "list"]);
+    assert_eq!(
+        (cached.code, cached.error_code()),
+        (1, Some("validation.config_invalid")),
+        "{}",
+        cached.stdout
+    );
+}
+
 /// The synthesized `default` profile passes admission only when no stored
 /// profile entry exists. A `default.toml` symlink into a directory without
 /// search permission refuses `pay` before any RPC request.
@@ -788,20 +857,7 @@ fn an_unreadable_stored_profile_refuses_a_write_verb() {
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
     // A process with CAP_DAC_OVERRIDE searches the directory despite its mode.
     let searchable = std::fs::metadata(&stored).is_ok();
-    let run = run_in(
-        home.path(),
-        &[
-            "pay",
-            ACCOUNT_G,
-            "1 XLM",
-            "--source",
-            ACCOUNT_G,
-            "--secret-env",
-            UNSET_SECRET_ENV,
-            "--rpc-url",
-            &rpc_url,
-        ],
-    );
+    let run = unnamed_pay(home.path(), &rpc_url);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     if searchable {
         eprintln!("skipped: the test runs with permission to search a mode 000 directory");
@@ -810,7 +866,7 @@ fn an_unreadable_stored_profile_refuses_a_write_verb() {
     assert_eq!(run.code, 1, "stdout={} stderr={}", run.stdout, run.stderr);
     assert_eq!(
         run.error_code(),
-        Some("validation.config_invalid"),
+        Some("profile.load_failed"),
         "stdout={} stderr={}",
         run.stdout,
         run.stderr

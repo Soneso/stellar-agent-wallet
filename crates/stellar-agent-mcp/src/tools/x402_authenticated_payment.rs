@@ -513,12 +513,14 @@ impl WalletServer {
 /// A refused authorization of the intent, the submission or the release is
 /// `network.protected_authorization_refused` with a text that says the payload
 /// was withheld and names no precondition. A policy denial keeps the reason's
-/// `policy.deny.*` code, a total-budget epoch refusal keeps its
-/// `policy.total_epoch_*` code, an endpoint identity or cross-check
-/// refusal keeps its own code, and every other failure is
+/// `policy.deny.*` code and a total-budget epoch refusal its
+/// `policy.total_epoch_*` code. An unsupported muxed contract, an endpoint that
+/// is not ready, a missed deadline or margin, and an endpoint identity or
+/// cross-check refusal keep their own codes. Every other failure is
 /// `x402.payment_build_failed`.
 ///
-/// After sign-in the failure carries the challenge, then the signed simulation's ledger when sent.
+/// After sign-in the failure carries the challenge, then the signed
+/// simulation's ledger when sent.
 pub(super) fn authenticated_payment_error<C: CheckedChain>(
     error: &stellar_agent_x402::X402Error,
     withheld: &str,

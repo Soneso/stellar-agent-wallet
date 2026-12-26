@@ -2149,16 +2149,16 @@ async fn upload_simulation_error_returns_simulate_phase() {
 /// Send error on upload: `simulateTransaction` succeeds but `sendTransaction`
 /// for the `UploadContractWasm` op returns a JSON-RPC error.
 ///
-/// Verifies that `submit_transaction_and_wait` surfaces the send failure as a
-/// `SubmissionError::TxMalformed` envelope rejection, mapping to
-/// `DeploymentFailed { phase: "submit", .. }`, and that no deploy tx is attempted.
+/// The endpoint gives no verdict on the transaction, so its outcome is unknown.
+/// `submit_transaction_and_wait` returns `SubmissionError::TxTimeout`, which maps
+/// to `DeploymentFailed { phase: "upload", .. }`, and no deploy tx is attempted.
 ///
 /// Asserts:
 /// - `upload_send_count = 1` (the upload `sendTransaction` was issued).
 /// - `deploy_send_count = 0` (no deploy attempted after upload failure).
-/// - Error is `DeploymentFailed { phase: "submit", .. }`.
+/// - Error is `DeploymentFailed { phase: "upload", .. }`.
 #[tokio::test]
-async fn upload_jsonrpc_envelope_error_returns_submit_phase() {
+async fn upload_jsonrpc_envelope_error_returns_upload_phase() {
     let server = MockServer::start().await;
     let (deployer_g, seed) = fresh_keypair();
 
@@ -2196,7 +2196,7 @@ async fn upload_jsonrpc_envelope_error_returns_submit_phase() {
         deploy_count.load(Ordering::Acquire)
     );
 
-    assert_sent_failure(&server, &err, "submit").await;
+    assert_sent_failure(&server, &err, "upload").await;
 }
 
 #[tokio::test]

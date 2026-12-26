@@ -38,7 +38,7 @@ fn profile_on(rpc_url: &str) -> Profile {
 
 async fn keyed_endpoint() -> MockServer {
     let server = MockServer::start().await;
-    crate::common::require_rpc_credential(&server).await;
+    stellar_agent_test_support::rpc_credential::require_rpc_credential(&server).await;
     Mock::given(method("POST"))
         .respond_with(crate::common::TimeoutRpc::new(vec![(
             account_ledger_key_xdr(SOURCE_G),

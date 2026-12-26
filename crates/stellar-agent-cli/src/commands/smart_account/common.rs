@@ -1229,8 +1229,10 @@ mod tests {
         let _home = StellarAgentHomeGuard::new(dir.path());
         keyring_mock::install().expect("mock store");
 
+        // The audit writer registry of the process keeps one path per name, and
+        // other tests open a writer for `default`.
         let unnamed = ResolvedProfileName {
-            name: "default".to_owned(),
+            name: "synthesized-writer".to_owned(),
             source: ProfileNameSource::Default,
         };
         let (synth, origin) = load_profile_or_synthesize_testnet(&unnamed).expect("synthesis");

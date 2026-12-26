@@ -43,7 +43,9 @@
 //! reports `validation.profile_not_found`, and a mainnet file without
 //! `rpc_url` reports `validation.mainnet_rpc_url_required`. An endpoint URL
 //! that breaks the endpoint rule, or any other unreadable file, reports
-//! `validation.config_invalid`. Nothing is written on a refusal.
+//! `validation.config_invalid`. While another command holds the profile lock,
+//! the migration reports `profile.busy`. The profile stays unchanged on a
+//! refusal.
 
 use clap::{ArgGroup, Args};
 use serde::Serialize;
@@ -139,25 +141,28 @@ pub(super) fn run(args: &MigrateArgs) -> i32 {
             0
         }
         Err(error) => {
-            render::render_json(&Envelope::err(&migration_error(error)));
+            render::render_json(&Envelope::err(&migration_error(&error)));
             1
         }
     }
 }
 
-fn migration_error(error: MigrateError) -> WalletError {
-    let source = match error {
-        MigrateError::Load { source } => *source,
-        MigrateError::Save {
-            source: stellar_agent_core::profile::loader::ProfileSaveError::DeletionPending(source),
-        } => source,
-        error => {
-            return WalletError::Internal(InternalError::UnexpectedState {
-                detail: format!("migration failed: {error}"),
-            });
-        }
+/// The wallet error of a failed migration: the validation code of a refusal
+/// that the operator can resolve, otherwise an internal error.
+fn migration_error(error: &MigrateError) -> WalletError {
+    let refusal = match error {
+        MigrateError::Load { source } => Some(source.to_validation_error()),
+        MigrateError::Save { source } => source.to_validation_error(),
+        _ => None,
     };
-    WalletError::Validation(source.to_validation_error())
+    refusal.map_or_else(
+        || {
+            WalletError::Internal(InternalError::UnexpectedState {
+                detail: format!("migration failed: {error}"),
+            })
+        },
+        WalletError::Validation,
+    )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -178,23 +183,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pending_deletion_during_migration_save_keeps_its_code() {
-        let error = MigrateError::Save {
-            source: stellar_agent_core::profile::loader::ProfileSaveError::DeletionPending(
-                stellar_agent_core::profile::loader::ProfileLoadError::DeletionPending {
+    fn a_refused_migration_save_keeps_its_code() {
+        use stellar_agent_core::profile::loader::{ProfileLoadError, ProfileSaveError};
+        for (source, code) in [
+            (
+                ProfileSaveError::DeletionPending(ProfileLoadError::DeletionPending {
                     record: "pending.delete.json".into(),
-                },
+                }),
+                "profile.deletion_pending",
             ),
-        };
-        let mut out = Vec::new();
-        assert_eq!(
-            render::write_envelope(&mut out, &Envelope::<()>::err(&migration_error(error)), 1),
-            1
-        );
-        assert_eq!(
-            render::single_json_document(&out)["error"]["code"],
-            "profile.deletion_pending"
-        );
+            (ProfileSaveError::Busy, "profile.busy"),
+        ] {
+            let error = migration_error(&MigrateError::Save { source });
+            let mut out = Vec::new();
+            assert_eq!(
+                render::write_envelope(&mut out, &Envelope::<()>::err(&error), 1),
+                1
+            );
+            assert_eq!(render::single_json_document(&out)["error"]["code"], code);
+        }
     }
 
     /// Local flatten wrapper so the `MigrateArgs` clap contract can be parsed

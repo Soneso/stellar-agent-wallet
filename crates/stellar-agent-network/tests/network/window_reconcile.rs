@@ -1151,6 +1151,72 @@ async fn a_transport_failure_settles_nothing() {
     );
 }
 
+/// A read the endpoint refuses with HTTP 401 or 403 reports the refused
+/// credential, whichever read of the pass it is.
+#[tokio::test]
+#[serial]
+async fn a_refused_credential_is_reported_by_every_read_of_the_pass() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    for (index, (refused, status)) in [
+        ("getTransaction", 401),
+        ("getHealth", 403),
+        ("getLedgers", 401),
+        ("getLedgerEntries", 403),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let now = now_ms();
+        let fx = fixture(&format!("reconcile-credential-{index}"));
+        let source = account_id_for_seed([0x36; 32]);
+        let mut res = reservation(&"c6".repeat(32), &source, 9, due_since(now));
+        // The ledger time is read only for a time-bound submission.
+        if refused == "getLedgers" {
+            res.max_time = now / 1_000 - 10;
+        }
+        fx.take_reservation(now, &res, 55);
+        let counts = MethodCounts::default();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_partial_json(json!({"method": refused})))
+            .respond_with(ResponseTemplate::new(status))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        for (rpc_method, answer) in [
+            ("getTransaction", get_transaction("NOT_FOUND")),
+            ("getHealth", health(1)),
+            ("getLedgers", ledgers(now / 1_000, 1)),
+            ("getLedgerEntries", ledger_entries_result_for(&[&source])),
+        ] {
+            mount(&server, rpc_method, answer, &counts).await;
+        }
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+
+        let report = fx
+            .window
+            .reconcile_one(&fx.profile, &client, Some(&fx.receipts), &res.id, now)
+            .await
+            .unwrap();
+
+        assert_eq!(report.kept_pending, 1, "{refused}: {report:?}");
+        let failure = report
+            .endpoint_failure
+            .unwrap_or_else(|| panic!("{refused}: the pass reports the refused read"));
+        assert!(
+            matches!(
+                failure.to_network_error(),
+                stellar_agent_core::error::NetworkError::RpcCredentialRejected { url, status: got }
+                    if url == server.uri() && got == status
+            ),
+            "{refused}: {failure:?}"
+        );
+    }
+}
+
 /// A reservation named by an operator is examined with no budget and no
 /// minimum age.
 #[tokio::test]

@@ -375,9 +375,12 @@ pub fn resolver_for_profile(profile: &Profile) -> Arc<dyn CounterpartyResolver> 
         tracing::debug!("counterparty resolver disabled: profile name derivation failed");
         return Arc::new(NoopCounterpartyResolver);
     };
-    let Ok(cache_dir) = default_counterparty_cache_dir(profile_name) else {
-        tracing::debug!("counterparty resolver disabled: OS cache directory unavailable");
-        return Arc::new(NoopCounterpartyResolver);
+    let cache_dir = match default_counterparty_cache_dir(profile_name) {
+        Ok(cache_dir) => cache_dir,
+        Err(err) => {
+            tracing::debug!(error = %err, "counterparty resolver disabled: no cache directory");
+            return Arc::new(NoopCounterpartyResolver);
+        }
     };
     match StellarTomlResolver::new(
         profile_name,
@@ -510,6 +513,24 @@ mod tests {
             .await
             .expect("list_cached cannot fail");
         assert!(entries.is_empty(), "Noop resolver must report empty cache");
+    }
+
+    /// A profile name that leaves the cache directory gets no resolver over the
+    /// directory it points to.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_resolver_refuses_a_name_that_leaves_the_cache_directory() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile = Profile::builder_testnet_named("../x", "s", "a", "n", "a").build();
+        let error = resolver_for_profile(&profile)
+            .refresh("example.com")
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("NoopCounterpartyResolver"),
+            "{error}"
+        );
     }
 
     // ── CounterpartyCacheSnapshot ─────────────────────────────────────────────

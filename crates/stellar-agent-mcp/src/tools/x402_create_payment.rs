@@ -1212,7 +1212,7 @@ impl WalletServer {
             Ok(response) => response,
             Err(error) => {
                 let withheld = withhold(ReleaseFailure::Encoding);
-                return protected_x402_error::<C>(&error, withheld, transmitted);
+                return render_release_error(&error, withheld, transmitted);
             }
         };
         // Wall-clock release check #1 (before child consumption; no ledger RPC).
@@ -5515,66 +5515,220 @@ mod tests {
         }
     }
 
-    /// A floor on the x402 rule reads the enrolled payer before the
-    /// preparation persists anything: an uncovered window refuses
-    /// `account.unread`, a balance below the floor `account.floor_refused`,
-    /// and a funded payer on a covered window proposes. A refusal leaves no
-    /// pending approval.
     #[cfg(feature = "mainnet-write")]
-    #[tokio::test]
-    #[serial_test::serial(keyring)]
-    #[serial_test::serial(clock)]
-    #[serial_test::serial]
-    async fn x402_preparation_reserve_and_floor_matrix() {
-        use crate::tools::common::tests::mainnet::{
-            cover_native_history, mount_rpc, require_approval_rules, routed_fixture, wire,
-            x402_args,
-        };
-        const BALANCE: i64 = 100_000_000_000;
-        for (min, covered, code) in [
-            (1, false, Some("account.unread")),
-            (BALANCE + 1, true, Some("account.floor_refused")),
-            (BALANCE, true, None),
-        ] {
-            let rpc = wiremock::MockServer::start().await;
-            let f = routed_fixture(
-                |raw| {
-                    require_approval_rules(&raw, &["stellar_x402_create_payment"], 600).replace(
+    mod enabled_mainnet {
+        use super::*;
+
+        /// A payload that does not encode is withheld through the renderer of its
+        /// tool: the authenticated payment keeps the build failure code and its
+        /// plain text, and the audit row names the stage for both.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial]
+        async fn a_payload_that_does_not_encode_uses_the_renderer_of_its_tool() {
+            use crate::tools::common::tests::mainnet::{
+                assert_names_the_transmitted_ledger, mount_rpc, routed_fixture, wire,
+            };
+            use crate::tools::x402_authenticated_payment as authenticated;
+            use stellar_agent_network::{
+                checked::{audit_readiness::audit_readiness, authority::ProtectedAuthority},
+                operational::readiness_deadline,
+                policy_state::{OperationKind, OperationTool, X402Intent},
+            };
+            use stellar_agent_x402::exact::intent_digest;
+
+            const TOOL: &str = "stellar_x402_create_payment";
+            const FAULT: &str = "the payload does not encode";
+            let plain: (PaymentErrorText, TerminalErrorText, _, _) = (
+                protected_x402_error::<Mainnet>,
+                terminal_approval_error::<Mainnet>,
+                "x402.transaction_build_failed",
+                "payment withheld at payload encoding: ",
+            );
+            let signed_in: (PaymentErrorText, TerminalErrorText, _, _) = (
+                authenticated::authenticated_payment_error::<Mainnet>,
+                authenticated::authenticated_terminal_error::<Mainnet>,
+                "x402.payment_build_failed",
+                "",
+            );
+            for (render_error, render_terminal, code, withheld) in [plain, signed_in] {
+                let rpc = wiremock::MockServer::start().await;
+                let f = routed_fixture(|raw| raw, &rpc);
+                let control = mount_rpc(&f, &rpc).await;
+                let requirements = f.requirements();
+                let payer = f.envelope.source();
+                let guard = f
+                    .server
+                    .mainnet_write_admission(CheckedConsumer::X402Create)
+                    .unwrap();
+                let context = guard.context();
+                let entry = f
+                    .server
+                    .x402_entry(
+                        Some(&crate::tools::common::tests::fresh_business_id()),
+                        OperationTool::X402CreatePayment,
+                        OperationKind::X402Payment,
+                        intent_digest(&requirements, payer).unwrap(),
+                        X402Intent {
+                            network: requirements.network.clone(),
+                            asset: requirements.asset.clone(),
+                            payer: payer.to_owned(),
+                            pay_to: requirements.pay_to.clone(),
+                            amount: requirements.amount.clone(),
+                            home_domain: None,
+                        },
+                    )
+                    .unwrap();
+                let leg = x402_value_leg(&requirements, 10);
+                let dispatch = f
+                    .server
+                    .dispatch_preparation(
+                        TOOL,
+                        &json!({"chain_id":"stellar:mainnet"}),
+                        "stellar:mainnet",
+                        ValueClass::single(leg.clone()),
+                        None,
+                        stellar_agent_core::protected::decision::EvaluationScope::Classic,
+                    )
+                    .await
+                    .unwrap();
+                let authority =
+                    ProtectedAuthority::from_decision(dispatch.protected_decision().unwrap(), None)
+                        .unwrap();
+                let signer = f.server.protected_enrolled_signer(&guard).unwrap();
+                let handle = stellar_agent_network::keyring::lazy_signer_from_keyring(
+                    signer.seed_entry(),
+                    payer,
+                )
+                .unwrap();
+                let store = f.server.window_store.clone();
+                let asset = x402_canonical_asset(&requirements).unwrap();
+                let mut audit = X402AuthorizationAudit::new(
+                    &f.server,
+                    TOOL,
+                    "stellar:mainnet",
+                    ValueLegRecord::from(&leg),
+                )
+                .with_dispatch(&dispatch);
+                let steps = crate::tools::business_entry::X402Steps::new(&f.server, entry);
+                let created = stellar_agent_x402::exact::X402CheckedProofs::new(
+                    context,
+                    guard.policy,
+                    guard.enablement,
+                    &authority,
+                    &signer,
+                    &handle,
+                    audit_readiness(context.profile(), context.profile_name()).unwrap(),
+                    &store,
+                )
+                .with_operation(steps.link())
+                .create_payment_with_timeout(
+                    &context.primary_client().unwrap(),
+                    &requirements,
+                    CheckedConsumer::X402Create,
+                    CrossCheckValue::Amount {
+                        asset: &asset,
+                        base_units: 10,
+                    },
+                    readiness_deadline(),
+                    context.profile().submit_timeout(),
+                    |authorization| audit.before_transmit(authorization),
+                    |_, send_by_ms| steps.before_sign_with_bound(send_by_ms),
+                    steps.expose_hook(),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{error:?}"));
+
+                let fault = stellar_agent_x402::X402Error::TransactionBuildFailed {
+                    detail: FAULT.to_owned(),
+                };
+                let text = format!("{withheld}{fault}");
+                let refused = wire(&f.server.finalize_x402_release(
+                    context,
+                    &store,
+                    &authority,
+                    &steps,
+                    &audit,
+                    created,
+                    |_| Err(fault),
+                    render_error,
+                    render_terminal,
+                ));
+                assert_eq!(refused["error"]["code"], code, "{refused}");
+                let message = refused["error"]["message"].as_str().unwrap();
+                assert!(message.starts_with(&text), "{message}");
+                assert_names_the_transmitted_ledger(&f, &control, message);
+                let log = std::fs::read_to_string(&context.profile().audit_log_path).unwrap();
+                let stages: Vec<serde_json::Value> = log
+                    .lines()
+                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                    .filter(|row| row["kind"] == "x402_authorization_withheld")
+                    .map(|row| row["failure_stage"].clone())
+                    .collect();
+                assert_eq!(stages, ["encoding"], "{log}");
+            }
+        }
+
+        /// A floor on the x402 rule reads the enrolled payer before the
+        /// preparation persists anything: an uncovered window refuses
+        /// `account.unread`, a balance below the floor `account.floor_refused`,
+        /// and a funded payer on a covered window proposes. A refusal leaves no
+        /// pending approval.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(clock)]
+        #[serial_test::serial]
+        async fn x402_preparation_reserve_and_floor_matrix() {
+            use crate::tools::common::tests::mainnet::{
+                cover_native_history, mount_rpc, require_approval_rules, routed_fixture, wire,
+                x402_args,
+            };
+            const BALANCE: i64 = 100_000_000_000;
+            for (min, covered, code) in [
+                (1, false, Some("account.unread")),
+                (BALANCE + 1, true, Some("account.floor_refused")),
+                (BALANCE, true, None),
+            ] {
+                let rpc = wiremock::MockServer::start().await;
+                let f = routed_fixture(
+                    |raw| {
+                        require_approval_rules(&raw, &["stellar_x402_create_payment"], 600).replace(
                         "criteria = [",
                         &format!(
                             "criteria = [ {{ kind = \"balance_floor\", min_stroops = \"{min}\" }},"
                         ),
                     )
-                },
-                &rpc,
-            );
-            let control = mount_rpc(&f, &rpc).await;
-            if covered {
-                cover_native_history(&f);
-            }
-            let result = f
-                .server
-                .call_stellar_x402_create_payment(x402_args(&f, None))
-                .await
-                .unwrap();
-            assert_eq!(control.count("getHealth"), 1, "one readiness check");
-            let body = wire(&result);
-            match code {
-                Some(code) => {
-                    assert_eq!(body["error"]["code"], code, "{body}");
-                    assert_eq!(result.is_error, Some(true));
-                    assert!(
-                        !f.server
-                            .resolve_approval_dir()
-                            .unwrap()
-                            .join("operator.toml")
-                            .exists()
-                    );
+                    },
+                    &rpc,
+                );
+                let control = mount_rpc(&f, &rpc).await;
+                if covered {
+                    cover_native_history(&f);
                 }
-                None => assert!(
-                    body["data"]["approval"]["approval_nonce"].is_string(),
-                    "a funded payer proposes: {body}"
-                ),
+                let result = f
+                    .server
+                    .call_stellar_x402_create_payment(x402_args(&f, None))
+                    .await
+                    .unwrap();
+                assert_eq!(control.count("getHealth"), 1, "one readiness check");
+                let body = wire(&result);
+                match code {
+                    Some(code) => {
+                        assert_eq!(body["error"]["code"], code, "{body}");
+                        assert_eq!(result.is_error, Some(true));
+                        assert!(
+                            !f.server
+                                .resolve_approval_dir()
+                                .unwrap()
+                                .join("operator.toml")
+                                .exists()
+                        );
+                    }
+                    None => assert!(
+                        body["data"]["approval"]["approval_nonce"].is_string(),
+                        "a funded payer proposes: {body}"
+                    ),
+                }
             }
         }
     }

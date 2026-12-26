@@ -119,7 +119,8 @@
 //! order: an unsafe profile name, a pending deletion record,
 //! `--network mainnet --protections standard`,
 //! mainnet without `--rpc-url`, a destination that holds anything but the file
-//! this run would write, and an endpoint that breaks the endpoint rule. Then
+//! this run would write, a new name whose state files another profile uses, and
+//! an endpoint that breaks the endpoint rule. Then
 //! come a spending flag outside protected V1, the variable of `--secret-env`, a
 //! refused preset input, a generated body that does not load, the answer to the
 //! signer prompt, and an unwritable preview. Nothing is written before these.
@@ -180,6 +181,10 @@
 //!   selected without `--rpc-url`.
 //! - `validation.profile_already_exists` when the file of `--profile <NAME>`
 //!   exists with other content or is no regular file.
+//! - `validation.profile_state_name_taken` when the profile is new and another
+//!   profile uses the state files of its name: `a.b` and `a_b` share them.
+//!   `profile.deletion_pending` when an unfinished deletion still holds them.
+//! - `validation.config_invalid` when the profiles directory cannot be read.
 //! - `validation.config_invalid` when the resolved `rpc_url` breaks the
 //!   endpoint rule.
 //! - `validation.usage_error` when a spending flag or `--output` is given
@@ -204,8 +209,11 @@
 //!   content, and `profile.preset_write_failed` when it cannot be written;
 //!   the profile is not written.
 //! - `validation.profile_already_exists` when a profile file with other content
-//!   appears before the no-clobber write, and an internal error when the
-//!   profile write itself fails (I/O error, unwritable directory).
+//!   appears before the no-clobber write, `validation.profile_state_name_taken`
+//!   when a profile that shares the state files appears before it, and
+//!   `profile.busy` while another command holds the profile lock.
+//! - An internal error when the profile write itself fails (I/O error,
+//!   unwritable directory).
 //! - The refusals of the key writes and of the enrollment, under the codes of
 //!   `rotate-audit-key`, `rotate-nonce-key`, `rotate-attestation-key` and
 //!   `enroll-signer`; `nonce.*` and `approval.*` for an existing key that
@@ -223,7 +231,8 @@ use stellar_agent_core::approval::attest::{ATTESTATION_KEY_FIELD, load_attestati
 use stellar_agent_core::audit_log::BindingCheck;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{
-    AuthError, InternalError, KeyringMissingCause, ValidationError, WalletError,
+    AuthError, InternalError, KeyringMissingCause, PROFILE_SIGNER_ALREADY_PINNED, ValidationError,
+    WalletError,
 };
 use stellar_agent_core::policy::v1::presets::{
     self, Archetype, AuthorityStatus, DEFAULT_PRESET, DerivedSpending,
@@ -286,8 +295,12 @@ const LOST_AUDIT_KEY_SUB_CODE: &str = "audit.chain_key_unavailable:";
 
 /// The enrollment refusals that name their own remedy, or that every
 /// enrollment of this signer meets again.
-const FINAL_ENROLLMENT_REFUSALS: [&str; 3] =
-    [IDENTITY_INCOMPLETE, ENTRY_EXISTS, IDENTITY_BOUND_ELSEWHERE];
+const FINAL_ENROLLMENT_REFUSALS: [&str; 4] = [
+    IDENTITY_INCOMPLETE,
+    ENTRY_EXISTS,
+    IDENTITY_BOUND_ELSEWHERE,
+    PROFILE_SIGNER_ALREADY_PINNED,
+];
 
 /// The payment asset of a spending preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -546,6 +559,10 @@ fn validate_init<'a>(
 ///
 /// - `validation.profile_already_exists` when the destination holds anything
 ///   but the file this run would write.
+/// - `validation.profile_state_name_taken` when the profile is new and another
+///   profile uses the state files of its name, `profile.deletion_pending` when
+///   an unfinished deletion holds them, and `validation.config_invalid` when
+///   the profiles directory cannot be read.
 /// - `validation.config_invalid` for the `rpc_url` component when the URL
 ///   breaks the endpoint rule. The message names the field and the rule,
 ///   never the URL.
@@ -557,6 +574,7 @@ fn prepare_profile(
     let network = validate_init(args, profile_name, profile_dir)?;
     let profile = build_profile(args, network, profile_name);
     loader::check_new_or_equal_in_dir(profile_name, &profile, profile_dir)
+        .and_then(|()| loader::check_state_name_in_dir(profile_name, profile_dir))
         .map_err(|error| save_refusal(&error))?;
     // The same rule the loader applies at load time, so `init` never persists
     // a file the loader would then refuse.
@@ -571,17 +589,14 @@ fn prepare_profile(
 
 /// The refusal of a profile file that cannot be written.
 fn save_refusal(error: &ProfileSaveError) -> WalletError {
-    match error {
-        ProfileSaveError::AlreadyExists { .. } => {
-            WalletError::Validation(ValidationError::ProfileAlreadyExists)
-        }
-        ProfileSaveError::DeletionPending(error) => {
-            WalletError::Validation(error.to_validation_error())
-        }
-        error => WalletError::Internal(InternalError::UnexpectedState {
-            detail: format!("failed to write the profile: {error}"),
-        }),
-    }
+    error.to_validation_error().map_or_else(
+        || {
+            WalletError::Internal(InternalError::UnexpectedState {
+                detail: format!("failed to write the profile: {error}"),
+            })
+        },
+        WalletError::Validation,
+    )
 }
 
 /// Builds the profile `init` writes.
@@ -2064,8 +2079,8 @@ mod tests {
         let error = prepare_profile(&input, CREDENTIAL_MARKER, &profiles_dir).unwrap_err();
         assert_no_marker(&error, CREDENTIAL_MARKER);
         std::fs::remove_dir(&occupied).unwrap();
-        std::fs::remove_dir(&profiles_dir).unwrap();
-        std::fs::write(home.path().join("profiles"), "obstruction").unwrap();
+        let lock = loader::profile_lock_path(&profiles_dir, CREDENTIAL_MARKER);
+        std::fs::create_dir(&lock).unwrap();
         assert_eq!(run(&input).await, 1);
         let output = render::take_rendered_for_test();
         assert_eq!(output[0]["error"]["code"], "internal.unexpected_state");
@@ -2173,7 +2188,11 @@ mod tests {
             a.unlisted_budget = Some(YesNo::No);
             for obstruction in ["policies", "profiles"] {
                 let dir = tempfile::tempdir().unwrap();
-                std::fs::write(dir.path().join(obstruction), "obstruction").unwrap();
+                if obstruction == "profiles" {
+                    obstruct_profile_write(dir.path(), "failure");
+                } else {
+                    std::fs::write(dir.path().join(obstruction), "obstruction").unwrap();
+                }
                 let out = init_at(&a, dir.path(), false, queue(&[])).await;
                 assert_eq!(out.code, 1);
                 assert!(out.stderr.contains("before_write"), "{}", out.envelope);
@@ -2415,6 +2434,12 @@ mod tests {
 
     fn profile_path(dir: &Path, name: &str) -> PathBuf {
         dir.join("profiles").join(format!("{name}.toml"))
+    }
+
+    /// Lets the checks before the first write pass and the profile write fail.
+    fn obstruct_profile_write(dir: &Path, name: &str) {
+        let lock = loader::profile_lock_path(&dir.join("profiles"), name);
+        std::fs::create_dir_all(lock).unwrap();
     }
 
     /// The body `init` writes for a USDC preset.
@@ -3069,6 +3094,103 @@ mod tests {
         }
     }
 
+    /// A new name whose state files another profile uses is refused before any
+    /// prompt and any write. A pair that is already there stays usable.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_name_with_the_state_files_of_another_profile_is_refused_before_a_prompt() {
+        let _wallet = TestWallet::new();
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = dir.path().join("profiles");
+        let save = |name: &str| {
+            let input = args(name);
+            let network = validate_init(&input, name, &profiles).unwrap();
+            let profile = build_profile(&input, network, name);
+            loader::save_to_dir(name, &profile, &profiles).unwrap();
+        };
+        save("a.b");
+        let no_prompt = || -> std::future::Ready<io::Result<Option<String>>> {
+            panic!("the refusal comes before the prompt")
+        };
+        // A mainnet profile asks for the unlisted budget at a terminal.
+        let out = init_at(&mainnet("a_b"), dir.path(), true, no_prompt).await;
+        assert_eq!(
+            (out.code, out.error_code()),
+            (1, "validation.profile_state_name_taken")
+        );
+        assert!(out.message().contains("`a.b`"), "{}", out.message());
+        assert!(out.stderr.is_empty(), "{}", out.stderr);
+        assert_nothing_written(dir.path(), "a_b");
+
+        save("a_b");
+        let out = init_at(&args("a_b"), dir.path(), false, queue(&[])).await;
+        assert_eq!(out.code, 0, "{}", out.envelope);
+    }
+
+    /// Where no profile file can be found or read, the refusal says so and
+    /// nothing is written, also when `profiles` is a link without a target.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unusable_place_of_the_profile_file_refuses() {
+        use stellar_agent_test_support::profile_fixtures::UnusableDefaultProfile;
+        let _wallet = TestWallet::new();
+        for state in UnusableDefaultProfile::ALL.iter().copied() {
+            let dir = tempfile::tempdir().unwrap();
+            state.create(dir.path()).unwrap();
+            let before = crate::common::test_support::tree(dir.path());
+            let out = init_at(&args("default"), dir.path(), false, queue(&[])).await;
+            assert_eq!(
+                (out.code, out.error_code()),
+                (1, "validation.profile_already_exists"),
+                "{state:?}"
+            );
+            assert!(
+                out.message()
+                    .contains("the place of the file cannot be read"),
+                "{state:?}: {}",
+                out.message()
+            );
+            assert_eq!(crate::common::test_support::tree(dir.path()), before);
+        }
+    }
+
+    /// `init` does not create a profile beside others that it cannot list.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[allow(
+        clippy::print_stderr,
+        reason = "the skip notice tells the runner why the permission test asserted nothing"
+    )]
+    async fn an_unreadable_profiles_directory_refuses() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _wallet = TestWallet::new();
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = dir.path().join("profiles");
+        std::fs::create_dir(&profiles).unwrap();
+        // Search permission without read permission: a file can be looked up,
+        // and the names cannot be listed.
+        std::fs::set_permissions(&profiles, std::fs::Permissions::from_mode(0o300)).unwrap();
+        // A process with CAP_DAC_OVERRIDE lists the directory despite its mode.
+        let listable = std::fs::read_dir(&profiles).is_ok();
+        let out = init_at(&args("new"), dir.path(), false, queue(&[])).await;
+        std::fs::set_permissions(&profiles, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if listable {
+            eprintln!("skipped: the test runs with permission to list a mode 300 directory");
+            return;
+        }
+        assert_eq!(
+            (out.code, out.error_code()),
+            (1, "validation.config_invalid")
+        );
+        assert!(
+            out.message().contains("profiles directory cannot be read"),
+            "{}",
+            out.message()
+        );
+        assert_nothing_written(dir.path(), "new");
+    }
+
     /// The policy file is written before the profile: when the profile
     /// cannot be written, the policy file exists and the refusal carries the
     /// preview.
@@ -3077,7 +3199,7 @@ mod tests {
     async fn policy_written_before_profile() {
         let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("profiles"), "a regular file").unwrap();
+        obstruct_profile_write(dir.path(), "ordered");
         let mut a = mainnet("ordered");
         a.unlisted_budget = Some(YesNo::No);
         let out = init_at(&a, dir.path(), false, queue(&[])).await;

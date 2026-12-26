@@ -134,22 +134,28 @@ pub const LOCK_ATTEMPTS: u32 = 3;
 pub const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Runs `attempt` up to [`LOCK_ATTEMPTS`] times, sleeping
-/// [`LOCK_RETRY_DELAY`] after each [`StateLockError::WriterLocked`] but the
-/// last. Any other result, success or I/O error, returns at once: only
-/// contention is transient.
-fn with_retry<T>(
-    mut attempt: impl FnMut() -> Result<T, StateLockError>,
-) -> Result<T, StateLockError> {
+/// [`LOCK_RETRY_DELAY`] after each error that `is_contention` accepts but the
+/// last. Any other result, success or error, returns at once: only contention
+/// is transient.
+pub(crate) fn with_retry<T, E>(
+    is_contention: impl Fn(&E) -> bool,
+    mut attempt: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
     let mut made = 0;
     loop {
         made += 1;
         match attempt() {
-            Err(StateLockError::WriterLocked) if made < LOCK_ATTEMPTS => {
+            Err(error) if is_contention(&error) && made < LOCK_ATTEMPTS => {
                 std::thread::sleep(LOCK_RETRY_DELAY);
             }
             result => return result,
         }
     }
+}
+
+/// Whether a window-state lock attempt failed because a guard holds the lock.
+fn writer_locked(error: &StateLockError) -> bool {
+    matches!(error, StateLockError::WriterLocked)
 }
 
 impl WindowStoreLock {
@@ -209,7 +215,7 @@ impl WindowStoreLock {
         window_path: &Path,
         window_key: &KeyringEntryRef,
     ) -> Result<Self, StateLockError> {
-        with_retry(|| Self::acquire_for(window_path, window_key))
+        with_retry(writer_locked, || Self::acquire_for(window_path, window_key))
     }
 
     /// Acquires the scoped lock of [`WindowStoreLock::acquire_for`] only when
@@ -230,7 +236,9 @@ impl WindowStoreLock {
         window_key: &KeyringEntryRef,
     ) -> Result<Option<Self>, StateLockError> {
         let path = window_lock_path(window_path, window_key);
-        match with_retry(|| Self::open_and_lock(&path, Some(window_key.clone()), false)) {
+        match with_retry(writer_locked, || {
+            Self::open_and_lock(&path, Some(window_key.clone()), false)
+        }) {
             Ok(lock) => Ok(Some(lock)),
             Err(StateLockError::Io {
                 kind: std::io::ErrorKind::NotFound,
@@ -307,7 +315,9 @@ impl WindowStoreReadLock {
         window_key: &KeyringEntryRef,
     ) -> Result<Self, StateLockError> {
         let path = window_lock_path(window_path, window_key);
-        with_retry(|| Self::open_and_lock(&path, window_key, true))
+        with_retry(writer_locked, || {
+            Self::open_and_lock(&path, window_key, true)
+        })
     }
 
     /// Takes the shared lock of [`WindowStoreReadLock::acquire_for_with_retry`]
@@ -323,7 +333,9 @@ impl WindowStoreReadLock {
         window_key: &KeyringEntryRef,
     ) -> Result<Option<Self>, StateLockError> {
         let path = window_lock_path(window_path, window_key);
-        match with_retry(|| Self::open_and_lock(&path, window_key, false)) {
+        match with_retry(writer_locked, || {
+            Self::open_and_lock(&path, window_key, false)
+        }) {
             Ok(lock) => Ok(Some(lock)),
             Err(StateLockError::Io {
                 kind: std::io::ErrorKind::NotFound,

@@ -306,7 +306,7 @@ mod tests {
             Profile::builder_mainnet_named("trade-mainnet", rpc.uri(), "s", "default", "n", "a")
                 .build(),
             Profile::builder_testnet_named("trade-mainnet", "s", "default", "n", "a")
-                .rpc_url(format!("{}/pubnet", rpc.uri()))
+                .rpc_url(rpc.uri().replace("127.0.0.1", "pubnet.localhost"))
                 .build(),
         ] {
             let code = run_with_dependencies(

@@ -310,13 +310,13 @@ A standard testnet x402 or MPP payment counts when the wallet records its author
 before it signs. A protected x402 intent reserves headroom when it is minted and
 records the debit when it is consumed.
 A message signature, SEP-24 session, or Friendbot request of an MCP tool counts
-when the tool starts the signature or the request. Whatever fails after that
-stays counted, such as an empty SEP-43 message or a transfer server that cannot
-be resolved.
+after the checks of the call and before the key load or the request. Whatever
+fails after that stays counted, such as a failed key load or an anchor that does
+not answer.
 The policy gate only reads the count, so simulations and read-only calls do not
 count.
 A call refused before its submission is reserved, its authorization is
-recorded, or its signature or request starts does not count either.
+recorded, or its key load or request starts does not count either.
 A recorded x402 or MPP authorization stays counted when a later step fails,
 such as signing or delivering the credential.
 For standard testnet x402, initial primary endpoint identity, W-payee protocol, readiness,
@@ -794,9 +794,11 @@ the trust model, DNS requirements) is out of scope here; see
 `docs/remote-approval.md` in the wallet repository for the full operator
 guide.
 
-A remote approve or reject is recorded in the audit log under
-`approval_attested_remote` / `approval_rejected_remote` event kinds rather than
-the loopback `approval_attested` / `approval_rejected` ones. This is the distinguishing detail when reading the audit log directly. Both remote kinds also carry
+The audit log records a remote decision on standard testnet under the event kinds
+`approval_attested_remote` and `approval_rejected_remote`. A loopback decision
+uses `approval_attested` and `approval_rejected`. At a signed origin, an approve
+writes `approval_attested` with the origin `serve-remote` and the facts of its
+passkey ceremony, and a reject writes `approval_rejected_remote`. Both remote kinds carry
 `operator_credential_id_redacted`, a stable, non-reversible pseudonym for
 which passkey credential consented (the first 8 hex characters of
 `SHA-256(credential_id_b64url)`). Nothing else about the attestation or its

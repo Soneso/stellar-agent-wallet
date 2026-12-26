@@ -377,6 +377,18 @@ pub(crate) fn rejected_status(e: &stellar_rpc_client::Error) -> Option<u16> {
     }
 }
 
+/// Whether the error of an answer's body stream reports that the body exceeds
+/// the transport's length limit.
+///
+/// The HTTP client refuses a body over the limit at once when a length header
+/// announces it, with its own `TooLarge` error. A body that passes the limit
+/// while it streams ends as a stream error, the kind a lost connection has too.
+pub(crate) fn stream_is_length_limit(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+) -> bool {
+    error.is::<http_body_util::LengthLimitError>()
+}
+
 /// Returns whether a `getTransaction` error allows confirmation polling to continue.
 ///
 /// Only `JsonRpc(_)` is retried, including HTTP failures surfaced by jsonrpsee.

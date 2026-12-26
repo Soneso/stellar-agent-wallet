@@ -951,6 +951,19 @@ async fn origin_from_refuses_before_bind_with_existing_codes() {
     );
 }
 
+/// A timeout that no deadline can represent refuses before the listener
+/// binds. The parser bounds the option, so the test sets the field.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn origin_from_refuses_an_unrepresentable_timeout_before_bind() {
+    let _tty = crate::common::tty::tests::test_tty(true, true);
+    let setup = SignedSetup::new(SIGNED_NONDEFAULT);
+    let path = setup.write_body(&setup.body());
+    let mut args = setup.args(&path, &[]);
+    args.timeout_seconds = u64::MAX;
+    refused(&setup, args, "validation.config_invalid").await;
+}
+
 /// `--origin-from` and `--open-by-operator` conflict at parse time, so
 /// nothing runs and no URL appears.
 #[test]
@@ -1192,7 +1205,7 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
                 handle,
                 crate::common::presence::OpenMode::Operator,
                 refuse_opener,
-                Duration::from_secs(30),
+                std::time::Instant::now() + Duration::from_secs(30),
                 std::future::pending(),
                 std::future::pending::<io::Result<Option<String>>>,
             ),

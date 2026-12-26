@@ -329,6 +329,134 @@ fn insufficient_fee_result_xdr() -> String {
     .unwrap()
 }
 
+/// Keeps the last sequence number the recorder reports as used.
+#[derive(Default)]
+struct RaisedFloor(Mutex<Option<i64>>);
+
+#[async_trait]
+impl stellar_agent_network::SequenceFloorHook for RaisedFloor {
+    async fn floor(&self, _account_id: &str) -> Option<i64> {
+        None
+    }
+
+    async fn record_confirmed(&self, _account_id: &str, consumed_sequence: i64) {
+        *self.0.lock().unwrap() = Some(consumed_sequence);
+    }
+}
+
+/// A refused send raises the sequence floor unless the refusal shows that the
+/// number is unused. A lost answer raises it too.
+#[tokio::test]
+#[serial]
+async fn a_refused_send_raises_the_floor_unless_the_sequence_is_unused() {
+    use stellar_xdr::{
+        Limits, TransactionResult, TransactionResultExt, TransactionResultResult as R, WriteXdr,
+    };
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    for (name, result, raised) in [
+        ("floor-bad-seq", Some(R::TxBadSeq), true),
+        ("floor-too-late", Some(R::TxTooLate), true),
+        ("floor-bad-auth", Some(R::TxBadAuth), false),
+        ("floor-lost-answer", None, true),
+    ] {
+        let fx = fixture(name);
+        let envelope = SignedTestEnvelope::for_source_with_sequence([0x27; 32], 77);
+        let server = MockServer::start().await;
+        mount_pre_send(&server, &envelope).await;
+        let answer = match result {
+            Some(result) => rpc_ok(json!({
+                "status": "ERROR",
+                "hash": envelope.tx_hash_hex(),
+                "latestLedger": 1_001,
+                "latestLedgerCloseTime": "1699999999",
+                "errorResultXdr": TransactionResult {
+                    fee_charged: 0,
+                    result,
+                    ext: TransactionResultExt::V0,
+                }
+                .to_xdr_base64(Limits::none())
+                .unwrap(),
+            })),
+            None => rpc_ok(json!("not a send answer")),
+        };
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_partial_json(json!({"method": "sendTransaction"})))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let floor = RaisedFloor::default();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut recorder = fx.recorder(&calls);
+        recorder.inner = recorder.inner.with_sequence_floor(Some(&floor));
+
+        submit_transaction_and_wait(
+            &StellarRpcClient::new(&server.uri()).unwrap(),
+            envelope.envelope_xdr(),
+            SUBMIT_TIMEOUT,
+            TESTNET_PASSPHRASE,
+            None,
+            Some(&recorder),
+        )
+        .await
+        .expect_err("the send is refused or its answer is lost");
+
+        assert_eq!(*floor.0.lock().unwrap(), raised.then_some(77), "{name}");
+    }
+}
+
+/// A success without a ledger, or with ledger 0, stores no ledger.
+#[tokio::test]
+#[serial]
+async fn a_success_without_a_ledger_stores_none() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    for (name, ledger) in [("no-ledger", json!(null)), ("zero-ledger", json!(0))] {
+        let fx = fixture(name);
+        let envelope = SignedTestEnvelope::for_source([0x28; 32]);
+        let server = MockServer::start().await;
+        mount_pre_send(&server, &envelope).await;
+        mount_send_pending(&server, envelope.tx_hash_hex()).await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_partial_json(json!({"method": "getTransaction"})))
+            .respond_with(rpc_ok(json!({
+                "status": "SUCCESS",
+                "txHash": envelope.tx_hash_hex(),
+                "ledger": ledger,
+                "createdAt": "1700000000",
+            })))
+            .mount(&server)
+            .await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorder = fx.recorder(&calls);
+
+        let result = submit_transaction_and_wait(
+            &StellarRpcClient::new(&server.uri()).unwrap(),
+            envelope.envelope_xdr(),
+            SUBMIT_TIMEOUT,
+            TESTNET_PASSPHRASE,
+            None,
+            Some(&recorder),
+        )
+        .await
+        .expect("a success confirms without a ledger");
+
+        assert_eq!(result.ledger, 0, "{name}");
+        let receipt = fx.receipts.get(&envelope_hash(&envelope)).unwrap().unwrap();
+        assert_eq!(receipt.status, ReceiptStatus::Success, "{name}");
+        assert_eq!(receipt.ledger, None, "{name}");
+        // A read turns a stored 0 into `None`, so the file itself is checked.
+        let stored = std::fs::read_to_string(fx.receipts.file_path().unwrap()).unwrap();
+        let stored = stored.split_whitespace().collect::<String>();
+        assert!(stored.contains(r#""state":"success""#), "{stored}");
+        assert!(!stored.contains(r#""ledger":"#), "{stored}");
+    }
+}
+
 /// A first submission against an empty store reaches `sendTransaction`.
 ///
 /// The replay-identity check runs before the receipt is written, so it cannot

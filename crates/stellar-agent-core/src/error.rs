@@ -843,9 +843,11 @@ pub enum ApprovalFailure {
     /// Another request holds a lock this one needs, through the final retry.
     ///
     /// The lock is the policy-state lock, before the pin freshness check of
-    /// the current owner-signed protected policy, or the write lock of the
+    /// the current owner-signed protected policy, the write lock of the
     /// credential store, before the counter of a verified passkey is
-    /// recorded. Nothing is recorded, so a new request can succeed.
+    /// recorded, or the lock of the pending-approval store. The request
+    /// approves nothing. A completion that meets the lock leaves the recorded
+    /// approval, and the next request completes it.
     ///
     /// # Wire code
     ///
@@ -1019,8 +1021,7 @@ impl ApprovalFailure {
     const PRESENCE_CONSUMED: &'static str =
         "The presence challenge is unavailable or already used; start a new approval ceremony.";
     const PRESENCE_POLICY_UNAVAILABLE: &'static str = "The current owner-signed protected policy cannot be verified; restore a valid policy and start a new approval ceremony.";
-    const PRESENCE_POLICY_BUSY: &'static str =
-        "The owner-signed policy or the passkey records are in use by another request; try again.";
+    const PRESENCE_POLICY_BUSY: &'static str = "The owner-signed policy, the passkey records or the approval store are in use by another request; try again.";
     const LISTENER_POLICY_STALE: &'static str = "The approval listener serves an earlier owner-signed protected policy; restart it under the current policy.";
     const ORIGIN_SIGNED_REMOTE: &'static str =
         "The owner-signed policy serves protected consent at its approval origin; approve there.";
@@ -1636,6 +1637,33 @@ pub enum ValidationError {
         "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `stellar-agent profile enroll-signer --profile <NAME> --secret-env <VAR>`, otherwise choose a different --profile name, or check the file before you remove it"
     )]
     ProfileAlreadyExists,
+
+    /// The audit log and policy window of the new profile name belong to
+    /// another profile, because both names reduce to one file stem.
+    ///
+    /// Wire code: `validation.profile_state_name_taken`.
+    #[error(
+        "profile `{other}` already uses the state files this name would use; choose another --profile name"
+    )]
+    ProfileStateNameTaken {
+        /// The profile that uses the state files.
+        other: String,
+    },
+
+    /// Another command holds the lock of the profile file, so this write did not
+    /// happen. Earlier writes of the same command stay.
+    ///
+    /// Wire code: `profile.busy`.
+    #[error("{PROFILE_BUSY_REASON}; run the command again")]
+    ProfileBusy,
+
+    /// A pin found another signer address in the profile file and kept it.
+    ///
+    /// Wire code: `profile.signer_already_pinned`.
+    #[error(
+        "the profile already names another signer; see its address with `stellar-agent profile show <NAME>`"
+    )]
+    ProfileSignerAlreadyPinned,
 
     /// The network flag must assert the loaded profile's chain.
     #[error(
@@ -2786,6 +2814,13 @@ fn fee_above_cap_text(per_op: DerivedFee, cap: u32, fee_source: &FeeSource) -> S
 /// The report code for a queued consent row, not an error.
 pub const AUDIT_OUTBOX_QUEUED: &str = "audit.outbox_queued";
 
+/// The reason [`ValidationError::ProfileBusy`] gives before it names the command
+/// to run. `pool init` names another command after it.
+pub const PROFILE_BUSY_REASON: &str = "another command is changing this profile";
+
+/// Wire code of [`ValidationError::ProfileSignerAlreadyPinned`].
+pub const PROFILE_SIGNER_ALREADY_PINNED: &str = "profile.signer_already_pinned";
+
 impl ValidationError {
     /// An [`Self::AddressInvalid`] that names an argument or field which must
     /// hold a `G...` or `M...` account address. See [`AddressField::argument`].
@@ -2849,6 +2884,9 @@ impl ValidationError {
             Self::MainnetRpcUrlRequired { .. } => "validation.mainnet_rpc_url_required",
             Self::ProviderAttestationInvalid { .. } => "validation.provider_attestation_invalid",
             Self::ProfileAlreadyExists { .. } => "validation.profile_already_exists",
+            Self::ProfileStateNameTaken { .. } => "validation.profile_state_name_taken",
+            Self::ProfileBusy => "profile.busy",
+            Self::ProfileSignerAlreadyPinned => PROFILE_SIGNER_ALREADY_PINNED,
             // Profile taxonomy code on a validation-class variant: the code
             // names the subsystem (profile.*) while the category stays
             // Validation, as `AuditLogNotFound` does for audit.*.
@@ -3006,6 +3044,11 @@ pub fn signed_retry(ledger: Option<u32>) -> String {
         "A signed object left the wallet, so check the operation or receipt status before retrying, or check the signature expiration ledger{bound} or time if neither status is available."
     )
 }
+
+/// The text of a refused RPC credential where an error names no endpoint. The
+/// `Display` of [`NetworkError::RpcCredentialRejected`] names the endpoint.
+pub const RPC_CREDENTIAL_REFUSED: &str = "the RPC endpoint refused the credential; check the \
+     credential the profile configures for this endpoint";
 
 /// Errors arising from network connectivity failures or protocol-level
 /// rejection from Stellar RPC or Horizon endpoints.
@@ -3346,14 +3389,14 @@ pub enum NetworkError {
     EnvelopeUnsigned,
 
     /// The RPC credential read from or written to the keyring breaks the
-    /// value rules: empty, longer than 1024 bytes, or holding a control
-    /// character.
+    /// value rules: empty, longer than 1024 bytes, holding a control
+    /// character, or only dots for a path placement.
     ///
     /// `entry` names the keyring entry as `service/account`, public
     /// metadata. No field holds any part of the value.
     #[error(
         "the RPC credential in keyring entry '{entry}' {reason}; store the provider's key, \
-         at most 1024 bytes and without control characters, with \
+         at most 1024 bytes, without control characters and not `.` or `..` in a path, with \
          `stellar-agent profile enroll-rpc-credential`"
     )]
     RpcCredentialInvalid {
@@ -4217,8 +4260,8 @@ pub enum LedgerError {
     ///
     /// `asset` holds the asset code (e.g. `"XLM"`, `"USDC:GA…"`).
     /// `have` holds the available and `need` the required balance, each as a
-    /// decimal amount in the unit of the asset, or `"unknown"` for a result
-    /// code of the ledger, which names no amount.
+    /// decimal amount in the unit of the asset. A ledger result names no
+    /// amount and uses [`Self::PaymentUnderfunded`].
     #[error("insufficient balance: have {have} {asset}, need {need} {asset}")]
     InsufficientBalance {
         /// The asset code or descriptor for the asset with insufficient balance.
@@ -4227,6 +4270,21 @@ pub enum LedgerError {
         have: String,
         /// The required balance as a string.
         need: String,
+    },
+
+    /// The network refused a sent payment because the source account does not
+    /// hold enough of the asset. The result names neither the amounts nor the
+    /// asset.
+    ///
+    /// Shares the code of [`Self::InsufficientBalance`].
+    #[error(
+        "insufficient balance of {}",
+        asset.as_deref().unwrap_or("the payment's asset")
+    )]
+    PaymentUnderfunded {
+        /// The asset of the wallet's own payment, `"XLM"` or `"CODE:Gissuer"`;
+        /// `None` when the failed operation is not known.
+        asset: Option<String>,
     },
 
     /// The destination account address is invalid for the requested operation
@@ -4272,7 +4330,9 @@ impl LedgerError {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
-            Self::InsufficientBalance { .. } => "ledger.insufficient_balance",
+            Self::InsufficientBalance { .. } | Self::PaymentUnderfunded { .. } => {
+                "ledger.insufficient_balance"
+            }
             Self::DestinationInvalid { .. } => "ledger.destination_invalid",
             Self::TrustlineMissing { .. } => "ledger.trustline_missing",
             Self::OpFailed { .. } => "ledger.op_failed",
@@ -4409,13 +4469,16 @@ pub enum SubmissionError {
 
     /// The submission ended without a confirmed outcome.
     ///
-    /// The submit path returns it when the confirmation deadline passes, and,
-    /// with a submission recorder present, when the endpoint reports an
-    /// unexpected transaction status, when a confirmation poll fails after the
-    /// send, and when the send itself fails without a definitive refusal. In
-    /// every case the signed bytes may have reached the network and the
-    /// transaction may still apply, so the message names the recovery: settle
-    /// the transaction by its hash, and never resubmit.
+    /// The submit path returns it when the confirmation deadline passes, when
+    /// the endpoint reports an unexpected transaction status, when a
+    /// confirmation poll fails after the send, and when the send itself fails
+    /// without a definitive refusal, an HTTP 401 or 403 answer included. A
+    /// protected submission also returns it for a refusal or a failure that no
+    /// independent endpoint confirms.
+    ///
+    /// In every case the signed bytes may have reached the network and the
+    /// transaction may still apply. The message therefore names the recovery:
+    /// settle the transaction by its hash, and never resubmit.
     ///
     /// `tx_hash` holds the hex-encoded transaction hash (public identifier).
     /// Display output redacts to first-8-last-8.
@@ -5155,6 +5218,17 @@ mod tests {
                 "validation.profile_already_exists",
             ),
             (
+                ValidationError::ProfileStateNameTaken {
+                    other: "a.b".to_owned(),
+                },
+                "validation.profile_state_name_taken",
+            ),
+            (ValidationError::ProfileBusy, "profile.busy"),
+            (
+                ValidationError::ProfileSignerAlreadyPinned,
+                "profile.signer_already_pinned",
+            ),
+            (
                 ValidationError::ProfileNonOverlayableField { field: "chain_id" },
                 "profile.non_overlayable_field",
             ),
@@ -5813,8 +5887,9 @@ mod tests {
                 error.to_string(),
                 format!(
                     "the RPC credential in keyring entry 'stellar-agent-rpc-p/oracle' {text}; \
-                     store the provider's key, at most 1024 bytes and without control \
-                     characters, with `stellar-agent profile enroll-rpc-credential`"
+                     store the provider's key, at most 1024 bytes, without control characters \
+                     and not `.` or `..` in a path, with `stellar-agent profile \
+                     enroll-rpc-credential`"
                 )
             );
         }
@@ -7368,7 +7443,7 @@ mod tests {
             (
                 ApprovalFailure::PresencePolicyBusy,
                 "approval.presence_policy_busy",
-                "The owner-signed policy or the passkey records are in use by another request; try again.",
+                "The owner-signed policy, the passkey records or the approval store are in use by another request; try again.",
             ),
             (
                 ApprovalFailure::ListenerPolicyStale,

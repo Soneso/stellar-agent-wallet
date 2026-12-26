@@ -866,7 +866,7 @@ async fn prepare_and_commit_send_the_primary_credential() {
         .expect("set_password");
     crate::common::store_signer_identity("svc", "acct", seed);
     let mock_server = MockServer::start().await;
-    crate::common::require_rpc_credential(&mock_server).await;
+    stellar_agent_test_support::rpc_credential::require_rpc_credential(&mock_server).await;
     Mock::given(method("POST"))
         .respond_with(TrustlineSubmitSuccessRpcResponder {
             source_key_xdr: account_ledger_key_xdr(&source_g),
@@ -1697,11 +1697,11 @@ impl TrustlineCase {
 fn credential_echoing_server_text() -> String {
     format!(
         "upstream {} refused at https://rpc.test/private-route",
-        crate::common::RPC_CREDENTIAL
+        stellar_agent_test_support::rpc_credential::RPC_CREDENTIAL
     )
 }
 
-/// The part of [`crate::common::RPC_CREDENTIAL`] that names the secret.
+/// The part of [`stellar_agent_test_support::rpc_credential::RPC_CREDENTIAL`] that names the secret.
 const RPC_CREDENTIAL_TOKEN: &str = "mcp-rpc-credential-0123456789";
 
 fn seed_witness_opt_in(label: &str, profile: &Profile, dir: &std::path::Path, case: TrustlineCase) {

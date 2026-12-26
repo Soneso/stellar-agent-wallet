@@ -73,7 +73,7 @@ use super::attestation::{
     compute_trustline_clawback_opt_in_digest,
 };
 use super::error::ApprovalError;
-use super::presence::{MAINNET_CHAIN_ID, VerifiedPresence};
+use super::presence::{MAINNET_CHAIN_ID, VerifiedPresence, approval_view_digest};
 use super::publication::{ConsentPublicationV1, PublicationFacts};
 use super::store::{ApprovalKind, PendingApproval, PendingApprovalStore};
 use super::subject::{SubjectKind, approval_subject_classic};
@@ -241,6 +241,58 @@ pub fn load_and_validate_entry(
         }));
     }
 
+    Ok(entry)
+}
+
+/// Refuses unless `shown` is the [`approval_view_digest`] of `entry`, so an
+/// approval attests only the terms its surface rendered.
+///
+/// # Errors
+///
+/// `approval.presence_changed` for another digest and for none, and the errors
+/// of [`approval_view_digest`].
+pub fn check_shown_terms(
+    entry: &PendingApproval,
+    binding: &super::AttestationBinding<'_>,
+    shown: Option<[u8; 32]>,
+) -> Result<(), WalletError> {
+    if shown == Some(approval_view_digest(entry, binding)?) {
+        Ok(())
+    } else {
+        Err(WalletError::Approval(ApprovalFailure::PresenceChanged))
+    }
+}
+
+/// Loads the entry `nonce` from a store that was opened again after a wait,
+/// and refuses unless it is still the pending entry whose terms were `shown`.
+///
+/// A surface releases the pending store while the owner answers a question or
+/// a keyring asks for a password. Another process can change the entry then,
+/// so every check runs again on the entry this returns, never on the one read
+/// before the wait.
+///
+/// # Errors
+///
+/// `approval.rejected` or `approval.consumed` for an entry that was decided or
+/// spent during the wait, the errors of [`load_and_validate_entry`], and those
+/// of [`check_shown_terms`].
+pub fn reload_shown_entry(
+    store: &PendingApprovalStore,
+    nonce: &str,
+    identity: &ApproverIdentity,
+    allowed_credentials: &[String],
+    binding: &super::AttestationBinding<'_>,
+    shown: Option<[u8; 32]>,
+) -> Result<PendingApproval, WalletError> {
+    // A tombstone keeps the attestation of the entry it replaced, which the
+    // validation below would report as an approval.
+    match store.get(nonce).map(|entry| &entry.kind) {
+        Some(ApprovalKind::Rejected { .. }) => return Err(rejected_error()),
+        Some(ApprovalKind::Consumed { .. }) => return Err(consumed_error()),
+        _ => {}
+    }
+    let entry = load_and_validate_entry(store, nonce, identity, allowed_credentials)?;
+    check_shown_terms(&entry, binding, shown)?;
     Ok(entry)
 }
 
@@ -553,40 +605,64 @@ pub enum ConsentAudit<'a> {
     /// loads a signing key for the approved action, unless its drain defers
     /// the batch; a protected consumer then refuses.
     Outbox(&'a AuditOutbox),
+    /// Write the row through a sink whose waits are complete, for a caller
+    /// that checks its authorization between those waits and the row. The row
+    /// is written as the sink it was prepared from writes it.
+    Prepared(PreparedConsentAudit<'a>),
 }
 
-impl ConsentAudit<'_> {
+impl<'a> ConsentAudit<'a> {
     /// Completes every wait of one row before the caller checks its
     /// authorization and deadlines: the writer's drain and rotation, or the
-    /// outbox lock and its admission.
+    /// outbox lock and its admission. A prepared sink is returned as it is.
     ///
     /// # Errors
     /// The refusals of [`AuditWriter::prepare_entry`], and for the outbox
     /// those of [`AuditOutbox::append`] that precede its first write.
-    pub fn prepare(&mut self) -> Result<PreparedConsentAudit<'_>, WriterError> {
+    pub fn prepare(self) -> Result<PreparedConsentAudit<'a>, WriterError> {
         match self {
             Self::Writer(writer) => writer.prepare_entry().map(PreparedSink::Writer),
             Self::Outbox(outbox) => outbox.prepare_append().map(PreparedSink::Outbox),
+            Self::Prepared(prepared) => return Ok(prepared),
         }
         .map(PreparedConsentAudit)
     }
 
+    /// Writes the row of a standard consent. A strict consent through a keyed
+    /// outbox returns the reference of its queued row; every other row is
+    /// ordinary.
+    ///
+    /// A writer that was not prepared appends through
+    /// [`AuditWriter::write_entry`], which anchors the owed row when the log
+    /// moved under it.
     fn write<const STRICT: bool>(
-        &mut self,
+        self,
         entry: AuditEntry,
     ) -> Result<Option<OutboxRowRef>, WriterError> {
         match self {
             Self::Writer(writer) => writer.write_entry(entry).map(|()| None),
-            Self::Outbox(outbox) if STRICT && outbox.is_keyed() => {
-                outbox.append_queued(&entry).map(Some)
-            }
-            Self::Outbox(outbox) => outbox.append(&entry).map(|()| None),
+            sink => match sink.prepare()?.0 {
+                PreparedSink::Outbox(append) if STRICT && append.is_keyed() => {
+                    append.append_queued(&entry).map(Some)
+                }
+                prepared => PreparedConsentAudit(prepared).write(entry).map(|()| None),
+            },
         }
     }
 }
 
-/// A consent sink with its pre-row waits complete. Dropping it writes no row.
+/// A consent sink with its pre-row waits complete.
+///
+/// Dropping it writes no row and anchors none: a refused decision owes no row.
+/// The drain and the rotation of its preparation stay.
 pub struct PreparedConsentAudit<'a>(PreparedSink<'a>);
+
+impl std::fmt::Debug for PreparedConsentAudit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedConsentAudit")
+            .finish_non_exhaustive()
+    }
+}
 
 enum PreparedSink<'a> {
     Writer(PreparedAuditEntry<'a>),
@@ -818,7 +894,7 @@ fn persist_standard_consent<const STRICT: bool>(
     entry: &PendingApproval,
     key: &[u8; 32],
     binding: &super::AttestationBinding<'_>,
-    audit: &mut ConsentAudit<'_>,
+    audit: ConsentAudit<'_>,
     surface: Surface,
     approver: &AttestedApprover,
     credential: Option<&str>,
@@ -1040,7 +1116,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
     key_bytes: &[u8],
     binding: &super::AttestationBinding<'_>,
     surface: Surface,
-    mut audit: ConsentAudit<'_>,
+    audit: ConsentAudit<'_>,
     authorization: ConsentAuthorization<'_>,
     persist_toolset_grant: impl FnOnce(&ToolsetGrantRequest<'_>, &[u8; 32]) -> Result<(), String>,
 ) -> Result<(Option<String>, Option<OutboxRowRef>), WalletError> {
@@ -1053,8 +1129,8 @@ fn attest_and_persist_impl<const STRICT: bool>(
         ConsentAuthorization::Presence { presence, policy } => {
             let gated_tool = protected_gated_tool(&entry.kind)?;
             return attest_presence::<STRICT>(
-                store, entry, key_bytes, binding, surface, &mut audit, presence, policy,
-                gated_tool, None,
+                store, entry, key_bytes, binding, surface, audit, presence, policy, gated_tool,
+                None,
             );
         }
         ConsentAuthorization::PresenceAdmitted {
@@ -1069,7 +1145,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
                 key_bytes,
                 binding,
                 surface,
-                &mut audit,
+                audit,
                 presence,
                 policy,
                 gated_tool,
@@ -1107,7 +1183,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
                 entry,
                 key_arr,
                 binding,
-                &mut audit,
+                audit,
                 surface,
                 approver,
                 operator_credential_id_b64url,
@@ -1127,7 +1203,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
             entry,
             key_arr,
             binding,
-            &mut audit,
+            audit,
             surface,
             approver,
             operator_credential_id_b64url,
@@ -1143,7 +1219,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
             entry,
             key_arr,
             binding,
-            &mut audit,
+            audit,
             surface,
             approver,
             operator_credential_id_b64url,
@@ -1159,7 +1235,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
             entry,
             key_arr,
             binding,
-            &mut audit,
+            audit,
             surface,
             approver,
             operator_credential_id_b64url,
@@ -1206,7 +1282,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
                 now_unix_ms: now_ms,
             };
             let outbox_row = emit_attested_audit::<STRICT>(
-                &mut audit,
+                audit,
                 profile,
                 "ToolsetFirstInvokeGate",
                 &format!("toolset:{toolset_name}:{capability}"),
@@ -1251,7 +1327,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
                 entry,
                 key_arr,
                 binding,
-                &mut audit,
+                audit,
                 surface,
                 approver,
                 operator_credential_id_b64url,
@@ -1271,7 +1347,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
                 entry,
                 key_arr,
                 binding,
-                &mut audit,
+                audit,
                 surface,
                 approver,
                 operator_credential_id_b64url,
@@ -1293,7 +1369,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
                 entry,
                 key_arr,
                 binding,
-                &mut audit,
+                audit,
                 surface,
                 approver,
                 operator_credential_id_b64url,
@@ -1572,7 +1648,7 @@ fn attest_protected_confirmation_impl<const STRICT: bool>(
     entry: &PendingApproval,
     key_bytes: &[u8],
     binding: &super::AttestationBinding<'_>,
-    mut audit: ConsentAudit<'_>,
+    audit: ConsentAudit<'_>,
     gated_tool: &str,
     policy: &VerifiedPolicy,
     presence: VerifiedPresence,
@@ -1595,7 +1671,7 @@ fn attest_protected_confirmation_impl<const STRICT: bool>(
         key_bytes,
         binding,
         Surface::CliMainnetConfirm,
-        &mut audit,
+        audit,
         presence,
         policy,
         gated_tool,
@@ -1657,7 +1733,7 @@ fn attest_presence<const STRICT: bool>(
     key_bytes: &[u8],
     binding: &super::AttestationBinding<'_>,
     surface: Surface,
-    audit: &mut ConsentAudit<'_>,
+    audit: ConsentAudit<'_>,
     presence: VerifiedPresence,
     policy: &VerifiedPolicy,
     gated_tool: &str,
@@ -1800,6 +1876,22 @@ fn attest_presence<const STRICT: bool>(
     )
 }
 
+/// Maps a locked approval or passkey store to `approval.presence_policy_busy`,
+/// which the approval pages answer as their retriable 503 `store_busy`, and
+/// every other store failure with `other`.
+///
+/// A lock that another request holds only delays, so it is never reported as
+/// an unusable store.
+pub fn store_busy_or(
+    error: &ApprovalError,
+    other: impl FnOnce(&ApprovalError) -> WalletError,
+) -> WalletError {
+    match error {
+        ApprovalError::WriterLocked => WalletError::Approval(ApprovalFailure::PresencePolicyBusy),
+        error => other(error),
+    }
+}
+
 /// Maps a pending-store failure to its `approval.*` refusal.
 ///
 /// `NotFound`, `Expired`, `Rejected`, `Consumed`, `AlreadyAttested`, and `WrongKind` keep
@@ -1850,7 +1942,7 @@ fn attest_envelope_and_persist<const STRICT: bool>(
     entry: &PendingApproval,
     key: &[u8; 32],
     binding: &super::AttestationBinding<'_>,
-    audit: &mut ConsentAudit<'_>,
+    audit: ConsentAudit<'_>,
     surface: Surface,
     approver: &AttestedApprover,
     credential: Option<&str>,
@@ -1890,7 +1982,7 @@ fn attest_envelope_and_persist<const STRICT: bool>(
     reason = "flat row fields mirror the ApprovalAttested event schema"
 )]
 fn emit_attested_audit<const STRICT: bool>(
-    audit: &mut ConsentAudit<'_>,
+    audit: ConsentAudit<'_>,
     profile: &str,
     approval_kind: &str,
     gated_tool: &str,
@@ -3666,10 +3758,13 @@ mod tests {
         }
     }
 
+    /// A strict standard consent returns the reference of a row it queued in a
+    /// keyed outbox and none for any other sink, and writes its one row. A
+    /// prepared sink writes as the sink it came from.
     #[test]
     fn the_attester_returns_the_queued_reference() {
         for (kind, entry) in every_attestable_kind() {
-            for keyed in [false, true] {
+            for (keyed, prepared) in [(false, false), (true, false), (false, true), (true, true)] {
                 let dir = TempDir::new().unwrap();
                 let mut store =
                     PendingApprovalStore::open(dir.path().join("pending.toml")).unwrap();
@@ -3681,18 +3776,26 @@ mod tests {
                     0,
                     keyed.then_some([0x42; 32]),
                 );
+                let sink = ConsentAudit::Outbox(&outbox);
+                let sink = if prepared {
+                    ConsentAudit::Prepared(sink.prepare().unwrap())
+                } else {
+                    sink
+                };
                 let (surfaced, reference) = attest_and_persist_with_row(
                     &mut store,
                     &entry,
                     &[0x42; 32],
                     &binding(),
                     Surface::Cli,
-                    ConsentAudit::Outbox(&outbox),
+                    sink,
                     ConsentAuthorization::Standard(&AttestedApprover::Local),
                     |_, _| Ok(()),
                 )
                 .unwrap();
                 assert_eq!(reference.is_some(), keyed, "{kind}");
+                let queued = std::fs::read_to_string(outbox.path()).unwrap();
+                assert_eq!(queued.lines().count(), 1, "{kind}");
                 if let Some(reference) = reference {
                     let bytes = std::fs::read(outbox.path()).unwrap();
                     let digest = crate::audit_log::outbox::test_seam::delivered_row_digest(
@@ -3705,24 +3808,34 @@ mod tests {
                 let expected = matches!(entry.kind, ApprovalKind::RuleProposalSimulated { .. });
                 assert_eq!(surfaced.is_some(), expected, "{kind}");
             }
-            let dir = TempDir::new().unwrap();
-            let mut store = PendingApprovalStore::open(dir.path().join("pending.toml")).unwrap();
-            store
-                .insert(entry.clone(), entry.created_at_unix_ms)
+            for prepared in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let mut store =
+                    PendingApprovalStore::open(dir.path().join("pending.toml")).unwrap();
+                store
+                    .insert(entry.clone(), entry.created_at_unix_ms)
+                    .unwrap();
+                let mut writer = test_audit_writer(&dir);
+                let sink = ConsentAudit::Writer(&mut writer);
+                let sink = if prepared {
+                    ConsentAudit::Prepared(sink.prepare().unwrap())
+                } else {
+                    sink
+                };
+                let (_, reference) = attest_and_persist_with_row(
+                    &mut store,
+                    &entry,
+                    &[0x42; 32],
+                    &binding(),
+                    Surface::Cli,
+                    sink,
+                    ConsentAuthorization::Standard(&AttestedApprover::Local),
+                    |_, _| Ok(()),
+                )
                 .unwrap();
-            let mut writer = test_audit_writer(&dir);
-            let (_, reference) = attest_and_persist_with_row(
-                &mut store,
-                &entry,
-                &[0x42; 32],
-                &binding(),
-                Surface::Cli,
-                ConsentAudit::Writer(&mut writer),
-                ConsentAuthorization::Standard(&AttestedApprover::Local),
-                |_, _| Ok(()),
-            )
-            .unwrap();
-            assert_eq!(reference, None, "{kind}");
+                assert_eq!(reference, None, "{kind}");
+                assert_eq!(consent_rows(&dir).len(), 1, "{kind}");
+            }
         }
     }
 

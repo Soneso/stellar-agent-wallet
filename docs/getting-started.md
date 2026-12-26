@@ -242,6 +242,9 @@ because the table does not show the secret.
 stellar-agent accounts create --generate --fund-with-friendbot
 ```
 
+If the command fails after it sent the Friendbot request, the account can still
+exist. The error then holds the secret in `error.details.secret_key`.
+
 Save the printed secret; the [enroll](#enroll-the-mcp-signer) and
 [payment](#make-a-first-payment-on-testnet) steps read it. The command output
 holds the seed, so do not write it to a log or a shared terminal.
@@ -761,7 +764,7 @@ These same verbs also require the profile's audit chain-root key, which
 On a profile without an enrolled signer, `mcp_signer_default.account` is
 the placeholder `"default"`; enrollment populates it automatically with the
 enrolled seed's derived address. It writes the profile file before the
-keyring entry, and that write sorts the file's keys and drops its comments. If
+keyring entry and changes only that value. If
 the keyring refuses the write, `account` already holds the new address: run
 the same command with the same seed again once the keyring is reachable. Run
 this line on its own, paste the seed when prompted, and press Enter:

@@ -16,6 +16,8 @@
 //! - `rpc_request_count` counts a mock server's requests for one RPC method,
 //!   `rpc_requests` returns all of them, and `sent_envelopes` the envelopes
 //!   among them.
+//! - `rpc_credential`: a mocked RPC endpoint that wants a credential or refuses
+//!   a request with an HTTP status.
 //! - `second_loopback_host` names a loopback mock server under a second
 //!   host, reached through a forwarder on both loopback families, for the
 //!   secondary endpoint of a smart-account signing path.
@@ -87,6 +89,8 @@ pub mod log_capture;
 mod loopback_forwarder;
 pub mod profile_fixtures;
 pub mod rejected_value;
+#[cfg(feature = "wiremock-helpers")]
+pub mod rpc_credential;
 #[cfg(feature = "test-helpers")]
 pub mod rule_install_fixture;
 pub mod sandbox;

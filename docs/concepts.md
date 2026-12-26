@@ -54,7 +54,7 @@ A handful of commands need neither model directly. `profile`, `credentials`, `ap
 | `mpp` | Classic | A testnet profile with an enrolled keyring signer for `mpp charge authorize`. The other `mpp` verbs record or reconcile the charge state the profile stores. |
 | `tx` | Classic | No signing key. `tx status` reconciles a submitted transaction against the network, and `tx receipt clear` closes a submission record. |
 | `friendbot` | Classic | The G-address to fund on testnet or Futurenet; no key. |
-| `accounts create` | Classic | A new G-address, or `--generate`, which returns the new secret only in successful JSON output. Friendbot mode needs no key. Profiles with mainnet protections refuse both. On standard testnet, sponsored mode signs with the sponsor key from `--secret-env` or `--sign-with-ledger`. On protected profiles, it signs with the enrolled keyring seed or `--sign-with-ledger`. |
+| `accounts create` | Classic | A new G-address, or `--generate`, which returns the new secret only in JSON output, also when a run fails after its request was sent. Friendbot mode needs no key. Profiles with mainnet protections refuse both. On standard testnet, sponsored mode signs with the sponsor key from `--secret-env` or `--sign-with-ledger`. On protected profiles, it signs with the enrolled keyring seed or `--sign-with-ledger`. |
 | `accounts deploy-c` | Classic (bridge) | A funded classic deployer key; the command's output is the smart-account contract address. |
 | `smart-account` (alias `sa`) | Smart-account | For `rules`, `signers`, `list-rules`, `migrate-verifier`, `timelock`, `execute`, `multicall`: a deployed OZ smart-account contract address (from `accounts deploy-c`), plus at least one signer or context rule installed for write verbs. `list-verifiers`, `list-intents`, `register-multicall`, `unregister-multicall`, `deploy-webauthn-verifier`, `deploy-ed25519-verifier`, `deploy-spending-limit-policy`, and `deploy-policy` need no deployed contract. |
 | `trade`, `vault` (writes) | Smart-account | A smart-account contract address with a context rule authorizing the operation. |
@@ -465,13 +465,13 @@ A standard testnet x402 or MPP payment counts when the wallet records its author
 before it signs. A protected x402 intent reserves headroom when it is minted and
 records the debit when it is consumed.
 A message signature, SEP-24 session, or Friendbot request of an MCP tool counts
-when the tool starts the signature or the request. Whatever fails after that
-stays counted, such as an empty SEP-43 message or a transfer server that cannot
-be resolved.
+after the checks of the call and before the key load or the request. Whatever
+fails after that stays counted, such as a failed key load or an anchor that does
+not answer.
 The policy gate only reads the count, so simulations and read-only calls do not
 count.
 A call refused before its submission is reserved, its authorization is
-recorded, or its signature or request starts does not count either.
+recorded, or its key load or request starts does not count either.
 A recorded x402 or MPP authorization stays counted when a later step fails,
 such as signing or delivering the credential.
 On standard testnet, a later endpoint identity refusal keeps the admitted spend.

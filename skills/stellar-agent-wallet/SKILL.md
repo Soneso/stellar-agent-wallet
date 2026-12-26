@@ -409,8 +409,9 @@ commit actions. See `references/toolsets-feature.md`.
     signer-set read did not answer within the 30-second pre-send budget.
     A signed simulation may already have reached the endpoint. Before retrying,
     check operation or receipt status, or signature expiry if neither exists.
-  - `network.rpc_credential_refused`: the endpoint answered a
-    request with HTTP 401 or 403, or the stored RPC credential is unusable.
+  - `network.rpc_credential_refused`: the endpoint answered a request other
+    than the send with HTTP 401 or 403, or the stored RPC credential is
+    unusable. A send answered that way reports `submission.tx_timeout`.
   - `network.unsupported_protocol_version`: a protected profile probe reports a
     version outside the supported range on its actual chain.
   - `network.envelope_signed_for_mainnet`: a signature fails under the endpoint

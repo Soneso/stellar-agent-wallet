@@ -5622,7 +5622,7 @@ async fn the_gate_reconcile_client_reads_the_primary_credential() {
     install_test_nonce_key(236);
     let seed = [0x5b_u8; 32];
     let endpoint = round_trip_endpoint(seed, crate::common::EndpointNetwork::testnet()).await;
-    crate::common::require_rpc_credential(&endpoint).await;
+    stellar_agent_test_support::rpc_credential::require_rpc_credential(&endpoint).await;
     let mut profile = testnet_profile_with_rpc(&endpoint.uri());
     crate::common::bind_rpc_credential(&mut profile, ProviderRole::Primary, true);
     let mut server = WalletServer::new(profile.clone()).expect("WalletServer::new");
@@ -5654,7 +5654,7 @@ async fn the_gate_reconcile_client_reads_the_primary_credential() {
     let stored_secondary = MockServer::start().await;
     let caller_secondary = MockServer::start().await;
     for witness in [&stored_primary, &stored_secondary] {
-        crate::common::require_rpc_credential(witness).await;
+        stellar_agent_test_support::rpc_credential::require_rpc_credential(witness).await;
         Mock::given(method("POST")).respond_with(|request: &Request| {
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
             let result = match body["method"].as_str().unwrap() {
@@ -5803,7 +5803,7 @@ async fn prepare_and_commit_send_the_primary_credential() {
         .expect("set_password");
     crate::common::store_signer_identity("svc", "acct", seed);
     let mock_server = MockServer::start().await;
-    crate::common::require_rpc_credential(&mock_server).await;
+    stellar_agent_test_support::rpc_credential::require_rpc_credential(&mock_server).await;
     Mock::given(method("POST"))
         .respond_with(PaySubmitSuccessRpcResponder {
             account_key_xdr: account_ledger_key_xdr(&source_g),
@@ -6299,8 +6299,15 @@ async fn witness_payment_case(
         approval_nonce: None,
         business_id: None,
     };
-    if mode == "primary_memo" {
-        let memo_entry = witness_memo_entry_for(label);
+    if matches!(mode, "primary_memo" | "foreign_memo") {
+        let mut memo_entry = witness_memo_entry_for(label);
+        if mode == "foreign_memo" {
+            memo_entry.1 = stellar_agent_test_support::xdr_fixtures::data_entry_xdr(
+                &source,
+                "config.memo_required",
+                b"0",
+            );
+        }
         Mock::given(method("POST"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
                 "method": "getLedgerEntries", "params": {"keys": [memo_entry.0.clone()]}})))
@@ -6558,7 +6565,7 @@ async fn pay_prepare_makes_no_oracle_request() {
 #[tokio::test]
 #[serial]
 async fn pay_commit_witness_cases() {
-    const CASES: [(&str, &str, bool, bool, bool, &str, &str); 16] = [
+    const CASES: [(&str, &str, bool, bool, bool, &str, &str); 17] = [
         (
             "commit_rows_carry_witness",
             "20000000000",
@@ -6648,6 +6655,15 @@ async fn pay_commit_witness_cases() {
             false,
             "primary_memo",
             "validation.memo_required",
+        ),
+        (
+            "foreign_memo_entry_refuses_at_commit",
+            "10000000",
+            false,
+            false,
+            false,
+            "foreign_memo",
+            "protocol.xdr_codec_failed",
         ),
         (
             "oracle_identity_refusal_is_witness_unavailable",

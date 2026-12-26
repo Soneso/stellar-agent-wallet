@@ -149,10 +149,8 @@ impl AuditWriterLock {
     /// A link at the path is never followed and a FIFO never waited for: a link
     /// would let two paths name one lock, or create a file elsewhere.
     ///
-    /// The file opens for reading and writing on every platform: Windows reads
-    /// the identity through `GetFileInformationByHandle`, which needs a handle
-    /// with read access. On Windows a held carrier cannot be renamed or deleted
-    /// (see [`FileAccess::Lock`]).
+    /// On Windows a held carrier cannot be renamed or deleted (see
+    /// [`FileAccess::Lock`]).
     ///
     /// # Errors
     ///

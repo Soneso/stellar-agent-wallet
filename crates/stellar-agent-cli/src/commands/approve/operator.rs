@@ -75,8 +75,10 @@ use stellar_agent_core::error::{InternalError, ValidationError, WalletError};
 use stellar_agent_core::profile::ResolvedProfileName;
 use stellar_agent_core::timefmt;
 use stellar_agent_loopback_http::brand::PageIdentity;
+use stellar_agent_network::submit::checked_timeout_deadline;
 
 use crate::common::help;
+use crate::common::network::TIMEOUT_FLAG;
 use crate::common::private_open;
 use crate::common::profile_access::load_profile_reconciled;
 use crate::common::render::{escape_for_terminal, render_json};
@@ -412,6 +414,13 @@ async fn run_enroll_interactive(resolved: ResolvedProfileName, args: EnrollArgs)
         }
     };
 
+    let deadline = match ceremony_deadline(args.timeout_seconds) {
+        Ok(deadline) => deadline,
+        Err(refusal) => {
+            render_json(&refusal);
+            return 1;
+        }
+    };
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let handle = match start_operator_enroll_server(
         store_path,
@@ -443,12 +452,26 @@ async fn run_enroll_interactive(resolved: ResolvedProfileName, args: EnrollArgs)
         &url,
         !args.no_open && display_available(),
         private_open::browser_opener,
-        Duration::from_secs(args.timeout_seconds),
+        deadline,
         tokio::signal::ctrl_c(),
         || read_line_from_terminal("operator-enroll-code"),
     )
     .await;
     report_enrollment_end(end, &store)
+}
+
+/// The deadline of a ceremony whose `--timeout-seconds` is `seconds`.
+///
+/// Callers compute it after their other checks and directly before the server
+/// starts. No later step can then fail and leave a running server.
+///
+/// # Errors
+///
+/// The refusal envelope of [`checked_timeout_deadline`].
+pub(super) fn ceremony_deadline(seconds: u64) -> Result<Instant, Envelope<()>> {
+    checked_timeout_deadline(Duration::from_secs(seconds), TIMEOUT_FLAG)
+        .map(tokio::time::Instant::into_std)
+        .map_err(|error| Envelope::err(&error))
 }
 
 /// The command that runs the shared ceremony. The ceremony's debug lines
@@ -565,7 +588,7 @@ async fn enroll_until_done<Code>(
     url: &str,
     open_browser: bool,
     opener: impl FnOnce(&str) -> io::Result<()>,
-    timeout: Duration,
+    deadline: Instant,
     interrupt: impl Future<Output = io::Result<()>>,
     read_code: impl FnOnce() -> Code,
 ) -> EnrollmentEnd<RemoteOperatorEnrollment>
@@ -580,7 +603,7 @@ where
     confirm_registration(
         handle,
         handoff,
-        timeout,
+        deadline,
         CeremonyLog::Operator,
         interrupt,
         read_code,
@@ -590,8 +613,8 @@ where
 
 /// Waits for the verified registration, then asks for the page's code.
 ///
-/// One deadline, `timeout` after the browser handoff, bounds both the wait
-/// for a verified registration and the prompt. The server stops and
+/// `deadline`, computed before the server starts, bounds the browser handoff,
+/// the wait for a verified registration and the prompt. The server stops and
 /// `handoff`, the redirect file and its directory, is removed as soon as the
 /// browser phase ends, an interrupt included. `log` names the command whose
 /// debug lines report those cleanups.
@@ -603,7 +626,7 @@ where
 pub(super) async fn confirm_registration<Handle, Code>(
     mut handle: Handle,
     handoff: Option<private_open::PrivateOpen>,
-    timeout: Duration,
+    deadline: Instant,
     log: CeremonyLog,
     interrupt: impl Future<Output = io::Result<()>>,
     read_code: impl FnOnce() -> Code,
@@ -612,7 +635,6 @@ where
     Handle: EnrollCeremony,
     Code: Future<Output = io::Result<Option<String>>>,
 {
-    let deadline = Instant::now() + timeout;
     #[cfg(test)]
     enroll_trace::arm(deadline);
     let interrupt = interrupted(interrupt);
@@ -994,7 +1016,7 @@ mod tests {
                 &url,
                 true,
                 probe.opener(Ok(())),
-                ceremony,
+                Instant::now() + ceremony,
                 probe.interrupt(),
                 never_typed,
             ),
@@ -1029,7 +1051,7 @@ mod tests {
                 &url,
                 true,
                 probe.opener(Err(io::Error::other("no browser"))),
-                ceremony,
+                Instant::now() + ceremony,
                 probe.interrupt(),
                 never_typed,
             ),
@@ -1050,7 +1072,7 @@ mod tests {
                 &url,
                 false,
                 probe.opener(Ok(())),
-                ceremony,
+                Instant::now() + ceremony,
                 probe.interrupt(),
                 never_typed,
             ),
@@ -1077,7 +1099,7 @@ mod tests {
                         *redirect.borrow_mut() = Some(file);
                         Ok(())
                     },
-                    ceremony,
+                    Instant::now() + ceremony,
                     async { Ok(()) },
                     never_typed,
                 )
@@ -1208,7 +1230,7 @@ mod tests {
             &url,
             false,
             |_| Ok(()),
-            timeout,
+            Instant::now() + timeout,
             interrupt,
             read_code,
         );
@@ -1288,7 +1310,7 @@ mod tests {
             &url,
             false,
             |_| Ok(()),
-            Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(1),
             std::future::pending(),
             never_typed,
         )
@@ -1384,6 +1406,36 @@ mod tests {
                 "{streams:?}"
             );
         }
+    }
+
+    /// A timeout that no deadline can represent refuses, and no server runs
+    /// afterwards.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn an_unrepresentable_timeout_starts_no_server() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let _tty = crate::common::tty::tests::test_tty(true, true);
+        let timeout = u64::MAX.to_string();
+        let args =
+            Wrap::try_parse_from(["prog", "--interactive", "--no-open", TIMEOUT_FLAG, &timeout])
+                .unwrap()
+                .args;
+        crate::common::render::take_rendered_for_test();
+        let resolved = resolve_profile_name(Some("enroll-timeout-test"));
+        assert_eq!(run_enroll_interactive(resolved, args).await, 1);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1, "{rendered:?}");
+        let error = &rendered[0]["error"];
+        assert_eq!(error["code"], "validation.config_invalid", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains(TIMEOUT_FLAG)
+                && message.contains("cannot be represented as a deadline"),
+            "{message}"
+        );
+        let metrics = tokio::runtime::Handle::current().metrics();
+        assert_eq!(metrics.num_alive_tasks(), 0, "a listener task remains");
     }
 
     #[derive(Debug, Parser)]

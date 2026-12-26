@@ -490,6 +490,30 @@ async fn read_only_tools_and_the_profile_resource_answer_while_halted() {
     assert_eq!(fixture.rpc_requests().await, 0);
 }
 
+/// A client gets a refusal, not a list without the profiles.
+#[tokio::test]
+#[serial]
+async fn the_profile_resources_refuse_an_unreadable_profiles_directory() {
+    let fixture = Fixture::new().await;
+    let mut client = Client::connect(fixture.server()).await;
+    let profiles = fixture.data_root().join("profiles");
+    std::fs::rename(&profiles, fixture.data_root().join("moved")).unwrap();
+    std::fs::write(&profiles, "no directory").unwrap();
+    for (method, params) in [
+        ("resources/list", json!({})),
+        (
+            "resources/read",
+            json!({ "uri": format!("mcp-resource://profiles/{PROFILE}") }),
+        ),
+    ] {
+        let response = client.request(method, params).await;
+        assert_eq!(
+            response["error"]["message"], "profile_resource_list_failed",
+            "{method}: {response}"
+        );
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn a_halt_lifted_on_a_running_server_lets_the_next_call_reach_the_policy_gate() {

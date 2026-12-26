@@ -1,0 +1,4 @@
+- `approve` no longer holds the approval store while it asks its question or while the keyring asks for a password. The confirmation of a protected write releases it for the keyring as well. Previously every call of the agent that needed the store failed as busy meanwhile. An entry that changes during the wait refuses with `approval.presence_changed`.
+- An approval page answers its retriable HTTP 503 `store_busy` when another request holds the approval store. Previously it reported the approval as unavailable or unsettled.
+- Stopping an approval listener ends every listener and watcher task that outlives the deadline before it returns. Previously such a task could keep running.
+- A signed-origin ceremony that starts under an earlier owner-signed policy refuses with `approval.listener_policy_stale`. Previously it refused with `approval.presence_unavailable`, which did not say to restart the listener.

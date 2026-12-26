@@ -71,6 +71,56 @@ engine = "noop"
     )
 }
 
+/// A state of a wallet root in which the default profile is neither absent nor
+/// a readable file. Both binaries must refuse it instead of taking the first-run
+/// testnet profile.
+#[derive(Debug, Clone, Copy)]
+pub enum UnusableDefaultProfile {
+    /// `profiles/default.toml` is a directory.
+    Directory,
+    /// `profiles/default.toml` is a link without a target.
+    #[cfg(unix)]
+    DanglingFile,
+    /// `profiles` is a link without a target.
+    #[cfg(unix)]
+    DanglingProfilesDir,
+}
+
+impl UnusableDefaultProfile {
+    /// Every state that the platform can build without extra privileges.
+    pub const ALL: &[Self] = &[
+        Self::Directory,
+        #[cfg(unix)]
+        Self::DanglingFile,
+        #[cfg(unix)]
+        Self::DanglingProfilesDir,
+    ];
+
+    /// Builds the state in the wallet root `home`, which holds no profile yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the file system operation that fails.
+    pub fn create(self, home: &std::path::Path) -> std::io::Result<()> {
+        let profiles = home.join("profiles");
+        match self {
+            Self::Directory => std::fs::create_dir_all(profiles.join("default.toml")),
+            #[cfg(unix)]
+            Self::DanglingFile => {
+                std::fs::create_dir_all(&profiles)?;
+                std::os::unix::fs::symlink(home.join("gone"), profiles.join("default.toml"))
+            }
+            #[cfg(unix)]
+            Self::DanglingProfilesDir => {
+                if profiles.is_dir() {
+                    std::fs::remove_dir(&profiles)?;
+                }
+                std::os::unix::fs::symlink(home.join("gone"), profiles)
+            }
+        }
+    }
+}
+
 /// A profile name no other test shares: `<prefix>-<pid>-<unix_secs>-<n>`.
 ///
 /// The process id and the clock second keep names apart across runs and

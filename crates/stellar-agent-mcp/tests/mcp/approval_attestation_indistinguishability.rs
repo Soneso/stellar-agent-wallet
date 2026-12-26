@@ -13,8 +13,8 @@
 //! b. **Unknown nonce.** Same setup, with a nonce that is not in the approval
 //!    store, so the gate fails at "entry not found".
 //!
-//! c. **Expired approval entry.** A real approval entry exists in the store
-//!    with `expires_at_unix_ms = 1` (epoch + 1ms, always in the past).
+//! c. **Expired approval entry.** The store holds the entry `stellar_pay`
+//!    stages for this payment, past its lifetime.
 //!
 //! # Byte-identity assertion
 //!
@@ -328,6 +328,34 @@ async fn build_scaffold(
     (server, envelope_xdr, nonce_b64, expiry_ms)
 }
 
+/// Stages the approval of `envelope_xdr` in the store of profile "acct" under
+/// `approval_dir`, as `stellar_pay` does, created at `created_at_ms` with the
+/// default lifetime. The store lock is free again on return.
+fn stage_payment_approval(
+    approval_dir: &std::path::Path,
+    envelope_xdr: &str,
+    created_at_ms: u64,
+) -> PendingApproval {
+    let entry = PendingApproval::new_payment_pending_until(
+        envelope_xdr.to_owned(),
+        stellar_agent_core::approval::user_id::process_uid_for_attestation().expect("process uid"),
+        created_at_ms,
+        created_at_ms + DEFAULT_TTL_MS,
+        created_at_ms,
+        None,
+    )
+    .expect("new_payment_pending_until");
+    let mut store = PendingApprovalStore::open(approval_dir.join("acct.toml")).expect("open store");
+    store
+        .insert(entry.clone(), created_at_ms)
+        .expect("insert entry");
+    entry
+}
+
+fn now_ms() -> u64 {
+    stellar_agent_core::timefmt::now_unix_ms().expect("now")
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Property 4 — byte-identity assertion across all three failure modes
 // ─────────────────────────────────────────────────────────────────────────────
@@ -451,37 +479,9 @@ async fn property4_all_failure_modes_produce_byte_identical_wire_error() {
     let (server_c, envelope_c, nonce_c, expiry_c) =
         build_scaffold(profile_c.clone(), temp_c.path().to_path_buf()).await;
 
-    // Insert an expired PendingApproval entry into the temp store.
-    // TTL = 0 → expires_at = created_at → immediately expired.
-    let approval_nonce_id: String;
-    {
-        // profile_name_for_approval() strips "stellar-agent-owner-" from the service.
-        // builder_testnet("svc","acct",...) → policy_owner_key_id = "stellar-agent-owner-acct"
-        // → profile_name = "acct"
-        let profile_name = "acct";
-        let store_path = temp_c.path().join(format!("{profile_name}.toml"));
-        let uid = stellar_agent_core::approval::user_id::process_uid_for_attestation()
-            .expect("process uid");
-        let entry = PendingApproval::new_payment_pending(
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(envelope_c.as_bytes()),
-            envelope_c.as_bytes(),
-            DEST.to_owned(),
-            100_000_000,
-            "XLM".to_owned(),
-            None,
-            100,
-            101,
-            uid,
-            0, // TTL = 0 ms → immediately expired
-        )
-        .expect("new_payment_pending");
-        approval_nonce_id = entry.approval_nonce.clone();
-
-        let mut store = PendingApprovalStore::open(store_path).expect("open store");
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now");
-        store.insert(entry, now_ms).expect("insert expired entry");
-        // Store dropped here: file lock released so server can open the same file.
-    }
+    let approval_nonce_id =
+        stage_payment_approval(temp_c.path(), &envelope_c, now_ms() - DEFAULT_TTL_MS)
+            .approval_nonce;
 
     let result_c = server_c
         .call_stellar_pay_commit(StellarPayCommitArgs {
@@ -756,32 +756,9 @@ async fn property4c_expired_approval_entry_returns_approval_required() {
     let (server, envelope_xdr, nonce_b64, expiry_ms) =
         build_scaffold(profile.clone(), temp.path().to_path_buf()).await;
 
-    // Insert an expired entry into the approval store (inside the temp dir).
-    let approval_nonce_id: String;
-    {
-        let profile_name = "acct"; // derived from builder_testnet("svc","acct",...)
-        let store_path = temp.path().join(format!("{profile_name}.toml"));
-        let uid = stellar_agent_core::approval::user_id::process_uid_for_attestation()
-            .expect("process uid");
-        let entry = PendingApproval::new_payment_pending(
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(envelope_xdr.as_bytes()),
-            envelope_xdr.as_bytes(),
-            DEST.to_owned(),
-            100_000_000,
-            "XLM".to_owned(),
-            None,
-            100,
-            101,
-            uid,
-            0, // TTL = 0 → immediately expired
-        )
-        .expect("new_payment_pending");
-        approval_nonce_id = entry.approval_nonce.clone();
-        let mut store = PendingApprovalStore::open(store_path).expect("open store");
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now");
-        store.insert(entry, now_ms).expect("insert expired entry");
-        // Lock released here on drop.
-    }
+    let approval_nonce_id =
+        stage_payment_approval(temp.path(), &envelope_xdr, now_ms() - DEFAULT_TTL_MS)
+            .approval_nonce;
 
     let logs = CaptureWriter::new();
     let subscriber = capture_subscriber(logs.clone());
@@ -883,23 +860,7 @@ async fn valid_attestation_passes_gate() {
     let (server, envelope_xdr, nonce_b64, expiry_ms) =
         build_scaffold(profile, temp.path().to_path_buf()).await;
 
-    // Insert a live (non-expired) PaymentSimulated entry mirroring what the
-    // `stellar_pay` simulate step persists.
-    let uid =
-        stellar_agent_core::approval::user_id::process_uid_for_attestation().expect("process uid");
-    let entry = PendingApproval::new_payment_pending(
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(envelope_xdr.as_bytes()),
-        envelope_xdr.as_bytes(),
-        DEST.to_owned(),
-        100_000_000,
-        "XLM".to_owned(),
-        None,
-        100,
-        101,
-        uid.clone(),
-        DEFAULT_TTL_MS,
-    )
-    .expect("new_payment_pending");
+    let entry = stage_payment_approval(temp.path(), &envelope_xdr, now_ms());
     let approval_nonce_id = entry.approval_nonce.clone();
 
     // Compute the VALID attestation blob exactly as `stellar-agent approve`
@@ -911,7 +872,7 @@ async fn valid_attestation_passes_gate() {
         &stellar_agent_core::approval::AttestationBinding::new("acct", "stellar:testnet"),
         &approval_nonce_id,
         &sha,
-        &uid,
+        &entry.process_uid,
         &entry.attested_lifetime(),
         &stellar_agent_core::approval::AttestedApprover::Local,
     );
@@ -920,8 +881,6 @@ async fn valid_attestation_passes_gate() {
         // commit gate verifies against that record.
         let store_path = temp.path().join("acct.toml");
         let mut store = PendingApprovalStore::open(store_path).expect("open store");
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now");
-        store.insert(entry, now_ms).expect("insert live entry");
         store
             .record_attestation(
                 &approval_nonce_id,
@@ -1014,28 +973,14 @@ async fn an_attestation_under_the_owner_public_key_returns_the_uniform_error() {
         .set_password(&older_form)
         .expect("set_password");
 
-    let uid =
-        stellar_agent_core::approval::user_id::process_uid_for_attestation().expect("process uid");
-    let entry = PendingApproval::new_payment_pending(
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(envelope_xdr.as_bytes()),
-        envelope_xdr.as_bytes(),
-        DEST.to_owned(),
-        100_000_000,
-        "XLM".to_owned(),
-        None,
-        100,
-        101,
-        uid.clone(),
-        DEFAULT_TTL_MS,
-    )
-    .expect("new_payment_pending");
+    let entry = stage_payment_approval(temp.path(), &envelope_xdr, now_ms());
     let approval_nonce_id = entry.approval_nonce.clone();
     let blob = stellar_agent_core::approval::compute_attestation_v4(
         &owner_key,
         &stellar_agent_core::approval::AttestationBinding::new("acct", "stellar:testnet"),
         &approval_nonce_id,
         &stellar_agent_core::approval::envelope_sha256(envelope_xdr.as_bytes()),
-        &uid,
+        &entry.process_uid,
         &entry.attested_lifetime(),
         &stellar_agent_core::approval::AttestedApprover::Local,
     );
@@ -1044,8 +989,6 @@ async fn an_attestation_under_the_owner_public_key_returns_the_uniform_error() {
         // writes, so the refusal comes from the key check alone.
         let mut store =
             PendingApprovalStore::open(temp.path().join("acct.toml")).expect("open store");
-        let now_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now");
-        store.insert(entry, now_ms).expect("insert live entry");
         store
             .record_attestation(
                 &approval_nonce_id,

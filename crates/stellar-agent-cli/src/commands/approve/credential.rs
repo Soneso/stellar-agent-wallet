@@ -60,7 +60,7 @@ use stellar_agent_core::profile::ResolvedProfileName;
 use super::operator::enroll_trace;
 use super::operator::{
     CeremonyLog, DEFAULT_ENROLLMENT_TIMEOUT_SECONDS, EnrollCeremony, EnrollmentEnd as CeremonyEnd,
-    confirm_registration, stop_enrollment,
+    ceremony_deadline, confirm_registration, stop_enrollment,
 };
 use crate::common::help;
 use crate::common::private_open;
@@ -265,6 +265,13 @@ where
             table,
         );
     }
+    let deadline = match ceremony_deadline(args.timeout_seconds) {
+        Ok(deadline) => deadline,
+        Err(refusal) => {
+            render_json(&refusal);
+            return 1;
+        }
+    };
     let handle =
         match start_presence_approval_enroll(args.profile.clone(), args.label, page_identity).await
         {
@@ -286,7 +293,7 @@ where
         handle,
         args.open_by_operator.into(),
         opener,
-        Duration::from_secs(args.timeout_seconds),
+        deadline,
         interrupt,
         read_code,
     )
@@ -322,6 +329,13 @@ where
     let config = SignedEnrollmentConfig::new(args.profile.clone(), profile, origin, pin, timeout)
         .with_label(args.label)
         .with_page_identity(page_identity);
+    let deadline = match ceremony_deadline(args.timeout_seconds) {
+        Ok(deadline) => deadline,
+        Err(refusal) => {
+            render_json(&refusal);
+            return 1;
+        }
+    };
     let handle = match start_signed_enrollment(config, on_code).await {
         Ok(handle) => handle,
         Err(error) => {
@@ -336,7 +350,7 @@ where
         handle,
         crate::common::presence::OpenMode::Operator,
         refuse_opener,
-        timeout,
+        deadline,
         interrupt,
         read_code,
     )
@@ -432,7 +446,7 @@ async fn enroll_until_done<Handle, Code>(
     handle: Handle,
     mode: crate::common::presence::OpenMode,
     opener: impl FnOnce(&str) -> io::Result<()>,
-    timeout: Duration,
+    deadline: Instant,
     interrupt: impl Future<Output = io::Result<()>>,
     read_code: impl FnOnce() -> Code,
 ) -> EnrollmentEnd
@@ -454,7 +468,7 @@ where
     match confirm_registration(
         handle,
         handoff,
-        timeout,
+        deadline,
         CeremonyLog::Credential,
         interrupt,
         read_code,
@@ -849,6 +863,7 @@ pub(crate) mod tests {
                 }
             }
         };
+        let deadline = Instant::now() + timeout;
         let ceremony = enroll_until_done(
             handle,
             mode,
@@ -860,12 +875,12 @@ pub(crate) mod tests {
                 );
                 probe.opener(Ok(()))(url)
             },
-            timeout,
+            deadline,
             std::future::pending(),
             read_code,
         );
         let end = if matches!(typing, Typing::Nothing) {
-            expire_enrollment(ceremony, driver, timeout, "prompt").await
+            expire_enrollment(ceremony, driver, deadline, "prompt").await
         } else {
             let (end, ()) = tokio::time::timeout(Duration::from_secs(60), async {
                 tokio::join!(ceremony, driver)
@@ -1048,7 +1063,7 @@ pub(crate) mod tests {
     async fn expire_enrollment(
         ceremony: impl Future<Output = EnrollmentEnd>,
         driver: impl Future<Output = ()>,
-        lifetime: Duration,
+        deadline: Instant,
         branch: &'static str,
     ) -> EnrollmentEnd {
         use std::{future::poll_fn, task::Poll};
@@ -1059,22 +1074,13 @@ pub(crate) mod tests {
         tokio::time::pause();
         let _clock = ClockHold::new();
         let mut ceremony = std::pin::pin!(ceremony);
-        let i0 = Instant::now();
         assert!(
             poll_fn(|cx| Poll::Ready(ceremony.as_mut().poll(cx)))
                 .await
                 .is_pending()
         );
-        let i1 = Instant::now();
         let armed = enroll_trace::armed().expect("the enrollment deadline is armed");
-        assert!(
-            armed >= i0 + lifetime,
-            "the enrollment deadline is not shortened"
-        );
-        assert!(
-            armed <= i1 + lifetime,
-            "the enrollment deadline is not extended"
-        );
+        assert_eq!(armed, deadline, "the ceremony keeps the caller's deadline");
         if branch == "prompt" {
             drive_call(
                 poll_fn(|cx| {
@@ -1153,17 +1159,18 @@ pub(crate) mod tests {
                         } else {
                             let (handle, _, _) = start().await;
                             let listener_tasks = handle.listener_tasks();
+                            let deadline = Instant::now() + Duration::from_millis(200);
                             let end = expire_enrollment(
                                 enroll_until_done(
                                     handle,
                                     OpenMode::Operator,
                                     |_| panic!("no opener"),
-                                    Duration::from_millis(200),
+                                    deadline,
                                     std::future::pending(),
                                     || async { panic!("no terminal prompt before registration") },
                                 ),
                                 async {},
-                                Duration::from_millis(200),
+                                deadline,
                                 "registration",
                             )
                             .await;
@@ -1198,7 +1205,7 @@ pub(crate) mod tests {
                 handle,
                 OpenMode::Operator,
                 |_| panic!("no opener"),
-                Duration::from_secs(600),
+                Instant::now() + Duration::from_secs(600),
                 async { Ok(()) },
                 || async { panic!("no terminal prompt before registration") },
             ),
@@ -1426,7 +1433,7 @@ pub(crate) mod tests {
                 handle,
                 crate::common::presence::OpenMode::Private,
                 probe.opener(Ok(())),
-                Duration::from_secs(3600),
+                Instant::now() + Duration::from_secs(3600),
                 probe.interrupt(),
                 never_typed,
             ),
@@ -1449,7 +1456,7 @@ pub(crate) mod tests {
                 handle,
                 crate::common::presence::OpenMode::Private,
                 probe.opener(Err(io::Error::other("no browser"))),
-                Duration::from_secs(3600),
+                Instant::now() + Duration::from_secs(3600),
                 std::future::pending(),
                 never_typed,
             ),
@@ -1484,7 +1491,7 @@ pub(crate) mod tests {
                 *redirect.borrow_mut() = Some(file);
                 Ok(())
             },
-            Duration::from_secs(3600),
+            Instant::now() + Duration::from_secs(3600),
             std::future::pending(),
             never_typed,
         ))
@@ -1506,7 +1513,7 @@ pub(crate) mod tests {
             FailingShutdown,
             crate::common::presence::OpenMode::Private,
             |_: &str| Err(io::Error::other("no browser")),
-            Duration::from_secs(3600),
+            Instant::now() + Duration::from_secs(3600),
             std::future::pending(),
             never_typed,
         ))
@@ -1681,6 +1688,39 @@ pub(crate) mod tests {
             assert_eq!(rendered[0]["error"]["code"], TTY_REQUIRED.0, "{streams:?}");
             assert_eq!(rendered[0]["error"]["message"], TTY_REQUIRED.1);
         }
+    }
+
+    /// A timeout that no deadline can represent refuses before a server
+    /// starts. The parser bounds the option, so the test sets the field.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn an_unrepresentable_timeout_starts_no_server() {
+        use stellar_agent_core::profile::{ProtectionSetting, schema::Profile};
+        const NAME: &str = "timeout-enroll";
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let _tty = crate::common::tty::tests::test_tty(true, true);
+        let profile = Profile::builder_testnet_named(NAME, "s", "a", "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build();
+        stellar_agent_core::profile::loader::save_to_dir(
+            NAME,
+            &profile,
+            &sandbox.path().join("profiles"),
+        )
+        .unwrap();
+        let mut args = Wrap::try_parse_from(["prog", "--profile", NAME, "--open-by-operator"])
+            .unwrap()
+            .args;
+        args.timeout_seconds = u64::MAX;
+        crate::common::render::take_rendered_for_test();
+        assert_eq!(run_enroll(args).await, 1);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1, "{rendered:?}");
+        let error = &rendered[0]["error"];
+        assert_eq!(error["code"], "validation.config_invalid", "{error}");
+        let metrics = tokio::runtime::Handle::current().metrics();
+        assert_eq!(metrics.num_alive_tasks(), 0, "a listener task remains");
     }
 
     /// A missing profile, a testnet profile and an unsafe name refuse with

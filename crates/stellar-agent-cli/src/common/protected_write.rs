@@ -28,6 +28,7 @@
 //! submission refusals clean up inside [`sign_and_submit_authorized`]; and
 //! every refusal renders through [`render_protected_refusal`].
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -348,8 +349,7 @@ fn refusal_stage(step: PipelineStep) -> Option<InvalidationStage> {
 /// `network.protected_authorization_refused` says whether the signature was
 /// withheld or the submission was refused after signing. Every other code
 /// keeps its message, and under [`RenderStage::SignatureWithheld`] gains the
-/// sentence that nothing was sent, after a period when the message does not
-/// already end in one; after signing a submit error may concern a
+/// sentence that nothing was sent; after signing a submit error may concern a
 /// transaction that left, so its message stays.
 #[must_use]
 fn render_protected_refusal(mut envelope: Envelope<()>, stage: RenderStage) -> Envelope<()> {
@@ -361,13 +361,7 @@ fn render_protected_refusal(mut envelope: Envelope<()>, stage: RenderStage) -> E
             }
             .to_owned();
         } else if stage == RenderStage::SignatureWithheld {
-            let separator = if error.message.ends_with(['.', '!', '?']) {
-                " "
-            } else {
-                ". "
-            };
-            error.message.push_str(separator);
-            error.message.push_str(WITHHELD_SENTENCE);
+            crate::common::render::push_sentence(&mut error.message, WITHHELD_SENTENCE);
         }
     }
     envelope
@@ -764,18 +758,16 @@ where
     })
 }
 
+/// Prints on stderr how to follow the submitted transaction `tx_hash`.
+///
+/// The transaction is sent, so a stderr that cannot be written changes neither
+/// the result nor the exit code.
 fn emit_observation_guidance(tx_hash: &str) {
     let line = format!(
         "Primary endpoint reported SUCCESS for {tx_hash}. The protected receipt remains unresolved until checked recovery. Inspect it with stellar-agent tx status {tx_hash}."
     );
     record_observation_guidance(&line);
-    #[allow(
-        clippy::print_stderr,
-        reason = "CLI submission observation and recovery guidance"
-    )]
-    {
-        eprintln!("{line}");
-    }
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// Returns `context` with the test route map of this thread, when a test set
@@ -1015,6 +1007,27 @@ mod tests {
     use stellar_agent_network::NetworkContext;
     use stellar_agent_network::checked::CheckedPrecondition;
     use stellar_agent_test_support::WarningCapture;
+
+    /// The guidance of a sent transaction changes nothing when stderr cannot
+    /// be written. The test runs itself in a child whose stderr is a pipe
+    /// without a reader.
+    #[test]
+    fn unwritable_guidance_changes_nothing() {
+        use crate::common::test_support::{CHILD, child_command};
+        const NAME: &str = "common::protected_write::tests::unwritable_guidance_changes_nothing";
+        if std::env::var(CHILD).as_deref() == Ok(NAME) {
+            let probe = std::io::stderr().write_all(b"x").unwrap_err();
+            assert_eq!(probe.kind(), std::io::ErrorKind::BrokenPipe);
+            emit_observation_guidance("ab");
+            return;
+        }
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let child = child_command(NAME, &[]).stderr(writer).output().unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
 
     /// Summary validation precedes authority selection under either decision.
     #[cfg(feature = "mainnet-write")]

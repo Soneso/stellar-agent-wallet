@@ -1,0 +1,1 @@
+- `stellar-agent counterparty list` and the policy checks skip a cached file whose content is not valid UTF-8. The other reads of the cache already refused such a file.

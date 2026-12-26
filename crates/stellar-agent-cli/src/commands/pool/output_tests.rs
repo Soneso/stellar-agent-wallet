@@ -1,5 +1,4 @@
-//! Output tests for `pool list` and `pool status`, driven through the path
-//! `run` uses.
+//! Output tests for the `pool` commands, driven through the path `run` uses.
 #![allow(clippy::unwrap_used, reason = "test assertions")]
 
 use serde_json::{Value, json};
@@ -7,14 +6,14 @@ use serial_test::serial;
 use stellar_agent_core::envelope::OutputFormat;
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::schema::{
-    PoolChannelRecord, PoolConfig, PoolInitSubmission, PoolInitialization, Profile,
+    KeyringEntryRef, PoolChannelRecord, PoolConfig, PoolInitSubmission, PoolInitialization, Profile,
 };
 use stellar_agent_test_support::sandbox::StateSandbox;
 use stellar_agent_test_support::signed_envelope::{account_id_for_seed, ledger_entries_result_for};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-use super::{list, status};
+use super::{init, list, status};
 use crate::common::render::single_json_document;
 
 const NAME: &str = "pool-output";
@@ -25,13 +24,23 @@ const STATUS_NOTE: &str = "free/in_flight reflect the persisted config of a stat
 
 /// A wallet home holding one saved profile.
 struct Home {
-    _sandbox: StateSandbox,
+    sandbox: StateSandbox,
     _guard: stellar_agent_test_support::StellarAgentHomeGuard,
 }
 
 fn home_with(rpc_url: &str, configure: impl FnOnce(&mut Profile)) -> Home {
     let sandbox = StateSandbox::new().unwrap();
     let guard = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    let home = Home {
+        sandbox,
+        _guard: guard,
+    };
+    save_profile(&home, rpc_url, configure);
+    home
+}
+
+/// Saves the test profile, changed by `configure`, in `home`.
+fn save_profile(home: &Home, rpc_url: &str, configure: impl FnOnce(&mut Profile)) {
     let mut profile = Profile::builder_testnet(
         "pool-output-signer",
         account_id_for_seed([17; 32]),
@@ -42,11 +51,7 @@ fn home_with(rpc_url: &str, configure: impl FnOnce(&mut Profile)) -> Home {
     .rpc_url(rpc_url)
     .build();
     configure(&mut profile);
-    loader::save_to_dir(NAME, &profile, &sandbox.path().join("profiles")).unwrap();
-    Home {
-        _sandbox: sandbox,
-        _guard: guard,
-    }
+    loader::save_to_dir(NAME, &profile, &home.sandbox.path().join("profiles")).unwrap();
 }
 
 async fn list_output(output: OutputFormat) -> (i32, Vec<u8>) {
@@ -56,6 +61,25 @@ async fn list_output(output: OutputFormat) -> (i32, Vec<u8>) {
     };
     let mut out = Vec::new();
     (list::run_to(&args, &mut out).await, out)
+}
+
+/// `pool init --resume` with the key store the test installed.
+async fn init_output(output: OutputFormat) -> (i32, Vec<u8>) {
+    #[derive(clap::Parser)]
+    struct Harness {
+        #[command(flatten)]
+        args: init::PoolInitArgs,
+    }
+    let format = output.to_string();
+    let argv = ["init", "--resume", "--profile", NAME, "--output", &format];
+    let args = <Harness as clap::Parser>::try_parse_from(argv)
+        .unwrap()
+        .args;
+    crate::common::render::take_rendered_raw_for_test();
+    let code = init::run_with_dependencies(&args, || Ok(())).await;
+    let mut lines = crate::common::render::take_rendered_raw_for_test().join("\n");
+    lines.push('\n');
+    (code, lines.into_bytes())
 }
 
 async fn status_output(output: OutputFormat) -> (i32, Vec<u8>) {
@@ -72,7 +96,7 @@ fn text((code, out): (i32, Vec<u8>)) -> (i32, String) {
 }
 
 fn json_data((code, out): (i32, Vec<u8>)) -> Value {
-    assert_eq!(code, 0);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
     single_json_document(&out)["data"].clone()
 }
 
@@ -207,6 +231,86 @@ async fn pool_output_status_states() {
             )
         );
     }
+}
+
+/// `pool init` prints each result as a table and as JSON: a creation that is
+/// still pending, the pool it completes, and a pool that is already there.
+#[tokio::test]
+#[serial]
+async fn pool_output_init_results() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let seed = zeroize::Zeroizing::new([0x5c; 64]);
+    let derived = init::channels(&seed, 2).unwrap();
+    let [first, second] = [0, 1].map(|index: usize| derived[index].public_key.clone());
+    // One present channel account leaves the creation pending.
+    let server = crate::test_rpc::ClassicRpc::testnet(&[&first])
+        .serve()
+        .await;
+    let unfinished = PoolInitialization {
+        channels: derived.clone(),
+        ..pending(None)
+    };
+    let finished = PoolInitialization {
+        completion_ledger: Some(1005),
+        ..unfinished.clone()
+    };
+    let channel_lines = format!(
+        "channel_count: 2\n\
+         channels.0.index: 1\nchannels.0.public_key: {first}\n\
+         channels.1.index: 2\nchannels.1.public_key: {second}\n"
+    );
+    let pending_lines = format!(
+        "initialised: false\npending: true\n\
+         resume_with: stellar-agent pool init --resume --profile {NAME}\ntx_hash: -\n"
+    );
+    // One home for all results: the key store keeps the audit log of a profile.
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    let home = home_with(&server.uri(), |profile| {
+        let audit_key = &profile.audit_log_hash_chain_key_id;
+        let master = KeyringEntryRef::default_pool_master_key(NAME);
+        for (entry, secret) in [(&master, &seed[..]), (audit_key, &[0x3a; 32])] {
+            keyring_core::Entry::new(&entry.service, &entry.account)
+                .unwrap()
+                .set_password(&URL_SAFE_NO_PAD.encode(secret))
+                .unwrap();
+        }
+    });
+    for (initialization, lines, field, value) in [
+        (Some(unfinished), &pending_lines, "pending", json!(true)),
+        (Some(finished), &channel_lines, "ledger", json!(1005)),
+        (None, &channel_lines, "initialised", json!(true)),
+    ] {
+        for output in [OutputFormat::Table, OutputFormat::Json] {
+            save_profile(&home, &server.uri(), |profile| {
+                if initialization.is_none() {
+                    profile.pool_config = Some(PoolConfig::new(2, derived.clone()));
+                }
+                profile.pool_initialization = initialization.clone();
+            });
+            let printed = init_output(output).await;
+            if output == OutputFormat::Table {
+                let (code, printed) = text(printed);
+                assert_eq!(code, 0, "{printed}");
+                assert!(printed.starts_with(lines), "{printed}");
+                assert!(
+                    printed.contains(&format!("{field}: {value}\n")),
+                    "{printed}"
+                );
+            } else {
+                let data = json_data(printed);
+                assert_eq!(data[field], value, "{data}");
+            }
+        }
+    }
+
+    save_profile(&home, &server.uri(), |_| ());
+    assert_error_in_both_formats(
+        &init_output(OutputFormat::Json).await,
+        init_output(OutputFormat::Table).await,
+        "submission.record_unavailable",
+    );
 }
 
 #[tokio::test]

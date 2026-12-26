@@ -1,0 +1,7 @@
+- `accounts create --generate` returns the new key when the run fails after the send or the Friendbot request. The error holds it in `error.details.secret_key`, and the G-strkey in `error.details.account_id`. The key was lost before, although the account could exist.
+- `pay`, `accounts create` and `mpp` exit with code 1 and name the failure on stderr when their result cannot be written to stdout. They previously panicked, also after a sent transaction. A closed stderr no longer stops a protected write after its send.
+- `mpp` escapes control and text direction characters in its JSON output, as the other commands do.
+- Every policy denial of a CLI command says when the operation can be repeated, if the policy knows it. An `account.unread` denial at the pre-signing gate, at the authority check and in a DeFi submission omitted that hint. A denial for an evaluation error now shows its cause.
+- `operator enroll --interactive` and `pool init` refuse a `--timeout-seconds` value too large for a deadline with `validation.config_invalid`, before any effect. They previously panicked.
+- `tx receipt clear` refuses a `submit_timeout_seconds` too large for a deadline before it opens the receipt store or acquires the audit writer.
+- `tx receipt clear` without `--acknowledge` names the step that the clear then accepts. For an `ambiguous` receipt, and for a hold without a receipt, it advised `--acknowledge` while the time bound was still open, and the clear then refused.

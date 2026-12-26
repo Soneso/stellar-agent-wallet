@@ -21,18 +21,21 @@
 //! returns for this decision: the log's keyed writer, or the log's outbox while
 //! a draining process holds the log. A refused sink, a refused row, or a
 //! poisoned writer mutex answers [`Outcome::Unavailable`] with the store
-//! unchanged. The decision releases its sink before a durable consent
+//! unchanged. Both decisions finish the sink's waits first and then check the
+//! authorization, the entry's origin or presence, and a durable revocation, so
+//! nothing revoked during a wait decides. A refused decision owes no row: its
+//! prepared sink writes and anchors nothing. The decision releases its sink before a durable consent
 //! completes and before it answers, so the log is free between decisions.
 //!
 //! # Remote authorization
 //!
 //! A [`RequestIdentity::Remote`] decision reads the profile's current
 //! remote-approval authorization from disk through its
-//! [`RemoteApprovalAuthority`]: once when the request is resolved, and an
-//! approve again after the attestation key is loaded, immediately before its
-//! consent row and attestation are persisted, so a credential removed while
-//! the keyring prompt waits cannot approve. A credential the current files do
-//! not admit answers [`Outcome::Unauthorized`] with the store unchanged.
+//! [`RemoteApprovalAuthority`]: once when the request is resolved, and again
+//! once the audit row is prepared, before the row is written. A credential
+//! removed while the keyring or the audit log waits therefore neither approves
+//! nor rejects. A credential the current files do not admit answers
+//! [`Outcome::Unauthorized`] with the store unchanged and no row.
 //!
 //! # Protected consent
 //!
@@ -60,8 +63,9 @@
 //! sink and verifies the stored proof under that guard. It then
 //! releases the pending store and the guard before it calls
 //! [`ConsentRecording::complete`]. It reports
-//! [`Outcome::Attested`] only after that succeeds. A failed completion
-//! answers [`Outcome::Unavailable`] and keeps the attested entry. An approve
+//! [`Outcome::Attested`] only after that succeeds. A failed completion keeps
+//! the attested entry and answers [`Outcome::Unavailable`], or the busy refusal
+//! `approval.presence_policy_busy` while another request holds a lock. An approve
 //! that finds the entry attested, before or after its keyring wait,
 //! completes the consent the same way before its existing answer. Other
 //! kinds never complete durable consent. Standard profiles use its read-only
@@ -80,13 +84,14 @@
 //! # What the page showed
 //!
 //! An approve attests only the terms its page rendered. Every approval page
-//! carries the [`approval_view_digest`] of the entry it renders, and
-//! [`Decision::Approve`] carries the digest the request returned. After the
-//! entry is validated, the approve compares that digest with the digest of
+//! carries the [`stellar_agent_core::approval::approval_view_digest`] of the
+//! entry it renders, and [`Decision::Approve`] carries the digest the request
+//! returned. After the entry is validated, the approve compares that digest with the digest of
 //! the entry it holds and refuses with `approval.presence_changed`
 //! ([`consent_changed`]) when the request named none or another one. The
-//! attester then refuses an entry that changed between that comparison and
-//! the persist. A reject attests nothing and carries no digest.
+//! approve releases the store while the attestation key loads, and repeats the
+//! validation and the comparison on the entry it reads after that wait. A
+//! reject attests nothing and carries no digest.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -94,6 +99,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use crate::templates::ConsentState;
+#[cfg(any(test, feature = "test-helpers"))]
+use stellar_agent_core::approval::approval_view_digest;
 use stellar_agent_core::approval::error::ApprovalError;
 use stellar_agent_core::approval::presence::PresenceReceipt;
 use stellar_agent_core::approval::presence_policy::PolicyAdmission;
@@ -104,14 +111,15 @@ use stellar_agent_core::approval::{
     ApprovalKind, ApprovalSummaryView, ApproverIdentity, AttestedApprover, ConsentAudit,
     ConsentAuthorization, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, OperatorRowSink,
     OperatorRowSinkSource, PROTECTED_ATTESTATION_VERSION, PROTECTED_INTENT_ATTESTATION_VERSION,
-    PendingApproval, PendingApprovalStore, PendingApprovalView, RemoteApprovalAuthority, Surface,
-    VerifiedConsentPublication, approval_view_digest, attest::attest_and_persist_with_row,
-    attest_and_persist, decode_sha256_hex, load_and_validate_entry, load_attestation_key,
-    open_with_retry, process_uid_for_attestation, verify_consent_publication,
+    PendingApproval, PendingApprovalStore, PendingApprovalView, PreparedConsentAudit,
+    RemoteApprovalAuthority, Surface, VerifiedConsentPublication,
+    attest::attest_and_persist_with_row, attest::record_error, attest_and_persist,
+    check_shown_terms, decode_sha256_hex, load_and_validate_entry, load_attestation_key,
+    open_with_retry, process_uid_for_attestation, reload_shown_entry, store_busy_or,
+    verify_consent_publication,
 };
 use stellar_agent_core::audit_log::EvidenceReservation;
 use stellar_agent_core::audit_log::entry::AuditEntry;
-#[cfg(any(test, feature = "test-helpers"))]
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::caip2::Caip2;
@@ -181,10 +189,10 @@ pub enum Decision {
     Approve {
         /// The approval nonce from the URL path.
         nonce: String,
-        /// The [`approval_view_digest`] the approving page rendered, as its
-        /// request returned it; `None` when the request carried none or a
-        /// malformed one (see [`shown_view_digest`]). The approve refuses
-        /// unless it is the digest of the entry being attested.
+        /// The [`stellar_agent_core::approval::approval_view_digest`] the
+        /// approving page rendered, as its request returned it; `None` when
+        /// the request carried none or a malformed one (see
+        /// [`shown_view_digest`]). The approve refuses unless it is the digest of the entry being attested.
         shown_view_digest: Option<[u8; 32]>,
     },
     /// Reject the approval with this nonce (write a tombstone).
@@ -388,10 +396,13 @@ pub trait IntentLookup: Send + Sync {
     ) -> Result<Option<stellar_agent_core::approval::ClassicIntent>, WalletError>;
 }
 
-/// Whether consent to `kind` needs a durable record on this context's chain:
+/// Whether consent to `kind` needs a durable record under `context`:
 /// a protected payment, claim, trustline or x402 approval.
-pub(crate) fn needs_durable_consent(ctx: &DecisionContext, kind: &ApprovalKind) -> bool {
-    ctx.context.requirements().is_protected() && approved_kind(kind).is_some()
+pub(crate) fn needs_durable_consent(
+    context: &stellar_agent_core::approval::ApprovalContext,
+    kind: &ApprovalKind,
+) -> bool {
+    context.requirements().is_protected() && approved_kind(kind).is_some()
 }
 
 /// The durable record kind of a value approval kind.
@@ -478,7 +489,7 @@ pub fn check_consent_origin(
 
 /// Whether the context's recording publishes consent to `kind`.
 fn publishes_consent(ctx: &DecisionContext, kind: &ApprovalKind) -> bool {
-    needs_durable_consent(ctx, kind)
+    needs_durable_consent(&ctx.context, kind)
         && ctx
             .consent
             .as_ref()
@@ -492,7 +503,7 @@ pub(crate) fn precheck_consent(
     ctx: &DecisionContext,
     entry: &PendingApproval,
 ) -> Result<Option<EvidenceReservation>, WalletError> {
-    if !needs_durable_consent(ctx, &entry.kind) {
+    if !needs_durable_consent(&ctx.context, &entry.kind) {
         return Ok(None);
     }
     ctx.consent
@@ -503,14 +514,20 @@ pub(crate) fn precheck_consent(
         .precheck(entry)
 }
 
-/// Rechecks revocation for every protected durable kind, including unpublished consent.
-fn check_consent_revocation(
-    ctx: &DecisionContext,
+/// Rechecks revocation for every protected durable kind, including unpublished
+/// consent. The browser decision and `approve --id` run it once the audit row
+/// is prepared.
+///
+/// # Errors
+/// The revocation or the read refusal of [`ConsentRecording::check_revocation`],
+/// and `approval.presence_unavailable` for such a kind without a recording.
+pub fn check_consent_revocation(
+    context: &stellar_agent_core::approval::ApprovalContext,
     entry: &PendingApproval,
+    recording: Option<&dyn ConsentRecording>,
 ) -> Result<(), WalletError> {
-    if needs_durable_consent(ctx, &entry.kind) {
-        ctx.consent
-            .as_ref()
+    if needs_durable_consent(context, &entry.kind) {
+        recording
             .ok_or(WalletError::Approval(
                 stellar_agent_core::ApprovalFailure::PresenceUnavailable,
             ))?
@@ -596,6 +613,7 @@ pub(crate) fn verified_consent(
 /// The refusals of [`verified_consent`], for a published kind those of
 /// [`ConsentRecording::precheck_completion`], the attestation key's refusals and
 /// `approval.attestation_invalid` for a missing, edited or foreign handoff,
+/// `approval.presence_policy_busy` while another request holds the inbox,
 /// `approval.presence_unavailable` on a context without a
 /// [`ConsentRecording`], and the refusals of [`ConsentRecording::complete`].
 pub(crate) fn complete_consent(
@@ -613,7 +631,7 @@ pub(crate) fn complete_consent(
         DEFAULT_RETRY_ATTEMPTS,
         DEFAULT_RETRY_BACKOFF,
     )
-    .map_err(|error| stellar_agent_core::approval::attest::record_error(&error))?;
+    .map_err(|error| store_busy_or(&error, record_error))?;
     let consent = check_consent_origin(
         &ctx.context,
         &store,
@@ -657,24 +675,58 @@ pub(crate) fn complete_consent(
     recording.complete(consent?, row)
 }
 
-/// [`complete_consent`] under the request's policy guard `admission`, which a
-/// mainnet approve always holds.
+/// Whether `error` reports a lock another request holds, which only delays:
+/// a new request can succeed.
+#[must_use]
+pub fn is_policy_busy(error: &WalletError) -> bool {
+    matches!(
+        error,
+        WalletError::Approval(stellar_agent_core::ApprovalFailure::PresencePolicyBusy)
+    )
+}
+
+/// [`complete_consent`] of an attested entry under the request's policy guard
+/// `admission`, which a mainnet approve always holds. An entry whose kind
+/// needs no durable consent is complete as it is.
+///
+/// A refused completion leaves the entry attested, so a repeated approve or
+/// the stored page completes the consent.
 ///
 /// # Errors
-/// `approval.presence_policy_unavailable` without a guard, the refusals of
-/// the policy read, and those of [`complete_consent`].
+/// The busy refusal for a lock another request holds, and
+/// [`Outcome::Unavailable`] for a missing guard and every other refusal of the
+/// policy read or of [`complete_consent`].
+#[allow(
+    clippy::result_large_err,
+    reason = "the Err variant is the ready-to-return Outcome"
+)]
 fn complete_admitted(
     ctx: &DecisionContext,
     store: PendingApprovalStore,
     nonce: &str,
     admission: Option<PolicyAdmission>,
     row: ConsentRowSource,
-) -> Result<(), WalletError> {
-    let admission = admission.ok_or(WalletError::Approval(
-        stellar_agent_core::ApprovalFailure::PresencePolicyUnavailable,
-    ))?;
-    let current = current_policy(ctx, Some(&admission))?;
-    complete_consent(ctx, store, &current, nonce, admission, row)
+) -> Result<(), Outcome> {
+    if !store
+        .get(nonce)
+        .is_some_and(|entry| needs_durable_consent(&ctx.context, &entry.kind))
+    {
+        return Ok(());
+    }
+    let completed = admission
+        .ok_or(WalletError::Approval(
+            stellar_agent_core::ApprovalFailure::PresencePolicyUnavailable,
+        ))
+        .and_then(|admission| {
+            let current = current_policy(ctx, Some(&admission))?;
+            complete_consent(ctx, store, &current, nonce, admission, row)
+        });
+    completed.map_err(|error| {
+        tracing::warn!(code = %error.code(), "approve: consent completion failed");
+        presence_refusal(&error)
+            .filter(|_| is_policy_busy(&error))
+            .unwrap_or(Outcome::Unavailable)
+    })
 }
 
 /// The current policy, read through `admission` when the request holds one.
@@ -1338,8 +1390,9 @@ struct Resolved {
 }
 
 impl Resolved {
-    /// The operator credential ID the audit row redacts, for a remote
-    /// requester.
+    /// The operator credential ID the row of an approval redacts, for a remote
+    /// requester. An approval with a mainnet passkey writes the row of its
+    /// ceremony, which names the credential itself.
     fn operator_credential_id(&self) -> Option<&str> {
         match &self.approver {
             AttestedApprover::Remote {
@@ -1453,25 +1506,36 @@ fn authorize_remote(requester: &RequestIdentity) -> Result<(String, Vec<String>)
 
 #[cfg(test)]
 pub(crate) mod wait_hook {
-    //! Runs a test action where a decision waits: right after approve's
-    //! attestation key loads, standing in for an interactive keyring prompt,
-    //! and after reject prepares its audit row, before its final authorization
-    //! read. A revocation during writer acquisition, drain, or rotation must
-    //! refuse the rejection.
+    //! Runs a test action right after a decision waited, before the checks
+    //! that follow the wait.
 
     use std::cell::RefCell;
 
+    type Action = Box<dyn FnOnce()>;
+
+    /// A wait of a decision.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Wait {
+        /// The keyring read of an approve's attestation key, which can ask
+        /// the owner for a password.
+        Key,
+        /// The acquisition, drain or rotation of the audit sink, which an
+        /// approve and a reject share.
+        AuditSink,
+    }
+
     thread_local! {
-        static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        static HOOK: RefCell<Option<(Wait, Action)>> = const { RefCell::new(None) };
     }
 
-    /// Installs `action` for the next decision wait on this thread.
-    pub(crate) fn install(action: impl FnOnce() + 'static) {
-        HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(action)));
+    /// Installs `action` for the end of the next `wait` on this thread.
+    pub(crate) fn install(wait: Wait, action: impl FnOnce() + 'static) {
+        HOOK.with(|hook| *hook.borrow_mut() = Some((wait, Box::new(action))));
     }
 
-    pub(super) fn fire() {
-        if let Some(action) = HOOK.with(|hook| hook.borrow_mut().take()) {
+    pub(super) fn fire(ended: Wait) {
+        let action = HOOK.with(|hook| hook.borrow_mut().take_if(|(wait, _)| *wait == ended));
+        if let Some((_, action)) = action {
             action();
         }
     }
@@ -1503,6 +1567,22 @@ fn is_already_attested(err: &WalletError) -> bool {
         err,
         WalletError::Approval(stellar_agent_core::ApprovalFailure::AlreadyAttested { .. })
     )
+}
+
+/// The answer to an entry that is not, or no longer, the pending entry the
+/// page showed.
+fn shown_entry_refusal(error: &WalletError) -> Outcome {
+    if matches!(
+        error,
+        WalletError::Approval(stellar_agent_core::ApprovalFailure::PresenceChanged)
+    ) {
+        return consent_changed();
+    }
+    let outcome = presence_refusal(error).unwrap_or_else(|| entry_outcome(error));
+    if outcome == Outcome::Unavailable {
+        tracing::warn!(%error, "approve: entry validation failed");
+    }
+    outcome
 }
 
 fn apply_approve(
@@ -1557,7 +1637,7 @@ fn apply_approve(
 
     if let Some(entry) = store.get(nonce) {
         // Missing recording refuses before origin inspection or any key read.
-        if ctx.consent.is_none() && needs_durable_consent(ctx, &entry.kind) {
+        if ctx.consent.is_none() && needs_durable_consent(&ctx.context, &entry.kind) {
             tracing::warn!("approve: no durable consent recording for a protected value approval");
             return Outcome::Unavailable;
         }
@@ -1576,50 +1656,32 @@ fn apply_approve(
         Ok(e) => e,
         Err(e) => {
             if !is_already_attested(&e) {
-                let outcome = entry_outcome(&e);
-                if outcome == Outcome::Unavailable {
-                    tracing::warn!(error = %e, "approve: entry validation failed");
-                }
-                return outcome;
-            }
-            if ctx.context.requirements().is_protected() {
-                // A repeated approve of a value entry completes the
-                // durable consent an earlier approve may have left.
-                if store
-                    .get(nonce)
-                    .is_some_and(|entry| needs_durable_consent(ctx, &entry.kind))
-                {
-                    let completed = complete_admitted(
-                        ctx,
-                        store,
-                        nonce,
-                        admission,
-                        ConsentRowSource::Recovered,
-                    );
-                    if let Err(error) = completed {
-                        tracing::warn!(code = %error.code(), "approve: consent completion failed");
-                        return Outcome::Unavailable;
-                    }
-                }
-                return presence_refusal(&WalletError::Approval(
-                    stellar_agent_core::ApprovalFailure::PresenceConsumed,
-                ))
-                .unwrap_or(Outcome::Unavailable);
+                return shown_entry_refusal(&e);
             }
             // A lost response is shown again without re-attesting.
-            return Outcome::AlreadyResolved {
-                consent: ctx.attested_consent_state(&store, nonce),
-            };
+            let consent = ctx.attested_consent_state(&store, nonce);
+            if !ctx.context.requirements().is_protected() {
+                return Outcome::AlreadyResolved { consent };
+            }
+            // A repeated approve of a value entry completes the durable
+            // consent an earlier approve may have left.
+            if let Err(outcome) =
+                complete_admitted(ctx, store, nonce, admission, ConsentRowSource::Recovered)
+            {
+                return outcome;
+            }
+            return presence_refusal(&WalletError::Approval(
+                stellar_agent_core::ApprovalFailure::PresenceConsumed,
+            ))
+            .unwrap_or(Outcome::Unavailable);
         }
     };
 
     // The approve attests only what the page rendered: the digest the request
     // returned must be the digest of the entry validated above. No digest
     // refuses as a stale one does.
-    match approval_view_digest(&entry, &ctx.context.binding()) {
-        Ok(current) if shown_view_digest == Some(current) => {}
-        Ok(_) => return consent_changed(),
-        Err(error) => return entry_outcome(&error),
+    if let Err(error) = check_shown_terms(&entry, &ctx.context.binding(), shown_view_digest) {
+        return shown_entry_refusal(&error);
     }
     if publishes_consent(ctx, &entry.kind)
         && let Err(error) = precheck_consent(ctx, &entry)
@@ -1630,11 +1692,8 @@ fn apply_approve(
     // can block on an interactive platform-keychain prompt, and holding the
     // advisory file lock across that wait would starve the agent's own
     // simulate/insert calls on this profile's store for the prompt's
-    // duration. The entry is already validated, compared with the page and
-    // cloned above; a concurrent mutation of this exact nonce between here
-    // and the re-open below (attest, reject, replacement or removal by
-    // another process) is caught by `attest_and_persist`'s own store-level
-    // re-check, never silently overwritten.
+    // duration. Another process can change the entry in the meantime, so
+    // every check runs again on the entry read after the wait.
     drop(store);
 
     let key = match load_attestation_key(&ctx.attestation_key_entry_ref, &ctx.owner) {
@@ -1649,7 +1708,7 @@ fn apply_approve(
         }
     };
     #[cfg(test)]
-    wait_hook::fire();
+    wait_hook::fire(wait_hook::Wait::Key);
 
     let mut store = match open_store(ctx, "approve-persist") {
         Ok(s) => s,
@@ -1661,6 +1720,33 @@ fn apply_approve(
     {
         return presence_refusal(&error).unwrap_or_else(|| entry_outcome(&error));
     }
+    let entry = match reload_shown_entry(
+        &store,
+        nonce,
+        &resolved.identity,
+        &resolved.allowed_credentials,
+        &ctx.context.binding(),
+        shown_view_digest,
+    ) {
+        Ok(entry) => entry,
+        Err(error) if is_already_attested(&error) => {
+            // Another handle attested this entry during the key wait: no row
+            // was written here, and the stored approval is the one to answer
+            // with once a value entry's consent is durable.
+            let consent = ctx.attested_consent_state(&store, nonce);
+            return match complete_admitted(
+                ctx,
+                store,
+                nonce,
+                admission,
+                ConsentRowSource::Recovered,
+            ) {
+                Ok(()) => Outcome::AlreadyResolved { consent },
+                Err(outcome) => outcome,
+            };
+        }
+        Err(error) => return shown_entry_refusal(&error),
+    };
     // A published consent attests only while its evidence reservation still
     // holds: the precheck reacquires it before the row.
     let publishes = publishes_consent(ctx, &entry.kind);
@@ -1684,25 +1770,21 @@ fn apply_approve(
         Err(outcome) => return outcome,
     };
     let mut guard = None;
-    let Some(audit) = sink.audit(&mut guard) else {
-        return poisoned_writer(event_kind);
+    let audit = match prepare_row(&sink, &mut guard, event_kind) {
+        Ok(audit) => audit,
+        Err(outcome) => return outcome,
     };
 
-    // The key load above may have waited on a keyring prompt, and the sink on
-    // another process: read the authorization again, immediately before the
-    // row and the attestation are persisted.
+    // The passkey, the profile and the durable record can each change while
+    // the keyring and the audit log wait. The row is prepared, so no wait for
+    // the log follows these three checks.
     if let Err(outcome) = authorize_remote(&requester) {
         return outcome;
     }
-
-    if let Some(entry) = store.get(nonce)
-        && let Err(error) =
-            check_consent_origin(&ctx.context, &store, entry, ctx.consent.as_deref())
-    {
+    if let Err(error) = check_consent_origin(&ctx.context, &store, &entry, ctx.consent.as_deref()) {
         return presence_refusal(&error).unwrap_or_else(|| entry_outcome(&error));
     }
-    // Keyring and sink waits may outlive a durable revocation.
-    if let Err(error) = check_consent_revocation(ctx, &entry) {
+    if let Err(error) = check_consent_revocation(&ctx.context, &entry, ctx.consent.as_deref()) {
         return entry_outcome(&error);
     }
     let grant_override = ctx.grant_store_path_override.clone();
@@ -1741,7 +1823,7 @@ fn apply_approve(
         &key,
         &ctx.context.binding(),
         resolved.surface,
-        audit,
+        ConsentAudit::Prepared(audit),
         authorization,
         |req: &stellar_agent_core::approval::ToolsetGrantRequest<'_>, grant_key: &[u8; 32]| {
             stellar_agent_toolsets_runtime::record_first_invoke_grant(
@@ -1773,15 +1855,10 @@ fn apply_approve(
 
     match result {
         Ok(attestation) => {
-            if needs_durable_consent(ctx, &entry.kind) {
-                let completed =
-                    complete_admitted(ctx, store, nonce, admission, ConsentRowSource::Written);
-                if let Err(error) = completed {
-                    // The entry stays attested; a repeated approve or the
-                    // stored page completes the consent.
-                    tracing::warn!(code = %error.code(), "approve: consent completion failed");
-                    return Outcome::Unavailable;
-                }
+            if let Err(outcome) =
+                complete_admitted(ctx, store, nonce, admission, ConsentRowSource::Written)
+            {
+                return outcome;
             }
             match entry.kind {
                 ApprovalKind::ToolsetFirstInvokeGate { .. } => Outcome::GrantActive,
@@ -1794,26 +1871,6 @@ fn apply_approve(
         Err(e) => {
             if let Some(refusal) = presence_refusal(&e) {
                 return refusal;
-            }
-            if is_already_attested(&e) {
-                // Another handle attested this entry since it was validated:
-                // no row was written here, and the stored approval is the one
-                // to answer with once a value entry's consent is durable.
-                let consent = ctx.attested_consent_state(&store, nonce);
-                if needs_durable_consent(ctx, &entry.kind) {
-                    let completed = complete_admitted(
-                        ctx,
-                        store,
-                        nonce,
-                        admission,
-                        ConsentRowSource::Recovered,
-                    );
-                    if let Err(error) = completed {
-                        tracing::warn!(code = %error.code(), "approve: consent completion failed");
-                        return Outcome::Unavailable;
-                    }
-                }
-                return Outcome::AlreadyResolved { consent };
             }
             match entry_outcome(&e) {
                 // Attestation answers a user mismatch as unavailable. A
@@ -1851,10 +1908,12 @@ fn attest_strictly(
         .map(|(attestation, _)| attestation)
 }
 
-/// The audit event kind a decision writes, for the `error` log of a decision
-/// refused before its row.
-fn audit_event_kind(operator_credential_id: Option<&str>, approve: bool) -> &'static str {
-    match (operator_credential_id.is_some(), approve) {
+/// The audit event kind a decision writes, for the log of a decision refused
+/// before its row. `credential_id` is the credential the row names: an
+/// approval at the signed origin names none, because its `approval_attested`
+/// row carries the ceremony instead.
+fn audit_event_kind(credential_id: Option<&str>, approve: bool) -> &'static str {
+    match (credential_id.is_some(), approve) {
         (false, true) => "approval_attested",
         (true, true) => "approval_attested_remote",
         (false, false) => "approval_rejected",
@@ -1885,14 +1944,42 @@ fn acquire_sink(
     })
 }
 
-/// The refusal of a decision whose writer mutex is poisoned: the mutex may
-/// guard a writer left mid-append, so it is never recovered.
-fn poisoned_writer(event_kind: &'static str) -> Outcome {
-    tracing::error!(
-        event_kind,
-        "decision: audit writer mutex poisoned; the entry stays pending"
-    );
-    Outcome::Unavailable
+/// Completes every wait of the decision's audit row, so the checks that follow
+/// it are the last ones before the row. A decision they refuse drops the
+/// prepared row, which writes and anchors nothing. `guard` holds the writer
+/// until the decision drops it.
+///
+/// # Errors
+/// [`Outcome::Unavailable`] for a sink that cannot take the row, and for a
+/// poisoned writer mutex: it may guard a writer left mid-append, so it is never
+/// recovered.
+#[allow(
+    clippy::result_large_err,
+    reason = "the Err variant is the ready-to-return Outcome"
+)]
+fn prepare_row<'g, 's: 'g>(
+    sink: &'s OperatorRowSink,
+    guard: &'g mut Option<std::sync::MutexGuard<'s, AuditWriter>>,
+    event_kind: &'static str,
+) -> Result<PreparedConsentAudit<'g>, Outcome> {
+    let Some(audit) = sink.audit(guard) else {
+        tracing::error!(
+            event_kind,
+            "decision: audit writer mutex poisoned; the entry stays pending"
+        );
+        return Err(Outcome::Unavailable);
+    };
+    let prepared = audit.prepare().map_err(|error| {
+        tracing::warn!(
+            %error,
+            event_kind,
+            "decision: the audit row cannot be written; the entry stays pending"
+        );
+        Outcome::Unavailable
+    })?;
+    #[cfg(test)]
+    wait_hook::fire(wait_hook::Wait::AuditSink);
+    Ok(prepared)
 }
 
 fn apply_reject(
@@ -1969,35 +2056,28 @@ fn apply_reject(
     // rejection never takes effect without its row. The entry was read above
     // from this store, which holds its lock until it drops, so it is still the
     // entry being rejected.
-    let operator_credential_id = resolved.operator_credential_id();
-    let event_kind = audit_event_kind(operator_credential_id, false);
+    let credential_id = match &resolved.approver {
+        AttestedApprover::Remote {
+            credential_id_b64url,
+        }
+        | AttestedApprover::MainnetPasskey {
+            credential_id_b64url,
+        } => Some(credential_id_b64url.as_str()),
+        _ => None,
+    };
+    let event_kind = audit_event_kind(credential_id, false);
     let sink = match acquire_sink(ctx, event_kind) {
         Ok(sink) => sink,
         Err(outcome) => return outcome,
     };
     let mut guard = None;
-    let Some(mut audit) = sink.audit(&mut guard) else {
-        return poisoned_writer(event_kind);
-    };
-
-    let prepared = match audit.prepare() {
+    let prepared = match prepare_row(&sink, &mut guard, event_kind) {
         Ok(prepared) => prepared,
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                event_kind,
-                "reject: the rejection row was not written; the entry stays pending"
-            );
-            return Outcome::Unavailable;
-        }
+        Err(outcome) => return outcome,
     };
 
-    // Sink acquisition, drain, anchor repair, rotation, and the outbox lock
-    // precede revalidation. Current authorization, listener pin, credential, and
-    // both signed-presence deadlines must hold before the row, with no
-    // intervening wait.
-    #[cfg(test)]
-    wait_hook::fire();
+    // Current authorization, listener pin, credential, and both signed-presence
+    // deadlines must hold before the row, with no wait for the log in between.
     if let Err(outcome) = authorize_remote(requester) {
         return outcome;
     }
@@ -2010,7 +2090,7 @@ fn apply_reject(
         }
     }
     let kind_name = entry.kind.kind_name().to_owned();
-    let audit_entry = match operator_credential_id {
+    let audit_entry = match credential_id {
         Some(cred_id) => AuditEntry::new_approval_rejected_remote(
             kind_name,
             nonce,
@@ -3670,7 +3750,7 @@ mod tests {
         let held = std::rc::Rc::new(std::cell::Cell::new(false));
         let (hook_held, hook_path, hook_anchor) =
             (std::rc::Rc::clone(&held), path.clone(), Arc::clone(&anchor));
-        wait_hook::install(move || {
+        wait_hook::install(wait_hook::Wait::AuditSink, move || {
             hook_held.set(matches!(
                 open_anchored(&hook_path, &hook_anchor),
                 Err(stellar_agent_core::audit_log::WriterError::FileLocked)
@@ -3839,7 +3919,7 @@ mod tests {
         let fired = std::rc::Rc::new(std::cell::Cell::new(false));
         let hook_fired = std::rc::Rc::clone(&fired);
         let hook_path = path.clone();
-        wait_hook::install(move || {
+        wait_hook::install(wait_hook::Wait::AuditSink, move || {
             hook_fired.set(true);
             assert_eq!(inspect_outbox(&hook_path).unwrap().pending, 0);
             let rows = verified_audit_entries_from_path(&hook_path);
@@ -4293,7 +4373,7 @@ mod tests {
             let credentials = credentials_path(&fx);
             let fired = std::rc::Rc::new(std::cell::Cell::new(false));
             let hook_fired = std::rc::Rc::clone(&fired);
-            wait_hook::install(move || {
+            wait_hook::install(wait_hook::Wait::Key, move || {
                 hook_fired.set(true);
                 revoke_first_credential(&profiles, &credentials, revoke);
             });
@@ -4349,63 +4429,64 @@ mod tests {
         }
     }
 
-    /// The credential is revoked while the reject waits for the audit-writer
-    /// lock: the rejection refuses after the wait, and neither the rejection
-    /// row nor the tombstone is written. The credential the edit left
-    /// authorized still rejects.
+    /// The credential is revoked while the decision waits for the audit log:
+    /// the approve and the reject refuse after the wait, and neither the row nor
+    /// the attestation or tombstone is written. The credential the edit left
+    /// authorized still decides.
     #[test]
     #[serial]
-    fn revocation_while_reject_waits_for_the_writer_refuses() {
+    fn revocation_while_a_decision_waits_for_the_writer_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        for revoke in ["allowlist", "enrollment"] {
+        for (revoke, approve) in [
+            ("allowlist", false),
+            ("enrollment", false),
+            ("allowlist", true),
+            ("enrollment", true),
+        ] {
+            let case = format!("{revoke}, approve: {approve}");
             stellar_agent_test_support::keyring_mock::install().unwrap();
-            let fx = fixture(&format!("remote-reject-wait-{revoke}"));
+            let fx = fixture(&format!("remote-writer-wait-{revoke}-{approve}"));
             allow(&fx, &[credential_id(1), credential_id(2)]);
             enroll(&fx, &credential_id(1));
             enroll(&fx, &credential_id(2));
             let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
+            let row = audit_event_kind(Some(&credential_id(1)), approve);
+            let decide = |id: &str| {
+                let decision = if approve {
+                    approve_shown(&fx.ctx, nonce.clone())
+                } else {
+                    Decision::Reject {
+                        nonce: nonce.clone(),
+                    }
+                };
+                apply_decision(&fx.ctx, decision, remote_requester(&fx, id, &nonce))
+            };
             let profiles = profile_dir(&fx);
             let credentials = credentials_path(&fx);
             let fired = std::rc::Rc::new(std::cell::Cell::new(false));
             let hook_fired = std::rc::Rc::clone(&fired);
-            wait_hook::install(move || {
+            wait_hook::install(wait_hook::Wait::AuditSink, move || {
                 hook_fired.set(true);
                 revoke_first_credential(&profiles, &credentials, revoke);
             });
-            let outcome = apply_decision(
-                &fx.ctx,
-                Decision::Reject {
-                    nonce: nonce.clone(),
-                },
-                remote_requester(&fx, &credential_id(1), &nonce),
-            );
-            assert!(fired.get(), "{revoke}");
-            assert_eq!(outcome, Outcome::Unauthorized, "{revoke}");
-            assert!(still_pending(&fx, &nonce), "{revoke}");
-            assert_eq!(
-                rows_of_kind(&audit_path(&fx), "approval_rejected_remote"),
-                0
-            );
+            assert_eq!(decide(&credential_id(1)), Outcome::Unauthorized, "{case}");
+            assert!(fired.get(), "{case}");
+            assert!(still_pending(&fx, &nonce), "{case}");
+            assert_eq!(rows_of_kind(&audit_path(&fx), row), 0, "{case}");
 
-            let outcome = apply_decision(
-                &fx.ctx,
-                Decision::Reject {
-                    nonce: nonce.clone(),
-                },
-                remote_requester(&fx, &credential_id(2), &nonce),
-            );
-            assert_eq!(outcome, Outcome::Rejected, "{revoke}");
-            assert_eq!(
-                rows_of_kind(&audit_path(&fx), "approval_rejected_remote"),
-                1
-            );
+            let outcome = decide(&credential_id(2));
+            assert_eq!(rows_of_kind(&audit_path(&fx), row), 1, "{case}");
             let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
-            assert!(matches!(
-                store.get(&nonce).unwrap().kind,
-                ApprovalKind::Rejected { .. }
-            ));
+            let entry = store.get(&nonce).unwrap();
+            if approve {
+                assert!(matches!(outcome, Outcome::Attested { .. }), "{outcome:?}");
+                assert!(entry.attestation_blob_b64.is_some());
+            } else {
+                assert_eq!(outcome, Outcome::Rejected, "{case}");
+                assert!(matches!(entry.kind, ApprovalKind::Rejected { .. }));
+            }
         }
     }
 
@@ -4670,7 +4751,7 @@ mod tests {
             let fired = std::rc::Rc::new(std::cell::Cell::new(false));
             let hook_fired = std::rc::Rc::clone(&fired);
             let hook_nonce = nonce.clone();
-            wait_hook::install(move || {
+            wait_hook::install(wait_hook::Wait::Key, move || {
                 hook_fired.set(true);
                 let mut store = PendingApprovalStore::open(store_path).unwrap();
                 assert!(store.remove(&hook_nonce).unwrap());
@@ -4706,7 +4787,9 @@ mod tests {
     #[test]
     #[serial]
     fn protecting_the_profile_during_the_key_wait_attests_nothing() {
-        assert_profile_switch_refuses(|_, protect| wait_hook::install(protect));
+        assert_profile_switch_refuses(|_, protect| {
+            wait_hook::install(wait_hook::Wait::Key, protect)
+        });
     }
 
     #[test]
@@ -4928,7 +5011,7 @@ mod tests {
                 entry.clone(),
             );
             // A published competitor attests strictly and stores its handoff.
-            wait_hook::install(move || {
+            wait_hook::install(wait_hook::Wait::Key, move || {
                 let mut store = PendingApprovalStore::open(path).unwrap();
                 let binding = AttestationBinding::new(
                     &name,
@@ -5015,7 +5098,7 @@ mod tests {
             insert(&ctx, entry.clone());
             let before = std::fs::read(fixture.store_path()).unwrap();
             let changed = recording.clone();
-            wait_hook::install(move || {
+            wait_hook::install(wait_hook::Wait::Key, move || {
                 assert_eq!(changed.revocation_calls.load(Ordering::SeqCst), 0);
                 changed.revoked.store(true, Ordering::SeqCst);
             });

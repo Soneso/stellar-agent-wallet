@@ -1758,10 +1758,10 @@ fn v2_snapshot(kind: &EventKind) -> Option<&SignerSetSnapshotV2> {
 /// variant tag and field shapes (JSON type correctness). However,
 /// the `External` variant's `verifier_contract` C-strkey is NOT validated as a
 /// well-formed strkey here; that validation happens downstream in
-/// [`signer_set::signer_pubkey_canonical_body`] when the canonical body is
+/// [`super::signer_set::signer_pubkey_canonical_body`] when the canonical body is
 /// computed. Consumers that call `signer_pubkey_canonical_body` on values
 /// derived from this function must handle the
-/// [`signer_set::SignerSetCanonicalBodyError`] error path.
+/// [`super::signer_set::SignerSetCanonicalBodyError`] error path.
 fn extract_signer_set_view(kind: &EventKind, key: SignerSetKey<'_>) -> Option<SignerSetView> {
     let SignerSetKey {
         rule_id,

@@ -186,7 +186,7 @@ use crate::common::protected_write::{
     ProtectedWriteRequest, SelectContext, authorize_and_submit, checked_context,
     mainnet_write_build_refusal, protected_profiles_dir, require_v1_engine,
 };
-use crate::common::render::{print_error, render_json, sanitize_for_table};
+use crate::common::render::{print_error, print_success, sanitize_for_table};
 use crate::common::signer_ceremony::{
     ProtectedSignerChoice, SignerCeremonyOutcome, ledger_signer_after_preflight,
     require_enrolled_signer, runtime_env_signer_preflight, runtime_signer_preflight,
@@ -574,13 +574,12 @@ pub(crate) async fn run_admitted(
     .await;
     match result {
         Ok(ControlFlow::Break(view)) => print_replay(&view, args.output),
-        Ok(ControlFlow::Continue(result)) => {
-            print_success(
-                &Envelope::ok(args.result(payment.mode, result)),
-                args.output,
-            );
-            0
-        }
+        Ok(ControlFlow::Continue(result)) => print_success(
+            &mut std::io::stdout(),
+            args.result(payment.mode, result),
+            args.output,
+            render_table,
+        ),
         Err(error) => {
             print_error(&payment_error(error, "pay"), args.output);
             1
@@ -824,57 +823,36 @@ fn check_relayer_opt_in(use_oz_relayer: bool) -> Result<(), WalletError> {
 // Output helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn print_success(envelope: &Envelope<PayResult>, format: OutputFormat) {
-    match format {
-        OutputFormat::Table => {
-            #[allow(clippy::print_stdout, reason = "CLI binary intentional user output")]
-            if let Some(result) = &envelope.data {
-                match (&result.tx_hash, &result.ledger) {
-                    (Some(hash), Some(ledger)) => {
-                        // Use redact_tx_hash from stellar-agent-network::submit.
-                        use stellar_agent_network::submit::redact_tx_hash;
-                        let selected_fee = crate::render::table::render_selected_fee_line(
-                            result.selected_fee_per_op_stroops,
-                            result.selected_fee_percentile.as_deref(),
-                        );
-                        println!(
-                            "Payment submitted: tx_hash {}  ledger {}\n{}",
-                            redact_tx_hash(hash),
-                            ledger,
-                            selected_fee
-                        );
-                        if let Some(cross_check) = &result.cross_check {
-                            println!("{}", cross_check.text_line());
-                        }
-                    }
-                    _ => {
-                        // Build or sign stage. Use chars().take(32) to avoid a
-                        // byte-boundary panic on multi-byte UTF-8 input.
-                        let prefix: String = result.envelope_xdr.chars().take(32).collect();
-                        let selected_fee = crate::render::table::render_selected_fee_line(
-                            result.selected_fee_per_op_stroops,
-                            result.selected_fee_percentile.as_deref(),
-                        );
-                        println!(
-                            "[{}] envelope_xdr (first 32 chars): {}...\n{}",
-                            result.stage, prefix, selected_fee
-                        );
-                        if let Some(cross_check) = &result.cross_check {
-                            println!("{}", cross_check.text_line());
-                        }
-                    }
-                }
-                for line in destination_lines(&result.destinations) {
-                    println!("{line}");
-                }
-                if let Some(business_id) = &result.business_id {
-                    println!("business_id {business_id}");
-                }
-            }
+/// Renders a result as its `--output table` lines, with the transaction hash
+/// as first-8-last-8.
+fn render_table(result: &PayResult) -> std::io::Result<String> {
+    let mut lines = vec![match (&result.tx_hash, &result.ledger) {
+        (Some(hash), Some(ledger)) => format!(
+            "Payment submitted: tx_hash {}  ledger {ledger}",
+            stellar_agent_network::submit::redact_tx_hash(hash)
+        ),
+        _ => {
+            // Build or sign stage. Use chars().take(32) to avoid a
+            // byte-boundary panic on multi-byte UTF-8 input.
+            let prefix: String = result.envelope_xdr.chars().take(32).collect();
+            format!(
+                "[{}] envelope_xdr (first 32 chars): {prefix}...",
+                result.stage
+            )
         }
-        // Json and all unknown formats: delegate to shared render_json.
-        _ => render_json(envelope),
+    }];
+    lines.push(crate::render::table::render_selected_fee_line(
+        result.selected_fee_per_op_stroops,
+        result.selected_fee_percentile.as_deref(),
+    ));
+    if let Some(cross_check) = &result.cross_check {
+        lines.push(cross_check.text_line());
     }
+    lines.extend(destination_lines(&result.destinations));
+    if let Some(business_id) = &result.business_id {
+        lines.push(format!("business_id {business_id}"));
+    }
+    Ok(lines.join("\n"))
 }
 
 /// The table lines of a result's destinations, escaped for the terminal.

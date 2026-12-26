@@ -1896,6 +1896,7 @@ pub(crate) mod tests {
                     &SubmissionOutcome::Rejected {
                         code: "transaction.failed".into(),
                         error: "refused".into(),
+                        sequence_unused: true,
                     },
                 )
                 .await;

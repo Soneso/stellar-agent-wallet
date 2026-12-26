@@ -1647,7 +1647,7 @@ async fn prepare_and_commit_send_the_primary_credential() {
     crate::common::store_signer_identity("svc", "acct", seed);
     let id = test_balance_id();
     let mock_server = MockServer::start().await;
-    crate::common::require_rpc_credential(&mock_server).await;
+    stellar_agent_test_support::rpc_credential::require_rpc_credential(&mock_server).await;
     Mock::given(method("POST"))
         .respond_with(ClaimSubmitSuccessRpcResponder {
             cb_key_xdr: claim_key_xdr(&id),

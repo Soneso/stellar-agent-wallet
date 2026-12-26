@@ -2,7 +2,8 @@
 //!
 //! [`TransactionRecord`] owns the endpoint's raw `getTransaction` response.
 //! The fields every reader consumes (`status`, `ledger`, `createdAt`,
-//! `txHash`) are plain JSON values and are read as received. The XDR fields
+//! `txHash`) are plain JSON values and are read as received, except that a
+//! ledger of 0 reads as absent. The XDR fields
 //! are decoded only by the accessor that needs them, under
 //! [`untrusted_decode_limits`], and a field that does not decode is a typed
 //! error naming that field. The result meta is never decoded: no reader needs
@@ -38,10 +39,10 @@ impl TransactionRecord {
     }
 
     /// The ledger the transaction was applied in, when the endpoint reports
-    /// one.
+    /// one. No ledger has the sequence 0, so a reported 0 is `None`.
     #[must_use]
     pub fn ledger(&self) -> Option<u32> {
-        self.raw.ledger
+        self.raw.ledger.filter(|ledger| *ledger > 0)
     }
 
     /// The close time of that ledger in Unix seconds, when the endpoint
@@ -217,6 +218,13 @@ mod tests {
         assert_eq!(r.ledger(), Some(42));
         assert_eq!(r.created_at(), Some(1_700_000_000));
         assert_eq!(r.tx_hash(), Some("ab".repeat(32).as_str()));
+    }
+
+    /// No transaction applies in ledger 0, so a 0 reads like an absent ledger.
+    #[test]
+    fn a_ledger_of_zero_is_no_ledger() {
+        let r = record(serde_json::json!({"status": "SUCCESS", "ledger": 0}));
+        assert_eq!(r.ledger(), None);
     }
 
     #[test]

@@ -1,0 +1,5 @@
+- Breaking: `stellar_sep6_deposit_info` refuses an anchor whose stellar.toml declares another network than the profile, with `sep24.chain_anchor_network_mismatch`.
+- Breaking: `stellar_sep47_discover`, `stellar_sep48_preview_invocation`, `stellar_mpp_charge_prepare`, `stellar_mpp_charge_commit`, `stellar_mpp_reconcile_transaction`, `mpp charge authorize`, and `mpp settlement reconcile` refuse when the RPC credential of the profile is missing or unusable. They report `auth.keyring_not_found` or `network.rpc_credential_refused`.
+- Breaking: library callers pass a `StellarRpcClient` in place of a URL to `stellar_agent_sep48::fetch_contract_spec`, `stellar_agent_sep48::discover_claimed_seps`, `StellarSponsoredRpc::new`, and `StellarReconciliationRpc::new`. Both constructors return the value itself, because they cannot fail.
+- Breaking: the module `stellar_agent_anchor::ssrf` is private with `test-helpers` too. Import `assert_same_domain_or_https_fqdn` from the crate root.
+- A signing key that does not load counts against the `rate_limit` of `stellar_sep43_sign_message` and `stellar_sep53_sign_message`, as in the other SEP-43 signing tools.

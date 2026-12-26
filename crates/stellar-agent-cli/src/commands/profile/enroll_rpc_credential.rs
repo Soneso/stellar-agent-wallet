@@ -66,7 +66,7 @@ use stellar_agent_core::error::{InternalError, NetworkError, WalletError};
 use stellar_agent_core::profile::loader::{self, ProfileLoadError, ProfileSaveError};
 use stellar_agent_core::profile::schema::{
     KeyringEntryRef, MAX_RPC_CREDENTIAL_BYTES, Profile, ProviderRole, RpcCredentialDefect,
-    RpcCredentialPlacement, check_rpc_credential_value,
+    RpcCredentialPlacement, check_placed_rpc_credential,
 };
 use stellar_agent_network::keyring::{
     init_platform_keyring_store, rpc_credential_present, write_rpc_credential,
@@ -350,7 +350,7 @@ where
     }
 
     // 6. The value.
-    let value = match read_value(source, &entry) {
+    let value = match read_value(source, &entry, &placement) {
         Ok(value) => value,
         Err(ReadFailure::Refused(error)) => {
             return render::write_envelope(out, &Envelope::<()>::err(&error), 1);
@@ -360,19 +360,17 @@ where
 
     // 7. The record gains the reference before the keyring write.
     if record_patched && let Err(e) = patch_record(&name, role, &entry, &placement) {
-        if let ProfileSaveError::DeletionPending(error) = &e {
-            return render::write_envelope(
-                out,
-                &Envelope::<()>::err(&WalletError::Validation(error.to_validation_error())),
-                1,
-            );
-        }
-        let error = WalletError::Internal(InternalError::UnexpectedState {
-            detail: format!(
-                "failed to add the credential reference to [{}] of profile '{name}': {e}",
-                role.record_field()
-            ),
-        });
+        let error = e.to_validation_error().map_or_else(
+            || {
+                WalletError::Internal(InternalError::UnexpectedState {
+                    detail: format!(
+                        "failed to add the credential reference to [{}] of profile '{name}': {e}",
+                        role.record_field()
+                    ),
+                })
+            },
+            WalletError::Validation,
+        );
         return render::write_envelope(out, &Envelope::<()>::err(&error), 1);
     }
 
@@ -419,11 +417,12 @@ enum ReadFailure {
     Raw { code: &'static str, message: String },
 }
 
-/// Reads the credential value from `source` and applies the value rules,
-/// reporting a refused value under the label of `entry`.
+/// Reads the credential value from `source` and applies the value rules for
+/// `placement`, reporting a refused value under the label of `entry`.
 fn read_value(
     source: ValueSource<'_>,
     entry: &KeyringEntryRef,
+    placement: &RpcCredentialPlacement,
 ) -> Result<Zeroizing<String>, ReadFailure> {
     let refused = |reason| {
         ReadFailure::Refused(WalletError::Network(NetworkError::RpcCredentialInvalid {
@@ -485,7 +484,7 @@ fn read_value(
                 .ok_or_else(|| unreadable("the terminal input ended".to_owned()))?
         }
     };
-    check_rpc_credential_value(&value).map_err(refused)?;
+    check_placed_rpc_credential(&value, placement).map_err(refused)?;
     Ok(value)
 }
 
@@ -603,9 +602,26 @@ mod tests {
             .map(|value| value.as_str().to_owned())
     }
 
+    type Refusal = fn() -> ProfileSaveError;
+
     #[test]
     #[serial]
-    fn pending_deletion_during_credential_patch_keeps_its_code() {
+    fn a_refused_credential_patch_keeps_its_code() {
+        fn deletion_pending() -> ProfileSaveError {
+            ProfileSaveError::DeletionPending(ProfileLoadError::DeletionPending {
+                record: "p.delete.json".into(),
+            })
+        }
+        let refusals: [(Refusal, &str); 2] = [
+            (deletion_pending, "profile.deletion_pending"),
+            (|| ProfileSaveError::Busy, "profile.busy"),
+        ];
+        for (refusal, code) in refusals {
+            assert_credential_patch_refusal(refusal, code);
+        }
+    }
+
+    fn assert_credential_patch_refusal(refusal: Refusal, code: &str) {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         keyring_mock::install().unwrap();
@@ -626,22 +642,13 @@ mod tests {
                     placement,
                 )
             },
-            |_, _, _, _| {
-                Err(ProfileSaveError::DeletionPending(
-                    ProfileLoadError::DeletionPending {
-                        record: "p.delete.json".into(),
-                    },
-                ))
-            },
+            |_, _, _, _| Err(refusal()),
             || Ok(()),
             ValueSource::Stdin(&mut Cursor::new(b"fixture")),
             &mut out,
         );
         assert_eq!(status, 1);
-        assert_eq!(
-            error_code(&String::from_utf8(out).unwrap()),
-            "profile.deletion_pending"
-        );
+        assert_eq!(error_code(&String::from_utf8(out).unwrap()), code);
         assert!(mutations.mutations().is_empty());
     }
 
@@ -696,6 +703,38 @@ mod tests {
         assert_eq!(data["data"]["record_patched"], false);
         assert_eq!(stored().as_deref(), Some("replacement"));
         assert_eq!(profile_text(dir.path()), before);
+    }
+
+    /// A value of only dots refuses for a path placement, before the record or
+    /// the keyring changes.
+    #[test]
+    #[serial]
+    fn enroll_rpc_credential_refuses_a_dot_segment_for_a_path() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        save_profile(dir.path(), "https://rpc.example", |_| {});
+        let before = profile_text(dir.path());
+        for value in [".", ".."] {
+            let (code, output) = run_stdin(
+                dir.path(),
+                &args(RoleArg::Primary, Some(RpcCredentialPlacement::Path {})),
+                value.as_bytes(),
+            );
+            assert_eq!(code, 1, "{output}");
+            assert_eq!(error_code(&output), "network.rpc_credential_refused");
+            assert!(output.contains("is only dots"), "{output}");
+            assert_eq!(profile_text(dir.path()), before);
+            assert_eq!(stored(), None);
+        }
+        let (code, output) = run_stdin(
+            dir.path(),
+            &args(RoleArg::Primary, Some(header("X-API-Key"))),
+            b"..",
+        );
+        assert_eq!(code, 0, "{output}");
     }
 
     /// The record gains the reference before the keyring write: a failed
