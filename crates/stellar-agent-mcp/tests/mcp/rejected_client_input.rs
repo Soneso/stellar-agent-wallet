@@ -988,6 +988,63 @@ async fn a_present_empty_nonce_or_zero_expiry_answers_the_nonce_refusal_on_testn
     }
 }
 
+/// A commit of a payment whose asset code the network refuses, and of a
+/// trustline on XLM, answers `simulation.divergence` before the source is
+/// checked.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_commit_of_an_asset_the_network_refuses_is_a_divergence() {
+    use stellar_xdr::{
+        AlphaNum12, Asset, AssetCode12, ChangeTrustAsset, ChangeTrustOp, MuxedAccount,
+        OperationBody, PaymentOp, Uint256,
+    };
+    let _data_root = crate::common::isolated_data_root();
+    let account = stellar_agent_test_support::signed_envelope::account_id_for_seed([5; 32]);
+    let issuer = stellar_agent_test_support::signed_envelope::account_id_for_seed([7; 32]);
+    for (tool, own, body) in [
+        (
+            "stellar_pay_commit",
+            json!({
+                "source": "not-an-account",
+                "destination": account,
+                "amount": "1 USD",
+                "asset": format!("USD:{issuer}"),
+            }),
+            OperationBody::Payment(PaymentOp {
+                destination: MuxedAccount::Ed25519(Uint256([6; 32])),
+                asset: Asset::CreditAlphanum12(AlphaNum12 {
+                    asset_code: AssetCode12(*b"USD\0\0\0\0\0\0\0\0\0"),
+                    issuer: testnet_account_id(&issuer),
+                }),
+                amount: 10_000_000,
+            }),
+        ),
+        (
+            "stellar_trustline_commit",
+            json!({ "from": "not-an-account" }),
+            OperationBody::ChangeTrust(ChangeTrustOp {
+                line: ChangeTrustAsset::Native,
+                limit: 10,
+            }),
+        ),
+    ] {
+        let mut arguments = own;
+        arguments["chain_id"] = json!("stellar:testnet");
+        arguments["envelope_xdr"] = json!(testnet_envelope(&account, body));
+        arguments["nonce"] = json!("");
+        arguments["expires_at_unix_ms"] = json!(u64::MAX);
+        let response = tool_response_on(testnet_server(), tool, arguments).await;
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{tool}: {response}"));
+        let envelope: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            envelope["error"]["code"], "simulation.divergence",
+            "{tool}: {response}"
+        );
+    }
+}
+
 /// Client text in a refused request of a session reaches neither the replies
 /// nor the log: an unsupported version, a malformed `tools/call`, an unknown
 /// method, an unknown resource, a cursor and an unknown tool. The session

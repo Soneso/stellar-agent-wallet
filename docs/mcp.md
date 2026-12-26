@@ -1682,8 +1682,10 @@ account is a G-strkey.
 - An account merge and a signer, master weight or threshold change refuse with
   `policy.deny.unsizable_value_effect` under every rule.
 - A malformed or legacy envelope, a negative operation amount, a resource fee
-  above the total fee, and a text memo that is not UTF-8 on a valued
-  transaction refuse with `sep43.invalid_xdr`. A wallet-sourced pool share
+  above the total fee, a malformed asset code in a payment, claimable
+  balance or trustline that the policy decides, a trustline on XLM, and a text
+  memo that is not UTF-8 on a valued transaction refuse with
+  `sep43.invalid_xdr`. A wallet-sourced pool share
   `ChangeTrust` makes a transaction valued, as a credit `ChangeTrust` does, so
   that memo refuses both.
 - A fee the wallet account pays passes the classic per-operation cap, rounded

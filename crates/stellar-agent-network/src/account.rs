@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 pub use stellar_agent_core::BASE_RESERVE_STROOPS;
 use stellar_agent_core::amount::{StellarAmount, format_amount};
+use stellar_agent_core::envelope_decode::strict_asset_code;
 use stellar_agent_core::error::{
     LedgerError, NetworkError, ProtocolError, ValidationError, WalletError,
 };
@@ -1276,32 +1277,23 @@ pub async fn fetch_account_signers(
 /// - `TrustLineAsset::Native` returns `WalletError::Network(RpcResponseMalformed)`;
 ///   native XLM balances come only from the account entry, never a trustline.
 /// - `TrustLineAsset::CreditAlphanum4` / `CreditAlphanum12` → `AssetView::credit`
-///   with the null-padded code bytes trimmed and the issuer G-strkey encoded.
-/// - `TrustLineAsset::PoolShare` → returns `WalletError::Protocol`; liquidity-pool
-///   share trustlines are not supported.  Callers should never pass a `PoolShare`
-///   asset to `fetch_account`.
+///   with the code [`strict_asset_code`] reads and the issuer G-strkey encoded;
+///   a code it refuses returns `WalletError::Protocol(XdrCodecFailed)`.
+/// - `TrustLineAsset::PoolShare` → returns `WalletError::Protocol(XdrCodecFailed)`;
+///   liquidity-pool share trustlines are not supported.
 pub(crate) fn project_trustline_entry(
     tl: &stellar_xdr::TrustLineEntry,
 ) -> Result<BalanceView, WalletError> {
     use stellar_xdr::TrustLineAsset;
 
-    let asset_view = match &tl.asset {
+    let (code, issuer): (&[u8], _) = match &tl.asset {
         TrustLineAsset::Native => {
             return Err(account_malformed(
                 "native XLM balance cannot be projected from a trustline entry",
             ));
         }
-        TrustLineAsset::CreditAlphanum4(a) => {
-            // Strip trailing null bytes from the 4-byte code array and validate ASCII.
-            let code = trim_asset_code(&a.asset_code.0)?;
-            let issuer = account_id_to_strkey(&a.issuer);
-            AssetView::credit(code, issuer)
-        }
-        TrustLineAsset::CreditAlphanum12(a) => {
-            let code = trim_asset_code(&a.asset_code.0)?;
-            let issuer = account_id_to_strkey(&a.issuer);
-            AssetView::credit(code, issuer)
-        }
+        TrustLineAsset::CreditAlphanum4(a) => (&a.asset_code.0, &a.issuer),
+        TrustLineAsset::CreditAlphanum12(a) => (&a.asset_code.0, &a.issuer),
         TrustLineAsset::PoolShare(_) => {
             return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
                 detail: "liquidity-pool share trustlines are not supported in fetch_account"
@@ -1309,11 +1301,17 @@ pub(crate) fn project_trustline_entry(
             }));
         }
     };
+    let asset_code = strict_asset_code(code).map_err(|error| {
+        WalletError::Protocol(ProtocolError::XdrCodecFailed {
+            // Hex keeps control characters of the endpoint out of the message.
+            detail: format!("{error}; hex: {}", stellar_agent_core::hex::encode(code)),
+        })
+    })?;
 
     let (buying_liabilities, selling_liabilities) = extract_trustline_liabilities(tl);
 
     Ok(BalanceView {
-        asset: asset_view,
+        asset: AssetView::credit(asset_code, account_id_to_strkey(issuer)),
         balance: StellarAmount::from_stroops(tl.balance).as_xlm_decimal_string(),
         limit: Some(StellarAmount::from_stroops(tl.limit).as_xlm_decimal_string()),
         buying_liabilities: StellarAmount::from_stroops(buying_liabilities).as_xlm_decimal_string(),
@@ -1332,65 +1330,6 @@ pub fn extract_trustline_liabilities(tl: &stellar_xdr::TrustLineEntry) -> (i64, 
         TrustLineEntryExt::V0 => (0, 0),
         TrustLineEntryExt::V1(v1) => (v1.liabilities.buying, v1.liabilities.selling),
     }
-}
-
-/// Trims trailing null bytes from a fixed-length XDR asset code byte array,
-/// validates strict ASCII-alphanumeric invariant, and returns the code string.
-///
-/// XDR `AssetCode4` and `AssetCode12` are null-padded on the right; e.g. `"USD\0"`
-/// for a 3-character code in a 4-byte array.
-///
-/// # Strict ASCII invariant
-///
-/// All non-null bytes MUST be ASCII alphanumeric (`[A-Za-z0-9]`).  This matches
-/// the `Asset::parse` validation enforced at the T3 boundary; XDR that violates
-/// this invariant would never be produced by a correctly-functioning Stellar node
-/// but is validated here defensively against malformed RPC responses.
-///
-/// # Errors
-///
-/// Returns [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`]
-/// if the byte slice contains non-null bytes after the first null (mid-string null),
-/// if any non-null byte is non-ASCII or non-alphanumeric, or if the trimmed bytes
-/// cannot be encoded as UTF-8 (unreachable after the ASCII check, but included
-/// for exhaustiveness).
-fn trim_asset_code(bytes: &[u8]) -> Result<String, WalletError> {
-    let trimmed: Vec<u8> = bytes.iter().take_while(|&&b| b != 0).copied().collect();
-
-    // Reject codes with mid-string nulls: `take_while(b != 0)` stops at the
-    // FIRST null; a malformed XDR blob such as `[b'U', b'S', 0, b'X']` must
-    // not silently produce "US".  Require that all bytes after the first null
-    // are also null.
-    let trimmed_len = trimmed.len();
-    if bytes[trimmed_len..].iter().any(|&b| b != 0) {
-        return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!(
-                "asset code has non-null bytes after trailing nulls; hex prefix: {}",
-                bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-            ),
-        }));
-    }
-
-    if !trimmed.iter().all(|b| b.is_ascii_alphanumeric()) {
-        // Hex-only output avoids control-character injection at downstream
-        // rendering paths.
-        return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!(
-                "asset code contains non-ASCII or non-alphanumeric byte(s); hex prefix: {}",
-                trimmed
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
-            ),
-        }));
-    }
-
-    // Safe: all bytes are ASCII (subset of UTF-8) per the check above.
-    String::from_utf8(trimmed).map_err(|e| {
-        WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!("asset code is not valid UTF-8 despite ASCII check: {e}"),
-        })
-    })
 }
 
 /// Encodes an XDR `AccountId` as a G-strkey string.
@@ -3092,71 +3031,6 @@ mod tests {
         }
     }
 
-    // ─── trim_asset_code unit tests ───────────────────────────────────────────
-
-    #[test]
-    fn trim_asset_code_valid_alphanum4() {
-        assert_eq!(trim_asset_code(b"USDC").unwrap(), "USDC");
-    }
-
-    #[test]
-    fn trim_asset_code_null_padded() {
-        let mut bytes = [0u8; 4];
-        bytes[..2].copy_from_slice(b"XL");
-        assert_eq!(trim_asset_code(&bytes).unwrap(), "XL");
-    }
-
-    #[test]
-    fn trim_asset_code_rejects_non_alphanumeric() {
-        // Hyphen is not alphanumeric.
-        let result = trim_asset_code(b"US-D");
-        assert!(result.is_err(), "non-alphanumeric must be rejected");
-        // Error message must use hex, not Debug-print of Vec<u8>.
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            !msg.contains('['),
-            "error must not contain debug-format brackets, got: {msg}"
-        );
-    }
-
-    /// Reject codes with non-null bytes after the first null (mid-string null).
-    ///
-    /// A malformed XDR blob `[b'U', b'S', 0, b'X']` must produce an error;
-    /// `take_while` alone would silently produce `"US"`.
-    #[test]
-    fn trim_asset_code_rejects_middle_null() {
-        // The non-null 'X' after the first NUL makes this code malformed.
-        let bytes = [b'U', b'S', 0, b'X', 0];
-        let result = trim_asset_code(&bytes);
-        assert!(
-            result.is_err(),
-            "mid-string null must be rejected; got: {result:?}"
-        );
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("5553005800"),
-            "mid-string null error must include full hex bytes: {msg}"
-        );
-    }
-
-    #[test]
-    fn trim_asset_code_error_uses_hex_not_debug() {
-        // Non-ASCII byte (0x80) should produce hex output, not Debug-format.
-        let bytes = [0x80u8, b'S', b'D', b'C'];
-        let result = trim_asset_code(&bytes);
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        // Must contain hex-format prefix (e.g. "80"), not Debug-format like "[128, ...]".
-        assert!(
-            msg.contains("80"),
-            "error must contain hex byte '80': {msg}"
-        );
-        assert!(
-            !msg.contains('['),
-            "error must not use Debug-format brackets: {msg}"
-        );
-    }
-
     // ─── home_domain projection tests ────────────────────────────────────────
 
     /// `project_home_domain` returns `Some("circle.com")` for the byte sequence
@@ -3408,8 +3282,8 @@ mod tests {
             EchoIdResponder, account_entry_xdr_with_balance, account_ledger_key_xdr,
         };
         use stellar_xdr::{
-            DataEntry, DataEntryExt, DataValue, LedgerKeyData, Limits, String64, TrustLineAsset,
-            TrustLineEntry, TrustLineEntryExt,
+            AlphaNum4, AlphaNum12, AssetCode4, AssetCode12, DataEntry, DataEntryExt, DataValue,
+            LedgerKeyData, Limits, String64, TrustLineAsset, TrustLineEntry, TrustLineEntryExt,
         };
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer};
@@ -3531,6 +3405,39 @@ mod tests {
             let err = project_trustline_entry(&tl_entry(OWNER, TrustLineAsset::Native, 10_000_000))
                 .unwrap_err();
             assert_malformed(&err);
+        }
+
+        /// An empty code and a short code in the 12-byte form are no asset codes
+        /// of the network. The error shows the bytes as hex.
+        #[test]
+        fn project_trustline_entry_refuses_a_malformed_asset_code() {
+            let issuer = test_account_id(OTHER);
+            for (asset, bytes) in [
+                (
+                    TrustLineAsset::CreditAlphanum4(AlphaNum4 {
+                        asset_code: AssetCode4([0; 4]),
+                        issuer: issuer.clone(),
+                    }),
+                    "hex: 00000000",
+                ),
+                (
+                    TrustLineAsset::CreditAlphanum12(AlphaNum12 {
+                        asset_code: AssetCode12(*b"USD\0\0\0\0\0\0\0\0\0"),
+                        issuer,
+                    }),
+                    "hex: 555344000000000000000000",
+                ),
+            ] {
+                let err = project_trustline_entry(&tl_entry(OWNER, asset, 1)).unwrap_err();
+                assert!(
+                    matches!(
+                        &err,
+                        WalletError::Protocol(ProtocolError::XdrCodecFailed { detail })
+                            if detail.ends_with(bytes)
+                    ),
+                    "{err:?}"
+                );
+            }
         }
 
         #[tokio::test]

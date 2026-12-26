@@ -10,8 +10,8 @@
 //!   is lazy-loaded from the platform keyring on every call that needs it and
 //!   zeroised immediately after.
 //! - [`ReplayWindow`] — an in-memory `HashMap`-backed single-use nonce tracker
-//!   with TTL eviction.  Fail-closed on process restart (see `boot_nonce` design
-//!   below).
+//!   that keeps a nonce for its lifetime and one more day.  Fail-closed on
+//!   process restart (see `boot_nonce` design below).
 //! - [`ToolCatalogue`] — a runtime-free trait abstraction for the registered
 //!   MCP tool catalogue.
 //! - [`rotate_nonce_key`] — generates 32 fresh bytes via `OsRng`, base64-
@@ -132,5 +132,5 @@ pub mod rotate;
 
 pub use error::NonceError;
 pub use mint::{Nonce, NonceMint, NonceVerifyHmacOnlyRequest, NonceVerifyRequest, ToolCatalogue};
-pub use replay::ReplayWindow;
+pub use replay::{CONSUMED_NONCE_RETENTION_MS, ReplayWindow};
 pub use rotate::rotate_nonce_key;

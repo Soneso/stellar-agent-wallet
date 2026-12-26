@@ -527,7 +527,7 @@ addresses (`C...`).
 Native aliases, including `native` and `xlm` in any case, are refused.
 CLI `pay`, `claim`, and `accounts create` report the refusal as `profile.load_failed`, and `profile show` as `validation.config_invalid`.
 Use `cross_check_threshold_stroops` for native XLM and its SAC.
-A classic key also covers its Stellar Asset Contract on the profile's network.
+A classic key also covers its Stellar Asset Contract on the profile's network, and a contract key also covers the classic asset.
 Naming both identities for one asset refuses the load.
 Values are non-negative integers or ASCII digit strings within the `i128` range.
 The string form supports values above TOML's integer range.

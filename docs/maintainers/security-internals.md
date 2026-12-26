@@ -1019,7 +1019,8 @@ explicit mode selects sign, submit or auth entry. It runs:
    `transaction_effects_for_sources` under the profile's wallet key. A key
    that does not parse counts every source and fee payer as the wallet.
 2. Refuse decoder errors: malformed, legacy, negative-field and unreadable
-   memo errors with `sep43.invalid_xdr`; merges and authority changes with
+   memo errors, a malformed asset code of a valued operation and a trustline
+   on XLM with `sep43.invalid_xdr`; merges and authority changes with
    `policy.deny.unsizable_value_effect`.
 3. Refuse any unvalued effect unless `opaque_signing_opted_in` holds for the
    tool's own descriptor.
@@ -1101,7 +1102,7 @@ returns `submission.record_unavailable` and withholds the signature. Its
 | Payment, path payment (either kind) | `stellar_pay_commit` rule, a wallet payment to itself included; an incoming payment from another source has no effect |
 | Create claimable balance | One `stellar_pay_commit` leg per claimant other than the source and, for another source, the wallet; a wallet-sourced balance with no other claimant takes one leg to the wallet |
 | Create account | `stellar_create_account_commit` rule |
-| Change trust (native or credit asset) | `stellar_trustline_commit` rule; a wallet-sourced pool share line is its own trustline operation without an asset, another source's has no effect |
+| Change trust (credit asset; XLM refuses as malformed) | `stellar_trustline_commit` rule; a wallet-sourced pool share line is its own trustline operation without an asset, another source's has no effect |
 | Claim claimable balance | `stellar_claim_commit` rule |
 | Source-account token `transfer`, `transfer_from`, `approve`, `burn`, `burn_from` | `stellar_pay_commit` rule with the contract address as asset; a zero approval has no effect |
 | Contract call with an unvalued node (mixed tree) | Needs the opt-in; each retained token leg still takes the pay rule |
@@ -1442,9 +1443,9 @@ The domain constant versions the preimage layout, so a tag computed over any oth
 
 ### In-memory replay window and boot_nonce fail-closed
 
-`ReplayWindow` is a `HashMap`-backed single-use tracker with TTL eviction, held per `WalletServer` instance. It is not persisted across process restarts. The fail-closed-on-restart property comes from `boot_nonce`: a 16-byte `OsRng` value initialized once per process and never persisted. A nonce minted before a restart carries the old `boot_nonce` baked into its HMAC tag, so after restart the recomputed tag differs and the nonce is rejected (`HmacMismatch`). An empty post-restart replay map alone would accept a pre-restart nonce on first presentation, so the `boot_nonce` carries the restart check. No persistent counter exists, so no operator setting turns this check off.
+`ReplayWindow` is a `HashMap`-backed single-use tracker, held per `WalletServer` instance. It keeps a consumed nonce for its lifetime and one more day. It is not persisted across process restarts. The fail-closed-on-restart property comes from `boot_nonce`: a 16-byte `OsRng` value initialized once per process and never persisted. A nonce minted before a restart carries the old `boot_nonce` baked into its HMAC tag, so after restart the recomputed tag differs and the nonce is rejected (`HmacMismatch`). An empty post-restart replay map alone would accept a pre-restart nonce on first presentation, so the `boot_nonce` carries the restart check. No persistent counter exists, so no operator setting turns this check off.
 
-A commit call checks the tag and the expiry before it takes the lock of the window, because the check reads the keyring. Under the lock it reads the clock once, checks the expiry again, evicts the expired nonces at that same reading, and records its own. A consumed nonce that another call evicted has expired by then, so it is refused with `nonce.expired`. An unreadable clock refuses with `wallet.clock_error` and records nothing.
+A commit call checks the tag and the expiry before it takes the lock of the window, because the check reads the keyring. Under the lock it reads the clock once, checks the expiry again, evicts the nonces that expired a day or more before that same reading, and records its own. A consumed nonce that another call evicted has expired by then, so it is refused with `nonce.expired`. A consumed nonce that is valid again because the clock stepped back by up to a day is still in the window, so it is refused with `nonce.replayed`. An unreadable clock refuses with `wallet.clock_error` and records nothing.
 
 ### Key residency and rotation
 

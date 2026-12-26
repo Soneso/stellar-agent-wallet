@@ -1125,6 +1125,21 @@ fn wire_drift_guard_input_schemas_have_no_raw_numeric_amount_fields() {
     );
 }
 
+/// A client reads the format of a starting balance from the schema that the
+/// server emits.
+#[test]
+fn the_emitted_schema_describes_an_amount_with_its_unit() {
+    let tools = WalletServer::all_registered_tools();
+    let tool = tools
+        .iter()
+        .find(|tool| tool.name == "stellar_create_account")
+        .unwrap();
+    assert_eq!(
+        tool.input_schema["$defs"]["McpAmountArgument"]["description"],
+        "XLM amount with its unit, for example '100 XLM'. At most 7 decimal places."
+    );
+}
+
 /// Every registered tool declares a `value_kind`, and the classification map is
 /// exactly the design's: the named `MovesValue` set moves value, ONLY the three
 /// SEP-43 transaction/auth-entry sign tools are `OpaqueSign`, and every other

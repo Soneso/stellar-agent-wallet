@@ -25,16 +25,17 @@
 //! carries the subject: the network transaction hash of a classic envelope,
 //! which signatures do not change, or the Soroban intent digest of a payment.
 
+use stellar_agent_core::approval::IntentPayload;
 use stellar_agent_core::cross_check::{
     CrossCheckRequirement, CrossCheckValue, ThresholdSet, cross_check_requirement_for_requirements,
 };
+use stellar_agent_core::envelope_decode::strict_asset_code;
 use stellar_agent_core::error::{NetworkError, WalletError, WitnessUnavailableReason};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_xdr::{
-    AccountId, Asset as XdrAsset, ChangeTrustAsset, ClaimableBalanceId, HostFunction, Memo,
-    MuxedAccount, Operation, OperationBody, PublicKey, ReadXdr as _, ScAddress,
-    SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials, Transaction,
-    TransactionEnvelope, Uint256,
+    AccountId, Asset as XdrAsset, ClaimableBalanceId, HostFunction, Memo, MuxedAccount, Operation,
+    OperationBody, PublicKey, ReadXdr as _, ScAddress, SorobanAuthorizedFunction,
+    SorobanAuthorizedInvocation, SorobanCredentials, Transaction, TransactionEnvelope, Uint256,
 };
 
 use super::{
@@ -42,6 +43,7 @@ use super::{
     WITNESS_ATTEMPT_BUDGET, WITNESS_RETRY_BACKOFF, WitnessTiming, classic_witness, soroban,
     warn_skipped,
 };
+use crate::checked::canonical::exact_trustline;
 use crate::context::NetworkContext;
 
 fn mismatch(part: &'static str) -> WalletError {
@@ -80,33 +82,22 @@ fn op_source_is(op: &Operation, source: &str) -> bool {
         .is_none_or(|account| muxed_of(account) == source)
 }
 
-fn code_text(code: &[u8]) -> String {
-    String::from_utf8_lossy(code)
-        .trim_end_matches('\0')
-        .to_owned()
-}
-
-/// The canonical identity of a classic XDR asset; `None` for native.
+/// The canonical identity of a classic XDR asset; `None` for native. An asset
+/// code that [`strict_asset_code`] refuses is an operation mismatch.
 fn canonical_asset(
     asset: &XdrAsset,
 ) -> Result<Option<stellar_agent_core::asset_id::CanonicalAsset>, WalletError> {
     let (code, issuer) = match asset {
         XdrAsset::Native => return Ok(None),
-        XdrAsset::CreditAlphanum4(a) => (code_text(&a.asset_code.0), account_of(&a.issuer)),
-        XdrAsset::CreditAlphanum12(a) => (code_text(&a.asset_code.0), account_of(&a.issuer)),
+        XdrAsset::CreditAlphanum4(a) => (strict_asset_code(&a.asset_code.0), account_of(&a.issuer)),
+        XdrAsset::CreditAlphanum12(a) => {
+            (strict_asset_code(&a.asset_code.0), account_of(&a.issuer))
+        }
     };
+    let code = code.map_err(|_| mismatch("operation"))?;
     stellar_agent_core::asset_id::CanonicalAsset::classic(&code, &issuer)
         .map(Some)
         .map_err(|_| mismatch("operation"))
-}
-
-/// The issuer a `ChangeTrust` line names; `None` for a native or pool line.
-fn change_trust_issuer(line: &ChangeTrustAsset) -> Option<String> {
-    match line {
-        ChangeTrustAsset::CreditAlphanum4(a) => Some(account_of(&a.issuer)),
-        ChangeTrustAsset::CreditAlphanum12(a) => Some(account_of(&a.issuer)),
-        ChangeTrustAsset::Native | ChangeTrustAsset::PoolShare(_) => None,
-    }
 }
 
 /// Checks the envelope's operations against the input kind.
@@ -168,8 +159,11 @@ fn check_operations(
             };
             ensure(
                 op_source_is(op, source)
-                    && change_trust_issuer(&change.line).as_deref()
-                        == Some(v.issuer.account_id.as_str()),
+                    && matches!(
+                        exact_trustline(change),
+                        Some(IntentPayload::Trustline { issuer, .. })
+                            if issuer == v.issuer.account_id
+                    ),
                 "operation",
             )
         }
@@ -612,15 +606,17 @@ pub(crate) mod tests {
     use serde_json::json;
     use sha2::{Digest as _, Sha256};
     use stellar_agent_core::asset_id::CanonicalAsset;
+    use stellar_agent_core::cross_check::{CrossCheckSkip, CrossCheckThresholds};
     use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
     use stellar_agent_test_support::EchoIdResponder;
     use stellar_xdr::{
-        AccountEntry, AccountEntryExt, AlphaNum4, AssetCode4, BeginSponsoringFutureReservesOp,
-        ChangeTrustOp, ClaimClaimableBalanceOp, ContractId, CreateAccountOp, DecoratedSignature,
-        Hash, InvokeContractArgs, InvokeHostFunctionOp, LedgerEntryData, LedgerKey,
-        LedgerKeyAccount, Limits, Memo, PaymentOp, Preconditions, ScSymbol, ScVal, SequenceNumber,
-        Signature, SignatureHint, SorobanAddressCredentials, SorobanAuthorizationEntry, Thresholds,
-        Transaction, TransactionExt, TransactionV1Envelope, VecM, WriteXdr,
+        AccountEntry, AccountEntryExt, AlphaNum4, AlphaNum12, AssetCode4, AssetCode12,
+        BeginSponsoringFutureReservesOp, ChangeTrustAsset, ChangeTrustOp, ClaimClaimableBalanceOp,
+        ContractId, CreateAccountOp, DecoratedSignature, Hash, InvokeContractArgs,
+        InvokeHostFunctionOp, LedgerEntryData, LedgerKey, LedgerKeyAccount, Limits, Memo,
+        PaymentOp, Preconditions, ScSymbol, ScVal, SequenceNumber, Signature, SignatureHint,
+        SorobanAddressCredentials, SorobanAuthorizationEntry, Thresholds, Transaction,
+        TransactionExt, TransactionV1Envelope, VecM, WriteXdr,
     };
     use wiremock::matchers::{body_partial_json, method};
     use wiremock::{Mock, MockServer};
@@ -693,6 +689,14 @@ pub(crate) mod tests {
         })
     }
 
+    /// The asset of [`usdc_xdr`] in the 12-byte form, which the network refuses.
+    fn wide_usdc() -> AlphaNum12 {
+        AlphaNum12 {
+            asset_code: AssetCode12(*b"USDC\0\0\0\0\0\0\0\0"),
+            issuer: account_id(9),
+        }
+    }
+
     fn create_account(destination: u8) -> Operation {
         create_account_with(destination, 10_000_000)
     }
@@ -705,11 +709,15 @@ pub(crate) mod tests {
     }
 
     fn change_trust(issuer: u8) -> Operation {
+        change_trust_on(ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
+            asset_code: AssetCode4(*b"USDC"),
+            issuer: account_id(issuer),
+        }))
+    }
+
+    fn change_trust_on(line: ChangeTrustAsset) -> Operation {
         op(OperationBody::ChangeTrust(ChangeTrustOp {
-            line: ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
-                asset_code: AssetCode4(*b"USDC"),
-                issuer: account_id(issuer),
-            }),
+            line,
             limit: i64::MAX,
         }))
     }
@@ -939,6 +947,11 @@ pub(crate) mod tests {
                 pay_inputs(true),
                 vec![payment(8, XdrAsset::Native)],
             ),
+            (
+                "pay asset in the form of another width",
+                pay_inputs(true),
+                vec![payment(8, XdrAsset::CreditAlphanum12(wide_usdc()))],
+            ),
             ("pay operation", pay_inputs(false), vec![create_account(8)]),
             (
                 "pay count",
@@ -955,6 +968,13 @@ pub(crate) mod tests {
                 "trustline issuer",
                 trustline_inputs(),
                 vec![change_trust(10)],
+            ),
+            (
+                "trustline asset in the form of another width",
+                trustline_inputs(),
+                vec![change_trust_on(ChangeTrustAsset::CreditAlphanum12(
+                    wide_usdc(),
+                ))],
             ),
             ("trustline operation", trustline_inputs(), vec![claim(5)]),
             ("claim balance", claim_inputs(), vec![claim(6)]),
@@ -1832,9 +1852,7 @@ pub(crate) mod tests {
 
     #[test]
     fn claim_trustline_observation_projects_canonical_assets() {
-        use stellar_xdr::{
-            AlphaNum12, AssetCode12, TrustLineAsset, TrustLineEntry, TrustLineEntryExt,
-        };
+        use stellar_xdr::{TrustLineAsset, TrustLineEntry, TrustLineEntryExt};
         assert!(
             super::super::claim_trustline_observation(&address(7), &XdrAsset::Native, None)
                 .unwrap()
@@ -1872,16 +1890,14 @@ pub(crate) mod tests {
                 .is_none(),
             "the issuer holds no trustline"
         );
-        let mut wide_code = [0u8; 12];
-        wide_code[..4].copy_from_slice(b"USDC");
-        let wide = XdrAsset::CreditAlphanum12(AlphaNum12 {
-            asset_code: AssetCode12(wide_code),
-            issuer: account_id(9),
-        });
         assert_eq!(
-            super::super::claim_trustline_observation(&address(7), &wide, None)
-                .unwrap_err()
-                .code(),
+            super::super::claim_trustline_observation(
+                &address(7),
+                &XdrAsset::CreditAlphanum12(wide_usdc()),
+                None
+            )
+            .unwrap_err()
+            .code(),
             "protocol.xdr_codec_failed"
         );
         let mut bad_entry = entry;
@@ -1939,6 +1955,56 @@ pub(crate) mod tests {
             )),
             "memo"
         );
+    }
+
+    /// A threshold under the contract key of a token decides a classic payment
+    /// of that token: at the threshold the payment needs the comparison, below
+    /// it none. The envelope carries a memo, so no memo check asks for one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_contract_key_decides_a_classic_payment() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut profile = testnet_profile(None);
+        let context = NetworkContext::from_profile(&profile);
+        let contract =
+            CanonicalAsset::contract(&usdc().sac_contract_id(TESTNET_PASSPHRASE).unwrap()).unwrap();
+        let mut tx = transaction(7, 43, vec![payment(8, usdc_xdr())]);
+        tx.memo = Memo::Id(1);
+        let envelope = envelope_of(&tx, false);
+        let mut inputs = pay_inputs(true);
+        let ClassicInputs::Pay(v) = &mut inputs else {
+            unreachable!()
+        };
+        v.memo = MemoObservation::NotRead;
+        for (threshold, compared) in [(10, true), (11, false)] {
+            profile.cross_check_thresholds =
+                CrossCheckThresholds::new([(contract.clone(), threshold)].into()).unwrap();
+            let outcome = obtain_classic_witness_bound(
+                &profile,
+                &context,
+                CrossCheckValue::Amount {
+                    asset: &usdc(),
+                    base_units: 10,
+                },
+                inputs.clone(),
+                &envelope,
+                &ThresholdSet::from_profile(&profile),
+                "test",
+            )
+            .await
+            .unwrap();
+            let expected = if compared {
+                matches!(
+                    outcome,
+                    CrossCheckOutcome::Skipped(CrossCheckSkip::OracleNotConfigured)
+                )
+            } else {
+                matches!(outcome, CrossCheckOutcome::NotRequired)
+            };
+            assert!(expected, "{threshold}: {outcome:?}");
+        }
     }
 
     #[tokio::test]
@@ -2183,7 +2249,6 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn protected_witness_entries_do_not_skip() {
-        use stellar_agent_core::cross_check::CrossCheckSkip;
         use stellar_agent_core::profile::caip2::Caip2;
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =

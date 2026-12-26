@@ -1159,7 +1159,7 @@ fn canonical_numeric_edges() {
 
 /// The envelope of one claimable balance creation whose claimant predicate
 /// nests `depth` `Not` predicates around an unconditional one.
-fn nested_predicate_envelope(depth: usize) -> String {
+pub(crate) fn nested_predicate_envelope(depth: usize) -> String {
     use base64::Engine as _;
     let flat = op_edited(&pay_envelope(DESTINATION, &usdc(), 1, None), |op| {
         op.body = OperationBody::CreateClaimableBalance(stellar_xdr::CreateClaimableBalanceOp {

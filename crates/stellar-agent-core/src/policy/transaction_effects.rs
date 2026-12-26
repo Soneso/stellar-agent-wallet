@@ -2845,18 +2845,20 @@ mod tests {
         .into_iter()
         .map(fixture)
         .collect();
-        for line in [
-            ChangeTrustAsset::Native,
-            ChangeTrustAsset::CreditAlphanum12(AlphaNum12 {
+        let trustline = |line| OperationBody::ChangeTrust(ChangeTrustOp { line, limit: 99 });
+        cases.push((
+            trustline(ChangeTrustAsset::CreditAlphanum12(AlphaNum12 {
                 asset_code: AssetCode12(*b"LONGASSET123"),
                 issuer: account(THIRD),
-            }),
-        ] {
-            cases.push((
-                OperationBody::ChangeTrust(ChangeTrustOp { line, limit: 99 }),
-                Outcome::Valued(PaymentRoute::Trustline),
-            ));
-        }
+            })),
+            Outcome::Valued(PaymentRoute::Trustline),
+        ));
+        let native = transaction(vec![operation(trustline(ChangeTrustAsset::Native))]);
+        assert!(matches!(
+            transaction_effects(&encode(&envelope(&native)), Some(&WALLET), TESTNET),
+            Err(TransactionEffectsError::Decode { detail })
+                if detail.ends_with("ChangeTrust on a non-credit asset")
+        ));
         for (body, expected) in cases {
             let Outcome::Valued(route) = expected else {
                 panic!("fixture has a valued route")

@@ -1102,14 +1102,13 @@ impl WalletServer {
             ApprovalKind, ConsumedOutcome, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF,
             open_with_retry,
         };
-        use stellar_xdr::{Limits, ReadXdr, TransactionEnvelope};
         let unavailable = |detail: String| {
             business_error_result(
                 "submission.record_unavailable",
                 format!("the approval cannot be spent, so the signature is withheld: {detail}"),
             )
         };
-        let envelope = TransactionEnvelope::from_xdr_base64(signed_xdr, Limits::none())
+        let envelope = stellar_agent_core::envelope_decode::read_envelope(signed_xdr)
             .map_err(|error| unavailable(error.to_string()))?;
         let tx_hash = stellar_agent_network::submit::compute_local_tx_hash_hex(
             &envelope,

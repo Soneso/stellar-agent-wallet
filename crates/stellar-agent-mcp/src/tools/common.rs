@@ -4095,6 +4095,7 @@ fn envelope_decode_error_kind(
         EnvelopeDecodeError::OperationKindMismatch { .. } => "operation_kind_mismatch",
         EnvelopeDecodeError::UnsupportedTool => "unsupported_tool",
         EnvelopeDecodeError::IssuerEncodeFailed { .. } => "issuer_encode_failed",
+        EnvelopeDecodeError::AssetCodeInvalid => "asset_code_invalid",
         _ => "unrecognised",
     }
 }
@@ -4166,8 +4167,9 @@ fn nonce_task_error(error: &tokio::task::JoinError) -> ErrorData {
 ///       its authority end or the ceiling, refuses
 ///       `network.protected_authorization_refused`.
 ///    4. A nonce that has expired refuses as in step 1.
-/// 3. Evict the nonces expired at that reading and record this one, still
-///    under the lock. A nonce the window holds refuses `nonce.replayed`.
+/// 3. Evict the nonces that expired a day or more before that reading and
+///    record this one, still under the lock. A nonce the window holds refuses
+///    `nonce.replayed`, also when the clock stepped back into its lifetime.
 ///
 /// The caller keeps ownership of the restriction for the signing that follows.
 ///
@@ -4199,9 +4201,10 @@ fn nonce_task_error(error: &tokio::task::JoinError) -> ErrorData {
 /// holds it during a keyring call.  Between the HMAC check and the lock,
 /// another request can record the same nonce, and this one then fails with
 /// `Replayed`.  The nonce can also expire in that time, and another request can
-/// evict it.  The expiry is therefore checked again under the lock, against the
-/// reading the eviction uses: a nonce that was consumed and evicted has expired
-/// at that reading or an earlier one, so it is refused and never recorded twice.
+/// evict it a day later.  The expiry is therefore checked again under the lock,
+/// against the reading the eviction uses.  A consumed nonce leaves the window at
+/// a reading a day or more past its expiry, so only a clock that then steps back
+/// by more than a day finds it valid and unrecorded.
 #[expect(
     clippy::too_many_arguments,
     reason = "nonce authority, identity, envelope, chain, tool, clock, and optional toolset restriction"
@@ -4307,7 +4310,8 @@ pub(super) async fn commit_envelope_and_verify_nonce_with_candidate(
         tracing::debug!(error = %err, "nonce expired before the replay window lock");
         return Err(ToolError::Business(nonce_verification_error_result(&err)));
     }
-    // Evict before record to bound HashMap memory growth.
+    // Evict before record to bound HashMap memory growth. A nonce stays for a
+    // day after its expiry, so a clock step back of up to a day cannot revive it.
     replay_window_guard.evict_expired(now);
     if let Err(replay_err) =
         nonce_mint.record_verified_nonce(&mut replay_window_guard, nonce, expires_at_unix_ms)
@@ -8482,6 +8486,14 @@ pub(crate) mod tests {
             }
             other => panic!("expected Ok(RequireApproval), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_invalid_asset_code_has_its_own_decode_error_kind() {
+        assert_eq!(
+            envelope_decode_error_kind(&EnvelopeDecodeError::AssetCodeInvalid),
+            "asset_code_invalid"
+        );
     }
 
     // ── paired_commit_outcome: only decodable commit arguments park a request ─
@@ -23692,6 +23704,7 @@ pub(super) mod restricted_nonce_tests {
 
     use super::*;
     use stellar_agent_network::checked::restriction::ToolsetRestriction;
+    use stellar_agent_nonce::CONSUMED_NONCE_RETENTION_MS;
 
     thread_local! {
         static REPLAY_WAIT: std::cell::RefCell<Option<Arc<tokio::sync::Notify>>> = const { std::cell::RefCell::new(None) };
@@ -23833,17 +23846,21 @@ pub(super) mod restricted_nonce_tests {
         .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xdd; 32]))
         .unwrap();
         let mint = NonceMint::from_profile(&profile, "restricted").unwrap();
-        let nonce = mint
-            .mint(
-                &Catalogue,
-                b"envelope",
-                now,
-                expiry,
-                "stellar_pay_commit",
-                "stellar:testnet",
-            )
-            .unwrap();
+        let nonce = nonce_of(&mint, now, expiry);
         (Arc::new(mint), nonce)
+    }
+
+    /// Mints a nonce that [`verify_until`] accepts from `now` until `expiry`.
+    fn nonce_of(mint: &NonceMint, now: u64, expiry: u64) -> Nonce {
+        mint.mint(
+            &Catalogue,
+            b"envelope",
+            now,
+            expiry,
+            "stellar_pay_commit",
+            "stellar:testnet",
+        )
+        .unwrap()
     }
 
     /// Holds one keyring read of the nonce key while a test acts.
@@ -23932,6 +23949,51 @@ pub(super) mod restricted_nonce_tests {
         nonce_wait_case(true).await;
     }
 
+    /// A consumed nonce stays refused as replayed when the clock steps back
+    /// into its lifetime after another commit. It leaves the window a day after
+    /// its expiry.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_consumed_nonce_stays_refused_when_the_clock_steps_back() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let expiry = now + DEFAULT_NONCE_TTL_MS;
+        let (mint, consumed) = mint(now, expiry, || {});
+        let window = TokioMutex::new(ReplayWindow::new());
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        verify_until(&mint, &window, &consumed, None, expiry, now)
+            .await
+            .unwrap();
+
+        let last_retained = expiry + CONSUMED_NONCE_RETENTION_MS - 1;
+        for (later, held) in [(expiry, 2), (last_retained, 3)] {
+            clock.set(later);
+            let other_expiry = later + DEFAULT_NONCE_TTL_MS;
+            let other = nonce_of(&mint, later, other_expiry);
+            verify_until(&mint, &window, &other, None, other_expiry, later)
+                .await
+                .unwrap();
+            assert_eq!(window.lock().await.len(), held);
+
+            clock.set(expiry - 1);
+            assert_eq!(
+                verify_until(&mint, &window, &consumed, None, expiry, expiry - 1).await,
+                Err("nonce.replayed".to_owned()),
+                "a step back from {later}"
+            );
+        }
+
+        window.lock().await.evict_expired(last_retained + 1);
+        assert_eq!(
+            window.lock().await.len(),
+            2,
+            "the consumed nonce is evicted"
+        );
+    }
+
     /// A consumed nonce whose second commit passes the first expiry check, and
     /// which another commit evicts during the keyring read, is refused.
     #[tokio::test]
@@ -23943,20 +24005,12 @@ pub(super) mod restricted_nonce_tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let expiry = now + DEFAULT_NONCE_TTL_MS;
-        let other_expiry = expiry + DEFAULT_NONCE_TTL_MS;
+        let evicted_at = expiry + CONSUMED_NONCE_RETENTION_MS;
+        let other_expiry = evicted_at + DEFAULT_NONCE_TTL_MS;
         let gate = Arc::new(ReadGate::default());
         let hook = Arc::clone(&gate);
         let (mint, consumed) = mint(now, expiry, move || hook.on_read());
-        let other = mint
-            .mint(
-                &Catalogue,
-                b"envelope",
-                expiry,
-                other_expiry,
-                "stellar_pay_commit",
-                "stellar:testnet",
-            )
-            .unwrap();
+        let other = nonce_of(&mint, evicted_at, other_expiry);
         let window = TokioMutex::new(ReplayWindow::new());
         let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         verify_until(&mint, &window, &consumed, None, expiry, now)
@@ -23968,8 +24022,8 @@ pub(super) mod restricted_nonce_tests {
             verify_until(&mint, &window, &consumed, None, expiry, expiry - 1),
             async {
                 gate.waiting.notified().await;
-                clock.set(expiry);
-                verify_until(&mint, &window, &other, None, other_expiry, expiry)
+                clock.set(evicted_at);
+                verify_until(&mint, &window, &other, None, other_expiry, evicted_at)
                     .await
                     .unwrap();
                 assert_eq!(

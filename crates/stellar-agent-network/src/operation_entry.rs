@@ -26,6 +26,7 @@ use stellar_agent_core::approval::{
 use stellar_agent_core::audit_log::{
     AuditEntry, AuditOutbox, AuditWriter, EvidenceReservation, WriterError, audit_writer_refusal,
 };
+use stellar_agent_core::envelope_decode::read_envelope;
 use stellar_agent_core::error::{
     ApprovalFailure, InternalError, SubmissionError, ValidationError, WalletError,
 };
@@ -38,10 +39,12 @@ use stellar_agent_core::sac_payment::{
     ContractTransferFeeCap, SacPaymentContext, SacPaymentError, VerifiedSacPayment,
     verify_contract_call,
 };
-use stellar_xdr::{Limits, Memo, ReadXdr as _, TransactionEnvelope};
+use stellar_xdr::{Memo, TransactionEnvelope};
 
 use crate::checked::CheckedAuthorizationError;
-use crate::checked::canonical::{CanonicalPart, CanonicalRefusal};
+use crate::checked::canonical::{
+    CanonicalPart, CanonicalRefusal, exact_asset, exact_memo, exact_trustline,
+};
 use crate::fees::ClassicFeeChoice;
 use crate::policy_state::approvals::{
     ConsentDeliveryV1, adopt_consent_evidence_pins, require_consent_evidence_inventory,
@@ -1147,8 +1150,10 @@ pub fn envelope_result_destinations(
     })
 }
 
+/// The envelope of a text from a record or a caller, read within the limits
+/// of [`read_envelope`].
 fn decode_envelope(unsigned_envelope_b64: &str) -> Result<TransactionEnvelope, WalletError> {
-    TransactionEnvelope::from_xdr_base64(unsigned_envelope_b64, Limits::none())
+    read_envelope(unsigned_envelope_b64)
         .map_err(|error| unexpected_envelope(&format!("it does not decode: {error}")))
 }
 
@@ -1195,6 +1200,10 @@ pub(crate) fn builder_memo(memo: &MemoFact) -> Result<Memo, WalletError> {
 }
 
 /// The memo fact of a transaction memo.
+///
+/// Text that is not UTF-8 reads with replacement characters, so this serves a
+/// memo that the wallet built from text. `exact_memo` reads one from an
+/// envelope.
 #[must_use]
 pub fn memo_fact(memo: &Memo) -> MemoFact {
     match memo {
@@ -1277,9 +1286,10 @@ struct CommitFacts {
 }
 
 /// The [`CommitFacts`] of a single-transaction envelope with one operation of
-/// `kind` on the transaction's own source; `None` for any other envelope.
+/// `kind` on the transaction's own source; `None` for any other envelope, for
+/// an asset the network refuses and for a text memo that is not UTF-8.
 fn commit_facts(unsigned_envelope_b64: &str, kind: OperationKind) -> Option<CommitFacts> {
-    use stellar_xdr::{ChangeTrustAsset, ClaimableBalanceId, OperationBody};
+    use stellar_xdr::{ClaimableBalanceId, OperationBody};
     let TransactionEnvelope::Tx(envelope) = decode_envelope(unsigned_envelope_b64).ok()? else {
         return None;
     };
@@ -1299,7 +1309,7 @@ fn commit_facts(unsigned_envelope_b64: &str, kind: OperationKind) -> Option<Comm
         (OperationKind::Pay, OperationBody::Payment(payment)) => {
             IdentityFacts::Intent(IntentPayload::Pay {
                 destination: muxed_strkey(&payment.destination),
-                asset: xdr_intent_asset(&payment.asset),
+                asset: exact_asset(&payment.asset)?,
                 amount_stroops: payment.amount,
             })
         }
@@ -1310,20 +1320,7 @@ fn commit_facts(unsigned_envelope_b64: &str, kind: OperationKind) -> Option<Comm
             })
         }
         (OperationKind::Trustline, OperationBody::ChangeTrust(change)) => {
-            let (code, issuer) = match &change.line {
-                ChangeTrustAsset::CreditAlphanum4(asset) => {
-                    (asset_code(&asset.asset_code.0), &asset.issuer)
-                }
-                ChangeTrustAsset::CreditAlphanum12(asset) => {
-                    (asset_code(&asset.asset_code.0), &asset.issuer)
-                }
-                ChangeTrustAsset::Native | ChangeTrustAsset::PoolShare(_) => return None,
-            };
-            IdentityFacts::Intent(IntentPayload::Trustline {
-                issuer: account_strkey(issuer),
-                code,
-                limit_stroops: change.limit,
-            })
+            IdentityFacts::Intent(exact_trustline(change)?)
         }
         (OperationKind::Claim, OperationBody::ClaimClaimableBalance(claim)) => {
             let ClaimableBalanceId::ClaimableBalanceIdTypeV0(hash) = &claim.balance_id;
@@ -1336,7 +1333,7 @@ fn commit_facts(unsigned_envelope_b64: &str, kind: OperationKind) -> Option<Comm
     };
     Some(CommitFacts {
         source,
-        memo: memo_fact(&tx.memo),
+        memo: exact_memo(&tx.memo)?,
         fee_per_op_stroops: tx.fee,
         identity,
     })
@@ -1367,30 +1364,6 @@ pub(crate) fn account_strkey(account: &stellar_xdr::AccountId) -> String {
         .to_string()
         .as_str()
         .to_owned()
-}
-
-/// An asset code without the zero bytes that pad it.
-fn asset_code(bytes: &[u8]) -> String {
-    let end = bytes
-        .iter()
-        .rposition(|byte| *byte != 0)
-        .map_or(0, |last| last + 1);
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
-}
-
-/// The canonical asset of a transaction asset.
-fn xdr_intent_asset(asset: &stellar_xdr::Asset) -> IntentAsset {
-    match asset {
-        stellar_xdr::Asset::Native => IntentAsset::Native,
-        stellar_xdr::Asset::CreditAlphanum4(credit) => IntentAsset::Issued {
-            code: asset_code(&credit.asset_code.0),
-            issuer: account_strkey(&credit.issuer),
-        },
-        stellar_xdr::Asset::CreditAlphanum12(credit) => IntentAsset::Issued {
-            code: asset_code(&credit.asset_code.0),
-            issuer: account_strkey(&credit.issuer),
-        },
-    }
 }
 
 /// The send-by time an attempt records for an envelope with `max_time_s`:
@@ -2683,6 +2656,7 @@ pub(crate) mod tests {
     use crate::checked::CheckedPrecondition;
     use crate::policy_state::{OperationId, OperationResult};
     use stellar_agent_core::approval::IntentAsset;
+    use stellar_xdr::{Limits, ReadXdr as _};
 
     struct PublicationFixture {
         fixture: stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture,
@@ -4422,6 +4396,163 @@ pub(crate) mod tests {
             ),
             [absent, equal]
         );
+    }
+
+    /// An envelope whose asset code the network refuses, or whose text memo is
+    /// not UTF-8, carries no identity, so it matches no record. The same code
+    /// in its own form does, and so does the character that stands for the
+    /// invalid byte in a lossy reading.
+    #[test]
+    #[serial_test::serial]
+    fn an_asset_or_a_memo_no_intent_encodes_gives_no_commit_identity() {
+        use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
+        use stellar_xdr::{
+            AlphaNum4, AlphaNum12, Asset, AssetCode4, AssetCode12, ChangeTrustAsset, ChangeTrustOp,
+            OperationBody, WriteXdr as _,
+        };
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile = Profile::builder_testnet_named("asset", "s", "a", "n", "a").build();
+        let policy = VerifiedPolicy::empty_for_test();
+        let TransactionEnvelope::Tx(base) = decode_envelope(&envelope(41, 0)).unwrap() else {
+            panic!("a v1 envelope")
+        };
+        let issuer = stellar_xdr::AccountId(stellar_xdr::PublicKey::PublicKeyTypeEd25519(
+            stellar_xdr::Uint256([7; 32]),
+        ));
+        let short = AlphaNum4 {
+            asset_code: AssetCode4(*b"USD\0"),
+            issuer: issuer.clone(),
+        };
+        let wide = AlphaNum12 {
+            asset_code: AssetCode12(*b"USD\0\0\0\0\0\0\0\0\0"),
+            issuer,
+        };
+        let payment = |asset| {
+            let OperationBody::Payment(mut payment) = base.tx.operations[0].body.clone() else {
+                panic!("a payment")
+            };
+            payment.asset = asset;
+            OperationBody::Payment(payment)
+        };
+        let trustline = |line| OperationBody::ChangeTrust(ChangeTrustOp { line, limit: 1 });
+        let text = |bytes: &[u8]| Memo::Text(bytes.to_vec().try_into().unwrap());
+        for (kind, body, memo, carried) in [
+            (
+                OperationKind::Pay,
+                payment(Asset::CreditAlphanum4(short.clone())),
+                Memo::None,
+                true,
+            ),
+            (
+                OperationKind::Pay,
+                payment(Asset::CreditAlphanum12(wide.clone())),
+                Memo::None,
+                false,
+            ),
+            (
+                OperationKind::Pay,
+                payment(Asset::Native),
+                text("\u{fffd}".as_bytes()),
+                true,
+            ),
+            (
+                OperationKind::Pay,
+                payment(Asset::Native),
+                text(&[0xff]),
+                false,
+            ),
+            (
+                OperationKind::Trustline,
+                trustline(ChangeTrustAsset::CreditAlphanum4(short)),
+                Memo::None,
+                true,
+            ),
+            (
+                OperationKind::Trustline,
+                trustline(ChangeTrustAsset::CreditAlphanum12(wide)),
+                Memo::None,
+                false,
+            ),
+        ] {
+            let mut envelope = base.clone();
+            envelope.tx.memo = memo.clone();
+            envelope.tx.operations = vec![stellar_xdr::Operation {
+                source_account: None,
+                body,
+            }]
+            .try_into()
+            .unwrap();
+            let xdr = TransactionEnvelope::Tx(envelope)
+                .to_xdr_base64(Limits::none())
+                .unwrap();
+            let identities = commit_identities(&profile, &policy, kind, &xdr);
+            assert_eq!(!identities.is_empty(), carried, "{kind:?} {memo:?}");
+        }
+    }
+
+    /// An envelope from a caller refuses at the decode limits: a nesting that
+    /// exhausts this thread's stack in an unlimited decoder, a length beyond the
+    /// text, and a text above the size limit.
+    #[test]
+    fn an_envelope_beyond_the_decode_limits_is_unusable() {
+        use base64::Engine as _;
+        use stellar_agent_core::envelope_decode::MAX_ENVELOPE_BASE64_LEN;
+        use stellar_xdr::{HostFunction, InvokeHostFunctionOp, OperationBody, WriteXdr as _};
+        // The stack of a default thread, which a decode at the depth limit fits.
+        const STACK_BYTES: usize = 2 * 1024 * 1024;
+        const NESTING: usize = 100_000;
+
+        let TransactionEnvelope::Tx(mut upload) = decode_envelope(&envelope(41, 0)).unwrap() else {
+            panic!("a v1 envelope")
+        };
+        upload.tx.operations = vec![stellar_xdr::Operation {
+            source_account: None,
+            body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                host_function: HostFunction::UploadContractWasm(Default::default()),
+                auth: Default::default(),
+            }),
+        }]
+        .try_into()
+        .unwrap();
+        let mut forged = TransactionEnvelope::Tx(upload)
+            .to_xdr(Limits::none())
+            .unwrap();
+        // The empty code's length precedes three empty words: the authorizations,
+        // the extension and the signatures.
+        let length = forged.len() - 16;
+        forged[length..length + 4].copy_from_slice(&4096_u32.to_be_bytes());
+
+        let mut too_long = envelope(41, 0);
+        too_long.push_str(&" ".repeat(MAX_ENVELOPE_BASE64_LEN));
+        for (text, reason) in [
+            (
+                crate::checked::canonical::tests::nested_predicate_envelope(NESTING),
+                "depth limit exceeded",
+            ),
+            (
+                base64::engine::general_purpose::STANDARD.encode(forged),
+                "length limit exceeded",
+            ),
+            (too_long, "the envelope exceeds the input length limit"),
+        ] {
+            let error = std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn(move || envelope_max_time(&text).unwrap_err())
+                .unwrap()
+                .join()
+                .unwrap();
+            assert!(
+                matches!(
+                    &error,
+                    WalletError::Internal(InternalError::UnexpectedState { detail })
+                        if *detail == format!(
+                            "the prepared envelope is unusable: it does not decode: {reason}"
+                        )
+                ),
+                "{error:?}"
+            );
+        }
     }
 
     /// Two builds of the same facts at different times and sequences give

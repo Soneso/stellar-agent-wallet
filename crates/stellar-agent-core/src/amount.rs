@@ -547,9 +547,8 @@ impl schemars::JsonSchema for McpAmountArgument {
     fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "description": "Stellar amount with explicit unit suffix; e.g. '100 XLM'. \
-                            For base units (stroops), a dedicated base-unit arg type \
-                            is not yet available.",
+            "description": "XLM amount with its unit, for example '100 XLM'. \
+                            At most 7 decimal places.",
             "x-amount-unit": "ui",
             "x-amount-decimals": STELLAR_DECIMALS
         })
