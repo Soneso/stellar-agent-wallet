@@ -21,7 +21,9 @@ use std::time::Duration;
 use stellar_agent_core::approval::{
     PendingApprovalStore, TOOLSET_GRANT_DEFAULT_TTL_MS, ToolsetGrantStore,
     attestation::{compute_attestation_v4, envelope_sha256},
-    build_attested_grant, process_uid_for_attestation,
+    build_attested_grant,
+    fixtures::{edit_inbox_row, replace_recorded_attestation},
+    process_uid_for_attestation,
 };
 use stellar_agent_core::policy::v1::criteria::state_store::{PolicyStateStore, StateKey};
 use stellar_agent_core::policy::v1::{canonical::canonical_bytes, signature::digest};
@@ -106,8 +108,7 @@ fn pay_json(args: &StellarPayCommitArgs) -> Value {
         "chain_id": args.chain_id, "source": args.source, "destination": args.destination,
         "asset": args.asset, "amount_in_stroops": args.amount_in_stroops,
         "nonce": args.nonce, "expires_at_unix_ms": args.expires_at_unix_ms,
-        "envelope_xdr": args.envelope_xdr, "approval_nonce": args.approval_nonce,
-        "approval_attestation": args.approval_attestation
+        "envelope_xdr": args.envelope_xdr, "approval_nonce": args.approval_nonce
     })
 }
 
@@ -502,15 +503,17 @@ decision = "allow"
         }
     }
 
-    fn attest(&self, data: &Value) -> (String, String) {
+    /// Approves the pending request of `data` and returns its nonce.
+    fn attest(&self, data: &Value) -> String {
         let nonce = data["approval"]["approval_nonce"]
             .as_str()
             .expect("simulation requests approval");
         let envelope = data["envelope_xdr"].as_str().unwrap();
-        self.attest_nonce(nonce, envelope)
+        self.attest_nonce(nonce, envelope);
+        nonce.to_owned()
     }
 
-    fn attest_nonce(&self, nonce: &str, envelope: &str) -> (String, String) {
+    fn attest_nonce(&self, nonce: &str, envelope: &str) {
         let mut store = PendingApprovalStore::open(
             self.approval_dir.path().join(format!("{}.toml", self.name)),
         )
@@ -535,27 +538,23 @@ decision = "allow"
                 stellar_agent_core::approval::AttestedApprover::Local,
             )
             .unwrap();
-        (
-            nonce.to_owned(),
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob),
-        )
     }
 
     fn pay_args(
         &self,
         data: &Value,
         amount: i128,
-        approval: Option<(String, String)>,
+        approval_nonce: Option<String>,
     ) -> StellarPayCommitArgs {
-        let (nonce, attestation) = approval
-            .map(|(n, a)| (Some(n), Some(a)))
-            .unwrap_or_default();
-        serde_json::from_value(json!({
+        let mut args: StellarPayCommitArgs = serde_json::from_value(json!({
             "chain_id": "stellar:testnet", "source": self.source, "destination": DEST,
             "asset": "native", "amount_in_stroops": amount.to_string(),
-            "nonce": data["nonce"], "expires_at_unix_ms": data["expires_at_unix_ms"], "envelope_xdr": data["envelope_xdr"],
-            "approval_nonce": nonce, "approval_attestation": attestation
-        })).unwrap()
+            "nonce": data["nonce"], "expires_at_unix_ms": data["expires_at_unix_ms"],
+            "envelope_xdr": data["envelope_xdr"],
+        }))
+        .unwrap();
+        args.approval_nonce = approval_nonce;
+        args
     }
 
     async fn commit_pay(&self, args: StellarPayCommitArgs) -> Value {
@@ -1072,13 +1071,12 @@ async fn missing_or_invalid_attestation_never_reserves_or_sends() {
     .await;
     let sim = h.simulate_pay(AMOUNT).await;
     let valid = h.attest(&sim["data"]);
-    for approval in [
-        None,
-        Some((
-            valid.0.clone(),
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0; 32]),
-        )),
-    ] {
+    let recorded = std::fs::read(h.store_path()).unwrap();
+    edit_inbox_row(&h.store_path(), &valid, |row| {
+        row["attestation_blob_b64"] =
+            toml_edit::value(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0; 32]));
+    });
+    for approval in [None, Some(valid.clone())] {
         let result = h
             .commit_pay(h.pay_args(&sim["data"], AMOUNT, approval))
             .await;
@@ -1103,6 +1101,7 @@ async fn missing_or_invalid_attestation_never_reserves_or_sends() {
             .is_empty()
         );
     }
+    std::fs::write(h.store_path(), recorded).unwrap();
     assert_eq!(
         h.commit_pay(h.pay_args(&sim["data"], AMOUNT, Some(valid)))
             .await["ok"],
@@ -1163,13 +1162,12 @@ async fn approved_sponsored_account_creation_reserves_and_settles() {
     );
     assert_eq!(sim["ok"], true, "{sim}");
     assert_eq!(h.window().amount, 0);
-    let (nonce, attestation) = h.attest(&sim["data"]);
+    let nonce = h.attest(&sim["data"]);
     let mut args = sim_args;
     for field in ["nonce", "expires_at_unix_ms", "envelope_xdr"] {
         args[field] = sim["data"][field].clone();
     }
     args["approval_nonce"] = json!(nonce);
-    args["approval_attestation"] = json!(attestation);
     let result = result_json(
         &h.server
             .call_stellar_create_account_commit(serde_json::from_value(args).unwrap())
@@ -1348,23 +1346,24 @@ async fn toolset_policy_consent_keeps_effects_and_reservation() {
             assert_eq!(h.window().pending, 0);
             entries[0].approval_nonce.clone()
         };
-        let approval = h.attest_nonce(&nonce, args.envelope_xdr.as_deref().unwrap());
         for candidate in [nonce.clone(), "A".repeat(22)] {
-            let invalid = h.pay_args(&sim["data"], AMOUNT, Some((candidate, "A".repeat(43))));
+            let invalid = h.pay_args(&sim["data"], AMOUNT, Some(candidate));
             let refusal = result_json(
                 &h.server
                     .call_stellar_toolset_invoke(invoke(pay_json(&invalid)))
                     .await
                     .unwrap(),
             );
-            assert_eq!(refusal["error"], prompt["error"], "{refusal}");
+            assert_eq!(refusal["error"]["code"], prompt["error"]["code"]);
+            assert!(refusal["error"].get("details").is_none(), "{refusal}");
         }
+        h.attest_nonce(&nonce, args.envelope_xdr.as_deref().unwrap());
         let result = result_json(
             &h.server
                 .call_stellar_toolset_invoke(invoke(pay_json(&h.pay_args(
                     &sim["data"],
                     AMOUNT,
-                    Some(approval),
+                    Some(nonce.clone()),
                 ))))
                 .await
                 .unwrap(),
@@ -1476,7 +1475,7 @@ async fn every_payment_recorder_hashes_the_complete_destination() {
                     .unwrap(),
             );
             assert_eq!(sim["ok"], true, "{destination}: {sim}");
-            let with_destination = |approval: Option<(String, String)>| {
+            let with_destination = |approval: Option<String>| {
                 let mut args = h.pay_args(&sim["data"], AMOUNT, approval);
                 args.destination = destination.to_owned();
                 args.asset = asset.clone();
@@ -1533,12 +1532,11 @@ async fn approved_claim_preserves_non_debit_audit_leg() {
             .unwrap(),
     );
     assert_eq!(sim["ok"], true, "{sim}");
-    let (nonce, attestation) = h.attest(&sim["data"]);
+    let nonce = h.attest(&sim["data"]);
     for field in ["nonce", "expires_at_unix_ms", "envelope_xdr"] {
         args[field] = sim["data"][field].clone();
     }
     args["approval_nonce"] = json!(nonce);
-    args["approval_attestation"] = json!(attestation);
     let result = result_json(
         &h.server
             .call_stellar_claim_commit(serde_json::from_value(args).unwrap())
@@ -1587,12 +1585,11 @@ async fn approved_trustline_preserves_non_debit_audit_leg() {
             }
         ));
     }
-    let (nonce, attestation) = h.attest(&sim["data"]);
+    let nonce = h.attest(&sim["data"]);
     for field in ["nonce", "expires_at_unix_ms", "envelope_xdr"] {
         args[field] = sim["data"][field].clone();
     }
     args["approval_nonce"] = json!(nonce);
-    args["approval_attestation"] = json!(attestation);
     let result = result_json(
         &h.server
             .call_stellar_trustline_commit(serde_json::from_value(args).unwrap())
@@ -1641,7 +1638,7 @@ async fn submission_rows_preserve_allowed_and_approved_decisions() {
             } else {
                 None
             };
-            let expected_nonce = approval.as_ref().map(|(nonce, _)| nonce.clone());
+            let expected_nonce = approval.clone();
             let result = h
                 .commit_pay(h.pay_args(&simulation["data"], AMOUNT, approval))
                 .await;
@@ -2223,7 +2220,7 @@ async fn allowed_submission_ignores_an_unverified_approval_nonce() {
     )
     .await;
     let simulation = h.simulate_pay(AMOUNT).await;
-    let stray = Some(("A".repeat(22), "unverified".to_owned()));
+    let stray = Some("A".repeat(22));
     let result = h
         .commit_pay(h.pay_args(&simulation["data"], AMOUNT, stray))
         .await;
@@ -2351,7 +2348,6 @@ async fn rule_ttl_bounds_toolset_queued_approval_at_commit() {
         let mut prompt_args = pay_json(&args);
         if let Some(nonce) = &legacy_nonce {
             prompt_args["approval_nonce"] = nonce.clone().into();
-            prompt_args["approval_attestation"] = "forged".into();
         }
         let prompt = result_json(
             &h.server
@@ -2386,7 +2382,7 @@ async fn rule_ttl_bounds_toolset_queued_approval_at_commit() {
             }
             entry.approval_nonce.clone()
         };
-        let approval = h.attest_nonce(&nonce, args.envelope_xdr.as_deref().unwrap());
+        h.attest_nonce(&nonce, args.envelope_xdr.as_deref().unwrap());
         h.server
             .set_clock_for_test(Arc::new(MockClock::new(move || Ok(now0))));
         for repeated in [false, true] {
@@ -2396,7 +2392,7 @@ async fn rule_ttl_bounds_toolset_queued_approval_at_commit() {
                         .call_stellar_toolset_invoke(invoke(pay_json(&h.pay_args(
                             &sim["data"],
                             AMOUNT,
-                            Some(approval.clone()),
+                            Some(nonce.clone()),
                         )))),
                     |_| async {},
                 )
@@ -2428,8 +2424,12 @@ async fn rule_ttl_bounds_toolset_queued_approval_at_commit() {
                 );
             } else {
                 assert_eq!(
-                    result["error"], prompt["error"],
+                    result["error"]["code"], "policy.approval_required",
                     "age {age_ms}, legacy first {legacy_first}: {result}"
+                );
+                assert!(
+                    result["error"].get("details").is_none(),
+                    "a presented nonce gets the uniform refusal: {result}"
                 );
                 assert!(h.sends.lock().unwrap().is_empty());
                 assert!(
@@ -2662,12 +2662,11 @@ async fn trustline_commit_refuses_payment_approval_for_same_envelope() {
                 .unwrap();
         store.insert(entry, now_unix_ms().unwrap()).unwrap();
     }
-    let (nonce, blob) = h.attest_nonce(&nonce, envelope);
+    h.attest_nonce(&nonce, envelope);
     for field in ["nonce", "expires_at_unix_ms", "envelope_xdr"] {
         args[field] = sim["data"][field].clone();
     }
     args["approval_nonce"] = json!(nonce);
-    args["approval_attestation"] = json!(blob);
     let result = result_json(
         &h.server
             .call_stellar_trustline_commit(serde_json::from_value(args).unwrap())
@@ -2741,14 +2740,13 @@ impl ClassicPair {
         result_json(&result)
     }
 
-    async fn commit(self, h: &Harness, data: &Value, approval: Option<(String, String)>) -> Value {
+    async fn commit(self, h: &Harness, data: &Value, approval: Option<String>) -> Value {
         let mut args = self.args(h);
         for field in ["nonce", "expires_at_unix_ms", "envelope_xdr"] {
             args[field] = data[field].clone();
         }
-        if let Some((nonce, attestation)) = approval {
+        if let Some(nonce) = approval {
             args["approval_nonce"] = json!(nonce);
-            args["approval_attestation"] = json!(attestation);
         }
         let result = match self {
             Self::Pay => {
@@ -2885,38 +2883,11 @@ async fn split_approval_round_trip(pair: ClassicPair) {
     assert_eq!(h.window().pending, 0);
     let data = &sim["data"];
     let nonce = data["approval"]["approval_nonce"].as_str().unwrap();
-    let expired = {
-        let mut store =
-            PendingApprovalStore::open(h.approval_dir.path().join(format!("{}.toml", h.name)))
-                .unwrap();
-        let mut entry = store.get(nonce).unwrap().clone();
-        entry.approval_nonce = "E".repeat(22);
-        entry.expires_at_unix_ms = entry.created_at_unix_ms;
-        let blob = compute_attestation_v4(
-            &ATTESTATION_KEY,
-            &stellar_agent_core::approval::AttestationBinding::new(&h.name, "stellar:testnet"),
-            &entry.approval_nonce,
-            &envelope_sha256(data["envelope_xdr"].as_str().unwrap().as_bytes()),
-            &process_uid_for_attestation().unwrap(),
-            &entry.attested_lifetime(),
-            &stellar_agent_core::approval::AttestedApprover::Local,
-        );
-        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob);
-        entry.attestation_blob_b64 = Some(encoded.clone());
-        entry.attested_approver = Some(stellar_agent_core::approval::AttestedApprover::Local);
-        let approval = (entry.approval_nonce.clone(), encoded);
-        store.insert(entry, now_unix_ms().unwrap()).unwrap();
-        approval
-    };
+    let expired = "E".repeat(22);
+    let envelope = data["envelope_xdr"].as_str().unwrap();
+    h.attested_copy(envelope, nonce, &expired, true);
     let mut errors = Vec::new();
-    for approval in [
-        None,
-        Some((
-            nonce.to_owned(),
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0; 32]),
-        )),
-        Some(expired),
-    ] {
+    for approval in [None, Some(nonce.to_owned()), Some(expired)] {
         let result = pair.commit(&h, data, approval).await;
         assert_eq!(
             result["error"]["code"], "policy.approval_required",
@@ -2925,7 +2896,7 @@ async fn split_approval_round_trip(pair: ClassicPair) {
         assert_eq!(
             result["error"]["message"],
             format!(
-                "approval attestation absent, invalid, or expired; run `{}` then re-submit with attestation",
+                "This action needs a recorded, valid and unexpired approval; the owner runs `{}`, then repeat the call with approval_nonce",
                 stellar_agent_core::approval::approve_hint("<nonce>", &h.name)
             )
         );
@@ -2934,8 +2905,8 @@ async fn split_approval_round_trip(pair: ClassicPair) {
     }
     assert!(errors.windows(2).all(|adjacent| adjacent[0] == adjacent[1]));
     assert!(h.sends.lock().unwrap().is_empty());
-    let approved = h.attest_nonce(nonce, data["envelope_xdr"].as_str().unwrap());
-    let result = pair.commit(&h, data, Some(approved)).await;
+    h.attest_nonce(nonce, envelope);
+    let result = pair.commit(&h, data, Some(nonce.to_owned())).await;
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(
         *h.sends.lock().unwrap(),
@@ -3261,47 +3232,6 @@ async fn approval_harness(pair: ClassicPair, name: &str) -> Harness {
     .await
 }
 
-/// Commits `pair` over the preparation `data` with `fields` set on the
-/// arguments, and returns the result.
-async fn classic_commit_with(
-    pair: ClassicPair,
-    h: &Harness,
-    data: &Value,
-    fields: &[(&str, Value)],
-) -> Value {
-    let mut args = pair.args(h);
-    for field in ["nonce", "expires_at_unix_ms", "envelope_xdr"] {
-        args[field] = data[field].clone();
-    }
-    for (field, value) in fields {
-        args[*field] = value.clone();
-    }
-    let result = match pair {
-        ClassicPair::Pay => {
-            h.server
-                .call_stellar_pay_commit(serde_json::from_value(args).unwrap())
-                .await
-        }
-        ClassicPair::CreateAccount => {
-            h.server
-                .call_stellar_create_account_commit(serde_json::from_value(args).unwrap())
-                .await
-        }
-        ClassicPair::Trustline => {
-            h.server
-                .call_stellar_trustline_commit(serde_json::from_value(args).unwrap())
-                .await
-        }
-        ClassicPair::Claim => {
-            h.server
-                .call_stellar_claim_commit(serde_json::from_value(args).unwrap())
-                .await
-        }
-    }
-    .unwrap();
-    result_json(&result)
-}
-
 /// The approval nonce a preparation returned.
 fn approval_nonce(prepared: &Value) -> String {
     prepared["data"]["approval"]["approval_nonce"]
@@ -3354,13 +3284,7 @@ impl Harness {
     /// Stores an attested copy of the approval `nonce` under the nonce
     /// `copy`, whose lifetime ends at its creation when `expired`, and
     /// returns its proof.
-    fn attested_copy(
-        &self,
-        envelope: &str,
-        nonce: &str,
-        copy: &str,
-        expired: bool,
-    ) -> (String, String) {
+    fn attested_copy(&self, envelope: &str, nonce: &str, copy: &str, expired: bool) -> String {
         let mut store = PendingApprovalStore::open(self.store_path()).unwrap();
         let mut entry = store.get(nonce).unwrap().clone();
         entry.approval_nonce = copy.to_owned();
@@ -3379,23 +3303,22 @@ impl Harness {
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob);
         entry.attestation_blob_b64 = Some(encoded.clone());
         entry.attested_approver = Some(stellar_agent_core::approval::AttestedApprover::Local);
-        let proof = (entry.approval_nonce.clone(), encoded);
         store.insert(entry, now_unix_ms().unwrap()).unwrap();
-        proof
+        encoded
     }
 }
 
-/// Calls the x402 `tool` of `approved` with `proof` and returns the result.
+/// Calls the x402 `tool` of `approved` with `nonce` and returns the result.
 async fn x402_call(
     approved: &x402::ApprovedFixture,
     tool: x402::Tool,
-    proof: (Option<&str>, Option<&str>),
+    nonce: Option<&str>,
 ) -> Value {
     x402::result_json(
         &x402::proof_call(
             &approved.fixture,
             tool,
-            proof,
+            nonce,
             x402::payment_required(),
             None,
             X402_DOMAIN,
@@ -3445,11 +3368,11 @@ fn payer_reads(approved: &x402::ApprovedFixture) -> usize {
 
 /// Under a decision that requires approval, every MCP commit row withholds
 /// its commit for each proof that is not a valid attestation. A classic
-/// commit refuses `policy.approval_required` without a proof. An x402
-/// payment without a proof answers `ok: true` with the approval it queues and
-/// no payment signature. On every row, a nonce or an attestation alone, a
-/// zero attestation, the attestation of another approval, an unrecorded
-/// nonce, and, on a classic row, an expired attested approval refuse
+/// commit refuses `policy.approval_required` without a nonce. An x402
+/// payment without a nonce answers `ok: true` with the approval it queues and
+/// no payment signature. On every row, a recorded zero attestation, the
+/// recorded attestation of another approval, an unrecorded nonce, and, on a
+/// classic row, an undecided and an expired attested approval refuse
 /// `policy.approval_required`. No call reads the signing key or sends
 /// anything, and the attested approval of the same preparation commits.
 #[tokio::test]
@@ -3462,48 +3385,30 @@ async fn every_commit_row_refuses_without_a_valid_attestation_before_key_access(
         let nonce = approval_nonce(&first);
         let data = &first["data"];
         let envelope = data["envelope_xdr"].as_str().unwrap();
-        let (_, other_attestation) = h.attested_copy(envelope, &nonce, &"O".repeat(22), false);
-        let (expired_nonce, expired_attestation) =
-            h.attested_copy(envelope, &nonce, &"E".repeat(22), true);
+        let other = h.attested_copy(envelope, &nonce, &"O".repeat(22), false);
+        let expired_nonce = "E".repeat(22);
+        h.attested_copy(envelope, &nonce, &expired_nonce, true);
+        let unapproved = std::fs::read(h.store_path()).unwrap();
         let reads = h.reads();
-        for (case, fields) in [
-            ("no proof", vec![]),
-            ("nonce only", vec![("approval_nonce", json!(nonce))]),
-            (
-                "attestation only",
-                vec![("approval_attestation", json!(zero))],
-            ),
-            (
-                "zero attestation",
-                vec![
-                    ("approval_nonce", json!(nonce)),
-                    ("approval_attestation", json!(zero)),
-                ],
-            ),
+        for (case, presented, recorded) in [
+            ("no nonce", None, None),
+            ("undecided", Some(nonce.clone()), None),
+            ("zero attestation", Some(nonce.clone()), Some(&zero)),
             (
                 "another approval's attestation",
-                vec![
-                    ("approval_nonce", json!(nonce)),
-                    ("approval_attestation", json!(other_attestation)),
-                ],
+                Some(nonce.clone()),
+                Some(&other),
             ),
-            (
-                "unrecorded nonce",
-                vec![
-                    ("approval_nonce", json!("U".repeat(22))),
-                    ("approval_attestation", json!(zero)),
-                ],
-            ),
-            (
-                "expired approval",
-                vec![
-                    ("approval_nonce", json!(expired_nonce)),
-                    ("approval_attestation", json!(expired_attestation)),
-                ],
-            ),
+            ("unrecorded nonce", Some("U".repeat(22)), None),
+            ("expired approval", Some(expired_nonce), None),
         ] {
             let context = format!("{pair:?} {case}");
-            let result = classic_commit_with(pair, &h, data, &fields).await;
+            if let Some(recorded) = recorded {
+                h.attest_nonce(&nonce, envelope);
+                replace_recorded_attestation(&h.store_path(), &nonce, Some(recorded));
+            }
+            let result = pair.commit(&h, data, presented).await;
+            std::fs::write(h.store_path(), &unapproved).unwrap();
             assert_eq!(
                 result["error"]["code"], "policy.approval_required",
                 "{context}: {result}"
@@ -3511,15 +3416,15 @@ async fn every_commit_row_refuses_without_a_valid_attestation_before_key_access(
             assert_eq!(h.reads(), reads, "{context}: the signing key stays unread");
             assert!(h.sends.lock().unwrap().is_empty(), "{context}: no send");
         }
-        let approval = h.attest_nonce(&nonce, envelope);
-        let result = pair.commit(&h, data, Some(approval)).await;
+        h.attest_nonce(&nonce, envelope);
+        let result = pair.commit(&h, data, Some(nonce)).await;
         assert_eq!(result["ok"], true, "{pair:?} attested: {result}");
         assert!(h.reads() > reads, "{pair:?}: the attested commit signs");
         assert_eq!(h.sends.lock().unwrap().len(), 1, "{pair:?}");
     }
     for tool in X402_TOOLS {
         let approved = x402::approval_fixture(tool, |_| {}).await;
-        let queued = x402_call(&approved, tool, (None, None)).await;
+        let queued = x402_call(&approved, tool, None).await;
         // The x402 routes answer a call without a proof with the approval
         // they queue, not with a refusal code.
         assert_eq!(queued["ok"], true, "{tool:?} no proof: {queued}");
@@ -3545,19 +3450,21 @@ async fn every_commit_row_refuses_without_a_valid_attestation_before_key_access(
         let other_nonce = approval_nonce(&queued);
         let other = x402::attest_pending(&approved.fixture, &approved.store_path, &other_nonce);
         let nonce = approved.nonce.as_str();
-        let attestation = approved.attestation.as_str();
-        for (case, proof) in [
-            ("nonce only", (Some(nonce), None)),
-            ("attestation only", (None, Some(attestation))),
-            ("zero attestation", (Some(nonce), Some(zero.as_str()))),
+        let recorded = std::fs::read(&approved.store_path).unwrap();
+        for (case, presented, altered) in [
+            ("no attestation", nonce, None),
+            ("zero attestation", nonce, Some(zero.as_str())),
             (
                 "another approval's attestation",
-                (Some(nonce), Some(other.as_str())),
+                nonce,
+                Some(other.as_str()),
             ),
-            ("unrecorded nonce", (Some("absent"), Some(attestation))),
+            ("unrecorded nonce", "absent", Some(zero.as_str())),
         ] {
             let context = format!("{tool:?} {case}");
-            let result = x402_call(&approved, tool, proof).await;
+            replace_recorded_attestation(&approved.store_path, nonce, altered);
+            let result = x402_call(&approved, tool, Some(presented)).await;
+            std::fs::write(&approved.store_path, &recorded).unwrap();
             assert_eq!(
                 result["error"]["code"], "policy.approval_required",
                 "{context}: {result}"
@@ -3603,7 +3510,7 @@ async fn every_commit_row_refuses_a_second_commit_under_a_consumed_approval() {
             .await;
         assert_eq!(result["ok"], true, "{pair:?} first commit: {result}");
         assert!(
-            consumed_at(&h.store_path(), &approval.0),
+            consumed_at(&h.store_path(), &approval),
             "{pair:?}: the commit spends its approval"
         );
         let second = pair.simulate(&h).await;
@@ -3710,11 +3617,11 @@ async fn every_commit_row_keeps_its_approval_state_and_window_across_restart() {
             .commit(&h, &first["data"], Some(approval.clone()))
             .await;
         assert_eq!(result["ok"], true, "{pair:?} inside the window: {result}");
-        let consumed = stored_at(&path, &approval.0);
-        assert!(consumed_at(&path, &approval.0), "{pair:?}");
+        let consumed = stored_at(&path, &approval);
+        assert!(consumed_at(&path, &approval), "{pair:?}");
         h.restart();
         assert_eq!(
-            stored_at(&path, &approval.0),
+            stored_at(&path, &approval),
             consumed,
             "{pair:?}: consumed across restart"
         );
@@ -3728,7 +3635,7 @@ async fn every_commit_row_keeps_its_approval_state_and_window_across_restart() {
     }
     for tool in X402_TOOLS {
         let mut approved = x402::approval_fixture(tool, |_| {}).await;
-        let queued = x402_call(&approved, tool, (None, None)).await;
+        let queued = x402_call(&approved, tool, None).await;
         let ending = approval_nonce(&queued);
         let path = approved.store_path.clone();
         let nonces = [approved.nonce.clone(), ending.clone()];
@@ -3737,7 +3644,7 @@ async fn every_commit_row_keeps_its_approval_state_and_window_across_restart() {
         let before = snapshot(&nonces);
         restart_x402(&mut approved);
         assert_eq!(snapshot(&nonces), before, "{tool:?}: across restart");
-        let refused = x402_call(&approved, tool, (Some(&ending), None)).await;
+        let refused = x402_call(&approved, tool, Some(&ending)).await;
         assert_eq!(
             refused["error"]["code"], "policy.approval_required",
             "{tool:?} pending after restart: {refused}"

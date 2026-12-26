@@ -349,9 +349,7 @@ async fn canonical_routes_share_stored_intent_and_recover() {
                 } else {
                     matches!(
                         outcome,
-                        crate::decision::Outcome::AlreadyResolved {
-                            attestation: Some(_)
-                        }
+                        crate::decision::Outcome::AlreadyResolved { consent: ConsentState::Settled }
                     )
                 },
                 "raced and repeated canonical outcomes: {outcome:?}"
@@ -359,7 +357,7 @@ async fn canonical_routes_share_stored_intent_and_recover() {
             assert_eq!(
                 h.recording.calls().len(),
                 attempt + 1,
-                "raced and repeated paths complete before exposing a blob"
+                "raced and repeated paths complete before they answer"
             );
             assert_eq!(
                 h.recording.calls().last().unwrap().1,
@@ -448,14 +446,18 @@ async fn canonical_routes_share_stored_intent_and_recover() {
                         .clone()
                         .unwrap();
                     assert!(
-                        stored.contains(&blob),
+                        stored.contains(APPROVED_MESSAGE),
                         "stored page completes canonical consent"
                     );
+                    assert!(!stored.contains(&blob), "{stored}");
                     h.recording
                         .refuse
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                     let (_, refused) = page_text(h.send(None, json!({})).await).await;
-                    assert!(!refused.contains(&blob), "completion refusal hides blob");
+                    assert!(
+                        !refused.contains(APPROVED_MESSAGE),
+                        "a refused completion does not say approved"
+                    );
                 }
                 let policy = h.fixture.current_policy();
                 let admission = h.fixture.authority().admit().unwrap();
@@ -488,6 +490,44 @@ async fn canonical_routes_share_stored_intent_and_recover() {
                 );
             }
         }
+    }
+}
+
+/// A protected approval outlives the waiting time of its entry: the page says
+/// `Approved` until the execution time ends, and not after it.
+#[tokio::test]
+#[serial_test::serial]
+async fn the_stored_page_says_approved_until_the_execution_time_ends() {
+    use stellar_agent_core::timefmt::{MockClock, test_clock};
+    let clock_at = |now| test_clock::install(Arc::new(MockClock::new(move || Ok(now))));
+    let h = Routes::new(false, false, 0);
+    let (created, waiting_ends) = (h.entry.created_at_unix_ms, h.entry.expires_at_unix_ms);
+    let consent_at = created + (waiting_ends - created) / 2;
+    let execution_ends = consent_at + (waiting_ends - created);
+    {
+        let _clock = clock_at(consent_at);
+        let digest = presence_intent_consent_view_digest(
+            &h.entry,
+            &h.fixture.binding(),
+            &h.fixture.current_policy(),
+            Some(&h.intent),
+        )
+        .unwrap();
+        let view = json!({"consent_view_digest": hex::encode(digest)});
+        let (_, options) = h.post("challenge", view).await;
+        let (status, answer) = h.post("assertion", h.assertion(&options)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["message"], APPROVED_MESSAGE, "{answer}");
+    }
+    for (now, approved) in [
+        (waiting_ends, true),
+        (execution_ends - 1, true),
+        (execution_ends, false),
+    ] {
+        let _clock = clock_at(now);
+        let (status, page) = page_text(h.send(None, json!({})).await).await;
+        assert_eq!(status, StatusCode::OK, "{now}: {page}");
+        assert_eq!(page.contains(APPROVED_MESSAGE), approved, "{now}: {page}");
     }
 }
 

@@ -243,7 +243,6 @@ async fn a_timed_out_claim_records_the_submission_and_reports_the_hash() {
             expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().expect("expires")),
             envelope_xdr: Some(data["envelope_xdr"].as_str().expect("envelope").to_owned()),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -312,7 +311,6 @@ async fn a_timed_out_trustline_records_the_submission_and_reports_the_hash() {
             expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().expect("expires")),
             envelope_xdr: Some(data["envelope_xdr"].as_str().expect("envelope").to_owned()),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -378,7 +376,6 @@ async fn a_timed_out_create_account_records_the_submission_and_reports_the_hash(
             expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().expect("expires")),
             envelope_xdr: Some(data["envelope_xdr"].as_str().expect("envelope").to_owned()),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -454,7 +451,6 @@ async fn a_timed_out_sep43_submission_is_recorded_and_reconcilable() {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         }),
     )
     .await;
@@ -555,7 +551,6 @@ fn a_sep43_submission_logs_the_ledger_only_when_confirmed() {
                             network_passphrase: None,
                             address: None,
                             approval_nonce: None,
-                            approval_attestation: None,
                         },
                     )
                     .await
@@ -606,7 +601,6 @@ async fn a_muxed_source_reaches_the_send_through_sep43() {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         })
         .await
         .expect("the tool must not error");
@@ -657,7 +651,6 @@ async fn a_reported_sep43_success_keeps_its_pending_row_owed() {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         })
         .await
         .expect("the tool must not error");
@@ -835,17 +828,15 @@ async fn an_approved_sep43_submission_reports_success_and_spends_the_approval() 
         },
         name.clone(),
     )));
-    let args =
-        |nonce: Option<String>, attestation: Option<String>| Sep43SignAndSubmitTransactionArgs {
-            chain_id: "stellar:testnet".into(),
-            transaction_xdr: xdr.clone(),
-            network_passphrase: None,
-            address: None,
-            approval_nonce: nonce,
-            approval_attestation: attestation,
-        };
+    let args = |nonce: Option<String>| Sep43SignAndSubmitTransactionArgs {
+        chain_id: "stellar:testnet".into(),
+        transaction_xdr: xdr.clone(),
+        network_passphrase: None,
+        address: None,
+        approval_nonce: nonce,
+    };
     let first = server
-        .call_stellar_sep43_sign_and_submit_transaction(args(None, None))
+        .call_stellar_sep43_sign_and_submit_transaction(args(None))
         .await
         .expect("first call");
     let first = call_result_json(&first);
@@ -870,10 +861,7 @@ async fn an_approved_sep43_submission_reports_success_and_spends_the_approval() 
         .expect("attestation");
     drop(store);
     let second = server
-        .call_stellar_sep43_sign_and_submit_transaction(args(
-            Some(nonce.clone()),
-            Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob)),
-        ))
+        .call_stellar_sep43_sign_and_submit_transaction(args(Some(nonce.clone())))
         .await
         .expect("approved call");
     let second = call_result_json(&second);
@@ -965,7 +953,6 @@ async fn profile_chain_sep43_accounting_persists_rate_limit() {
         network_passphrase: None,
         address: None,
         approval_nonce: None,
-        approval_attestation: None,
     };
     let submitted = server
         .call_stellar_sep43_sign_and_submit_transaction(args(&first))

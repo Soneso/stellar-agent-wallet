@@ -789,7 +789,7 @@ impl ProtectedConsentFixture {
     /// Inserts `entry` into the fixture store and consents to it and
     /// `intent` through the production attester. The consent uses a verified
     /// intent presence under the current policy. Returns the store and the
-    /// surfaced attestation.
+    /// recorded attestation.
     ///
     /// # Panics
     ///
@@ -941,7 +941,7 @@ impl ProtectedConsentFixture {
 
     /// Inserts `entry` into the fixture store, consents to it through the
     /// production attester with a verified presence under the current
-    /// policy, and returns the store and the surfaced attestation.
+    /// policy, and returns the store and the recorded attestation.
     ///
     /// # Panics
     ///
@@ -953,7 +953,7 @@ impl ProtectedConsentFixture {
 
     /// Inserts `entry` into the fixture store, consents to it through the
     /// production attester with the standard authorization of `approver` on
-    /// `surface`, and returns the store and the surfaced attestation. The
+    /// `surface`, and returns the store and the recorded attestation. The
     /// consent carries no presence.
     ///
     /// # Panics
@@ -986,7 +986,7 @@ impl ProtectedConsentFixture {
     }
 
     /// Inserts `entry` into the fixture store and consents to it through the
-    /// production attester. Returns the store and the surfaced attestation.
+    /// production attester. Returns the store and the recorded attestation.
     fn attest(
         &self,
         entry: &PendingApproval,
@@ -998,7 +998,7 @@ impl ProtectedConsentFixture {
             .insert(entry.clone(), crate::timefmt::now_unix_ms().expect("clock"))
             .expect("insert entry");
         let mut writer = self.audit_writer();
-        let surfaced = attest_and_persist(
+        attest_and_persist(
             &mut store,
             entry,
             &ATTESTATION_KEY,
@@ -1009,6 +1009,9 @@ impl ProtectedConsentFixture {
             |_, _| Err("no toolset grant in a fixture consent".to_owned()),
         )
         .expect("fixture consent");
-        (store, surfaced)
+        let recorded = store
+            .get(&entry.approval_nonce)
+            .and_then(|stored| stored.attestation_blob_b64.clone());
+        (store, recorded)
     }
 }

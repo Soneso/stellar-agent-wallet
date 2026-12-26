@@ -20,7 +20,7 @@
 //! An approval requirement of the tool rule or of the payment rule is met in
 //! two calls for a transaction of one payment, path payment, account creation
 //! or trustline change. The first call stores a pending approval over the
-//! exact envelope text and signs nothing. The repeat with the attested proof
+//! exact envelope text and signs nothing. The repeat with the approval nonce
 //! signs, and the signature spends the approval. Every other shape refuses
 //! with `policy.approval_required_unsupported`.
 //!
@@ -598,7 +598,7 @@ impl WalletServer {
                 (Some((own, shape)), None) => (own, None, shape),
             };
         let now_ms = snapshot.now_ms();
-        if proof.nonce.is_none() && proof.attestation.is_none() {
+        if proof.is_absent() {
             return Err(ToolError::Business(self.sep43_pending_approval(
                 transaction_xdr,
                 shape,
@@ -625,7 +625,6 @@ impl WalletServer {
             kind,
             transaction_xdr,
             proof.nonce.as_deref(),
-            proof.attestation.as_deref(),
             tool,
         )
         .await
@@ -1066,10 +1065,9 @@ impl WalletServer {
             "chain_id": self.context.chain_id.caip2_str(),
             "expires_at_unix_ms": entry.expires_at_unix_ms,
             "reason": entry.reason,
-            "instructions": format!(
-                "Run {} in a terminal, then repeat this call with approval_nonce and \
-                 approval_attestation",
-                stellar_agent_core::approval::approve_hint(&entry.approval_nonce, &profile_name)
+            "instructions": crate::tools::common::approval_instructions(
+                &entry.approval_nonce,
+                &profile_name,
             ),
         });
         Ok(success(serde_json::json!({ "approval": approval })))
@@ -1131,6 +1129,7 @@ impl WalletServer {
         if entry.is_expired(now) {
             return Err(crate::tools::common::approval_required_indistinguishable(
                 &self.profile_name_for_approval(),
+                crate::tools::common::SENDS_NONCE,
             ));
         }
         if matches!(entry.kind, ApprovalKind::Rejected { .. }) {

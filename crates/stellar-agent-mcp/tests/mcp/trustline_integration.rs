@@ -286,7 +286,6 @@ async fn trustline_commit_full_round_trip_succeeds_with_string_encoded_limit() {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let (commit_result, commit_clients) =
@@ -596,7 +595,6 @@ async fn commit_rejects_invalid_from_strkey_before_any_rpc_call() {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let result = commit_server
@@ -698,7 +696,6 @@ async fn absent_source_account_refuses_simulate_and_commit_redacted() {
             expires_at_unix_ms: data["expires_at_unix_ms"].as_u64(),
             envelope_xdr: data["envelope_xdr"].as_str().map(str::to_owned),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await;
@@ -809,7 +806,6 @@ async fn commit_endpoint_network_mismatch_refuses_without_burning_nonce() {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -916,7 +912,6 @@ async fn prepare_and_commit_send_the_primary_credential() {
                 .to_owned(),
         ),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let committed = server
@@ -1114,7 +1109,6 @@ async fn trustline_commit_counts_the_opened_reserve() {
         expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().unwrap()),
         envelope_xdr: Some(data["envelope_xdr"].as_str().unwrap().to_owned()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let sent = |methods: Vec<String>| methods.iter().filter(|m| *m == "sendTransaction").count();
@@ -1379,7 +1373,6 @@ async fn remove_held_trustline(
         expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().unwrap()),
         envelope_xdr: Some(with_limit(envelope, i64::MAX)),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let changed = server
@@ -1584,7 +1577,6 @@ async fn trustline_commit_fee_above_cap_refuses() {
             expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().unwrap()),
             envelope_xdr: Some(data["envelope_xdr"].as_str().unwrap().to_owned()),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -1954,7 +1946,6 @@ async fn witness_trustline_case(label: &str, case: TrustlineCase, expected: &str
                 .to_owned(),
         ),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let path = approval

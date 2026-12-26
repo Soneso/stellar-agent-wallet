@@ -4372,10 +4372,23 @@ impl PendingApproval {
         )
     }
 
-    fn decoded_attestation_blob(&self) -> Option<[u8; 32]> {
+    /// The recorded attestation bytes. `None` for an undecided entry and for a
+    /// stored string that is not unpadded base64url of 32 bytes.
+    #[must_use]
+    pub fn decoded_attestation_blob(&self) -> Option<[u8; 32]> {
         let encoded = self.attestation_blob_b64.as_deref()?;
         let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
         bytes.try_into().ok()
+    }
+
+    /// The attestation the owner hands to the agent. Only the commit of a rule
+    /// proposal takes it as an argument, so every other kind returns `None`.
+    #[must_use]
+    pub fn attestation_for_agent(&self) -> Option<String> {
+        match self.kind {
+            ApprovalKind::RuleProposalSimulated { .. } => self.attestation_blob_b64.clone(),
+            _ => None,
+        }
     }
 }
 

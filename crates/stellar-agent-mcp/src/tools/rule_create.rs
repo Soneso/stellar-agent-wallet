@@ -1135,7 +1135,12 @@ impl WalletServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         // Keep the large commit state machine out of enclosing routing futures.
         Box::pin(async move {
-            use crate::tools::common::approval_required_indistinguishable;
+            let required = || {
+                crate::tools::common::approval_required_indistinguishable(
+                    &self.profile_name_for_approval(),
+                    crate::tools::common::SENDS_NONCE_AND_ATTESTATION,
+                )
+            };
 
             if let Some(refusal) =
                 self.unsupported_write_refusal(crate::tools::common::mainnet_write_forbidden_result)
@@ -1196,9 +1201,7 @@ impl WalletServer {
                         tool = "stellar_rule_create_commit",
                         "approval dir resolution failed"
                     );
-                    return Ok(approval_required_indistinguishable(
-                        &self.profile_name_for_approval(),
-                    ));
+                    return Ok(required());
                 }
             };
             let store_path =
@@ -1211,18 +1214,14 @@ impl WalletServer {
                             tool = "stellar_rule_create_commit",
                             "approval store open failed"
                         );
-                        return Ok(approval_required_indistinguishable(
-                            &self.profile_name_for_approval(),
-                        ));
+                        return Ok(required());
                     }
                 };
 
             let entry = match store.get(&args.approval_nonce).cloned() {
                 Some(e) => e,
                 None => {
-                    return Ok(approval_required_indistinguishable(
-                        &self.profile_name_for_approval(),
-                    ));
+                    return Ok(required());
                 }
             };
 
@@ -1233,9 +1232,7 @@ impl WalletServer {
                     tool = "stellar_rule_create_commit",
                     "approval entry expired"
                 );
-                return Ok(approval_required_indistinguishable(
-                    &self.profile_name_for_approval(),
-                ));
+                return Ok(required());
             }
 
             // Preparation uses an owned snapshot. The final gate rereads the entry
@@ -1279,9 +1276,7 @@ impl WalletServer {
                     summary_line.clone(),
                 ),
                 _ => {
-                    return Ok(approval_required_indistinguishable(
-                        &self.profile_name_for_approval(),
-                    ));
+                    return Ok(required());
                 }
             };
 
@@ -1316,9 +1311,7 @@ impl WalletServer {
                         tool = "stellar_rule_create_commit",
                         "approval_attestation absent"
                     );
-                    return Ok(approval_required_indistinguishable(
-                        &self.profile_name_for_approval(),
-                    ));
+                    return Ok(required());
                 }
             };
             let attestation_bytes: [u8; 32] = match base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -1332,15 +1325,13 @@ impl WalletServer {
                         tool = "stellar_rule_create_commit",
                         "attestation base64 decode failed"
                     );
-                    return Ok(approval_required_indistinguishable(
-                        &self.profile_name_for_approval(),
-                    ));
+                    return Ok(required());
                 }
             };
 
             let attestation_key = match load_attestation_key(&self.profile) {
                 Ok(k) => k,
-                Err(result) => return Ok(result),
+                Err(_) => return Ok(required()),
             };
             if entry
                 .verify_rule_proposal_gate(
@@ -1357,9 +1348,7 @@ impl WalletServer {
             {
                 // The owned snapshot's kind was checked above. Any remaining
                 // verification failure has the indistinguishable refusal code.
-                return Ok(approval_required_indistinguishable(
-                    &self.profile_name_for_approval(),
-                ));
+                return Ok(required());
             }
 
             // ── Drain the audit outbox before the signing key loads ──────────────
@@ -1438,20 +1427,14 @@ impl WalletServer {
                     ) {
                         Ok(store) => store,
                         Err(_) => {
-                            return Err(RuleCommitError::Business(
-                                approval_required_indistinguishable(
-                                    &self.profile_name_for_approval(),
-                                ),
-                            ));
+                            return Err(RuleCommitError::Business(required()));
                         }
                     };
                     // The current entry and protected floor must still admit this exact
                     // attested digest. Keep both locks through marker publication and consume.
-                    let current = store.get(&args.approval_nonce).ok_or_else(|| {
-                        RuleCommitError::Business(approval_required_indistinguishable(
-                            &self.profile_name_for_approval(),
-                        ))
-                    })?;
+                    let current = store
+                        .get(&args.approval_nonce)
+                        .ok_or_else(|| RuleCommitError::Business(required()))?;
                     let expiry = current.expires_at_unix_ms;
                     let now_ms = now_unix_ms().map_err(|e| {
                         RuleCommitError::Rpc(rmcp::ErrorData::internal_error(
@@ -1460,9 +1443,7 @@ impl WalletServer {
                         ))
                     })?;
                     if spent.check_expiry(expiry).is_err() {
-                        return Err(RuleCommitError::Business(
-                            approval_required_indistinguishable(&self.profile_name_for_approval()),
-                        ));
+                        return Err(RuleCommitError::Business(required()));
                     }
                     if let Err(error) = store.verify_rule_proposal_gate(
                         &args.approval_nonce,
@@ -1477,9 +1458,7 @@ impl WalletServer {
                     ) {
                         return Err(RuleCommitError::Business(match error {
                             RuleProposalGateError::Rejected => approval_rejected_error(),
-                            _ => approval_required_indistinguishable(
-                                &self.profile_name_for_approval(),
-                            ),
+                            _ => required(),
                         }));
                     }
 
@@ -1597,9 +1576,12 @@ fn creation_error_result(
         RuleCreationError::Manager(error) => Ok(sa_error_result(&error)),
         RuleCreationError::Storage(RuleCommitError::Business(result)) => Ok(result),
         RuleCreationError::Storage(RuleCommitError::Rpc(error)) => Err(error),
-        RuleCreationError::NotConsumed => Ok(
-            crate::tools::common::approval_required_indistinguishable(profile),
-        ),
+        RuleCreationError::NotConsumed => {
+            Ok(crate::tools::common::approval_required_indistinguishable(
+                profile,
+                crate::tools::common::SENDS_NONCE_AND_ATTESTATION,
+            ))
+        }
     }
 }
 
@@ -3657,8 +3639,12 @@ mod tests {
         args.approval_attestation = Some("not valid base64!!".to_owned());
         let result = server.stellar_rule_create_commit_impl(args).await;
         let result = result.expect("malformed attestation base64 must be Err");
-        let (code, _message, _text) = crate::tools::common::assert_business_envelope(&result);
+        let (code, message, _text) = crate::tools::common::assert_business_envelope(&result);
         assert_eq!(code, "policy.approval_required");
+        assert!(
+            message.ends_with("then repeat the call with approval_nonce and approval_attestation"),
+            "{message}"
+        );
     }
 
     #[tokio::test]
@@ -3743,9 +3729,11 @@ mod tests {
             .stellar_rule_create_commit_impl(args)
             .await
             .expect("an unavailable attestation key returns a business envelope");
-        assert_eq!(
-            crate::tools::common::assert_business_envelope(&result).0,
-            "policy.approval_required"
+        let (code, message, _) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "policy.approval_required");
+        assert!(
+            message.ends_with("then repeat the call with approval_nonce and approval_attestation"),
+            "{message}"
         );
         assert_eq!(
             stored_kind(&path, &nonce).kind_name(),

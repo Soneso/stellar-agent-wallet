@@ -785,9 +785,9 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// Returns the uniform `policy.approval_required` result of
-    /// [`crate::tools::common::load_attestation_key`] when the key is absent,
-    /// unreadable or refused; without the key no grant is honored.
+    /// Returns `policy.approval_required` when the key is absent, unreadable or
+    /// refused; without the key no grant is honored. The text names no
+    /// `approval_nonce`, because a grant is approved without one.
     fn load_gated_attestation_key<'a>(
         &'a self,
         profile_name: &'a str,
@@ -798,7 +798,18 @@ impl WalletServer {
         ),
         CallToolResult,
     > {
-        let key = crate::tools::common::load_attestation_key(&self.profile)?;
+        let key = crate::tools::common::load_attestation_key(&self.profile).map_err(|_| {
+            crate::tools::common::business_error_result(
+                crate::tools::common::APPROVAL_REQUIRED_CODE,
+                format!(
+                    "The wallet cannot verify the approval of this toolset, because the \
+                     attestation key of the profile is unavailable; the owner unlocks the \
+                     keyring, or creates a missing key with \
+                     `stellar-agent profile rotate-attestation-key {}`, then repeat the call",
+                    stellar_agent_core::profile::name::shell_word(profile_name)
+                ),
+            )
+        })?;
         let binding = stellar_agent_core::approval::AttestationBinding::new(
             profile_name,
             self.context.chain_id.caip2_str(),
@@ -1264,8 +1275,11 @@ impl WalletServer {
                 None,
             )
         })?;
-        if let Err(result) = spent.check_expiry(entry.expires_at_unix_ms) {
-            return Ok(result);
+        if spent.check_expiry(entry.expires_at_unix_ms).is_err() {
+            return Ok(super::common::approval_required_indistinguishable(
+                &self.profile_name_for_approval(),
+                super::common::SENDS_NONCE_AND_ATTESTATION,
+            ));
         }
         drop(spent);
         let now_unix_ms = match stellar_agent_core::timefmt::now_unix_ms() {

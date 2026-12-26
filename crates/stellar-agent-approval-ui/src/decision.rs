@@ -65,7 +65,8 @@
 //! that finds the entry attested, before or after its keyring wait,
 //! completes the consent the same way before its existing answer. Other
 //! kinds never complete durable consent. Standard profiles use its read-only
-//! origin probe for value entries before ordinary consent or blob responses.
+//! origin probe for value entries before ordinary consent or an answer that
+//! shows it.
 //! Protected value decisions check durable revocation after keyring and writer
 //! waits, before the attestation row, including for unpublished kinds.
 //!
@@ -92,6 +93,7 @@ use std::sync::Arc;
 #[cfg(any(test, feature = "test-helpers"))]
 use std::sync::Mutex;
 
+use crate::templates::ConsentState;
 use stellar_agent_core::approval::error::ApprovalError;
 use stellar_agent_core::approval::presence::PresenceReceipt;
 use stellar_agent_core::approval::presence_policy::PolicyAdmission;
@@ -99,13 +101,13 @@ use stellar_agent_core::approval::witness::{
     ApprovalExpectation, ApprovalWitness, ApprovedKind, verify_approval_admitted,
 };
 use stellar_agent_core::approval::{
-    ApprovalKind, ApproverIdentity, AttestedApprover, ConsentAudit, ConsentAuthorization,
-    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, OperatorRowSink, OperatorRowSinkSource,
-    PROTECTED_ATTESTATION_VERSION, PROTECTED_INTENT_ATTESTATION_VERSION, PendingApproval,
-    PendingApprovalStore, RemoteApprovalAuthority, Surface, VerifiedConsentPublication,
-    approval_view_digest, attest::attest_and_persist_with_row, attest_and_persist,
-    decode_sha256_hex, load_and_validate_entry, load_attestation_key, open_with_retry,
-    process_uid_for_attestation, verify_consent_publication,
+    ApprovalKind, ApprovalSummaryView, ApproverIdentity, AttestedApprover, ConsentAudit,
+    ConsentAuthorization, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, OperatorRowSink,
+    OperatorRowSinkSource, PROTECTED_ATTESTATION_VERSION, PROTECTED_INTENT_ATTESTATION_VERSION,
+    PendingApproval, PendingApprovalStore, PendingApprovalView, RemoteApprovalAuthority, Surface,
+    VerifiedConsentPublication, approval_view_digest, attest::attest_and_persist_with_row,
+    attest_and_persist, decode_sha256_hex, load_and_validate_entry, load_attestation_key,
+    open_with_retry, process_uid_for_attestation, verify_consent_publication,
 };
 use stellar_agent_core::audit_log::EvidenceReservation;
 use stellar_agent_core::audit_log::entry::AuditEntry;
@@ -122,7 +124,7 @@ use stellar_agent_core::timefmt;
 /// One hour: long enough that a re-issued or replayed nonce resolves to the
 /// tombstone (idempotent reject) rather than reappearing as pending, short
 /// enough to be swept by the normal expiry/gc path.
-const REJECT_TOMBSTONE_TTL_MS: u64 = 3_600_000;
+pub const REJECT_TOMBSTONE_TTL_MS: u64 = 3_600_000;
 
 /// The authenticated identity behind a decision, supplied by the HTTP layer
 /// that already performed authentication.
@@ -318,8 +320,8 @@ pub struct VerifiedConsent {
 
 /// Durable consent of protected value approvals, supplied by the serving binary.
 ///
-/// A protected payment, claim, trustline or x402 approval reports its
-/// attestation only after [`Self::complete`] succeeds.
+/// A protected payment, claim, trustline or x402 approval answers as approved
+/// only after [`Self::complete`] succeeds.
 pub trait ConsentRecording: Send + Sync {
     /// Reads authenticated durable origin without reserving or recording evidence.
     ///
@@ -533,15 +535,9 @@ pub(crate) fn verified_consent(
     admission: &PolicyAdmission,
     intent: Option<&stellar_agent_core::approval::ClassicIntent>,
 ) -> Result<VerifiedConsent, WalletError> {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     let invalid = || WalletError::Approval(stellar_agent_core::ApprovalFailure::PresenceInvalid);
     let entry = store.get(nonce).ok_or_else(invalid)?;
-    let attestation: [u8; 32] = entry
-        .attestation_blob_b64
-        .as_deref()
-        .and_then(|encoded| URL_SAFE_NO_PAD.decode(encoded).ok())
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(invalid)?;
+    let attestation = entry.decoded_attestation_blob().ok_or_else(invalid)?;
     let receipt = entry.mainnet_presence.clone().ok_or_else(invalid)?;
     let kind = approved_kind(&entry.kind).ok_or_else(invalid)?;
     let expected = ApprovalExpectation {
@@ -586,7 +582,7 @@ pub(crate) fn verified_consent(
 }
 
 /// Completes the durable consent of the attested value entry `nonce` before
-/// its attestation is shown. It releases `store` for the context's intent
+/// it is shown as approved. It releases `store` for the context's intent
 /// lookup, which opens the inbox itself, and reopens the inbox after it. It
 /// verifies the stored proof under `admission`, as a consent to the looked-up
 /// intent when there is one.
@@ -735,9 +731,41 @@ pub struct DecisionContext {
 }
 
 impl DecisionContext {
-    pub(crate) fn consent_recording(&self) -> Option<&dyn ConsentRecording> {
-        self.consent.as_deref()
+    /// The state of the entry `nonce` in `store` for its page and for the
+    /// answer to a repeated decision. Settled is an attested entry inside its
+    /// waiting time, whose attestation decodes, whose stored terms agree and
+    /// whose origin admits ordinary consent. The attestation key stays unread,
+    /// because its keyring can ask the owner for a password, so the state does
+    /// not prove that the attestation verifies.
+    #[must_use]
+    pub fn attested_consent_state(
+        &self,
+        store: &PendingApprovalStore,
+        nonce: &str,
+    ) -> ConsentState {
+        let now_ms = match timefmt::now_unix_ms() {
+            Ok(now_ms) => now_ms,
+            Err(error) => {
+                tracing::warn!(%error, "consent state: system clock read failed");
+                return ConsentState::NotSettled;
+            }
+        };
+        store
+            .get(nonce)
+            .filter(|entry| {
+                let view = PendingApprovalView::from_entry(entry, now_ms);
+                view.attested
+                    && !view.expired
+                    && !matches!(view.summary, ApprovalSummaryView::Inconsistent { .. })
+                    && entry.decoded_attestation_blob().is_some()
+                    && check_consent_origin(&self.context, store, entry, self.consent.as_deref())
+                        .is_ok()
+            })
+            .map_or(ConsentState::NotSettled, |entry| {
+                ConsentState::settled(entry.attestation_for_agent())
+            })
     }
+
     /// Installs the authenticated intent source used before opening the inbox.
     #[must_use]
     pub fn with_intent_lookup(mut self, lookup: Arc<dyn IntentLookup>) -> Self {
@@ -952,23 +980,22 @@ pub enum Outcome {
     Revocation(RevocationView),
     /// A durable revocation or audit refusal.
     RevocationRefused(RevocationFailure),
-    /// The approval was attested (or, for gate/consent kinds, consent was
-    /// recorded). `attestation` is `Some` for payment-style kinds and `None`
-    /// for `ToolsetFirstInvokeGate` / `TrustlineClawbackOptIn`.
+    /// The approval was attested and recorded.
     Attested {
-        /// The base64url attestation blob to surface to the agent, when any.
+        /// [`PendingApproval::attestation_for_agent`] of the approved entry.
         attestation: Option<String>,
         /// Unix-ms expiry of the approved entry.
         expires_at_unix_ms: u64,
     },
+    /// The grant of a `ToolsetFirstInvokeGate` was recorded.
+    GrantActive,
     /// A reject wrote (or confirmed) a tombstone for the nonce.
     Rejected,
-    /// The nonce was already resolved: attested, rejected, or absent. Carries
-    /// the previously-stored attestation blob when one exists, so a lost
-    /// success response can be re-shown without re-attesting.
+    /// The nonce was already resolved: attested, rejected, spent, or absent.
     AlreadyResolved {
-        /// The already-stored attestation blob, when present.
-        attestation: Option<String>,
+        /// What the entry's page shows, so an answer to a repeated approve
+        /// replaces a lost one without re-attesting.
+        consent: ConsentState,
     },
     /// The entry has expired and can no longer be approved.
     Expired,
@@ -1108,7 +1135,9 @@ pub(crate) fn entry_outcome(error: &WalletError) -> Outcome {
     match failure {
         F::NotFound { .. } => Outcome::NotFound,
         F::Expired { .. } => Outcome::Expired,
-        F::Rejected { .. } | F::Consumed { .. } => Outcome::AlreadyResolved { attestation: None },
+        F::Rejected { .. } | F::Consumed { .. } => Outcome::AlreadyResolved {
+            consent: ConsentState::NotSettled,
+        },
         F::UserMismatch { .. } => Outcome::UserMismatch,
         F::BindingMismatch { .. } => Outcome::BindingMismatch,
         F::WrongKind { .. } => Outcome::WrongKind,
@@ -1577,12 +1606,10 @@ fn apply_approve(
                 ))
                 .unwrap_or(Outcome::Unavailable);
             }
-            // Recoverable lost-response re-show: return the already-stored
-            // blob without re-attesting.
-            let attestation = store
-                .get(nonce)
-                .and_then(|e| e.attestation_blob_b64.clone());
-            return Outcome::AlreadyResolved { attestation };
+            // A lost response is shown again without re-attesting.
+            return Outcome::AlreadyResolved {
+                consent: ctx.attested_consent_state(&store, nonce),
+            };
         }
     };
 
@@ -1756,9 +1783,12 @@ fn apply_approve(
                     return Outcome::Unavailable;
                 }
             }
-            Outcome::Attested {
-                attestation,
-                expires_at_unix_ms: entry.expires_at_unix_ms,
+            match entry.kind {
+                ApprovalKind::ToolsetFirstInvokeGate { .. } => Outcome::GrantActive,
+                _ => Outcome::Attested {
+                    attestation,
+                    expires_at_unix_ms: entry.expires_at_unix_ms,
+                },
             }
         }
         Err(e) => {
@@ -1767,11 +1797,9 @@ fn apply_approve(
             }
             if is_already_attested(&e) {
                 // Another handle attested this entry since it was validated:
-                // no row was written here, and the stored attestation is the
-                // one to re-show once a value entry's consent is durable.
-                let attestation = store
-                    .get(nonce)
-                    .and_then(|e| e.attestation_blob_b64.clone());
+                // no row was written here, and the stored approval is the one
+                // to answer with once a value entry's consent is durable.
+                let consent = ctx.attested_consent_state(&store, nonce);
                 if needs_durable_consent(ctx, &entry.kind) {
                     let completed = complete_admitted(
                         ctx,
@@ -1785,7 +1813,7 @@ fn apply_approve(
                         return Outcome::Unavailable;
                     }
                 }
-                return Outcome::AlreadyResolved { attestation };
+                return Outcome::AlreadyResolved { consent };
             }
             match entry_outcome(&e) {
                 // Attestation answers a user mismatch as unavailable. A
@@ -1800,7 +1828,7 @@ fn apply_approve(
     }
 }
 
-/// [`attest_and_persist_with_row`] answering with the surfaced attestation;
+/// [`attest_and_persist_with_row`] answering as [`attest_and_persist`] does;
 /// the entry's publication handoff carries the reference of a queued row.
 #[allow(
     clippy::too_many_arguments,
@@ -1892,24 +1920,23 @@ fn apply_reject(
     // The full entry is cloned (not just its fields) because the
     // ApproverIdentity check below needs `process_uid` and `approval_nonce`.
     let Some(entry) = store.get(nonce).cloned() else {
-        return Outcome::AlreadyResolved { attestation: None };
+        return Outcome::AlreadyResolved {
+            consent: ConsentState::NotSettled,
+        };
     };
-    let resolved_attestation = match &entry.kind {
-        ApprovalKind::Rejected { .. } => Some(None),
-        // A spent approval is resolved, and its attestation is not handed
-        // back: the blob is retained so the commit gate can tell a retry
-        // from a first attempt, not so a second flow can present it again.
-        ApprovalKind::Consumed { .. } => Some(None),
-        _ => entry.attestation_blob_b64.clone().map(Some),
-    };
-
-    if let Some(attestation) = resolved_attestation {
-        if ctx.context.requirements().is_protected()
-            || check_consent_origin(&ctx.context, &store, &entry, ctx.consent.as_deref()).is_err()
-        {
-            return Outcome::AlreadyResolved { attestation: None };
-        }
-        return Outcome::AlreadyResolved { attestation };
+    if matches!(
+        entry.kind,
+        ApprovalKind::Rejected { .. } | ApprovalKind::Consumed { .. }
+    ) || entry.attestation_blob_b64.is_some()
+    {
+        // A protected consent counts once it is durable, which a rejection
+        // neither checks nor completes.
+        let consent = if ctx.context.requirements().is_protected() {
+            ConsentState::NotSettled
+        } else {
+            ctx.attested_consent_state(&store, nonce)
+        };
+        return Outcome::AlreadyResolved { consent };
     }
 
     // A reject requires the requester to be authorized for the entry, as an
@@ -2014,7 +2041,9 @@ fn apply_reject(
         Ok(true) => Outcome::Rejected,
         Ok(false) => {
             // The store lock keeps the validated entry present through this call.
-            Outcome::AlreadyResolved { attestation: None }
+            Outcome::AlreadyResolved {
+                consent: ConsentState::NotSettled,
+            }
         }
         Err(e) => {
             tracing::warn!(error = %e, "reject: store reject failed after the rejection row");
@@ -2556,10 +2585,20 @@ mod tests {
                 matches!(outcome, Outcome::WrongKind)
             }),
             (F::Rejected { detail: detail() }, |outcome| {
-                matches!(outcome, Outcome::AlreadyResolved { attestation: None })
+                matches!(
+                    outcome,
+                    Outcome::AlreadyResolved {
+                        consent: ConsentState::NotSettled
+                    }
+                )
             }),
             (F::Consumed { detail: detail() }, |outcome| {
-                matches!(outcome, Outcome::AlreadyResolved { attestation: None })
+                matches!(
+                    outcome,
+                    Outcome::AlreadyResolved {
+                        consent: ConsentState::NotSettled
+                    }
+                )
             }),
             (F::EntryInconsistent { detail: detail() }, |outcome| {
                 matches!(outcome, Outcome::Inconsistent)
@@ -2647,12 +2686,15 @@ mod tests {
             approve_shown(&fx.ctx, nonce.clone()),
             RequestIdentity::Local,
         );
-        let attestation = match outcome {
-            Outcome::Attested { attestation, .. } => attestation.expect("payment surfaces a blob"),
-            other => panic!("expected Attested, got {other:?}"),
-        };
+        assert_eq!(
+            outcome,
+            Outcome::Attested {
+                attestation: None,
+                expires_at_unix_ms: attested.expires_at_unix_ms,
+            }
+        );
 
-        // Independently verify the surfaced blob against the attestation key.
+        // Independently verify the recorded blob against the attestation key.
         let sha = decode_sha256_hex(&envelope_sha256_hex).unwrap();
         let expected = compute_attestation_v4(
             &fx.raw_key,
@@ -2663,14 +2705,10 @@ mod tests {
             &attested.attested_lifetime(),
             &AttestedApprover::Local,
         );
-        let blob: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(&attestation)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        assert_eq!(blob, expected);
         let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
         let persisted = store.get(&nonce).unwrap();
+        let blob = persisted.decoded_attestation_blob().unwrap();
+        assert_eq!(blob, expected);
         assert!(persisted.attested_approver == Some(AttestedApprover::Local));
         assert!(verify_attestation(
             &fx.raw_key,
@@ -2889,7 +2927,7 @@ mod tests {
         assert!(matches!(
             outcome,
             Outcome::Attested {
-                attestation: Some(_),
+                attestation: None,
                 ..
             }
         ));
@@ -2897,7 +2935,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn approve_toolset_gate_consumes_entry_and_surfaces_no_blob() {
+    fn approve_toolset_gate_consumes_entry_and_answers_the_grant() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2923,13 +2961,7 @@ mod tests {
             approve_shown(&fx.ctx, nonce.clone()),
             RequestIdentity::Local,
         );
-        assert!(matches!(
-            outcome,
-            Outcome::Attested {
-                attestation: None,
-                ..
-            }
-        ));
+        assert_eq!(outcome, Outcome::GrantActive);
         let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
         assert!(store.get(&nonce).is_none(), "gate entry must be consumed");
     }
@@ -3032,13 +3064,15 @@ mod tests {
 
     #[test]
     #[serial]
-    fn approve_already_attested_reshows_blob() {
+    fn approve_already_attested_rule_reshows_blob() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let fx = fixture("reshow");
-        let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
+        let mut entry = fixtures::rule_proposal_pending();
+        entry.process_uid = uid();
+        let nonce = insert(&fx.ctx, entry);
         let first = apply_decision(
             &fx.ctx,
             approve_shown(&fx.ctx, nonce.clone()),
@@ -3056,12 +3090,12 @@ mod tests {
             approve_shown(&fx.ctx, nonce),
             RequestIdentity::Local,
         );
-        match second {
+        assert_eq!(
+            second,
             Outcome::AlreadyResolved {
-                attestation: Some(b),
-            } => assert_eq!(b, first_blob),
-            other => panic!("expected AlreadyResolved with blob, got {other:?}"),
-        }
+                consent: ConsentState::SettledWithAttestation(first_blob)
+            }
+        );
     }
 
     /// A stored payment summary whose destination fails its checksum is an
@@ -3137,7 +3171,12 @@ mod tests {
 
         // Second reject is idempotent.
         let again = apply_decision(&fx.ctx, Decision::Reject { nonce }, RequestIdentity::Local);
-        assert_eq!(again, Outcome::AlreadyResolved { attestation: None });
+        assert_eq!(
+            again,
+            Outcome::AlreadyResolved {
+                consent: ConsentState::NotSettled
+            }
+        );
     }
 
     #[test]
@@ -3164,7 +3203,12 @@ mod tests {
             approve_shown(&fx.ctx, nonce),
             RequestIdentity::Local,
         );
-        assert_eq!(outcome, Outcome::AlreadyResolved { attestation: None });
+        assert_eq!(
+            outcome,
+            Outcome::AlreadyResolved {
+                consent: ConsentState::NotSettled
+            }
+        );
     }
 
     /// A page opened before the request was resolved answers the entry's
@@ -3173,7 +3217,9 @@ mod tests {
     #[serial]
     fn approve_after_a_bound_payment_was_resolved_names_the_outcome() {
         type Resolve = fn(&DecisionContext, &str);
-        let resolved = Outcome::AlreadyResolved { attestation: None };
+        let resolved = Outcome::AlreadyResolved {
+            consent: ConsentState::NotSettled,
+        };
         let cases: [(&str, Resolve, Outcome); 3] = [
             (
                 "bound-rejected",
@@ -3259,7 +3305,12 @@ mod tests {
             },
             RequestIdentity::Local,
         );
-        assert_eq!(outcome, Outcome::AlreadyResolved { attestation: None });
+        assert_eq!(
+            outcome,
+            Outcome::AlreadyResolved {
+                consent: ConsentState::NotSettled
+            }
+        );
     }
 
     #[test]
@@ -3819,11 +3870,10 @@ mod tests {
     }
 
     /// Another handle attests the entry after the inbox validated it and
-    /// before it attests: the inbox answers with the stored attestation and
-    /// writes no row.
+    /// before it attests: the inbox answers as approved and writes no row.
     #[test]
     #[serial]
-    fn approving_an_entry_attested_by_another_handle_reshows_the_stored_blob_with_no_row() {
+    fn approving_an_entry_attested_by_another_handle_answers_approved_with_no_row() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3875,7 +3925,7 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::AlreadyResolved {
-                attestation: Some(URL_SAFE_NO_PAD.encode([0x01; 32])),
+                consent: ConsentState::Settled
             }
         );
         assert_eq!(rows_of_kind(&audit_path(&fx), "approval_attested"), 0);
@@ -3950,7 +4000,12 @@ mod tests {
                     )
                     .unwrap();
             });
-        assert_eq!(outcome, Outcome::AlreadyResolved { attestation: None });
+        assert_eq!(
+            outcome,
+            Outcome::AlreadyResolved {
+                consent: ConsentState::NotSettled
+            }
+        );
         assert_eq!(rows_of_kind(&audit_path(&fx), "approval_attested"), 0);
     }
 
@@ -3968,7 +4023,12 @@ mod tests {
                     .reject(nonce, timefmt::now_unix_ms().unwrap(), DEFAULT_TTL_MS)
                     .unwrap();
             });
-        assert_eq!(outcome, Outcome::AlreadyResolved { attestation: None });
+        assert_eq!(
+            outcome,
+            Outcome::AlreadyResolved {
+                consent: ConsentState::NotSettled
+            }
+        );
         assert_eq!(rows_of_kind(&audit_path(&fx), "approval_attested"), 0);
     }
 
@@ -4839,11 +4899,11 @@ mod tests {
 
     /// Another handle attests the entry while the approve waits on the
     /// keyring. The approve then completes the durable consent as recovered
-    /// before it answers: a refused completion answers unavailable with no
-    /// attestation, and a completed one keeps the re-shown stored blob.
+    /// before it answers: a refused completion answers unavailable, and a
+    /// completed one answers as approved. Neither returns the attestation.
     #[test]
     #[serial]
-    fn a_raced_approve_completes_consent_before_it_reshows_the_blob() {
+    fn a_raced_approve_completes_consent_before_it_answers() {
         use stellar_agent_core::approval::{
             AttestationBinding, ConsentAuthorization, protected_fixtures::ATTESTATION_KEY,
         };
@@ -4924,7 +4984,7 @@ mod tests {
                     Outcome::Unavailable
                 } else {
                     Outcome::AlreadyResolved {
-                        attestation: stored,
+                        consent: ConsentState::Settled,
                     }
                 },
                 "{refuse}"
@@ -4999,17 +5059,14 @@ mod tests {
             approve_shown(&ctx, nonce.clone()),
             RequestIdentity::Local,
         );
-        let Outcome::Attested {
-            attestation: Some(blob),
-            ..
-        } = outcome
-        else {
-            panic!("a testnet payment attests: {outcome:?}")
-        };
+        assert!(
+            matches!(outcome, Outcome::Attested { .. }),
+            "a testnet payment attests: {outcome:?}"
+        );
         assert_eq!(
             apply_decision(&ctx, approve_shown(&ctx, nonce), RequestIdentity::Local),
             Outcome::AlreadyResolved {
-                attestation: Some(blob)
+                consent: ConsentState::Settled
             }
         );
         assert!(recording.calls().is_empty());

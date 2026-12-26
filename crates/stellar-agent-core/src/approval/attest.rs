@@ -741,8 +741,9 @@ fn persist_consent<const STRICT: bool>(
             receipt,
         ),
     };
-    let surfaced = !matches!(entry.kind, ApprovalKind::TrustlineClawbackOptIn { .. });
-    let sealed_receipt = if STRICT && surfaced {
+    // A clawback opt-in has no durable record, so no publication names it.
+    let published = !matches!(entry.kind, ApprovalKind::TrustlineClawbackOptIn { .. });
+    let sealed_receipt = if STRICT && published {
         receipt
             .map(|receipt| {
                 receipt
@@ -801,7 +802,10 @@ fn persist_consent<const STRICT: bool>(
             )
             .map_err(|e| record_error(&e))?,
     }
-    Ok((surfaced.then(|| URL_SAFE_NO_PAD.encode(blob)), outbox_row))
+    let attestation = store
+        .get(&entry.approval_nonce)
+        .and_then(PendingApproval::attestation_for_agent);
+    Ok((attestation, outbox_row))
 }
 
 /// Supplies a validated standard subject and its ordinary consent row.
@@ -896,10 +900,9 @@ pub enum ConsentAuthorization<'a> {
 /// Computes and persists the operator's attestation (or recorded consent) for
 /// a pending approval, dispatching on [`ApprovalKind`].
 ///
-/// Returns `None` for `ToolsetFirstInvokeGate` and `TrustlineClawbackOptIn`,
-/// whose gates read the recorded consent from the store directly and take no
-/// attestation argument. Every other attestable kind returns `Some` with its
-/// base64url attestation.
+/// Returns the base64url attestation of a `RuleProposalSimulated` entry, which
+/// [`PendingApproval::attestation_for_agent`] gives, and `None` for every other
+/// kind: their gates read the recorded consent from the wallet's own store.
 ///
 /// Stored destination validation through [`super::verify_stored_destination`]
 /// runs before authorization dispatch. After that check, each authorization
@@ -1000,7 +1003,8 @@ pub fn attest_and_persist(
     .map(|(attestation, _)| attestation)
 }
 
-/// Attests consent and returns its surfaced attestation and optional queued row reference.
+/// Attests consent and returns the attestation of a rule proposal and the
+/// optional queued row reference.
 ///
 /// Durable producers retain the reference for delivery enforcement by consumers.
 /// Direct rows return no reference. The compatibility wrapper uses ordinary append.
@@ -1077,13 +1081,9 @@ fn attest_and_persist_impl<const STRICT: bool>(
     let (key_arr, now_ms) = prepare_attestation(store, entry, key_bytes, binding)?;
     let profile = binding.profile_name;
 
-    // `Some(blob)` is the attestation the agent surface must present to the
-    // matching `*_commit` tool; `None` for approval kinds whose gate reads the
-    // recorded consent from the store and takes no attestation argument.
-    //
     // Every arm writes the consent row before it persists anything, so an
     // approval never takes effect without its row.
-    let surfaced_attestation = match &entry.kind {
+    let attested = match &entry.kind {
         ApprovalKind::X402Payment {
             intent_digest,
             root_invocation_xdr,
@@ -1237,7 +1237,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
             );
 
             // The first-invoke gate reads the persisted grant from the grant
-            // store at re-invoke time; the agent presents no attestation here.
+            // store at re-invoke time.
             (None, outbox_row)
         }
         ApprovalKind::TrustlineClawbackOptIn {
@@ -1322,7 +1322,7 @@ fn attest_and_persist_impl<const STRICT: bool>(
         }
     };
 
-    Ok(surfaced_attestation)
+    Ok(attested)
 }
 
 pub(super) fn rejected_error() -> WalletError {
@@ -2607,7 +2607,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn attest_and_persist_payment_records_hmac_and_surfaces_blob() {
+    fn attest_and_persist_payment_records_hmac_and_returns_no_blob() {
         keyring_mock::install().unwrap();
         let svc = "stellar-agent-attestation-core-test-payment";
         let raw_key = seed_key_32(svc, "default");
@@ -2645,11 +2645,12 @@ mod tests {
             |_req, _key| Err("must not be called for PaymentSimulated".to_owned()),
         )
         .unwrap();
-        let surfaced_blob = surfaced.expect("PaymentSimulated must surface its attestation blob");
+        assert_eq!(
+            surfaced, None,
+            "the agent sends no attestation of a payment"
+        );
 
         let final_entry = store.get(&nonce).unwrap();
-        let blob_b64 = final_entry.attestation_blob_b64.as_ref().unwrap();
-        assert_eq!(surfaced_blob, *blob_b64);
 
         let sha256_bytes = decode_sha256_hex(&envelope_sha256_hex).unwrap();
         let expected = compute_attestation_v4(
@@ -2661,11 +2662,7 @@ mod tests {
             &final_entry.attested_lifetime(),
             &AttestedApprover::Local,
         );
-        let persisted_bytes: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(blob_b64)
-            .unwrap()
-            .try_into()
-            .unwrap();
+        let persisted_bytes = final_entry.decoded_attestation_blob().unwrap();
         assert_eq!(persisted_bytes, expected);
         assert_cross_bindings_refused(&raw_key, final_entry, &sha256_bytes, &persisted_bytes);
     }
@@ -3263,7 +3260,11 @@ mod tests {
                 assert_eq!(stored.attested_approver.as_ref(), Some(&approver));
                 assert!(stored.mainnet_presence.is_none());
                 assert!(stored.consent_publication.is_none());
-                assert_eq!(blob, (kind != "TrustlineClawbackOptIn").then_some(expected));
+                assert_eq!(
+                    blob,
+                    (kind == "RuleProposalSimulated").then_some(expected),
+                    "{kind}: the agent sends only the attestation of a rule proposal"
+                );
                 assert!(row.is_none());
                 let log = std::fs::read_to_string(dir.path().join("audit/audit.jsonl")).unwrap();
                 let rows: Vec<serde_json::Value> = decode_audit_rows(&log)
@@ -3423,7 +3424,7 @@ mod tests {
                     assert_eq!(stored.attestation_version, 5);
                     let clawback =
                         matches!(entry.kind, ApprovalKind::TrustlineClawbackOptIn { .. });
-                    assert_eq!(surfaced.is_some(), !clawback);
+                    assert_eq!(surfaced, None);
                     assert_eq!(row.is_some(), strict && queued);
                     assert_eq!(stored.consent_publication.is_some(), strict && !clawback);
                     if strict && !clawback {
@@ -3585,16 +3586,16 @@ mod tests {
             |_, _| panic!("value consent"),
         )
         .unwrap();
-        assert!(blob.is_some());
+        assert!(blob.is_none());
         assert!(row.is_none());
         drop(store);
         let reopened = PendingApprovalStore::open(path).unwrap();
-        assert_eq!(
+        assert!(
             reopened
                 .get(&entry.approval_nonce)
                 .unwrap()
-                .attestation_blob_b64,
-            blob
+                .attestation_blob_b64
+                .is_some()
         );
         assert_eq!(consent_rows(&dir).len(), 1);
     }
@@ -3701,11 +3702,7 @@ mod tests {
                     assert_eq!(digest, (1, *reference.digest()), "{kind}");
                     assert_eq!((reference.generation(), reference.sequence()), (0, 1));
                 }
-                let expected = !matches!(
-                    entry.kind,
-                    ApprovalKind::ToolsetFirstInvokeGate { .. }
-                        | ApprovalKind::TrustlineClawbackOptIn { .. }
-                );
+                let expected = matches!(entry.kind, ApprovalKind::RuleProposalSimulated { .. });
                 assert_eq!(surfaced.is_some(), expected, "{kind}");
             }
             let dir = TempDir::new().unwrap();
@@ -4473,7 +4470,7 @@ mod tests {
     }
 
     #[test]
-    fn trustline_attest_persist_reload_returns_verifiable_blob() {
+    fn trustline_attest_persist_reload_keeps_a_verifiable_blob() {
         for operator in [None, Some("dHJ1c3RsaW5lLW9wZXJhdG9y")] {
             let approver = match operator {
                 Some(id) => AttestedApprover::Remote {
@@ -4491,7 +4488,7 @@ mod tests {
             let mut writer = test_audit_writer(&dir);
             let key = [42; 32];
             let binding = crate::approval::AttestationBinding::new("default", "stellar:testnet");
-            let blob = attest_and_persist(
+            attest_and_persist(
                 &mut store,
                 &entry,
                 &key,
@@ -4505,15 +4502,13 @@ mod tests {
                 ConsentAuthorization::Standard(&approver),
                 |_, _| panic!("trustlines do not mint grants"),
             )
-            .unwrap()
             .unwrap();
             drop(store);
             let reopened = PendingApprovalStore::open(path).unwrap();
             let persisted = reopened.get(&entry.approval_nonce).unwrap();
-            assert_eq!(persisted.attestation_blob_b64.as_ref(), Some(&blob));
             assert_eq!(persisted.attestation_version, 4);
             assert!(persisted.attested_approver.as_ref() == Some(&approver));
-            let bytes: [u8; 32] = URL_SAFE_NO_PAD.decode(&blob).unwrap().try_into().unwrap();
+            let bytes = persisted.decoded_attestation_blob().unwrap();
             let ApprovalKind::TrustlineSimulated {
                 envelope_xdr_b64, ..
             } = &entry.kind
@@ -4852,13 +4847,14 @@ mod tests {
             |_, _| panic!("no toolset grant"),
         )
         .unwrap();
+        assert!(blob.is_none());
         assert!(row.is_none());
         let persisted = store.get(&entry.approval_nonce).unwrap().clone();
         drop(store);
         let reopened = PendingApprovalStore::open(path).unwrap();
         let stored = reopened.get(&entry.approval_nonce).unwrap();
         assert_eq!(stored.attestation_version, 5);
-        assert_eq!(stored.attestation_blob_b64, blob);
+        assert_eq!(stored.attestation_blob_b64, persisted.attestation_blob_b64);
         let receipt = stored.mainnet_presence.as_ref().unwrap();
         assert_eq!(
             serde_json::to_value(receipt).unwrap()["request_id"],
@@ -5656,7 +5652,7 @@ mod tests {
             store
                 .insert(entry.clone(), timefmt::now_unix_ms().unwrap())
                 .unwrap();
-            let blob = attest_and_persist(
+            attest_and_persist(
                 &mut store,
                 &entry,
                 &[0x42; 32],
@@ -5666,10 +5662,9 @@ mod tests {
                 ConsentAuthorization::Standard(&AttestedApprover::Local),
                 |_, _| panic!("no grant"),
             )
-            .unwrap()
             .unwrap();
-            let blob: [u8; 32] = URL_SAFE_NO_PAD.decode(&blob).unwrap().try_into().unwrap();
             let stored = store.get(&entry.approval_nonce).unwrap();
+            let blob = stored.decoded_attestation_blob().unwrap();
             assert_eq!(
                 blob,
                 compute_attestation_v4(

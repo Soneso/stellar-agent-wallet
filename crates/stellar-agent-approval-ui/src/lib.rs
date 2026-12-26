@@ -107,11 +107,11 @@ pub use stellar_agent_loopback_http::{LoopbackFamily, PairBindError};
 // two copies. The browser-side half is served by both servers at
 // `/static/app-shared.js`; the server-side half renders the decision card.
 pub use templates::{
-    DETAIL_STYLE, DetailSurface, INBOX_STYLE, INCONSISTENT_MESSAGE, INCONSISTENT_NOTICE,
-    SIMULATED_FEE_NOTE, approve_button_label, asset_code, escape_value, html_escape,
-    kind_is_approvable, kind_pill, pending_json_value, render_context_header_html,
-    render_detail_page_with, render_expiry_html, render_inbox_shell, render_not_found_page,
-    render_rule_proposal_definition_html, render_summary_html,
+    ConsentState, DETAIL_STYLE, DetailSurface, INBOX_STYLE, INCONSISTENT_MESSAGE,
+    INCONSISTENT_NOTICE, INCONSISTENT_RECORDED_NOTICE, SIMULATED_FEE_NOTE, approve_button_label,
+    asset_code, escape_value, html_escape, kind_is_approvable, kind_pill, pending_json_value,
+    render_context_header_html, render_detail_page_with, render_expiry_html, render_inbox_shell,
+    render_not_found_page, render_rule_proposal_definition_html, render_summary_html,
 };
 pub use web::APP_SHARED_JS;
 

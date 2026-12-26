@@ -265,21 +265,20 @@ handshake:
    link, and remote approval runs only at that origin. The operator reviews the
    wallet-rendered summary before consenting. See
    `references/approvals-and-audit.md` for all three surfaces.
-2. That step returns an `approval_attestation`, an HMAC blob bound to that
-   exact envelope. The operator relays it to you.
-3. Re-invoke `stellar_pay_commit` with `approval_nonce` and `approval_attestation`
-   added. The wallet verifies the attestation, then signs and submits.
+2. Re-invoke `stellar_pay_commit` with `approval_nonce` added. The wallet
+   verifies the approval it recorded, then signs and submits.
 
 MCP mints no attestation. `stellar_approval_status` inspects an approval by its
 nonce without consuming it. On `policy.approval_required`, ask the
-operator to approve, then retry the commit with the attestation. Do not invoke
+operator to approve, then retry the commit with `approval_nonce`. Keep that
+nonce to yourself: whoever sends it can release the approved action once. Do not invoke
 CLI approval yourself or retry blindly.
 
 MPP prepare stops on a denial or error. Otherwise it records a request
 if approval is required for prepare or `stellar_mpp_charge_commit`.
 Its preview returns the nonce as
 `authorization.approval_id`. After the operator approves that nonce,
-`stellar_mpp_charge_commit` reads the recorded attestation, so you pass none.
+`stellar_mpp_charge_commit` reads the recorded approval, so you pass no approval nonce.
 
 ## 4. Accounts and trustlines
 
@@ -519,8 +518,8 @@ result. Query `stellar_mpp_authorization_status`, record the host receipt, and
 reconcile the transaction. Keep credential and receipt values out of logs.
 
 **`policy.approval_required` is not a transient error.** It means the operator
-must approve and relay the `approval_attestation`. Retrying the commit unchanged
-will keep failing.
+must approve. Retrying the commit before that, or without `approval_nonce`, will
+keep failing.
 
 **Mainnet actions require operator setup and approval.** Mainnet consent
 requires a verified passkey assertion from an approval credential in the

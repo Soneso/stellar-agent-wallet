@@ -156,7 +156,7 @@ pub struct StellarTrustlineArgs {
 ///   "envelope_xdr": "<base64 from simulate>"
 /// }
 /// ```
-#[derive(Clone, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarTrustlineCommitArgs {
     /// CAIP-2 chain identifier (same as simulate step).
@@ -194,41 +194,11 @@ pub struct StellarTrustlineCommitArgs {
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
-    /// HMAC-SHA256 attestation blob (URL-safe base64 no-pad, 32 bytes).
-    ///
-    /// Written by `stellar-agent approve --id <approval_nonce> --profile <name>` after the
-    /// operator approves. On standard testnet the operator confirms at a terminal or in
-    /// the `approve serve` page. On protected profiles the operator approves with a verified
-    /// passkey assertion, in the local browser or at the signed approval
-    /// origin. Required alongside `approval_nonce` when policy
-    /// requires approval.
-    #[serde(default)]
-    pub approval_attestation: Option<String>,
     /// The preparation's business id. Required on a protected profile.
     /// A different id refuses with
     /// `operation.business_id_mismatch`.
     #[serde(default)]
     pub business_id: Option<String>,
-}
-
-/// Prints every field but the attestation, which shows only whether it is
-/// set: the attestation is the operator's approval credential.
-impl std::fmt::Debug for StellarTrustlineCommitArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StellarTrustlineCommitArgs")
-            .field("chain_id", &self.chain_id)
-            .field("from", &self.from)
-            .field("nonce", &self.nonce)
-            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
-            .field("envelope_xdr", &self.envelope_xdr)
-            .field("approval_nonce", &self.approval_nonce)
-            .field("business_id", &self.business_id)
-            .field(
-                "approval_attestation",
-                &crate::tools::common::AttestationPresence(&self.approval_attestation),
-            )
-            .finish()
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -839,8 +809,7 @@ impl WalletServer {
                        that intent at the prepared fee. After compaction, supply the envelope \
                        to compare terms or query stellar_transaction_status. Every \
                        other commit requires them and verifies the nonce. Also pass \
-                       approval_nonce and approval_attestation when the simulate step \
-                       returned an approval block. Pass business_id on a protected profile. Checks \
+                       approval_nonce when the simulate step returned an approval block. Pass business_id on a protected profile. Checks \
                        the envelope and issuer consent under current policy, \
                        obtains the cross-check witness, signs via keyring, and submits. \
                        A matching balance_floor rule adds an endpoint readiness \
@@ -1626,30 +1595,6 @@ pub(crate) mod tests {
                 .starts_with("approval.store_error: open failed:"),
             "{err:?}"
         );
-    }
-
-    /// `Debug` shows whether the attestation is set and never its value; every
-    /// other field prints as usual.
-    #[test]
-    fn commit_args_debug_hides_the_attestation() {
-        let args: StellarTrustlineCommitArgs = match serde_json::from_value(serde_json::json!({
-            "chain_id":"stellar:testnet", "from":"GSOURCE",
-            "nonce": "commit-nonce", "expires_at_unix_ms": 1, "envelope_xdr": "AAAA",
-            "approval_nonce": "approval-nonce", "approval_attestation": "SENTINEL-ATTESTATION"
-        })) {
-            Ok(args) => args,
-            Err(error) => panic!("{error}"),
-        };
-        let printed = format!("{args:?}");
-        assert!(!printed.contains("SENTINEL-ATTESTATION"), "{printed}");
-        assert!(
-            printed.contains("approval_attestation: Some(<set>)"),
-            "{printed}"
-        );
-        assert!(printed.contains("approval-nonce") && printed.contains("commit-nonce"));
-        let mut absent = args.clone();
-        absent.approval_attestation = None;
-        assert!(format!("{absent:?}").contains("approval_attestation: None"));
     }
 
     /// An asset the denomination resolver refuses yields the refusal envelope

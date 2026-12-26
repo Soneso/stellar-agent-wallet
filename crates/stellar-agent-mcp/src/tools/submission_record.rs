@@ -443,7 +443,10 @@ where
     let restricted = restriction.is_some();
     if let Some(guard) = guard {
         let authority = authority.ok_or_else(|| {
-            super::common::approval_required_indistinguishable(&record.profile_name)
+            super::common::approval_required_indistinguishable(
+                &record.profile_name,
+                super::common::SENDS_NONCE,
+            )
         })?;
         let audit = audit.ok_or_else(|| {
             super::common::business_error_result(
@@ -2413,7 +2416,7 @@ mod tests {
         if tool == "stellar_trustline" {
             let again = call_direct(server, tool, args.clone()).await;
             let opt_in = repeated_opt_in_request(server, &prepared, &again);
-            attest_with(server, &opt_in, "operator", "stellar:testnet", true);
+            attest_with(server, &opt_in, "stellar:testnet", true);
             prepared = call_direct(server, tool, args.clone()).await;
             assert_eq!(
                 value(&prepared)["ok"],
@@ -2535,8 +2538,7 @@ mod tests {
                     .clone();
                 let mut args = case.args.clone();
                 args["approval_nonce"] = nonce.into();
-                args["approval_attestation"] =
-                    attest_with(&server, &entry, "operator", "stellar:testnet", true).into();
+                attest_with(&server, &entry, "stellar:testnet", true);
                 let mut committed_ms = prepared_ms;
                 if by_envelope {
                     for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
@@ -2671,8 +2673,7 @@ mod tests {
                 };
                 assert_eq!(envelope_xdr_b64, approved_xdr, "{context}: stored entry");
                 args["approval_nonce"] = nonce.into();
-                args["approval_attestation"] =
-                    attest_with(&server, &entry, "operator", "stellar:testnet", true).into();
+                attest_with(&server, &entry, "stellar:testnet", true);
                 let mut committed_ms = prepared_ms;
                 if by_envelope {
                     for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {

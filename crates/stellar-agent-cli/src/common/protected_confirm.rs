@@ -1035,7 +1035,7 @@ fn verify_committed(
         Some((intent, decision)) => verify_durable_intent_approval(
             facts.as_ref(),
             Some(check.operation.id().as_bytes()),
-            presented,
+            Some(presented),
             profile,
             name,
             intent,
@@ -1046,7 +1046,7 @@ fn verify_committed(
         None => verify_durable_approval(
             facts.as_ref(),
             Some(check.operation.id().as_bytes()),
-            presented,
+            Some(presented),
             profile,
             name,
             &check.expected,

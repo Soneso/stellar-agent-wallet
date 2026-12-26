@@ -965,11 +965,12 @@ async fn an_unknown_field_in_toolset_args_refuses_before_the_gate() {
     for field in ["nonce", "expires_at_unix_ms", "envelope_xdr"] {
         payment.as_object_mut().unwrap().remove(field);
     }
-    let with_memo = |args: &serde_json::Value| {
+    let with_field = |args: &serde_json::Value, field: &str| {
         let mut args = args.clone();
-        args["memo"] = json!("invoice-42");
+        args[field] = json!("invoice-42");
         args
     };
+    let with_memo = |args: &serde_json::Value| with_field(args, "memo");
     let call = async |action: &str, args: serde_json::Value| {
         super::rejected_client_input::tool_response_on(
             h.server.clone(),
@@ -991,18 +992,25 @@ async fn an_unknown_field_in_toolset_args_refuses_before_the_gate() {
         (
             ACTION,
             &commit,
-            "amount, amount_in_stroops, approval_attestation, approval_nonce, \
-             asset, business_id, chain_id, destination, envelope_xdr, \
-             expires_at_unix_ms, memo_hash_hex, memo_id, memo_return_hex, \
-             memo_text, nonce, source",
+            "amount, amount_in_stroops, approval_nonce, asset, business_id, \
+             chain_id, destination, envelope_xdr, expires_at_unix_ms, \
+             memo_hash_hex, memo_id, memo_return_hex, memo_text, nonce, source",
         ),
     ] {
-        let response = call(action, with_memo(args)).await;
-        assert_eq!(response["result"]["isError"], true, "{response}");
-        assert_eq!(
-            response["result"]["content"][0]["text"],
-            format!("{action}: unknown field \"memo\"; allowed fields: {allowed}")
-        );
+        for field in ["memo", "approval_attestation"] {
+            // Only the commit takes a nonce, so only it names what to send.
+            let reason = if (action, field) == (ACTION, "approval_attestation") {
+                ". The wallet reads the recorded approval itself; send approval_nonce only."
+            } else {
+                ""
+            };
+            let response = call(action, with_field(args, field)).await;
+            assert_eq!(response["result"]["isError"], true, "{response}");
+            assert_eq!(
+                response["result"]["content"][0]["text"],
+                format!("{action}: unknown field \"{field}\"; allowed fields: {allowed}{reason}")
+            );
+        }
     }
     assert!(h.engine.evaluations().is_empty());
     for action in ["no_such_action", "stellar_approval_status"] {
@@ -1536,8 +1544,8 @@ async fn composition_bounds_ties_and_denials() {
 /// A composed approval requirement without a proof queues once, under the
 /// composed interval, before any nonce use or send. A repeat and a direct
 /// preparation of the same envelope reuse that approval, and the attested
-/// proof then submits once under the original nonce. A proof with one half
-/// missing queues nothing.
+/// request then submits once under the original nonce. An unknown nonce
+/// queues nothing.
 #[tokio::test]
 #[serial]
 async fn composed_approval_queues_before_the_nonce_and_submits_with_its_proof() {
@@ -1551,20 +1559,20 @@ async fn composed_approval_queues_before_the_nonce_and_submits_with_its_proof() 
         .decide("stellar_pay_commit", approval("routed", 300));
     h.engine
         .decide("stellar_toolset_invoke", approval("outer", 120));
-    // Half a proof refuses as the direct commit does and queues nothing.
-    for half in ["approval_nonce", "approval_attestation"] {
-        let mut partial = args.clone();
-        partial[half] = json!("A".repeat(43));
-        let refused = h.commit(&partial, DEST_G, AMOUNT).await;
-        let direct = h.direct_commit(&partial).await;
-        assert_eq!(code(&refused), "policy.approval_required", "{refused}");
-        assert_eq!(refused["error"], direct["error"], "{half}");
-        assert!(h.pending().is_empty(), "{half}");
-    }
-    let mut queued = Vec::new();
+    // An unknown nonce refuses as the direct commit does and queues nothing.
+    let mut unknown = args.clone();
+    unknown["approval_nonce"] = json!("A".repeat(43));
+    let refused = h.commit(&unknown, DEST_G, AMOUNT).await;
+    let direct = h.direct_commit(&unknown).await;
+    assert_eq!(code(&refused), "policy.approval_required", "{refused}");
+    assert_eq!(refused["error"], direct["error"]);
+    assert!(refused["error"].get("details").is_none(), "{refused}");
+    assert!(h.pending().is_empty());
+    let (mut queued, mut blocks) = (Vec::new(), Vec::new());
     for _ in 0..2 {
         let body = h.commit(&args, DEST_G, AMOUNT).await;
         assert_eq!(code(&body), "policy.approval_required", "{body}");
+        blocks.push(body["error"]["details"]["approval"].clone());
         let pending = h.pending();
         assert_eq!(pending.len(), 1);
         queued.push((
@@ -1586,11 +1594,15 @@ async fn composed_approval_queues_before_the_nonce_and_submits_with_its_proof() 
     let again = h.prepare(DEST_G, AMOUNT).await;
     assert_eq!(again["envelope_xdr"], prepared["envelope_xdr"]);
     assert_eq!(again["approval"]["approval_nonce"], json!(queued[0].0));
+    assert_eq!(
+        blocks,
+        [again["approval"].clone(), again["approval"].clone()]
+    );
     assert_eq!(h.pending().len(), 1);
 
     let envelope = prepared["envelope_xdr"].as_str().unwrap();
     args["approval_nonce"] = json!(queued[0].0);
-    args["approval_attestation"] = json!(h.attest(&queued[0].0, envelope));
+    h.attest(&queued[0].0, envelope);
     let body = h.commit(&args, DEST_G, AMOUNT).await;
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(h.sends().await, 1);
@@ -1668,8 +1680,7 @@ async fn approved_context_commit_consumes_its_approval_after_the_lease_drops() {
         assert_eq!(code(&body), "policy.approval_required", "{origin}: {body}");
         let nonce = h.pending()[0].approval_nonce.clone();
         args["approval_nonce"] = json!(nonce);
-        args["approval_attestation"] =
-            json!(h.attest(&nonce, prepared["envelope_xdr"].as_str().unwrap()));
+        h.attest(&nonce, prepared["envelope_xdr"].as_str().unwrap());
         let store = h.approval.path().join(format!("{}.toml", h.name));
         let consumed = move |nonce: &str| {
             PendingApprovalStore::open(store.clone())
@@ -1765,7 +1776,6 @@ async fn legacy_unbound_approval_is_accepted_when_policy_requires_it() {
     h.engine
         .decide("stellar_pay_commit", approval("routed", 600));
     args["approval_nonce"] = json!(nonce);
-    args["approval_attestation"] = json!(attestation);
     let body = h.commit(&args, DEST_G, AMOUNT).await;
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(h.sends().await, 1);
@@ -2034,7 +2044,7 @@ async fn context_proof_is_bounded_by_the_composed_interval_and_renews_after_rete
     );
     let mut proven = proofless.clone();
     proven["approval_nonce"] = json!(first[0].approval_nonce);
-    proven["approval_attestation"] = json!(h.attest(&first[0].approval_nonce, envelope));
+    h.attest(&first[0].approval_nonce, envelope);
 
     for (instant, case) in [
         (now - 1, "before the consent was created"),
@@ -2067,7 +2077,7 @@ async fn context_proof_is_bounded_by_the_composed_interval_and_renews_after_rete
     );
     let mut renewed_proof = proofless.clone();
     renewed_proof["approval_nonce"] = json!(renewed[0].approval_nonce);
-    renewed_proof["approval_attestation"] = json!(h.attest(&renewed[0].approval_nonce, envelope));
+    h.attest(&renewed[0].approval_nonce, envelope);
     let body = h.commit(&renewed_proof, DEST_G, AMOUNT).await;
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(h.sends().await, 1);

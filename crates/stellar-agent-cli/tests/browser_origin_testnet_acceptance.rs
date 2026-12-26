@@ -74,8 +74,8 @@ use stellar_agent_approval_ui::{
 };
 use stellar_agent_core::{
     approval::{
-        ApprovalContext, PendingApprovalStore, RemoteApprovalAuthority, presence::PRESENCE_RP_ID,
-        subject::SubjectKind,
+        APPROVED_MESSAGE, ApprovalContext, PendingApprovalStore, RemoteApprovalAuthority,
+        presence::PRESENCE_RP_ID, subject::SubjectKind,
     },
     profile::{Profile, loader, owner_key::OwnerKeyContext, schema::ProviderRole},
     protected::verified_policy::VerifiedPolicy,
@@ -99,6 +99,10 @@ const FOREIGN_RP_HOST: &str = "foreign.example.invalid";
 const DEMO_DESTINATION: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
 const DEMO_AMOUNT_STROOPS: i64 = 10_000_000;
 const DEMO_TTL_MS: u64 = 600_000;
+/// What the consent page shows for a canceled ceremony: the authenticator
+/// declined user verification, or the operator canceled. A browser without
+/// WebAuthn gets another text, which also ends in "no approval is recorded.".
+const CEREMONY_CANCELED: &str = "Protected consent is canceled; no approval is recorded.";
 
 /// Counts every WebAuthn assertion request and POST before any click runs.
 const DRIVER_COUNTER: &str = r"(() => {
@@ -1606,7 +1610,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     )
                     .await?;
                     click_selector(iso_page, "#presence-approve").await?;
-                    wait_text_contains(iso_page, "presence-result", "Status: attested").await?;
+                    wait_text_contains(iso_page, "presence-result", APPROVED_MESSAGE).await?;
                     let control_same_origin_verified =
                         PendingApprovalStore::open(control_store_path)
                             .map_err(|_| refused("isolated_controls", "store_failed"))?
@@ -1882,12 +1886,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                                 .map_err(|_| refused("browser", "uv_toggle_failed"))?;
                                 let click_res = async {
                                     click_selector(page, "#presence-approve").await?;
-                                    wait_text_contains(
-                                        page,
-                                        "presence-result",
-                                        "no approval is recorded.",
-                                    )
-                                    .await?;
+                                    wait_text_contains(page, "presence-result", CEREMONY_CANCELED)
+                                        .await?;
                                     Ok(())
                                 }
                                 .await;
@@ -2164,7 +2164,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     .map_err(|_| refused("browser", "uv_toggle_failed"))?;
                 let uv_flow = async {
                     click_selector(page, "#presence-approve").await?;
-                    wait_text_contains(page, "presence-result", "no approval is recorded.").await?;
+                    wait_text_contains(page, "presence-result", CEREMONY_CANCELED).await?;
                     let uv_off_refused_without_consent = consent::verify_no_consent_recorded(
                         profile,
                         profile_name,
@@ -2183,7 +2183,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     let _ =
                         wait_ready_without_ceremony(page, BrowserWaitStep::InboxUvOnReady).await?;
                     click_selector(page, "#presence-approve").await?;
-                    wait_text_contains(page, "presence-result", "Status: attested").await?;
+                    wait_text_contains(page, "presence-result", APPROVED_MESSAGE).await?;
                     let rp_id_observed = eval_string(page, "window.__presenceRpId || ''").await?;
                     let uv_required_get_invoked =
                         eval_string(page, "window.__presenceUv || ''").await? == "required";
@@ -2420,7 +2420,9 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                         )
                         .is_ok();
                 click_selector(page, "#presence-reject").await?;
-                wait_text_contains(page, "presence-result", "rejected").await?;
+                // A refusal reads `Not recorded: rejected`; only an accepted
+                // rejection shows its status.
+                wait_text_contains(page, "presence-result", "Status: rejected").await?;
                 Ok(cookie_only_reject_refused)
             }
             .await;
@@ -2474,12 +2476,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 let _ =
                     wait_ready_without_ceremony(page, BrowserWaitStep::OneshotCancelReady).await?;
                 click_selector(page, "#presence-cancel").await?;
-                wait_text_contains(
-                    page,
-                    "presence-result",
-                    "canceled; no approval is recorded.",
-                )
-                .await?;
+                wait_text_contains(page, "presence-result", CEREMONY_CANCELED).await?;
                 Ok(())
             }
             .await;

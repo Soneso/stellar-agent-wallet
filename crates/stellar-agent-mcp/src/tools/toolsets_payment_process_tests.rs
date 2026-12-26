@@ -261,13 +261,9 @@ async fn public_payment_crashes_preserve_recovery_at_every_durable_write() {
                 store.get(nonce).unwrap().clone()
             };
             args["approval_nonce"] = nonce.into();
-            args["approval_attestation"] = entry
-                .attestation_blob_b64
-                .clone()
-                .unwrap_or_else(|| {
-                    Fixture::attest_server(&server, &entry, "operator", "stellar:mainnet")
-                })
-                .into();
+            if entry.attestation_blob_b64.is_none() {
+                Fixture::attest_server(&server, &entry, "stellar:mainnet");
+            }
             call(&server, "stellar_pay_commit", args, route).await
         } else {
             prepared
@@ -524,8 +520,7 @@ async fn public_stale_process_gate_cannot_overwrite_a_competing_payment() {
             store.get(nonce).unwrap().clone()
         };
         args["approval_nonce"] = nonce.into();
-        args["approval_attestation"] =
-            Fixture::attest_server(&server, &entry, "operator", "stellar:mainnet").into();
+        Fixture::attest_server(&server, &entry, "stellar:mainnet");
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         server.payment_proof_barrier = Some((barrier.clone(), arrivals.clone()));
@@ -628,7 +623,7 @@ async fn public_stale_process_gate_cannot_overwrite_a_competing_payment() {
         let first_entry = run.pending().pop().unwrap();
         let mut commit = run.commit_args(first_args, &prepared);
         commit["approval_nonce"] = first_entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&first_entry).into();
+        run.f.attest(&first_entry);
         let mut rival = Tool::Pay.prepare_args(&run.f);
         rival["amount_in_stroops"] = "50".into();
         rival["memo_id"] = 2.into();
@@ -705,7 +700,7 @@ async fn public_stale_process_gate_cannot_overwrite_a_competing_payment() {
             .unwrap();
         let mut commit = run.commit_args(independent, &prepared);
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entry).into();
+        run.f.attest(&entry);
         let result = run.invoke("stellar_pay_commit", commit).await;
         assert_eq!(
             result["ok"], true,
@@ -976,7 +971,7 @@ async fn public_consumed_preparation_refuses_before_queueing() {
     network.set(now + 2_000);
     policy.set(now + 2_000);
     commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     let sent = run.invoke("stellar_pay_commit", commit).await;
     assert_eq!(sent["error"]["code"], "submission.tx_timeout", "{sent}");
     assert_eq!(run.control.sent().len(), 1);

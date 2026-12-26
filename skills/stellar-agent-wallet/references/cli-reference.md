@@ -1610,7 +1610,7 @@ With `--open-by-operator`, a signed-origin policy on either protected chain refu
 | `--profile <NAME>` | Profile whose attestation key + pending-approval store to use (resolves `--profile` → env → `default`) |
 | `--yes` | Non-interactive auto-approve on a standard testnet profile; the summary is still printed. Mainnet refuses with `approve.yes_refused_on_mainnet`; protected testnet refuses with `approval.presence_required`. Both refuse before store access. |
 
-On a protected profile the command prints the summary and reads no terminal input. When the verified policy configures `approval_origin`, it prints the signed-origin approval link to stderr, on mainnet and protected testnet alike. Otherwise it opens the local passkey page. On a standard-testnet profile it interactively prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. Exits `1` when the nonce is unknown, expired, already attested, created by a different local user, denied, or on I/O error. On a protected profile, a payment, claim, trustline, or x402 approval without an authenticated durable record refuses with `approval.not_found`. A revoked, spent, or expired durable record refuses with `approval.revoked`, `approval.consumed`, or `approval.expired`. For payment-style approvals the response returns `approval_attestation` (the HMAC blob the agent must pass as the `approval_attestation` argument to the matching `*_commit` tool); omitted for kinds whose gate reads recorded consent directly (toolset first-invoke grants, trustline clawback opt-ins).
+On a protected profile the command prints the summary and reads no terminal input. When the verified policy configures `approval_origin`, it prints the signed-origin approval link to stderr, on mainnet and protected testnet alike. Otherwise it opens the local passkey page. On a standard-testnet profile it interactively prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. Exits `1` when the nonce is unknown, expired, already attested, created by a different local user, denied, or on I/O error. On a protected profile, a payment, claim, trustline, or x402 approval without an authenticated durable record refuses with `approval.not_found`. A revoked, spent, or expired durable record refuses with `approval.revoked`, `approval.consumed`, or `approval.expired`. For a smart account rule proposal the response returns `approval_attestation`, which `stellar_rule_create_commit` takes. Every other approval prints `Approved. Repeat the request, or tell your agent to go on.` on stderr, and the agent repeats its call with the approval nonce alone.
 
 The `approval_attested` row is written, or queued, before the approval is persisted. `audit` is `"written"`, or `"queued"` when a running MCP server holds the audit writer. The server appends the queued row to the log before any process loads a signing key for the approved action, unless the drain defers the batch; a protected consumption then refuses. The command exits `1` and persists nothing beside a process that does not drain the outbox (`audit.chain_key_unavailable` with the sub-code `audit.writer_locked` in its message) and on any other audit failure.
 
@@ -1626,7 +1626,7 @@ An enforced kind additionally requires exact Delivered evidence before use.
 For an enforced kind, recoverable delivery and evidence errors retry the existing grant without another ceremony.
 
 ```json
-{"ok":true,"data":{"approval_nonce":"ABCxyzNonce","attested":true,"process_uid":"501","expires_at_unix_ms":1717000000000,"approval_attestation":"q83vEjRWeJq83v...","audit":"written"},"request_id":"..."}
+{"ok":true,"data":{"approval_nonce":"ABCxyzNonce","attested":true,"process_uid":"501","expires_at_unix_ms":1717000000000,"audit":"written"},"request_id":"..."}
 ```
 
 A mainnet success adds `presence` with `method: "webauthn_uv"`, `credential_fingerprint`, and the consent `request_id`.
@@ -2193,13 +2193,13 @@ See the x402 section of the [MCP tools reference](mcp-tools.md#x402).
 This section describes the MCP tool and the approval that releases it.
 
 These approval steps apply to protected profiles and standard testnet.
-Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
+Supply `approval_nonce` when the policy requires approval, on either network.
 On standard testnet, a clock reading before approval creation refuses the approval without consuming it.
 
 When the policy requires approval, the tool queues the payment and returns
 `data.approval` with the approval nonce. Nothing is signed.
-The owner approves with `stellar-agent approve`. The repeated call with
-`approval_nonce` and `approval_attestation` pays.
+The owner approves with `stellar-agent approve`. The repeated call with `approval_nonce` pays.
+Whoever sends that nonce receives the payment, so it belongs to the agent alone.
 Queueing reads no signing seed and runs no SEP-10 exchange.
 
 The approval binds the network, asset, payer, payee including its mux id, and amount.
@@ -2217,15 +2217,15 @@ On a protected profile, if verification runs, a repeated proof of a completed pa
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
 
-On a protected profile, Allow without approval arguments pays in one call under policy authority.
+On a protected profile, Allow without `approval_nonce` pays in one call under policy authority.
 A supplied proof must verify, even under Allow.
-On standard testnet, Allow pays without owner approval and ignores supplied approval arguments for valid terms.
+On standard testnet, Allow pays without owner approval and ignores a supplied `approval_nonce` for valid terms.
 Owner approval is required only when the policy requires it.
 
-Before standard testnet dispatch, a complete approval pair answers `policy.approval_required` for invalid network,
+Before standard testnet dispatch, a call with `approval_nonce` answers `policy.approval_required` for invalid network,
 asset, amount, or payee terms, including a W payee on an unsupported protocol.
 A later protocol refusal keeps `x402.muxed_contract_protocol_unsupported`.
-On standard testnet, without approval arguments, an address mismatch under RequireApproval
+On standard testnet, without `approval_nonce`, an address mismatch under RequireApproval
 answers `policy.approval_required_unsupported`. Nothing is queued or signed.
 On a protected profile, an address mismatch refuses with `x402.invalid_payment_required`
 before the policy decision.

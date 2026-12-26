@@ -1803,14 +1803,13 @@ impl StoredApproval {
         }
     }
 
-    /// Commits the classic row through the server with `attestation`, on a
-    /// ledger that applies the transaction.
-    fn commit(&mut self, attestation: &str) -> Value {
+    /// Commits the classic row through the server with its approval nonce, on
+    /// a ledger that applies the transaction.
+    fn commit(&mut self) -> Value {
         self.ledger.as_ref().unwrap().confirm();
         let (args, data) = &self.prepared;
         let mut commit = commit_args(args.clone(), data);
         commit["approval_nonce"] = json!(self.nonce);
-        commit["approval_attestation"] = json!(attestation);
         let tool = format!("{}_commit", preparation_tool(self.row));
         self.server.as_mut().unwrap().call(&tool, &commit)
     }
@@ -2018,7 +2017,7 @@ async fn every_mcp_row_queues_its_approval_row_until_the_server_exit_drain() {
 
 /// A payment approval of a running server, approved in an inbox started
 /// beside it, with the inbox and its answer. The approval row is queued.
-async fn approved_beside_the_server(case: &str) -> (StoredApproval, InboxChild, Value) {
+async fn approved_beside_the_server(case: &str) -> (StoredApproval, InboxChild) {
     let approval = StoredApproval::new(Row::McpPayCommit, case).await;
     let inbox = InboxChild::start(&approval.home).await;
     let approved = inbox.decide(&approval.nonce, "approve").await;
@@ -2027,7 +2026,7 @@ async fn approved_beside_the_server(case: &str) -> (StoredApproval, InboxChild, 
         (approval.queued(), approval.rows_of("approval_attested")),
         (1, 0)
     );
-    (approval, inbox, approved)
+    (approval, inbox)
 }
 
 /// An inbox started while the server process holds the audit writer queues
@@ -2036,8 +2035,8 @@ async fn approved_beside_the_server(case: &str) -> (StoredApproval, InboxChild, 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn an_inbox_approval_beside_the_server_commits_there() {
-    let (mut approval, _inbox, approved) = approved_beside_the_server("inbox-beside").await;
-    let committed = approval.commit(approved["attestation"].as_str().unwrap());
+    let (mut approval, _inbox) = approved_beside_the_server("inbox-beside").await;
+    let committed = approval.commit();
     assert_eq!(committed["ok"], true, "{committed}");
     assert_eq!(approval.ledger.as_ref().unwrap().sends(), 1, "{committed}");
     assert_eq!(
@@ -2054,7 +2053,7 @@ async fn an_inbox_approval_beside_the_server_commits_there() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_new_server_signs_beside_an_inbox_that_wrote_its_row() {
-    let (mut approval, inbox, _) = approved_beside_the_server("inbox-direct").await;
+    let (mut approval, inbox) = approved_beside_the_server("inbox-direct").await;
     let mut second = prepare_args(Row::McpPayCommit, signer().public());
     second["amount_in_stroops"] = json!("20000000");
     let prepared = approval
@@ -2086,10 +2085,8 @@ async fn a_new_server_signs_beside_an_inbox_that_wrote_its_row() {
 /// Requires that the rejection of `approval` beside its server refuses the
 /// commit, and that the server's exit delivers its one row of `kind`.
 fn assert_rejected_beside_the_server(mut approval: StoredApproval, kind: &str) {
-    use base64::Engine as _;
     assert_eq!((approval.queued(), approval.rows_of(kind)), (1, 0));
-    let attestation = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x5a; 32]);
-    let refused = approval.commit(&attestation);
+    let refused = approval.commit();
     assert_eq!(
         refused["error"]["code"], "policy.approval_rejected",
         "{refused}"

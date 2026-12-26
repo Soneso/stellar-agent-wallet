@@ -373,7 +373,7 @@ impl WalletServer {
             };
             approval_key = match load_attestation_key(&self.profile) {
                 Ok(key) => Some(key),
-                Err(result) => return Ok(result),
+                Err(_) => return Ok(mpp_approval_error()),
             };
         }
         if let Err(error) = verify_pending_approval(

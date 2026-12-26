@@ -31,8 +31,7 @@ const NETWORK: &str = "Test SDF Network ; September 2015";
 
 /// A split-policy payment the operator approved through the real CLI. It
 /// holds the home, the mock RPC and the server that prepared it. It also
-/// holds the prepare result, the commit arguments, the nonce and the
-/// attestation.
+/// holds the prepare result, the commit arguments and the nonce.
 struct SplitPayment {
     server: WalletServer,
     rpc: MockServer,
@@ -42,7 +41,6 @@ struct SplitPayment {
     sim: Value,
     args: Value,
     nonce: String,
-    attestation: String,
     _home_guard: StellarAgentHomeGuard,
     home: stellar_agent_test_support::sandbox::StateSandbox,
 }
@@ -68,14 +66,13 @@ impl SplitPayment {
         .unwrap()
     }
 
-    /// The commit arguments of `sim` with the approval nonce and attestation.
-    fn commit_args(&self, sim: &Value, nonce: &str, attestation: &str) -> Value {
+    /// The commit arguments of `sim` with the approval nonce.
+    fn commit_args(&self, sim: &Value, nonce: &str) -> Value {
         let mut args = self.args.clone();
         for field in ["nonce", "expires_at_unix_ms", "envelope_xdr"] {
             args[field] = sim["data"][field].clone();
         }
         args["approval_nonce"] = json!(nonce);
-        args["approval_attestation"] = json!(attestation);
         args
     }
 
@@ -261,15 +258,10 @@ reason = "Operator review"
         String::from_utf8_lossy(&output.stderr)
     );
     let approved: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let attestation = approved["data"]["approval_attestation"].as_str().unwrap();
-    {
-        let store =
-            PendingApprovalStore::open(home.path().join(format!("approvals/{name}.toml"))).unwrap();
-        assert_eq!(
-            store.get(nonce).unwrap().attestation_blob_b64.as_deref(),
-            Some(attestation)
-        );
-    }
+    assert!(
+        approved["data"].get("approval_attestation").is_none(),
+        "{approved}"
+    );
     SplitPayment {
         server,
         rpc,
@@ -277,7 +269,6 @@ reason = "Operator review"
         policy_dir,
         protection_key,
         nonce: nonce.to_owned(),
-        attestation: attestation.to_owned(),
         sim,
         args,
         _home_guard,
@@ -289,7 +280,7 @@ reason = "Operator review"
 #[serial]
 async fn split_pay_approval_through_operator_cli() {
     let payment = approved_split_payment("split-cli-approval").await;
-    let args = payment.commit_args(&payment.sim, &payment.nonce, &payment.attestation);
+    let args = payment.commit_args(&payment.sim, &payment.nonce);
     let result = payment
         .server
         .call_stellar_pay_commit(serde_json::from_value(args).unwrap())
@@ -314,14 +305,14 @@ async fn split_pay_approval_through_operator_cli() {
 
 /// `approve gc --include-consumed` removes a spent approval's row, and the
 /// receipt still refuses the spent nonce. A restarted server refuses the
-/// retained payment at preparation and at commit with its original proof.
+/// retained payment at preparation and at commit with its original nonce.
 /// Both return `policy.approval_consumed`, and nothing is sent again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn gc_include_consumed_keeps_receipt_replay_protection() {
     const NAME: &str = "split-gc-replay";
     let payment = approved_split_payment(NAME).await;
-    let args = payment.commit_args(&payment.sim, &payment.nonce, &payment.attestation);
+    let args = payment.commit_args(&payment.sim, &payment.nonce);
     let result = payment
         .server
         .call_stellar_pay_commit(serde_json::from_value(args).unwrap())
@@ -395,7 +386,7 @@ async fn gc_include_consumed_keeps_receipt_replay_protection() {
         fresh["error"]["code"], "policy.approval_consumed",
         "collected consent cannot be requeued: {fresh}"
     );
-    let replay = payment.commit_args(&payment.sim, &payment.nonce, &payment.attestation);
+    let replay = payment.commit_args(&payment.sim, &payment.nonce);
     let result = restarted
         .call_stellar_pay_commit(serde_json::from_value(replay).unwrap())
         .await

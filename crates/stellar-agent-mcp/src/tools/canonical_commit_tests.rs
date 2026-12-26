@@ -1051,7 +1051,7 @@ async fn mcp_claim_prepare_equivocation_never_offers_consent_or_signs() {
     if let Some(nonce) = prepared["data"]["approval"]["approval_nonce"].as_str() {
         let entry = super::common::tests::mainnet::stored_approval(&run.f, nonce).unwrap();
         commit["approval_nonce"] = json!(nonce);
-        commit["approval_attestation"] = json!(run.f.attest(&entry));
+        run.f.attest(&entry);
     }
     let committed = wire(&Tool::Claim.commit(&run.f.server, commit).await.unwrap());
     assert_eq!(

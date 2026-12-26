@@ -608,7 +608,13 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
             "detail",
             hash(
                 crate::templates::render_detail_page(
-                    &view, &context, "00", "11", None, None, &identity,
+                    &view,
+                    &context,
+                    "00",
+                    "11",
+                    &crate::ConsentState::NotSettled,
+                    None,
+                    &identity,
                 )
                 .as_bytes(),
             ),
@@ -723,11 +729,11 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "app_shared.js",
-        "86e9ec71a77565421d9b8bde8080f9e6d7ef3b453efd7a415ec6365727460faf",
+        "0b02c1d4e201513ae32e1a49f348e060f29a881c5c58dca5fe3ae0e6ff26f1a6",
     ),
     (
         "mainnet-presence.js",
-        "19dc1ed77ad99e300376e147da816b42064083280264b1b1f909d891ffb681f7",
+        "dcea6cade09acca7c46e10a72a04fdc84161edfb70ced40f80860841395a5667",
     ),
 ];
 
@@ -760,6 +766,17 @@ fn payment_entry(ttl_ms: u64) -> PendingApproval {
         uid(),
         ttl_ms,
     )
+}
+
+/// Asserts that `answer` reports a recorded approval and shows its owner the
+/// next step, without the attestation.
+fn assert_names_the_next_step(answer: &serde_json::Value) {
+    assert_eq!(answer["status"], "attested", "{answer}");
+    assert_eq!(
+        answer["message"],
+        stellar_agent_core::approval::APPROVED_MESSAGE
+    );
+    assert!(answer.get("attestation").is_none(), "{answer}");
 }
 
 async fn body_json(resp: axum::response::Response) -> serde_json::Value {
@@ -943,8 +960,7 @@ async fn approve_payment_mints_verifiable_attestation() {
     let resp = h.router().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
-    assert_eq!(json["status"], "attested");
-    let blob_b64 = json["attestation"].as_str().unwrap();
+    assert_names_the_next_step(&json);
 
     let sha = decode_sha256_hex(&envelope_sha256_hex).unwrap();
     let expected = compute_attestation_v4(
@@ -956,15 +972,11 @@ async fn approve_payment_mints_verifiable_attestation() {
         &attested.attested_lifetime(),
         &AttestedApprover::Local,
     );
-    let blob: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(blob_b64)
-        .unwrap()
-        .try_into()
-        .unwrap();
-    assert_eq!(blob, expected);
     let store = PendingApprovalStore::open(h.state.ctx.store_path.clone()).unwrap();
     let persisted = store.get(&nonce).unwrap().clone();
     drop(store);
+    let blob = persisted.decoded_attestation_blob().unwrap();
+    assert_eq!(blob, expected);
     assert!(persisted.attested_approver == Some(AttestedApprover::Local));
     assert!(verify_attestation(
         &h.raw_key,
@@ -979,7 +991,7 @@ async fn approve_payment_mints_verifiable_attestation() {
 
 #[tokio::test]
 #[serial]
-async fn serve_trustline_json_returns_attestation() {
+async fn approve_trustline_mints_verifiable_attestation() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1024,8 +1036,7 @@ async fn serve_trustline_json_returns_attestation() {
     let resp = h.router().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
-    assert_eq!(json["status"], "attested");
-    let blob_b64 = json["attestation"].as_str().unwrap();
+    assert_names_the_next_step(&json);
 
     let sha = decode_sha256_hex(&envelope_sha256_hex).unwrap();
     let expected = compute_attestation_v4(
@@ -1037,15 +1048,11 @@ async fn serve_trustline_json_returns_attestation() {
         &attested.attested_lifetime(),
         &AttestedApprover::Local,
     );
-    let blob: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(blob_b64)
-        .unwrap()
-        .try_into()
-        .unwrap();
-    assert_eq!(blob, expected);
     let store = PendingApprovalStore::open(h.state.ctx.store_path.clone()).unwrap();
     let persisted = store.get(&nonce).unwrap().clone();
     drop(store);
+    let blob = persisted.decoded_attestation_blob().unwrap();
+    assert_eq!(blob, expected);
     assert!(persisted.attested_approver == Some(AttestedApprover::Local));
     assert!(verify_attestation(
         &h.raw_key,
@@ -1124,14 +1131,57 @@ async fn second_approve_is_idempotent_already_resolved() {
     };
 
     let first = h.router().oneshot(mk()).await.unwrap();
-    let first_json = body_json(first).await;
-    let first_blob = first_json["attestation"].as_str().unwrap().to_owned();
+    assert_names_the_next_step(&body_json(first).await);
 
     let second = h.router().oneshot(mk()).await.unwrap();
     assert_eq!(second.status(), StatusCode::OK);
-    let second_json = body_json(second).await;
-    assert_eq!(second_json["status"], "already_resolved");
-    assert_eq!(second_json["attestation"], first_blob);
+    assert_eq!(
+        body_json(second).await,
+        serde_json::json!({
+            "status": "already_resolved",
+            "message": stellar_agent_core::approval::APPROVED_MESSAGE,
+        })
+    );
+}
+
+/// A repeated decision on a rejected and on a used entry names neither a next
+/// step nor an attestation, although the used entry keeps its record.
+#[tokio::test]
+#[serial]
+async fn a_repeated_decision_on_a_closed_entry_shows_no_approval() {
+    use stellar_agent_core::approval::ConsumedOutcome;
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let h = Harness::new("closed-entry");
+    let cookie = h.bootstrap().await;
+    for closed in ["rejected", "used"] {
+        let nonce = h.insert(payment_entry(DEFAULT_TTL_MS));
+        let digest = digest_body(&detail_island(&h, &cookie, &nonce).await["view_digest"]);
+        if closed == "rejected" {
+            let answer = body_json(post_reject(&h, &cookie, &nonce).await).await;
+            assert_eq!(answer["status"], "rejected", "{answer}");
+        } else {
+            let answer = post_approve(&h, &cookie, &nonce, digest.clone()).await;
+            assert_names_the_next_step(&body_json(answer).await);
+            assert!(
+                PendingApprovalStore::open(h.store_path.clone())
+                    .unwrap()
+                    .consume(&nonce, &"ab".repeat(32), ConsumedOutcome::Confirmed)
+                    .unwrap()
+            );
+        }
+        for response in [
+            post_approve(&h, &cookie, &nonce, digest).await,
+            post_reject(&h, &cookie, &nonce).await,
+        ] {
+            assert_eq!(
+                body_json(response).await,
+                serde_json::json!({ "status": "already_resolved" }),
+                "{closed}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1880,45 +1930,144 @@ async fn detail_page_unknown_nonce_returns_not_found_page() {
     assert!(!html.contains("credmarker7"), "{html}");
 }
 
+/// The page hands the attestation over for a rule proposal alone: in the
+/// answer to the approval, in the answers to a second approval and to a
+/// rejection that comes too late, and after a reload. A payment, an MPP charge
+/// and a trustline clawback opt-in show the next step instead.
 #[tokio::test]
 #[serial]
-async fn detail_page_reshows_attestation_after_approve() {
+async fn only_a_rule_proposal_shows_its_attestation() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let h = Harness::new("detail-reshow");
+    let h = Harness::new("shown-attestation");
+    let cookie = h.bootstrap().await;
+    for (kind, entry) in [
+        ("payment", payment_entry(DEFAULT_TTL_MS)),
+        ("mpp", fixtures::mpp_pending_for("ui-router-test", &uid())),
+        (
+            "clawback",
+            fixtures::clawback_opt_in_pending("stellar:testnet", DEST_G),
+        ),
+        ("rule", rule_entry("")),
+    ] {
+        let nonce = h.insert(entry);
+        let digest = digest_body(&detail_island(&h, &cookie, &nonce).await["view_digest"]);
+        let approved = body_json(post_approve(&h, &cookie, &nonce, digest.clone()).await).await;
+        let recorded = PendingApprovalStore::open(h.store_path.clone())
+            .unwrap()
+            .get(&nonce)
+            .unwrap()
+            .attestation_blob_b64
+            .clone();
+        let again = body_json(post_approve(&h, &cookie, &nonce, digest).await).await;
+        let rejected = body_json(post_reject(&h, &cookie, &nonce).await).await;
+        assert_eq!(again["status"], "already_resolved", "{kind}: {again}");
+        assert_eq!(rejected["status"], "already_resolved", "{kind}: {rejected}");
+        let page = detail_html(&h, &cookie, &nonce).await;
+        assert!(!page.contains(r#"id="approve-btn""#), "{kind}: {page}");
+        if kind == "rule" {
+            let recorded = recorded.unwrap();
+            for answer in [&approved, &again, &rejected] {
+                assert_eq!(answer["attestation"], recorded, "{answer}");
+            }
+            assert_eq!(approved["status"], "attested", "{approved}");
+            assert!(page.contains(&recorded), "{page}");
+        } else {
+            assert_names_the_next_step(&approved);
+            for answer in [&again, &rejected] {
+                assert_eq!(
+                    answer["message"],
+                    stellar_agent_core::approval::APPROVED_MESSAGE,
+                    "{kind}: {answer}"
+                );
+                assert!(answer.get("attestation").is_none(), "{kind}: {answer}");
+            }
+            assert!(
+                page.contains(stellar_agent_core::approval::APPROVED_MESSAGE),
+                "{kind}: {page}"
+            );
+            if let Some(recorded) = recorded {
+                assert!(!page.contains(&recorded), "{kind}: {page}");
+            }
+        }
+    }
+}
+
+/// The page and a repeated decision show neither the next step nor the
+/// attestation of an approval that its own entry contradicts.
+#[tokio::test]
+#[serial]
+async fn an_unusable_approval_shows_no_result() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let h = Harness::new("unusable-approval");
+    let cookie = h.bootstrap().await;
+    for (case, edit) in fixtures::UNUSABLE_APPROVAL_EDITS {
+        for entry in [payment_entry(DEFAULT_TTL_MS), rule_entry("")] {
+            if case == "inconsistent" && entry.kind.kind_name() != "PaymentSimulated" {
+                continue;
+            }
+            let nonce = h.insert(entry);
+            let digest = digest_body(&detail_island(&h, &cookie, &nonce).await["view_digest"]);
+            let approved = post_approve(&h, &cookie, &nonce, digest.clone()).await;
+            assert_eq!(body_json(approved).await["status"], "attested", "{case}");
+            fixtures::edit_inbox_row(&h.store_path, &nonce, edit);
+            let page = detail_html(&h, &cookie, &nonce).await;
+            assert!(!page.contains(r#"class="attested""#), "{case}: {page}");
+            assert_eq!(
+                page.contains(crate::INCONSISTENT_RECORDED_NOTICE),
+                case == "inconsistent",
+                "{case}: {page}"
+            );
+            assert!(!page.contains("Reject it."), "{case}: {page}");
+            if case == "inconsistent" {
+                let undecided = h.insert(payment_entry(DEFAULT_TTL_MS));
+                fixtures::edit_inbox_row(&h.store_path, &undecided, edit);
+                let page = detail_html(&h, &cookie, &undecided).await;
+                assert!(page.contains(crate::INCONSISTENT_NOTICE), "{page}");
+            }
+            for response in [
+                post_approve(&h, &cookie, &nonce, digest).await,
+                post_reject(&h, &cookie, &nonce).await,
+            ] {
+                let answer = body_json(response).await;
+                assert_ne!(
+                    answer["message"],
+                    stellar_agent_core::approval::APPROVED_MESSAGE,
+                    "{case}"
+                );
+                assert!(answer.get("attestation").is_none(), "{case}: {answer}");
+            }
+        }
+    }
+}
+
+/// The page of an approved request stops saying `Approved` once the stored
+/// profile selects protection, because its ordinary consent does not count there.
+#[tokio::test]
+#[serial]
+async fn a_switch_to_protection_withdraws_the_approved_page() {
+    use stellar_agent_core::{approval::APPROVED_MESSAGE, profile};
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let h = Harness::new("switched-protection");
     let cookie = h.bootstrap().await;
     let nonce = h.insert(payment_entry(DEFAULT_TTL_MS));
-    let csrf = h.csrf_for(&nonce);
+    let digest = digest_body(&detail_island(&h, &cookie, &nonce).await["view_digest"]);
+    assert_names_the_next_step(&body_json(post_approve(&h, &cookie, &nonce, digest).await).await);
+    let page = detail_html(&h, &cookie, &nonce).await;
+    assert!(page.contains(APPROVED_MESSAGE), "{page}");
 
-    let approve_req = Request::builder()
-        .method("POST")
-        .uri(format!("/approval/{nonce}/approve"))
-        .header(header::HOST, HOST)
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::COOKIE, &cookie)
-        .header("x-stellar-approval-csrf", csrf)
-        .header("x-session-proof", h.proof())
-        .body(h.view_digest_body(&nonce))
-        .unwrap();
-    let approve_resp = h.router().oneshot(approve_req).await.unwrap();
-    let attestation = body_json(approve_resp).await["attestation"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    let detail_req = Request::builder()
-        .uri(format!("/approval/{nonce}"))
-        .header(header::HOST, HOST)
-        .header(header::COOKIE, &cookie)
-        .body(Body::empty())
-        .unwrap();
-    let detail_resp = h.router().oneshot(detail_req).await.unwrap();
-    assert_eq!(detail_resp.status(), StatusCode::OK);
-    let bytes = to_bytes(detail_resp.into_body(), 256 * 1024).await.unwrap();
-    let html = std::str::from_utf8(&bytes).unwrap();
-    assert!(html.contains(&attestation));
-    assert!(!html.contains(r#"id="approve-btn""#));
+    let standard = profile::schema::Profile::builder_testnet("svc", "default", "nonce", "default");
+    let mut stored = serde_json::to_value(standard.build()).unwrap();
+    stored["protections"] = "mainnet-equivalent".into();
+    stored["version"] = 3.into();
+    profile::loader::save("ui-router-test", &serde_json::from_value(stored).unwrap()).unwrap();
+    let page = detail_html(&h, &cookie, &nonce).await;
+    assert!(!page.contains(APPROVED_MESSAGE), "{page}");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3052,6 +3201,21 @@ async fn post_approve(
     h.router().oneshot(req).await.unwrap()
 }
 
+/// Posts a reject of `nonce`.
+async fn post_reject(h: &Harness, cookie: &str, nonce: &str) -> axum::response::Response {
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/approval/{nonce}/reject"))
+        .header(header::HOST, HOST)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, cookie)
+        .header("x-stellar-approval-csrf", h.csrf_for(nonce))
+        .header("x-session-proof", h.proof())
+        .body(Body::empty())
+        .unwrap();
+    h.router().oneshot(req).await.unwrap()
+}
+
 fn digest_body(digest: &serde_json::Value) -> String {
     serde_json::json!({ "view_digest": digest }).to_string()
 }
@@ -3211,10 +3375,11 @@ async fn an_entry_swapped_after_the_page_loaded_is_not_attested() {
         assert_eq!(resp.status(), StatusCode::OK, "{kind}");
         let json = body_json(resp).await;
         assert_eq!(json["status"], "attested", "{kind}");
-        let blob: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(json["attestation"].as_str().unwrap())
+        let blob = PendingApprovalStore::open(h.store_path.clone())
             .unwrap()
-            .try_into()
+            .get(&nonce)
+            .unwrap()
+            .decoded_attestation_blob()
             .unwrap();
         let binding = h.state.ctx.context.binding();
         let expected = compute_attestation_v4(
@@ -3262,15 +3427,11 @@ async fn the_inbox_approves_and_rejects_an_x402_payment() {
     let resp = post_approve(&h, &cookie, &nonce, h.view_digest_body(&nonce)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
-    assert_eq!(json["status"], "attested");
-    let blob: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(json["attestation"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
+    assert_names_the_next_step(&json);
     let store = PendingApprovalStore::open(h.store_path.clone()).unwrap();
     let stored = store.get(&nonce).unwrap().clone();
     drop(store);
+    let blob = stored.decoded_attestation_blob().unwrap();
     let ApprovalKind::X402Payment {
         intent_digest,
         home_domain,

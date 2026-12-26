@@ -702,7 +702,7 @@ pub(crate) fn verify_consent_witness(
             verify_durable_intent_approval(
                 Some(&facts),
                 Some(target.operation_id.as_bytes()),
-                &blob,
+                Some(&blob),
                 profile,
                 profile_name,
                 intent,
@@ -734,7 +734,7 @@ pub(crate) fn verify_consent_witness(
             verify_durable_approval(
                 Some(&facts),
                 Some(target.operation_id.as_bytes()),
-                &blob,
+                Some(&blob),
                 profile,
                 profile_name,
                 &expectation,

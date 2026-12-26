@@ -3,11 +3,14 @@
 //! WebAuthn presence: version 5 on an envelope-text record, version 6 on an
 //! intent-digest record.
 //!
-//! Before returning a witness, every producer verifies the presented
-//! attestation, the presence receipt it binds, the current owner-signed
-//! policy, and the lifetime its own documentation states. It reads the
-//! attestation key from the keyring using the profile's key coordinate and
-//! owner context, exactly as the approve path does.
+//! Before returning a witness, every producer verifies the attestation of the
+//! record, the presence receipt it binds, the current owner-signed policy, and
+//! the lifetime its own documentation states. The producers over the pending
+//! store take that attestation from their caller. Those in `witness::durable`
+//! read it from the record, unless the caller passes the one that its own
+//! ceremony returned. Each producer reads the attestation key from the keyring
+//! using the profile's key coordinate and owner context, exactly as the approve
+//! path does.
 //!
 //! Producers differ in two ways. The approval record comes either from the
 //! pending store by nonce or, in `witness::durable`, from retained
@@ -176,7 +179,7 @@ pub struct ApprovalExpectation {
 /// Proof that a version 5 or 6 attestation with a verified presence approves
 /// `subject`.
 ///
-/// Every producer verifies the presented attestation, the presence receipt it
+/// Every producer verifies the attestation of the record, the presence receipt it
 /// binds, the current owner-signed policy, and the lifetime its own
 /// documentation states. See the module documentation for producer inputs and
 /// sealing.
@@ -1039,7 +1042,7 @@ mod tests {
     }
 
     /// A protected-chain consent to `entry` through the production attester:
-    /// the store holding it, the nonce, the surfaced blob, and the policy the
+    /// the store holding it, the nonce, the recorded blob, and the policy the
     /// consent bound.
     struct Consented {
         store: PendingApprovalStore,
@@ -1050,9 +1053,9 @@ mod tests {
 
     fn consent(fixture: &ProtectedConsentFixture, entry: &PendingApproval) -> Consented {
         let policy = fixture.current_policy();
-        let (store, surfaced) = fixture.consent(entry);
+        let (store, recorded) = fixture.consent(entry);
         let blob = URL_SAFE_NO_PAD
-            .decode(surfaced.expect("a classic or x402 consent surfaces its blob"))
+            .decode(recorded.expect("a classic or x402 consent records its blob"))
             .unwrap()
             .try_into()
             .unwrap();
@@ -1934,9 +1937,9 @@ mod tests {
         let policy = fixture.current_policy();
         let (mut entry, intent) = fixture.intent_payment(ttl_ms);
         edit(&mut entry);
-        let (store, surfaced) = fixture.intent_consent(&entry, &intent);
+        let (store, recorded) = fixture.intent_consent(&entry, &intent);
         let blob = URL_SAFE_NO_PAD
-            .decode(surfaced.expect("an intent consent surfaces its blob"))
+            .decode(recorded.expect("an intent consent records its blob"))
             .unwrap()
             .try_into()
             .unwrap();

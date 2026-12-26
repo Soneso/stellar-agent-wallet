@@ -735,9 +735,7 @@ a prior `stellar_pay` simulate call, and its `asset` with `amount` or
 from that envelope. If the first-invoke gate fires, the call returns
 `toolset.first_invoke_approval_required` with the approval nonce; once a grant exists,
 the composed payment policies decide whether per-action approval is required. When
-they require it, a gated commit without `approval_nonce` and `approval_attestation`
-queues that approval and answers `policy.approval_required` without the nonce. A
-commit with only one of the two answers the same code, or
-`policy.approval_rejected` for a live rejection without the attestation, and
-queues nothing. The
-operator reads the nonce from `stellar-agent approve list`.
+they require it, a gated commit without `approval_nonce` queues that approval and answers
+`policy.approval_required`. `error.details.approval` carries the block that
+`stellar_pay` returns, with the nonce. After the operator approves, repeat the
+commit with `approval_nonce`.

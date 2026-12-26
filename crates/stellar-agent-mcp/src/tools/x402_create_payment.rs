@@ -103,19 +103,15 @@ use stellar_agent_network::{CheckedChain, CheckedWriteContext};
 ///   payment requirements are validated.
 /// - `address` — optional signer address (G-strkey); when provided must match
 ///   the active signer enrolled in the profile.
-/// - `approval_nonce`, `approval_attestation`: the owner approval pair of the
-///   queueing call. Both are absent for the queueing call and present for the
-///   payment.
+/// - `approval_nonce`: the owner approval of the queueing call. It is absent
+///   for the queueing call and present for the payment.
 /// - `business_id`: names the value operation; required on protected profiles.
-#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct X402CreatePaymentArgs {
     /// Wallet-issued approval nonce from the queueing call's `data.approval` block.
-    /// Supply it with `approval_attestation` when the policy requires approval, on either network.
+    /// Supply it when the policy requires approval, on either network.
     pub approval_nonce: Option<String>,
-    /// URL-safe base64 without padding of the 32-byte operator attestation.
-    /// Required alongside `approval_nonce` when the policy requires approval.
-    pub approval_attestation: Option<String>,
     /// Base64-encoded `PAYMENT-REQUIRED` header value OR raw JSON
     /// `PaymentRequirements` object.
     ///
@@ -144,24 +140,6 @@ pub struct X402CreatePaymentArgs {
     /// echoes a supplied id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business_id: Option<String>,
-}
-
-/// Prints every field but the attestation, which shows only whether it is
-/// set: the attestation is the operator's approval credential.
-impl std::fmt::Debug for X402CreatePaymentArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("X402CreatePaymentArgs")
-            .field("approval_nonce", &self.approval_nonce)
-            .field(
-                "approval_attestation",
-                &crate::tools::common::AttestationPresence(&self.approval_attestation),
-            )
-            .field("payment_required", &self.payment_required)
-            .field("chain_id", &self.chain_id)
-            .field("address", &self.address)
-            .field("business_id", &self.business_id)
-            .finish()
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -273,8 +251,8 @@ impl WalletServer {
                        payer: string, asset: string, amount: string, payTo: string, \
                        network: string, cross_check: object }. \
                        When policy requires approval, the first call returns an approval block \
-                       and signs nothing. The repeat call passes approval_nonce and \
-                       approval_attestation. Protected payments require business_id. Repeating a \
+                       and signs nothing. The repeat call passes \
+                       approval_nonce. Protected payments require business_id. Repeating a \
                        completed payment with that id returns its status without a signature. \
                        RPC URL and passphrase come from the active profile (never from input). \
                        The wallet is a payer; the MCP host performs the HTTP 402 request. \
@@ -339,8 +317,10 @@ impl WalletServer {
             Ok(r) => r,
             Err(ref err) => return Ok(x402_error_to_tool_result(err)),
         };
-        let complete_proof = args.approval_nonce.is_some() && args.approval_attestation.is_some();
-        if complete_proof && let Some(result) = presented_x402_terms_refusal(self, &requirements) {
+        let approval_presented = args.approval_nonce.is_some();
+        if approval_presented
+            && let Some(result) = presented_x402_terms_refusal(self, &requirements)
+        {
             return Ok(result);
         }
         let network_passphrase = self.context.network_passphrase();
@@ -360,7 +340,7 @@ impl WalletServer {
         )
         .await
         {
-            return Ok(x402_protocol_refusal(self, result, complete_proof));
+            return Ok(x402_protocol_refusal(self, result, approval_presented));
         }
         let business_id = match self.entry_business_id(&args.chain_id, args.business_id.as_deref())
         {
@@ -434,18 +414,22 @@ impl WalletServer {
             if let Some(domain) = &home_domain
                 && let Err(err) = authenticated::validate_home_domain_for_x402(domain)
             {
-                if complete_proof {
-                    return Ok(approval_required_indistinguishable(&profile_name));
+                if approval_presented {
+                    return Ok(approval_required_indistinguishable(
+                        &profile_name,
+                        crate::tools::common::SENDS_NONCE,
+                    ));
                 }
                 return Ok(authenticated::identity_error_to_tool_result(&err));
             }
-            if let Some(result) = x402_address_mismatch(args.address.as_deref(), payer) {
-                return Ok(if complete_proof {
-                    approval_required_indistinguishable(&profile_name)
-                } else if args.approval_nonce.is_none() && args.approval_attestation.is_none() {
-                    crate::tools::common::single_shot_require_approval_error()
+            if x402_address_mismatch(args.address.as_deref(), payer).is_some() {
+                return Ok(if approval_presented {
+                    approval_required_indistinguishable(
+                        &profile_name,
+                        crate::tools::common::SENDS_NONCE,
+                    )
                 } else {
-                    result
+                    crate::tools::common::single_shot_require_approval_error()
                 });
             }
             let root = match stellar_agent_x402::exact::payment_root(&requirements, payer) {
@@ -456,7 +440,7 @@ impl WalletServer {
                 Ok(digest) => digest,
                 Err(error) => return Ok(x402_error_to_tool_result(&error)),
             };
-            if args.approval_nonce.is_none() && args.approval_attestation.is_none() {
+            let Some(nonce) = &args.approval_nonce else {
                 let entry = match self.write_x402_pending_approval(
                     &root,
                     home_domain.clone(),
@@ -481,7 +465,7 @@ impl WalletServer {
                     requirements: &requirements,
                     business_id: business_id.as_ref(),
                 }));
-            }
+            };
             let subject = stellar_agent_core::approval::subject::x402_kind_subject(
                 &digest,
                 home_domain.as_deref(),
@@ -491,8 +475,7 @@ impl WalletServer {
                 &dispatch_outcome,
                 GatedApprovalKind::X402.expectation(subject),
                 None,
-                args.approval_nonce.as_deref(),
-                args.approval_attestation.as_deref(),
+                Some(nonce),
                 None,
                 tool,
             )
@@ -500,16 +483,11 @@ impl WalletServer {
             {
                 return Ok(result);
             }
-            if let (Some(nonce), Some(attestation)) =
-                (&args.approval_nonce, &args.approval_attestation)
-            {
-                approval_proof = Some(X402ApprovalProof {
-                    nonce: nonce.clone(),
-                    attestation: attestation.clone(),
-                    expected_subject: subject,
-                    governing_ttl_ms: approval.governing_ttl_ms,
-                });
-            }
+            approval_proof = Some(X402ApprovalProof {
+                nonce: nonce.clone(),
+                expected_subject: subject,
+                governing_ttl_ms: approval.governing_ttl_ms,
+            });
         }
         let approval_refusal = std::sync::Mutex::new(None);
 
@@ -866,16 +844,7 @@ impl WalletServer {
             profile,
         )
         .map_err(|error| rmcp::ErrorData::invalid_params(error.to_string(), None))?;
-        let call_two = match (&args.approval_nonce, &args.approval_attestation) {
-            (None, None) => false,
-            (Some(_), Some(_)) => true,
-            (nonce, _) => {
-                return Ok(nonce
-                    .as_deref()
-                    .and_then(|nonce| crate::tools::common::live_rejection(self, nonce))
-                    .unwrap_or_else(|| approval_required_indistinguishable(name)));
-            }
-        };
+        let call_two = args.approval_nonce.is_some();
         // The home domain is validated before the approval names it, so a
         // malformed domain is never approved.
         if let Some(domain) = &home_domain
@@ -987,7 +956,6 @@ impl WalletServer {
             None,
             &crate::tools::common::SuppliedProof {
                 nonce: args.approval_nonce.clone(),
-                attestation: args.approval_attestation.clone(),
             },
             Some(entry.id()),
             tool,
@@ -998,7 +966,10 @@ impl WalletServer {
             Ok(authority) => authority,
             Err(AuthorityRefusal::ApprovalRequired { .. }) => {
                 let DispatchOutcome::RequireApproval(approval) = &dispatch else {
-                    return Ok(approval_required_indistinguishable(name));
+                    return Ok(approval_required_indistinguishable(
+                        name,
+                        crate::tools::common::SENDS_NONCE,
+                    ));
                 };
                 let entry = self
                     .x402_pending_entry(&root, home_domain.clone(), approval)
@@ -1471,7 +1442,8 @@ fn live_attested_x402_entry(
         approval_consumed_error, approval_rejected_error, approval_required_indistinguishable,
     };
     use stellar_agent_core::approval::ApprovalKind;
-    let required = || approval_required_indistinguishable(profile_name);
+    let required =
+        || approval_required_indistinguishable(profile_name, crate::tools::common::SENDS_NONCE);
     let entry = store.get(nonce).ok_or_else(required)?;
     let expired = now_ms < entry.created_at_unix_ms
         || entry.is_expired(now_ms)
@@ -1495,7 +1467,12 @@ fn spend_x402_approval(
     signed_entries_sha256: &[u8; 32],
 ) -> Result<(), CallToolResult> {
     let profile = server.profile_name_for_approval();
-    let required = || crate::tools::common::approval_required_indistinguishable(&profile);
+    let required = || {
+        crate::tools::common::approval_required_indistinguishable(
+            &profile,
+            crate::tools::common::SENDS_NONCE,
+        )
+    };
     let mut spent = server
         .lock_approval_spent(nonce)
         .map_err(|err| err.into_result(crate::tools::common::approval_consumed_error))?;
@@ -1544,11 +1521,10 @@ struct X402ApprovalSpend<'a> {
     governing_ttl_ms: u64,
 }
 
-/// The exact proof revalidated before signing.
+/// The approval revalidated before signing.
 #[derive(Clone)]
 struct X402ApprovalProof {
     nonce: String,
-    attestation: String,
     expected_subject: [u8; 32],
     governing_ttl_ms: u64,
 }
@@ -1569,15 +1545,21 @@ pub(super) fn transmit_gate_entries_on_this_thread() -> u64 {
     TRANSMIT_GATE_ENTRIES.with(std::cell::Cell::get)
 }
 
-/// Verifies consent after all key reads and retains the store through signing.
+/// Checks the recorded approval in the locked approval store, after its own
+/// read of the attestation key. The signer calls it once the payer's key is
+/// loaded and keeps the returned store locked until the signature exists.
 fn x402_pre_sign_guard(
     server: &WalletServer,
     proof: &X402ApprovalProof,
 ) -> Result<stellar_agent_core::approval::PendingApprovalStore, CallToolResult> {
-    use base64::Engine as _;
-    use stellar_agent_core::approval::{ApprovalKind, AttestationBinding, verify_attestation};
+    use stellar_agent_core::approval::ApprovalKind;
     let profile = server.profile_name_for_approval();
-    let required = || crate::tools::common::approval_required_indistinguishable(&profile);
+    let required = || {
+        crate::tools::common::approval_required_indistinguishable(
+            &profile,
+            crate::tools::common::SENDS_NONCE,
+        )
+    };
     let spent = server
         .lock_approval_spent(&proof.nonce)
         .map_err(|err| err.into_result(crate::tools::common::approval_consumed_error))?;
@@ -1606,24 +1588,10 @@ fn x402_pre_sign_guard(
         server.context.network_passphrase(),
     )
     .map_err(|_| required())?;
-    if subject != proof.expected_subject {
-        return Err(required());
-    }
-    let bytes: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&proof.attestation)
-        .ok()
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(required)?;
-    let scope = entry.attestation_scope().ok_or_else(required)?;
-    if !verify_attestation(
-        &key,
-        &AttestationBinding::new(&profile, server.context.chain_id.caip2_str()),
-        &proof.nonce,
-        &proof.expected_subject,
-        &entry.process_uid,
-        &scope,
-        &bytes,
-    ) {
+    if subject != proof.expected_subject
+        || !crate::tools::common::RecordedAttestation::of(&entry)
+            .is_some_and(|recorded| recorded.verifies(server, &subject, &key))
+    {
         return Err(required());
     }
     Ok(store)
@@ -1768,15 +1736,16 @@ fn presented_x402_terms_refusal(
     .map(|_| {
         crate::tools::common::approval_required_indistinguishable(
             &server.profile_name_for_approval(),
+            crate::tools::common::SENDS_NONCE,
         )
     })
 }
 
-/// Maps unsupported W protocols uniformly when a complete proof is present.
+/// Maps unsupported W protocols uniformly when the call presents an approval.
 fn x402_protocol_refusal(
     server: &WalletServer,
     result: CallToolResult,
-    complete_proof: bool,
+    approval_presented: bool,
 ) -> CallToolResult {
     let unsupported = result
         .content
@@ -1784,9 +1753,10 @@ fn x402_protocol_refusal(
         .filter_map(|content| content.as_text())
         .filter_map(|text| serde_json::from_str::<serde_json::Value>(&text.text).ok())
         .any(|value| value["error"]["code"] == "x402.muxed_contract_protocol_unsupported");
-    if complete_proof && unsupported {
+    if approval_presented && unsupported {
         crate::tools::common::approval_required_indistinguishable(
             &server.profile_name_for_approval(),
+            crate::tools::common::SENDS_NONCE,
         )
     } else {
         result
@@ -1831,10 +1801,9 @@ fn approval_response(view: &ApprovalView<'_>) -> CallToolResult {
             "amount": view.requirements.amount,
             "asset": view.requirements.asset,
         },
-        "instructions": format!(
-            "Run {} in a terminal, then repeat this call with approval_nonce and \
-             approval_attestation",
-            stellar_agent_core::approval::approve_hint(&view.entry.approval_nonce, view.profile)
+        "instructions": crate::tools::common::approval_instructions(
+            &view.entry.approval_nonce,
+            view.profile,
         ),
     });
     if let Some(host) = view.endpoint_host {
@@ -2681,13 +2650,11 @@ pub(crate) mod approval_tests {
         requirements: String,
     ) -> CallToolResult {
         let nonce = proof.map(|proof| proof.nonce.clone());
-        let attestation = proof.map(|proof| proof.attestation.clone());
         if auth {
             server
                 .call_stellar_x402_authenticated_payment(
                     crate::server::X402AuthenticatedPaymentArgs {
                         approval_nonce: nonce,
-                        approval_attestation: attestation,
                         chain_id: "stellar:testnet".into(),
                         payment_required: requirements.clone(),
                         address: None,
@@ -2701,7 +2668,6 @@ pub(crate) mod approval_tests {
             server
                 .call_stellar_x402_create_payment(X402CreatePaymentArgs {
                     approval_nonce: nonce,
-                    approval_attestation: attestation,
                     chain_id: "stellar:testnet".into(),
                     payment_required: requirements.clone(),
                     address: None,
@@ -2904,7 +2870,6 @@ pub(crate) mod approval_tests {
         };
         X402ApprovalProof {
             nonce: nonce.to_owned(),
-            attestation: entry.attestation_blob_b64.clone().unwrap(),
             expected_subject: stellar_agent_core::approval::subject::verified_x402_subject(
                 intent_digest,
                 root_invocation_xdr,
@@ -3338,7 +3303,6 @@ pub(crate) mod approval_tests {
                     GatedApprovalKind::X402.expectation(expected),
                     None,
                     Some(&nonce),
-                    Some(&proof.attestation),
                     None,
                     "stellar_x402_create_payment",
                 )
@@ -3386,7 +3350,6 @@ pub(crate) mod approval_tests {
                         GatedApprovalKind::X402.expectation(foreign_subject),
                         None,
                         Some(&nonce),
-                        Some(&proof.attestation),
                         None,
                         "stellar_x402_create_payment",
                     )
@@ -3424,7 +3387,7 @@ pub(crate) mod approval_tests {
                 600_000,
             )
             .unwrap();
-            let blob = fixture.attest(&entry);
+            fixture.attest(&entry);
             let outcome = fixture
                 .server
                 .dispatch_preparation(
@@ -3452,7 +3415,6 @@ pub(crate) mod approval_tests {
                 ),
                 None,
                 Some(&entry.approval_nonce),
-                Some(&blob),
                 None,
                 "stellar_x402_create_payment",
             )
@@ -3532,7 +3494,6 @@ pub(crate) mod approval_tests {
                     chain_id: "stellar:mainnet".into(),
                     address: None,
                     approval_nonce: None,
-                    approval_attestation: None,
                     business_id: Some(crate::tools::common::tests::fresh_business_id()),
                 })
                 .await
@@ -3645,7 +3606,6 @@ pub(crate) mod approval_tests {
             None,
             Some(X402ApprovalProof {
                 nonce: "ignored".into(),
-                attestation: "ignored".into(),
                 expected_subject: [0; 32],
                 governing_ttl_ms: 0,
             }),
@@ -3966,7 +3926,6 @@ pub(crate) mod approval_tests {
                     chain_id: "stellar:mainnet".into(),
                     address: None,
                     approval_nonce: None,
-                    approval_attestation: None,
                     business_id: Some(crate::tools::common::tests::fresh_business_id()),
                 })
                 .await
@@ -4051,7 +4010,6 @@ pub(crate) mod approval_tests {
             .unwrap();
         let proof = X402ApprovalProof {
             nonce: entry.approval_nonce.clone(),
-            attestation: String::new(),
             expected_subject: [0; 32],
             governing_ttl_ms: 120_000,
         };
@@ -4172,6 +4130,97 @@ pub(crate) mod approval_tests {
                 .kind,
             ApprovalKind::X402Payment { .. }
         ));
+    }
+
+    /// The check before the signature accepts only the standard version, also
+    /// when the attestation of a passkey approval verifies under its own.
+    #[test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    fn the_check_before_the_signature_refuses_a_passkey_approval() {
+        use stellar_agent_core::approval::{
+            AttestationBinding, AttestationScope, compute_attestation_v5,
+            fixtures::{edit_inbox_row, replace_recorded_attestation},
+            protected_fixtures::ProtectedConsentFixture,
+            verify_attestation,
+        };
+        let mut passkey_fields = Vec::new();
+        {
+            let protected = ProtectedConsentFixture::on_chain(
+                "x402-passkey",
+                stellar_agent_core::profile::caip2::Caip2::Testnet,
+            );
+            let entry = protected.payment(120_000);
+            drop(protected.consent(&entry));
+            edit_inbox_row(&protected.store_path(), &entry.approval_nonce, |row| {
+                for field in [
+                    "attestation_version",
+                    "attested_approver",
+                    "mainnet_presence",
+                ] {
+                    passkey_fields.push((field, row[field].clone()));
+                }
+            });
+        }
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        fixture.seed_audit();
+        let mut server = fixture.server();
+        let approvals = fixture.dir.path().join("approvals");
+        server.set_approval_dir_for_test(approvals.clone());
+        let mut entry = pending(&server);
+        entry.attestation_blob_b64 = None;
+        server
+            .x402_approval_store()
+            .unwrap()
+            .insert(entry.clone(), entry.created_at_unix_ms)
+            .unwrap();
+        let nonce = &entry.approval_nonce;
+        let proof = attest(&server, nonce);
+        assert!(x402_pre_sign_guard(&server, &proof).is_ok());
+
+        let profile = server.profile_name_for_approval();
+        let path = approvals.join(format!("{profile}.toml"));
+        edit_inbox_row(&path, nonce, |row| {
+            for (field, value) in passkey_fields {
+                row[field] = value;
+            }
+        });
+        let stored = server
+            .x402_approval_store()
+            .unwrap()
+            .get(nonce)
+            .unwrap()
+            .clone();
+        let scope = stored.attestation_scope().unwrap();
+        let AttestationScope::V5(lifetime, approver, receipt) = &scope else {
+            panic!("the entry carries a passkey approval");
+        };
+        let key = crate::tools::common::load_attestation_key(&server.profile).unwrap();
+        let binding = AttestationBinding::new(&profile, "stellar:testnet");
+        let attestation = compute_attestation_v5(
+            &key,
+            &binding,
+            nonce,
+            &proof.expected_subject,
+            &stored.process_uid,
+            lifetime,
+            approver,
+            receipt,
+        );
+        assert!(verify_attestation(
+            &key,
+            &binding,
+            nonce,
+            &proof.expected_subject,
+            &stored.process_uid,
+            &scope,
+            &attestation,
+        ));
+        let attestation = URL_SAFE_NO_PAD.encode(attestation);
+        replace_recorded_attestation(&path, nonce, Some(&attestation));
+        let refusal = x402_pre_sign_guard(&server, &proof).err().unwrap();
+        assert_eq!(value(&refusal)["error"]["code"], "policy.approval_required");
     }
 
     #[test]
@@ -4409,7 +4458,6 @@ mod tests {
                 address: None,
                 business_id: None,
                 approval_nonce: None,
-                approval_attestation: None,
             })
             .await
             .unwrap();
@@ -5009,7 +5057,6 @@ mod tests {
         let server = make_mainnet_server();
         let args = X402CreatePaymentArgs {
             approval_nonce: None,
-            approval_attestation: None,
             chain_id: "stellar:mainnet".to_owned(),
             payment_required: sample_requirements_json(),
             address: None,
@@ -5066,7 +5113,6 @@ mod tests {
         let result = server
             .call_stellar_x402_create_payment(X402CreatePaymentArgs {
                 approval_nonce: None,
-                approval_attestation: None,
                 chain_id: "stellar:testnet".to_owned(),
                 address: None,
                 business_id: None,
@@ -5118,26 +5164,20 @@ mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
         let mut server = make_require_approval_server();
         server.set_approval_dir_for_test(home.path().join("approvals"));
-        for (nonce, attestation) in [
-            (Some("approval-nonce"), None),
-            (None, Some("approval-attestation")),
-        ] {
-            let result = server
-                .call_stellar_x402_create_payment(X402CreatePaymentArgs {
-                    approval_nonce: nonce.map(str::to_owned),
-                    approval_attestation: attestation.map(str::to_owned),
-                    chain_id: "stellar:testnet".to_owned(),
-                    payment_required: sample_requirements_json(),
-                    address: None,
-                    business_id: None,
-                })
-                .await
-                .unwrap();
-            let (code, _message, text) = crate::tools::common::assert_business_envelope(&result);
-            assert_eq!(code, "policy.approval_required", "{text}");
-            assert!(!text.contains("\"paymentSignature\""), "{text}");
-            assert!(server.x402_approval_store().unwrap().is_empty());
-        }
+        let result = server
+            .call_stellar_x402_create_payment(X402CreatePaymentArgs {
+                approval_nonce: Some("approval-nonce".to_owned()),
+                chain_id: "stellar:testnet".to_owned(),
+                payment_required: sample_requirements_json(),
+                address: None,
+                business_id: None,
+            })
+            .await
+            .unwrap();
+        let (code, _message, text) = crate::tools::common::assert_business_envelope(&result);
+        assert_eq!(code, "policy.approval_required", "{text}");
+        assert!(!text.contains("\"paymentSignature\""), "{text}");
+        assert!(server.x402_approval_store().unwrap().is_empty());
     }
 
     /// The testnet payment's authorized row records the policy's `Allow`.
@@ -5173,38 +5213,6 @@ mod tests {
         assert_eq!(row["policy_decision"], "allow");
     }
 
-    /// `Debug` shows whether the attestation is set and never its value.
-    #[test]
-    fn args_debug_hides_the_attestation() {
-        let args = X402CreatePaymentArgs {
-            approval_nonce: Some("approval-nonce".to_owned()),
-            approval_attestation: Some("SENTINEL-ATTESTATION".to_owned()),
-            chain_id: "stellar:mainnet".to_owned(),
-            payment_required: "payment-required".to_owned(),
-            address: Some("GADDRESS".to_owned()),
-            business_id: Some(crate::tools::common::tests::fresh_business_id()),
-        };
-        let printed = format!("{args:?}");
-        assert!(!printed.contains("SENTINEL-ATTESTATION"), "{printed}");
-        assert!(
-            printed.contains("approval_attestation: Some(<set>)"),
-            "{printed}"
-        );
-        for field in [
-            "approval-nonce",
-            "stellar:mainnet",
-            "payment-required",
-            "GADDRESS",
-        ] {
-            assert!(printed.contains(field), "{printed}");
-        }
-        let absent = X402CreatePaymentArgs {
-            approval_attestation: None,
-            ..args
-        };
-        assert!(format!("{absent:?}").contains("approval_attestation: None"));
-    }
-
     /// An address argument that differs from the profile signer is refused by
     /// the field and the configured signer, without the argument.
     #[tokio::test]
@@ -5222,7 +5230,6 @@ mod tests {
             .server()
             .call_stellar_x402_create_payment(X402CreatePaymentArgs {
                 approval_nonce: None,
-                approval_attestation: None,
                 chain_id: "stellar:testnet".to_owned(),
                 payment_required: sample_requirements_json(),
                 address: Some(CREDENTIAL_MARKER.to_owned()),
@@ -5269,7 +5276,6 @@ mod tests {
         server.policy_engine = Arc::new(DenyEngine);
         let args = X402CreatePaymentArgs {
             approval_nonce: None,
-            approval_attestation: None,
             chain_id: "stellar:testnet".to_owned(),
             payment_required: sample_requirements_json(),
             address: None,
@@ -5298,11 +5304,10 @@ mod tests {
     }
 
     #[test]
-    fn approval_schema_keeps_fields_optional() {
+    fn approval_schema_keeps_the_nonce_optional() {
         let schema = serde_json::to_value(schemars::schema_for!(X402CreatePaymentArgs)).unwrap();
         let properties = schema["properties"].as_object().unwrap();
         assert!(properties.contains_key("approval_nonce"));
-        assert!(properties.contains_key("approval_attestation"));
         let required = schema["required"].as_array().unwrap();
         assert_eq!(required.len(), 2);
         assert!(required.contains(&json!("payment_required")));
@@ -5334,7 +5339,6 @@ mod tests {
                 chain_id: "stellar:mainnet".to_owned(),
                 address: None,
                 approval_nonce: None,
-                approval_attestation: None,
                 business_id: Some(business_id.clone()),
             })
             .await
@@ -5404,9 +5408,13 @@ mod tests {
             .unwrap();
         assert_eq!(approval["expires_at_unix_ms"], entry.expires_at_unix_ms);
         assert_eq!(approval["reason"], "operator review");
-        assert!(approval["instructions"].as_str().unwrap().contains(
-            &stellar_agent_core::approval::approve_hint(&entry.approval_nonce, "operator"),
-        ));
+        assert_eq!(
+            approval["instructions"],
+            format!(
+                "Run `{}` in a terminal, then repeat this call with approval_nonce",
+                stellar_agent_core::approval::approve_hint(&entry.approval_nonce, "operator")
+            )
+        );
         let ApprovalKind::X402Payment {
             intent_digest,
             root_invocation_xdr,
@@ -5439,34 +5447,31 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
-    async fn mainnet_partial_approval_and_minimum_reserve_persist_nothing() {
+    async fn mainnet_unknown_nonce_and_minimum_reserve_persist_nothing() {
         use crate::tools::common::tests::mainnet::Fixture;
         let f = Fixture::new(|raw| raw);
-        for (nonce, attestation) in [(Some("partial"), None), (None, Some("partial"))] {
-            let result = f
-                .server
-                .call_stellar_x402_create_payment(X402CreatePaymentArgs {
-                    payment_required: serde_json::to_string(&f.requirements()).unwrap(),
-                    chain_id: "stellar:mainnet".to_owned(),
-                    address: None,
-                    approval_nonce: nonce.map(str::to_owned),
-                    approval_attestation: attestation.map(str::to_owned),
-                    business_id: Some(crate::tools::common::tests::fresh_business_id()),
-                })
-                .await
-                .unwrap();
-            assert_eq!(
-                crate::tools::common::assert_business_envelope(&result).0,
-                "policy.approval_required"
-            );
-            assert!(
-                !f.server
-                    .resolve_approval_dir()
-                    .unwrap()
-                    .join("operator.toml")
-                    .exists()
-            );
-        }
+        let result = f
+            .server
+            .call_stellar_x402_create_payment(X402CreatePaymentArgs {
+                payment_required: serde_json::to_string(&f.requirements()).unwrap(),
+                chain_id: "stellar:mainnet".to_owned(),
+                address: None,
+                approval_nonce: Some("unknown".to_owned()),
+                business_id: Some(crate::tools::common::tests::fresh_business_id()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&result).0,
+            "policy.approval_required"
+        );
+        assert!(
+            !f.server
+                .resolve_approval_dir()
+                .unwrap()
+                .join("operator.toml")
+                .exists()
+        );
         drop(f);
         // A reserve rule reads the payer once: an unreachable endpoint
         // refuses with its code, an underfunded payer with the reserve
@@ -5671,7 +5676,6 @@ mod tests {
                 chain_id: "stellar:mainnet".to_owned(),
                 address: None,
                 approval_nonce: None,
-                approval_attestation: None,
                 business_id: Some(crate::tools::common::tests::fresh_business_id()),
             }
         };
@@ -5758,7 +5762,7 @@ mod tests {
         )
         .unwrap();
         let operation = f.x402_plain_record(&entry);
-        let blob = f.attest(&entry);
+        f.attest(&entry);
         let outcome = f
             .server
             .dispatch_preparation(
@@ -5779,7 +5783,6 @@ mod tests {
             GatedApprovalKind::X402.expectation(approval_subject_x402(&digest)),
             None,
             Some(&entry.approval_nonce),
-            Some(&blob),
             Some(operation),
             "stellar_x402_create_payment",
         )
@@ -5838,7 +5841,7 @@ mod tests {
         )
         .unwrap();
         let operation = f.x402_plain_record(&entry);
-        let blob = f.attest(&entry);
+        f.attest(&entry);
         let outcome = f
             .server
             .dispatch_preparation(
@@ -5854,8 +5857,8 @@ mod tests {
         let original =
             stellar_agent_x402::exact::intent_digest(&requirements, f.envelope.source()).unwrap();
         // Each approval below is recorded for its own operation, which the
-        // check names, so only the compared subject, kind or proof refuses.
-        let check = |subject, kind: GatedApprovalKind, nonce: String, blob: String, operation| {
+        // check names, so only the compared subject, kind or nonce refuses.
+        let check = |subject, kind: GatedApprovalKind, nonce: String, operation| {
             let server = &f.server;
             let outcome = &outcome;
             async move {
@@ -5865,7 +5868,6 @@ mod tests {
                     kind.expectation(subject),
                     None,
                     Some(&nonce),
-                    Some(&blob),
                     Some(operation),
                     "stellar_x402_create_payment",
                 )
@@ -5877,7 +5879,6 @@ mod tests {
                 approval_subject_x402(&original),
                 GatedApprovalKind::X402,
                 entry.approval_nonce.clone(),
-                blob.clone(),
                 operation,
             )
             .await
@@ -5903,7 +5904,6 @@ mod tests {
                 approval_subject_x402(&digest),
                 GatedApprovalKind::X402,
                 entry.approval_nonce.clone(),
-                blob.clone(),
                 operation,
             )
             .await
@@ -5914,19 +5914,13 @@ mod tests {
                 "{field}"
             );
         }
-        for (kind, presented) in [
-            (GatedApprovalKind::Payment, blob.clone()),
-            (GatedApprovalKind::X402, "A".repeat(43)),
+        for (kind, nonce) in [
+            (GatedApprovalKind::Payment, entry.approval_nonce.clone()),
+            (GatedApprovalKind::X402, "unknown".to_owned()),
         ] {
-            let refusal = check(
-                approval_subject_x402(&original),
-                kind,
-                entry.approval_nonce.clone(),
-                presented,
-                operation,
-            )
-            .await
-            .unwrap_err();
+            let refusal = check(approval_subject_x402(&original), kind, nonce, operation)
+                .await
+                .unwrap_err();
             assert_eq!(
                 crate::tools::common::assert_business_envelope(&refusal).0,
                 "policy.approval_required"
@@ -5946,12 +5940,11 @@ mod tests {
             )
             .unwrap();
             let changed_operation = f.x402_plain_record(&changed);
-            let changed_blob = f.attest(&changed);
+            f.attest(&changed);
             let refusal = check(
                 approval_subject_x402(&original),
                 GatedApprovalKind::X402,
                 changed.approval_nonce,
-                changed_blob,
                 changed_operation,
             )
             .await
@@ -5961,35 +5954,24 @@ mod tests {
                 "policy.approval_required"
             );
         }
-        // An x402 approval cannot be attested for another chain at all: core
-        // recomputes the stored invocation's digest under the binding's
-        // network. Another profile's binding attests and the gate refuses it.
-        for (profile_name, chain) in [("other", "stellar:mainnet")] {
-            let bound = PendingApproval::new_x402_pending(
-                &network_id,
-                &root,
-                None,
-                process_uid_for_attestation().unwrap(),
-                600_000,
-            )
-            .unwrap();
-            let bound_operation = f.x402_plain_record(&bound);
-            let bound_blob = f.attest_bound(&bound, profile_name, chain);
-            let refusal = check(
-                approval_subject_x402(&original),
-                GatedApprovalKind::X402,
-                bound.approval_nonce,
-                bound_blob,
-                bound_operation,
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(
-                crate::tools::common::assert_business_envelope(&refusal).0,
-                "policy.approval_required",
-                "{profile_name} {chain}"
-            );
-        }
+        let genuine = f.replace_attestation_key();
+        let refusal = check(
+            approval_subject_x402(&original),
+            GatedApprovalKind::X402,
+            entry.approval_nonce.clone(),
+            operation,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            crate::tools::common::assert_business_envelope(&refusal).0,
+            "policy.approval_required",
+            "another attestation key"
+        );
+        crate::tools::common::tests::mainnet::put(
+            &f.server.security_profile().attestation_key_id,
+            &genuine,
+        );
         // A mainnet proof is decided on the mainnet authorization clock.
         let _clock = stellar_agent_network::clock::set_now_ms_for_test(entry.expires_at_unix_ms);
         let refusal = verify_attestation_subject_gate(
@@ -5998,7 +5980,6 @@ mod tests {
             GatedApprovalKind::X402.expectation(approval_subject_x402(&original)),
             None,
             Some(&entry.approval_nonce),
-            Some(&blob),
             Some(operation),
             "stellar_x402_create_payment",
         )
@@ -6031,9 +6012,8 @@ mod tests {
             ("asset", "policy.deny.asset_not_allowlisted"),
             ("address", "x402.invalid_payment_required"),
             ("approval_nonce", "policy.approval_required"),
-            ("approval_attestation", "policy.approval_required"),
         ] {
-            let mut args = x402_args(&run.f, Some((&run.nonce, &run.attestation)));
+            let mut args = x402_args(&run.f, Some(&run.nonce));
             // The altered intent probes the approval gate under a fresh operation.
             args.business_id = Some(crate::tools::common::tests::fresh_business_id());
             let mut requirements = run.f.requirements();
@@ -6048,7 +6028,6 @@ mod tests {
                         uuid::Uuid::new_v4().as_bytes(),
                     ));
                 }
-                "approval_attestation" => args.approval_attestation = Some("A".repeat(43)),
                 _ => unreachable!(),
             }
             args.payment_required = serde_json::to_string(&requirements).unwrap();
@@ -6062,7 +6041,7 @@ mod tests {
                 0
             );
         }
-        let mut args = x402_args(&run.f, Some((&run.nonce, &run.attestation)));
+        let mut args = x402_args(&run.f, Some(&run.nonce));
         args.chain_id = "stellar:testnet".to_owned();
         let error = run
             .f
@@ -6223,7 +6202,6 @@ mod tests {
             let result = server
                 .call_stellar_x402_create_payment(X402CreatePaymentArgs {
                     approval_nonce: None,
-                    approval_attestation: None,
                     chain_id: "stellar:testnet".to_owned(),
                     payment_required: input.to_string(),
                     address: None,

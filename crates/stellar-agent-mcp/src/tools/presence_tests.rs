@@ -38,7 +38,7 @@ use super::common::tests::mainnet::{
     stored_approval, wire, x402_args,
 };
 use super::common::{
-    DispatchOutcome, GatedApprovalKind, approval_required_indistinguishable,
+    DispatchOutcome, GatedApprovalKind, SENDS_NONCE, approval_required_indistinguishable,
     verify_attestation_gate,
 };
 use super::x402_authenticated_mainnet_tests::{
@@ -1667,7 +1667,7 @@ mod producers {
                 }
                 // The message mint names the reserved record's operation and
                 // runs under the scope's enforcement with a delivered consent.
-                let attestation = run.f.attest_unrecorded(&entry);
+                run.f.attest_unrecorded(&entry);
                 ClassicRun::deliver_consent(
                     &run.f,
                     &super::super::common::tests::mainnet::approval_business_id(&run.f, &nonce)
@@ -1681,7 +1681,7 @@ mod producers {
                 run.oracle_control
                     .latest_ledger_behind
                     .store(3, std::sync::atomic::Ordering::SeqCst);
-                let paid = run.pay(HOME, &(nonce.clone(), attestation)).await;
+                let paid = run.pay(HOME, &nonce).await;
                 assert_eq!(paid["error"]["code"], "simulation.divergence", "{paid}");
                 let after = status.find_by_nonce(&nonce).unwrap().unwrap().record;
                 assert_eq!(
@@ -1728,7 +1728,7 @@ mod producers {
                 .as_str()
                 .unwrap();
             let entry = stored_approval(&run.f, nonce).unwrap();
-            let attestation = run.f.attest_unrecorded(&entry);
+            run.f.attest_unrecorded(&entry);
             ClassicRun::deliver_consent(
                 &run.f,
                 &approval_business_id(&run.f, nonce).unwrap(),
@@ -1743,12 +1743,7 @@ mod producers {
                 false,
             );
             let fault = refuse_once(&run.f.server.profile_name_for_approval(), Stage::Delivery);
-            let paid = call_muxed(
-                &run,
-                authenticated,
-                run.args(HOME, Some((nonce, &attestation))),
-            )
-            .await;
+            let paid = call_muxed(&run, authenticated, run.args(HOME, Some(nonce))).await;
             assert!(fault.was_used(), "{authenticated}: {paid}");
             assert_eq!(paid["error"]["code"], "policy.approval_required", "{paid}");
             assert_eq!(
@@ -1813,10 +1808,10 @@ mod producers {
             .holds_record(&record.id),
             "{authenticated} {case}: the producer reserves the record's slot"
         );
-        let attestation = if case == "legacy" {
-            run.f.attest(&entry)
+        if case == "legacy" {
+            run.f.attest(&entry);
         } else {
-            let attestation = run.f.attest_unrecorded(&entry);
+            run.f.attest_unrecorded(&entry);
             ClassicRun::deliver_consent(
                 &run.f,
                 &approval_business_id(&run.f, &nonce).unwrap(),
@@ -1830,17 +1825,10 @@ mod producers {
                 case == "dropped",
                 case == "dropped",
             );
-            attestation
-        };
-        let approval = (nonce, attestation);
+        }
         run.control.clear();
         run.oracle_control.clear();
-        let paid = call_muxed(
-            run,
-            authenticated,
-            run.args(HOME, Some((&approval.0, &approval.1))),
-        )
-        .await;
+        let paid = call_muxed(run, authenticated, run.args(HOME, Some(&nonce))).await;
         if case != "direct" {
             assert_eq!(
                 paid["error"]["code"],
@@ -1873,7 +1861,7 @@ mod producers {
             return;
         }
         if authenticated {
-            assert_accepted(run, &approval, &paid).await;
+            assert_accepted(run, &nonce, &paid).await;
             return;
         }
         assert_eq!(paid["ok"], true, "{paid}");
@@ -1888,7 +1876,7 @@ mod producers {
             "the continuation names the used intent"
         );
         assert!(
-            is_consumed(&stored_approval(&run.f, &approval.0).unwrap()),
+            is_consumed(&stored_approval(&run.f, &nonce).unwrap()),
             "the approval is tombstoned"
         );
         // The ended payment released the record's consent payload, so the
@@ -1896,7 +1884,7 @@ mod producers {
         // window; the inbox tombstone does not answer a mainnet proof.
         let minted = authorizations(&run.f).len();
         let sent = run.control.sent();
-        let replay = call_muxed(run, false, run.args(HOME, Some((&approval.0, &approval.1)))).await;
+        let replay = call_muxed(run, false, run.args(HOME, Some(&nonce))).await;
         assert_eq!(
             replay["error"]["code"], "policy.approval_required",
             "{replay}"
@@ -2323,7 +2311,10 @@ mod producers {
             let committed = run.commit().await;
             assert_eq!(
                 normalized(committed.clone()),
-                normalized(wire(&approval_required_indistinguishable(PROFILE))),
+                normalized(wire(&approval_required_indistinguishable(
+                    PROFILE,
+                    SENDS_NONCE
+                ))),
                 "an expired retry refuses at the approval gate: {committed}"
             );
             assert_eq!(
@@ -2897,24 +2888,7 @@ fn byte_array(bytes: &[u8]) -> toml_edit::Item {
 
 /// Rewrites the stored pending entry `nonce` of `f` with `edit`.
 fn edit_stored(f: &Fixture, nonce: &str, edit: impl FnOnce(&mut toml_edit::Table)) {
-    let path = store_path(f);
-    let mut document = std::fs::read_to_string(&path)
-        .unwrap()
-        .parse::<toml_edit::DocumentMut>()
-        .unwrap();
-    let entry = document["pending"]
-        .as_array_of_tables_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|entry| {
-            entry
-                .get("approval_nonce")
-                .and_then(toml_edit::Item::as_str)
-                == Some(nonce)
-        })
-        .unwrap();
-    edit(entry);
-    std::fs::write(&path, document.to_string()).unwrap();
+    stellar_agent_core::approval::fixtures::edit_inbox_row(&store_path(f), nonce, edit);
 }
 
 /// Replaces the assertion of the consented entry `nonce` with a `forged` one
@@ -3015,10 +2989,10 @@ impl Diagnostics {
     }
 }
 
-/// The stable code the durable verifier refuses a proof over a forged
-/// assertion with: the forged receipt is only in the inbox, so the presented
-/// bytes do not authenticate the record's genuine consent.
-pub(super) const FORGED_PROOF_REFUSAL: &str = "approval.attestation_invalid";
+/// The stable code the durable verifier refuses a forged consent with: the
+/// forged receipt is only in the inbox, so the durable record holds no
+/// consent.
+pub(super) const FORGED_PROOF_REFUSAL: &str = "approval.presence_required";
 
 /// A fresh operation of `run`'s prepared envelope and the durable record of
 /// a new, unattested pay entry for it, opened through the classic producer,
@@ -3068,7 +3042,10 @@ pub(super) fn assert_uniform(context: &str, result: &serde_json::Value) {
     assert_eq!(result["ok"], false, "{context}: {result}");
     assert_eq!(
         normalized(result.clone()),
-        normalized(wire(&approval_required_indistinguishable(PROFILE))),
+        normalized(wire(&approval_required_indistinguishable(
+            PROFILE,
+            SENDS_NONCE
+        ))),
         "{context}"
     );
 }
@@ -3176,8 +3153,8 @@ async fn mainnet_commit_rejects_a_genuine_local_v4_attestation() {
         let business_id = run.bind_new_business_id();
         let entry = approval_for(Tool::Pay, &run.f, &xdr, 600_000);
         run.record_pending(&business_id, &entry);
-        let blob = record_v4(&run.f, &entry, &approver);
-        let mut args = run.commit_args_for(&xdr, &entry.approval_nonce, &blob);
+        record_v4(&run.f, &entry, &approver);
+        let mut args = run.commit_args_for(&xdr, &entry.approval_nonce);
         args["business_id"] = serde_json::json!(business_id);
         let result = run.commit_with(args).await;
         assert_uniform(&context, &result);
@@ -3209,10 +3186,9 @@ async fn mainnet_prepare_checks_readiness_before_the_account_read() {
     }
 }
 
-/// Each commit kind refuses a proof computed over a forged assertion, which
-/// does not authenticate the record's consent, with the uniform envelope and
-/// before any signing, and
-/// proceeds with the genuine assertion of the pinned credential: the four
+/// Each commit kind refuses an approval whose inbox entry holds a forged
+/// consent and whose durable record holds none, with the uniform envelope and
+/// before any signing, and proceeds with the genuine assertion of the pinned credential: the four
 /// classic commits, the plain x402 payment and the authenticated x402
 /// payment.
 #[tokio::test]
@@ -3225,9 +3201,8 @@ async fn mainnet_commit_requires_the_pinned_assertion_for_every_kind() {
         let run = ClassicRun::new(tool).await;
         for forged in FORGED {
             let context = format!("{tool:?} {forged:?}");
-            let (mut args, entry) = run.prepare_again().await;
-            args["approval_attestation"] =
-                serde_json::json!(forge(&run.f, &entry.approval_nonce, forged));
+            let (args, entry) = run.prepare_unconsented().await;
+            forge(&run.f, &entry.approval_nonce, forged);
             let result = run.commit_with(args).await;
             assert_uniform(&context, &result);
             diagnostics.assert_refused_with(&context, FORGED_PROOF_REFUSAL);
@@ -3240,9 +3215,11 @@ async fn mainnet_commit_requires_the_pinned_assertion_for_every_kind() {
     let run = X402Run::new().await;
     for forged in FORGED {
         let context = format!("x402 {forged:?}");
-        let (nonce, _) = X402Run::approve(&run.f, &run.control).await;
-        let blob = forge(&run.f, &nonce, forged);
-        let result = run.pay_with(x402_args(&run.f, Some((&nonce, &blob)))).await;
+        let nonce = X402Run::prepare(&run.f, &run.control).await;
+        run.f
+            .attest_unrecorded(&stored_approval(&run.f, &nonce).unwrap());
+        forge(&run.f, &nonce, forged);
+        let result = run.pay_with(x402_args(&run.f, Some(&nonce))).await;
         assert_uniform(&context, &result);
         diagnostics.assert_refused_with(&context, FORGED_PROOF_REFUSAL);
         assert_x402_refused_before_intent(&run, &result, "policy.approval_required", 0);
@@ -3254,9 +3231,11 @@ async fn mainnet_commit_requires_the_pinned_assertion_for_every_kind() {
     let run = AuthenticatedRun::new().await;
     for forged in FORGED {
         let context = format!("authenticated x402 {forged:?}");
-        let (nonce, _) = run.prepare().await;
-        let blob = forge(&run.f, &nonce, forged);
-        let result = run.pay(HOME, &(nonce, blob)).await;
+        let nonce = run.prepare_unattested().await;
+        run.f
+            .attest_unrecorded(&stored_approval(&run.f, &nonce).unwrap());
+        forge(&run.f, &nonce, forged);
+        let result = run.pay(HOME, &nonce).await;
         assert_uniform(&context, &result);
         diagnostics.assert_refused_with(&context, FORGED_PROOF_REFUSAL);
         assert!(signings().is_empty(), "{context}");
@@ -3304,7 +3283,6 @@ async fn gate_of_running_server(run: &ClassicRun) -> serde_json::Value {
         GatedApprovalKind::Payment,
         run.args["envelope_xdr"].as_str().unwrap(),
         Some(&run.entry.approval_nonce),
-        run.args["approval_attestation"].as_str(),
         "stellar_pay_commit",
     )
     .await
@@ -3418,12 +3396,6 @@ async fn signed_origin_resign_between_issuance_and_persistence_refuses() {
                 5
             );
         }
-        let blob = store
-            .get(&entry.approval_nonce)
-            .unwrap()
-            .attestation_blob_b64
-            .clone()
-            .unwrap_or_else(|| URL_SAFE_NO_PAD.encode([0; 32]));
         drop(store);
         if change == "control" {
             run.f.complete_consent(&entry.approval_nonce);
@@ -3444,7 +3416,7 @@ async fn signed_origin_resign_between_issuance_and_persistence_refuses() {
             run.restart().unwrap();
         }
         let diagnostics = Diagnostics::install();
-        let mut args = run.commit_args_for(&xdr, &entry.approval_nonce, &blob);
+        let mut args = run.commit_args_for(&xdr, &entry.approval_nonce);
         args["business_id"] = business_id;
         let result = run.commit_with(args).await;
         if change == "control" {
@@ -3527,7 +3499,10 @@ async fn mainnet_commit_rechecks_consent_after_policy_change() {
         let gate = gate_of_running_server(&run).await;
         assert_eq!(
             normalized(gate),
-            normalized(wire(&approval_required_indistinguishable(PROFILE))),
+            normalized(wire(&approval_required_indistinguishable(
+                PROFILE,
+                SENDS_NONCE
+            ))),
             "{change}: the running gate"
         );
         diagnostics.assert_refused_with(change, "policy.changed_before_proof");
@@ -3560,11 +3535,7 @@ async fn mainnet_commit_rechecks_consent_after_policy_change() {
     };
     // The changed envelope commits under an id whose record binds it, so the
     // commit passes the envelope binding and meets the attestation check.
-    let mut args = run.commit_args_for(
-        &changed,
-        &run.entry.approval_nonce,
-        run.args["approval_attestation"].as_str().unwrap(),
-    );
+    let mut args = run.commit_args_for(&changed, &run.entry.approval_nonce);
     args["business_id"] = serde_json::json!(run.bind_business_id_for(&changed));
     let result = run.commit_with(args).await;
     assert_uniform("changed envelope", &result);
@@ -3616,22 +3587,14 @@ async fn refused_commit(run: &ClassicRun, args: serde_json::Value) -> serde_json
 async fn presence_failures_are_indistinguishable() {
     let run = ClassicRun::new(Tool::Pay).await;
     let xdr = run.args["envelope_xdr"].as_str().unwrap().to_owned();
-    let genuine = run.args["approval_attestation"]
-        .as_str()
-        .unwrap()
-        .to_owned();
     let diagnostics = Diagnostics::install();
 
-    let (_, rejected) = run.prepare_again().await;
+    let (args, rejected) = run.prepare_unconsented().await;
     PendingApprovalStore::open(store_path(&run.f))
         .unwrap()
         .reject(&rejected.approval_nonce, now_ms(), 600_000)
         .unwrap();
-    let result = refused_commit(
-        &run,
-        run.commit_args_for(&xdr, &rejected.approval_nonce, &genuine),
-    )
-    .await;
+    let result = refused_commit(&run, args).await;
     assert_eq!(
         result["error"]["code"], "policy.approval_rejected",
         "{result}"
@@ -3641,18 +3604,14 @@ async fn presence_failures_are_indistinguishable() {
     let missing = approval_for(Tool::Pay, &run.f, &xdr, 600_000);
     refusals.push((
         "missing record".to_owned(),
-        refused_commit(
-            &run,
-            run.commit_args_for(&xdr, &missing.approval_nonce, &genuine),
-        )
-        .await,
+        refused_commit(&run, run.commit_args_for(&xdr, &missing.approval_nonce)).await,
     ));
     diagnostics.assert_refused_with("missing record", "approval.not_found");
     let legacy_business_id = run.bind_new_business_id();
     let legacy = approval_for(Tool::Pay, &run.f, &xdr, 600_000);
     run.record_pending(&legacy_business_id, &legacy);
-    let blob = record_v4(&run.f, &legacy, &AttestedApprover::Local);
-    let mut legacy_args = run.commit_args_for(&xdr, &legacy.approval_nonce, &blob);
+    record_v4(&run.f, &legacy, &AttestedApprover::Local);
+    let mut legacy_args = run.commit_args_for(&xdr, &legacy.approval_nonce);
     legacy_args["business_id"] = serde_json::json!(legacy_business_id);
     refusals.push((
         "version 4".to_owned(),
@@ -3660,19 +3619,16 @@ async fn presence_failures_are_indistinguishable() {
     ));
     diagnostics.assert_refused_with("version 4", "approval.presence_required");
     for forged in FORGED {
-        let (mut args, entry) = run.prepare_again().await;
-        args["approval_attestation"] =
-            serde_json::json!(forge(&run.f, &entry.approval_nonce, forged));
+        let (args, entry) = run.prepare_unconsented().await;
+        forge(&run.f, &entry.approval_nonce, forged);
         refusals.push((format!("{forged:?}"), refused_commit(&run, args).await));
         diagnostics.assert_refused_with(&format!("{forged:?}"), FORGED_PROOF_REFUSAL);
     }
 
-    // A malformed receipt leaves the whole inbox unreadable. A proof that
-    // does not authenticate the record's consent still refuses uniformly:
-    // the unreadable inbox replaces no refusal. The inbox is restored
-    // afterwards for the remaining rows.
-    let (mut args, malformed) = run.prepare_again().await;
-    args["approval_attestation"] = serde_json::json!("A".repeat(43));
+    // A malformed receipt leaves the whole inbox unreadable. A record
+    // without consent still refuses uniformly: the unreadable inbox replaces
+    // no refusal. The inbox is restored afterwards for the remaining rows.
+    let (args, malformed) = run.prepare_unconsented().await;
     let intact = std::fs::read(store_path(&run.f)).unwrap();
     edit_stored(&run.f, &malformed.approval_nonce, |entry| {
         entry["mainnet_presence"]["random_b64url"] = toml_edit::value("AAAA");
@@ -3681,14 +3637,14 @@ async fn presence_failures_are_indistinguishable() {
         "malformed receipt".to_owned(),
         refused_commit(&run, args).await,
     ));
-    diagnostics.assert_refused_with("malformed receipt", "approval.attestation_invalid");
+    diagnostics.assert_refused_with("malformed receipt", FORGED_PROOF_REFUSAL);
     std::fs::write(store_path(&run.f), intact).unwrap();
 
     let result = run.commit().await;
     assert_classic_accepted("the genuine consent", &run, &result);
     // A commit under another business id that binds the same envelope
     // reaches the approval gate, which refuses the consumed approval.
-    let mut consumed = run.commit_args_for(&xdr, &run.entry.approval_nonce, &genuine);
+    let mut consumed = run.commit_args_for(&xdr, &run.entry.approval_nonce);
     consumed["business_id"] = serde_json::json!(run.bind_new_business_id());
     let result = refused_commit(&run, consumed).await;
     assert_eq!(
@@ -3696,7 +3652,10 @@ async fn presence_failures_are_indistinguishable() {
         "{result}"
     );
 
-    let uniform = normalized(wire(&approval_required_indistinguishable(PROFILE)));
+    let uniform = normalized(wire(&approval_required_indistinguishable(
+        PROFILE,
+        SENDS_NONCE,
+    )));
     for (context, result) in &refusals {
         assert_eq!(normalized(result.clone()), uniform, "{context}: {result}");
     }
@@ -3789,11 +3748,12 @@ fn masked(result: &rmcp::model::CallToolResult) -> String {
 }
 
 /// The masked results of one tool: the preparation or first call, the
-/// commit or second call without a proof, and the partial proof.
+/// commit without an approval nonce or the second call with one, and the
+/// commit with the nonce of the undecided approval.
 struct Results {
     prepared: String,
     unproven: String,
-    partial: String,
+    undecided: String,
 }
 
 /// The classic commit arguments of the preparation `args` that returned
@@ -3823,20 +3783,15 @@ async fn classic_results(tool: Tool) -> Results {
         .commit(&run.f.server, unproven_commit_args(&args, &data))
         .await
         .unwrap();
-    let mut partial_args = unproven_commit_args(&args, &data);
-    partial_args["approval_nonce"] = data["approval"]["approval_nonce"].clone();
-    let partial = tool.commit(&run.f.server, partial_args).await.unwrap();
+    let mut undecided_args = unproven_commit_args(&args, &data);
+    undecided_args["approval_nonce"] = data["approval"]["approval_nonce"].clone();
+    let undecided = tool.commit(&run.f.server, undecided_args).await.unwrap();
     assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
     Results {
         prepared: masked(&prepared),
         unproven: masked(&unproven),
-        partial: masked(&partial),
+        undecided: masked(&undecided),
     }
-}
-
-/// An attestation of the right form that no consent recorded.
-fn unrecorded_attestation() -> String {
-    "A".repeat(43)
 }
 
 async fn x402_results() -> Results {
@@ -3854,15 +3809,15 @@ async fn x402_results() -> Results {
         .as_str()
         .unwrap()
         .to_owned();
-    let unproven = call(x402_args(&run.f, Some((&nonce, &unrecorded_attestation())))).await;
-    let mut partial_args = x402_args(&run.f, None);
-    partial_args.approval_nonce = Some(nonce.clone());
-    let partial = call(partial_args).await;
+    let unproven = call(x402_args(&run.f, Some(&nonce))).await;
+    let mut undecided_args = x402_args(&run.f, None);
+    undecided_args.approval_nonce = Some(nonce.clone());
+    let undecided = call(undecided_args).await;
     assert!(authorizations(&run.f).is_empty(), "x402");
     Results {
         prepared: masked(&prepared),
         unproven: masked(&unproven),
-        partial: masked(&partial),
+        undecided: masked(&undecided),
     }
 }
 
@@ -3881,16 +3836,16 @@ async fn authenticated_results() -> Results {
         .as_str()
         .unwrap()
         .to_owned();
-    let unproven = call(run.args(HOME, Some((&nonce, &unrecorded_attestation())))).await;
-    let mut partial_args = run.args(HOME, None);
-    partial_args.approval_nonce = Some(nonce.clone());
-    let partial = call(partial_args).await;
+    let unproven = call(run.args(HOME, Some(&nonce))).await;
+    let mut undecided_args = run.args(HOME, None);
+    undecided_args.approval_nonce = Some(nonce.clone());
+    let undecided = call(undecided_args).await;
     assert!(signings().is_empty(), "authenticated x402");
     assert!(authorizations(&run.f).is_empty(), "authenticated x402");
     Results {
         prepared: masked(&prepared),
         unproven: masked(&unproven),
-        partial: masked(&partial),
+        undecided: masked(&undecided),
     }
 }
 
@@ -3899,7 +3854,7 @@ const EXPECTED: &str = include_str!("require_approval_results.txt");
 
 /// Under a `RequireApproval` rule for both names, every mainnet tool answers
 /// its preparation or first call, its proof-free commit or second call, and
-/// its partial proof with the same texts.
+/// its call with the nonce of an undecided approval with the same texts.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(clock)]
@@ -3919,7 +3874,7 @@ async fn require_approval_mainnet_results_stay_byte_identical() {
         for (call, result) in [
             ("prepared", &results.prepared),
             ("unproven", &results.unproven),
-            ("partial", &results.partial),
+            ("undecided", &results.undecided),
         ] {
             text.push_str(&format!("=== {name} {call}\n{result}\n"));
         }
@@ -3937,12 +3892,11 @@ fn rows_of(f: &Fixture, kind: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// The commit arguments of `run` without either proof field.
+/// The commit arguments of `run` without an approval nonce.
 fn proof_free(run: &ClassicRun) -> serde_json::Value {
     let mut args = run.args.clone();
     let fields = args.as_object_mut().unwrap();
     fields.remove("approval_nonce");
-    fields.remove("approval_attestation");
     args
 }
 
@@ -4144,9 +4098,9 @@ async fn allow_with_supplied_proof_without_a_record_refuses() {
         let xdr = run.args["envelope_xdr"].as_str().unwrap().to_owned();
         let forged = approval_for(tool, &run.f, &xdr, 600_000);
         run.f.attest(&forged);
-        let blob = forge(&run.f, &forged.approval_nonce, Forged::BadSignature);
+        forge(&run.f, &forged.approval_nonce, Forged::BadSignature);
         let result = run
-            .commit_with(run.commit_args_for(&xdr, &forged.approval_nonce, &blob))
+            .commit_with(run.commit_args_for(&xdr, &forged.approval_nonce))
             .await;
         assert_uniform(&format!("{context} forged"), &result);
         assert_classic_unsigned(&context, &run, &forged);
@@ -4155,8 +4109,8 @@ async fn allow_with_supplied_proof_without_a_record_refuses() {
         // proof stays inbox material and the mainnet gate refuses it. The
         // repeat carries the same protocol nonce: the gate refuses before
         // the nonce is consumed, so it refuses again the same way.
-        let blob = run.f.attest(&run.entry);
-        let args = run.commit_args_for(&xdr, &run.entry.approval_nonce, &blob);
+        run.f.attest(&run.entry);
+        let args = run.commit_args_for(&xdr, &run.entry.approval_nonce);
         for _ in 0..2 {
             let result = run.commit_with(args.clone()).await;
             crate::tools::common::tests::mainnet::assert_not_found_mapping(
@@ -4169,35 +4123,30 @@ async fn allow_with_supplied_proof_without_a_record_refuses() {
     }
 }
 
-/// A nonce without an attestation, and an attestation without a nonce,
-/// refuse `policy.approval_required` for every kind under both decisions,
-/// and nothing is minted.
+/// The nonce of an approval without a recorded consent refuses
+/// `policy.approval_required` for every kind under both decisions, and
+/// nothing is minted.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(clock)]
 #[serial_test::serial]
-async fn partial_proof_refuses_under_both_decisions() {
+async fn an_unconsented_nonce_refuses_under_both_decisions() {
     for tool in Tool::ALL {
         for require in [false, true] {
             let run = if require {
-                ClassicRun::new(tool).await
+                ClassicRun::unconsented(tool).await
             } else {
                 ClassicRun::allowed(tool).await
             };
-            for (field, value) in [
-                ("approval_nonce", run.entry.approval_nonce.clone()),
-                ("approval_attestation", unrecorded_attestation()),
-            ] {
-                let context = format!("{tool:?} require={require} {field} only");
-                let mut args = proof_free(&run);
-                args[field] = serde_json::json!(value);
-                let result = run.commit_with(args).await;
-                assert_eq!(
-                    result["error"]["code"], "policy.approval_required",
-                    "{context}: {result}"
-                );
-                assert_classic_unsigned(&context, &run, &run.entry);
-            }
+            let context = format!("{tool:?} require={require}");
+            let mut args = run.args.clone();
+            args["approval_nonce"] = serde_json::json!(run.entry.approval_nonce);
+            let result = run.commit_with(args).await;
+            assert_eq!(
+                result["error"]["code"], "policy.approval_required",
+                "{context}: {result}"
+            );
+            assert_classic_unsigned(&context, &run, &run.entry);
         }
     }
 }
@@ -4267,7 +4216,7 @@ async fn mcp_approve_browser_round_trip_records_before_signing() {
         stellar_agent_network::checked::audit_readiness::audit_readiness(profile, PROFILE).unwrap();
     let current = authority.load_current_compare_only().unwrap();
     let policy_digest = stellar_agent_core::hex::encode(&current.policy().digest());
-    let blob = attest_and_persist(
+    attest_and_persist(
         &mut store,
         &entry,
         &attestation_key(&run.f),
@@ -4280,7 +4229,6 @@ async fn mcp_approve_browser_round_trip_records_before_signing() {
         },
         |_, _| unreachable!(),
     )
-    .unwrap()
     .unwrap();
     drop(store);
     run.f.complete_consent(&entry.approval_nonce);
@@ -4297,7 +4245,7 @@ async fn mcp_approve_browser_round_trip_records_before_signing() {
         assert!(correlated[0].contains(&fingerprint));
         assert!(correlated[0].contains(&policy_digest));
     }));
-    let mut args = run.commit_args_for(xdr, &entry.approval_nonce, &blob);
+    let mut args = run.commit_args_for(xdr, &entry.approval_nonce);
     args["business_id"] = business_id;
     let result = run.commit_with(args).await;
     assert_classic_accepted_for("browser consent", &run, &result, &entry.approval_nonce);
@@ -4373,18 +4321,14 @@ mod durable_gate {
         }
     }
 
-    fn proof(nonce: &str, blob: &str) -> SuppliedProof {
+    fn proof(nonce: &str) -> SuppliedProof {
         SuppliedProof {
             nonce: Some(nonce.to_owned()),
-            attestation: Some(blob.to_owned()),
         }
     }
 
     fn own_proof(run: &ClassicRun) -> SuppliedProof {
-        proof(
-            &run.entry.approval_nonce,
-            run.args["approval_attestation"].as_str().unwrap(),
-        )
+        proof(&run.entry.approval_nonce)
     }
 
     /// Asserts that `gate` refused with exactly `expected`.
@@ -4413,10 +4357,8 @@ mod durable_gate {
 
     /// A consented durable record admits its proof with the inbox file
     /// removed, locked by an in-process store handle that holds the inbox
-    /// through the commit, or contradicting the record. A
-    /// valid inbox consent without a record, and a forged or another
-    /// approval's valid proof beside a matching live record, refuse with
-    /// the uniform envelope.
+    /// through the commit, or contradicting the record. A valid inbox
+    /// consent without a record refuses with the uniform envelope.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial(clock)]
@@ -4451,24 +4393,10 @@ mod durable_gate {
 
         let run = ClassicRun::new(Tool::Pay).await.envelope_route();
         let operation = Some(run.operation_id());
-        let (other_args, _) = run.prepare_again().await;
-        let uniform = approval_required_indistinguishable(PROFILE);
-        for (case, blob) in [
-            ("forged", URL_SAFE_NO_PAD.encode([7_u8; 32])),
-            (
-                "foreign",
-                other_args["approval_attestation"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned(),
-            ),
-        ] {
-            let gate = pay_gate(&run, proof(&run.entry.approval_nonce, &blob), operation).await;
-            assert_refused(case, gate, &uniform);
-        }
+        let uniform = approval_required_indistinguishable(PROFILE, SENDS_NONCE);
         let xdr = run.args["envelope_xdr"].as_str().unwrap();
         let unrecorded = approval_for(Tool::Pay, &run.f, xdr, 600_000);
-        let blob = run.f.attest(&unrecorded);
+        run.f.attest(&unrecorded);
         assert!(
             stored_approval(&run.f, &unrecorded.approval_nonce)
                 .unwrap()
@@ -4476,7 +4404,7 @@ mod durable_gate {
                 .is_some(),
             "the inbox holds the consent"
         );
-        let gate = pay_gate(&run, proof(&unrecorded.approval_nonce, &blob), operation).await;
+        let gate = pay_gate(&run, proof(&unrecorded.approval_nonce), operation).await;
         assert_refused("inbox consent without a record", gate, &uniform);
         assert_admitted(
             "the genuine proof",
@@ -4503,7 +4431,7 @@ mod durable_gate {
 
     /// A revoked record renders the redacted `approval.revoked` envelope,
     /// also after its lifetime ends, and names no nonce, proof or path. A
-    /// corrupt window and another profile's proof stay uniform.
+    /// corrupt window and another attestation key stay uniform.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial(clock)]
@@ -4537,7 +4465,7 @@ mod durable_gate {
             assert!(value["error"]["details"].is_null(), "{case}: {value}");
             for secret in [
                 run.entry.approval_nonce.as_str(),
-                run.args["approval_attestation"].as_str().unwrap(),
+                run.recorded_attestation().as_str(),
                 PROFILE,
                 "toml",
             ] {
@@ -4551,33 +4479,25 @@ mod durable_gate {
         }
 
         let run = ClassicRun::new(Tool::Pay).await;
-        let (business_id, fresh) = recorded_fresh_entry(&run);
-        let other = run.f.attest_bound(&fresh, "other", "stellar:mainnet");
-        let fresh_operation =
-            OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
-                .view(&BusinessId::parse(business_id.as_str().unwrap()).unwrap())
-                .unwrap()
-                .unwrap()
-                .operation_id;
-        let gate = pay_gate(
-            &run,
-            proof(&fresh.approval_nonce, &other),
-            Some(fresh_operation),
-        )
-        .await;
-        assert_refused(
-            "another profile's proof",
-            gate,
-            &approval_required_indistinguishable(PROFILE),
-        );
         let outcome = pay_decision(&run).await;
         let operation = Some(run.operation_id());
+        let genuine = run.f.replace_attestation_key();
+        let gate = pay_gate_under(&run, &outcome, own_proof(&run), operation).await;
+        assert_refused(
+            "another attestation key",
+            gate,
+            &approval_required_indistinguishable(PROFILE, SENDS_NONCE),
+        );
+        crate::tools::common::tests::mainnet::put(
+            &run.f.server.security_profile().attestation_key_id,
+            &genuine,
+        );
         std::fs::write(run.f.server.window_store.path(), b"corrupt window").unwrap();
         let gate = pay_gate_under(&run, &outcome, own_proof(&run), operation).await;
         assert_refused(
             "corrupt window",
             gate,
-            &approval_required_indistinguishable(PROFILE),
+            &approval_required_indistinguishable(PROFILE, SENDS_NONCE),
         );
     }
 
@@ -4607,7 +4527,7 @@ mod durable_gate {
         assert_refused(
             "no admitted operation",
             gate,
-            &approval_required_indistinguishable(PROFILE),
+            &approval_required_indistinguishable(PROFILE, SENDS_NONCE),
         );
         let mut args = run.args.clone();
         args["business_id"] = serde_json::json!(other_id);
@@ -4644,7 +4564,7 @@ mod durable_gate {
         assert_refused(
             "unreadable receipts",
             gate,
-            &approval_required_indistinguishable(PROFILE),
+            &approval_required_indistinguishable(PROFILE, SENDS_NONCE),
         );
         assert_eq!(
             facts_reads(&run),
@@ -4658,7 +4578,6 @@ mod durable_gate {
     #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn durable_operation_binding_reaches_both_surfaces() {
-        use base64::Engine as _;
         use stellar_agent_network::policy_state::LookupOutcome;
         for envelope in [false, true] {
             let run = ClassicRun::new(Tool::Pay).await;
@@ -4683,11 +4602,6 @@ mod durable_gate {
                 policy,
             )
             .unwrap();
-            let presented: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(run.args["approval_attestation"].as_str().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap();
             let expected = GatedApprovalKind::Payment.expectation(approval_subject_classic(
                 run.args["envelope_xdr"].as_str().unwrap(),
             ));
@@ -4699,7 +4613,6 @@ mod durable_gate {
                 let result = crate::tools::common::durable_proof_witness(
                     server,
                     &run.entry.approval_nonce,
-                    &presented,
                     &expected,
                     intent
                         .as_ref()
@@ -4806,17 +4719,15 @@ mod durable_gate {
         );
         assert_eq!(facts_reads(&run), reads, "proof-free Allow reads no record");
 
-        let blob = run.record_own_approval();
-        let forged = URL_SAFE_NO_PAD.encode([7_u8; 32]);
-        let gate = pay_gate(&run, proof(&run.entry.approval_nonce, &forged), operation).await;
+        let gate = pay_gate(&run, proof(&run.entry.approval_nonce), operation).await;
         assert_refused(
-            "forged proof under Allow",
+            "unrecorded approval under Allow",
             gate,
-            &approval_required_indistinguishable(PROFILE),
+            &approval_required_indistinguishable(PROFILE, SENDS_NONCE),
         );
+        run.record_own_approval();
         let mut args = run.args.clone();
         args["approval_nonce"] = serde_json::json!(run.entry.approval_nonce);
-        args["approval_attestation"] = serde_json::json!(blob);
         let result = run.commit_with(args).await;
         assert_eq!(result["ok"], true, "{result}");
         let records = authorizations(&run.f);
@@ -4869,11 +4780,6 @@ mod durable_gate {
         )
         .reserve_evidence([9; 32], end + 3_600_000, end)
         .unwrap();
-        let presented: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(run.args["approval_attestation"].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
         let expected = GatedApprovalKind::Payment.expectation(approval_subject_classic(
             run.args["envelope_xdr"].as_str().unwrap(),
         ));
@@ -4881,7 +4787,6 @@ mod durable_gate {
             crate::tools::common::durable_proof_witness(
                 server,
                 nonce,
-                &presented,
                 &expected,
                 None,
                 server.current_protected_policy().unwrap(),
@@ -4937,7 +4842,6 @@ mod durable_gate {
     #[serial_test::serial]
     async fn mcp_gate_lineage_receipt_passes_the_receipt_check() {
         use crate::tools::common::verify_attestation_subject_gate;
-        use base64::Engine as _;
         let run = ClassicRun::new(Tool::Pay).await;
         let server = &run.f.server;
         let nonce = "lineage-nonce";
@@ -4951,7 +4855,6 @@ mod durable_gate {
         .unwrap();
         let outcome = pay_decision(&run).await;
         let xdr = run.args["envelope_xdr"].as_str().unwrap();
-        let blob = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7; 32]);
         let gate = |operation| {
             verify_attestation_subject_gate(
                 server,
@@ -4959,7 +4862,6 @@ mod durable_gate {
                 GatedApprovalKind::Payment.expectation(approval_subject_classic(xdr)),
                 None,
                 Some(nonce),
-                Some(&blob),
                 operation,
                 "stellar_pay_commit",
             )
@@ -4969,7 +4871,10 @@ mod durable_gate {
         let admitted = gate(Some(lineage.id())).await.unwrap_err();
         assert_eq!(
             normalized(wire(&admitted)),
-            normalized(wire(&approval_required_indistinguishable(PROFILE))),
+            normalized(wire(&approval_required_indistinguishable(
+                PROFILE,
+                SENDS_NONCE
+            ))),
             "the admitted operation's receipt passes the receipt check"
         );
         assert!(
@@ -5169,11 +5074,7 @@ async fn durable_approval_keeps_state_and_windows_across_restart_for_every_kind(
             "{context}: consumed"
         );
         let xdr = run.args["envelope_xdr"].as_str().unwrap().to_owned();
-        let blob = run.args["approval_attestation"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let mut again = run.commit_args_for(&xdr, &nonce, &blob);
+        let mut again = run.commit_args_for(&xdr, &nonce);
         again["business_id"] = serde_json::json!(run.bind_new_business_id());
         let result = refused_commit(&run, again).await;
         assert_eq!(
@@ -5212,7 +5113,7 @@ async fn durable_approval_keeps_state_and_windows_across_restart_for_every_kind(
 
     let mut run = AuthenticatedRun::new().await;
     let approval = run.prepare().await;
-    let consented = durable_record(&run.f, &approval.0);
+    let consented = durable_record(&run.f, &approval);
     assert_eq!(
         consented.state,
         ApprovalState::Pending,
@@ -5220,13 +5121,13 @@ async fn durable_approval_keeps_state_and_windows_across_restart_for_every_kind(
     );
     run.restart().unwrap();
     assert_eq!(
-        durable_record(&run.f, &approval.0),
+        durable_record(&run.f, &approval),
         consented,
         "authenticated x402: consented"
     );
     let result = run.pay(HOME, &approval).await;
     assert_eq!(result["ok"], true, "authenticated x402: {result}");
-    let consumed = durable_record(&run.f, &approval.0);
+    let consumed = durable_record(&run.f, &approval);
     assert_eq!(
         consumed.state,
         ApprovalState::Consumed,
@@ -5239,7 +5140,7 @@ async fn durable_approval_keeps_state_and_windows_across_restart_for_every_kind(
     );
     run.restart().unwrap();
     assert_eq!(
-        durable_record(&run.f, &approval.0),
+        durable_record(&run.f, &approval),
         consumed,
         "authenticated x402: consumed"
     );
@@ -5404,13 +5305,12 @@ async fn signed_origin_consent_commits_every_kind() {
             .unwrap()
             .to_owned();
         let entry = stored_approval(&run.f, &nonce).unwrap();
-        let blob = signed_origin_consent(&run.f, &entry);
+        signed_origin_consent(&run.f, &entry);
         assert_signed_origin_row(&context, &run.f, &nonce);
         for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
             args[field] = data[field].clone();
         }
         args["approval_nonce"] = serde_json::json!(nonce);
-        args["approval_attestation"] = serde_json::json!(blob);
         let result = run.commit_with(args).await;
         assert_classic_accepted_for(&context, &run, &result, &nonce);
     }
@@ -5424,9 +5324,9 @@ async fn signed_origin_consent_commits_every_kind() {
         .as_str()
         .unwrap()
         .to_owned();
-    let blob = signed_origin_consent(&run.f, &stored_approval(&run.f, &nonce).unwrap());
+    signed_origin_consent(&run.f, &stored_approval(&run.f, &nonce).unwrap());
     assert_signed_origin_row("x402", &run.f, &nonce);
-    let result = run.pay_with(x402_args(&run.f, Some((&nonce, &blob)))).await;
+    let result = run.pay_with(x402_args(&run.f, Some(&nonce))).await;
     assert_eq!(result["ok"], true, "x402: {result}");
     assert!(result["data"]["paymentSignature"].is_string(), "x402");
     assert!(
@@ -5443,9 +5343,9 @@ async fn signed_origin_consent_commits_every_kind() {
         .as_str()
         .unwrap()
         .to_owned();
-    let blob = signed_origin_consent(&run.f, &stored_approval(&run.f, &nonce).unwrap());
+    signed_origin_consent(&run.f, &stored_approval(&run.f, &nonce).unwrap());
     assert_signed_origin_row("authenticated x402", &run.f, &nonce);
-    let result = run.pay(HOME, &(nonce.clone(), blob)).await;
+    let result = run.pay(HOME, &nonce).await;
     assert_eq!(result["ok"], true, "authenticated x402: {result}");
     assert_eq!(signings().len(), 1, "authenticated x402");
     assert!(

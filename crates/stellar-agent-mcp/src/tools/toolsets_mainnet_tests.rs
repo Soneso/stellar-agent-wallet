@@ -277,7 +277,7 @@ async fn public_refreshed_commit_at_send_by_sends_nothing() {
         let entry = run.pending().pop().unwrap();
         let mut commit = run.commit_args(args, &prepared);
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entry).into();
+        run.f.attest(&entry);
         run.source_sequence(8);
         let now = now_unix_ms().unwrap();
         let _policy_clock = install_wall_clock(Arc::new(
@@ -741,7 +741,7 @@ async fn public_refreshed_toolset_commit_keeps_proof_lease_and_single_effect() {
             let entry = run.pending().pop().unwrap();
             let mut commit = run.commit_args(args, &prepared);
             commit["approval_nonce"] = entry.approval_nonce.clone().into();
-            commit["approval_attestation"] = run.f.attest(&entry).into();
+            run.f.attest(&entry);
             match alteration {
                 "proof-chain" | "proof-tool" | "proof-bytes" => {
                     let original = prepared["data"]["envelope_xdr"].as_str().unwrap();
@@ -955,7 +955,7 @@ async fn public_late_toolset_commit_signs_fresh_bounded_approved_intent() {
         assert!(now_unix_ms().unwrap() < entry.expires_at_unix_ms);
         let mut commit = run.commit_args(args, &prepared);
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entry).into();
+        run.f.attest(&entry);
         let commit_at = entry.created_at_unix_ms + 61_000;
         move_to(commit_at);
         if virtual_clock.is_none() {
@@ -1254,7 +1254,7 @@ async fn public_live_legacy_toolset_record_keeps_envelope_commit() {
             run.control.send_rejected.store(true, Ordering::SeqCst);
         }
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entry).into();
+        run.f.attest(&entry);
         let result = run.commit_route(commit, true).await;
         if send_rejected {
             assert_eq!(result["ok"], false, "{result}");
@@ -1561,7 +1561,7 @@ async fn public_delayed_outer_approval_keeps_canonical_interval_and_nonce_audit(
         run.restart();
         let mut commit = proofless;
         commit["approval_nonce"] = entries[0].approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entries[0]).into();
+        run.f.attest(&entries[0]);
         run.source_sequence(8);
         let result = run.commit_route(commit, true).await;
         assert_eq!(result["ok"], true, "{result}");
@@ -1940,7 +1940,7 @@ async fn public_toolset_preparation_retains_approved_intent_across_routes() {
         run.restart();
         let mut commit = run.commit_args(args, &prepared);
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entry).into();
+        run.f.attest(&entry);
         run.source_sequence(8);
         let result = run.commit_route(commit.clone(), true).await;
         assert_eq!(result["ok"], true, "{result}");
@@ -2120,8 +2120,8 @@ impl Run {
 
     /// Attests `entry` and records direct-anchored consent and delivery evidence
     /// through the shared canonical fixture helper without any consent-evidence opt-out.
-    fn deliver_approval(&self, entry: &stellar_agent_core::approval::PendingApproval) -> String {
-        let blob = self.f.attest_unrecorded(entry);
+    fn deliver_approval(&self, entry: &stellar_agent_core::approval::PendingApproval) {
+        self.f.attest_unrecorded(entry);
         super::common::tests::mainnet::ClassicRun::deliver_canonical_consent(
             &self.f,
             &entry.approval_nonce,
@@ -2129,7 +2129,6 @@ impl Run {
             false,
             false,
         );
-        blob
     }
 
     fn grant(&self, destination: &str) -> stellar_agent_core::approval::ToolsetGrant {
@@ -2815,6 +2814,77 @@ async fn public_contract_payment_commits_after_mainnet_admission() {
         view.destinations,
         stellar_agent_core::profile::receipt::PaymentDestinations::Single(CONTRACT.to_owned())
     );
+}
+
+/// A parked toolset payment answers the approval block of `stellar_pay`. For a
+/// contract recipient it leaves out the fees that only the simulation knows.
+/// The same call with the nonce of that block succeeds after the approval.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn a_parked_toolset_payment_answers_the_direct_approval_block() {
+    const RESOURCE_FEE: u32 = 40_000;
+    for (destination, simulated_fees) in [
+        (DESTINATIONS[0].0, &[][..]),
+        (
+            CONTRACT,
+            &[
+                "inclusion_bid_stroops",
+                "resource_fee_stroops",
+                "total_fee_cap_stroops",
+            ][..],
+        ),
+    ] {
+        let run = Run::with_policy(
+            "allow",
+            "require_approval",
+            &["propose-transaction", "sign-payment"],
+            |raw| {
+                stellar_agent_core::approval::protected_fixtures::with_contract_payments(
+                    &raw,
+                    CONTRACT,
+                    2 * RESOURCE_FEE,
+                )
+            },
+        )
+        .await;
+        for control in [&run.control, &run.oracle_control] {
+            control
+                .sac_resource_fee
+                .store(RESOURCE_FEE, Ordering::SeqCst);
+        }
+        run.grant(destination);
+        let mut args = Tool::Pay.prepare_args(&run.f);
+        args["destination"] = destination.into();
+        let prepared = run.prepare_route(&args, false).await;
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        let mut direct = prepared["data"]["approval"].clone();
+        let summary = direct["summary"].as_object_mut().unwrap();
+        for fee in simulated_fees {
+            assert!(summary.remove(*fee).is_some(), "{fee}: {prepared}");
+        }
+        let mut commit = run.commit_args(args, &prepared);
+        let parked = run.commit_route(commit.clone(), true).await;
+        assert_eq!(
+            parked["error"]["code"], "policy.approval_required",
+            "{parked}"
+        );
+        let block = &parked["error"]["details"]["approval"];
+        assert_eq!(*block, direct);
+        let nonce = block["approval_nonce"].as_str().unwrap();
+        assert!(
+            parked["error"]["message"].as_str().unwrap().contains(nonce),
+            "{parked}"
+        );
+        commit["approval_nonce"] = nonce.into();
+        let entries = run.pending();
+        assert_eq!(entries.len(), 1);
+        run.f.attest(&entries[0]);
+        let committed = run.commit_route(commit, true).await;
+        assert_eq!(committed["ok"], true, "{committed}");
+        assert_eq!(run.control.sent().len(), 1);
+    }
 }
 
 /// The issuer of an asset pays it without a trustline on the direct and the
@@ -3561,20 +3631,19 @@ async fn public_commit_is_unattended_or_queues_before_nonce_use() {
             assert!(run.f.server.replay_window.lock().await.is_empty());
             entry.set_password(&enrolled).unwrap();
         }
-        // Half a proof refuses on both routes alike and queues nothing.
-        for half in ["approval_nonce", "approval_attestation"] {
-            for toolset in [false, true] {
-                let mut partial = commit.clone();
-                partial[half] = "A".repeat(43).into();
-                let refused = run.commit_route(partial, toolset).await;
-                let expected = if toolset && outer == "deny" {
-                    "policy.deny.explicit_rule_deny"
-                } else {
-                    "policy.approval_required"
-                };
-                assert_eq!(refused["error"]["code"], expected, "{half}: {refused}");
-                assert!(run.pending().is_empty(), "{half}: nothing is queued");
-            }
+        // An unknown nonce refuses on both routes alike and queues nothing.
+        for toolset in [false, true] {
+            let mut unknown = commit.clone();
+            unknown["approval_nonce"] = "A".repeat(43).into();
+            let refused = run.commit_route(unknown, toolset).await;
+            let expected = if toolset && outer == "deny" {
+                "policy.deny.explicit_rule_deny"
+            } else {
+                "policy.approval_required"
+            };
+            assert_eq!(refused["error"]["code"], expected, "{refused}");
+            assert!(refused["error"]["details"].is_null(), "{refused}");
+            assert!(run.pending().is_empty(), "nothing is queued");
         }
         let result = run.invoke("stellar_pay_commit", commit.clone()).await;
         if outer == "deny" {
@@ -3629,13 +3698,11 @@ async fn public_commit_is_unattended_or_queues_before_nonce_use() {
             assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
             assert!(run.control.sent().is_empty());
             commit["approval_nonce"] = first[0].approval_nonce.clone().into();
-            let attestation = run.f.attest(&first[0]);
-            commit["approval_attestation"] = "A".repeat(43).into();
             assert_eq!(
                 run.invoke("stellar_pay_commit", commit.clone()).await["error"]["code"],
                 "policy.approval_required"
             );
-            commit["approval_attestation"] = attestation.into();
+            run.f.attest(&first[0]);
             let sent = run.invoke("stellar_pay_commit", commit.clone()).await;
             assert_eq!(sent["ok"], true, "{sent}");
         } else {
@@ -3818,7 +3885,7 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
     assert!(authorizations(&run.f).is_empty());
 
     commit["approval_nonce"] = entries[0].approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entries[0]).into();
+    run.f.attest(&entries[0]);
     assert!(
         status()
             .find_by_nonce(&entries[0].approval_nonce)
@@ -3892,7 +3959,14 @@ async fn public_commit_queue_opens_the_durable_record_proof_delivery_reads() {
             &name,
             &entries[0].approval_nonce,
             &base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(commit["approval_attestation"].as_str().unwrap())
+                .decode(
+                    inbox
+                        .get(&entries[0].approval_nonce)
+                        .unwrap()
+                        .attestation_blob_b64
+                        .as_ref()
+                        .unwrap(),
+                )
                 .unwrap()
                 .try_into()
                 .unwrap(),
@@ -4725,7 +4799,7 @@ async fn simultaneous_public_proofs_have_one_payment_effect() {
             .into_iter()
             .find(|entry| first["data"]["approval"]["approval_nonce"] == entry.approval_nonce)
             .unwrap();
-        let attestation = run.f.attest(&entry);
+        run.f.attest(&entry);
         let mut first_args = run.commit_args(args.clone(), first);
         let mut second_args = if by_id {
             args
@@ -4734,7 +4808,6 @@ async fn simultaneous_public_proofs_have_one_payment_effect() {
         };
         for commit in [&mut first_args, &mut second_args] {
             commit["approval_nonce"] = entry.approval_nonce.clone().into();
-            commit["approval_attestation"] = attestation.clone().into();
         }
         let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         run.f.server.payment_proof_barrier = Some((
@@ -4945,7 +5018,7 @@ async fn signed_policy_composition_reuses_consent_across_public_routes() {
         assert_eq!(retained[0].approval_nonce, first[0].approval_nonce);
         assert_eq!(retained[0].expires_at_unix_ms, first[0].expires_at_unix_ms);
         commit["approval_nonce"] = first[0].approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&first[0]).into();
+        run.f.attest(&first[0]);
         let sent = run.invoke("stellar_pay_commit", commit.clone()).await;
         assert_eq!(sent["ok"], true, "{sent}");
         let records = authorizations(&run.f);
@@ -5078,7 +5151,7 @@ async fn granted_mainnet_destination_matrix(outer: &str, routed: &str) {
                 assert!(authorizations(&run.f).is_empty());
                 assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
                 commit["approval_nonce"] = pending[0].approval_nonce.clone().into();
-                commit["approval_attestation"] = run.f.attest(&pending[0]).into();
+                run.f.attest(&pending[0]);
             }
             let result = run
                 .f
@@ -5281,7 +5354,7 @@ async fn public_payment_recovery_refuses_malformed_store_and_isolates_broken_lin
             run.grant(independent["destination"].as_str().unwrap());
             let mut commit = run.commit_args(independent, &next);
             commit["approval_nonce"] = entry.approval_nonce.clone().into();
-            commit["approval_attestation"] = run.f.attest(&entry).into();
+            run.f.attest(&entry);
             assert_eq!(
                 run.invoke("stellar_pay_commit", commit).await["ok"],
                 true,
@@ -5843,7 +5916,7 @@ async fn public_toolset_commit_refreshes_reset_history_and_protects_open_operati
     let entry = run.pending().pop().unwrap();
     let mut commit = run.commit_args(args, &prepared);
     commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     let reset_after_gate = async {
         while arrivals.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
@@ -5933,7 +6006,7 @@ async fn public_mainnet_terminal_consent_survives_restart_and_clock_rollback() {
             let entry = run.pending().pop().unwrap();
             let mut commit = run.commit_args(args.clone(), &prepared);
             commit["approval_nonce"] = entry.approval_nonce.clone().into();
-            commit["approval_attestation"] = run.f.attest(&entry).into();
+            run.f.attest(&entry);
             let path = run
                 .f
                 .server
@@ -6039,14 +6112,15 @@ async fn public_mainnet_terminal_consent_survives_restart_and_clock_rollback() {
             let state_before = stored();
             let window_before = std::fs::read(run.f.server.window_store.path()).unwrap();
             let refused = run.commit_route(commit, !first_toolset).await;
-            if mode == "consumed" {
-                // The inbox tombstone is inbox material and decides nothing
-                // on mainnet, so the commit meets the uniform refusal of a
-                // proof that does not verify against the durable record.
+            if mode != "expired" {
+                // The inbox decides nothing once the durable record holds a
+                // consent, so the commit meets the uniform refusal of a proof
+                // that does not verify against that record.
                 assert_eq!(
                     refused["error"],
                     wire(&super::common::approval_required_indistinguishable(
-                        "operator"
+                        "operator",
+                        super::common::SENDS_NONCE
                     ))["error"],
                     "{mode}: public commit refuses uniformly: {refused}"
                 );
@@ -6095,7 +6169,7 @@ async fn public_mainnet_terminal_consent_survives_restart_and_clock_rollback() {
                 .unwrap();
             let mut commit = run.commit_args(independent, &prepared);
             commit["approval_nonce"] = nonce.into();
-            commit["approval_attestation"] = run.f.attest(&entry).into();
+            run.f.attest(&entry);
             let proof_now = now_unix_ms().unwrap();
             policy_clock.set(proof_now);
             network_clock.set(proof_now);
@@ -6724,7 +6798,7 @@ async fn public_grant_replacement_after_proof_requires_fresh_resolution() {
             let entry = run.pending().pop().unwrap();
             let mut commit = run.commit_args(args, &prepared);
             commit["approval_nonce"] = entry.approval_nonce.clone().into();
-            commit["approval_attestation"] = run.f.attest(&entry).into();
+            run.f.attest(&entry);
             let reads = run.f.nonce_reads.load(Ordering::SeqCst);
             let barrier = Arc::new(tokio::sync::Barrier::new(2));
             let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -7400,7 +7474,7 @@ async fn public_retry_after_a_lost_first_entry_completes() {
         );
         let mut commit = run.commit_args(args.clone(), &prepared);
         commit["approval_nonce"] = nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entry).into();
+        run.f.attest(&entry);
         let sent = run.commit_route(commit, retry_toolset).await;
         assert_eq!(sent["ok"], true, "{label}: {sent}");
         assert_eq!(run.control.sent().len(), 1, "{label}");
@@ -7548,7 +7622,7 @@ async fn public_canonical_preparation_stores_a_deadline_its_toolset_commit_refre
     assert!(deadline * 1_000 < end_ms);
     let mut commit = run.commit_args(args, &prepared);
     commit["approval_nonce"] = entry.approval_nonce.clone().into();
-    commit["approval_attestation"] = run.f.attest(&entry).into();
+    run.f.attest(&entry);
     let sent = run.commit_route(commit, true).await;
     assert_eq!(sent["ok"], true, "{sent}");
     let sent = run.control.sent();
@@ -7629,7 +7703,7 @@ async fn public_toolset_commit_clips_to_consent_execution_end() {
         )));
         let mut commit = proofless.clone();
         commit["approval_nonce"] = entry.approval_nonce.clone().into();
-        commit["approval_attestation"] = run.f.attest(&entry).into();
+        run.f.attest(&entry);
         run.source_sequence(8);
         let sent = run.commit_route(commit, true).await;
         assert_eq!(sent["ok"], true, "{sent}");
@@ -7687,7 +7761,7 @@ async fn toolset_primary_success_keeps_receipt_unresolved() {
         let approval_nonce = if approval {
             let entry = run.pending().pop().unwrap();
             commit["approval_nonce"] = entry.approval_nonce.clone().into();
-            commit["approval_attestation"] = run.deliver_approval(&entry).into();
+            run.deliver_approval(&entry);
             Some(entry.approval_nonce)
         } else {
             None

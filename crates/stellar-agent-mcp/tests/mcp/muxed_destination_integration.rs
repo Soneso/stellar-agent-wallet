@@ -428,7 +428,6 @@ fn commit_args(args: &StellarPayArgs, data: &serde_json::Value) -> StellarPayCom
         expires_at_unix_ms: Some(data["expires_at_unix_ms"].as_u64().unwrap()),
         envelope_xdr: Some(data["envelope_xdr"].as_str().unwrap().to_owned()),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     }
 }

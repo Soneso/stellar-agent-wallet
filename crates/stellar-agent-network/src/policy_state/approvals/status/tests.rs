@@ -6,6 +6,7 @@
 
 use super::super::tests::Fx;
 use super::*;
+use crate::policy_state::store::WireFile;
 use serial_test::serial;
 
 fn inspect(fx: &Fx, now: u64) -> Result<Value, WalletError> {
@@ -256,4 +257,98 @@ fn approval_status_renders_retained_business_ids() {
             .unwrap()["business_id"],
         "order-1"
     );
+}
+
+/// A durable record that waits for consent reads `rejected` beside a live
+/// rejection in the inbox, with its own times and business id. An expired
+/// rejection and an inbox that cannot be read leave it `pending`.
+#[test]
+#[serial(clock)]
+#[serial]
+fn a_waiting_record_reads_a_live_rejection_from_the_inbox() {
+    let mut fx = Fx::new(300_000);
+    let record = fx.open().record;
+    let now = record.created_at_ms + 1;
+    let inbox = rejecting_inbox(&fx, now);
+    let read = |path: &Path| {
+        ApprovalStatusSnapshot::read(&fx.store, fx.fixture.profile(), fx.fixture.name(), now)
+            .unwrap()
+            .inspect(&fx.facts.nonce, path)
+            .unwrap()
+    };
+    let pending = inspect(&fx, now).unwrap();
+    assert_eq!(pending["state"], "pending");
+    assert!(pending["subject_digest"].is_string());
+
+    let rejected = read(&inbox);
+    let mut expected = pending.clone();
+    expected["state"] = "rejected".into();
+    expected["rejected_at_ms"] = now.into();
+    expected.as_object_mut().unwrap().remove("subject_digest");
+    expected["verification"]["valid"] = false.into();
+    expected["verification"]["reason"] = "rejected".into();
+    assert_eq!(rejected, expected);
+
+    stellar_agent_core::approval::fixtures::edit_inbox_row(&inbox, &fx.facts.nonce, |row| {
+        row["expires_at_unix_ms"] = toml_edit::value(i64::try_from(now).unwrap());
+    });
+    assert_eq!(read(&inbox), pending, "an expired rejection");
+    std::fs::write(&inbox, "not an inbox").unwrap();
+    assert_eq!(read(&inbox), pending, "an unreadable inbox");
+}
+
+/// A consented, used, expired or revoked record keeps its state beside a live
+/// rejection in the inbox.
+#[test]
+#[serial(clock)]
+#[serial]
+fn a_settled_record_keeps_its_state_beside_a_rejection() {
+    let mut fx = Fx::new(300_000);
+    let opened = fx.open().record;
+    let inbox = rejecting_inbox(&fx, opened.created_at_ms);
+    let read = |wire: WireFile, now_ms: u64| {
+        ApprovalStatusSnapshot {
+            wire: Some(wire),
+            store: &fx.store,
+            name: fx.fixture.name(),
+            profile: fx.fixture.profile(),
+            now_ms,
+        }
+        .inspect(&fx.facts.nonce, &inbox)
+        .unwrap()
+    };
+    assert_eq!(
+        read(fx.wire(), opened.waiting_expires_at_ms)["state"],
+        "expired"
+    );
+    for (state, name) in [
+        (ApprovalState::Consumed, "consumed"),
+        (ApprovalState::Revoked, "revoked"),
+    ] {
+        let mut wire = fx.wire();
+        wire.approvals.as_mut().unwrap().records[0].state = state;
+        assert_eq!(read(wire, opened.created_at_ms)["state"], name);
+    }
+    let consent_at_ms = fx.consent().record.consent.unwrap().consent_at_ms;
+    let view = ApprovalStatusSnapshot::read(
+        &fx.store,
+        fx.fixture.profile(),
+        fx.fixture.name(),
+        consent_at_ms,
+    )
+    .unwrap()
+    .inspect(&fx.facts.nonce, &inbox)
+    .unwrap();
+    assert_eq!(view["state"], "attested");
+    assert!(view.get("rejected_at_ms").is_none(), "{view}");
+}
+
+/// An inbox that holds a rejection of the fixture's request, made at `now` and
+/// valid for ten minutes.
+fn rejecting_inbox(fx: &Fx, now: u64) -> std::path::PathBuf {
+    let path = fx.fixture.home().join("rejecting.toml");
+    let mut inbox = stellar_agent_core::approval::PendingApprovalStore::open(path.clone()).unwrap();
+    inbox.insert(fx.entry.clone(), now).unwrap();
+    assert!(inbox.reject(&fx.facts.nonce, now, 600_000).unwrap());
+    path
 }

@@ -235,7 +235,7 @@ pub struct StellarPayArgs {
 ///   "envelope_xdr": "<base64 from simulate>"
 /// }
 /// ```
-#[derive(Clone, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarPayCommitArgs {
     /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
@@ -307,27 +307,14 @@ pub struct StellarPayCommitArgs {
     ///
     /// Required when the simulate step returned an `approval` block. On
     /// protected profiles a supplied nonce is verified under `Allow` too.
-    /// The server checks an ordinary approval against the envelope hash and
-    /// verifies a protected approval against its durable record.
+    /// The server reads the recorded approval, checks an ordinary one against
+    /// the envelope hash and verifies a protected one against its durable
+    /// record. An undecided, altered or expired approval returns
+    /// `policy.approval_required`. A rejected, consumed or inconsistent one
+    /// returns its own code.
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
-    /// HMAC-SHA256 attestation blob, URL-safe base64 no-pad encoded (32 bytes).
-    ///
-    /// Written to the pending-approvals store by `stellar-agent approve --id
-    /// <approval_nonce> --profile <name>` after the operator approves. On
-    /// standard testnet, the operator confirms at a terminal or on the
-    /// `approve serve` page. The server verifies the HMAC in constant time.
-    /// On protected profiles, the operator approves with a passkey. The
-    /// server checks the durable approval and its presence receipt. A
-    /// protected nonce cannot authorize a standard testnet commit.
-    ///
-    /// Required alongside `approval_nonce` when the policy engine requires
-    /// approval. An absent, invalid, or expired proof returns
-    /// `policy.approval_required`. A rejected, consumed, or inconsistent
-    /// approval returns its own code.
-    #[serde(default)]
-    pub approval_attestation: Option<String>,
     /// The preparation's business id. Required on a protected profile.
     /// A different id refuses with
     /// `operation.business_id_mismatch`.
@@ -335,49 +322,23 @@ pub struct StellarPayCommitArgs {
     pub business_id: Option<String>,
 }
 
-/// Prints every field but the attestation, which shows only whether it is
-/// set: the attestation is the operator's approval credential.
-impl std::fmt::Debug for StellarPayCommitArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StellarPayCommitArgs")
-            .field("chain_id", &self.chain_id)
-            .field("source", &self.source)
-            .field("destination", &self.destination)
-            .field("amount", &self.amount)
-            .field("amount_in_stroops", &self.amount_in_stroops)
-            .field("asset", &self.asset)
-            .field("memo_text", &self.memo_text)
-            .field("memo_id", &self.memo_id)
-            .field("memo_hash_hex", &self.memo_hash_hex)
-            .field("memo_return_hex", &self.memo_return_hex)
-            .field("nonce", &self.nonce)
-            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
-            .field("envelope_xdr", &self.envelope_xdr)
-            .field("approval_nonce", &self.approval_nonce)
-            .field("business_id", &self.business_id)
-            .field(
-                "approval_attestation",
-                &crate::tools::common::AttestationPresence(&self.approval_attestation),
-            )
-            .finish()
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Free helpers used by the simulate handler
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The approval response's facts, decoded from its retained envelope. A
-/// contract payment also shows the parts of its total fee and the total cap.
+/// The approval response's facts, decoded from its retained envelope. With
+/// `simulated`, a contract payment also shows the parts of its total fee and
+/// the total cap, which only the simulation knows.
 fn payment_approval_summary(
     envelope: &str,
-    contract: Option<&PreparedSacPayment>,
+    contract: Option<&VerifiedSacPayment>,
+    simulated: Option<&PreparedSacPayment>,
 ) -> Result<serde_json::Value, rmcp::ErrorData> {
     use stellar_agent_core::envelope_decode::{
         ClassicOperation, ClassicTransactionKind, classic_summary,
     };
     let summary = match contract {
-        Some(prepared) => prepared.payment.summary(),
+        Some(payment) => payment.summary(),
         None => classic_summary(envelope, ClassicTransactionKind::Payment).map_err(|e| {
             rmcp::ErrorData::internal_error(format!("approval.envelope_invalid: {e}"), None)
         })?,
@@ -408,7 +369,7 @@ fn payment_approval_summary(
         "simulated_fee_stroops": summary.fee_stroops.to_string(),
         "simulated_seq_num": summary.seq_num,
     });
-    if let Some(prepared) = contract {
+    if let Some(prepared) = simulated {
         view["inclusion_bid_stroops"] = json!(prepared.fee.inclusion_bid_stroops.to_string());
         view["resource_fee_stroops"] = json!(prepared.fee.resource_stroops.to_string());
         view["total_fee_cap_stroops"] = json!(prepared.cap_stroops.to_string());
@@ -963,11 +924,32 @@ impl WalletServer {
         )
     }
 
+    /// The `approval` block of the parked payment `entry` over `envelope_xdr`,
+    /// which holds `contract` when it pays a contract address.
+    fn payment_approval_block(
+        &self,
+        entry: &PendingApproval,
+        envelope_xdr: &str,
+        contract: Option<&VerifiedSacPayment>,
+        simulated: Option<&PreparedSacPayment>,
+    ) -> Result<serde_json::Value, rmcp::ErrorData> {
+        Ok(json!({
+            "approval_nonce": entry.approval_nonce,
+            "profile": self.profile_name_for_approval(),
+            "chain_id": self.context.chain_id.caip2_str(),
+            "expires_at_unix_ms": entry.expires_at_unix_ms,
+            "reason": entry.reason,
+            "summary": payment_approval_summary(envelope_xdr, contract, simulated)?,
+        }))
+    }
+
     /// Queues the approval `outcome` requires for a toolset payment of
     /// `envelope_xdr`, over the outcome's captured interval, and answers
-    /// `policy.approval_required`. The approval store's recovery reuses an
-    /// earlier approval of the same envelope. On protected profiles the queue opens the
-    /// durable approval record of the operation this process prepared for
+    /// `policy.approval_required`. The message and `details.approval` name the
+    /// parked approval, so the agent can go on by itself. The approval store's
+    /// recovery reuses an earlier approval of the same envelope. On protected
+    /// profiles the queue opens the durable approval record of the operation this
+    /// process prepared for
     /// `nonce` and `expires_at_unix_ms`, as a direct preparation does. A
     /// supplied operation target must name that same operation, even for identical envelopes.
     /// An unavailable nonce-lookup or approval-insertion clock returns the
@@ -976,6 +958,7 @@ impl WalletServer {
         &self,
         (envelope_xdr, nonce, expires_at_unix_ms): (&str, &str, u64),
         contract: Option<&SacPaymentContext>,
+        presented: Option<&VerifiedSacPayment>,
         target: Option<stellar_agent_network::policy_state::OperationId>,
         outcome: &DispatchOutcome,
         request: &stellar_agent_core::policy::ApprovalRequest,
@@ -1058,7 +1041,18 @@ impl WalletServer {
             nonce = %entry.approval_nonce,
             "toolset payment approval queued"
         );
-        Ok(super::common::approval_required_indistinguishable(&profile))
+        let approval = self.payment_approval_block(&entry, envelope_xdr, presented, None)?;
+        Ok(super::common::envelope_error_result(
+            &stellar_agent_core::envelope::Envelope::err_raw_with_details(
+                super::common::APPROVAL_REQUIRED_CODE,
+                super::common::approval_required_message(
+                    &entry.approval_nonce,
+                    &profile,
+                    super::common::SENDS_NONCE,
+                ),
+                json!({ "approval": approval }),
+            ),
+        ))
     }
 
     /// The entry of a commit under `business_id`, whose record holds the
@@ -1922,14 +1916,12 @@ impl WalletServer {
                     Ok(Err(error)) => return payment_store_refusal(&error, &profile_name),
                     Err(error) => return Ok(ledger_err_result(&error)),
                 };
-                Some(json!({
-                    "approval_nonce": entry.approval_nonce,
-                    "profile": &profile_name,
-                    "chain_id": self.context.chain_id.caip2_str(),
-                    "expires_at_unix_ms": entry.expires_at_unix_ms,
-                    "reason": entry.reason,
-                    "summary": payment_approval_summary(&envelope_xdr, contract)?,
-                }))
+                Some(self.payment_approval_block(
+                    &entry,
+                    &envelope_xdr,
+                    contract.map(|prepared| &prepared.payment),
+                    contract,
+                )?)
             } else {
                 None
             };
@@ -2148,8 +2140,7 @@ impl WalletServer {
                        On a compacted conflict check stellar_transaction_status before using a new business_id. \
                        Toolset commits retain the original triple as invocation proof while \
                        refreshing canonical intent. Envelope-only commits require byte equality. Also pass \
-                       approval_nonce and approval_attestation when the simulate step \
-                       returned an approval block. Pass business_id on a protected profile. Checks SEP-29 for a G destination, \
+                       approval_nonce when the simulate step returned an approval block. Pass business_id on a protected profile. Checks SEP-29 for a G destination, \
                        rebuilds the envelope, obtains the cross-check witness, signs via keyring, and submits. \
                        An envelope with any contract call other than the verified payment to a C \
                        destination refuses with validation.contract_payment_invalid. \
@@ -2173,8 +2164,8 @@ impl WalletServer {
     /// and remains held until submission returns.
     ///
     /// With a context, a required approval without any proof queues on both
-    /// chains before nonce consumption, a hold or signing; half a proof
-    /// refuses as on a direct commit. On protected profiles the entry binds the
+    /// chains before nonce consumption, a hold or signing, and the answer names
+    /// it. On protected profiles the entry binds the
     /// operation this process prepared for the nonce; a nonce without that
     /// entry refuses `nonce.expired` before any queue write. Without a
     /// context, outer composition, queueing, and the lease do not run.
@@ -2293,53 +2284,49 @@ impl WalletServer {
         let profile = self.security_profile();
         use super::common::GatedApprovalKind;
         use stellar_agent_network::checked::CheckedConsumer;
-        let (source, chain, nonce, attestation, tool, prepare_tool, kind, approval_kind, consumer) =
-            match action {
-                CommitAction::Trustline(args, ..) => (
-                    args.from.as_str(),
-                    args.chain_id.as_str(),
-                    &args.approval_nonce,
-                    &args.approval_attestation,
-                    "stellar_trustline_commit",
-                    "stellar_trustline",
-                    OperationKind::Trustline,
-                    GatedApprovalKind::Trustline,
-                    CheckedConsumer::McpTrustline,
-                ),
-                CommitAction::Pay(PayCommit { args, .. }) => (
-                    args.source.as_str(),
-                    args.chain_id.as_str(),
-                    &args.approval_nonce,
-                    &args.approval_attestation,
-                    COMMIT_TOOL,
-                    "stellar_pay",
-                    OperationKind::Pay,
-                    GatedApprovalKind::Payment,
-                    CheckedConsumer::McpPay,
-                ),
-                CommitAction::Claim(args, source, _) => (
-                    source,
-                    args.chain_id.as_str(),
-                    &args.approval_nonce,
-                    &args.approval_attestation,
-                    "stellar_claim_commit",
-                    "stellar_claim",
-                    OperationKind::Claim,
-                    GatedApprovalKind::Claim,
-                    CheckedConsumer::McpClaim,
-                ),
-                CommitAction::Create(args, _) => (
-                    args.source.as_str(),
-                    args.chain_id.as_str(),
-                    &args.approval_nonce,
-                    &args.approval_attestation,
-                    "stellar_create_account_commit",
-                    "stellar_create_account",
-                    OperationKind::CreateAccount,
-                    GatedApprovalKind::Payment,
-                    CheckedConsumer::McpCreateAccount,
-                ),
-            };
+        let (source, chain, nonce, tool, prepare_tool, kind, approval_kind, consumer) = match action
+        {
+            CommitAction::Trustline(args, ..) => (
+                args.from.as_str(),
+                args.chain_id.as_str(),
+                &args.approval_nonce,
+                "stellar_trustline_commit",
+                "stellar_trustline",
+                OperationKind::Trustline,
+                GatedApprovalKind::Trustline,
+                CheckedConsumer::McpTrustline,
+            ),
+            CommitAction::Pay(PayCommit { args, .. }) => (
+                args.source.as_str(),
+                args.chain_id.as_str(),
+                &args.approval_nonce,
+                COMMIT_TOOL,
+                "stellar_pay",
+                OperationKind::Pay,
+                GatedApprovalKind::Payment,
+                CheckedConsumer::McpPay,
+            ),
+            CommitAction::Claim(args, source, _) => (
+                source,
+                args.chain_id.as_str(),
+                &args.approval_nonce,
+                "stellar_claim_commit",
+                "stellar_claim",
+                OperationKind::Claim,
+                GatedApprovalKind::Claim,
+                CheckedConsumer::McpClaim,
+            ),
+            CommitAction::Create(args, _) => (
+                args.source.as_str(),
+                args.chain_id.as_str(),
+                &args.approval_nonce,
+                "stellar_create_account_commit",
+                "stellar_create_account",
+                OperationKind::CreateAccount,
+                GatedApprovalKind::Payment,
+                CheckedConsumer::McpCreateAccount,
+            ),
+        };
         let mut floor_tools = vec![tool];
         if guard.is_some() {
             floor_tools.push(prepare_tool);
@@ -2356,9 +2343,9 @@ impl WalletServer {
             CommitAction::Trustline(_, code, issuer, _) => Asset::trustline_request(code, issuer),
             _ => Vec::new(),
         };
-        let contract = match action {
-            CommitAction::Pay(pay) => pay.contract.as_ref(),
-            _ => None,
+        let (contract, presented) = match action {
+            CommitAction::Pay(pay) => (pay.contract.as_ref(), pay.presented.as_ref()),
+            _ => (None, None),
         };
         let consent =
             |code: &str, issuer: &str, limit: Option<i64>, flags: Option<&AccountFlagsView>| {
@@ -2428,7 +2415,6 @@ impl WalletServer {
         };
         let proof = super::common::SuppliedProof {
             nonce: nonce.clone(),
-            attestation: attestation.clone(),
         };
         let outer = toolset.as_mut().and_then(|context| context.outer.take());
         let floor_hook = crate::sequence_floor::hook(&self.sequence_floor);
@@ -2491,6 +2477,7 @@ impl WalletServer {
                                 .queue_toolset_payment(
                                     (commit.envelope, nonce, end),
                                     contract,
+                                    presented,
                                     commit.operation,
                                     &outcome,
                                     &approval.request,
@@ -2532,7 +2519,6 @@ impl WalletServer {
                             approval_kind,
                             commit.envelope,
                             proof.nonce.as_deref(),
-                            proof.attestation.as_deref(),
                             tool,
                         )
                         .await?;
@@ -3518,6 +3504,7 @@ pub(crate) mod tests {
                 .queue_toolset_payment(
                     (&envelope, &nonce, expires),
                     None,
+                    None,
                     Some(handles[1].id()),
                     &outcome,
                     &request,
@@ -3539,6 +3526,7 @@ pub(crate) mod tests {
             .queue_toolset_payment(
                 (&envelope, &nonce, expires),
                 None,
+                None,
                 Some(handles[0].id()),
                 &outcome,
                 &request,
@@ -3558,6 +3546,7 @@ pub(crate) mod tests {
             let result = server
                 .queue_toolset_payment(
                     (&envelope, &nonce, expires),
+                    None,
                     None,
                     target,
                     &outcome,
@@ -3730,6 +3719,7 @@ pub(crate) mod tests {
                 (envelope, "unused-off-mainnet", sample.expires_at_unix_ms),
                 None,
                 None,
+                None,
                 &outcome,
                 &request,
             )
@@ -3762,6 +3752,7 @@ pub(crate) mod tests {
         let result = server
             .queue_toolset_payment(
                 (envelope, "unused-off-mainnet", sample.expires_at_unix_ms),
+                None,
                 None,
                 None,
                 &outcome,
@@ -3873,6 +3864,7 @@ pub(crate) mod tests {
         let refusal = server
             .queue_toolset_payment(
                 (envelope, "unused-off-mainnet", sample.expires_at_unix_ms),
+                None,
                 None,
                 None,
                 &outcome,
@@ -4039,6 +4031,7 @@ pub(crate) mod tests {
                         let refusal = server
                             .queue_toolset_payment(
                                 (envelope, "invalid", end),
+                                None,
                                 None,
                                 None,
                                 &DispatchOutcome::RequireApproval(approval),
@@ -4672,30 +4665,6 @@ pub(crate) mod tests {
             };
 
         assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-    }
-
-    /// `Debug` shows whether the attestation is set and never its value; every
-    /// other field prints as usual.
-    #[test]
-    fn commit_args_debug_hides_the_attestation() {
-        let args: StellarPayCommitArgs = match serde_json::from_value(serde_json::json!({
-            "chain_id":"stellar:testnet", "source":"GSOURCE", "destination":"GDEST", "asset":"native", "amount_in_stroops":"10",
-            "nonce": "commit-nonce", "expires_at_unix_ms": 1, "envelope_xdr": "AAAA",
-            "approval_nonce": "approval-nonce", "approval_attestation": "SENTINEL-ATTESTATION"
-        })) {
-            Ok(args) => args,
-            Err(error) => panic!("{error}"),
-        };
-        let printed = format!("{args:?}");
-        assert!(!printed.contains("SENTINEL-ATTESTATION"), "{printed}");
-        assert!(
-            printed.contains("approval_attestation: Some(<set>)"),
-            "{printed}"
-        );
-        assert!(printed.contains("approval-nonce") && printed.contains("commit-nonce"));
-        let mut absent = args.clone();
-        absent.approval_attestation = None;
-        assert!(format!("{absent:?}").contains("approval_attestation: None"));
     }
 
     /// A commit envelope that is not base64 is refused as a divergence by

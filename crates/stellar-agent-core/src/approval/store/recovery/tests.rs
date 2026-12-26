@@ -2497,8 +2497,6 @@ fn broken_recovery_links_refuse_every_consumer() {
     use crate::approval::subject::approval_subject_classic;
     use crate::approval::user_id::ApproverIdentity;
     use crate::approval::witness::{ApprovalExpectation, ApprovedKind, verify_approval};
-    use base64::Engine as _;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     // Part 1: load_and_validate_entry and refuse_unless_still_pending on a valid
     // on-disk store whose recovery binding link is broken.
@@ -2610,7 +2608,7 @@ fn broken_recovery_links_refuse_every_consumer() {
         .unwrap();
     let presence = verify_fixture.presence(&payment, &verify_policy);
     let mut writer = verify_fixture.audit_writer();
-    let surfaced = attest_and_persist(
+    attest_and_persist(
         &mut store,
         &payment,
         &ATTESTATION_KEY,
@@ -2623,12 +2621,11 @@ fn broken_recovery_links_refuse_every_consumer() {
         },
         |_, _| Err("no toolset grant".to_owned()),
     )
-    .unwrap()
-    .expect("mainnet payment consent surfaces attestation blob");
-    let blob: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(surfaced)
+    .unwrap();
+    let blob = store
+        .get(&payment.approval_nonce)
         .unwrap()
-        .try_into()
+        .decoded_attestation_blob()
         .unwrap();
     drop(store);
 

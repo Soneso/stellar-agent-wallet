@@ -160,9 +160,9 @@ mod tests {
     };
     use stellar_agent_core::approval::witness::ApprovedKind;
     use stellar_agent_core::approval::{
-        ConsentAudit, ConsentAuthorization, PendingApproval, PendingApprovalStore, Surface,
-        approval_view_digest, attest::attest_and_persist_with_row, attest_and_persist,
-        protected_fixtures::ATTESTATION_KEY,
+        APPROVED_MESSAGE, ConsentAudit, ConsentAuthorization, PendingApproval,
+        PendingApprovalStore, Surface, approval_view_digest, attest::attest_and_persist_with_row,
+        attest_and_persist, protected_fixtures::ATTESTATION_KEY,
     };
     use stellar_agent_core::policy::state_lock::{lock_requests, window_lock_path};
     use stellar_agent_network::checked::CheckedPrecondition;
@@ -484,7 +484,9 @@ mod tests {
                             },
                             RequestIdentity::Local
                         ),
-                        Outcome::AlreadyResolved { attestation: None }
+                        Outcome::AlreadyResolved {
+                            consent: stellar_agent_approval_ui::ConsentState::NotSettled
+                        }
                     ));
                 }
             }
@@ -756,6 +758,55 @@ mod tests {
                     .collect::<Vec<_>>(),
                 before
             );
+        }
+    }
+
+    /// The tool and the command read a request that the owner rejected on a
+    /// protected profile as rejected.
+    #[tokio::test]
+    #[serial_test::serial(clock)]
+    #[serial_test::serial]
+    async fn a_rejected_protected_request_reads_rejected_on_both_surfaces() {
+        use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
+        let f = Fixture::from_core_of(
+            ProtectedConsentFixture::on_chain(
+                "status-rejected",
+                stellar_agent_core::profile::caip2::Caip2::Testnet,
+            ),
+            ApprovedKind::Payment,
+        );
+        let mut server =
+            stellar_agent_mcp::server::WalletServer::new(f.core.profile().clone()).unwrap();
+        server.set_policy_engine_for_test(Arc::new(stellar_agent_core::policy::NoopPolicyEngine));
+        for expected in ["pending", "rejected"] {
+            if expected == "rejected" {
+                assert!(
+                    PendingApprovalStore::open(f.core.store_path())
+                        .unwrap()
+                        .reject(
+                            &f.entry.approval_nonce,
+                            stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+                            stellar_agent_core::approval::DEFAULT_TTL_MS,
+                        )
+                        .unwrap()
+                );
+            }
+            crate::common::render::take_rendered_for_test();
+            let code = super::super::status::run(super::super::status::StatusArgs {
+                approval_id: f.entry.approval_nonce.clone(),
+                profile: Some(f.core.name().into()),
+            })
+            .await;
+            let output = crate::common::render::take_rendered_for_test();
+            assert_eq!(code, 0, "{output:?}");
+            assert_eq!(output[0]["data"]["state"], expected, "{output:?}");
+            let result = server
+                .approval_status_for_test(f.entry.approval_nonce.clone())
+                .await
+                .unwrap();
+            let tool: Value =
+                serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+            assert_eq!(tool["data"], output[0]["data"]);
         }
     }
 
@@ -1195,7 +1246,7 @@ mod tests {
                 matches!(
                     outcome,
                     Outcome::Attested {
-                        attestation: Some(_),
+                        attestation: None,
                         ..
                     }
                 ),
@@ -1225,10 +1276,14 @@ mod tests {
     async fn a_crash_after_the_attestation_recovers_once() {
         let f = Fixture::new();
         let stored = attested_without_consent(&f);
-        let blob = stored.attestation_blob_b64.clone().unwrap();
         assert!(f.view().record.consent.is_none());
         let (listener, browser) = Browser::start(&f, false).await;
-        assert!(browser.page(&f.entry.approval_nonce).await.contains(&blob));
+        assert!(
+            browser
+                .page(&f.entry.approval_nonce)
+                .await
+                .contains(APPROVED_MESSAGE)
+        );
         let consent = f.view().record.consent.expect("recovered consent");
         assert_eq!(
             consent.consent_at_ms,
@@ -1239,7 +1294,12 @@ mod tests {
             Some(RowProvenance::Recovered)
         );
         let bytes = window(&f);
-        assert!(browser.page(&f.entry.approval_nonce).await.contains(&blob));
+        assert!(
+            browser
+                .page(&f.entry.approval_nonce)
+                .await
+                .contains(APPROVED_MESSAGE)
+        );
         assert_eq!(window(&f), bytes);
         assert_eq!(attested_rows(&f), 1);
         listener.shutdown().await;
@@ -1286,7 +1346,6 @@ mod tests {
         for later in [false, true] {
             let f = Fixture::new();
             let stored = attested_without_consent(&f);
-            let blob = stored.attestation_blob_b64.clone().unwrap();
             let verified_at = stored.mainnet_presence.unwrap().verified_at_unix_ms();
             f.clock.set(if later {
                 verified_at + 900_001
@@ -1294,7 +1353,12 @@ mod tests {
                 f.entry.created_at_unix_ms - 1
             });
             let (listener, browser) = Browser::start(&f, false).await;
-            assert!(browser.page(&f.entry.approval_nonce).await.contains(&blob));
+            assert!(
+                browser
+                    .page(&f.entry.approval_nonce)
+                    .await
+                    .contains(APPROVED_MESSAGE)
+            );
             let view = f.view();
             assert_eq!(view.expired, later, "{later}");
             let consent = view.record.consent.expect("recovered consent");
@@ -1315,20 +1379,19 @@ mod tests {
     }
 
     /// Two stored pages served at once both recover the same consent: one
-    /// consent, both pages show the blob, and no row is written.
+    /// consent, both pages say `Approved`, and no row is written.
     #[tokio::test]
     #[serial_test::serial(clock)]
     #[serial_test::serial]
     async fn competing_recoveries_record_one_consent() {
         let f = Fixture::new();
         let stored = attested_without_consent(&f);
-        let blob = stored.attestation_blob_b64.clone().unwrap();
         let (listener, browser) = Browser::start(&f, false).await;
         let (first, second) = tokio::join!(
             browser.page(&f.entry.approval_nonce),
             browser.page(&f.entry.approval_nonce)
         );
-        assert!(first.contains(&blob) && second.contains(&blob));
+        assert!(first.contains(APPROVED_MESSAGE) && second.contains(APPROVED_MESSAGE));
         let consent = f.view().record.consent.expect("one consent");
         assert_eq!(
             consent.consent_at_ms,
@@ -1339,20 +1402,24 @@ mod tests {
     }
 
     /// A record that can no longer take consent (revoked after the
-    /// attestation) refuses the recovery: the stored page shows no blob and
+    /// attestation) refuses the recovery: the stored page does not say `Approved` and
     /// the record keeps every lifecycle path, a revocation lookup and a no-op
     /// repeat, while its mint refuses as revoked.
     #[tokio::test]
     #[serial_test::serial(clock)]
     #[serial_test::serial]
-    async fn an_unusable_record_hides_the_blob_and_keeps_its_lifecycle() {
+    async fn an_unusable_record_does_not_say_approved_and_keeps_its_lifecycle() {
         let f = Fixture::new();
-        let stored = attested_without_consent(&f);
-        let blob = stored.attestation_blob_b64.unwrap();
+        attested_without_consent(&f);
         RevocationAccess::revoke(&f.access(), &f.entry.approval_nonce, Surface::Cli, None).unwrap();
         let bytes = window(&f);
         let (listener, browser) = Browser::start(&f, false).await;
-        assert!(!browser.page(&f.entry.approval_nonce).await.contains(&blob));
+        assert!(
+            !browser
+                .page(&f.entry.approval_nonce)
+                .await
+                .contains(APPROVED_MESSAGE)
+        );
         assert_eq!(window(&f), bytes);
         assert!(f.view().record.consent.is_none());
         listener.shutdown().await;
@@ -1501,13 +1568,13 @@ mod tests {
 
     /// A fresh published consent in either listener attests strictly and
     /// answers `attested` only after its direct delivery commits. A failed
-    /// publication answers without the blob and commits no consent, while
+    /// publication answers without the next step and commits no consent, while
     /// the entry keeps its attestation and verified handoff. A scope that
     /// becomes unready after the challenge refuses before the row and the
     /// attestation.
     #[tokio::test]
     #[serial_test::serial]
-    async fn inbox_fresh_publication_precedes_blob() {
+    async fn inbox_fresh_publication_precedes_the_answer() {
         for kind in listed_kinds() {
             inbox_fresh_publication_for(kind).await;
         }
@@ -1546,7 +1613,6 @@ mod tests {
                     assert_eq!(attested_rows(&f), 0);
                     continue;
                 }
-                let blob = stored.attestation_blob_b64.clone().unwrap();
                 assert!(
                     stored.consent_publication.is_some(),
                     "{signed} {fail}: strict attestation"
@@ -1554,7 +1620,7 @@ mod tests {
                 let consent = f.view().record.consent;
                 if fail {
                     assert_ne!(body["status"], "attested", "{signed}: {body}");
-                    assert!(!body.to_string().contains(&blob), "{signed}: {body}");
+                    assert!(body.get("message").is_none(), "{signed}: {body}");
                     assert!(consent.is_none(), "{signed}");
                 } else {
                     assert_eq!(
@@ -1671,14 +1737,14 @@ mod tests {
         }
     }
 
-    /// The stored page of a published, attested entry shows its blob in
+    /// The stored page of a published, attested entry says `Approved` in
     /// either listener only after the verified handoff publishes. A missing
-    /// or edited handoff and a failed commit hide the blob and commit
+    /// or edited handoff and a failed commit hide that and commit
     /// nothing; a later page with the authentic handoff publishes without a
     /// second row. A scope that becomes unready after the attestation fails
-    /// the reacquisition, so the page hides the blob until it is ready again.
+    /// the reacquisition, so the page does not say so until it is ready again.
     /// A scope that becomes unready after the commit leaves a committed
-    /// consent shown: a later page shows the blob and a repeated approve
+    /// consent shown: a later page says `Approved` and a repeated approve
     /// answers `approval.presence_consumed`, as the CLI recovery does.
     #[tokio::test]
     #[serial_test::serial]
@@ -1707,7 +1773,6 @@ mod tests {
                 };
                 let _published = publish(&mut f, true).await;
                 let authentic = strictly_attested_without_consent(&f);
-                let blob = authentic.attestation_blob_b64.clone().unwrap();
                 let replace = |entry: PendingApproval| {
                     let mut store = PendingApprovalStore::open(f.core.store_path()).unwrap();
                     store.remove(&entry.approval_nonce).unwrap();
@@ -1729,7 +1794,10 @@ mod tests {
                 let (listener, browser) = Browser::start(&f, signed).await;
                 let fault =
                     (mode == "fault").then(|| arm_accounting_fault(COMMIT_FAULT_AFTER_PREPARED));
-                let shown = browser.page(&f.entry.approval_nonce).await.contains(&blob);
+                let shown = browser
+                    .page(&f.entry.approval_nonce)
+                    .await
+                    .contains(APPROVED_MESSAGE);
                 drop(fault);
                 assert_eq!(shown, commits, "{signed} {mode}");
                 assert_eq!(
@@ -1740,13 +1808,21 @@ mod tests {
                 if mode == "committed" {
                     unready = Some(UnreadableSiblingProfile::plant());
                     assert!(
-                        browser.page(&f.entry.approval_nonce).await.contains(&blob),
+                        browser
+                            .page(&f.entry.approval_nonce)
+                            .await
+                            .contains(APPROVED_MESSAGE),
                         "{signed}: a committed consent shows in an unready scope"
                     );
                 } else if !commits {
                     drop(unready.take());
                     replace(authentic.clone());
-                    assert!(browser.page(&f.entry.approval_nonce).await.contains(&blob));
+                    assert!(
+                        browser
+                            .page(&f.entry.approval_nonce)
+                            .await
+                            .contains(APPROVED_MESSAGE)
+                    );
                 }
                 listener.shutdown().await;
                 if mode == "committed" {

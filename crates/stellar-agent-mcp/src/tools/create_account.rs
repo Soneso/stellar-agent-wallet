@@ -135,7 +135,7 @@ pub struct StellarCreateAccountArgs {
 ///   "envelope_xdr": "<base64 from simulate>"
 /// }
 /// ```
-#[derive(Clone, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarCreateAccountCommitArgs {
     /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
@@ -181,54 +181,19 @@ pub struct StellarCreateAccountCommitArgs {
     ///
     /// Required when the simulate step returned an `approval` block. On
     /// protected profiles a supplied nonce is verified under `Allow` too.
-    /// The server checks an ordinary approval against the envelope hash and
-    /// verifies a protected approval against its durable record.
+    /// The server reads the recorded approval, checks an ordinary one against
+    /// the envelope hash and verifies a protected one against its durable
+    /// record. An undecided, altered or expired approval returns
+    /// `policy.approval_required`. A rejected, consumed or inconsistent one
+    /// returns its own code.
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
-    /// HMAC-SHA256 attestation blob, URL-safe base64 no-pad encoded (32 bytes).
-    ///
-    /// Written to the pending-approvals store by `stellar-agent approve --id
-    /// <approval_nonce> --profile <name>` after the operator approves. On
-    /// standard testnet, the operator confirms at a terminal or on the
-    /// `approve serve` page. The server verifies the HMAC in constant time.
-    /// On protected profiles, the operator approves with a passkey. The
-    /// server checks the durable approval and its presence receipt. A
-    /// protected nonce cannot authorize a standard testnet commit.
-    ///
-    /// Required alongside `approval_nonce` when the policy engine requires
-    /// approval. An absent, invalid, or expired proof returns
-    /// `policy.approval_required`. A rejected, consumed, or inconsistent
-    /// approval returns its own code.
-    #[serde(default)]
-    pub approval_attestation: Option<String>,
     /// The preparation's business id. Required on a protected profile.
     /// A different id refuses with
     /// `operation.business_id_mismatch`.
     #[serde(default)]
     pub business_id: Option<String>,
-}
-
-/// Prints every field but the attestation, which shows only whether it is
-/// set: the attestation is the operator's approval credential.
-impl std::fmt::Debug for StellarCreateAccountCommitArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StellarCreateAccountCommitArgs")
-            .field("chain_id", &self.chain_id)
-            .field("source", &self.source)
-            .field("destination", &self.destination)
-            .field("starting_balance", &self.starting_balance)
-            .field("nonce", &self.nonce)
-            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
-            .field("envelope_xdr", &self.envelope_xdr)
-            .field("approval_nonce", &self.approval_nonce)
-            .field("business_id", &self.business_id)
-            .field(
-                "approval_attestation",
-                &crate::tools::common::AttestationPresence(&self.approval_attestation),
-            )
-            .finish()
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -821,8 +786,7 @@ impl WalletServer {
                        under business_id needs none of the three and rebuilds the envelope \
                        from that intent at the fee per operation of the prepared envelope; \
                        every other commit requires them and verifies the nonce before signing. Also pass \
-                       approval_nonce and approval_attestation when the simulate step \
-                       returned an approval block. Pass business_id on a protected profile. Re-builds \
+                       approval_nonce when the simulate step returned an approval block. Pass business_id on a protected profile. Re-builds \
                        the envelope, obtains the cross-check witness, signs via keyring, \
                        and submits. A matching balance_floor rule adds an \
                        endpoint readiness check and an operating account read. \
@@ -1200,28 +1164,6 @@ pub(crate) mod tests {
             std::fs::read_dir(home.path()).expect("state").count(),
             before
         );
-    }
-
-    /// `Debug` shows whether the attestation is set and never its value; every
-    /// other field prints as usual.
-    #[test]
-    fn commit_args_debug_hides_the_attestation() {
-        let args: StellarCreateAccountCommitArgs = serde_json::from_value(serde_json::json!({
-            "chain_id":"stellar:testnet", "source":"GSOURCE", "destination":"GDEST", "starting_balance":"1 XLM",
-            "nonce": "commit-nonce", "expires_at_unix_ms": 1, "envelope_xdr": "AAAA",
-            "approval_nonce": "approval-nonce", "approval_attestation": "SENTINEL-ATTESTATION"
-        }))
-        .expect("the commit arguments deserialize");
-        let printed = format!("{args:?}");
-        assert!(!printed.contains("SENTINEL-ATTESTATION"), "{printed}");
-        assert!(
-            printed.contains("approval_attestation: Some(<set>)"),
-            "{printed}"
-        );
-        assert!(printed.contains("approval-nonce") && printed.contains("commit-nonce"));
-        let mut absent = args.clone();
-        absent.approval_attestation = None;
-        assert!(format!("{absent:?}").contains("approval_attestation: None"));
     }
 
     /// An explicit `fee` above `classic_max_fee_per_op_stroops` on

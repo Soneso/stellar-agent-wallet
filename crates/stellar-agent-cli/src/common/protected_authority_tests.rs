@@ -2483,14 +2483,12 @@ async fn every_mcp_commit_refuses_a_revoked_approval() {
             .unwrap_or_else(|| panic!("{context}: {prepared}"))
             .to_owned();
         fixture.present_with(crate::common::presence::driver::fixture_credential());
-        let attestation =
-            approve_through_the_cli(fixture.name, fixture.approval_store_path(), &nonce).await;
+        approve_through_the_cli(fixture.name, &nonce).await;
         revoke_through_the_cli(&fixture, &nonce).await;
         assert_one_revocation_row(&context, &fixture, &nonce);
 
         let mut commit = commit_args(args, data);
         commit["approval_nonce"] = json!(nonce);
-        commit["approval_attestation"] = json!(attestation);
         fixture.delete_keyring_entry(&fixture.profile().mcp_signer_default);
         let values = value_rows(&fixture);
         let result = commit_prepared(&server, tool.tool(), commit).await;
@@ -2761,12 +2759,11 @@ impl X402Row {
         }
     }
 
-    /// The payment arguments, with the approval `proof` when given.
-    fn args(&self, proof: Option<(&str, &str)>) -> Value {
+    /// The payment arguments, with the `approval_nonce` when given.
+    fn args(&self, approval_nonce: Option<&str>) -> Value {
         let mut args = json!({"payment_required": self.requirements,
             "chain_id": "stellar:mainnet",
-            "approval_nonce": proof.map(|(nonce, _)| nonce),
-            "approval_attestation": proof.map(|(_, attestation)| attestation),
+            "approval_nonce": approval_nonce,
             "business_id": self.business_id});
         if self.authenticated {
             args["home_domain"] = json!(SEP10_HOME);
@@ -2813,14 +2810,13 @@ async fn x402_refuses_a_revoked_approval(authenticated: bool) {
     let nonce = row.prepare().await;
     row.fixture
         .present_with(crate::common::presence::driver::fixture_credential());
-    let attestation =
-        approve_through_the_cli(row.fixture.name, row.fixture.approval_store_path(), &nonce).await;
+    approve_through_the_cli(row.fixture.name, &nonce).await;
     let fixture = &row.fixture;
     revoke_through_the_cli(fixture, &nonce).await;
     assert_one_revocation_row(context, fixture, &nonce);
     fixture.delete_keyring_entry(&fixture.profile().mcp_signer_default);
     let values = value_rows(fixture);
-    let result = row.pay(row.args(Some((&nonce, &attestation)))).await;
+    let result = row.pay(row.args(Some(&nonce))).await;
     assert_eq!(result["ok"], false, "{context}: {result}");
     // The durable proof gate answers a revoked record with the wallet error.
     assert_eq!(
@@ -2846,12 +2842,11 @@ async fn x402_refuses_a_revoked_approval(authenticated: bool) {
 /// Records the operator's consent to `nonce` through `approve --id` on
 /// `fixture`, whose signed policy names the signed HTTPS origin: the command
 /// binds that origin's listener, and the fixture passkey logs in and
-/// consents on the approval's page. Returns the attestation, or the
-/// command's refusal.
+/// consents on the approval's page. Returns the command's refusal, if any.
 async fn approve_at_the_signed_origin(
     fixture: &mut ProtectedWriteFixture,
     nonce: &str,
-) -> Result<String, String> {
+) -> Result<(), String> {
     use clap::Parser as _;
     #[derive(clap::Parser)]
     struct Approve {
@@ -2883,15 +2878,7 @@ async fn approve_at_the_signed_origin(
     if exit != 0 {
         return Err(format!("approve --id exited {exit}: {rendered:?}"));
     }
-    Ok(
-        stellar_agent_core::approval::PendingApprovalStore::open(fixture.approval_store_path())
-            .unwrap()
-            .get(nonce)
-            .unwrap()
-            .attestation_blob_b64
-            .clone()
-            .unwrap(),
-    )
+    Ok(())
 }
 
 /// The failures of the one consent row a signed-origin approval of `nonce`
@@ -2960,16 +2947,12 @@ async fn every_mcp_row_commits_on_consent_at_the_signed_origin() {
             .as_str()
             .unwrap_or_else(|| panic!("{context}: {prepared}"))
             .to_owned();
-        let attestation = match approve_at_the_signed_origin(&mut fixture, &nonce).await {
-            Ok(attestation) => attestation,
-            Err(refusal) => {
-                failures.push(format!("{context}: {refusal}"));
-                continue;
-            }
-        };
+        if let Err(refusal) = approve_at_the_signed_origin(&mut fixture, &nonce).await {
+            failures.push(format!("{context}: {refusal}"));
+            continue;
+        }
         let mut commit = commit_args(args, data);
         commit["approval_nonce"] = json!(nonce);
-        commit["approval_attestation"] = json!(attestation);
         let result = commit_prepared(&server, tool.tool(), commit).await;
         let sent = fixture.sent_envelopes().await.len();
         if result["ok"] != true || sent != 1 {
@@ -2984,14 +2967,11 @@ async fn every_mcp_row_commits_on_consent_at_the_signed_origin() {
         let mut row = X402Row::new(authenticated, name, true).await;
         let context = row.context();
         let nonce = row.prepare().await;
-        let attestation = match approve_at_the_signed_origin(&mut row.fixture, &nonce).await {
-            Ok(attestation) => attestation,
-            Err(refusal) => {
-                failures.push(format!("{context}: {refusal}"));
-                continue;
-            }
-        };
-        let result = row.pay(row.args(Some((&nonce, &attestation)))).await;
+        if let Err(refusal) = approve_at_the_signed_origin(&mut row.fixture, &nonce).await {
+            failures.push(format!("{context}: {refusal}"));
+            continue;
+        }
+        let result = row.pay(row.args(Some(&nonce))).await;
         let authorized = row.fixture.audit_rows("x402_payment_authorized").len();
         if result["ok"] != true
             || !result["data"]["paymentSignature"].is_string()

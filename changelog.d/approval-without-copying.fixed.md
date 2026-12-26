@@ -1,0 +1,6 @@
+- A payment through a toolset that needs an approval returns it in `error.details.approval`, with its nonce, so the agent can repeat the call after the approval.
+- `stellar_approval_status` and `approve status` report `rejected` for a request that the owner rejected on a protected profile. They reported `pending`.
+- `stellar_mpp_charge_commit` answers `mpp.approval_invalid` when the attestation key is unavailable. It answered `policy.approval_required` with advice that did not fit the tool.
+- The approval page shows an accepted rejection as recorded. The page of a protected profile showed `Not recorded: rejected`.
+- The page of a request whose stored terms contradict each other says what is left to do. It asked for a rejection also where none is possible.
+- An approval page and the answer to a repeated approval say `Approved` only for an approval that is unexpired and whose stored terms agree.

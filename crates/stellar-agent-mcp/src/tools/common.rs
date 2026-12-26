@@ -14,7 +14,7 @@
 //! - [`commit_envelope_and_verify_nonce`]: the nonce HMAC verify + replay-window
 //!   record block shared by every `*_commit` MCP tool handler.
 //! - [`approval_required_indistinguishable`]: the uniform wire error for
-//!   all attestation-gate failure modes (absent, forged, expired, hash-mismatch).
+//!   all approval-gate failure modes (undecided, altered, expired, hash-mismatch).
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -64,8 +64,7 @@ use crate::server::WalletServer;
 /// `RequireApproval` fail-closed via
 /// [`single_shot_require_approval_error`] rather than silently proceeding.
 /// The SEP-43 transaction tools take two calls: the first returns a pending
-/// approval, and the repeat with `approval_nonce` and `approval_attestation`
-/// signs.
+/// approval, and the repeat with `approval_nonce` signs.
 #[must_use]
 #[derive(Debug)]
 pub(super) enum DispatchOutcome {
@@ -78,7 +77,7 @@ pub(super) enum DispatchOutcome {
     Allow(AllowOutcome),
     /// Policy engine returned `Decision::RequireApproval`; the simulate handler
     /// must persist a `PendingApproval` entry and embed `approval_nonce` in the
-    /// response.  The commit handler must verify the attestation blob before
+    /// response.  The commit handler must verify the recorded attestation before
     /// proceeding. The effects are the same descriptor the criteria evaluated
     /// and must be recorded when an attested submission proceeds.
     RequireApproval(ApprovalOutcome),
@@ -2376,37 +2375,56 @@ pub(super) fn rpc_client_failure(
     ))
 }
 
-/// The `Debug` form of an optional approval attestation: `Some(<set>)` or
-/// `None`, never the attestation itself.
-///
-/// The attestation is the operator's approval credential, so the argument
-/// structs that carry one print it through this wrapper.
-pub(super) struct AttestationPresence<'a>(pub(super) &'a Option<String>);
-
-impl std::fmt::Debug for AttestationPresence<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.is_some() {
-            "Some(<set>)"
-        } else {
-            "None"
-        })
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // approval_required_indistinguishable: uniform wire error
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The wire code of a call that needs an approval it does not have.
+pub(super) const APPROVAL_REQUIRED_CODE: &str = "policy.approval_required";
+
+/// What a call sends to use a recorded approval: the nonce names the record,
+/// and the wallet reads the attestation from it.
+pub(crate) const SENDS_NONCE: &str = "approval_nonce";
+
+/// What `stellar_rule_create_commit` sends: a new authority on the account
+/// also needs the string that the owner hands over.
+pub(super) const SENDS_NONCE_AND_ATTESTATION: &str = "approval_nonce and approval_attestation";
+
+/// Tells the caller which approval is missing and what to do. `sends` names
+/// the fields that the repeated call carries.
+pub(super) fn approval_required_message(
+    approval_nonce: &str,
+    profile_name: &str,
+    sends: &str,
+) -> String {
+    format!(
+        "This action needs a recorded, valid and unexpired approval; the owner runs `{}`, \
+         then repeat the call with {sends}",
+        stellar_agent_core::approval::approve_hint(approval_nonce, profile_name)
+    )
+}
+
+/// The `instructions` of a parked x402 or SEP-43 call.
+pub(super) fn approval_instructions(approval_nonce: &str, profile_name: &str) -> String {
+    format!(
+        "Run `{}` in a terminal, then repeat this call with {SENDS_NONCE}",
+        stellar_agent_core::approval::approve_hint(approval_nonce, profile_name)
+    )
+}
+
+/// Stands for the approval nonce in a command whose approval the refusal does
+/// not name.
+const NONCE_PLACEHOLDER: &str = "<nonce>";
+
 /// Returns the uniform `policy.approval_required` wire error used at every
-/// attestation-gate failure mode.
+/// approval-gate failure mode. `sends` names what the caller has to send.
 ///
 /// Per the indistinguishability rule, **all** of the following
 /// cases produce byte-identical wire errors so an oracle cannot distinguish
 /// which step failed:
 ///
-/// - `approval_nonce` / `approval_attestation` absent from args, unless the
-///   nonce alone names a live rejection.
-/// - Attestation blob fails base64 decode.
+/// - A required argument is absent.
+/// - The entry is undecided, or its recorded attestation does not decode.
 /// - Approval entry not found in the store.
 /// - Approval entry has expired.
 /// - Envelope SHA-256 does not match the stored hash.
@@ -2417,13 +2435,11 @@ impl std::fmt::Debug for AttestationPresence<'_> {
 /// operator forensics; the wire payload is uniform.
 pub(super) fn approval_required_indistinguishable(
     profile_name: &str,
+    sends: &str,
 ) -> rmcp::model::CallToolResult {
     business_error_result(
-        "policy.approval_required",
-        format!(
-            "approval attestation absent, invalid, or expired; run `{}` then re-submit with attestation",
-            stellar_agent_core::approval::approve_hint("<nonce>", profile_name)
-        ),
+        APPROVAL_REQUIRED_CODE,
+        approval_required_message(NONCE_PLACEHOLDER, profile_name, sends),
     )
 }
 
@@ -2473,9 +2489,9 @@ pub(super) fn payment_recovery_wire_error(
 ) -> Option<rmcp::model::CallToolResult> {
     use stellar_agent_core::approval::ApprovalError;
     match error {
-        ApprovalError::Expired | ApprovalError::NotFound => {
-            Some(approval_required_indistinguishable(profile_name))
-        }
+        ApprovalError::Expired | ApprovalError::NotFound => Some(
+            approval_required_indistinguishable(profile_name, SENDS_NONCE),
+        ),
         ApprovalError::Rejected => Some(approval_rejected_error()),
         ApprovalError::Consumed => Some(approval_consumed_error()),
         ApprovalError::RecoveryInconsistent => Some(ledger_err_result(
@@ -2520,8 +2536,7 @@ pub(super) fn rule_proposal_consumed_error() -> rmcp::model::CallToolResult {
 /// The SEP-43 auth-entry and message verbs, SEP-53 `sign_message`, and the DeFi tools refuse approval requirements.
 /// `stellar_sep24_interactive_url` refuses them before it contacts the anchor.
 /// The SEP-43 transaction tools take two calls: the first returns a pending
-/// approval, and the repeat with `approval_nonce` and `approval_attestation`
-/// signs. They return this error
+/// approval, and the repeat with `approval_nonce` signs. They return this error
 /// for a transaction shape the approval surfaces cannot show. The x402 payment
 /// tools use this error for an address mismatch without proof under
 /// RequireApproval. They queue or verify approval for valid payer arguments.
@@ -2640,6 +2655,12 @@ pub(crate) fn mainnet_write_forbidden_result() -> rmcp::model::CallToolResult {
 // load_attestation_key: load HMAC key from keyring
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The attestation key did not load. The log holds the cause. The type carries
+/// none, so that no caller can answer an absent key and a failed keyring
+/// differently; each caller names what its own tool takes.
+#[derive(Debug)]
+pub(super) struct AttestationKeyUnavailable;
+
 /// Loads the per-profile HMAC-SHA256 attestation key from the platform keyring.
 ///
 /// Reads the keyring entry `stellar-agent-attestation-<profile>` / `"default"`
@@ -2652,36 +2673,30 @@ pub(crate) fn mainnet_write_forbidden_result() -> rmcp::model::CallToolResult {
 ///
 /// # Errors
 ///
-/// Returns `Err(ErrorData)` mapping to
-/// [`approval_required_indistinguishable`] on any keyring or decode failure
-/// and on an owner-key refusal, preserving the indistinguishability invariant
-/// at the call site.
+/// [`AttestationKeyUnavailable`] on any keyring or decode failure and on an
+/// owner-key refusal.
 ///
 /// # Security
 ///
 /// Loaded text, decoded bytes, and the returned key zeroize on drop.
 pub(super) fn load_attestation_key(
     profile: &stellar_agent_core::profile::schema::Profile,
-) -> Result<zeroize::Zeroizing<[u8; 32]>, rmcp::model::CallToolResult> {
+) -> Result<zeroize::Zeroizing<[u8; 32]>, AttestationKeyUnavailable> {
     use base64::Engine as _;
     use keyring_core::Entry as KeyringEntry;
     use stellar_agent_network::keyring::{KeyringOperation, classify_keyring_operation_error};
 
     let profile_name = stellar_agent_core::profile::name::profile_name_for_approval(profile);
     let entry_ref = &profile.attestation_key_id;
-    // The outward wire error stays uniform for every failure mode per the
-    // indistinguishability rule (see `approval_required_indistinguishable`), so
-    // an oracle cannot tell key-absence from an environmental keyring failure.
-    // The classified cause is preserved at debug for operator forensics only.
-    // An owner-key refusal is the operator's to fix, so its code is logged at
-    // warn; the wire error stays uniform.
+    // The classified cause goes to the debug log only. An owner-key refusal is
+    // the operator's to fix, so its code is logged at warn.
     let owner_refusal = |e: &stellar_agent_core::error::WalletError| {
         tracing::warn!(
             profile = %profile_name,
             code = %e.code(),
             "attestation key refused: it is or may be the owner public key"
         );
-        approval_required_indistinguishable(&profile_name)
+        AttestationKeyUnavailable
     };
     stellar_agent_core::profile::owner_key::refuse_owner_key_coordinate(
         entry_ref,
@@ -2693,7 +2708,7 @@ pub(super) fn load_attestation_key(
             cause = ?classify_keyring_operation_error(&e, KeyringOperation::Construct, &entry_ref.service),
             "attestation key entry open failed"
         );
-        approval_required_indistinguishable(&profile_name)
+        AttestationKeyUnavailable
     })?;
 
     let raw = zeroize::Zeroizing::new(entry.get_password().map_err(|e| {
@@ -2701,7 +2716,7 @@ pub(super) fn load_attestation_key(
             cause = ?classify_keyring_operation_error(&e, KeyringOperation::Read, &entry_ref.service),
             "attestation key read failed"
         );
-        approval_required_indistinguishable(&profile_name)
+        AttestationKeyUnavailable
     })?);
 
     let bytes = zeroize::Zeroizing::new(
@@ -2709,13 +2724,13 @@ pub(super) fn load_attestation_key(
             .decode(raw.trim())
             .map_err(|_| {
                 tracing::debug!("attestation key base64 decode failed");
-                approval_required_indistinguishable(&profile_name)
+                AttestationKeyUnavailable
             })?,
     );
 
     if bytes.len() != 32 {
         tracing::debug!(len = bytes.len(), "attestation key length mismatch");
-        return Err(approval_required_indistinguishable(&profile_name));
+        return Err(AttestationKeyUnavailable);
     }
 
     stellar_agent_core::profile::owner_key::refuse_owner_public_key(
@@ -2736,7 +2751,7 @@ pub(super) fn load_attestation_key(
             owner_refusal(&e)
         } else {
             tracing::debug!(error = %e, "owner key read failed for the attestation key check");
-            approval_required_indistinguishable(&profile_name)
+            AttestationKeyUnavailable
         }
     })?;
 
@@ -4334,7 +4349,7 @@ fn nonce_verification_error_result(err: &NonceError) -> rmcp::model::CallToolRes
 /// rather than enforced only by test. A future edit to the collapsed message
 /// in `nonce_verification_error_result` propagates here automatically.
 pub(super) fn commit_path_error_result(err: impl std::fmt::Display) -> rmcp::model::CallToolResult {
-    tracing::debug!(error = %err, "stellar_pay_commit commit-path error collapsed");
+    tracing::debug!(error = %err, "commit-path error collapsed");
     nonce_verification_error_result(&NonceError::Expired)
 }
 
@@ -4349,7 +4364,7 @@ pub(super) fn nonce_replayed_error_result() -> rmcp::model::CallToolResult {
 // verify_attestation_gate: shared attestation-gate helper
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Envelope approval kind required by a commit tool.
+/// The approval kind a tool requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum GatedApprovalKind {
     /// Payments and account creation.
@@ -4358,7 +4373,7 @@ pub(super) enum GatedApprovalKind {
     Claim,
     /// Trustline changes.
     Trustline,
-    /// Plain x402 payment intent.
+    /// x402 payment intents of both x402 tools.
     X402,
 }
 
@@ -4378,18 +4393,16 @@ impl GatedApprovalKind {
     }
 }
 
-/// The approval proof a protected call presents: its approval nonce and its
-/// attestation, each when present.
+/// The approval a call presents: the nonce of its record.
 #[derive(Debug, Clone, Default)]
 pub(super) struct SuppliedProof {
     pub(super) nonce: Option<String>,
-    pub(super) attestation: Option<String>,
 }
 
 impl SuppliedProof {
-    /// Whether the call presents neither field.
+    /// Whether the call presents no approval.
     pub(super) fn is_absent(&self) -> bool {
-        self.nonce.is_none() && self.attestation.is_none()
+        self.nonce.is_none()
     }
 }
 
@@ -4397,9 +4410,8 @@ impl SuppliedProof {
 /// outcome's governing decision and the call's proof.
 ///
 /// Without a proof, an `Allow` is policy authority and an approval
-/// requirement asks for the approval of `expected`. A proof, complete or
-/// partial, runs [`verify_attestation_subject_gate`], whose step 1 refuses a
-/// partial pair. The proof's durable record must name `operation`, the
+/// requirement asks for the approval of `expected`. A proof runs
+/// [`verify_attestation_subject_gate`]. The proof's durable record must name `operation`, the
 /// operation the call continues. With `intent`, the operation's validated
 /// stored canonical intent, the proof must be the consent to that intent
 /// under the outcome's decision. A verified witness goes into `witness`, and
@@ -4451,7 +4463,6 @@ pub(super) async fn protected_authority<'w>(
         expected,
         intent.map(|intent| (intent, decision)),
         proof.nonce.as_deref(),
-        proof.attestation.as_deref(),
         operation,
         tool,
     )
@@ -4460,6 +4471,7 @@ pub(super) async fn protected_authority<'w>(
     let Some(verified) = verified else {
         return Err(AuthorityRefusal::Gate(approval_required_indistinguishable(
             &server.profile_name_for_approval(),
+            SENDS_NONCE,
         )));
     };
     let slot = witness.insert(verified);
@@ -4480,7 +4492,7 @@ pub(super) fn authority_refusal_result(
     use stellar_agent_network::checked::authority::AuthorityRefusal;
     match refusal {
         AuthorityRefusal::ApprovalRequired { .. } => {
-            approval_required_indistinguishable(&server.profile_name_for_approval())
+            approval_required_indistinguishable(&server.profile_name_for_approval(), SENDS_NONCE)
         }
         AuthorityRefusal::Gate(result) => result,
         AuthorityRefusal::Refusal(error) => {
@@ -4512,7 +4524,7 @@ pub(super) fn authority_refusal_result(
 /// > **attestation gate** → nonce HMAC+replay → sign+submit+persist
 ///
 /// Calling nonce-verify before attestation would allow a timing oracle: a
-/// forged attestation could observe whether it reached the nonce-expiry check,
+/// caller could observe whether it reached the nonce-expiry check,
 /// distinguishing `NotFound`/`Expired` entries from `HmacMismatch`.  The
 /// indistinguishability invariant requires all failure modes to collapse
 /// to the same wire error, which is only possible when the attestation gate
@@ -4520,16 +4532,15 @@ pub(super) fn authority_refusal_result(
 ///
 /// # Steps
 ///
-/// 1. Both `approval_nonce` and `approval_attestation` must be `Some`. A nonce
-///    alone reports a live rejection.
-/// 2. Attestation blob decodes to exactly 32 bytes (URL-safe base64 no-pad).
-///    A submission receipt holding the nonce reports consumption before the store opens.
+/// 1. `approval_nonce` must be `Some`.
+/// 2. A submission receipt holding the nonce reports consumption before the store opens.
 /// 3. Approval store opens at `<approvals_dir>/<profile_name>.toml`.
 /// 4. Entry exists in the store.
 /// 5. Entry is not expired.
 /// 6. The kind matches the tool, and the envelope SHA-256 matches the stored hash.
-/// 7. Attestation key loads from the keyring.
-/// 8. A version 4 scope verifies HMAC-SHA256 byte-for-byte (constant-time).
+/// 7. The entry records an attestation that decodes and has version 4.
+/// 8. Attestation key loads from the keyring, and the recorded attestation
+///    verifies under it (HMAC-SHA256, constant-time).
 ///
 /// This wrapper names no operation. Protected proof requires an operation
 /// and refuses here after the receipt check.
@@ -4556,7 +4567,6 @@ pub(super) async fn verify_attestation_gate(
     expected_kind: GatedApprovalKind,
     envelope_xdr: &str,
     approval_nonce: Option<&str>,
-    approval_attestation: Option<&str>,
     tool_name: &'static str,
 ) -> Result<
     Option<stellar_agent_core::approval::witness::ApprovalWitness>,
@@ -4570,7 +4580,6 @@ pub(super) async fn verify_attestation_gate(
         expected,
         None,
         approval_nonce,
-        approval_attestation,
         None,
         tool_name,
     )
@@ -4597,16 +4606,14 @@ pub(super) async fn verify_attestation_subject_gate(
         &stellar_agent_core::protected::decision::ProtectedDecision,
     )>,
     approval_nonce: Option<&str>,
-    approval_attestation: Option<&str>,
     operation: Option<stellar_agent_network::policy_state::OperationId>,
     tool_name: &'static str,
 ) -> Result<
     Option<stellar_agent_core::approval::witness::ApprovalWitness>,
     rmcp::model::CallToolResult,
 > {
-    use base64::Engine as _;
     use stellar_agent_core::approval::{
-        DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry, verify_attestation,
+        DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
     };
 
     // Only the durable proof path supplies an operation. A later standard
@@ -4631,31 +4638,16 @@ pub(super) async fn verify_attestation_subject_gate(
 
     let profile_name = server.profile_name_for_approval();
 
-    // 1. Both fields must be present.
-    let (approval_nonce_str, attestation_b64) = match (approval_nonce, approval_attestation) {
-        (Some(n), Some(a)) => (n, a),
-        _ => {
-            tracing::debug!(
-                tool = tool_name,
-                "approval_nonce or approval_attestation absent"
-            );
-            return Err(approval_nonce
-                .and_then(|nonce| live_rejection(server, nonce))
-                .unwrap_or_else(|| approval_required_indistinguishable(&profile_name)));
-        }
+    // 1. The call must name an approval.
+    let Some(approval_nonce_str) = approval_nonce else {
+        tracing::debug!(tool = tool_name, "approval_nonce absent");
+        return Err(approval_required_indistinguishable(
+            &profile_name,
+            SENDS_NONCE,
+        ));
     };
 
-    // 2. Decode attestation blob (must be exactly 32 bytes).
-    let attestation_bytes: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(attestation_b64)
-        .ok()
-        .and_then(|v| v.try_into().ok())
-        .ok_or_else(|| {
-            tracing::debug!(tool = tool_name, "attestation base64 decode failed");
-            approval_required_indistinguishable(&profile_name)
-        })?;
-
-    // A receipt that holds the nonce proves the approval was spent, also while
+    // 2. A receipt that holds the nonce proves the approval was spent, also while
     // its tombstone is owed, unless its attempt ended in a checked
     // non-inclusion of the admitted operation and that operation is
     // canonical. A checked non-inclusion of an admitted envelope operation
@@ -4682,13 +4674,13 @@ pub(super) async fn verify_attestation_subject_gate(
     // A protected approval verifies only against its durable record.
     if protected {
         // An unreadable receipt store refuses before durable verification.
-        receipt_hold.map_err(|_| approval_required_indistinguishable(&profile_name))?;
+        receipt_hold
+            .map_err(|_| approval_required_indistinguishable(&profile_name, SENDS_NONCE))?;
         return protected_proof_gate(
             server,
             &expected,
             intent,
             approval_nonce_str,
-            &attestation_bytes,
             operation,
             tool_name,
         )
@@ -4697,7 +4689,10 @@ pub(super) async fn verify_attestation_subject_gate(
     }
 
     if allowed {
-        return Err(approval_required_indistinguishable(&profile_name));
+        return Err(approval_required_indistinguishable(
+            &profile_name,
+            SENDS_NONCE,
+        ));
     }
 
     let spent = uses_nonce_marker
@@ -4712,14 +4707,14 @@ pub(super) async fn verify_attestation_subject_gate(
     let approvals_dir = server.resolve_approval_dir().map_err(|e| {
         tracing::debug!(tool = tool_name, "approval dir resolution failed");
         tracing::trace!(error = %e, tool = tool_name, "approval dir resolution failure detail");
-        approval_required_indistinguishable(&profile_name)
+        approval_required_indistinguishable(&profile_name, SENDS_NONCE)
     })?;
     let store_path = approvals_dir.join(format!("{profile_name}.toml"));
     let store = open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
         .map_err(|e| {
             tracing::debug!(tool = tool_name, "approval store open failed");
             tracing::trace!(error = %e, tool = tool_name, "approval store open failure detail");
-            approval_required_indistinguishable(&profile_name)
+            approval_required_indistinguishable(&profile_name, SENDS_NONCE)
         })?;
 
     // 4. Entry must exist. A nonce that names no entry is refused input, so
@@ -4729,13 +4724,16 @@ pub(super) async fn verify_attestation_subject_gate(
         .map_err(|error| {
             tracing::debug!(error = %error, tool = tool_name, "payment recovery binding refused");
             payment_recovery_wire_error(&error, &profile_name)
-                .unwrap_or_else(|| approval_required_indistinguishable(&profile_name))
+                .unwrap_or_else(|| approval_required_indistinguishable(&profile_name, SENDS_NONCE))
         })?;
     let entry = match store.get(approval_nonce_str) {
         Some(e) => e.clone(),
         None => {
             tracing::debug!(tool = tool_name, "approval entry not found");
-            return Err(approval_required_indistinguishable(&profile_name));
+            return Err(approval_required_indistinguishable(
+                &profile_name,
+                SENDS_NONCE,
+            ));
         }
     };
 
@@ -4745,7 +4743,7 @@ pub(super) async fn verify_attestation_subject_gate(
     }
     let now_ms_attest = server.clock.now_unix_ms().map_err(|e| {
         tracing::debug!(error = %e, tool = tool_name, "clock error for expiry check");
-        approval_required_indistinguishable(&profile_name)
+        approval_required_indistinguishable(&profile_name, SENDS_NONCE)
     })?;
     // The governing rule's lifetime bounds the entry as well as the stored expiry.
     let rule_expires_at_unix_ms = entry
@@ -4760,7 +4758,10 @@ pub(super) async fn verify_attestation_subject_gate(
             tool = tool_name,
             "approval entry expired"
         );
-        return Err(approval_required_indistinguishable(&profile_name));
+        return Err(approval_required_indistinguishable(
+            &profile_name,
+            SENDS_NONCE,
+        ));
     }
 
     // 5b. A live rejection tombstone maps to a distinct wire code so the agent
@@ -4807,7 +4808,7 @@ pub(super) async fn verify_attestation_subject_gate(
     }
 
     // An unreadable receipt still refuses before any approval can admit a send.
-    receipt_hold.map_err(|_| approval_required_indistinguishable(&profile_name))?;
+    receipt_hold.map_err(|_| approval_required_indistinguishable(&profile_name, SENDS_NONCE))?;
 
     // The tool accepts only its own approval kind and subject.
     let stored_sha256_hex = match &entry.kind {
@@ -4848,7 +4849,10 @@ pub(super) async fn verify_attestation_subject_gate(
                         tool = tool_name,
                         "stored x402 approval refused"
                     );
-                    return Err(approval_required_indistinguishable(&profile_name));
+                    return Err(approval_required_indistinguishable(
+                        &profile_name,
+                        SENDS_NONCE,
+                    ));
                 }
             }
         }
@@ -4859,7 +4863,10 @@ pub(super) async fn verify_attestation_subject_gate(
                 kind = ?expected.kind,
                 "approval kind mismatch"
             );
-            return Err(approval_required_indistinguishable(&profile_name));
+            return Err(approval_required_indistinguishable(
+                &profile_name,
+                SENDS_NONCE,
+            ));
         }
     };
     let presented_sha256 = expected.subject;
@@ -4871,7 +4878,10 @@ pub(super) async fn verify_attestation_subject_gate(
             tool = tool_name,
             "envelope hash mismatch"
         );
-        return Err(approval_required_indistinguishable(&profile_name));
+        return Err(approval_required_indistinguishable(
+            &profile_name,
+            SENDS_NONCE,
+        ));
     }
 
     // 6b. A payment or trustline payload can come from a SEP-43 sign-only
@@ -4889,53 +4899,95 @@ pub(super) async fn verify_attestation_subject_gate(
         server.check_approval_floor(entry.expires_at_unix_ms)?;
     }
 
-    // 7. Load attestation key from keyring (zeroized via drop).
-    let attestation_key = load_attestation_key(&server.profile)?;
-
-    // 8. Standard testnet commits accept only version 4. Retained protected
-    // consent cannot become an HMAC-only approval after a protection switch.
-    let Some(scope @ stellar_agent_core::approval::AttestationScope::V4(..)) =
-        entry.attestation_scope()
-    else {
+    // 7. and 8. The entry must hold the owner's approval of this subject. The key
+    //    loads only for a recorded approval, so the time of a refusal does not
+    //    tell an undecided entry from an unknown one.
+    let verified = match RecordedAttestation::of(&entry) {
+        Some(recorded) => {
+            let key = load_attestation_key(&server.profile)
+                .map_err(|_| approval_required_indistinguishable(&profile_name, SENDS_NONCE))?;
+            recorded.verifies(server, &presented_sha256, &key)
+        }
+        None => false,
+    };
+    if !verified {
         tracing::debug!(
             nonce = %approval_nonce_str,
             tool = tool_name,
             version = entry.attestation_version,
-            "unsupported attestation version"
+            attested = entry.attestation_blob_b64.is_some(),
+            "no recorded attestation of the standard version verifies"
         );
-        return Err(approval_required_indistinguishable(&profile_name));
-    };
-    if !verify_attestation(
-        &attestation_key,
-        &stellar_agent_core::approval::AttestationBinding::new(
+        return Err(approval_required_indistinguishable(
             &profile_name,
-            server.context.chain_id.caip2_str(),
-        ),
-        approval_nonce_str,
-        &presented_sha256,
-        &entry.process_uid,
-        &scope,
-        &attestation_bytes,
-    ) {
-        tracing::debug!(
-            nonce = %approval_nonce_str,
-            tool = tool_name,
-            "HMAC attestation verification failed"
-        );
-        return Err(approval_required_indistinguishable(&profile_name));
+            SENDS_NONCE,
+        ));
     }
     if !ordinary(approval_nonce_str) {
-        return Err(approval_required_indistinguishable(&profile_name));
+        return Err(approval_required_indistinguishable(
+            &profile_name,
+            SENDS_NONCE,
+        ));
     }
 
     Ok(None)
 }
 
-/// Decides a complete protected proof of `nonce` for the call's admitted
+/// The recorded approval of an entry that a standard commit accepts.
+///
+/// Only version 4 counts. Retained protected consent cannot become an
+/// HMAC-only approval after a protection switch.
+pub(super) struct RecordedAttestation<'a> {
+    entry: &'a stellar_agent_core::approval::PendingApproval,
+    scope: stellar_agent_core::approval::AttestationScope<'a>,
+    attestation: [u8; 32],
+}
+
+impl<'a> RecordedAttestation<'a> {
+    /// Reads the approval of `entry`. `None` for an undecided entry, for
+    /// another version and for a string that does not decode.
+    pub(super) fn of(entry: &'a stellar_agent_core::approval::PendingApproval) -> Option<Self> {
+        let scope = entry.attestation_scope().filter(|scope| {
+            matches!(
+                scope,
+                stellar_agent_core::approval::AttestationScope::V4(..)
+            )
+        })?;
+        Some(Self {
+            entry,
+            scope,
+            attestation: entry.decoded_attestation_blob()?,
+        })
+    }
+
+    /// Whether the owner approved `subject` for this server's profile and
+    /// chain under `key`.
+    pub(super) fn verifies(
+        &self,
+        server: &WalletServer,
+        subject: &[u8; 32],
+        key: &[u8; 32],
+    ) -> bool {
+        stellar_agent_core::approval::verify_attestation(
+            key,
+            &stellar_agent_core::approval::AttestationBinding::new(
+                &server.profile_name_for_approval(),
+                server.context.chain_id.caip2_str(),
+            ),
+            &self.entry.approval_nonce,
+            subject,
+            &self.entry.process_uid,
+            &self.scope,
+            &self.attestation,
+        )
+    }
+}
+
+/// Decides the protected proof of `nonce` for the call's admitted
 /// `operation` and returns its witness.
 ///
-/// [`durable_proof_witness`] verifies the presented bytes against the
-/// approval's durable record. The witness then passes the consent delivery
+/// [`durable_proof_witness`] verifies the attestation of the approval's
+/// durable record. The witness then passes the consent delivery
 /// checks of its kind: a kind whose capability does not enforce delivery
 /// passes at once; an enforced kind drains the audit outbox and requires
 /// strict direct anchoring or the exact Delivered evidence, then the consent
@@ -4945,8 +4997,9 @@ pub(super) async fn verify_attestation_subject_gate(
 ///
 /// A revoked approval renders the redacted `approval.revoked` envelope, and
 /// a proof of another operation `policy.approval_consumed`. A live rejection
-/// in the approval inbox renders `policy.approval_rejected` for any other
-/// failed proof; that read never admits. An undelivered queued consent
+/// in the approval inbox renders `policy.approval_rejected` for a nonce without
+/// a durable record and for a record that waits for its consent, as the
+/// approval status does; that read never admits. An undelivered queued consent
 /// renders `approval.consent_undelivered`. Every other refusal is
 /// [`approval_required_indistinguishable`].
 async fn protected_proof_gate(
@@ -4957,16 +5010,19 @@ async fn protected_proof_gate(
         &stellar_agent_core::protected::decision::ProtectedDecision,
     )>,
     nonce: &str,
-    presented: &[u8; 32],
     operation: Option<stellar_agent_network::policy_state::OperationId>,
     tool_name: &'static str,
 ) -> Result<stellar_agent_core::approval::witness::ApprovalWitness, rmcp::model::CallToolResult> {
     let profile_name = server.profile_name_for_approval();
-    // Preserve the key-loader's indistinguishable rendering and operator diagnostics.
-    let _key = load_attestation_key(server.security_profile())?;
-    // The key load may wait on a keyring prompt: the startup policy must
-    // still verify as the current one before the witness, which loads the
-    // current policy again and requires it to be this one.
+    // The proof loads the key itself. This load only moves a keyring prompt
+    // before the check of the current policy, so that no prompt lies between
+    // that check and the use of the proof. The loader logs why a key is
+    // unavailable; the refusal names no cause.
+    let _key = load_attestation_key(server.security_profile())
+        .map_err(|_| approval_required_indistinguishable(&profile_name, SENDS_NONCE))?;
+    // The startup policy must still verify as the current one before the
+    // witness, which loads the current policy again and requires it to be
+    // this one.
     let Some(policy) = server.current_protected_policy() else {
         tracing::debug!(
             tool = tool_name,
@@ -4977,31 +5033,37 @@ async fn protected_proof_gate(
             },
             "approval proof refused"
         );
-        return Err(approval_required_indistinguishable(&profile_name));
+        return Err(approval_required_indistinguishable(
+            &profile_name,
+            SENDS_NONCE,
+        ));
     };
-    let witness = durable_proof_witness(
-        server, nonce, presented, expected, intent, policy, operation,
-    )
-    .map_err(|error| {
-        tracing::debug!(
-            tool = tool_name,
-            code = error.code(),
-            "approval proof refused"
-        );
-        if error.code() == "validation.key_matches_owner_public_key" {
-            tracing::warn!(code = error.code(), "attestation owner key refused");
-        }
-        match error {
-            stellar_agent_core::WalletError::Approval(
-                stellar_agent_core::ApprovalFailure::Revoked { .. },
-            ) => ledger_err_result(&error),
-            stellar_agent_core::WalletError::Approval(
-                stellar_agent_core::ApprovalFailure::Consumed { .. },
-            ) => approval_consumed_error(),
-            _ => live_rejection(server, nonce)
-                .unwrap_or_else(|| approval_required_indistinguishable(&profile_name)),
-        }
-    })?;
+    let witness = durable_proof_witness(server, nonce, expected, intent, policy, operation)
+        .map_err(|error| {
+            tracing::debug!(
+                tool = tool_name,
+                code = error.code(),
+                "approval proof refused"
+            );
+            if error.code() == "validation.key_matches_owner_public_key" {
+                tracing::warn!(code = error.code(), "attestation owner key refused");
+            }
+            match error {
+                stellar_agent_core::WalletError::Approval(
+                    stellar_agent_core::ApprovalFailure::Revoked { .. },
+                ) => ledger_err_result(&error),
+                stellar_agent_core::WalletError::Approval(
+                    stellar_agent_core::ApprovalFailure::Consumed { .. },
+                ) => approval_consumed_error(),
+                stellar_agent_core::WalletError::Approval(
+                    stellar_agent_core::ApprovalFailure::PresenceRequired
+                    | stellar_agent_core::ApprovalFailure::NotFound { .. },
+                ) => live_rejection(server, nonce).unwrap_or_else(|| {
+                    approval_required_indistinguishable(&profile_name, SENDS_NONCE)
+                }),
+                _ => approval_required_indistinguishable(&profile_name, SENDS_NONCE),
+            }
+        })?;
     #[cfg(all(test, feature = "mainnet-write"))]
     if let Some((barrier, arrivals)) = &server.payment_proof_barrier {
         arrivals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -5025,14 +5087,14 @@ async fn protected_proof_gate(
         ) {
             business_error_result(error.code(), error.message())
         } else {
-            approval_required_indistinguishable(&profile_name)
+            approval_required_indistinguishable(&profile_name, SENDS_NONCE)
         }
     })?;
     Ok(witness)
 }
 
-/// Verifies `presented` against the authenticated durable record of `nonce`
-/// and binds it to the call's admitted `operation`. The approval inbox is not
+/// Verifies the consent in the authenticated durable record of `nonce` and
+/// binds it to the call's admitted `operation`. The approval inbox is not
 /// read.
 ///
 /// The decision time is the protected authorization clock the resolver and the
@@ -5057,7 +5119,6 @@ async fn protected_proof_gate(
 pub(crate) fn durable_proof_witness(
     server: &WalletServer,
     nonce: &str,
-    presented: &[u8; 32],
     expected: &stellar_agent_core::approval::witness::ApprovalExpectation,
     intent: Option<(
         &stellar_agent_core::approval::ClassicIntent,
@@ -5087,7 +5148,7 @@ pub(crate) fn durable_proof_witness(
             stellar_agent_core::approval::witness::verify_durable_intent_approval(
                 facts.as_ref(),
                 operation.as_ref().map(|id| id.as_bytes()),
-                presented,
+                None,
                 profile,
                 &profile_name,
                 intent,
@@ -5099,7 +5160,7 @@ pub(crate) fn durable_proof_witness(
         None => stellar_agent_core::approval::witness::verify_durable_approval(
             facts.as_ref(),
             operation.as_ref().map(|id| id.as_bytes()),
-            presented,
+            None,
             profile,
             &profile_name,
             expected,
@@ -5112,24 +5173,13 @@ pub(crate) fn durable_proof_witness(
 /// The `policy.approval_rejected` refusal when the approval inbox holds a
 /// live rejection of `nonce`. A missing, locked or unreadable inbox gives
 /// `None`.
-pub(super) fn live_rejection(
-    server: &WalletServer,
-    nonce: &str,
-) -> Option<rmcp::model::CallToolResult> {
-    use stellar_agent_core::approval::{
-        ApprovalKind, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, open_with_retry,
-    };
+fn live_rejection(server: &WalletServer, nonce: &str) -> Option<rmcp::model::CallToolResult> {
     let path = server
         .resolve_approval_dir()
         .ok()?
         .join(format!("{}.toml", server.profile_name_for_approval()));
-    let store = open_with_retry(&path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF).ok()?;
     let now = stellar_agent_network::clock::now_ms().ok()?;
-    store
-        .get(nonce)
-        .filter(|entry| {
-            !entry.is_expired(now) && matches!(entry.kind, ApprovalKind::Rejected { .. })
-        })
+    stellar_agent_core::approval::inspection::read_live_rejection(&path, nonce, now)
         .map(|_| approval_rejected_error())
 }
 
@@ -8186,7 +8236,6 @@ pub(crate) mod tests {
                 GatedApprovalKind::Payment,
                 "envelope",
                 None,
-                None,
                 "stellar_pay_commit"
             )
             .await
@@ -8197,7 +8246,6 @@ pub(crate) mod tests {
                 &server,
                 &allowed,
                 GatedApprovalKind::Payment.expectation([0; 32]),
-                None,
                 None,
                 None,
                 Some(stellar_agent_network::policy_state::OperationId::from_bytes([1; 16])),
@@ -8645,7 +8693,7 @@ pub(crate) mod tests {
     #[test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
-    fn load_attestation_key_answers_owner_key_forms_uniformly() {
+    fn load_attestation_key_refuses_every_owner_key_form() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -8658,8 +8706,6 @@ pub(crate) mod tests {
             "a",
         )
         .build();
-        let uniform =
-            error_envelope_parts(&approval_required_indistinguishable("mcp-attest-forms"));
         keyring_core::Entry::new(
             &profile.attestation_key_id.service,
             &profile.attestation_key_id.account,
@@ -8667,19 +8713,15 @@ pub(crate) mod tests {
         .unwrap()
         .set_password(&stellar_agent_core::profile::owner_key::encode_owner_public_key(&[0x23; 32]))
         .unwrap();
-        let strkey = load_attestation_key(&profile).expect_err("a G-strkey is no key");
-        assert_eq!(error_envelope_parts(&strkey), uniform);
+        load_attestation_key(&profile).expect_err("a G-strkey is no key");
 
         profile.attestation_key_id = stellar_agent_core::profile::schema::KeyringEntryRef::new(
             "stellar-agent-owner-B",
             "default",
         );
-        let mut coordinate = None;
         let logs = stellar_agent_test_support::with_captured_logs(|| {
-            coordinate = load_attestation_key(&profile).err();
+            load_attestation_key(&profile).expect_err("an owner coordinate refuses");
         });
-        let coordinate = coordinate.expect("an owner coordinate refuses");
-        assert_eq!(error_envelope_parts(&coordinate), uniform);
         assert!(logs.contains("WARN"), "{logs}");
         assert!(
             logs.contains("validation.key_matches_owner_public_key"),
@@ -8689,7 +8731,7 @@ pub(crate) mod tests {
 
     #[test]
     fn approval_required_indistinguishable_has_expected_wire_code() {
-        let result = approval_required_indistinguishable("default");
+        let result = approval_required_indistinguishable("default", SENDS_NONCE);
         let (is_err, code, _message) = error_envelope_parts(&result);
         assert!(is_err, "indistinguishable error must set is_error = true");
         assert_eq!(
@@ -8721,7 +8763,10 @@ pub(crate) mod tests {
     #[test]
     fn no_approval_refusal_carries_a_details_object() {
         for (label, result) in [
-            ("required", approval_required_indistinguishable("default")),
+            (
+                "required",
+                approval_required_indistinguishable("default", SENDS_NONCE),
+            ),
             ("rejected", approval_rejected_error()),
             ("consumed", approval_consumed_error()),
         ] {
@@ -8747,7 +8792,6 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use base64::Engine as _;
         use stellar_agent_test_support::CaptureWriter;
         use stellar_agent_test_support::rejected_value::{
             CREDENTIAL_MARKER, assert_no_marker_in_text,
@@ -8767,7 +8811,6 @@ pub(crate) mod tests {
         let dispatch_outcome = DispatchOutcome::RequireApproval(
             ApprovalRequest::new("approval-nonce".into(), 120).into(),
         );
-        let attestation_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0_u8; 32]);
         let capture = CaptureWriter::new();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
@@ -8783,7 +8826,6 @@ pub(crate) mod tests {
             GatedApprovalKind::Payment,
             "AAAA",
             Some(CREDENTIAL_MARKER),
-            Some(&attestation_b64),
             "stellar_pay_commit",
         )
         .await;
@@ -8812,7 +8854,6 @@ pub(crate) mod tests {
             "owned wallet root is marked before the home guard"
         );
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-        use base64::Engine as _;
         use stellar_agent_test_support::CaptureWriter;
         use tracing_subscriber::fmt::Subscriber;
 
@@ -8828,7 +8869,6 @@ pub(crate) mod tests {
         let dispatch_outcome = DispatchOutcome::RequireApproval(
             ApprovalRequest::new("approval-nonce".into(), 120).into(),
         );
-        let attestation_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0_u8; 32]);
         let capture = CaptureWriter::new();
         let subscriber = Subscriber::builder()
             .with_max_level(tracing::Level::DEBUG)
@@ -8844,7 +8884,6 @@ pub(crate) mod tests {
             GatedApprovalKind::Payment,
             "AAAA",
             Some("approval-nonce"),
-            Some(&attestation_b64),
             "stellar_pay_commit",
         )
         .await;
@@ -8879,7 +8918,6 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use base64::Engine as _;
         use stellar_agent_core::approval::{
             DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore, process_uid_for_attestation,
         };
@@ -8933,7 +8971,6 @@ pub(crate) mod tests {
         let dispatch_outcome = DispatchOutcome::RequireApproval(
             ApprovalRequest::new(approval_nonce.clone(), 120).into(),
         );
-        let attestation_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0_u8; 32]);
 
         let result = verify_attestation_gate(
             &server,
@@ -8941,7 +8978,6 @@ pub(crate) mod tests {
             GatedApprovalKind::Payment,
             "AAAA",
             Some(&approval_nonce),
-            Some(&attestation_b64),
             "stellar_pay_commit",
         )
         .await;
@@ -8970,7 +9006,6 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use base64::Engine as _;
         use stellar_agent_core::approval::rule_proposal::{
             ContextRuleProposalSnapshot, RuleProposalContextType, RuleProposalSigner,
         };
@@ -9028,7 +9063,6 @@ pub(crate) mod tests {
         let dispatch_outcome = DispatchOutcome::RequireApproval(
             ApprovalRequest::new(approval_nonce.clone(), 120).into(),
         );
-        let attestation_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0_u8; 32]);
 
         let result = verify_attestation_gate(
             &server,
@@ -9036,7 +9070,6 @@ pub(crate) mod tests {
             GatedApprovalKind::Payment,
             "AAAA",
             Some(&approval_nonce),
-            Some(&attestation_b64),
             "stellar_pay_commit",
         )
         .await;
@@ -9151,7 +9184,7 @@ pub(crate) mod tests {
             None,
         )
         .unwrap();
-        let attestation_b64 = attest_and_persist(
+        attest_and_persist(
             &mut store,
             &entry,
             &attestation_key,
@@ -9166,8 +9199,7 @@ pub(crate) mod tests {
             ),
             |_req, _key| Err("must not be called for PaymentSimulated".to_owned()),
         )
-        .unwrap()
-        .expect("PaymentSimulated must surface an attestation blob");
+        .unwrap();
         drop(store);
 
         let dispatch_outcome = DispatchOutcome::RequireApproval(
@@ -9189,7 +9221,6 @@ pub(crate) mod tests {
             GatedApprovalKind::Payment,
             envelope_xdr,
             Some(&approval_nonce),
-            Some(&attestation_b64),
             "stellar_pay_commit",
         )
         .await;
@@ -9208,7 +9239,6 @@ pub(crate) mod tests {
                 expected,
                 None,
                 Some(&approval_nonce),
-                Some(&attestation_b64),
                 Some(stellar_agent_network::policy_state::OperationId::from_bytes([1; 16])),
                 "stellar_pay_commit"
             )
@@ -9226,7 +9256,6 @@ pub(crate) mod tests {
                 GatedApprovalKind::Payment,
                 envelope_xdr,
                 Some(&approval_nonce),
-                Some(&attestation_b64),
                 "stellar_pay_commit"
             )
             .await
@@ -9307,7 +9336,6 @@ pub(crate) mod tests {
                     GatedApprovalKind::Payment,
                     envelope_xdr,
                     Some(&approval_nonce),
-                    Some(&attestation_b64),
                     "stellar_pay_commit",
                 )
                 .await
@@ -9326,7 +9354,7 @@ pub(crate) mod tests {
 
         let fixture = ProtectedConsentFixture::on_chain("retained-consent", Caip2::Testnet);
         let entry = fixture.payment(120_000);
-        let (store, blob) = fixture.consent(&entry);
+        let (store, _) = fixture.consent(&entry);
         assert_eq!(
             store
                 .get(&entry.approval_nonce)
@@ -9376,7 +9404,6 @@ pub(crate) mod tests {
             GatedApprovalKind::Payment,
             envelope_xdr_b64,
             Some(&entry.approval_nonce),
-            blob.as_deref(),
             "stellar_pay_commit",
         )
         .await
@@ -9470,7 +9497,7 @@ pub(crate) mod tests {
             None,
         )
         .unwrap();
-        let attestation_b64 = attest_and_persist(
+        attest_and_persist(
             &mut store,
             &entry,
             &attestation_key,
@@ -9485,8 +9512,7 @@ pub(crate) mod tests {
             ),
             |_req, _key| Err("must not be called for PaymentSimulated".to_owned()),
         )
-        .unwrap()
-        .expect("PaymentSimulated must surface an attestation blob");
+        .unwrap();
         drop(store);
 
         let dispatch_outcome = DispatchOutcome::RequireApproval(
@@ -9507,49 +9533,89 @@ pub(crate) mod tests {
             attestation_key
         );
         assert!(
-            PendingApprovalStore::open(store_path)
+            PendingApprovalStore::open(store_path.clone())
                 .unwrap()
                 .get(&approval_nonce)
                 .is_some()
         );
-        for (profile_name, chain_id) in [
-            ("other-profile", "stellar:testnet"),
-            ("cross-check-acct", "stellar:mainnet"),
-        ] {
-            let wrong_blob = stellar_agent_core::approval::compute_attestation_v4(
+        let recorded = std::fs::read(&store_path).unwrap();
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let bound = |profile_name: &str, chain_id: &str, nonce: &str, envelope: &str| {
+            encode(&stellar_agent_core::approval::compute_attestation_v4(
                 &attestation_key,
                 &stellar_agent_core::approval::AttestationBinding::new(profile_name, chain_id),
-                &approval_nonce,
-                &stellar_agent_core::approval::envelope_sha256(envelope_xdr.as_bytes()),
+                nonce,
+                &stellar_agent_core::approval::envelope_sha256(envelope.as_bytes()),
                 &entry.process_uid,
                 &entry.attested_lifetime(),
                 &stellar_agent_core::approval::AttestedApprover::Local,
+            ))
+        };
+        let (own, testnet) = ("cross-check-acct", "stellar:testnet");
+        let gate = |nonce: String| {
+            let (server, dispatch_outcome) = (&server, &dispatch_outcome);
+            async move {
+                verify_attestation_gate(
+                    server,
+                    dispatch_outcome,
+                    GatedApprovalKind::Payment,
+                    envelope_xdr,
+                    Some(&nonce),
+                    "stellar_pay_commit",
+                )
+                .await
+            }
+        };
+        let unknown = gate("unknown".to_owned()).await.unwrap_err();
+        for (case, altered) in [
+            ("missing", None),
+            ("altered", Some(encode(&[7; 32]))),
+            ("short", Some(encode(&[7; 31]))),
+            (
+                "other profile",
+                Some(bound(
+                    "other-profile",
+                    testnet,
+                    &approval_nonce,
+                    envelope_xdr,
+                )),
+            ),
+            (
+                "other chain",
+                Some(bound(own, "stellar:mainnet", &approval_nonce, envelope_xdr)),
+            ),
+            (
+                "other request",
+                Some(bound(own, testnet, "another", envelope_xdr)),
+            ),
+            (
+                "other subject",
+                Some(bound(own, testnet, &approval_nonce, "another")),
+            ),
+        ] {
+            stellar_agent_core::approval::fixtures::replace_recorded_attestation(
+                &store_path,
+                &approval_nonce,
+                altered.as_deref(),
             );
-            let wrong_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(wrong_blob);
             capture.clear();
-            let result = verify_attestation_gate(
-                &server,
-                &dispatch_outcome,
-                GatedApprovalKind::Payment,
-                envelope_xdr,
-                Some(&approval_nonce),
-                Some(&wrong_b64),
-                "stellar_pay_commit",
-            )
-            .await
-            .unwrap_err();
-            let (code, message, _) = assert_business_envelope(&result);
-            assert_eq!(code, "policy.approval_required");
-            let (_, expected_message, _) =
-                assert_business_envelope(&approval_required_indistinguishable("cross-check-acct"));
-            assert_eq!(message, expected_message);
+            let result = gate(approval_nonce.clone()).await.unwrap_err();
+            // The bodies differ in the request id alone.
+            let parts = |refusal| {
+                let (code, message, body) = assert_business_envelope(refusal);
+                let mut body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                body["request_id"].take();
+                (code, message, body)
+            };
+            assert_eq!(parts(&result), parts(&unknown), "{case}");
             assert!(
                 capture
                     .captured_str()
-                    .contains("HMAC attestation verification failed"),
-                "{profile_name}/{chain_id} must reach HMAC verification: {}",
+                    .contains("no recorded attestation of the standard version verifies"),
+                "{case} must reach the verification: {}",
                 capture.captured_str()
             );
+            std::fs::write(&store_path, &recorded).unwrap();
         }
         // On mainnet the genuine testnet blob is refused before any HMAC: a
         // mainnet approval verifies only through the mainnet witness, which
@@ -9564,15 +9630,15 @@ pub(crate) mod tests {
             GatedApprovalKind::Payment,
             envelope_xdr,
             Some(&approval_nonce),
-            Some(&attestation_b64),
             "stellar_pay_commit",
         )
         .await
         .unwrap_err();
         let (code, message, _) = assert_business_envelope(&result);
         assert_eq!(code, "policy.approval_required");
-        let (_, expected_message, _) =
-            assert_business_envelope(&approval_required_indistinguishable("cross-check-acct"));
+        let (_, expected_message, _) = assert_business_envelope(
+            &approval_required_indistinguishable("cross-check-acct", SENDS_NONCE),
+        );
         assert_eq!(message, expected_message);
         let log = capture.captured_str();
         assert!(
@@ -9580,7 +9646,7 @@ pub(crate) mod tests {
             "a mainnet server without admission state refuses before the HMAC: {log}"
         );
         assert!(
-            !log.contains("HMAC attestation verification failed"),
+            !log.contains("no recorded attestation of the standard version verifies"),
             "a testnet blob on mainnet must not reach the version 4 HMAC: {log}"
         );
     }
@@ -9904,8 +9970,7 @@ pub(crate) mod tests {
         server: &WalletServer,
         dir: &std::path::Path,
         entry: &stellar_agent_core::approval::PendingApproval,
-    ) -> String {
-        use base64::Engine as _;
+    ) {
         use stellar_agent_core::approval::{
             AttestationBinding, PendingApprovalStore, compute_attestation_v4, envelope_sha256,
         };
@@ -9933,7 +9998,83 @@ pub(crate) mod tests {
                 stellar_agent_core::approval::AttestedApprover::Local,
             )
             .unwrap();
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob)
+    }
+
+    /// An undecided entry refuses as an unknown nonce does, without a read of
+    /// the attestation key. A recorded approval reads it, and refuses with the
+    /// same answer once the key is gone.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn the_gate_reads_the_key_for_a_recorded_approval_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        let server = envelope_gate_server(dir.path());
+        let entry = envelope_gate_entry(GatedApprovalKind::Payment);
+        stellar_agent_core::approval::PendingApprovalStore::open(
+            dir.path()
+                .join(format!("{}.toml", server.profile_name_for_approval())),
+        )
+        .unwrap()
+        .insert(
+            entry.clone(),
+            stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+        )
+        .unwrap();
+        let dispatch = DispatchOutcome::RequireApproval(
+            ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
+        );
+        let gate = |nonce: String| {
+            let (server, dispatch) = (&server, &dispatch);
+            async move {
+                verify_attestation_gate(
+                    server,
+                    dispatch,
+                    GatedApprovalKind::Payment,
+                    "AAAA",
+                    Some(&nonce),
+                    "stellar_pay_commit",
+                )
+                .await
+                .map_err(|refusal| error_envelope_parts(&refusal))
+            }
+        };
+        let key = &server.profile.attestation_key_id;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let _reads_guard = stellar_agent_test_support::keyring_mock::count_entry_constructions(
+            &key.service,
+            &key.account,
+            reads.clone(),
+        );
+        let unknown = gate("AAAAAAAAAAAAAAAAAAAAAA".to_owned()).await.unwrap_err();
+        assert!(unknown.0, "an unknown approval is an error");
+        assert_eq!(unknown.1, "policy.approval_required");
+        assert!(
+            unknown
+                .2
+                .ends_with("then repeat the call with approval_nonce"),
+            "{}",
+            unknown.2
+        );
+        assert_eq!(
+            gate(entry.approval_nonce.clone()).await.unwrap_err(),
+            unknown
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "no approval is recorded");
+
+        park_gate_entry(&server, dir.path(), &entry);
+        gate(entry.approval_nonce.clone()).await.unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        keyring_core::Entry::new(&key.service, &key.account)
+            .unwrap()
+            .delete_credential()
+            .unwrap();
+        assert_eq!(
+            gate(entry.approval_nonce.clone()).await.unwrap_err(),
+            unknown
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -9956,7 +10097,7 @@ pub(crate) mod tests {
         ];
         for stored in kinds {
             let entry = envelope_gate_entry(stored);
-            let blob = park_gate_entry(&server, dir.path(), &entry);
+            park_gate_entry(&server, dir.path(), &entry);
             let dispatch = DispatchOutcome::RequireApproval(
                 ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
             );
@@ -9967,7 +10108,6 @@ pub(crate) mod tests {
                     expected,
                     "AAAA",
                     Some(&entry.approval_nonce),
-                    Some(&blob),
                     "kind-matrix",
                 )
                 .await;
@@ -9996,7 +10136,6 @@ pub(crate) mod tests {
                 GatedApprovalKind::Trustline,
                 "AAAA",
                 None,
-                None,
                 "kind-matrix"
             )
             .await
@@ -10022,7 +10161,7 @@ pub(crate) mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
         let server = envelope_gate_server(dir.path());
         let entry = envelope_gate_entry(GatedApprovalKind::Payment);
-        let blob = park_gate_entry(&server, dir.path(), &entry);
+        park_gate_entry(&server, dir.path(), &entry);
         let receipts = ReceiptStore::open(&server.profile_name_for_approval()).unwrap();
         receipts
             .begin_submission_with_approval(
@@ -10051,7 +10190,6 @@ pub(crate) mod tests {
             GatedApprovalKind::Payment,
             "AAAA",
             Some(&entry.approval_nonce),
-            Some(&blob),
             "stellar_pay_commit",
         )
         .await
@@ -10060,31 +10198,13 @@ pub(crate) mod tests {
             assert_business_envelope(&result).0,
             "policy.approval_consumed"
         );
-        for attestation in [None, Some("invalid-attestation")] {
-            let result = verify_attestation_gate(
-                &server,
-                &dispatch,
-                GatedApprovalKind::Payment,
-                "AAAA",
-                Some(&entry.approval_nonce),
-                attestation,
-                "stellar_pay_commit",
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(
-                assert_business_envelope(&result).0,
-                "policy.approval_required"
-            );
-        }
         assert!(!receipts.get("hash").unwrap().unwrap().approval_consumed);
         drop(held);
     }
 
     /// After the consumed inbox row is collected, the receipt hold alone
     /// answers `policy.approval_consumed`: with the entry absent, with the
-    /// store locked, and with the store malformed. A missing or malformed
-    /// attestation keeps `policy.approval_required`.
+    /// store locked, and with the store malformed.
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
@@ -10102,7 +10222,7 @@ pub(crate) mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
         let server = envelope_gate_server(dir.path());
         let entry = envelope_gate_entry(GatedApprovalKind::Payment);
-        let blob = park_gate_entry(&server, dir.path(), &entry);
+        park_gate_entry(&server, dir.path(), &entry);
         let receipts = ReceiptStore::open(&server.profile_name_for_approval()).unwrap();
         receipts
             .begin_submission_with_approval(
@@ -10146,36 +10266,24 @@ pub(crate) mod tests {
             ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
         );
         let nonce = entry.approval_nonce.as_str();
-        for attestation in [None, Some("invalid-attestation")] {
-            assert_eq!(
-                gate_code(&server, &dispatch, nonce, attestation).await,
-                "policy.approval_required"
-            );
-        }
         assert_eq!(
-            gate_code(&server, &dispatch, nonce, Some(&blob)).await,
+            gate_code(&server, &dispatch, nonce).await,
             "policy.approval_consumed",
             "the entry is absent"
         );
         let held = PendingApprovalStore::open(inbox_path.clone()).unwrap();
         assert_eq!(
-            gate_code(&server, &dispatch, nonce, Some(&blob)).await,
+            gate_code(&server, &dispatch, nonce).await,
             "policy.approval_consumed",
             "the store is locked"
         );
         drop(held);
         std::fs::write(&inbox_path, "not = [valid").unwrap();
         assert_eq!(
-            gate_code(&server, &dispatch, nonce, Some(&blob)).await,
+            gate_code(&server, &dispatch, nonce).await,
             "policy.approval_consumed",
             "the store is malformed"
         );
-        for attestation in [None, Some("invalid-attestation")] {
-            assert_eq!(
-                gate_code(&server, &dispatch, nonce, attestation).await,
-                "policy.approval_required"
-            );
-        }
     }
 
     #[tokio::test]
@@ -10192,7 +10300,7 @@ pub(crate) mod tests {
         let record = std::sync::Arc::new(InMemoryRuleApprovalSpentStore::default());
         server.rule_approval_spent_store_override = Some(record.clone());
         let entry = envelope_gate_entry(GatedApprovalKind::Payment);
-        let blob = park_gate_entry(&server, dir.path(), &entry);
+        park_gate_entry(&server, dir.path(), &entry);
         let path = dir
             .path()
             .join(format!("{}.toml", server.profile_name_for_approval()));
@@ -10218,7 +10326,6 @@ pub(crate) mod tests {
             GatedApprovalKind::Payment,
             "AAAA",
             Some(&entry.approval_nonce),
-            Some(&blob),
             "stellar_sep43_sign_transaction",
         )
         .await
@@ -10234,7 +10341,6 @@ pub(crate) mod tests {
             GatedApprovalKind::Payment,
             "AAAA",
             Some(&entry.approval_nonce),
-            Some(&blob),
             "stellar_sep43_sign_transaction",
         )
         .await
@@ -10259,7 +10365,6 @@ pub(crate) mod tests {
                 GatedApprovalKind::Payment,
                 "AAAA",
                 Some(&entry.approval_nonce),
-                Some(&blob),
                 tool,
             )
             .await
@@ -10272,19 +10377,13 @@ pub(crate) mod tests {
         }
     }
 
-    async fn gate_code(
-        server: &WalletServer,
-        dispatch: &DispatchOutcome,
-        nonce: &str,
-        attestation: Option<&str>,
-    ) -> String {
+    async fn gate_code(server: &WalletServer, dispatch: &DispatchOutcome, nonce: &str) -> String {
         let refusal = verify_attestation_gate(
             server,
             dispatch,
             GatedApprovalKind::Payment,
             "AAAA",
             Some(nonce),
-            attestation,
             "stellar_pay_commit",
         )
         .await
@@ -10292,54 +10391,40 @@ pub(crate) mod tests {
         assert_business_envelope(&refusal).0
     }
 
-    const NONCE_ONLY_STATES: [(&str, &str, bool); 7] = [
-        ("rejected", "policy.approval_rejected", false),
-        ("rejection expired", "policy.approval_required", false),
-        ("pending", "policy.approval_required", false),
-        ("approved", "policy.approval_required", true),
-        ("spent confirmed", "policy.approval_required", true),
-        ("spent unknown", "policy.approval_required", true),
-        ("unknown", "policy.approval_required", false),
+    /// Every state of an approval nonce that the owner has not approved, with
+    /// the code the call answers.
+    const UNAPPROVED_STATES: [(&str, &str); 4] = [
+        ("rejected", "policy.approval_rejected"),
+        ("rejection expired", "policy.approval_required"),
+        ("pending", "policy.approval_required"),
+        ("unknown", "policy.approval_required"),
     ];
 
-    /// Rejects or spends the stored entry `nonce` as `state` names, and pins
-    /// the clock: at the expiry for an expired rejection, else at the present.
-    fn enter_nonce_state(
-        path: &std::path::Path,
-        nonce: &str,
-        state: &str,
-    ) -> stellar_agent_network::clock::TestClockGuard {
-        use stellar_agent_core::approval::{ConsumedOutcome, DEFAULT_TTL_MS, PendingApprovalStore};
-        let mut store = PendingApprovalStore::open(path.to_path_buf()).unwrap();
+    /// Rejects the stored entry `nonce` when `state` names a rejection: at the
+    /// present, or one lifetime ago for an expired one.
+    fn enter_nonce_state(path: &std::path::Path, nonce: &str, state: &str) {
+        use stellar_agent_core::approval::{DEFAULT_TTL_MS, PendingApprovalStore};
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
-        match state {
-            "rejected" | "rejection expired" => {
-                assert!(store.reject(nonce, now, DEFAULT_TTL_MS).unwrap());
-                if state == "rejection expired" {
-                    clock.set(now + DEFAULT_TTL_MS);
-                }
-            }
-            "spent confirmed" | "spent unknown" => {
-                let outcome = if state == "spent unknown" {
-                    ConsumedOutcome::Unknown
-                } else {
-                    ConsumedOutcome::Confirmed
-                };
-                assert!(store.consume(nonce, &"ab".repeat(32), outcome).unwrap());
-            }
-            _ => {}
-        }
-        clock
+        let rejected_at = match state {
+            "rejected" => now,
+            "rejection expired" => now - DEFAULT_TTL_MS,
+            _ => return,
+        };
+        assert!(
+            PendingApprovalStore::open(path.to_path_buf())
+                .unwrap()
+                .reject(nonce, rejected_at, DEFAULT_TTL_MS)
+                .unwrap()
+        );
     }
 
-    /// Without an attestation, the gate reports a live rejection and no other
-    /// state of the nonce, and it does not write the approval store.
+    /// The gate reports a live rejection and no other state of an unapproved
+    /// nonce, and it does not write the approval store.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial(clock)]
     #[serial_test::serial]
-    async fn a_nonce_without_an_attestation_learns_only_of_a_live_rejection() {
+    async fn an_unapproved_nonce_learns_only_of_a_live_rejection() {
         use stellar_agent_core::approval::PendingApprovalStore;
         let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
@@ -10347,21 +10432,17 @@ pub(crate) mod tests {
         let path = dir
             .path()
             .join(format!("{}.toml", server.profile_name_for_approval()));
-        for (state, expected, approved) in NONCE_ONLY_STATES {
+        for (state, expected) in UNAPPROVED_STATES {
             let entry = envelope_gate_entry(GatedApprovalKind::Payment);
             let mut nonce = entry.approval_nonce.as_str();
-            if approved {
-                park_gate_entry(&server, dir.path(), &entry);
-            } else {
-                PendingApprovalStore::open(path.clone())
-                    .unwrap()
-                    .insert(
-                        entry.clone(),
-                        stellar_agent_core::timefmt::now_unix_ms().unwrap(),
-                    )
-                    .unwrap();
-            }
-            let _clock = enter_nonce_state(&path, nonce, state);
+            PendingApprovalStore::open(path.clone())
+                .unwrap()
+                .insert(
+                    entry.clone(),
+                    stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+                )
+                .unwrap();
+            enter_nonce_state(&path, nonce, state);
             if state == "unknown" {
                 nonce = "unknown";
             }
@@ -10370,7 +10451,7 @@ pub(crate) mod tests {
             );
             let before = std::fs::read(&path).unwrap();
             assert_eq!(
-                gate_code(&server, &dispatch, nonce, None).await,
+                gate_code(&server, &dispatch, nonce).await,
                 expected,
                 "{state}"
             );
@@ -10401,7 +10482,7 @@ pub(crate) mod tests {
         .enumerate()
         {
             let entry = envelope_gate_entry(kind);
-            let blob = park_gate_entry(&server, dir.path(), &entry);
+            park_gate_entry(&server, dir.path(), &entry);
             let snapshot = std::fs::read(&path).unwrap();
             let hash = format!("hash{index}");
             receipts
@@ -10456,7 +10537,6 @@ pub(crate) mod tests {
                     kind,
                     "AAAA",
                     Some(&entry.approval_nonce),
-                    Some(&blob),
                     "stellar_pay_commit",
                 )
                 .await
@@ -10479,7 +10559,7 @@ pub(crate) mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
         let server = envelope_gate_server(dir.path());
         let entry = envelope_gate_entry(GatedApprovalKind::Payment);
-        let blob = park_gate_entry(&server, dir.path(), &entry);
+        park_gate_entry(&server, dir.path(), &entry);
         server
             .record_approval_spent(
                 &entry.approval_nonce,
@@ -10503,7 +10583,6 @@ pub(crate) mod tests {
             GatedApprovalKind::Payment,
             "AAAA",
             Some(&entry.approval_nonce),
-            Some(&blob),
             "stellar_sep43_sign_transaction",
         )
         .await
@@ -10524,7 +10603,7 @@ pub(crate) mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
         let server = envelope_gate_server(dir.path());
         let entry = envelope_gate_entry(GatedApprovalKind::Payment);
-        let blob = park_gate_entry(&server, dir.path(), &entry);
+        park_gate_entry(&server, dir.path(), &entry);
         let path = dir
             .path()
             .join(format!("{}.toml", server.profile_name_for_approval()));
@@ -10553,7 +10632,6 @@ pub(crate) mod tests {
             GatedApprovalKind::Payment,
             "AAAA",
             Some(&entry.approval_nonce),
-            Some(&blob),
             "stellar_sep43_sign_transaction",
         )
         .await
@@ -10592,7 +10670,7 @@ pub(crate) mod tests {
             ),
         ] {
             let entry = envelope_gate_entry(kind);
-            let blob = park_gate_entry(&server, dir.path(), &entry);
+            park_gate_entry(&server, dir.path(), &entry);
             let dispatch = DispatchOutcome::RequireApproval(
                 ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
             );
@@ -10612,7 +10690,6 @@ pub(crate) mod tests {
                         kind,
                         "AAAA",
                         Some(&entry.approval_nonce),
-                        Some(&blob),
                         tool,
                     )
                 };
@@ -10659,7 +10736,7 @@ pub(crate) mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         server.rule_approval_spent_store_override = Some(backend);
         let entry = envelope_gate_entry(GatedApprovalKind::Payment);
-        let blob = park_gate_entry(&server, dir.path(), &entry);
+        park_gate_entry(&server, dir.path(), &entry);
         let dispatch = DispatchOutcome::RequireApproval(
             ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
         );
@@ -10674,7 +10751,6 @@ pub(crate) mod tests {
                 GatedApprovalKind::Payment,
                 "AAAA",
                 Some(&entry.approval_nonce),
-                Some(&blob),
                 tool,
             )
             .await
@@ -10702,7 +10778,7 @@ pub(crate) mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
         let server = envelope_gate_server(dir.path());
         let entry = envelope_gate_entry(GatedApprovalKind::Payment);
-        let blob = park_gate_entry(&server, dir.path(), &entry);
+        park_gate_entry(&server, dir.path(), &entry);
         let receipts = ReceiptStore::open(&server.profile_name_for_approval()).unwrap();
         std::fs::write(receipts.file_path().unwrap(), "{unparsable").unwrap();
         let dispatch = DispatchOutcome::RequireApproval(
@@ -10714,7 +10790,6 @@ pub(crate) mod tests {
             GatedApprovalKind::Payment,
             "AAAA",
             Some(&entry.approval_nonce),
-            Some(&blob),
             "stellar_pay_commit",
         )
         .await
@@ -10742,7 +10817,7 @@ pub(crate) mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
         let server = envelope_gate_server(dir.path());
         let entry = envelope_gate_entry(GatedApprovalKind::Payment);
-        let blob = park_gate_entry(&server, dir.path(), &entry);
+        park_gate_entry(&server, dir.path(), &entry);
         let nonce = &entry.approval_nonce;
         let dispatch =
             DispatchOutcome::RequireApproval(ApprovalRequest::new(nonce.clone(), 120).into());
@@ -10753,7 +10828,6 @@ pub(crate) mod tests {
                 GatedApprovalKind::Payment,
                 "AAAA",
                 Some(nonce),
-                Some(&blob),
                 "stellar_pay_commit",
             )
         };
@@ -10798,7 +10872,7 @@ pub(crate) mod tests {
         for terminal in ["rejected", "confirmed", "unknown", "receipt"] {
             // A payment record deliberately mismatches the trustline gate.
             let entry = envelope_gate_entry(GatedApprovalKind::Payment);
-            let blob = park_gate_entry(&server, dir.path(), &entry);
+            park_gate_entry(&server, dir.path(), &entry);
             let nonce = &entry.approval_nonce;
             let mut store = PendingApprovalStore::open(
                 dir.path()
@@ -10854,7 +10928,6 @@ pub(crate) mod tests {
                 GatedApprovalKind::Trustline,
                 "AAAA",
                 Some(nonce),
-                Some(&blob),
                 "stellar_trustline_commit",
             )
             .await
@@ -10913,15 +10986,12 @@ pub(crate) mod tests {
     pub(crate) fn attest_with(
         server: &WalletServer,
         entry: &stellar_agent_core::approval::PendingApproval,
-        profile_name: &str,
         chain: &str,
         complete: bool,
     ) -> String {
-        use base64::Engine as _;
         use stellar_agent_core::approval::{
             AttestationBinding, ConsentAudit, ConsentAuthorization, Surface, attest_and_persist,
-            attestation::AttestationScope, compute_attestation_v5, issue_intent_presence,
-            load_attestation_key, presence_consent_subject,
+            issue_intent_presence, load_attestation_key,
             protected_fixtures::ProtectedConsentFixture, verify_presence,
         };
         let profile = server.security_profile();
@@ -10948,7 +11018,7 @@ pub(crate) mod tests {
                 &mut store,
                 entry,
                 &key,
-                &AttestationBinding::new(profile_name, chain),
+                &AttestationBinding::new("operator", chain),
                 Surface::Cli,
                 ConsentAudit::Writer(&mut readiness.writer().lock().unwrap()),
                 ConsentAuthorization::Standard(
@@ -11088,25 +11158,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
-        if profile_name == "operator" {
-            return stored.attestation_blob_b64.clone().unwrap();
-        }
-        let other = AttestationBinding::new(profile_name, chain);
-        let Some(AttestationScope::V5(lifetime, approver, receipt)) = stored.attestation_scope()
-        else {
-            unreachable!("a mainnet consent records a version 5 scope")
-        };
-        let blob = compute_attestation_v5(
-            &<[u8; 32]>::try_from(key.as_slice()).unwrap(),
-            &other,
-            &stored.approval_nonce,
-            &presence_consent_subject(&stored, &other).unwrap(),
-            &stored.process_uid,
-            &lifetime,
-            approver,
-            receipt,
-        );
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob)
+        stored.attestation_blob_b64.clone().unwrap()
     }
 
     /// The validated stored intent of the operation the `business_id` of `args`
@@ -11580,7 +11632,7 @@ pub(crate) mod tests {
                 &self,
                 entry: &stellar_agent_core::approval::PendingApproval,
             ) -> String {
-                self.attest_bound(entry, "operator", "stellar:mainnet")
+                Self::attest_server(&self.server, entry, "stellar:mainnet")
             }
 
             /// Records the durable consent of the inbox-attested entry
@@ -11712,24 +11764,20 @@ pub(crate) mod tests {
                 .operation_id
             }
 
-            /// Attests `entry` as the operator does and returns the
-            /// attestation the agent presents for `profile` and `chain`.
-            ///
-            /// On the protected chain the consent is the production one: a challenge
-            /// issued under the current owner-signed policy, an assertion of
-            /// the test-support fixture credential over it, the core verifier
-            /// and the protected attester, for the operator's binding. For
-            /// another profile the returned blob is the version 5 HMAC of
-            /// the same record under that profile's binding, which no gate of
-            /// this profile accepts. A foreign testnet binding records the standard
-            /// version 4 consent of the local operator.
-            pub(crate) fn attest_bound(
-                &self,
-                entry: &stellar_agent_core::approval::PendingApproval,
-                profile_name: &str,
-                chain: &str,
-            ) -> String {
-                Self::attest_server(&self.server, entry, profile_name, chain)
+            /// Replaces the attestation key, so that no recorded attestation
+            /// verifies, and returns the stored value of the former one.
+            pub(crate) fn replace_attestation_key(&self) -> String {
+                use base64::Engine as _;
+                let key = &self.server.security_profile().attestation_key_id;
+                let former = keyring_core::Entry::new(&key.service, &key.account)
+                    .unwrap()
+                    .get_password()
+                    .unwrap();
+                put(
+                    key,
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x6b; 32]),
+                );
+                former
             }
 
             /// Attests `entry` on mainnet as [`Self::attest`] does and leaves
@@ -11738,16 +11786,22 @@ pub(crate) mod tests {
                 &self,
                 entry: &stellar_agent_core::approval::PendingApproval,
             ) -> String {
-                super::attest_with(&self.server, entry, "operator", "stellar:mainnet", false)
+                super::attest_with(&self.server, entry, "stellar:mainnet", false)
             }
 
+            /// Attests `entry` as the operator does and returns the recorded
+            /// attestation. On the protected chain the consent is the
+            /// production one: a challenge issued under the current
+            /// owner-signed policy, an assertion of the test-support fixture
+            /// credential over it, the core verifier and the protected
+            /// attester. Any other `chain` records the standard version 4
+            /// consent of the local operator.
             pub(crate) fn attest_server(
                 server: &WalletServer,
                 entry: &stellar_agent_core::approval::PendingApproval,
-                profile_name: &str,
                 chain: &str,
             ) -> String {
-                super::attest_with(server, entry, profile_name, chain, true)
+                super::attest_with(server, entry, chain, true)
             }
         }
 
@@ -12810,14 +12864,9 @@ pub(crate) mod tests {
                     ClassicRun::allowed(Tool::Pay).await
                 }
                 .envelope_route();
-                let blob = if require {
-                    run.args["approval_attestation"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
-                } else {
-                    run.record_own_approval()
-                };
+                if !require {
+                    run.record_own_approval();
+                }
                 let operation = Some(run.operation_id());
                 let f = &run.f;
                 let xdr = run.args["envelope_xdr"].as_str().unwrap();
@@ -12834,21 +12883,6 @@ pub(crate) mod tests {
                         "complete",
                         SuppliedProof {
                             nonce: Some(entry.approval_nonce.clone()),
-                            attestation: Some(blob.clone()),
-                        },
-                    ),
-                    (
-                        "nonce only",
-                        SuppliedProof {
-                            nonce: Some(entry.approval_nonce.clone()),
-                            attestation: None,
-                        },
-                    ),
-                    (
-                        "attestation only",
-                        SuppliedProof {
-                            nonce: None,
-                            attestation: Some(blob.clone()),
                         },
                     ),
                 ] {
@@ -12939,18 +12973,8 @@ pub(crate) mod tests {
             let expected = [
                 ("Allow none", "Policy"),
                 ("Allow complete", "Approval"),
-                ("Allow nonce only", "Gate policy.approval_required"),
-                ("Allow attestation only", "Gate policy.approval_required"),
                 ("RequireApproval none", "ApprovalRequired"),
                 ("RequireApproval complete", "Approval"),
-                (
-                    "RequireApproval nonce only",
-                    "Gate policy.approval_required",
-                ),
-                (
-                    "RequireApproval attestation only",
-                    "Gate policy.approval_required",
-                ),
                 ("missing decision", "Internal"),
                 ("overflow", "Internal"),
             ];
@@ -12971,7 +12995,7 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn protected_authority_never_writes_the_approval_store() {
             // Each case compares the store bytes before and after its call.
-            assert_eq!(authority_cases().await.len(), 10);
+            assert_eq!(authority_cases().await.len(), 6);
         }
 
         /// A preparation whose paired commit rule denies refuses with the
@@ -13310,7 +13334,6 @@ pub(crate) mod tests {
                 run.operation_view(args["business_id"].as_str().unwrap())
                     .operation_id,
             );
-            let blob = args["approval_attestation"].as_str().unwrap();
             let f = &run.f;
             let outcome = f
                 .server
@@ -13324,7 +13347,6 @@ pub(crate) mod tests {
                     GatedApprovalKind::Payment.expectation(approval_subject_classic(subject)),
                     None,
                     Some(&entry.approval_nonce),
-                    Some(blob),
                     operation,
                     "stellar_pay_commit",
                 )
@@ -13399,16 +13421,17 @@ pub(crate) mod tests {
         #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mainnet_gate_checks_kind_age_terminal_states_and_keys() {
+            use stellar_agent_approval_ui::decision::REJECT_TOMBSTONE_TTL_MS;
             use stellar_agent_core::approval::{ConsumedOutcome, PendingApprovalStore};
             // Each approval has a durable record of its own operation, so
             // only the named change decides. An inbox rejection is reported
-            // for an approval whose proof fails; an inbox consumption marker
+            // for an approval without consent; an inbox consumption marker
             // is inbox material and leaves a verified record admitted.
             for change in [
                 "kind",
-                "attestation",
-                "profile",
+                "inbox only",
                 "chain",
+                "other key",
                 "age",
                 "rejected",
                 "consumed",
@@ -13421,22 +13444,34 @@ pub(crate) mod tests {
                 let operation = Some(run.operation_view(&business_id).operation_id);
                 let entry = approval_for(Tool::Pay, f, xdr, 3_600_000);
                 run.record_pending(&business_id, &entry);
-                let mut blob = match change {
-                    "profile" => f.attest_bound(&entry, "other", "stellar:mainnet"),
-                    "chain" => f.attest_bound(&entry, "operator", "stellar:testnet"),
-                    "rejected" => "A".repeat(43),
-                    _ => f.attest(&entry),
-                };
+                match change {
+                    "chain" => drop(Fixture::attest_server(&f.server, &entry, "stellar:testnet")),
+                    "inbox only" => drop(attest_with(&f.server, &entry, "stellar:mainnet", false)),
+                    "rejected" => {}
+                    _ => drop(f.attest(&entry)),
+                }
                 let mut kind = GatedApprovalKind::Payment;
                 let mut clock = None;
                 let expected_code = match change {
-                    "profile" | "chain" => Some("policy.approval_required"),
-                    "kind" => {
-                        kind = GatedApprovalKind::Trustline;
+                    "chain" | "inbox only" => Some("policy.approval_required"),
+                    "other key" => {
+                        f.replace_attestation_key();
                         Some("policy.approval_required")
                     }
-                    "attestation" => {
-                        blob = "A".repeat(43);
+                    "kind" => {
+                        kind = GatedApprovalKind::Trustline;
+                        // A rejection beside a recorded consent decides nothing.
+                        let inbox = crate::tools::presence_tests::store_path(f);
+                        assert!(
+                            PendingApprovalStore::open(inbox)
+                                .unwrap()
+                                .reject(
+                                    &entry.approval_nonce,
+                                    entry.created_at_unix_ms,
+                                    REJECT_TOMBSTONE_TTL_MS,
+                                )
+                                .unwrap()
+                        );
                         Some("policy.approval_required")
                     }
                     "age" => {
@@ -13467,7 +13502,7 @@ pub(crate) mod tests {
                                     .reject(
                                         &entry.approval_nonce,
                                         entry.created_at_unix_ms,
-                                        600_000
+                                        REJECT_TOMBSTONE_TTL_MS
                                     )
                                     .unwrap()
                             );
@@ -13491,7 +13526,7 @@ pub(crate) mod tests {
                     .dispatch_gate("stellar_pay_commit", &f.args(), "stellar:mainnet")
                     .await
                     .unwrap();
-                let gate = |nonce, attestation| {
+                let gate = |nonce| {
                     verify_attestation_subject_gate(
                         &f.server,
                         &outcome,
@@ -13500,33 +13535,19 @@ pub(crate) mod tests {
                         ),
                         None,
                         Some(nonce),
-                        attestation,
                         operation,
                         "stellar_pay_commit",
                     )
                 };
-                // A nonce alone learns of a live rejection and of no other state.
                 let before = approval_store_bytes(f).unwrap();
-                for (nonce, code) in [
-                    (
-                        entry.approval_nonce.as_str(),
-                        if change == "rejected" {
-                            "policy.approval_rejected"
-                        } else {
-                            "policy.approval_required"
-                        },
-                    ),
-                    ("unknown", "policy.approval_required"),
-                ] {
-                    let refusal = gate(nonce, None).await.unwrap_err();
-                    assert_eq!(
-                        error_envelope_parts(&refusal).1,
-                        code,
-                        "{change}: {nonce} without an attestation"
-                    );
-                }
+                let refusal = gate("unknown").await.unwrap_err();
+                assert_eq!(
+                    error_envelope_parts(&refusal).1,
+                    "policy.approval_required",
+                    "{change}: an unknown nonce"
+                );
+                let result = gate(entry.approval_nonce.as_str()).await;
                 assert_eq!(approval_store_bytes(f).unwrap(), before, "{change}");
-                let result = gate(entry.approval_nonce.as_str(), Some(blob.as_str())).await;
                 drop(clock);
                 match expected_code {
                     Some(code) => assert_eq!(
@@ -14684,7 +14705,6 @@ pub(crate) mod tests {
                 queued: bool,
                 dropped: bool,
             ) -> Option<stellar_agent_core::audit_log::OutboxRowRef> {
-                use base64::Engine as _;
                 use stellar_agent_core::approval::witness::{ApprovalExpectation, verify_approval};
                 use stellar_agent_core::audit_log::{
                     AuditEntry, AuditOutbox, BindingCheck, EvidenceReservation,
@@ -14711,11 +14731,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 let entry = inbox.get(nonce).unwrap().clone();
-                let attestation = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(entry.attestation_blob_b64.as_ref().unwrap())
-                    .unwrap()
-                    .try_into()
-                    .unwrap();
+                let attestation = entry.decoded_attestation_blob().unwrap();
                 let subject = stellar_agent_core::approval::presence_consent_subject(
                     &entry,
                     &stellar_agent_core::approval::AttestationBinding::new(
@@ -15248,11 +15264,11 @@ pub(crate) mod tests {
                 let entry = stored_approval(f, nonce).unwrap();
                 let mut args = args;
                 args["approval_nonce"] = serde_json::json!(nonce);
-                args["approval_attestation"] = serde_json::json!(if complete {
-                    f.attest(&entry)
+                if complete {
+                    f.attest(&entry);
                 } else {
-                    f.attest_unrecorded(&entry)
-                });
+                    f.attest_unrecorded(&entry);
+                }
                 for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
                     args[field] = data[field].clone();
                 }
@@ -15406,25 +15422,32 @@ pub(crate) mod tests {
             }
 
             /// Opens the durable record of the run's approval for the run's
-            /// own operation through the classic producer, consents it as
-            /// the operator does, and returns the proof. A run under `Allow`
+            /// own operation through the classic producer and consents it as
+            /// the operator does. A run under `Allow`
             /// thereby holds a consented record that its preparation, which
             /// required none, did not open.
-            pub(crate) fn record_own_approval(&self) -> String {
-                self.record_approval(self.args["business_id"].as_str().unwrap(), &self.entry)
+            pub(crate) fn record_own_approval(&self) {
+                self.record_approval(self.args["business_id"].as_str().unwrap(), &self.entry);
             }
 
             /// Opens the durable record of `entry` for the operation
             /// `business_id` names through the classic producer, which
-            /// stores the entry, consents it as the operator does, and
-            /// returns the proof.
+            /// stores the entry, and consents it as the operator does.
             fn record_approval(
                 &self,
                 business_id: &str,
                 entry: &stellar_agent_core::approval::PendingApproval,
-            ) -> String {
+            ) {
                 self.record_pending(business_id, entry);
-                self.f.attest(entry)
+                self.f.attest(entry);
+            }
+
+            /// The attestation the inbox holds for the run's approval.
+            pub(crate) fn recorded_attestation(&self) -> String {
+                stored_approval(&self.f, &self.entry.approval_nonce)
+                    .unwrap()
+                    .attestation_blob_b64
+                    .unwrap()
             }
 
             /// The view of the operation `business_id` names.
@@ -15471,8 +15494,8 @@ pub(crate) mod tests {
             ) {
                 let business_id = self.bind_business_id_for(xdr);
                 let entry = approval_for(self.tool, &self.f, xdr, ttl_ms);
-                let blob = self.record_approval(&business_id, &entry);
-                let mut args = self.commit_args_for(xdr, &entry.approval_nonce, &blob);
+                self.record_approval(&business_id, &entry);
+                let mut args = self.commit_args_for(xdr, &entry.approval_nonce);
                 args["business_id"] = serde_json::json!(business_id);
                 (args, entry)
             }
@@ -15549,6 +15572,19 @@ pub(crate) mod tests {
             ) {
                 let (args, entry, _) =
                     Self::prepared(&self.f, self.tool, self.tool.prepare_args(&self.f), true).await;
+                (args, entry)
+            }
+
+            /// [`Self::prepare_again`] with the approval attested in the inbox
+            /// and its durable record left without consent.
+            pub(crate) async fn prepare_unconsented(
+                &self,
+            ) -> (
+                serde_json::Value,
+                stellar_agent_core::approval::PendingApproval,
+            ) {
+                let args = self.tool.prepare_args(&self.f);
+                let (args, entry, _) = Self::prepared(&self.f, self.tool, args, false).await;
                 (args, entry)
             }
 
@@ -15652,18 +15688,16 @@ pub(crate) mod tests {
             /// nonce minted for `xdr`.
             fn approved(&self, xdr: &str, ttl_ms: u64) -> serde_json::Value {
                 let entry = approval_for(self.tool, &self.f, xdr, ttl_ms);
-                let blob = self.f.attest(&entry);
-                self.commit_args_for(xdr, &entry.approval_nonce, &blob)
+                self.f.attest(&entry);
+                self.commit_args_for(xdr, &entry.approval_nonce)
             }
 
             /// The run's commit arguments for `xdr` carrying the approval
-            /// `approval_nonce` with its attestation `blob`, and a protocol
-            /// nonce minted for `xdr` now.
+            /// `approval_nonce`, and a protocol nonce minted for `xdr` now.
             pub(crate) fn commit_args_for(
                 &self,
                 xdr: &str,
                 approval_nonce: &str,
-                blob: &str,
             ) -> serde_json::Value {
                 let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
                 let expiry = now + DEFAULT_NONCE_TTL_MS;
@@ -15685,7 +15719,6 @@ pub(crate) mod tests {
                 args["nonce"] = serde_json::json!(nonce.to_base64());
                 args["expires_at_unix_ms"] = serde_json::json!(expiry);
                 args["approval_nonce"] = serde_json::json!(approval_nonce);
-                args["approval_attestation"] = serde_json::json!(blob);
                 args
             }
 
@@ -15721,7 +15754,6 @@ pub(crate) mod tests {
                     "nonce",
                     "expires_at_unix_ms",
                     "approval_nonce",
-                    "approval_attestation",
                 ] {
                     args.as_object_mut().unwrap().remove(field);
                 }
@@ -15763,8 +15795,8 @@ pub(crate) mod tests {
                 let business_id = self.bind_business_id_for(&xdr);
                 let entry = approval_for(self.tool, &self.f, &xdr, 600_000);
                 self.record_pending(&business_id, &entry);
-                let blob = self.f.attest_unrecorded(&entry);
-                self.args = self.commit_args_for(&xdr, &entry.approval_nonce, &blob);
+                self.f.attest_unrecorded(&entry);
+                self.args = self.commit_args_for(&xdr, &entry.approval_nonce);
                 self.args["business_id"] = serde_json::json!(business_id);
                 self.entry = entry;
                 self
@@ -15784,10 +15816,8 @@ pub(crate) mod tests {
                     self.entry = entry;
                 } else {
                     let business_id = self.bind_business_id_for(&xdr);
-                    let mut args = self.commit_args_for(&xdr, "", "");
-                    for field in ["approval_nonce", "approval_attestation"] {
-                        args[field] = self.args[field].clone();
-                    }
+                    let mut args = self.commit_args_for(&xdr, "");
+                    args["approval_nonce"] = self.args["approval_nonce"].clone();
                     args["business_id"] = serde_json::json!(business_id);
                     self.args = args;
                 }
@@ -15854,7 +15884,6 @@ pub(crate) mod tests {
         #[serial_test::serial(clock)]
         #[serial_test::serial]
         async fn mcp_delivery_gate_precedes_seed() {
-            use base64::Engine as _;
             use stellar_agent_core::approval::witness::ApprovedKind;
             use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
             let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -15874,15 +15903,18 @@ pub(crate) mod tests {
                 let run = ClassicRun::unconsented(Tool::Pay)
                     .await
                     .envelope_route_unconsented();
-                let reference = run.delivery_fixture(case != "direct", case == "dropped");
+                let reference = ClassicRun::deliver_consent(
+                    &run.f,
+                    run.args["business_id"].as_str().unwrap(),
+                    &run.entry.approval_nonce,
+                    ApprovedKind::Payment,
+                    "stellar_pay_commit",
+                    case != "direct",
+                    case == "dropped",
+                );
                 let name = run.f.server.profile_name_for_approval();
                 let _enabled = ConsentEvidenceEnforcementGuard::new(&name, ApprovedKind::Payment);
-                let mut args = run.args.clone();
-                if case == "invalid" {
-                    args["approval_attestation"] = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .encode([0; 32])
-                        .into();
-                }
+                let args = run.args.clone();
                 let window_path = run.f.server.window_store.path().to_owned();
                 let profile = run.f.server.security_profile().clone();
                 let poison_writer =
@@ -15927,6 +15959,7 @@ pub(crate) mod tests {
                     ))
                 });
                 if case == "invalid" {
+                    run.f.replace_attestation_key();
                     let outcome = run
                         .f
                         .server
@@ -15954,7 +15987,6 @@ pub(crate) mod tests {
                         ),
                         None,
                         args["approval_nonce"].as_str(),
-                        args["approval_attestation"].as_str(),
                         Some(run.operation_id()),
                         "stellar_pay_commit",
                     )
@@ -15962,7 +15994,7 @@ pub(crate) mod tests {
                     .unwrap_err();
                     assert_eq!(
                         wire(&refused)["error"],
-                        wire(&approval_required_indistinguishable(&name))["error"]
+                        wire(&approval_required_indistinguishable(&name, SENDS_NONCE))["error"]
                     );
                     assert_eq!(
                         queries.load(Ordering::SeqCst),
@@ -16059,8 +16091,7 @@ pub(crate) mod tests {
                     // attested, leaving the record without consent.
                     run.record_pending(run.args["business_id"].as_str().unwrap(), &run.entry);
                     args["approval_nonce"] = serde_json::json!(run.entry.approval_nonce);
-                    args["approval_attestation"] =
-                        serde_json::json!(run.f.attest_unrecorded(&run.entry));
+                    run.f.attest_unrecorded(&run.entry);
                 }
                 let reference = run.delivery_fixture(true, dropped);
                 let name = run.f.server.profile_name_for_approval();
@@ -16119,7 +16150,6 @@ pub(crate) mod tests {
                 ),
                 None,
                 run.args["approval_nonce"].as_str(),
-                run.args["approval_attestation"].as_str(),
                 Some(run.operation_id()),
                 "stellar_pay_commit",
             )
@@ -16329,7 +16359,7 @@ pub(crate) mod tests {
             use base64::Engine as _;
             let xdr = f.envelope.envelope_xdr();
             let entry = approval_for(Tool::Pay, f, xdr, 600_000);
-            let blob = f.attest(&entry);
+            f.attest(&entry);
             let store = stellar_agent_core::approval::PendingApprovalStore::open(
                 f.server
                     .resolve_approval_dir()
@@ -16343,7 +16373,14 @@ pub(crate) mod tests {
                 "operator",
                 &entry.approval_nonce,
                 &base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(blob)
+                    .decode(
+                        store
+                            .get(&entry.approval_nonce)
+                            .unwrap()
+                            .attestation_blob_b64
+                            .as_ref()
+                            .unwrap(),
+                    )
                     .unwrap()
                     .try_into()
                     .unwrap(),
@@ -17049,9 +17086,7 @@ pub(crate) mod tests {
                             store.get(nonce).unwrap().clone()
                         };
                         args["approval_nonce"] = nonce.into();
-                        args["approval_attestation"] =
-                            Fixture::attest_server(&server, &entry, "operator", "stellar:mainnet")
-                                .into();
+                        Fixture::attest_server(&server, &entry, "stellar:mainnet");
                     }
                     commit_route(&server, args, toolset).await
                 };
@@ -17739,7 +17774,14 @@ pub(crate) mod tests {
             );
             let store = stellar_agent_core::approval::PendingApprovalStore::open(path).unwrap();
             let blob: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(run.args["approval_attestation"].as_str().unwrap())
+                .decode(
+                    store
+                        .get(&run.entry.approval_nonce)
+                        .unwrap()
+                        .attestation_blob_b64
+                        .as_ref()
+                        .unwrap(),
+                )
                 .unwrap()
                 .try_into()
                 .unwrap();
@@ -17776,7 +17818,10 @@ pub(crate) mod tests {
             let result = run.commit().await;
             assert_eq!(
                 result["error"],
-                wire(&approval_required_indistinguishable("operator"))["error"],
+                wire(&approval_required_indistinguishable(
+                    "operator",
+                    SENDS_NONCE
+                ))["error"],
                 "{result}"
             );
             assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
@@ -17946,16 +17991,12 @@ pub(crate) mod tests {
             let run = ClassicRun::with(Tool::Pay, |raw| raw, |_| {}, |_| {}).await;
             let xdr = run.args["envelope_xdr"].as_str().unwrap().to_owned();
             // The prepared entry carries the operation's consented durable
-            // record and its attestation.
+            // record.
             let entry = run.entry.clone();
-            let blob = run.args["approval_attestation"]
-                .as_str()
-                .unwrap()
-                .to_owned();
             let listener_writer = listener_writer(&run);
 
             let held = run
-                .commit_with(run.commit_args_for(&xdr, &entry.approval_nonce, &blob))
+                .commit_with(run.commit_args_for(&xdr, &entry.approval_nonce))
                 .await;
             assert_eq!(held["ok"], false, "{held}");
             assert_eq!(
@@ -17989,7 +18030,7 @@ pub(crate) mod tests {
             drop(listener_writer);
 
             let result = run
-                .commit_with(run.commit_args_for(&xdr, &entry.approval_nonce, &blob))
+                .commit_with(run.commit_args_for(&xdr, &entry.approval_nonce))
                 .await;
             assert_eq!(result["ok"], true, "{result}");
             assert_eq!(run.control.count("sendTransaction"), 1);
@@ -18982,17 +19023,16 @@ pub(crate) mod tests {
                 let run = ClassicRun::new(tool).await;
                 let mut absent = run.args.clone();
                 absent["approval_nonce"] = serde_json::Value::Null;
-                absent["approval_attestation"] = serde_json::Value::Null;
                 assert_refused_before_mint(
                     &run,
                     &run.commit_with(absent.clone()).await,
                     "policy.approval_required",
                 );
-                let mut forged = run.args.clone();
-                forged["approval_attestation"] = serde_json::json!("A".repeat(43));
+                let mut unknown = run.args.clone();
+                unknown["approval_nonce"] = serde_json::json!("A".repeat(43));
                 assert_refused_before_mint(
                     &run,
-                    &run.commit_with(forged).await,
+                    &run.commit_with(unknown).await,
                     "policy.approval_required",
                 );
                 absent["nonce"] = serde_json::json!("not-a-valid-nonce");
@@ -19854,7 +19894,6 @@ pub(crate) mod tests {
                         }
                         if conflict == "fee_approval" {
                             run.args["approval_nonce"] = serde_json::Value::Null;
-                            run.args["approval_attestation"] = serde_json::Value::Null;
                         }
                         let expected = match (tool, conflict) {
                             (_, "fee_approval") => "policy.approval_required",
@@ -20162,7 +20201,10 @@ pub(crate) mod tests {
                 let replay = run.commit_with(other).await;
                 assert_eq!(
                     replay["error"],
-                    wire(&approval_required_indistinguishable("operator"))["error"],
+                    wire(&approval_required_indistinguishable(
+                        "operator",
+                        SENDS_NONCE
+                    ))["error"],
                     "{tool:?}: {replay}"
                 );
                 assert_eq!(authorizations(&run.f).len(), 1, "{tool:?}: no second mint");
@@ -20982,16 +21024,15 @@ pub(crate) mod tests {
         /// The payment call resumes the operation that produced its approval.
         pub(crate) fn x402_args(
             f: &Fixture,
-            approval: Option<(&str, &str)>,
+            approval: Option<&str>,
         ) -> crate::server::X402CreatePaymentArgs {
             crate::server::X402CreatePaymentArgs {
                 payment_required: serde_json::to_string(&f.requirements()).unwrap(),
                 chain_id: "stellar:mainnet".to_owned(),
                 address: None,
-                approval_nonce: approval.map(|(nonce, _)| nonce.to_owned()),
-                approval_attestation: approval.map(|(_, attestation)| attestation.to_owned()),
+                approval_nonce: approval.map(str::to_owned),
                 business_id: approval
-                    .and_then(|(nonce, _)| approval_business_id(f, nonce))
+                    .and_then(|nonce| approval_business_id(f, nonce))
                     .or_else(|| Some(crate::tools::common::tests::fresh_business_id())),
             }
         }
@@ -21014,7 +21055,6 @@ pub(crate) mod tests {
             _rpc: wiremock::MockServer,
             pub control: Arc<RpcControl>,
             pub nonce: String,
-            pub attestation: String,
             /// Opt-outs that keep the legacy-attested run unenforced for
             /// every kind; a test's later enforcement guard overrides them.
             _unenforced:
@@ -21042,19 +21082,18 @@ pub(crate) mod tests {
                 );
                 let control = mount_rpc(&f, &rpc).await;
                 let opt_out = unenforced(&f);
-                let (nonce, attestation) = Self::approve(&f, &control).await;
+                let nonce = Self::approve(&f, &control).await;
                 Self {
                     f,
                     _rpc: rpc,
                     control,
                     nonce,
-                    attestation,
                     _unenforced: opt_out,
                 }
             }
 
             /// A run whose payment rule allows: nothing is prepared or
-            /// attested, and `nonce` and `attestation` are empty.
+            /// attested, and `nonce` is empty.
             pub(crate) async fn allowed() -> Self {
                 let rpc = wiremock::MockServer::start().await;
                 let f = routed_fixture(|raw| raw, &rpc);
@@ -21065,13 +21104,20 @@ pub(crate) mod tests {
                     _rpc: rpc,
                     control,
                     nonce: String::new(),
-                    attestation: String::new(),
                 }
             }
 
             /// Prepares the payment without RPC requests, then attests its
-            /// stored pending approval and returns the nonce and attestation.
-            pub(crate) async fn approve(f: &Fixture, control: &RpcControl) -> (String, String) {
+            /// stored pending approval and returns the nonce.
+            pub(crate) async fn approve(f: &Fixture, control: &RpcControl) -> String {
+                let nonce = Self::prepare(f, control).await;
+                f.attest(&stored_approval(f, &nonce).unwrap());
+                nonce
+            }
+
+            /// Prepares the payment without RPC requests and returns the
+            /// nonce of its stored pending approval.
+            pub(crate) async fn prepare(f: &Fixture, control: &RpcControl) -> String {
                 let prepared = wire(
                     &f.server
                         .call_stellar_x402_create_payment(x402_args(f, None))
@@ -21083,19 +21129,16 @@ pub(crate) mod tests {
                     control.methods().is_empty(),
                     "the preparation sends nothing"
                 );
-                let nonce = prepared["data"]["approval"]["approval_nonce"]
+                prepared["data"]["approval"]["approval_nonce"]
                     .as_str()
                     .unwrap()
-                    .to_owned();
-                let entry = stored_approval(f, &nonce).unwrap();
-                (nonce, f.attest(&entry))
+                    .to_owned()
             }
 
             /// The payment call with the run's approval; the request history
             /// then holds this call's requests only.
             pub(crate) async fn pay(&self) -> serde_json::Value {
-                self.pay_with(x402_args(&self.f, Some((&self.nonce, &self.attestation))))
-                    .await
+                self.pay_with(x402_args(&self.f, Some(&self.nonce))).await
             }
 
             pub(crate) async fn pay_with(
@@ -21140,13 +21183,13 @@ pub(crate) mod tests {
             }
         }
 
-        /// A nonce without its attestation learns of a live rejection and of
-        /// no other state. The call makes no request and writes no store.
+        /// An unapproved nonce learns of a live rejection and of no other
+        /// state. The call makes no request and writes no store.
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial(clock)]
         #[serial_test::serial]
-        async fn a_nonce_without_an_attestation_learns_only_of_a_live_rejection() {
+        async fn an_unapproved_nonce_learns_only_of_a_live_rejection() {
             let run = X402Run::new().await;
             let f = &run.f;
             let inbox = crate::tools::presence_tests::store_path(f);
@@ -21157,22 +21200,16 @@ pub(crate) mod tests {
                 .unwrap();
             let stored = approval_store_bytes(f).unwrap();
             let operations = ledger(f);
-            for (state, expected, approved) in NONCE_ONLY_STATES {
+            for (state, expected) in UNAPPROVED_STATES {
                 std::fs::write(&inbox, &stored).unwrap();
-                let nonce = if approved {
-                    run.nonce.as_str()
-                } else {
-                    pending
-                };
-                let _clock = enter_nonce_state(&inbox, nonce, state);
-                let mut args = x402_args(f, Some((nonce, "")));
-                args.approval_attestation = None;
+                enter_nonce_state(&inbox, pending, state);
+                let mut args = x402_args(f, Some(pending));
                 if state == "unknown" {
                     args.approval_nonce = Some("unknown".to_owned());
                 }
                 let before = approval_store_bytes(f).unwrap();
                 let refusal = run.pay_with(args).await;
-                assert_eq!(refusal["error"]["code"], expected, "{state}");
+                assert_eq!(refusal["error"]["code"], expected, "{state}: {refusal}");
                 assert!(run.control.methods().is_empty(), "{state}");
                 assert_eq!(approval_store_bytes(f).unwrap(), before, "{state}");
                 assert_eq!(ledger(f), operations, "{state}");
@@ -21554,14 +21591,13 @@ pub(crate) mod tests {
         #[serial_test::serial(keyring)]
         #[serial_test::serial]
         async fn x402_allow_with_supplied_proof_without_a_record_refuses() {
+            use crate::tools::presence_tests::{Forged, forge};
             let run = X402Run::allowed().await;
             let forged = x402_pending_entry(&run.f, None);
             run.f.attest(&forged);
+            forge(&run.f, &forged.approval_nonce, Forged::BadSignature);
             let result = run
-                .pay_with(x402_args(
-                    &run.f,
-                    Some((&forged.approval_nonce, &"A".repeat(43))),
-                ))
+                .pay_with(x402_args(&run.f, Some(&forged.approval_nonce)))
                 .await;
             assert_x402_refused_before_intent(&run, &result, "policy.approval_required", 0);
             assert_eq!(
@@ -21575,10 +21611,10 @@ pub(crate) mod tests {
             // An allowed payment opens no durable record, so a valid supplied
             // proof stays inbox material and the mainnet gate refuses it.
             let entry = x402_pending_entry(&run.f, None);
-            let blob = run.f.attest(&entry);
+            run.f.attest(&entry);
             for _ in 0..2 {
                 let result = run
-                    .pay_with(x402_args(&run.f, Some((&entry.approval_nonce, &blob))))
+                    .pay_with(x402_args(&run.f, Some(&entry.approval_nonce)))
                     .await;
                 assert_not_found_mapping("x402", &result, &entry.approval_nonce);
                 assert!(authorizations(&run.f).is_empty(), "x402: nothing minted");
@@ -21593,9 +21629,8 @@ pub(crate) mod tests {
             let run = AuthenticatedRun::allowed().await;
             let forged = x402_pending_entry(&run.f, Some(HOME));
             run.f.attest(&forged);
-            let result = run
-                .pay(HOME, &(forged.approval_nonce.clone(), "A".repeat(43)))
-                .await;
+            forge(&run.f, &forged.approval_nonce, Forged::BadSignature);
+            let result = run.pay(HOME, &forged.approval_nonce).await;
             assert_eq!(
                 result["error"]["code"], "policy.approval_required",
                 "authenticated: {result}"
@@ -21624,9 +21659,9 @@ pub(crate) mod tests {
                 &stored_approval(&run.f, &forged.approval_nonce).unwrap()
             ));
             let entry = x402_pending_entry(&run.f, Some(HOME));
-            let approval = (entry.approval_nonce.clone(), run.f.attest(&entry));
+            run.f.attest(&entry);
             for _ in 0..2 {
-                let result = run.pay(HOME, &approval).await;
+                let result = run.pay(HOME, &entry.approval_nonce).await;
                 assert_not_found_mapping("authenticated", &result, &entry.approval_nonce);
                 assert!(signings().is_empty(), "authenticated: nothing signed");
                 assert!(
@@ -21650,7 +21685,10 @@ pub(crate) mod tests {
             assert_eq!(result["ok"], false, "{context}: {result}");
             assert_eq!(
                 result["error"],
-                wire(&approval_required_indistinguishable("operator"))["error"],
+                wire(&approval_required_indistinguishable(
+                    "operator",
+                    SENDS_NONCE
+                ))["error"],
                 "{context}: {result}"
             );
             let message = result["error"]["message"].as_str().unwrap();
@@ -21717,12 +21755,9 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(store.len(), 1, "authenticated: one pending entry");
             drop(store);
-            let approval = (
-                nonce.clone(),
-                run.f.attest(&stored_approval(&run.f, &nonce).unwrap()),
-            );
+            run.f.attest(&stored_approval(&run.f, &nonce).unwrap());
             let (pin, pinned) = pin_policy_clock();
-            let result = run.pay(HOME, &approval).await;
+            let result = run.pay(HOME, &nonce).await;
             drop(pin);
             assert_eq!(result["ok"], true, "authenticated: {result}");
             assert_x402_row_provenance(
@@ -21733,7 +21768,7 @@ pub(crate) mod tests {
                 pinned,
             );
             assert!(is_consumed(&stored_approval(&run.f, &nonce).unwrap()));
-            let replay = run.pay(HOME, &approval).await;
+            let replay = run.pay(HOME, &nonce).await;
             assert_eq!(
                 replay["error"]["code"], "policy.approval_required",
                 "{replay}"
@@ -22114,7 +22149,7 @@ pub(crate) mod tests {
                     },
                     &entry,
                 );
-                let blob = f.attest(&entry);
+                f.attest(&entry);
                 let outcome = f
                     .server
                     .dispatch_preparation(
@@ -22138,7 +22173,6 @@ pub(crate) mod tests {
                     ),
                     None,
                     Some(&entry.approval_nonce),
-                    Some(&blob),
                     Some(link.operation_id),
                     "stellar_x402_create_payment",
                 )
@@ -22674,15 +22708,10 @@ pub(crate) mod tests {
             drop(f);
 
             let run = X402Run::with(|raw| one_x402_call_per_day(&raw)).await;
-            let (second_nonce, second_attestation) = X402Run::approve(&run.f, &run.control).await;
+            let second_nonce = X402Run::approve(&run.f, &run.control).await;
             assert_eq!(run.pay().await["ok"], true);
             let seed_reads = run.f.seed_reads.load(Ordering::SeqCst);
-            let result = run
-                .pay_with(x402_args(
-                    &run.f,
-                    Some((&second_nonce, &second_attestation)),
-                ))
-                .await;
+            let result = run.pay_with(x402_args(&run.f, Some(&second_nonce))).await;
             assert_eq!(result["ok"], false, "{result}");
             assert_eq!(
                 result["error"]["code"], "policy.deny.rate_limit_exceeded",
@@ -22703,9 +22732,7 @@ pub(crate) mod tests {
                 &base64::engine::general_purpose::URL_SAFE_NO_PAD,
                 uuid::Uuid::new_v4().as_bytes(),
             );
-            let result = run
-                .pay_with(x402_args(&run.f, Some((&unknown, &run.attestation))))
-                .await;
+            let result = run.pay_with(x402_args(&run.f, Some(&unknown))).await;
             assert_x402_refused_before_intent(&run, &result, "policy.approval_required", 0);
             assert!(run.control.methods().is_empty());
         }
@@ -22731,11 +22758,11 @@ pub(crate) mod tests {
             )
             .unwrap();
             run.f.x402_plain_record(&entry);
-            let blob = run.f.attest(&entry);
+            run.f.attest(&entry);
             let (capture, _guard) =
                 stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent"));
             let result = run
-                .pay_with(x402_args(&run.f, Some((&entry.approval_nonce, &blob))))
+                .pay_with(x402_args(&run.f, Some(&entry.approval_nonce)))
                 .await;
             assert_x402_refused_before_intent(
                 &run,
@@ -23097,7 +23124,6 @@ pub(crate) mod tests {
                 ),
                 None,
                 Some(&entry.approval_nonce),
-                args["approval_attestation"].as_str(),
                 Some(operation),
                 "stellar_pay_commit",
             )
@@ -23642,7 +23668,8 @@ pub(crate) mod tests {
         }
         #[test]
         fn approval_required_hint_quotes_profile_name() {
-            let result = super::approval_required_indistinguishable("treasury ops");
+            let result =
+                super::approval_required_indistinguishable("treasury ops", super::SENDS_NONCE);
             let (code, message, _) = super::assert_business_envelope(&result);
             assert_eq!(code, "policy.approval_required");
             assert!(message.contains("--profile 'treasury ops'"));
@@ -24493,7 +24520,6 @@ pub(super) mod restricted_nonce_tests {
                         expires_at_unix_ms: Some(u64::MAX),
                         envelope_xdr: Some(xdr.clone()),
                         approval_nonce: None,
-                        approval_attestation: None,
                         business_id: Some("refusal-pay-env".to_owned()),
                     })
                     .await
@@ -24517,7 +24543,6 @@ pub(super) mod restricted_nonce_tests {
                         expires_at_unix_ms: None,
                         envelope_xdr: None,
                         approval_nonce: None,
-                        approval_attestation: None,
                         business_id: Some("refusal-pay-can".to_owned()),
                     })
                     .await
@@ -24534,7 +24559,6 @@ pub(super) mod restricted_nonce_tests {
                         expires_at_unix_ms: Some(u64::MAX),
                         envelope_xdr: Some(xdr.clone()),
                         approval_nonce: None,
-                        approval_attestation: None,
                         business_id: Some("refusal-claim-env".to_owned()),
                     })
                     .await
@@ -24551,7 +24575,6 @@ pub(super) mod restricted_nonce_tests {
                         expires_at_unix_ms: None,
                         envelope_xdr: None,
                         approval_nonce: None,
-                        approval_attestation: None,
                         business_id: Some("refusal-claim-can".to_owned()),
                     })
                     .await
@@ -24567,7 +24590,6 @@ pub(super) mod restricted_nonce_tests {
                         expires_at_unix_ms: Some(u64::MAX),
                         envelope_xdr: Some(xdr.clone()),
                         approval_nonce: None,
-                        approval_attestation: None,
                         business_id: Some("refusal-trust-env".to_owned()),
                     })
                     .await
@@ -24583,7 +24605,6 @@ pub(super) mod restricted_nonce_tests {
                         expires_at_unix_ms: None,
                         envelope_xdr: None,
                         approval_nonce: None,
-                        approval_attestation: None,
                         business_id: Some("refusal-trust-can".to_owned()),
                     })
                     .await
@@ -24602,7 +24623,6 @@ pub(super) mod restricted_nonce_tests {
                             expires_at_unix_ms: Some(u64::MAX),
                             envelope_xdr: Some(xdr),
                             approval_nonce: None,
-                            approval_attestation: None,
                             business_id: Some("refusal-create-env".to_owned()),
                         },
                     )
@@ -24622,7 +24642,6 @@ pub(super) mod restricted_nonce_tests {
                             expires_at_unix_ms: None,
                             envelope_xdr: None,
                             approval_nonce: None,
-                            approval_attestation: None,
                             business_id: Some("refusal-create-can".to_owned()),
                         },
                     )
@@ -24634,7 +24653,6 @@ pub(super) mod restricted_nonce_tests {
                 server
                     .call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
                         approval_nonce: None,
-                        approval_attestation: None,
                         chain_id: chain_id.to_owned(),
                         address: None,
                         payment_required: x402_req.clone(),
@@ -24649,7 +24667,6 @@ pub(super) mod restricted_nonce_tests {
                     .call_stellar_x402_authenticated_payment(
                         crate::server::X402AuthenticatedPaymentArgs {
                             approval_nonce: None,
-                            approval_attestation: None,
                             chain_id: chain_id.to_owned(),
                             address: None,
                             home_domain: "merchant.example.com".to_owned(),
@@ -25296,7 +25313,6 @@ pub(super) mod restricted_nonce_tests {
                                 .to_owned(),
                         ),
                         approval_nonce: None,
-                        approval_attestation: None,
                         business_id: None,
                     })
                     .await
@@ -25327,7 +25343,6 @@ pub(super) mod restricted_nonce_tests {
                                 .to_owned(),
                         ),
                         approval_nonce: None,
-                        approval_attestation: None,
                         business_id: None,
                     })
                     .await
@@ -25357,7 +25372,6 @@ pub(super) mod restricted_nonce_tests {
                                 .to_owned(),
                         ),
                         approval_nonce: None,
-                        approval_attestation: None,
                         business_id: None,
                     })
                     .await
@@ -25390,7 +25404,6 @@ pub(super) mod restricted_nonce_tests {
                                     .to_owned(),
                             ),
                             approval_nonce: None,
-                            approval_attestation: None,
                             business_id: None,
                         },
                     )
@@ -25402,7 +25415,6 @@ pub(super) mod restricted_nonce_tests {
                 server
                     .call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
                         approval_nonce: None,
-                        approval_attestation: None,
                         chain_id: "stellar:testnet".to_owned(),
                         address: None,
                         payment_required: x402_req.clone(),
@@ -25417,7 +25429,6 @@ pub(super) mod restricted_nonce_tests {
                     .call_stellar_x402_authenticated_payment(
                         crate::server::X402AuthenticatedPaymentArgs {
                             approval_nonce: None,
-                            approval_attestation: None,
                             chain_id: "stellar:testnet".to_owned(),
                             address: None,
                             home_domain: "merchant.example.com".to_owned(),
@@ -25461,7 +25472,6 @@ pub(super) mod restricted_nonce_tests {
                         .to_owned(),
                 ),
                 approval_nonce: None,
-                approval_attestation: None,
                 business_id: None,
             })
             .await
@@ -25470,7 +25480,6 @@ pub(super) mod restricted_nonce_tests {
         let ok_x402 = server
             .call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
                 approval_nonce: None,
-                approval_attestation: None,
                 chain_id: "stellar:testnet".to_owned(),
                 address: None,
                 payment_required: x402_req,
@@ -25822,7 +25831,6 @@ pub(super) mod restricted_nonce_tests {
             &over_steps,
             server.call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
                 approval_nonce: None,
-                approval_attestation: None,
                 chain_id: "stellar:testnet".to_owned(),
                 address: None,
                 payment_required: x402_req.clone(),
@@ -25844,7 +25852,6 @@ pub(super) mod restricted_nonce_tests {
             server.call_stellar_x402_authenticated_payment(
                 crate::server::X402AuthenticatedPaymentArgs {
                     approval_nonce: None,
-                    approval_attestation: None,
                     chain_id: "stellar:testnet".to_owned(),
                     address: None,
                     home_domain: "merchant.example.com".to_owned(),
@@ -25873,7 +25880,6 @@ pub(super) mod restricted_nonce_tests {
             &control_steps,
             server.call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
                 approval_nonce: None,
-                approval_attestation: None,
                 chain_id: "stellar:testnet".to_owned(),
                 address: None,
                 payment_required: x402_req.clone(),
@@ -25890,7 +25896,6 @@ pub(super) mod restricted_nonce_tests {
             server.call_stellar_x402_authenticated_payment(
                 crate::server::X402AuthenticatedPaymentArgs {
                     approval_nonce: None,
-                    approval_attestation: None,
                     chain_id: "stellar:testnet".to_owned(),
                     address: None,
                     home_domain: "merchant.example.com".to_owned(),

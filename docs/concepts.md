@@ -718,7 +718,7 @@ no value effect. An operation of another account counts only when that
 account's signer set, read at signing time, lists the wallet key. An
 approval requirement of one payment, path payment,
 account creation, or trustline change returns a pending approval, and the
-attested repeat signs and spends it. See
+repeat with its `approval_nonce` signs and spends it. See
 [the MCP guide](./mcp.md#sep-43-transaction-effects).
 
 The auth-entry tool decides each token transfer, allowance, and burn that the

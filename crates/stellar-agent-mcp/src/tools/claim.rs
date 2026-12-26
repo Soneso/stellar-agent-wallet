@@ -88,7 +88,7 @@ pub struct StellarClaimArgs {
 /// Commit step of the simulate-then-commit pattern. The agent supplies the
 /// `(nonce, expires_at_unix_ms, envelope_xdr)` triple returned by
 /// `stellar_claim`, or names a stored intent and its balance.
-#[derive(Clone, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(crate = "rmcp::serde")]
 pub struct StellarClaimCommitArgs {
     /// CAIP-2 chain identifier: `stellar:testnet` or `stellar:mainnet`.
@@ -126,38 +126,11 @@ pub struct StellarClaimCommitArgs {
     #[serde(default)]
     pub approval_nonce: Option<String>,
 
-    /// HMAC-SHA256 attestation blob, URL-safe base64 no-pad encoded (32 bytes).
-    ///
-    /// Required alongside `approval_nonce` when the policy engine requires
-    /// approval.
-    #[serde(default)]
-    pub approval_attestation: Option<String>,
     /// The preparation's business id. Required on a protected profile.
     /// A different id refuses with
     /// `operation.business_id_mismatch`.
     #[serde(default)]
     pub business_id: Option<String>,
-}
-
-/// Prints every field but the attestation, which shows only whether it is
-/// set: the attestation is the operator's approval credential.
-impl std::fmt::Debug for StellarClaimCommitArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StellarClaimCommitArgs")
-            .field("chain_id", &self.chain_id)
-            .field("balance_id", &self.balance_id)
-            .field("source_account", &self.source_account)
-            .field("nonce", &self.nonce)
-            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
-            .field("envelope_xdr", &self.envelope_xdr)
-            .field("approval_nonce", &self.approval_nonce)
-            .field("business_id", &self.business_id)
-            .field(
-                "approval_attestation",
-                &crate::tools::common::AttestationPresence(&self.approval_attestation),
-            )
-            .finish()
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -554,9 +527,8 @@ impl WalletServer {
                        requires balance_id, needs none of the three and rebuilds the envelope from that intent at \
                        the fee per operation of the prepared envelope; every other commit \
                        requires them and verifies the nonce. Supplied source_account and \
-                       balance_id must match the envelope. Also pass approval_nonce and \
-                       approval_attestation when the simulate step returned an approval \
-                       block. Pass business_id on a protected profile. Re-fetches and re-checks the \
+                       balance_id must match the envelope. Also pass approval_nonce \
+                       when the simulate step returned an approval block. Pass business_id on a protected profile. Re-fetches and re-checks the \
                        entry, re-builds the envelope, obtains the cross-check witness, signs \
                        via keyring, and submits. A matching balance_floor rule \
                        adds an endpoint readiness check and an operating account read. \
@@ -969,28 +941,6 @@ pub(crate) mod tests {
         .to_xdr_base64(Limits::none())
         .unwrap();
         (key, entry)
-    }
-
-    /// `Debug` shows whether the attestation is set and never its value; every
-    /// other field prints as usual.
-    #[test]
-    fn commit_args_debug_hides_the_attestation() {
-        let args: StellarClaimCommitArgs = serde_json::from_value(serde_json::json!({
-            "chain_id":"stellar:testnet", "balance_id":"ab", "source_account":"GSOURCE",
-            "nonce": "commit-nonce", "expires_at_unix_ms": 1, "envelope_xdr": "AAAA",
-            "approval_nonce": "approval-nonce", "approval_attestation": "SENTINEL-ATTESTATION"
-        }))
-        .unwrap();
-        let printed = format!("{args:?}");
-        assert!(!printed.contains("SENTINEL-ATTESTATION"), "{printed}");
-        assert!(
-            printed.contains("approval_attestation: Some(<set>)"),
-            "{printed}"
-        );
-        assert!(printed.contains("approval-nonce") && printed.contains("commit-nonce"));
-        let mut absent = args.clone();
-        absent.approval_attestation = None;
-        assert!(format!("{absent:?}").contains("approval_attestation: None"));
     }
 
     #[tokio::test(flavor = "current_thread")]

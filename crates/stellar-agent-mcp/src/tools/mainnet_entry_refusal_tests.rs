@@ -108,7 +108,6 @@ pub(crate) fn entry_arguments(tool: &str, args: &serde_json::Value) -> Vec<serde
     if tool.starts_with("stellar_x402_") {
         let mut repeat = args.clone();
         repeat["approval_nonce"] = serde_json::json!("repeat");
-        repeat["approval_attestation"] = serde_json::json!("repeat");
         cases.push(repeat);
     }
     cases

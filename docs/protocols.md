@@ -148,12 +148,12 @@ The scope table defines mainnet admission for each build configuration. Public S
   - Targets x402 v2, not v3.x.
   - Both x402 payment tools use the retained mainnet payment flow on protected testnet in either build.
   - Both tools support [owner approval](mcp.md#x402) on protected profiles and standard testnet.
-    Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
+    Supply `approval_nonce` when the policy requires approval, on either network.
     Protected Allow without proof pays in one call. A supplied proof must verify.
   - Both tools preserve the full G, C, M, or W payee, including mux ids. W requires protocol 30 or later and a facilitator that accepts W. The released `@x402/stellar` 2.30.0 facilitator accepts G, C, and M only.
   - On a protected profile, both tools verify startup freshness after write admission and before opening an operation. The later approval and authority checkpoints still recheck freshness.
   - After entry admission, W eligibility runs before policy evaluation, operation records, approvals, and SEP-10. Endpoint identity and the protected-profile supported-protocol range apply first; a supported endpoint below 30 returns `x402.muxed_contract_protocol_unsupported`.
-    Before dispatch, a complete standard testnet approval pair maps this refusal to `policy.approval_required`.
+    Before dispatch, a standard testnet call with `approval_nonce` maps this refusal to `policy.approval_required`.
     A later protocol refusal keeps `x402.muxed_contract_protocol_unsupported`.
   - Simulation decides whether the C asset accepts W. A transfer error identifies the W payee form and simulation phase under `x402.rpc_simulate_failed`.
   - Protected M and eligible W payments follow the rule's Allow or two-call RequireApproval flow. Standard-testnet RequireApproval queues an intent for owner approval. An unlisted `budget` admits unattended payments within both shared allowance bounds. On a protected profile, excess requests per-payment approval and counts in full when approved. Standard testnet denies excess. Hard caps, rate limits, and total allocations still apply.

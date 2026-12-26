@@ -683,6 +683,32 @@ fn granted_payment_server(approval_dir: &std::path::Path) -> (WalletServer, Temp
     (server, toolsets_dir)
 }
 
+/// Without the attestation key no grant of a toolset verifies. The refusal
+/// names the key, and no `approval_nonce`, which a grant does not take.
+#[tokio::test]
+#[serial]
+async fn a_toolset_payment_without_the_attestation_key_names_no_argument() {
+    let _root = crate::common::isolated_data_root();
+    let approval_dir = TempDir::new().unwrap();
+    let (server, _toolsets) = granted_payment_server(approval_dir.path());
+    let key = testnet_profile().attestation_key_id;
+    keyring_core::Entry::new(&key.service, &key.account)
+        .unwrap()
+        .delete_credential()
+        .unwrap();
+    let mut invoke = payment_invoke("stellar_pay_commit", DEST_G, 1);
+    invoke.args["envelope_xdr"] = payment_envelope_xdr(SOURCE_G, DEST_G, 1).into();
+    let result = server.call_stellar_toolset_invoke(invoke).await.unwrap();
+    let (code, message, _) = crate::common::assert_business_envelope(&result);
+    assert_eq!(code, "policy.approval_required");
+    assert!(message.contains("attestation key"), "{message}");
+    assert!(!message.contains("approval_nonce"), "{message}");
+    assert_eq!(
+        count_pending_approvals(approval_dir.path(), TEST_PROFILE_NAME),
+        0
+    );
+}
+
 /// A profile without a verified policy queues policy-required payment consent
 /// as an unbound entry: the call answers `policy.approval_required`, and the
 /// approval file holds one payment and no recovery binding.
@@ -1156,7 +1182,6 @@ async fn assert_approved_submission_audit(
     key: &[u8; 32],
     unlisted_budget: bool,
 ) {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use stellar_agent_core::approval::attestation::{compute_attestation_v4, envelope_sha256};
     use stellar_agent_test_support::xdr_fixtures::{
         account_entry_xdr_with_seq, account_ledger_key_xdr,
@@ -1295,7 +1320,7 @@ async fn assert_approved_submission_audit(
             crate::common::assert_business_envelope(&queued).0,
             "policy.approval_required"
         );
-        let (approval_nonce, attestation) = {
+        let approval_nonce = {
             let mut store =
                 PendingApprovalStore::open(approval_dir.join(format!("{name}.toml"))).unwrap();
             let pending = store.snapshot(now_unix_ms().unwrap());
@@ -1321,15 +1346,13 @@ async fn assert_approved_submission_audit(
                     stellar_agent_core::approval::AttestedApprover::Local,
                 )
                 .unwrap();
-            (nonce, URL_SAFE_NO_PAD.encode(blob))
+            nonce
         };
         payload["approval_nonce"] = serde_json::json!(&approval_nonce);
-        payload["approval_attestation"] = serde_json::json!(attestation);
         Some(approval_nonce)
     } else {
         assert_eq!(count_pending_approvals(approval_dir, name), 0);
         payload["approval_nonce"] = "invented-nonce".into();
-        payload["approval_attestation"] = "forged".into();
         None
     };
     let submitted = server
@@ -2341,8 +2364,7 @@ async fn forged_grant_does_not_suppress_the_first_invoke_gate() {
             "asset": "native",
             "amount": "1 XLM",
             "chain_id": "stellar:testnet",
-            "approval_nonce": "invented-nonce",
-            "approval_attestation": "aGVsbG8gd29ybGQ"
+            "approval_nonce": "invented-nonce"
         }),
     };
 

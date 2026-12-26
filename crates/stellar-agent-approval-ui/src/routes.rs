@@ -32,8 +32,8 @@ use serde_json::json;
 
 use stellar_agent_core::approval::error::ApprovalError;
 use stellar_agent_core::approval::{
-    DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, PendingApprovalView, approval_view_digest,
-    open_with_retry,
+    APPROVED_MESSAGE, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF, PendingApprovalView,
+    approval_view_digest, open_with_retry,
 };
 use stellar_agent_core::timefmt;
 use stellar_agent_loopback_http::brand::TRUST_LINE_LOOPBACK;
@@ -42,7 +42,9 @@ use crate::ServeState;
 use crate::auth::{CSRF_HEADER_NAME, SessionState, require_session_proof, verify_csrf};
 use crate::decision::{Decision, Outcome, RequestIdentity, apply_decision, shown_view_digest};
 use crate::presence::session_asset;
-use crate::templates::{render_detail_page, render_inbox_page, render_not_found_page};
+use crate::templates::{
+    ConsentState, render_detail_page, render_inbox_page, render_not_found_page,
+};
 use crate::web;
 
 /// The fixed CSRF nonce `POST /session/activity` binds to; the inbox and
@@ -370,24 +372,9 @@ async fn approval_detail_get(
         return Html(render_not_found_page(&state.identity, TRUST_LINE_LOOPBACK)).into_response();
     };
 
-    // For an already-attested payment-style entry, surface the stored blob so a
-    // lost success response can be recovered.
-    let attestation_blob = if view.attested {
-        store
-            .get(&nonce)
-            .filter(|entry| {
-                crate::decision::check_consent_origin(
-                    &state.ctx.context,
-                    &store,
-                    entry,
-                    state.ctx.consent_recording(),
-                )
-                .is_ok()
-            })
-            .and_then(|e| e.attestation_blob_b64.clone())
-    } else {
-        None
-    };
+    // An attested entry shows its approval again, so a lost success response
+    // can be recovered.
+    let consent = state.ctx.attested_consent_state(&store, &nonce);
     let view_digest = store
         .get(&nonce)
         .and_then(|entry| approval_view_digest(entry, &state.ctx.context.binding()).ok())
@@ -411,7 +398,7 @@ async fn approval_detail_get(
         &state.ctx.context,
         &csrf,
         &activity_csrf,
-        attestation_blob.as_deref(),
+        &consent,
         view_digest.as_deref(),
         &state.identity,
     );
@@ -571,6 +558,18 @@ async fn app_js(State(state): State<ServeState>, headers: HeaderMap) -> Response
     )
 }
 
+/// The answer `status` about an entry whose consent is in the state `consent`:
+/// what the owner does next, or the attestation of a rule proposal.
+fn consent_body(status: &str, consent: ConsentState) -> serde_json::Value {
+    match consent {
+        ConsentState::NotSettled => json!({ "status": status }),
+        ConsentState::Settled => json!({ "status": status, "message": APPROVED_MESSAGE }),
+        ConsentState::SettledWithAttestation(attestation) => {
+            json!({ "status": status, "attestation": attestation })
+        }
+    }
+}
+
 /// Maps an [`Outcome`] onto the wire JSON response.
 pub fn outcome_to_response(outcome: Outcome) -> Response {
     let (status, body) = match outcome {
@@ -583,24 +582,18 @@ pub fn outcome_to_response(outcome: Outcome) -> Response {
             json!({"error": error.code, "message": error.message}),
         ),
         Outcome::Attested {
-            attestation: Some(blob),
+            attestation,
             expires_at_unix_ms,
-        } => (
-            StatusCode::OK,
-            json!({
-                "status": "attested",
-                "attestation": blob,
-                "expires_at_unix_ms": expires_at_unix_ms,
-            }),
-        ),
-        Outcome::Attested {
-            attestation: None, ..
-        } => (StatusCode::OK, json!({ "status": "grant_active" })),
+        } => {
+            let mut body = consent_body("attested", ConsentState::settled(attestation));
+            body["expires_at_unix_ms"] = expires_at_unix_ms.into();
+            (StatusCode::OK, body)
+        }
+        Outcome::GrantActive => (StatusCode::OK, json!({ "status": "grant_active" })),
         Outcome::Rejected => (StatusCode::OK, json!({ "status": "rejected" })),
-        Outcome::AlreadyResolved { attestation } => (
-            StatusCode::OK,
-            json!({ "status": "already_resolved", "attestation": attestation }),
-        ),
+        Outcome::AlreadyResolved { consent } => {
+            (StatusCode::OK, consent_body("already_resolved", consent))
+        }
         Outcome::Expired => (StatusCode::OK, json!({ "status": "expired" })),
         Outcome::BindingMismatch => (
             StatusCode::OK,
@@ -625,7 +618,7 @@ pub fn outcome_to_response(outcome: Outcome) -> Response {
             json!({
                 "status": "inconsistent",
                 "error": "approval.entry_inconsistent",
-                "message": crate::templates::INCONSISTENT_MESSAGE,
+                "message": crate::templates::INCONSISTENT_REJECT_MESSAGE,
             }),
         ),
         // A refused revocation answers `403` `unauthorized`.

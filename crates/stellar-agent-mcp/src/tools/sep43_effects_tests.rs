@@ -128,8 +128,8 @@ pub(crate) fn contract_transfer() -> String {
     .unwrap()
 }
 
-/// An approval proof: the nonce and the attestation.
-pub(crate) type Proof = (Option<String>, Option<String>);
+/// The `approval_nonce` of a call, when it has one.
+pub(crate) type Proof = Option<String>;
 
 pub(crate) fn muxed(key: [u8; 32], id: Option<u64>) -> MuxedAccount {
     match id {
@@ -621,7 +621,7 @@ impl Fixture {
         self.submit_with(transaction_xdr, Proof::default()).await
     }
 
-    /// The sign-only call with an approval proof.
+    /// The sign-only call with an approval nonce.
     pub(crate) async fn sign_with(&self, transaction_xdr: String, proof: Proof) -> CallToolResult {
         self.server
             .call_stellar_sep43_sign_transaction(sign_args(transaction_xdr, proof))
@@ -629,7 +629,7 @@ impl Fixture {
             .expect("a business result")
     }
 
-    /// The submitting call with an approval proof.
+    /// The submitting call with an approval nonce.
     pub(crate) async fn submit_with(
         &self,
         transaction_xdr: String,
@@ -700,8 +700,7 @@ fn sign_args(transaction_xdr: String, proof: Proof) -> Sep43SignTransactionArgs 
         transaction_xdr,
         network_passphrase: None,
         address: None,
-        approval_nonce: proof.0,
-        approval_attestation: proof.1,
+        approval_nonce: proof,
     }
 }
 
@@ -711,8 +710,7 @@ fn submit_args(transaction_xdr: String, proof: Proof) -> Sep43SignAndSubmitTrans
         transaction_xdr,
         network_passphrase: None,
         address: None,
-        approval_nonce: proof.0,
-        approval_attestation: proof.1,
+        approval_nonce: proof,
     }
 }
 
@@ -2005,7 +2003,6 @@ async fn missing_registry_and_account_facts_refuse() {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         })
         .await
         .unwrap_err();
@@ -2800,7 +2797,6 @@ async fn signer_and_signing_failures_keep_admission() {
             network_passphrase: Some("Public Global Stellar Network ; September 2015".into()),
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         })
         .await
         .unwrap();
@@ -3049,7 +3045,7 @@ impl Fixture {
     }
 
     /// Attests the pending approval `nonce` over `envelope` as the operator
-    /// does and returns the proof the agent presents.
+    /// does and returns the nonce the agent sends.
     fn attest(&self, nonce: &str, envelope: &str) -> Proof {
         let entry = self.entry(nonce);
         let name = self.server.profile_name_for_approval();
@@ -3065,10 +3061,7 @@ impl Fixture {
         self.store()
             .record_attestation(nonce, blob, AttestedApprover::Local)
             .unwrap();
-        (
-            Some(nonce.to_owned()),
-            Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob)),
-        )
+        Some(nonce.to_owned())
     }
 
     fn sends(&self) -> usize {
@@ -3116,7 +3109,12 @@ async fn an_escalated_payment_returns_a_pending_approval_and_signs_nothing() {
     let approval = pending(&fx.submit(xdr.clone()).await);
     assert_eq!(approval["chain_id"], "stellar:testnet");
     assert_eq!(approval["profile"], fx.server.profile_name_for_approval());
-    assert!(approval["instructions"].is_string(), "{approval}");
+    let instructions = approval["instructions"].as_str().unwrap();
+    assert!(
+        instructions.ends_with("then repeat this call with approval_nonce"),
+        "{instructions}"
+    );
+    assert!(!instructions.contains("attestation"), "{instructions}");
     let entry = fx.entry(&nonce_of(&approval));
     assert_eq!(approval["expires_at_unix_ms"], entry.expires_at_unix_ms);
     let ApprovalKind::PaymentSimulated {
@@ -3583,58 +3581,36 @@ async fn each_approvable_kind_persists_its_own_summary() {
     repeat(xdr, nonce).await;
 }
 
-/// A nonce without an attestation, and the reverse, return the refusal of
-/// an absent proof and store nothing new.
+/// A nonce whose recorded attestation is missing or altered returns the
+/// refusal of an absent approval and stores nothing new.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial]
-async fn half_a_proof_refuses_uniformly() {
+async fn an_unusable_recorded_attestation_refuses_uniformly() {
     let fx = Fixture::approving(escalating_rules()).await;
     let xdr = fx.tx(vec![payment(muxed(A, None), 11 * XLM)]);
     let nonce = nonce_of(&pending(&fx.submit(xdr.clone()).await));
-    let (_, attestation) = fx.attest(&nonce, &xdr);
     let absent = crate::tools::common::approval_required_indistinguishable(
         &fx.server.profile_name_for_approval(),
+        crate::tools::common::SENDS_NONCE,
     );
     let absent = assert_business_envelope(&absent);
-    for half in [(Some(nonce.clone()), None), (None, attestation)] {
-        let (code, message) = refused(&fx.submit_with(xdr.clone(), half).await);
+    for altered in [false, true] {
+        if altered {
+            fx.attest(&nonce, &xdr);
+            let name = fx.server.profile_name_for_approval();
+            let path = fx.dir.path().join("approvals").join(format!("{name}.toml"));
+            stellar_agent_core::approval::fixtures::edit_inbox_row(&path, &nonce, |row| {
+                row["attestation_blob_b64"] = toml_edit::value(
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0; 32]),
+                );
+            });
+        }
+        let (code, message) = refused(&fx.submit_with(xdr.clone(), Some(nonce.clone())).await);
         assert_eq!((code, message), (absent.0.clone(), absent.1.clone()));
     }
     assert_eq!(fx.store().len(), 1, "no second approval");
     assert_eq!(fx.sends(), 0);
-}
-
-/// `Debug` of both argument structs shows only whether an attestation is
-/// set.
-#[test]
-fn the_arguments_hide_the_attestation() {
-    let sign = format!(
-        "{:?}",
-        Sep43SignTransactionArgs {
-            chain_id: "stellar:testnet".into(),
-            transaction_xdr: String::new(),
-            network_passphrase: None,
-            address: None,
-            approval_nonce: Some("nonce".into()),
-            approval_attestation: Some("credential-value".into()),
-        }
-    );
-    let submit = format!(
-        "{:?}",
-        Sep43SignAndSubmitTransactionArgs {
-            chain_id: "stellar:testnet".into(),
-            transaction_xdr: String::new(),
-            network_passphrase: None,
-            address: None,
-            approval_nonce: Some("nonce".into()),
-            approval_attestation: Some("credential-value".into()),
-        }
-    );
-    for text in [sign, submit] {
-        assert!(text.contains("Some(<set>)"), "{text}");
-        assert!(!text.contains("credential-value"), "{text}");
-    }
 }
 
 /// The integration cases of the S43c review: an issuer-pinned classic asset
@@ -3792,7 +3768,6 @@ async fn an_unwritable_approval_store_is_a_protocol_error() {
                 network_passphrase: None,
                 address: None,
                 approval_nonce: None,
-                approval_attestation: None,
             })
             .await
             .unwrap_err();
@@ -3821,7 +3796,6 @@ async fn an_unwritable_approval_store_is_a_protocol_error() {
                 network_passphrase: None,
                 address: None,
                 approval_nonce: None,
-                approval_attestation: None,
             })
             .await
             .unwrap_err();
@@ -5163,7 +5137,6 @@ async fn source_reads_do_not_bypass_locked_admission() {
             network_passphrase: None,
             address: None,
             approval_nonce: None,
-            approval_attestation: None,
         })
     );
     let second = second.expect("a business result");

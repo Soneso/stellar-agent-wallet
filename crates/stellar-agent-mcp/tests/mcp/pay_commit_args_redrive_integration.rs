@@ -245,7 +245,6 @@ async fn pay_commit_with_create_account_xdr_returns_simulation_divergence() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -308,7 +307,6 @@ async fn pay_commit_policy_engine_sees_xdr_destination_not_caller_destination() 
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -378,7 +376,6 @@ async fn pay_commit_hash_memo_xdr_reaches_the_rebuild() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 

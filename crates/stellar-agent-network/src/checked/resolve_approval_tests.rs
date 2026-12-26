@@ -234,7 +234,7 @@ fn durable_envelope_authority_keeps_signed_expiry() {
     let durable = stellar_agent_core::approval::witness::verify_durable_approval(
         Some(&facts),
         Some(operation.operation_id.as_bytes()),
-        &payload.attestation,
+        Some(&payload.attestation),
         &f.profile,
         f.context.profile_name(),
         &stellar_agent_core::approval::witness::ApprovalExpectation {

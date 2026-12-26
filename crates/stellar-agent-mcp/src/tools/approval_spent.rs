@@ -71,6 +71,7 @@ impl LockedApprovalSpent<'_> {
         if self.spent.lapsed(expiry) {
             return Err(super::common::approval_required_indistinguishable(
                 &self.profile,
+                super::common::SENDS_NONCE,
             ));
         }
         Ok(())
@@ -159,7 +160,10 @@ impl WalletServer {
     /// so the read needs no lock.
     pub(super) fn check_approval_floor(&self, expiry: u64) -> Result<(), CallToolResult> {
         let required = || {
-            super::common::approval_required_indistinguishable(&self.profile_name_for_approval())
+            super::common::approval_required_indistinguishable(
+                &self.profile_name_for_approval(),
+                super::common::SENDS_NONCE,
+            )
         };
         let spent = self.spent_record().load().map_err(|_| required())?;
         if spent.lapsed(expiry) {

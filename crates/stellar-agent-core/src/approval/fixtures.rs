@@ -24,6 +24,73 @@ use stellar_xdr::{
 
 use super::store::PendingApproval;
 
+/// Rewrites the inbox row of `nonce` in the approval store at `path`.
+///
+/// # Panics
+/// Panics if the store cannot be read or written, or holds no such row.
+pub fn edit_inbox_row(
+    path: &std::path::Path,
+    nonce: &str,
+    edit: impl FnOnce(&mut toml_edit::Table),
+) {
+    let mut document = std::fs::read_to_string(path)
+        .expect("the inbox row")
+        .parse::<toml_edit::DocumentMut>()
+        .expect("the inbox row");
+    let entry = document["pending"]
+        .as_array_of_tables_mut()
+        .expect("the inbox row")
+        .iter_mut()
+        .find(|entry| {
+            entry
+                .get("approval_nonce")
+                .and_then(toml_edit::Item::as_str)
+                == Some(nonce)
+        })
+        .expect("the inbox row");
+    edit(entry);
+    std::fs::write(path, document.to_string()).expect("the inbox row");
+}
+
+/// Replaces the recorded attestation of `nonce` with `attestation`. Without
+/// one it removes the attestation and its approver, so the entry reads as
+/// undecided.
+///
+/// # Panics
+///
+/// Panics as [`edit_inbox_row`] does.
+pub fn replace_recorded_attestation(
+    path: &std::path::Path,
+    nonce: &str,
+    attestation: Option<&str>,
+) {
+    edit_inbox_row(path, nonce, |row| match attestation {
+        Some(attestation) => row["attestation_blob_b64"] = toml_edit::value(attestation),
+        None => {
+            row.remove("attestation_blob_b64");
+            row.remove("attested_approver");
+        }
+    });
+}
+
+/// An edit of one inbox row, as [`edit_inbox_row`] takes it.
+pub type InboxRowEdit = fn(&mut toml_edit::Table);
+
+/// Edits after which an approved row releases nothing: its waiting time is over,
+/// its attestation does not decode, or its stored terms contradict each other.
+/// The last one needs a classic entry.
+pub const UNUSABLE_APPROVAL_EDITS: [(&str, InboxRowEdit); 3] = [
+    ("expired", |row| {
+        row["expires_at_unix_ms"] = row["created_at_unix_ms"].clone();
+    }),
+    ("undecodable", |row| {
+        row["attestation_blob_b64"] = toml_edit::value("not an attestation");
+    }),
+    ("inconsistent", |row| {
+        row["envelope_sha256_hex"] = toml_edit::value("ab".repeat(32));
+    }),
+];
+
 /// Saves fixture credentials touched since `mutations` began, retaining earlier snapshot entries.
 ///
 /// # Panics
@@ -713,12 +780,22 @@ pub fn bind_mpp_entry(mut entry: PendingApproval) -> PendingApproval {
 /// Panics if the test clock or fixed terms are invalid.
 #[must_use]
 pub fn mpp_pending() -> PendingApproval {
+    mpp_pending_for("a", "1000")
+}
+
+/// [`mpp_pending`] bound to `profile` and to the process of `process_uid`.
+///
+/// # Panics
+///
+/// Panics as [`mpp_pending`] does.
+#[must_use]
+pub fn mpp_pending_for(profile: &str, process_uid: &str) -> PendingApproval {
     let now = crate::timefmt::now_unix_ms().expect("test clock");
     bind_mpp_entry(
         PendingApproval::new_mpp_charge_pending(
             [0; 32],
             [0x22; 32],
-            "a".to_owned(),
+            profile.to_owned(),
             "stellar:testnet".to_owned(),
             "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
             "mcp".to_owned(),
@@ -729,7 +806,7 @@ pub fn mpp_pending() -> PendingApproval {
             "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
             now / 1000 + 3600,
             1100,
-            "1000".to_owned(),
+            process_uid.to_owned(),
             60_000,
         )
         .expect("valid MPP test entry"),

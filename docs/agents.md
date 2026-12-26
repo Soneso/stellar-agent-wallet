@@ -193,25 +193,24 @@ handshake:
 
 1. The simulate call returns an `approval` block carrying an
    `approval_nonce` instead of executing. A toolset-routed `stellar_pay_commit`
-   that requires approval and carries no approval arguments queues the
-   approval. It answers `policy.approval_required` without the nonce, and the
-   operator reads the nonce from `stellar-agent approve list`.
+   that requires approval and carries no `approval_nonce` queues the approval.
+   It answers `policy.approval_required` with the same block in
+   `error.details.approval`.
 2. The operator runs `stellar-agent approve --id <approval_nonce> --profile <name>` in a trusted
    context and reviews the wallet-rendered summary. On standard testnet the operator
    consents at the terminal. On protected profiles the operator completes a passkey
-   ceremony with a credential from the owner-signed policy. The command
-   returns an `approval_attestation`, an HMAC blob bound to that exact envelope.
-3. The operator relays the `approval_attestation` to the agent over a trusted
-   channel. The agent re-invokes the commit with `approval_nonce` and
-   `approval_attestation` added. On standard testnet the wallet verifies the attestation
-   with its keyring-held key. On a protected profile it verifies the passkey consent under
+   ceremony with a credential from the owner-signed policy. The wallet
+   records an attestation bound to that exact envelope.
+3. The agent re-invokes the commit with `approval_nonce` added. On standard
+   testnet the wallet verifies the recorded attestation with its keyring-held
+   key. On a protected profile it verifies the recorded passkey consent under
    the current signed policy. It then signs and submits.
 
 An agent limited to MCP cannot mint the attestation; the approval key stays in
 the operator's keyring.
-A commit that reaches the gate without a valid attestation is refused with
-`policy.approval_required` (the same envelope whether the attestation is absent,
-forged, or expired, so a caller learns nothing from the failure).
+A commit that reaches the gate without a valid approval is refused with
+`policy.approval_required` (the same envelope whether the approval is absent,
+altered, or expired, so a caller learns nothing from the failure).
 A live rejection returns `policy.approval_rejected`. An approval held
 by a submission receipt returns `policy.approval_consumed`. So does a live
 consumed approval on standard testnet, or a proof of another operation on a
@@ -222,6 +221,9 @@ exact Delivered evidence returns `approval.consent_undelivered`. Treat
 and never as a transient error to retry blindly.
 Call `stellar_approval_status` with `approval_id` to read the approval's state.
 The call consumes nothing and grants no signing authority.
+Keep the approval nonce to yourself: whoever sends it can release the approved
+action once, and receives the signature of a SEP-43 call or the payload of an
+x402 payment.
 
 ## Mainnet actions and refusal recovery
 
@@ -305,11 +307,11 @@ The wallet signs x402 v2 Exact Stellar payments without submitting:
 identity gate against a `home_domain` first; `stellar_x402_parse_receipt` decodes
 the settlement receipt. See [protocols.md](protocols.md) for the flow.
 
-Under RequireApproval, call either payment tool without approval arguments to obtain pending approval.
-After the operator approves, repeat the same request with both approval arguments.
+Under RequireApproval, call either payment tool without `approval_nonce` to obtain pending approval.
+After the operator approves, repeat the same request with `approval_nonce`.
 On a protected profile both calls carry the same `business_id`.
 Keep the authenticated home domain unchanged. Mainnet Allow without proof pays in one call; a supplied proof must verify.
-Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
+Supply `approval_nonce` when the policy requires approval, on either network.
 See [x402](mcp.md#x402) for the approval rules.
 
 ## Sponsored MPP charges

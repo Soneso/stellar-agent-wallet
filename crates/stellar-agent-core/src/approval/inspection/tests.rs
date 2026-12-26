@@ -10,6 +10,7 @@ use crate::approval::{
     PENDING_ATTESTATION_VERSION, PROTECTED_ATTESTATION_VERSION,
     PROTECTED_INTENT_ATTESTATION_VERSION, fixtures, protected_fixtures::*, witness::*,
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serial_test::serial;
 use stellar_agent_test_support::webauthn::{TestAuthenticator, fixture_authenticator};
 

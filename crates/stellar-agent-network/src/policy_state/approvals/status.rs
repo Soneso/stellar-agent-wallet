@@ -5,7 +5,9 @@ use std::path::Path;
 use serde_json::{Value, json};
 use stellar_agent_core::approval::{
     ApprovalKind, AttestationBinding, PendingApproval,
-    inspection::{InspectionEntry, inspect_stored_approval, read_pending_approval},
+    inspection::{
+        InspectionEntry, inspect_stored_approval, read_live_rejection, read_pending_approval,
+    },
     presence::approval_view_subject,
     subject::SubjectKind,
 };
@@ -78,19 +80,31 @@ impl<'a> ApprovalStatusSnapshot<'a> {
     /// Projects the retained durable record, falling back to a strictly loaded
     /// inbox only when no durable record remains. Proof material stays private.
     ///
+    /// A durable record knows no rejection, so a live one is read from the inbox
+    /// for a record that still waits for consent. It only informs: a commit
+    /// decides by its own checks.
+    ///
     /// # Errors
-    /// Returns `approval.unknown` for absent nonces and `approval.store_open_failed`
-    /// for every inbox opening failure. Verification failures remain view fields.
+    /// Without a durable record of `nonce`, returns `approval.unknown` for an
+    /// absent inbox entry and `approval.store_open_failed` for an inbox that does
+    /// not open. Verification failures remain view fields.
     pub fn inspect(mut self, nonce: &str, inbox: &Path) -> Result<Value, WalletError> {
         if let Some(wire) = &mut self.wire {
             Approvals::prune(wire, self.now_ms);
             if let Some(record) = records(wire).iter().find(|record| record.nonce == nonce) {
                 let expiry = record.expiry();
+                let waiting = record.state == ApprovalState::Pending
+                    && self.now_ms < expiry
+                    && record.consent.is_none();
+                let rejection = waiting
+                    .then(|| read_live_rejection(inbox, nonce, self.now_ms))
+                    .flatten();
                 let state = match record.state {
                     ApprovalState::Consumed => "consumed",
                     ApprovalState::Revoked => "revoked",
                     ApprovalState::Pending if self.now_ms >= expiry => "expired",
                     ApprovalState::Pending if record.consent.is_some() => "attested",
+                    ApprovalState::Pending if rejection.is_some() => "rejected",
                     ApprovalState::Pending => "pending",
                 };
                 let mut view = json!({
@@ -100,7 +114,9 @@ impl<'a> ApprovalStatusSnapshot<'a> {
                     "binding": binding(record.subject_kind),
                     "reusable": false, "reuse_kind": "none",
                 });
-                if record.state == ApprovalState::Pending {
+                if let Some(rejection) = &rejection {
+                    view["rejected_at_ms"] = rejection.created_at_unix_ms.into();
+                } else if record.state == ApprovalState::Pending {
                     view["subject_digest"] =
                         stellar_agent_core::hex::encode(&record.subject).into();
                 }
@@ -156,7 +172,9 @@ impl<'a> ApprovalStatusSnapshot<'a> {
                 let facts = ApprovalStatus::facts(record.clone(), self.profile);
                 verification(
                     &mut view,
-                    InspectionEntry::Durable(&facts),
+                    rejection
+                        .as_ref()
+                        .map_or(InspectionEntry::Durable(&facts), InspectionEntry::Pending),
                     self.now_ms,
                     self.name,
                     self.profile,

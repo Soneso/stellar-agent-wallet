@@ -51,8 +51,10 @@
 //!   answer or `--yes`; a protected profile runs the presence ceremony with no
 //!   prompt.
 //! - **Standard testnet MCP `_commit` verifier**: calls [`verify_attestation`]
-//!   for a version 4 scope with the caller-supplied attestation. Other scopes,
-//!   including retained protected consent, refuse with `policy.approval_required`.
+//!   for a version 4 scope with the attestation recorded in the entry. Other
+//!   scopes, including retained protected consent, refuse with
+//!   `policy.approval_required`. The commit of a rule proposal instead verifies
+//!   the attestation that its caller presents.
 //! - **Protected consent**: [`presence`](crate::approval::presence) issues a WebAuthn challenge for a
 //!   pending entry and verifies the assertion against the credential keys of
 //!   the owner-signed protected policy. The attester records a version 5
@@ -115,7 +117,7 @@ pub use attestation::{
     compute_trustline_clawback_opt_in_digest, envelope_sha256, protected_attestation_version,
     verify_attestation, verify_toolset_gate_attestation,
 };
-pub use context::{ApprovalContext, approve_hint};
+pub use context::{APPROVED_MESSAGE, ApprovalContext, approve_hint};
 pub use error::ApprovalError;
 pub use intent::{
     CLASSIC_INTENT_DIGEST_LABEL, ClassicIntent, IntentAsset, IntentBase, IntentDigest, IntentError,

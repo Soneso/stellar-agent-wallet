@@ -109,8 +109,8 @@ A live rejection uses `policy.approval_rejected`. On standard testnet a live con
 approval or an approval held by a submission receipt uses
 `policy.approval_consumed`, and expired tombstones use `policy.approval_required`.
 
-On a protected profile a commit verifies the presented attestation against the wallet's
-durable approval record, never against the approval inbox. A revoked approval
+On a protected profile a commit verifies the consent of the wallet's durable
+approval record, never of the approval inbox. A revoked approval
 returns `approval.revoked`. A verified approval whose queued consent has no
 delivered evidence returns `approval.consent_undelivered`. A submission receipt
 or a proof of another operation answers `policy.approval_consumed`. A repeated
@@ -208,8 +208,7 @@ Commit step: checks policy and fee cap, rebuilds and compares the envelope, obta
 - `nonce` (string): Base64 nonce from the simulate step. Required except on a protected commit of an intent stored under `business_id`.
 - `expires_at_unix_ms` (number): Expiry from the simulate step. Required as `nonce` is.
 - `envelope_xdr` (string): Base64 envelope from the simulate step. Required as `nonce` is.
-- `approval_nonce` (string, optional): Approval nonce from the simulate step's `approval` block. Required, with `approval_attestation`, when the simulate step reported that approval is required.
-- `approval_attestation` (string, optional): URL-safe base64 attestation that `stellar-agent approve` writes after the operator confirms.
+- `approval_nonce` (string, optional): Approval nonce from the simulate step's `approval` block. Required when the simulate step reported that approval is required.
 
 **Returns:** `{tx_hash, ledger, cross_check}` on success.
 
@@ -235,7 +234,7 @@ a new `business_id`. A mainnet action without an effective cap returns
 `network.envelope_unsigned`, `submission.tx_timeout`, `submission.tx_already_submitted`,
 `submission.hash_mismatch`, `submission.record_unavailable`.
 
-**Approval outcomes:** `policy.approval_required` means no valid approval was presented: retry the commit with `approval_nonce` and `approval_attestation` once the operator approves. `policy.approval_rejected` means the operator declined: stop retrying.
+**Approval outcomes:** `policy.approval_required` means that no valid approval is recorded: repeat the commit with `approval_nonce` once the operator approves. `policy.approval_rejected` means the operator declined: stop retrying.
 
 `cross_check` reports `passed` with `provider` and `ledger`, `skipped` with a
 reason, or `not_required` with reason `below_threshold`.
@@ -312,8 +311,7 @@ Canonical commits obtain one witness over the final rebuilt envelope, and exact-
 - `nonce` (string): Required except for a direct protected canonical commit under `business_id`; a canonical toolset continuation authenticates the original preparation nonce.
 - `expires_at_unix_ms` (number): Required with `nonce` and retains the original preparation expiry on a canonical toolset continuation.
 - `envelope_xdr` (string): Required with `nonce`; on a canonical toolset continuation it is the original preparation envelope authenticated as proof, while the rebuilt envelope is signed.
-- `approval_nonce` (string, optional): Approval nonce from the simulate step's `approval` block. Required, with `approval_attestation`, when the simulate step reported that approval is required.
-- `approval_attestation` (string, optional): URL-safe base64 attestation that `stellar-agent approve` writes after the operator confirms.
+- `approval_nonce` (string, optional): Approval nonce from the simulate step's `approval` block. Required when the simulate step reported that approval is required.
 
 **Returns:** `{tx_hash, ledger, cross_check, destination}` on success, plus `business_id` when the call names one. `destination` is the complete G, M or C address the sent envelope pays.
 
@@ -342,7 +340,7 @@ a new `business_id`. A mainnet action without an effective cap returns
 `network.envelope_signature_unverifiable`, `network.envelope_unsigned`, `submission.tx_timeout`,
 `submission.tx_already_submitted`, `submission.hash_mismatch`, `submission.record_unavailable`.
 
-**Approval outcomes:** `policy.approval_required` means no valid approval was presented: retry the commit with `approval_nonce` and `approval_attestation` once the operator approves. `policy.approval_rejected` means the operator declined: stop retrying.
+**Approval outcomes:** `policy.approval_required` means that no valid approval is recorded: repeat the commit with `approval_nonce` once the operator approves. `policy.approval_rejected` means the operator declined: stop retrying.
 
 `cross_check` reports `passed` with `provider` and `ledger`, `skipped` with a
 reason, or `not_required` with reason `below_threshold`.
@@ -374,8 +372,7 @@ Commit step for `stellar_claim`: checks policy, eligibility and fee cap, rebuild
 - `nonce` (string): Base64 nonce from the simulate step. Required except on a protected commit of an intent stored under `business_id`.
 - `expires_at_unix_ms` (number): Expiry from the simulate step. Required as `nonce` is.
 - `envelope_xdr` (string): Base64 envelope from the simulate step. Required as `nonce` is.
-- `approval_nonce` (string, optional): Approval nonce from the simulate step's `approval` block. Required, with `approval_attestation`, when the simulate step reported that approval is required.
-- `approval_attestation` (string, optional): URL-safe base64 attestation that `stellar-agent approve` writes after the operator confirms.
+- `approval_nonce` (string, optional): Approval nonce from the simulate step's `approval` block. Required when the simulate step reported that approval is required.
 
 **Returns:** `{tx_hash, ledger, cross_check}` on success.
 
@@ -427,7 +424,7 @@ a new `business_id`. A mainnet action without an effective cap returns
 `submission.tx_timeout`, `submission.tx_already_submitted`, `submission.hash_mismatch`,
 `submission.record_unavailable`.
 
-**Approval outcomes:** `policy.approval_required` means no valid approval was presented: retry the commit with `approval_nonce` and `approval_attestation` once the operator approves. `policy.approval_rejected` means the operator declined: stop retrying.
+**Approval outcomes:** `policy.approval_required` means that no valid approval is recorded: repeat the commit with `approval_nonce` once the operator approves. `policy.approval_rejected` means the operator declined: stop retrying.
 
 ## stellar_trustline
 
@@ -458,8 +455,7 @@ After compaction, pass the original envelope so the server can compare the holde
 - `nonce` (string): Base64 nonce from the simulate step. Required except on a protected commit of an intent stored under `business_id`.
 - `expires_at_unix_ms` (number): Expiry from the simulate step. Required as `nonce` is.
 - `envelope_xdr` (string): Base64 envelope from the simulate step. Required as `nonce` is. The commit derives the asset, issuer, and limit from it.
-- `approval_nonce` (string, optional): Approval nonce from the simulate step's `approval` block. Required, with `approval_attestation`, when the simulate step reported that approval is required.
-- `approval_attestation` (string, optional): URL-safe base64 attestation that `stellar-agent approve` writes after the operator confirms.
+- `approval_nonce` (string, optional): Approval nonce from the simulate step's `approval` block. Required when the simulate step reported that approval is required.
 
 **Returns:** `{tx_hash, ledger, cross_check}` on success.
 
@@ -501,7 +497,7 @@ a new `business_id`. A mainnet action without an effective cap returns
 Clawback re-check refusals use `trustline.gate_refused` or
 `trustline.clawback_opt_in_required`, as described above.
 
-**Approval outcomes:** `policy.approval_required` means no valid approval was presented: retry the commit with `approval_nonce` and `approval_attestation` once the operator approves. `policy.approval_rejected` means the operator declined: stop retrying.
+**Approval outcomes:** `policy.approval_required` means that no valid approval is recorded: repeat the commit with `approval_nonce` once the operator approves. `policy.approval_rejected` means the operator declined: stop retrying.
 
 ## stellar_transaction_status
 
@@ -607,11 +603,6 @@ All four SEP-43 signing tools require standard testnet. A mainnet profile refuse
 
 Both SEP-43 transaction tools, `stellar_sep43_sign_transaction` and `stellar_sep43_sign_and_submit_transaction`, decide each payment in a caller-supplied transaction under its payment tool's rule and charge the policy windows before the signer loads. The charge stands through a signer, signing or send failure, and repeated sign-only calls charge again. The pending row of the submitting tool and the `opaque_payload_signed` row of the sign-only tool carry the allowed payment legs. `stellar_sep43_sign_auth_entry` decides each token transfer its signer's account authorizes under the `stellar_pay_commit` rule, charges those payments and its own count before the signer loads, and records the legs in its `opaque_payload_signed` row; an approval requirement refuses with `policy.approval_required_unsupported`. The SEP-43 library interface itself evaluates no policy; this decision belongs to the MCP tools. An operation of another source account counts only when that account's signer set, read once per call, lists the wallet key; a failed read refuses with its own code.
 
-Both transaction tools accept two optional arguments for an approval requirement:
+Both transaction tools accept the optional `approval_nonce` of the approval response that a call repeats.
 
-| Argument | Meaning |
-| --- | --- |
-| `approval_nonce` | The `approval_nonce` of the approval response this call repeats. |
-| `approval_attestation` | The operator's attestation for that nonce, which `stellar-agent approve` records. |
-
-A transaction of one payment, path payment, account creation or trustline change that needs approval returns `{ "approval": { approval_nonce, profile, chain_id, expires_at_unix_ms, reason, instructions } }` and signs nothing. The repeat with the same `transaction_xdr` and both arguments signs and spends the approval. The sign-only tool spends it before it returns the signature. Any other shape refuses with `policy.approval_required_unsupported`.
+A transaction of one payment, path payment, account creation or trustline change that needs approval returns `{ "approval": { approval_nonce, profile, chain_id, expires_at_unix_ms, reason, instructions } }` and signs nothing. After the owner approves, the repeat with the same `transaction_xdr` and `approval_nonce` signs and spends the approval. Whoever sends the nonce receives the signature, so it belongs to the agent alone. The sign-only tool spends it before it returns the signature. Any other shape refuses with `policy.approval_required_unsupported`.

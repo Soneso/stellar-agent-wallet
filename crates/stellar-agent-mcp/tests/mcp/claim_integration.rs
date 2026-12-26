@@ -684,7 +684,6 @@ fn commit_args(
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     }
 }
@@ -1153,7 +1152,6 @@ async fn claim_commit_full_round_trip_succeeds_with_string_encoded_amount() {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     for field in ["balance_id", "source_account"] {
@@ -1343,7 +1341,6 @@ async fn claim_two_phase_round_trip_succeeds_under_satisfied_minimum_reserve_rul
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let commit_result = server
@@ -1435,7 +1432,6 @@ async fn claim_commit_denies_under_unsatisfied_minimum_reserve_rule() {
         expires_at_unix_ms: Some(u64::MAX),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let commit_result = server
@@ -1590,7 +1586,6 @@ async fn commit_endpoint_network_mismatch_refuses_without_burning_nonce() {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
 
@@ -1703,7 +1698,6 @@ async fn prepare_and_commit_send_the_primary_credential() {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let committed = server
@@ -1929,7 +1923,6 @@ async fn claim_commit_fee_above_cap_refuses() {
             expires_at_unix_ms: Some(expires_at_unix_ms),
             envelope_xdr: Some(envelope_xdr),
             approval_nonce: None,
-            approval_attestation: None,
             business_id: None,
         })
         .await
@@ -2264,7 +2257,6 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
         expires_at_unix_ms: Some(expires_at_unix_ms),
         envelope_xdr: Some(envelope_xdr),
         approval_nonce: None,
-        approval_attestation: None,
         business_id: None,
     };
     let server = if case == ClaimCase::Cap {
