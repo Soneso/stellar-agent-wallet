@@ -601,8 +601,6 @@ pub(crate) mod tests {
         reason = "test assertions"
     )]
 
-    use std::time::Duration;
-
     use serde_json::json;
     use sha2::{Digest as _, Sha256};
     use stellar_agent_core::asset_id::CanonicalAsset;
@@ -627,6 +625,7 @@ pub(crate) mod tests {
         PayWitnessInputs, PoolInitWitnessInputs, SacPayWitnessInputs, TrustlineObservation,
         TrustlineWitnessInputs,
     };
+    use super::super::timing_without_backoff;
     use super::*;
 
     fn address(n: u8) -> String {
@@ -1015,13 +1014,6 @@ pub(crate) mod tests {
         }
     }
 
-    fn timing() -> WitnessTiming {
-        WitnessTiming {
-            attempt_budget: Duration::from_millis(300),
-            retry_backoff: Duration::from_millis(1),
-        }
-    }
-
     /// The envelope check runs before the requirement rule: a value below the
     /// threshold needs no comparison, yet a mismatched envelope refuses.
     #[tokio::test]
@@ -1049,7 +1041,7 @@ pub(crate) mod tests {
             &good,
             &thresholds,
             "test",
-            timing(),
+            timing_without_backoff(),
         )
         .await
         .unwrap();
@@ -1062,7 +1054,7 @@ pub(crate) mod tests {
             &bad,
             &thresholds,
             "test",
-            timing(),
+            timing_without_backoff(),
         )
         .await
         .unwrap_err();
@@ -1134,7 +1126,7 @@ pub(crate) mod tests {
             &envelope_of(&tx, false),
             &thresholds,
             "test",
-            timing(),
+            timing_without_backoff(),
         )
         .await
         .unwrap();
@@ -1149,7 +1141,7 @@ pub(crate) mod tests {
             value,
             inputs,
             "test",
-            timing(),
+            timing_without_backoff(),
         )
         .await
         .unwrap();
@@ -1405,7 +1397,7 @@ pub(crate) mod tests {
                 &payment.envelope_xdr,
                 &thresholds,
                 "test",
-                timing(),
+                timing_without_backoff(),
             )
             .await;
             let requests = rpc_requests(&server).await;
@@ -1676,7 +1668,7 @@ pub(crate) mod tests {
                 payer: &payer,
             },
             "test",
-            timing(),
+            timing_without_backoff(),
         )
         .await
         .unwrap();
@@ -1758,7 +1750,7 @@ pub(crate) mod tests {
                 &envelope,
                 &thresholds,
                 "test",
-                timing(),
+                timing_without_backoff(),
             )
             .await
             .unwrap();
@@ -1833,7 +1825,7 @@ pub(crate) mod tests {
             &envelope,
             &thresholds,
             "test",
-            timing(),
+            timing_without_backoff(),
         )
         .await
         .unwrap();

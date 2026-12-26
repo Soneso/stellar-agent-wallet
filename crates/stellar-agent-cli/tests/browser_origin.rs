@@ -5703,6 +5703,11 @@ async fn browser_launch_timeout_terminates_and_reaps_started_process() {
 #[serial_test::parallel]
 async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
     use std::os::unix::fs::PermissionsExt as _;
+    /// Only ends a hang: these launches fail on their own, not on the limit.
+    /// It outlasts a slow first exec of a new script.
+    const LAUNCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+    /// The launch with an incomplete handoff waits for this whole limit, so it is short.
+    const EXPIRING_LAUNCH_LIMIT: std::time::Duration = std::time::Duration::from_millis(100);
     let attempt = browser::OwnedAttemptRoot::browser().unwrap();
     let executable = attempt.paths().root().join("chromium-fixture");
     let rules = "MAP control.invalid 127.0.0.1";
@@ -5724,8 +5729,8 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
     .unwrap();
     // The fixture records TMPDIR and its arguments before it publishes the staged handoff, as
     // Chromium writes DevToolsActivePort after start-up, so this launch cannot reap it first.
-    // The 100 ms launches below can reap it before its first line: macOS can delay the first
-    // exec of a new script past 100 ms.
+    // The arguments are read right after it: the later launches find a handoff already published,
+    // so they can reap the fixture while it writes them.
     std::fs::write(&staged, "1234\n/wrong/path").unwrap();
     let recorded = browser::launch_chromium_in_attempt(
         &executable,
@@ -5734,32 +5739,12 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
         &attempt.paths().tmp_dir(),
         &attempt.paths().chromium_tmp_dir(),
         Some(rules),
-        std::time::Duration::from_secs(30),
+        LAUNCH_LIMIT,
     )
     .await;
     assert!(
         matches!(recorded, Err(error) if error.category == "debug_port_invalid" && !error.cleanup_failed)
     );
-    for (contents, expected) in [
-        ("not-a-port\n/devtools/browser/id", "debug_port_invalid"),
-        ("0\n/devtools/browser/id", "debug_port_invalid"),
-        ("1234\n/wrong/path", "debug_port_invalid"),
-        ("1234\n", "step_timeout"),
-    ] {
-        std::fs::write(&handoff, contents).unwrap();
-        let result = browser::launch_chromium(
-            &executable,
-            attempt.paths().home(),
-            &attempt.paths().chromium_tmp_dir(),
-            Some(rules),
-            std::time::Duration::from_millis(100),
-        )
-        .await;
-        assert!(
-            matches!(result, Err(error) if error.category == expected && !error.cleanup_failed),
-            "{contents}"
-        );
-    }
     let args = std::fs::read_to_string(args_file).unwrap();
     assert!(
         args.lines()
@@ -5770,6 +5755,34 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
             .any(|arg| arg == format!("--user-data-dir={}", attempt.paths().home().display()))
     );
     assert!(args.lines().any(|arg| arg == "--remote-debugging-port=0"));
+    for (contents, limit, expected) in [
+        (
+            "not-a-port\n/devtools/browser/id",
+            LAUNCH_LIMIT,
+            "debug_port_invalid",
+        ),
+        (
+            "0\n/devtools/browser/id",
+            LAUNCH_LIMIT,
+            "debug_port_invalid",
+        ),
+        ("1234\n/wrong/path", LAUNCH_LIMIT, "debug_port_invalid"),
+        ("1234\n", EXPIRING_LAUNCH_LIMIT, "step_timeout"),
+    ] {
+        std::fs::write(&handoff, contents).unwrap();
+        let result = browser::launch_chromium(
+            &executable,
+            attempt.paths().home(),
+            &attempt.paths().chromium_tmp_dir(),
+            Some(rules),
+            limit,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(error) if error.category == expected && !error.cleanup_failed),
+            "{contents}"
+        );
+    }
     assert!(
         std::fs::read_dir(attempt.paths().chromium_tmp_dir())
             .unwrap()
@@ -5784,7 +5797,7 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
         attempt.paths().home(),
         &attempt.paths().tmp_dir(),
         None,
-        std::time::Duration::from_secs(1),
+        LAUNCH_LIMIT,
     )
     .await;
     assert!(
@@ -5795,7 +5808,7 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
         attempt.paths().home(),
         &attempt.paths().tmp_dir(),
         None,
-        std::time::Duration::from_secs(1),
+        LAUNCH_LIMIT,
     )
     .await;
     assert!(

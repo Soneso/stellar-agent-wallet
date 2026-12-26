@@ -25,6 +25,7 @@ mod common;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use serde_json::json;
@@ -540,23 +541,22 @@ async fn a_stale_number_is_recognized_in_every_form() {
 // Pool exhaustion (submit_pooled entry point)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `submit_pooled` returns `PoolExhausted` immediately when the pool is full.
-///
-/// Verifies that the error is returned without touching the RPC at all —
-/// no sendTransaction or getTransaction calls are made.
+/// `submit_pooled` returns `PoolExhausted` in its first poll when the pool is
+/// full, and the endpoint receives no request.
 #[tokio::test]
 async fn submit_pooled_pool_exhausted_no_rpc_call() {
-    // Use a loopback port that would refuse connections if contacted.
-    let client = StellarRpcClient::new("http://127.0.0.1:1").expect("URL parses");
-    let pool = make_pool_1().await;
+    let server = MockServer::start().await;
+    let client = StellarRpcClient::new(&server.uri()).expect("URL parses");
+    let pool = Arc::new(make_pool_1().await);
     let seed = mock_seed();
 
     // Drain the pool manually.
     let lease = pool.acquire().expect("must succeed");
 
-    let result = tokio::time::timeout(Duration::from_millis(20), async {
+    let full = Arc::clone(&pool);
+    let first_poll = crate::common::poll_once(async move {
         submit_pooled(
-            &pool,
+            &full,
             &client,
             &seed,
             TESTNET_PASSPHRASE,
@@ -566,14 +566,15 @@ async fn submit_pooled_pool_exhausted_no_rpc_call() {
             |_| Ok(()),
         )
         .await
-    })
-    .await
-    .expect("submit_pooled on exhausted pool must return IMMEDIATELY");
-
+    });
     assert!(
-        matches!(result, Err(PoolError::PoolExhausted { .. })),
-        "must be PoolExhausted, got: {result:?}"
+        matches!(
+            first_poll,
+            Poll::Ready(Err(PoolError::PoolExhausted { .. }))
+        ),
+        "the first poll must refuse, got: {first_poll:?}"
     );
+    assert!(rpc_requests(&server).await.is_empty(), "no request");
 
     pool.release(lease, TerminalOutcome::Failed);
 }

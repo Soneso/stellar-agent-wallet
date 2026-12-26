@@ -353,13 +353,6 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn timing() -> WitnessTiming {
-        WitnessTiming {
-            attempt_budget: Duration::from_millis(300),
-            retry_backoff: Duration::from_millis(1),
-        }
-    }
-
     async fn oracle_with_network(passphrase: &str) -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -384,11 +377,14 @@ pub(crate) mod tests {
 
     use crate::poll_test_support::rpc_methods as methods;
 
-    async fn witness_from(server: &MockServer) -> Result<CrossCheckOutcome, WalletError> {
+    async fn witness_within(
+        server: &MockServer,
+        timing: WitnessTiming,
+    ) -> Result<CrossCheckOutcome, WalletError> {
         let envelope = envelope(100);
         let primary = primary();
         prepare(&profile(server))
-            .witness_with_timing(inputs(&envelope, &primary), timing())
+            .witness_with_timing(inputs(&envelope, &primary), timing)
             .await
     }
 
@@ -441,7 +437,7 @@ pub(crate) mod tests {
         let envelope = envelope(100);
         let primary = primary();
         let outcome = prepare(&profile(&server))
-            .witness_with_timing(inputs(&envelope, &primary), timing())
+            .witness_with_timing(inputs(&envelope, &primary), timing_without_backoff())
             .await
             .unwrap();
         let witness = outcome.witness().unwrap();
@@ -499,7 +495,9 @@ pub(crate) mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         for passphrase in ["Test SDF Future Network ; October 2022", MAINNET_PASSPHRASE] {
             let server = oracle_with_network(passphrase).await;
-            let error = witness_from(&server).await.unwrap_err();
+            let error = witness_within(&server, timing_without_backoff())
+                .await
+                .unwrap_err();
             assert_unavailable(&error, |reason| {
                 matches!(reason, Reason::IdentityNetworkMismatch { .. })
             });
@@ -510,6 +508,10 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn soroban_witness_identity_timeout_is_identity_unavailable() {
+        /// The test waits for this whole budget, so it is short.
+        const EXPIRING_BUDGET: Duration = Duration::from_millis(300);
+        /// The answer leaves after the budget has ended.
+        const IDENTITY_DELAY: Duration = Duration::from_millis(900);
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -523,11 +525,15 @@ pub(crate) mod tests {
                     ),
                 )
                 .respond(request)
-                .set_delay(Duration::from_millis(900))
+                .set_delay(IDENTITY_DELAY)
             })
             .mount(&server)
             .await;
-        let error = witness_from(&server).await.unwrap_err();
+        let timing = WitnessTiming {
+            attempt_budget: EXPIRING_BUDGET,
+            ..timing_without_backoff()
+        };
+        let error = witness_within(&server, timing).await.unwrap_err();
         assert_unavailable(&error, |reason| {
             matches!(reason, Reason::IdentityUnavailable { .. })
         });
@@ -547,7 +553,9 @@ pub(crate) mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         for status in [401, 403] {
             let server = oracle_answering(ResponseTemplate::new(status)).await;
-            let error = witness_from(&server).await.unwrap_err();
+            let error = witness_within(&server, timing_without_backoff())
+                .await
+                .unwrap_err();
             assert_eq!(error.code(), "network.rpc_credential_refused");
             assert_eq!(
                 error.to_string(),
@@ -572,7 +580,9 @@ pub(crate) mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let server =
             oracle_answering(FailingThen::new(2, 503, answer(&[entry()], PRIMARY_LEDGER))).await;
-        let outcome = witness_from(&server).await.unwrap();
+        let outcome = witness_within(&server, timing_without_backoff())
+            .await
+            .unwrap();
         assert!(outcome.witness().is_some());
         assert_eq!(
             methods(&server).await,
@@ -600,7 +610,9 @@ pub(crate) mod tests {
             answer(&[entry()], PRIMARY_LEDGER + 4),
         ))
         .await;
-        let outcome = witness_from(&server).await.unwrap();
+        let outcome = witness_within(&server, timing_without_backoff())
+            .await
+            .unwrap();
         assert_eq!(
             outcome.witness().unwrap().oracle_ledger(),
             PRIMARY_LEDGER + 4
@@ -624,7 +636,9 @@ pub(crate) mod tests {
             answer(&[entry()], PRIMARY_LEDGER),
         ))
         .await;
-        let error = witness_from(&server).await.unwrap_err();
+        let error = witness_within(&server, timing_without_backoff())
+            .await
+            .unwrap_err();
         assert_unavailable(&error, |reason| {
             matches!(
                 reason,
@@ -665,7 +679,9 @@ pub(crate) mod tests {
             .respond_with(EchoIdResponder::new(answer(&[entry()], PRIMARY_LEDGER)))
             .mount(&server)
             .await;
-        let error = witness_from(&server).await.unwrap_err();
+        let error = witness_within(&server, timing_without_backoff())
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 error,
@@ -694,7 +710,9 @@ pub(crate) mod tests {
             ResponseTemplate::new(404),
         ] {
             let server = oracle_answering(body).await;
-            let error = witness_from(&server).await.unwrap_err();
+            let error = witness_within(&server, timing_without_backoff())
+                .await
+                .unwrap_err();
             assert_unavailable(&error, |reason| {
                 matches!(reason, Reason::InvalidAnswer { .. })
             });
@@ -718,7 +736,9 @@ pub(crate) mod tests {
         bad_value["results"][0]["xdr"] = json!("not-xdr");
         for body in [bad_auth, bad_value] {
             let server = oracle_answering(EchoIdResponder::new(body)).await;
-            let error = witness_from(&server).await.unwrap_err();
+            let error = witness_within(&server, timing_without_backoff())
+                .await
+                .unwrap_err();
             assert_unavailable(&error, |reason| {
                 matches!(reason, Reason::InvalidAnswer { .. })
             });
@@ -788,7 +808,8 @@ pub(crate) mod tests {
                 (&simulation_error, "simulation.divergence"),
                 (&rpc_error, "network.witness_unavailable"),
             ] {
-                let (result, logs) = wallet_logs(filter, witness_from(server)).await;
+                let (result, logs) =
+                    wallet_logs(filter, witness_within(server, timing_without_backoff())).await;
                 let error = result.unwrap_err();
                 assert_eq!(error.code(), code);
                 let text = format!("{error} {error:?}");

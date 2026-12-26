@@ -4082,18 +4082,6 @@ async fn post_admission_failure_keeps_spend() {
             seed = seed.wrapping_add(1);
             let profile_name = format!("x402-keep-{seed:x}-{}", tool.name());
             let payer = gstrkey_for_seed([seed; 32]);
-            let _budget = if matches!(
-                failure,
-                Failure::PreAdmissionUnhealthy | Failure::PreAdmissionStale
-            ) {
-                Some(
-                    stellar_agent_network::operational::set_readiness_budget_for_test(
-                        std::time::Duration::from_millis(300),
-                    ),
-                )
-            } else {
-                None
-            };
             let mut fixture = fixture(&profile_name, [seed; 32], |rpc| match failure {
                 Failure::PreAdmissionIdentity => {
                     rpc.network = NetworkAnswer::Passphrase(FUTURENET_PASSPHRASE);

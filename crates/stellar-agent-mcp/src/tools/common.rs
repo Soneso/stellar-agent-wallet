@@ -11244,8 +11244,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Shared wall-clock cell read by `mainnet::MainnetRpc` responders mounted on
-    /// the owning thread; `None` inside reads the host clock.
+    /// Shared wall-clock cell read by the responders of the RPC and SEP-10
+    /// doubles mounted on the owning thread; `None` inside reads the host clock.
     pub(crate) type WallClockSlot =
         Arc<std::sync::Mutex<Option<Arc<dyn stellar_agent_core::timefmt::Clock>>>>;
 
@@ -11253,8 +11253,29 @@ pub(crate) mod tests {
         static FIXTURE_WALL_CLOCK: WallClockSlot = Arc::new(std::sync::Mutex::new(None));
     }
 
-    /// Restores the thread-local wall clock and the wall clock of every
-    /// `MainnetRpc` responder mounted through `mount_rpc` from this thread on drop.
+    /// The wall-clock cell of this thread, for a responder that answers on
+    /// another one.
+    pub(crate) fn fixture_wall_clock() -> WallClockSlot {
+        FIXTURE_WALL_CLOCK.with(Arc::clone)
+    }
+
+    /// The time of the clock in `slot` in Unix seconds. Without a clock there it
+    /// is the calling thread's wall clock.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the clock fails: a double has no time to answer with.
+    pub(crate) fn wall_clock_secs(slot: &WallClockSlot) -> u64 {
+        let clock = slot.lock().unwrap().clone();
+        let now_ms = match clock {
+            Some(clock) => clock.now_unix_ms(),
+            None => stellar_agent_core::timefmt::now_unix_ms(),
+        };
+        now_ms.expect("the clock of a double gives the time") / 1_000
+    }
+
+    /// Restores the thread-local wall clock and the wall clock of every RPC and
+    /// SEP-10 double mounted from this thread on drop.
     #[must_use = "the override lasts only while the guard lives"]
     pub(crate) struct WallClockGuard {
         _core: stellar_agent_core::timefmt::test_clock::Guard,
@@ -11269,7 +11290,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Installs `clock` on this thread and on every `MainnetRpc` mounted through `mount_rpc`
+    /// Installs `clock` on this thread and on every RPC and SEP-10 double mounted
     /// from this thread, whether mounted before or after this call, until
     /// the guard drops. Dropping the guard restores the previous clock on
     /// this thread and on every still-mounted responder.
@@ -11286,8 +11307,8 @@ pub(crate) mod tests {
     }
 
     /// Holds the wall, authorization and policy clocks at one instant until
-    /// dropped. The wall clock also drives the RPC doubles the calling
-    /// thread mounted.
+    /// dropped. The wall clock also drives the RPC and SEP-10 doubles the
+    /// calling thread mounted.
     pub(crate) struct FrozenInstant {
         wall_ms: Arc<std::sync::atomic::AtomicU64>,
         _wall: WallClockGuard,
@@ -13936,20 +13957,7 @@ pub(crate) mod tests {
                 if fixed != 0 {
                     return fixed;
                 }
-                let clock = self.control.wall_clock.lock().unwrap().clone();
-                let now_ms = match clock {
-                    Some(clock) => clock.now_unix_ms(),
-                    None => stellar_agent_core::timefmt::now_unix_ms(),
-                };
-                now_ms.map_or_else(
-                    |_| {
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap()
-                            .as_secs()
-                    },
-                    |ms| ms / 1_000,
-                )
+                wall_clock_secs(&self.control.wall_clock)
             }
 
             fn state(&self) -> serde_json::Value {
@@ -14465,7 +14473,7 @@ pub(crate) mod tests {
 
         pub(crate) async fn mount_rpc(f: &Fixture, rpc: &wiremock::MockServer) -> Arc<RpcControl> {
             let control = Arc::new(RpcControl {
-                wall_clock: FIXTURE_WALL_CLOCK.with(Arc::clone),
+                wall_clock: fixture_wall_clock(),
                 ..RpcControl::default()
             });
             wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -16836,6 +16844,8 @@ pub(crate) mod tests {
         #[serial_test::serial(keyring)]
         #[serial_test::serial]
         async fn fixture_wall_clock_drives_mounted_responders_and_restores_real_time() {
+            use crate::tools::sep10_double::{CHALLENGE_VALID_BEFORE_SECS, Sep10Double};
+
             let real_before = stellar_agent_core::timefmt::now_unix_ms().unwrap();
             let frozen_ms = real_before - 90_000;
             let frozen_secs = frozen_ms / 1_000;
@@ -16843,6 +16853,7 @@ pub(crate) mod tests {
             let rpc_before = wiremock::MockServer::start().await;
             let f = Fixture::new(|raw| raw);
             let _control_before = mount_rpc(&f, &rpc_before).await;
+            let login = Sep10Double::start().await;
             let client_before =
                 stellar_agent_network::StellarRpcClient::new(&rpc_before.uri()).unwrap();
 
@@ -16858,6 +16869,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
             assert_eq!(report_before.close_time_unix, frozen_secs);
+
+            // The login double dates its challenge with the same clock.
+            let challenge = login.challenge(f.envelope.source()).await;
+            let stellar_xdr::Preconditions::Time(bounds) = challenge.cond else {
+                panic!("the challenge carries time bounds")
+            };
+            assert_eq!(bounds.min_time.0 + CHALLENGE_VALID_BEFORE_SECS, frozen_secs);
 
             // A responder mounted while the guard lives follows the same clock.
             let rpc_during = wiremock::MockServer::start().await;
@@ -21909,14 +21927,34 @@ pub(crate) mod tests {
             assert_eq!(run.simulations(), 1, "no signed simulation");
         }
 
-        /// The `x402_payment_authorized` rows of the fixture's audit log.
-        pub(crate) fn x402_authorized_rows(f: &Fixture) -> Vec<serde_json::Value> {
-            std::fs::read_to_string(&f.server.security_profile().audit_log_path)
-                .unwrap_or_default()
-                .lines()
-                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-                .filter(|row| row["kind"] == "x402_payment_authorized")
+        /// Every row of the fixture's audit log, in order. The first row creates
+        /// the log, so a missing file holds no rows.
+        ///
+        /// # Panics
+        ///
+        /// Panics on every other read error and on a line that is not JSON.
+        pub(crate) fn audit_rows(f: &Fixture) -> Vec<serde_json::Value> {
+            let path = &f.server.security_profile().audit_log_path;
+            let log = match std::fs::read_to_string(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                read => read.expect("the audit log is readable"),
+            };
+            log.lines()
+                .map(|line| serde_json::from_str(line).unwrap())
                 .collect()
+        }
+
+        /// The `x402_payment_authorized` rows of the fixture's audit log.
+        ///
+        /// # Panics
+        ///
+        /// Panics when the log has no row at all. Each caller asks after a call
+        /// that writes a row, so a missing or empty log proves nothing.
+        pub(crate) fn x402_authorized_rows(f: &Fixture) -> Vec<serde_json::Value> {
+            let mut rows = audit_rows(f);
+            assert!(!rows.is_empty(), "the call before wrote an audit row");
+            rows.retain(|row| row["kind"] == "x402_payment_authorized");
+            rows
         }
 
         /// Asserts that the reply `message` ends with the sentence naming the
@@ -25565,11 +25603,12 @@ pub(super) mod restricted_nonce_tests {
     #[serial_test::serial]
     async fn x402_early_deadline_accumulates_across_w_and_entry() {
         use base64::Engine as _;
-        use std::collections::VecDeque;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::{Arc, Mutex, mpsc};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
-        use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
+        use stellar_agent_test_support::timing::{
+            AnswerHolds, ClockHold, HeldStep, drive_held_answers,
+        };
         use stellar_xdr::{
             AccountId, HostFunction, LedgerFootprint, Limits, OperationBody, PublicKey,
             ReadXdr as _, ScAddress, ScVal, SorobanAddressCredentials, SorobanAuthorizationEntry,
@@ -25581,17 +25620,17 @@ pub(super) mod restricted_nonce_tests {
         use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
         const FIXED_NOW_SECS: u64 = 1_750_000_000;
-
-        struct RpcGate {
-            expected_method: &'static str,
-            arrived: Arc<AtomicBool>,
-            release: Mutex<Option<mpsc::Receiver<()>>>,
-        }
+        /// The readiness budget the W probe and the entry share.
+        const SHARED_BUDGET: Duration = Duration::from_millis(700);
+        /// Two of these answers fit [`SHARED_BUDGET`], three exceed it.
+        const SLOW_ANSWER: Duration = Duration::from_millis(250);
+        /// Three of these answers fit [`SHARED_BUDGET`].
+        const FAST_ANSWER: Duration = Duration::from_millis(50);
 
         struct EarlyDelayRpc {
             payer: ScAddress,
             now_s: u64,
-            gates: Arc<Mutex<VecDeque<RpcGate>>>,
+            holds: AnswerHolds,
             sim_count: Arc<AtomicUsize>,
         }
 
@@ -25599,24 +25638,7 @@ pub(super) mod restricted_nonce_tests {
             fn respond(&self, request: &Request) -> ResponseTemplate {
                 let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
                 let rpc_method = body["method"].as_str().unwrap();
-                let gate = {
-                    let mut queue = self.gates.lock().unwrap();
-                    if queue
-                        .front()
-                        .is_some_and(|next| next.expected_method == rpc_method)
-                    {
-                        queue.pop_front()
-                    } else {
-                        None
-                    }
-                };
-                if let Some(gate) = gate {
-                    gate.arrived.store(true, Ordering::SeqCst);
-                    let rx = gate.release.lock().unwrap().take();
-                    if let Some(rx) = rx {
-                        let _ = rx.recv();
-                    }
-                }
+                self.holds.hold(rpc_method);
                 let now_s = self.now_s;
                 let answer = |result: serde_json::Value| {
                     ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -25717,66 +25739,6 @@ pub(super) mod restricted_nonce_tests {
             }
         }
 
-        async fn drive_early_steps<F>(
-            label: &str,
-            gates: &Mutex<VecDeque<RpcGate>>,
-            steps: &[(&'static str, Duration)],
-            call: F,
-        ) -> rmcp::model::CallToolResult
-        where
-            F: std::future::Future<Output = Result<rmcp::model::CallToolResult, rmcp::ErrorData>>,
-        {
-            let mut planned = Vec::with_capacity(steps.len());
-            {
-                let mut queue = gates.lock().unwrap();
-                queue.clear();
-                for &(rpc_method, advance) in steps {
-                    let arrived = Arc::new(AtomicBool::new(false));
-                    let (tx, rx) = mpsc::channel();
-                    queue.push_back(RpcGate {
-                        expected_method: rpc_method,
-                        arrived: Arc::clone(&arrived),
-                        release: Mutex::new(Some(rx)),
-                    });
-                    planned.push((rpc_method, advance, arrived, tx));
-                }
-            }
-            let start = tokio::time::Instant::now();
-            let mut expected_elapsed = Duration::ZERO;
-            let result = drive_call(call, |probe| async move {
-                for (idx, (rpc_method, advance, arrived, release)) in
-                    planned.into_iter().enumerate()
-                {
-                    let step_name = format!("{label} step {} ({rpc_method})", idx + 1);
-                    wait_until(&step_name, || {
-                        arrived.load(Ordering::SeqCst) || probe.finished()
-                    })
-                    .await;
-                    assert!(
-                        !probe.finished(),
-                        "{label}: finished before step {} ({rpc_method}) arrived",
-                        idx + 1
-                    );
-                    assert_eq!(
-                        tokio::time::Instant::now(),
-                        start + expected_elapsed,
-                        "{label}: clock drifted before step {} ({rpc_method})",
-                        idx + 1
-                    );
-                    tokio::time::advance(advance).await;
-                    expected_elapsed += advance;
-                    let _ = release.send(());
-                }
-            })
-            .await
-            .unwrap();
-            assert!(
-                gates.lock().unwrap().is_empty(),
-                "{label}: all gated early-phase RPCs must have been reached"
-            );
-            result
-        }
-
         let _hold = ClockHold::new();
         let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
             stellar_agent_core::timefmt::MockClock::new(|| Ok(FIXED_NOW_SECS * 1_000)),
@@ -25794,7 +25756,7 @@ pub(super) mod restricted_nonce_tests {
         .to_string()
         .to_string();
 
-        let gates = Arc::new(Mutex::new(VecDeque::new()));
+        let holds = AnswerHolds::default();
         let sim_count = Arc::new(AtomicUsize::new(0));
         let rpc = MockServer::start().await;
         Mock::given(method("POST"))
@@ -25803,7 +25765,7 @@ pub(super) mod restricted_nonce_tests {
                     pk.0,
                 )))),
                 now_s: FIXED_NOW_SECS,
-                gates: Arc::clone(&gates),
+                holds: holds.clone(),
                 sim_count: Arc::clone(&sim_count),
             })
             .mount(&rpc)
@@ -25876,21 +25838,18 @@ pub(super) mod restricted_nonce_tests {
         })
         .to_string();
 
-        // Shared 700 ms budget: W probe (250 ms) + entry getNetwork (250 ms) +
-        // entry getHealth (250 ms) = 750 ms > 700 ms, while W alone (250 ms) and
-        // entry alone (500 ms) each fit under 700 ms.
-        let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
-            Duration::from_millis(700),
-        );
+        // The W probe takes one answer, the entry two: getNetwork and getHealth.
+        let _budget =
+            stellar_agent_network::operational::set_readiness_budget_for_test(SHARED_BUDGET);
         let over_steps = [
-            ("getNetwork", Duration::from_millis(250)),
-            ("getNetwork", Duration::from_millis(250)),
-            ("getHealth", Duration::from_millis(250)),
+            HeldStep::new("getNetwork", SLOW_ANSWER),
+            HeldStep::new("getNetwork", SLOW_ANSWER),
+            HeldStep::new("getHealth", SLOW_ANSWER),
         ];
 
-        let create_over = drive_early_steps(
+        let create_over = drive_held_answers(
             "create_over",
-            &gates,
+            &holds,
             &over_steps,
             server.call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
                 approval_nonce: None,
@@ -25900,7 +25859,8 @@ pub(super) mod restricted_nonce_tests {
                 business_id: None,
             }),
         )
-        .await;
+        .await
+        .unwrap();
         let (code, _, text) = assert_business_envelope(&create_over);
         assert_eq!(
             code, "network.endpoint_not_ready",
@@ -25908,9 +25868,9 @@ pub(super) mod restricted_nonce_tests {
         );
         assert_eq!(sim_count.load(Ordering::SeqCst), 0);
 
-        let auth_over = drive_early_steps(
+        let auth_over = drive_held_answers(
             "auth_over",
-            &gates,
+            &holds,
             &over_steps,
             server.call_stellar_x402_authenticated_payment(
                 crate::server::X402AuthenticatedPaymentArgs {
@@ -25923,7 +25883,8 @@ pub(super) mod restricted_nonce_tests {
                 },
             ),
         )
-        .await;
+        .await
+        .unwrap();
         let (code, _, text) = assert_business_envelope(&auth_over);
         assert_eq!(
             code, "network.endpoint_not_ready",
@@ -25931,15 +25892,15 @@ pub(super) mod restricted_nonce_tests {
         );
         assert_eq!(sim_count.load(Ordering::SeqCst), 0);
 
-        // Control: fast delays (50 ms each, 150 ms total < 700 ms) succeed on both tools.
+        // Control: three fast answers succeed on both tools.
         let control_steps = [
-            ("getNetwork", Duration::from_millis(50)),
-            ("getNetwork", Duration::from_millis(50)),
-            ("getHealth", Duration::from_millis(50)),
+            HeldStep::new("getNetwork", FAST_ANSWER),
+            HeldStep::new("getNetwork", FAST_ANSWER),
+            HeldStep::new("getHealth", FAST_ANSWER),
         ];
-        let create_ok = drive_early_steps(
+        let create_ok = drive_held_answers(
             "create_ok",
-            &gates,
+            &holds,
             &control_steps,
             server.call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
                 approval_nonce: None,
@@ -25949,12 +25910,13 @@ pub(super) mod restricted_nonce_tests {
                 business_id: None,
             }),
         )
-        .await;
+        .await
+        .unwrap();
         assert_ne!(create_ok.is_error, Some(true), "{create_ok:?}");
 
-        let auth_ok = drive_early_steps(
+        let auth_ok = drive_held_answers(
             "auth_ok",
-            &gates,
+            &holds,
             &control_steps,
             server.call_stellar_x402_authenticated_payment(
                 crate::server::X402AuthenticatedPaymentArgs {
@@ -25967,7 +25929,8 @@ pub(super) mod restricted_nonce_tests {
                 },
             ),
         )
-        .await;
+        .await
+        .unwrap();
         assert_ne!(auth_ok.is_error, Some(true), "{auth_ok:?}");
 
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);

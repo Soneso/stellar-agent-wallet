@@ -1718,9 +1718,6 @@ async fn cli_value_later_readiness_failure_blocks_signing() {
 async fn cli_value_readiness_before_account_matrix() {
     use stellar_agent_network::policy_state::{OperationStatus, PersistedWindowStore};
 
-    let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
-        std::time::Duration::from_millis(300),
-    );
     const NAMES: [[&str; 4]; 4] = [
         [
             "cli-rm-pay-u",

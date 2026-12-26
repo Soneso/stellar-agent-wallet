@@ -4,11 +4,13 @@
     reason = "test and benchmark fixture construction"
 )]
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::error::{SignedRequest, SubmissionError, WalletError};
 use stellar_agent_core::profile::{receipt::ReceiptStore, schema::Profile};
 use stellar_agent_network::{WalletSubmissionRecorder, policy_state::PersistedWindowStore};
 use stellar_agent_pool::PoolError;
+use stellar_agent_test_support::timing::HANG_LIMIT;
 
 pub struct RecorderFixture {
     pub dir: tempfile::TempDir,
@@ -114,6 +116,28 @@ impl RecorderFixture {
             stellar_agent_core::timefmt::now_unix_ms().unwrap(),
         )
     }
+}
+
+/// Polls `call` once and returns what that poll gave.
+///
+/// The poll runs on its own thread in the caller's runtime, so a poll that
+/// blocks fails the test instead of hanging it.
+#[allow(
+    dead_code,
+    clippy::expect_used,
+    reason = "only the submit tests poll a call by hand"
+)]
+pub fn poll_once<T: Send + 'static>(call: impl Future<Output = T> + Send + 'static) -> Poll<T> {
+    let runtime = tokio::runtime::Handle::current();
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _runtime = runtime.enter();
+        let poll = std::pin::pin!(call).poll(&mut Context::from_waker(Waker::noop()));
+        let _ = answer.send(poll);
+    });
+    answered
+        .recv_timeout(HANG_LIMIT)
+        .expect("one poll ends without blocking its thread")
 }
 
 /// Reports whether the network refused a submission because of a stale
