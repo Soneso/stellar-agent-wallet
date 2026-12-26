@@ -428,18 +428,18 @@ impl RedactionStrictSubscriber {
     /// # Panics
     ///
     /// Panics on the first detected forbidden byte sequence or generic secret
-    /// pattern in the captured subscriber output.
+    /// pattern in the captured subscriber output. The message gives the byte
+    /// offset and repeats neither the needle nor the capture.
+    #[allow(clippy::panic, reason = "a leak fails the calling test")]
     pub fn assert_clean(&self) {
         let captured = self.capture.captured();
         for needle in &self.forbidden {
             if needle.is_empty() {
                 continue;
             }
-            assert!(
-                memchr::memmem::find(&captured, needle.as_slice()).is_none(),
-                "captured logs contain forbidden plaintext: {}",
-                String::from_utf8_lossy(needle)
-            );
+            if let Some(offset) = memchr::memmem::find(&captured, needle) {
+                panic!("captured logs contain forbidden plaintext at offset {offset}");
+            }
         }
         crate::assert_no_secret_bytes(&captured);
     }
@@ -514,9 +514,16 @@ mod tests {
         strict.run(|| {
             tracing::info!("memo-secret");
         });
+        let offset = strict
+            .captured_str()
+            .find("memo-secret")
+            .expect("the event is captured");
 
-        let result = std::panic::catch_unwind(|| strict.assert_clean());
-        assert!(result.is_err());
+        let message = crate::tests::panic_message(|| strict.assert_clean());
+        assert_eq!(
+            message,
+            format!("captured logs contain forbidden plaintext at offset {offset}")
+        );
     }
 
     #[test]

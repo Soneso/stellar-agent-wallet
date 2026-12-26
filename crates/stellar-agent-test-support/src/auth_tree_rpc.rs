@@ -43,7 +43,9 @@ use stellar_xdr::{
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::method};
 
 use crate::send_transaction_hash_hex;
-use crate::signed_envelope::{get_network_result, ledger_entries_result_for};
+use crate::signed_envelope::{
+    FIXTURE_PROTOCOL_VERSION, get_network_result, ledger_entries_result_for,
+};
 
 /// The ledger sequence the endpoint reports as latest unless configured.
 const LATEST_LEDGER: u32 = 1000;
@@ -298,12 +300,12 @@ impl Respond for Responder {
             "getLatestLedger" if self.config.malformed_latest_ledger => json!({
                 "id": "ab".repeat(32),
                 "sequence": "not-a-ledger",
-                "protocolVersion": 27
+                "protocolVersion": FIXTURE_PROTOCOL_VERSION
             }),
             "getLatestLedger" => json!({
                 "id": "ab".repeat(32),
                 "sequence": self.reported_latest_ledger(),
-                "protocolVersion": 27
+                "protocolVersion": FIXTURE_PROTOCOL_VERSION
             }),
             "getLedgerEntries" => self.ledger_entries(&body),
             "simulateTransaction" => self.simulate(&body),
@@ -508,4 +510,40 @@ fn minimal_transaction_data() -> String {
     }
     .to_xdr_base64(Limits::none())
     .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::echo_id_responder::tests::post;
+    use crate::signed_envelope::TESTNET_PASSPHRASE;
+
+    /// A protocol version the wallet supports, written out here so that
+    /// a change of the fixture's version fails the test.
+    const EXPECTED_PROTOCOL_VERSION: u32 = 29;
+
+    #[tokio::test]
+    async fn network_and_latest_ledger_report_one_protocol_version() {
+        let normal = AuthTreeRpc::new(TESTNET_PASSPHRASE, ScAddress::default());
+        let malformed =
+            AuthTreeRpc::new(TESTNET_PASSPHRASE, ScAddress::default()).malformed_latest_ledger();
+        for (rpc, sequence) in [
+            (normal, json!(LATEST_LEDGER)),
+            (malformed, json!("not-a-ledger")),
+        ] {
+            let endpoint = rpc.start().await;
+            let request = |method| json!({"jsonrpc": "2.0", "id": 1, "method": method});
+            let network = post(&endpoint.server, request("getNetwork")).await;
+            let ledger = post(&endpoint.server, request("getLatestLedger")).await;
+            assert_eq!(
+                network["result"]["protocolVersion"],
+                EXPECTED_PROTOCOL_VERSION
+            );
+            assert_eq!(
+                ledger["result"]["protocolVersion"],
+                EXPECTED_PROTOCOL_VERSION
+            );
+            assert_eq!(ledger["result"]["sequence"], sequence);
+        }
+    }
 }

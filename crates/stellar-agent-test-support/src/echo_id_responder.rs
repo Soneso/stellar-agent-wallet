@@ -345,7 +345,7 @@ impl Respond for SubmissionEchoResponder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -378,7 +378,8 @@ mod tests {
         assert_eq!(resp["result"]["ok"], true);
     }
 
-    async fn post(server: &MockServer, body: serde_json::Value) -> serde_json::Value {
+    /// Posts `body` to `server` and returns its JSON answer.
+    pub(crate) async fn post(server: &MockServer, body: serde_json::Value) -> serde_json::Value {
         reqwest::Client::new()
             .post(server.uri())
             .json(&body)

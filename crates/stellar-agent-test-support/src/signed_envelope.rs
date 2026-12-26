@@ -68,6 +68,10 @@ const DEFAULT_BALANCE_STROOPS: i64 = 100_000_000_000;
 /// Ledger sequence reported alongside every entry.
 const FIXTURE_LEDGER_SEQ: u32 = 100;
 
+/// Protocol version a mocked endpoint reports, one the wallet supports, so a
+/// submit-path test passes the protocol rule without a warning.
+pub(crate) const FIXTURE_PROTOCOL_VERSION: u32 = 29;
+
 /// Returns the ed25519 public key bytes for `seed`.
 ///
 /// The seed is a test fixture, never a production key.
@@ -158,14 +162,13 @@ pub fn funded_issued_payment_envelope(
 
 /// Returns a `getNetwork` JSON-RPC result body reporting `passphrase`.
 ///
-/// The body reports protocol version 29, a version the wallet supports, so a
-/// submit-path test passes the protocol rule without a warning.
+/// The body reports a protocol version the wallet supports.
 #[must_use]
 pub fn get_network_result(passphrase: &str) -> Value {
     json!({
         "friendbotUrl": "https://friendbot.stellar.org",
         "passphrase": passphrase,
-        "protocolVersion": 29
+        "protocolVersion": FIXTURE_PROTOCOL_VERSION
     })
 }
 

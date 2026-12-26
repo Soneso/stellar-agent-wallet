@@ -112,6 +112,7 @@ pub fn capture_refusal(f: impl FnOnce()) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::panic_message;
 
     #[derive(Debug)]
     struct Leaf(&'static str);
@@ -147,18 +148,12 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        clippy::expect_used,
-        reason = "the test inspects a formatted panic payload"
-    )]
     fn marker_failure_reports_redacted_context_and_offset() {
         let marker = "MARKER_FIXTURE";
         let text = format!("{}{}{}{}", "a".repeat(60), marker, "é".repeat(3), marker);
-        let panic = std::panic::catch_unwind(|| {
+        let message = panic_message(|| {
             assert_no_marker_in_labeled_text("fixture stderr", &text, marker);
-        })
-        .expect_err("the marker fails the assertion");
-        let message = panic.downcast_ref::<String>().expect("formatted assertion");
+        });
         assert!(message.contains("byte offset 60"));
         assert!(message.contains(&format!("text length {}", text.len())));
         assert!(message.contains("fixture stderr"));
@@ -167,19 +162,13 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        clippy::expect_used,
-        reason = "the test inspects a formatted panic payload"
-    )]
     fn marker_crossing_context_edge_is_fully_redacted() {
         let marker = "EDGE_ONLY_MARKER_FIXTURE";
         for gap in 43..48 {
             let text = format!("{}{}{}{}", "é".repeat(30), marker, "x".repeat(gap), marker);
-            let panic = std::panic::catch_unwind(|| {
+            let message = panic_message(|| {
                 assert_no_marker_in_labeled_text(&format!("fixture {marker}"), &text, marker);
-            })
-            .expect_err("the marker fails the assertion");
-            let message = panic.downcast_ref::<String>().expect("formatted assertion");
+            });
             assert!(message.contains("byte offset 60"));
             assert!(message.contains("fixture [marker]"));
             assert!(!message.contains("EDGE"));
