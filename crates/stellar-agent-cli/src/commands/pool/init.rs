@@ -479,11 +479,7 @@ async fn initialize(
         .pool_master_key_id
         .clone()
         .unwrap_or_else(|| KeyringEntryRef::default_pool_master_key(name));
-    stellar_agent_core::profile::owner_key::refuse_policy_pin_coordinate(
-        &master,
-        "pool_master_key_id",
-    )?;
-    stellar_agent_core::profile::owner_key::refuse_installation_key_coordinate(
+    stellar_agent_core::profile::owner_key::refuse_reserved_key_coordinate(
         &master,
         "pool_master_key_id",
     )?;

@@ -79,17 +79,22 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use hmac::Hmac;
-use keyring_core::Entry as KeyringEntry;
 use sha2::Sha256;
+use stellar_agent_core::error::{ValidationError, WalletError};
+use stellar_agent_core::profile::owner_key::{self, OwnerKeyContext};
 use stellar_agent_core::profile::schema::KeyringEntryRef;
 use subtle::ConstantTimeEq as _;
 
+use crate::blocking_task::run_blocking;
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::counterparty::fetch::build_fetch_client;
 use crate::counterparty::fetch::fetch_stellar_toml;
 use crate::counterparty::lock::CacheLock;
 use crate::counterparty::parser::parse_minimal_sep1;
 use crate::counterparty::{CounterpartyError, CounterpartyResolver, StellarTomlBinding};
+use crate::keyring::{
+    random_secret_32, read_keyring_string, rotate_keyring_secret_32, write_secret_32,
+};
 
 /// Default TTL for cached `stellar.toml` entries (1 hour).
 pub const DEFAULT_TTL: Duration = Duration::from_secs(3600);
@@ -108,6 +113,10 @@ const HMAC_CONTEXT_LABEL: &[u8] = b"stellar-agent-counterparty/v2/stellar-toml-b
 
 /// Lock file name within the cache directory.
 const LOCK_FILE_NAME: &str = ".lock";
+
+/// Mode of the cache directory on Unix: only the owner lists, reads or writes it.
+#[cfg(unix)]
+const CACHE_DIR_MODE: u32 = 0o700;
 
 /// Cache file extension.
 const CACHE_FILE_EXT: &str = ".toml.cache";
@@ -135,14 +144,16 @@ const CACHE_FILE_EXT: &str = ".toml.cache";
 ///
 /// # Thread safety
 ///
-/// Concurrent refreshes sharing `cache_dir` compete for the advisory lock.
-/// Contention returns [`CounterpartyError::WriterLocked`] immediately.
-///
+/// Concurrent refreshes and key rotations sharing `cache_dir` compete for the
+/// advisory lock. Contention returns [`CounterpartyError::WriterLocked`]
+/// immediately.
 pub struct StellarTomlResolver {
-    /// Profile name used for the owner-key comparison.
+    /// Profile name that log events carry.
     profile_name: String,
     /// Profile reference shared with the rotation command.
     key_ref: KeyringEntryRef,
+    /// Owner coordinates whose public key the cache key must not equal.
+    owner: OwnerKeyContext,
     /// Filesystem directory where cache files are stored.
     cache_dir: PathBuf,
     /// Async HTTP client used only by the test-only base-URL fetch path; the
@@ -179,6 +190,8 @@ impl std::fmt::Debug for StellarTomlResolver {
 impl StellarTomlResolver {
     /// Creates a new resolver for the given profile.
     ///
+    /// `owner` names every place of the profile's owner public key, which
+    /// [`OwnerKeyContext::for_profile`] collects.
     /// Stores `cache_dir` and the caller's `ttl` without validating the directory.
     /// Refresh needs an existing writable directory to acquire its lock and write.
     /// Listing is empty without the directory; an existing one must be enumerable.
@@ -199,21 +212,25 @@ impl StellarTomlResolver {
     /// use std::time::Duration;
     /// use stellar_agent_network::counterparty::cache::StellarTomlResolver;
     ///
+    /// use stellar_agent_core::profile::owner_key::OwnerKeyContext;
     /// use stellar_agent_core::profile::schema::KeyringEntryRef;
     /// let key = KeyringEntryRef::default_counterparty_key("default");
+    /// let owner = OwnerKeyContext::for_profile_name("default");
     /// let resolver = StellarTomlResolver::new(
-    ///     "default", key, "/tmp/cache", Duration::from_secs(3600))
+    ///     "default", key, owner, "/tmp/cache", Duration::from_secs(3600))
     ///     .expect("resolver construction must succeed");
     /// ```
     pub fn new(
         profile_name: impl Into<String>,
         key_ref: KeyringEntryRef,
+        owner: OwnerKeyContext,
         cache_dir: impl Into<PathBuf>,
         ttl: Duration,
     ) -> Result<Self, CounterpartyError> {
         Ok(Self {
             profile_name: profile_name.into(),
             key_ref,
+            owner,
             cache_dir: cache_dir.into(),
             #[cfg(any(test, feature = "test-helpers"))]
             http_client: build_fetch_client()?,
@@ -226,6 +243,7 @@ impl StellarTomlResolver {
 
     /// Creates a resolver with a caller-provided HTTP client.
     ///
+    /// The owner key is the one at the default place of `profile_name`.
     /// Stores the client for the test base-URL path. This constructor leaves
     /// that override unset, so refresh uses the production fetch path.
     /// Available under `test` or `test-helpers` only.
@@ -255,8 +273,10 @@ impl StellarTomlResolver {
         ttl: Duration,
         http_client: reqwest::Client,
     ) -> Self {
+        let profile_name = profile_name.into();
         Self {
-            profile_name: profile_name.into(),
+            owner: OwnerKeyContext::for_profile_name(&profile_name),
+            profile_name,
             key_ref,
             cache_dir: cache_dir.into(),
             http_client,
@@ -291,6 +311,7 @@ impl StellarTomlResolver {
     /// Creates a resolver that fetches from a custom base URL instead of
     /// `https://<home_domain>`.
     ///
+    /// The owner key is the one at the default place of `profile_name`.
     /// Intended for integration tests that use `wiremock`.  The `base_url`
     /// replaces the `https://<home_domain>` prefix so that
     /// `https://testdomain.example/.well-known/stellar.toml` becomes
@@ -312,8 +333,10 @@ impl StellarTomlResolver {
         http_client: reqwest::Client,
         base_url: impl Into<String>,
     ) -> Self {
+        let profile_name = profile_name.into();
         Self {
-            profile_name: profile_name.into(),
+            owner: OwnerKeyContext::for_profile_name(&profile_name),
+            profile_name,
             key_ref,
             cache_dir: cache_dir.into(),
             http_client,
@@ -343,8 +366,9 @@ impl CounterpartyResolver for StellarTomlResolver {
     ///
     /// Never panics.
     async fn refresh(&self, home_domain: &str) -> Result<StellarTomlBinding, CounterpartyError> {
-        // Reject invalid domains before acquiring a filesystem lock.
+        // Reject invalid domains and key places before acquiring a filesystem lock.
         crate::counterparty::fetch::validate_home_domain(home_domain)?;
+        refuse_reserved_cache_key(&self.key_ref)?;
 
         // Acquire the single-writer flock.
         let lock_path = self.cache_dir.join(LOCK_FILE_NAME);
@@ -395,7 +419,7 @@ impl CounterpartyResolver for StellarTomlResolver {
         let sep1 = parse_minimal_sep1(&body)?;
 
         // Load (or mint) the HMAC key.
-        let hmac_key = load_or_mint_hmac_key(&self.profile_name, &self.key_ref)?;
+        let hmac_key = load_or_mint_hmac_key(&self.profile_name, &self.key_ref, &self.owner)?;
 
         // Authenticate the fetch time so file metadata cannot extend freshness.
         let fetched_at = SystemTime::now();
@@ -449,25 +473,30 @@ impl CounterpartyResolver for StellarTomlResolver {
     ///
     /// # Errors
     ///
-    /// A missing cache directory yields an empty list before any key access.
-    /// Returns [`CounterpartyError::Io`] when an existing one cannot be
-    /// enumerated.  Returns [`CounterpartyError::KeyMatchesOwnerPublicKey`]
-    /// when the key reference sits in the owner key namespace or the loaded
-    /// key equals the owner public key.  A key load that fails with
-    /// [`CounterpartyError::KeyringUnavailable`] yields an empty list, for a
-    /// missing entry and a keyring backend error alike.
+    /// The [trait method](CounterpartyResolver::list_cached) names them.
     ///
     /// # Panics
     ///
     /// Never panics.
     async fn list_cached(&self) -> Result<Vec<StellarTomlBinding>, CounterpartyError> {
+        refuse_reserved_cache_key(&self.key_ref)?;
         if matches!(self.cache_dir.try_exists(), Ok(false)) {
             return Ok(Vec::new());
         }
+        let (profile_name, key_ref, owner) = (
+            self.profile_name.clone(),
+            self.key_ref.clone(),
+            self.owner.clone(),
+        );
+        let loaded = run_blocking("counterparty cache key read", move || {
+            load_hmac_key(&profile_name, &key_ref, &owner)
+        })
+        .await
+        .map_err(CounterpartyError::Internal)?;
         // A missing or unavailable key leaves no verifiable listing.
-        let hmac_key = match load_hmac_key(&self.profile_name, &self.key_ref) {
-            Ok(k) => k,
-            Err(CounterpartyError::KeyringUnavailable { .. }) => return Ok(Vec::new()),
+        let hmac_key = match loaded {
+            Ok(Some(key)) => key,
+            Ok(None) | Err(CounterpartyError::KeyringUnavailable { .. }) => return Ok(Vec::new()),
             Err(other) => return Err(other),
         };
 
@@ -570,9 +599,9 @@ impl StellarTomlResolver {
         &self,
         home_domain: &str,
     ) -> Result<Option<StellarTomlBinding>, CounterpartyError> {
-        let hmac_key = match load_hmac_key(&self.profile_name, &self.key_ref) {
-            Ok(key) => key,
-            Err(CounterpartyError::KeyringUnavailable { .. }) => return Ok(None),
+        let hmac_key = match load_hmac_key(&self.profile_name, &self.key_ref, &self.owner) {
+            Ok(Some(key)) => key,
+            Ok(None) | Err(CounterpartyError::KeyringUnavailable { .. }) => return Ok(None),
             Err(err) => return Err(err),
         };
         let cache_path = cache_file_path(&self.cache_dir, home_domain);
@@ -685,81 +714,72 @@ async fn fetch_with_base_url(
 // HMAC key management
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Loads the HMAC key at the profile's counterparty reference.
+/// The profile field that names the place of the cache key.
+pub const COUNTERPARTY_KEY_FIELD: &str = "counterparty_cache_key_id";
+
+/// Refuses a cache-key place that belongs to a policy pin, the owner key or the
+/// installation. Opens no keyring.
 ///
-/// Keyring errors refuse, and loaded key bytes zeroize when the guard drops.
+/// # Errors
+///
+/// - [`CounterpartyError::PolicyPinCoordinate`] for a policy pin.
+/// - [`CounterpartyError::KeyMatchesOwnerPublicKey`] for the owner namespace.
+/// - [`CounterpartyError::InstallationKeyCoordinate`] for the reserved service.
+pub fn refuse_reserved_cache_key(key_ref: &KeyringEntryRef) -> Result<(), CounterpartyError> {
+    owner_key::refuse_reserved_key_coordinate(key_ref, COUNTERPARTY_KEY_FIELD).map_err(|error| {
+        match error {
+            WalletError::Validation(ValidationError::PolicyPinCoordinate { .. }) => {
+                CounterpartyError::PolicyPinCoordinate
+            }
+            WalletError::Validation(ValidationError::KeyMatchesOwnerPublicKey { .. }) => {
+                CounterpartyError::KeyMatchesOwnerPublicKey
+            }
+            WalletError::Validation(ValidationError::InstallationKeyCoordinate { .. }) => {
+                CounterpartyError::InstallationKeyCoordinate
+            }
+            other => CounterpartyError::Internal(other),
+        }
+    })
+}
+
+/// Reports a failed key-store operation. The text of `error` is the classified
+/// one, so it carries no raw text of the store.
+fn keyring_unavailable(error: &WalletError) -> CounterpartyError {
+    CounterpartyError::KeyringUnavailable {
+        detail: error.to_string(),
+    }
+}
+
+/// Loads the HMAC key at the profile's counterparty reference, or `None` when
+/// the entry does not exist.
+///
+/// The caller refuses a reserved place first. A key equal to an owner public
+/// key of `owner` refuses.
 fn load_hmac_key(
     profile_name: &str,
     key_ref: &KeyringEntryRef,
-) -> Result<zeroize::Zeroizing<[u8; HMAC_KEY_LEN]>, CounterpartyError> {
-    // Keyring failures map to `CounterpartyError::KeyringUnavailable`. On
-    // `get_password`, `NoEntry` reports a missing entry and other backend
-    // errors are logged at debug rather than embedded in `detail`.
-    let service = &key_ref.service;
-    refuse_owner_coordinate(key_ref)?;
-    let entry = KeyringEntry::new(service, &key_ref.account).map_err(|e| {
-        CounterpartyError::KeyringUnavailable {
-            detail: format!("keyring entry open failed: {e}"),
-        }
-    })?;
-
-    let raw = zeroize::Zeroizing::new(entry.get_password().map_err(|e| match e {
-        keyring_core::Error::NoEntry => {
-            // Omit service name from operator-visible error to avoid leaking
-            // profile names in multi-profile setups.  Service-name detail goes
-            // to debug tracing only.
-            tracing::debug!(service = %service, "keyring entry not found");
-            CounterpartyError::KeyringUnavailable {
-                detail: "keyring entry not found — has never been minted".to_owned(),
-            }
-        }
-        other => {
-            // Do not embed the keyring backend's error string in the
-            // operator-visible detail; the backend may include service /
-            // account names or platform-specific paths.  Route the original
-            // error to debug tracing only.
-            tracing::debug!(
-                service = %service,
-                error = %other,
-                "keyring get_password failed"
-            );
-            CounterpartyError::KeyringUnavailable {
-                detail: "keyring backend error retrieving entry".to_owned(),
-            }
-        }
-    })?);
-
-    let key = base64_decode_key(&raw, service)?;
-    refuse_owner_public_key(key.as_ref(), profile_name)?;
-    Ok(key)
+    owner: &OwnerKeyContext,
+) -> Result<Option<zeroize::Zeroizing<[u8; HMAC_KEY_LEN]>>, CounterpartyError> {
+    let Some(raw) = read_keyring_string(key_ref)
+        .map_err(|error| keyring_unavailable(&error))?
+        .map(zeroize::Zeroizing::new)
+    else {
+        return Ok(None);
+    };
+    let key = base64_decode_key(&raw)?;
+    refuse_owner_public_key(profile_name, key.as_ref(), owner)?;
+    Ok(Some(key))
 }
 
-/// The label a counterparty cache key owner refusal names.
-const COUNTERPARTY_KEY_FIELD: &str = "counterparty_cache_key";
-
-/// Refuses a profile reference in the owner namespace before any keyring read.
-fn refuse_owner_coordinate(key_ref: &KeyringEntryRef) -> Result<(), CounterpartyError> {
-    stellar_agent_core::profile::owner_key::refuse_owner_key_coordinate(
-        key_ref,
-        COUNTERPARTY_KEY_FIELD,
-    )
-    .map_err(|_| CounterpartyError::KeyMatchesOwnerPublicKey)
-}
-
-/// Refuses a loaded cache key equal to the owner public key of
-/// `profile_name`. An owner entry that cannot be read refuses as an
-/// unavailable keyring.
-fn refuse_owner_public_key(key: &[u8], profile_name: &str) -> Result<(), CounterpartyError> {
-    use stellar_agent_core::profile::owner_key::{self, OwnerKeyContext};
-    owner_key::refuse_owner_public_key(
-        key,
-        &OwnerKeyContext::for_profile_name(profile_name),
-        COUNTERPARTY_KEY_FIELD,
-    )
-    .map_err(|e| match e {
-        stellar_agent_core::error::WalletError::Validation(
-            stellar_agent_core::error::ValidationError::KeyMatchesOwnerPublicKey { .. },
-        ) => {
+/// Refuses a loaded cache key equal to an owner public key of `owner`. An
+/// owner entry that cannot be read refuses as an unavailable keyring.
+fn refuse_owner_public_key(
+    profile_name: &str,
+    key: &[u8],
+    owner: &OwnerKeyContext,
+) -> Result<(), CounterpartyError> {
+    owner_key::refuse_owner_public_key(key, owner, COUNTERPARTY_KEY_FIELD).map_err(|e| match e {
+        WalletError::Validation(ValidationError::KeyMatchesOwnerPublicKey { .. }) => {
             tracing::warn!(
                 profile = %profile_name,
                 code = %e.code(),
@@ -767,110 +787,108 @@ fn refuse_owner_public_key(key: &[u8], profile_name: &str) -> Result<(), Counter
             );
             CounterpartyError::KeyMatchesOwnerPublicKey
         }
-        other => {
-            tracing::debug!(error = %other, "owner key read failed for the cache key check");
-            CounterpartyError::KeyringUnavailable {
-                detail: "keyring backend error reading the owner key".to_owned(),
-            }
-        }
+        other => CounterpartyError::KeyringUnavailable {
+            detail: format!("the owner key could not be read: {other}"),
+        },
     })
 }
 
-/// Loads the HMAC key or mints a fresh one if the entry does not exist yet.
-///
-/// Returns the key in a `zeroize::Zeroizing` wrapper so that key bytes are
-/// scrubbed from memory when the guard drops.
-///
-/// A newly generated key is stored before this function returns.
-///
-/// Reads and mints at the same profile reference that key rotation writes.
+/// Loads the HMAC key, or stores and returns a fresh one when the entry does
+/// not exist.
 fn load_or_mint_hmac_key(
     profile_name: &str,
     key_ref: &KeyringEntryRef,
+    owner: &OwnerKeyContext,
 ) -> Result<zeroize::Zeroizing<[u8; HMAC_KEY_LEN]>, CounterpartyError> {
-    // Keyring failures map to `CounterpartyError::KeyringUnavailable`. On
-    // `get_password`, `NoEntry` triggers lazy-minting and other backend
-    // errors are logged at debug rather than embedded in `detail`.
-    stellar_agent_core::profile::owner_key::refuse_policy_pin_coordinate(
-        key_ref,
-        "counterparty_cache_key_id",
-    )
-    .map_err(|error| CounterpartyError::KeyringUnavailable {
-        detail: error.to_string(),
-    })?;
-    let service = &key_ref.service;
-    refuse_owner_coordinate(key_ref)?;
-    stellar_agent_core::profile::owner_key::refuse_installation_key_coordinate(
-        key_ref,
-        "counterparty_cache_key_id",
-    )
-    .map_err(|_| CounterpartyError::InstallationKeyCoordinate)?;
-    let entry = KeyringEntry::new(service, &key_ref.account).map_err(|e| {
-        CounterpartyError::KeyringUnavailable {
-            detail: format!("keyring entry open failed: {e}"),
-        }
-    })?;
-
-    match entry.get_password() {
-        // The load branch compares; a freshly minted random key is not.
-        Ok(raw) => {
-            let raw = zeroize::Zeroizing::new(raw);
-            let key = base64_decode_key(&raw, service)?;
-            refuse_owner_public_key(key.as_ref(), profile_name)?;
-            Ok(key)
-        }
-        Err(keyring_core::Error::NoEntry) => {
-            // Lazy-mint: generate a fresh 256-bit random key and store it.
-            tracing::info!(
-                profile = %profile_name,
-                "minting counterparty cache keyring entry"
-            );
-            let key = generate_hmac_key();
-            let encoded = zeroize::Zeroizing::new(base64_encode_key(key.as_ref()));
-            entry
-                .set_password(&encoded)
-                .map_err(|e| CounterpartyError::KeyringUnavailable {
-                    detail: format!("keyring set_password failed during lazy-mint: {e}"),
-                })?;
-            Ok(key)
-        }
-        Err(other) => {
-            // Route backend error string to debug tracing only; do not leak
-            // it via the operator-visible detail.
-            tracing::debug!(
-                service = %service,
-                error = %other,
-                "keyring get_password failed during lazy-mint check"
-            );
-            Err(CounterpartyError::KeyringUnavailable {
-                detail: "keyring backend error retrieving entry".to_owned(),
-            })
-        }
+    if let Some(key) = load_hmac_key(profile_name, key_ref, owner)? {
+        return Ok(key);
     }
+    tracing::info!(
+        profile = %profile_name,
+        "minting counterparty cache keyring entry"
+    );
+    let key = random_secret_32();
+    write_secret_32(key_ref, &key).map_err(|error| keyring_unavailable(&error))?;
+    Ok(key)
 }
 
-/// Decodes a base64-encoded HMAC key from the keyring into a zeroizing buffer.
+/// Creates the cache directory and its parents.
 ///
-/// The `Zeroizing` wrapper scrubs the returned key bytes on drop.
+/// With `harden` set, it also restricts the directory to its owner on Unix as
+/// best effort, and passes a failed mode change to `harden`.
+///
+/// # Errors
+///
+/// The [`std::io::Error`] of a directory that cannot be created.
+pub fn create_cache_dir(
+    cache_dir: &Path,
+    harden: Option<fn(&std::io::Error)>,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(cache_dir)?;
+    #[cfg(unix)]
+    if let Some(log_harden_error) = harden {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(error) =
+            std::fs::set_permissions(cache_dir, std::fs::Permissions::from_mode(CACHE_DIR_MODE))
+        {
+            log_harden_error(&error);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = harden;
+    Ok(())
+}
+
+/// Why [`rotate_cache_key`] kept the stored key.
+#[derive(Debug, thiserror::Error)]
+pub enum CacheKeyRotationError {
+    /// The cache directory or its lock refused.
+    #[error(transparent)]
+    Cache(#[from] CounterpartyError),
+    /// The key store refused the new key.
+    #[error(transparent)]
+    Key(#[from] WalletError),
+}
+
+/// Replaces the cache key at `key_ref` while no refresh of `cache_dir` runs.
+///
+/// A reserved place refuses before the directory, the lock and the keyring.
+/// Creates the directory when it is missing, because the lock file lives in it.
+/// The lock keeps a refresh from storing an entry under the replaced key.
+///
+/// # Errors
+///
+/// - [`CacheKeyRotationError::Cache`] with [`CounterpartyError::WriterLocked`]
+///   during a refresh or another rotation, or [`CounterpartyError::Io`] when the
+///   directory or the lock file cannot be used.
+/// - [`CacheKeyRotationError::Key`] for a refused place or a failed key write.
+pub fn rotate_cache_key(
+    cache_dir: &Path,
+    key_ref: &KeyringEntryRef,
+) -> Result<(), CacheKeyRotationError> {
+    owner_key::refuse_reserved_key_coordinate(key_ref, COUNTERPARTY_KEY_FIELD)?;
+    create_cache_dir(
+        cache_dir,
+        Some(|error| tracing::debug!(%error, "failed to restrict the cache directory")),
+    )
+    .map_err(|error| CounterpartyError::Io { kind: error.kind() })?;
+    let _lock = CacheLock::acquire(&cache_dir.join(LOCK_FILE_NAME))?;
+    rotate_keyring_secret_32(&key_ref.service, &key_ref.account)?;
+    Ok(())
+}
+
+/// Decodes the stored HMAC key, in URL-safe base64 without padding or in
+/// standard base64.
 fn base64_decode_key(
     encoded: &str,
-    service: &str,
 ) -> Result<zeroize::Zeroizing<[u8; HMAC_KEY_LEN]>, CounterpartyError> {
     use base64::Engine as _;
     let bytes = zeroize::Zeroizing::new(
         base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(encoded)
             .or_else(|_| base64::engine::general_purpose::STANDARD.decode(encoded))
-            .map_err(|_| {
-                // Do not embed the keyring service name (which carries the profile
-                // name) in the operator-visible detail.
-                tracing::debug!(
-                    service = %service,
-                    "keyring entry contains invalid base64"
-                );
-                CounterpartyError::KeyringUnavailable {
-                    detail: "keyring entry contains invalid base64".to_owned(),
-                }
+            .map_err(|_| CounterpartyError::KeyringUnavailable {
+                detail: "keyring entry contains invalid base64".to_owned(),
             })?,
     );
     if bytes.len() != HMAC_KEY_LEN {
@@ -881,23 +899,6 @@ fn base64_decode_key(
     let mut key = zeroize::Zeroizing::new([0u8; HMAC_KEY_LEN]);
     key.copy_from_slice(&bytes);
     Ok(key)
-}
-
-/// Base64-encodes an HMAC key for storage in the keyring.
-fn base64_encode_key(key: &[u8]) -> String {
-    use base64::Engine as _;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)
-}
-
-/// Generates a fresh 256-bit random HMAC key using the OS CSPRNG.
-///
-/// Returns a zeroizing buffer so key material is scrubbed if the caller
-/// discards the value without storing it.
-fn generate_hmac_key() -> zeroize::Zeroizing<[u8; HMAC_KEY_LEN]> {
-    use rand_core::{OsRng, RngCore};
-    let mut key = zeroize::Zeroizing::new([0u8; HMAC_KEY_LEN]);
-    OsRng.fill_bytes(key.as_mut());
-    key
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1341,7 +1342,21 @@ mod tests {
     )]
 
     use super::*;
+    use crate::counterparty::{CounterpartyCacheSnapshot, resolver_for_profile};
+    use keyring_core::Entry as KeyringEntry;
+    use stellar_agent_core::profile::schema::Profile;
+    use stellar_agent_test_support::keyring_mock;
     use tempfile::TempDir;
+
+    fn owner_of(profile_name: &str) -> OwnerKeyContext {
+        OwnerKeyContext::for_profile_name(profile_name)
+    }
+
+    /// The form in which the key store holds a cache key.
+    fn base64_encode_key(key: &[u8]) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)
+    }
 
     // ── HMAC helpers (v2 context-separated format with fetched_at) ──────────
 
@@ -1842,37 +1857,199 @@ mod tests {
         );
     }
 
-    #[test]
-    fn key_generate_returns_32_bytes() {
-        let key = generate_hmac_key();
-        assert_eq!(key.len(), HMAC_KEY_LEN);
-    }
-
+    /// No failure of the key store puts its raw text into the error or the log,
+    /// for the open, the read and the write of the cache key.
     #[test]
     #[serial_test::serial]
-    fn keyring_unavailable_error_redacts_service_and_profile_name() {
-        stellar_agent_test_support::keyring_mock::install().expect("mock keyring init");
-
+    fn key_store_failures_leave_no_raw_text() {
+        const RAW: &str = "raw-store-text-sentinel";
+        let raw = || keyring_core::Error::PlatformFailure(Box::new(std::io::Error::other(RAW)));
         let profile_name = "sensitive-profile-244";
-        let service_name = KeyringEntryRef::default_counterparty_key(profile_name).service;
-        let result = load_hmac_key(
-            profile_name,
-            &KeyringEntryRef::default_counterparty_key(profile_name),
-        );
+        let key_ref = KeyringEntryRef::default_counterparty_key(profile_name);
+        let owner = owner_of(profile_name);
+        let mut errors = Vec::new();
+        let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
+            keyring_mock::install().unwrap();
+            keyring_mock::inject_error(&key_ref.service, &key_ref.account, raw()).unwrap();
+            errors.push(load_hmac_key(profile_name, &key_ref, &owner).unwrap_err());
+            keyring_mock::inject_error(&key_ref.service, &key_ref.account, raw()).unwrap();
+            errors.push(load_or_mint_hmac_key(profile_name, &key_ref, &owner).unwrap_err());
 
-        let err = result.expect_err("missing mock keyring entry must fail");
+            set_cache_key_value(profile_name, &base64_encode_key(&OWNER_KEY));
+            let owner_ref = owner_coordinate(profile_name);
+            keyring_mock::inject_error(&owner_ref.service, &owner_ref.account, raw()).unwrap();
+            errors.push(load_hmac_key(profile_name, &key_ref, &owner).unwrap_err());
+
+            keyring_mock::install_with_write_error(&key_ref.service, &key_ref.account, None, raw())
+                .unwrap();
+            errors.push(load_or_mint_hmac_key(profile_name, &key_ref, &owner).unwrap_err());
+
+            let _cleared = keyring_mock::DefaultStoreGuard::cleared();
+            errors.push(load_hmac_key(profile_name, &key_ref, &owner).unwrap_err());
+        });
+        assert!(!logs.contains(RAW), "{logs}");
+        for error in errors {
+            assert!(
+                matches!(error, CounterpartyError::KeyringUnavailable { .. }),
+                "{error:?}"
+            );
+            let text = error.to_string();
+            assert!(!text.contains(RAW), "{text}");
+            assert!(!text.contains(profile_name), "{text}");
+        }
+    }
+
+    /// The reserved places of the cache key of `profile_name`, each with the
+    /// code and the text of its refusal.
+    fn reserved_places(profile_name: &str) -> [(KeyringEntryRef, &'static str, &'static str); 3] {
+        [
+            (
+                KeyringEntryRef::new("custom", "default-PoLiCy-PiN"),
+                "validation.policy_pin_coordinate",
+                "`counterparty_cache_key_id` names a policy pin; a policy pin changes only through a verified policy load",
+            ),
+            (
+                owner_coordinate(profile_name),
+                "validation.key_matches_owner_public_key",
+                "the key for `counterparty_cache_key_id` is an owner public key or sits in the owner key namespace",
+            ),
+            (
+                KeyringEntryRef::new("StElLaR-AgEnT-ToOlSeTs", "pin-key"),
+                "validation.installation_key_coordinate",
+                "`counterparty_cache_key_id` names the reserved service `stellar-agent-toolsets` (validation.installation_key_coordinate)",
+            ),
+        ]
+    }
+
+    /// A rotation refuses each reserved place before it creates the directory
+    /// or the lock file, and keeps the entry there.
+    #[test]
+    #[serial_test::serial]
+    fn a_rotation_refuses_every_reserved_key_place_first() {
+        keyring_mock::install().unwrap();
+        let dir = TempDir::new().unwrap();
+        let cache_dir = dir.path().join("counterparty");
+        for (place, code, _) in reserved_places("reserved-rotation") {
+            let entry = KeyringEntry::new(&place.service, &place.account).unwrap();
+            entry.set_password("untouched").unwrap();
+            let error = rotate_cache_key(&cache_dir, &place).unwrap_err();
+            assert!(
+                matches!(&error, CacheKeyRotationError::Key(e) if e.code() == code
+                    && e.to_string().contains(COUNTERPARTY_KEY_FIELD)),
+                "{error:?}"
+            );
+            assert!(!cache_dir.exists());
+            assert_eq!(entry.get_password().unwrap(), "untouched");
+        }
+    }
+
+    /// Listing and refresh refuse each reserved place of the cache key with one
+    /// error before they open the keyring, also without a cache directory. A
+    /// policy evaluation then gets no snapshot.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn listing_and_refresh_refuse_every_reserved_key_place() {
+        keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let name = "reserved-place";
+        for (place, _, text) in reserved_places(name) {
+            let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a").build();
+            profile.counterparty_cache_key_id = place.clone();
+            let resolver = resolver_for_profile(&profile);
+            let opened = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let _count = keyring_mock::count_entry_constructions(
+                &place.service,
+                &place.account,
+                opened.clone(),
+            );
+            for error in [
+                resolver.list_cached().await.unwrap_err(),
+                resolver.refresh("circle.com").await.unwrap_err(),
+                CounterpartyCacheSnapshot::from_resolver(&*resolver)
+                    .await
+                    .unwrap_err(),
+            ] {
+                assert_eq!(error.to_string(), text);
+            }
+            assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    /// The owner key at the place `policy_owner_key_id` names refuses as cache
+    /// key, not only the one at the default place of the profile name.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_owner_key_at_a_custom_place_refuses_as_cache_key() {
+        keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let name = "custom-owner";
+        let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a").build();
+        profile.policy_owner_key_id.account = "second".to_owned();
+        let owner = &profile.policy_owner_key_id;
+        KeyringEntry::new(&owner.service, &owner.account)
+            .unwrap()
+            .set_password(&owner_key::encode_owner_public_key(&OWNER_KEY))
+            .unwrap();
+        set_cache_key_value(name, &base64_encode_key(&OWNER_KEY));
+        std::fs::create_dir_all(
+            stellar_agent_core::profile::schema::default_counterparty_cache_dir(name).unwrap(),
+        )
+        .unwrap();
+
+        let listed = resolver_for_profile(&profile).list_cached().await;
         assert!(
-            matches!(err, CounterpartyError::KeyringUnavailable { .. }),
-            "expected KeyringUnavailable, got: {err:?}"
+            matches!(listed, Err(CounterpartyError::KeyMatchesOwnerPublicKey)),
+            "{listed:?}"
         );
-        let rendered = err.to_string();
+    }
+
+    /// The key read of a listing leaves the only worker free while the key store
+    /// waits for a password.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn a_waiting_key_read_leaves_the_worker_free() {
+        let name = "waiting-listing";
+        let key_ref = KeyringEntryRef::default_counterparty_key(name);
+        let waiting = crate::blocking_task::tests::WaitingRead::install(&key_ref);
+        let dir = TempDir::new().unwrap();
+        let resolver =
+            StellarTomlResolver::new(name, key_ref, owner_of(name), dir.path(), DEFAULT_TTL)
+                .unwrap();
+        let listed = waiting.run(resolver.list_cached()).await;
+        assert!(listed.unwrap().is_empty());
+    }
+
+    /// A rotation creates the cache directory and refuses while a refresh holds
+    /// the lock, without writing the key. A failed key write stays a key error.
+    #[test]
+    #[serial_test::serial]
+    fn a_rotation_excludes_a_refresh_and_keeps_key_errors_apart() {
+        let key_ref = KeyringEntryRef::default_counterparty_key("rotation-lock");
+        let dir = TempDir::new().unwrap();
+        let cache_dir = dir.path().join("counterparty").join("rotation-lock");
+        keyring_mock::install().unwrap();
+        rotate_cache_key(&cache_dir, &key_ref).unwrap();
+        let first = cache_key_value("rotation-lock");
+        assert!(first.is_some());
+
+        let lock = CacheLock::acquire(&cache_dir.join(LOCK_FILE_NAME)).unwrap();
+        assert!(matches!(
+            rotate_cache_key(&cache_dir, &key_ref),
+            Err(CacheKeyRotationError::Cache(
+                CounterpartyError::WriterLocked
+            ))
+        ));
+        assert!(cache_key_value("rotation-lock") == first);
+        drop(lock);
+
+        keyring_mock::inject_no_logon_session(&key_ref.service, &key_ref.account).unwrap();
+        let error = rotate_cache_key(&cache_dir, &key_ref).unwrap_err();
         assert!(
-            !rendered.contains(profile_name),
-            "operator-visible error must redact profile name"
-        );
-        assert!(
-            !rendered.contains(&service_name),
-            "operator-visible error must redact keyring service name"
+            matches!(&error, CacheKeyRotationError::Key(e)
+                if e.code() == "auth.keyring_interactive_session_required"),
+            "{error:?}"
         );
     }
 
@@ -1944,9 +2121,8 @@ mod tests {
         write_cache_atomic(dir.path(), &path, &tag, home_domain, fetched_at, body).unwrap();
         let resolver = StellarTomlResolver::new(
             profile_name,
-            stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key(
-                profile_name,
-            ),
+            KeyringEntryRef::default_counterparty_key(profile_name),
+            owner_of(profile_name),
             dir.path(),
             Duration::from_secs(3600),
         )
@@ -2001,6 +2177,7 @@ mod tests {
         let resolver = StellarTomlResolver::new(
             profile_name,
             KeyringEntryRef::default_counterparty_key(profile_name),
+            owner_of(profile_name),
             dir.path(),
             Duration::from_secs(3600),
         )
@@ -2044,6 +2221,7 @@ mod tests {
         let resolver = StellarTomlResolver::new(
             profile_name,
             KeyringEntryRef::default_counterparty_key(profile_name),
+            owner_of(profile_name),
             dir.path(),
             Duration::from_secs(3600),
         )
@@ -2070,6 +2248,7 @@ mod tests {
         let resolver = StellarTomlResolver::new(
             profile_name,
             KeyringEntryRef::default_counterparty_key(profile_name),
+            owner_of(profile_name),
             file.path().join("cache"),
             Duration::from_secs(3600),
         )
@@ -2095,7 +2274,8 @@ mod tests {
         assert!(matches!(
             load_or_mint_hmac_key(
                 profile_name,
-                &KeyringEntryRef::default_counterparty_key(profile_name)
+                &KeyringEntryRef::default_counterparty_key(profile_name),
+                &owner_of(profile_name)
             ),
             Err(CounterpartyError::KeyMatchesOwnerPublicKey)
         ));
@@ -2114,15 +2294,11 @@ mod tests {
         let profile_name = "owner-strkey";
         let strkey = stellar_agent_core::profile::owner_key::encode_owner_public_key(&OWNER_KEY);
         set_cache_key_value(profile_name, &strkey);
+        let key_ref = KeyringEntryRef::default_counterparty_key(profile_name);
+        let owner = owner_of(profile_name);
         for result in [
-            load_hmac_key(
-                profile_name,
-                &KeyringEntryRef::default_counterparty_key(profile_name),
-            ),
-            load_or_mint_hmac_key(
-                profile_name,
-                &KeyringEntryRef::default_counterparty_key(profile_name),
-            ),
+            load_hmac_key(profile_name, &key_ref, &owner).map(|_| ()),
+            load_or_mint_hmac_key(profile_name, &key_ref, &owner).map(|_| ()),
         ] {
             let err = result.expect_err("a G-strkey is not a 32-byte key");
             assert!(err.to_string().contains("expected 32 bytes"), "{err}");
@@ -2130,28 +2306,11 @@ mod tests {
         assert!(cache_key_value(profile_name).as_deref() == Some(strkey.as_str()));
     }
 
-    /// The helper names the `counterparty_cache_key` label and carries no key
-    /// material.
-    #[test]
-    #[serial_test::serial]
-    fn the_owner_refusal_names_the_counterparty_label() {
-        stellar_agent_test_support::keyring_mock::install().expect("mock keyring init");
-        plant_older_form_owner("owner-label");
-        let err = refuse_owner_public_key(&OWNER_KEY, "owner-label").unwrap_err();
-        assert!(matches!(err, CounterpartyError::KeyMatchesOwnerPublicKey));
-        assert!(err.to_string().contains(COUNTERPARTY_KEY_FIELD), "{err}");
-        assert!(refuse_owner_public_key(&[0x11; HMAC_KEY_LEN], "owner-label").is_ok());
-        assert!(matches!(
-            refuse_owner_coordinate(&KeyringEntryRef::new("stellar-agent-owner-b", "default")),
-            Err(CounterpartyError::KeyMatchesOwnerPublicKey)
-        ));
-    }
-
     #[test]
     fn base64_encode_decode_round_trip() {
         let key = [0xDE_u8; 32];
         let encoded = base64_encode_key(&key);
-        let decoded = base64_decode_key(&encoded, "test-service").unwrap();
+        let decoded = base64_decode_key(&encoded).unwrap();
         // Never `assert_eq!` on secret-bearing bytes; `assert_eq!` echoes both
         // operands into the
         // panic message on failure, leaking key material to the test runner.
@@ -2167,7 +2326,9 @@ mod tests {
         let reference = KeyringEntryRef::new("custom-counterparty", "custom-account");
         crate::keyring::rotate_keyring_secret_32(&reference.service, &reference.account).unwrap();
         let rotated = crate::keyring::load_hmac_key_32(&reference).unwrap();
-        let loaded = load_hmac_key("explicit-cache", &reference).unwrap();
+        let loaded = load_hmac_key("explicit-cache", &reference, &owner_of("explicit-cache"))
+            .unwrap()
+            .unwrap();
         assert_eq!(loaded.as_ref(), rotated.as_ref());
         let canonical = KeyringEntryRef::default_counterparty_key("explicit-cache");
         assert!(matches!(
@@ -2183,7 +2344,9 @@ mod tests {
     fn explicit_reference_mints_only_at_the_selected_entry() {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let reference = KeyringEntryRef::new("custom-counterparty", "custom-account");
-        let minted = load_or_mint_hmac_key("explicit-cache", &reference).unwrap();
+        let minted =
+            load_or_mint_hmac_key("explicit-cache", &reference, &owner_of("explicit-cache"))
+                .unwrap();
         let loaded = crate::keyring::load_hmac_key_32(&reference).unwrap();
         assert_eq!(minted.as_ref(), loaded.as_ref());
         let canonical = KeyringEntryRef::default_counterparty_key("explicit-cache");
@@ -2197,29 +2360,18 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn default_reference_and_owner_namespace_rules_hold() {
+    fn the_default_reference_loads_the_minted_key() {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let reference = KeyringEntryRef::default_counterparty_key("default-cache");
-        let minted = load_or_mint_hmac_key("default-cache", &reference).unwrap();
+        let minted =
+            load_or_mint_hmac_key("default-cache", &reference, &owner_of("default-cache")).unwrap();
         assert_eq!(
-            load_hmac_key("default-cache", &reference).unwrap().as_ref(),
+            load_hmac_key("default-cache", &reference, &owner_of("default-cache"))
+                .unwrap()
+                .unwrap()
+                .as_ref(),
             minted.as_ref()
         );
-        let owner = KeyringEntryRef::default_owner_key("default-cache");
-        assert!(matches!(
-            load_hmac_key("default-cache", &owner),
-            Err(CounterpartyError::KeyMatchesOwnerPublicKey)
-        ));
-        assert!(matches!(
-            load_or_mint_hmac_key("default-cache", &owner),
-            Err(CounterpartyError::KeyMatchesOwnerPublicKey)
-        ));
-        assert!(matches!(
-            KeyringEntry::new(&owner.service, &owner.account)
-                .unwrap()
-                .get_password(),
-            Err(keyring_core::Error::NoEntry)
-        ));
     }
 
     // Key bytes whose encodings carry every alphabet-specific character:
@@ -2231,7 +2383,7 @@ mod tests {
     ];
 
     fn decode_detail(encoded: &str) -> String {
-        match base64_decode_key(encoded, "svc") {
+        match base64_decode_key(encoded) {
             Err(CounterpartyError::KeyringUnavailable { detail }) => detail,
             other => panic!(
                 "expected a keyring refusal for {encoded:?}, got {:?}",
@@ -2245,7 +2397,7 @@ mod tests {
         use base64::Engine as _;
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ALPHABET_KEY);
         assert!(encoded.contains('-') && encoded.contains('_') && !encoded.ends_with('='));
-        assert_eq!(*base64_decode_key(&encoded, "svc").unwrap(), ALPHABET_KEY);
+        assert_eq!(*base64_decode_key(&encoded).unwrap(), ALPHABET_KEY);
     }
 
     #[test]
@@ -2253,7 +2405,7 @@ mod tests {
         use base64::Engine as _;
         let encoded = base64::engine::general_purpose::STANDARD.encode(ALPHABET_KEY);
         assert!(encoded.contains('+') && encoded.contains('/') && encoded.ends_with('='));
-        assert_eq!(*base64_decode_key(&encoded, "svc").unwrap(), ALPHABET_KEY);
+        assert_eq!(*base64_decode_key(&encoded).unwrap(), ALPHABET_KEY);
     }
 
     #[test]
@@ -2518,6 +2670,7 @@ mod tests {
         let resolver = StellarTomlResolver::new(
             profile_name,
             KeyringEntryRef::default_counterparty_key(profile_name),
+            owner_of(profile_name),
             dir.path(),
             DEFAULT_TTL,
         )
@@ -2535,45 +2688,5 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn keyring_lazy_mint_refuses_policy_pin_coordinate() {
-        let coordinate = KeyringEntryRef::new("custom", "default-PoLiCy-PiN");
-        let existing = base64_encode_key(&[0x5a; HMAC_KEY_LEN]);
-        for initial in [None, Some(existing.as_str())] {
-            stellar_agent_test_support::keyring_mock::install().unwrap();
-            let entry = KeyringEntry::new(&coordinate.service, &coordinate.account).unwrap();
-            if let Some(value) = initial {
-                entry.set_password(value).unwrap();
-            }
-            let error = load_or_mint_hmac_key("pin-refusal", &coordinate).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("a policy pin changes only through a verified policy load")
-            );
-            assert_eq!(entry.get_password().ok().as_deref(), initial);
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn lazy_mint_refuses_installation_coordinate() {
-        let coordinate = KeyringEntryRef::new("StElLaR-AgEnT-ToOlSeTs", "pin-key");
-        let existing = base64_encode_key(&[0x5a; HMAC_KEY_LEN]);
-        for initial in [None, Some(existing.as_str())] {
-            stellar_agent_test_support::keyring_mock::install().unwrap();
-            let entry = KeyringEntry::new(&coordinate.service, &coordinate.account).unwrap();
-            if let Some(value) = initial {
-                entry.set_password(value).unwrap();
-            }
-            assert!(matches!(
-                load_or_mint_hmac_key("installation-cache", &coordinate),
-                Err(CounterpartyError::InstallationKeyCoordinate)
-            ));
-            assert_eq!(entry.get_password().ok().as_deref(), initial);
-        }
     }
 }

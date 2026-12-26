@@ -947,40 +947,36 @@ fn render_error(error: &MppError) -> i32 {
 
 /// Loads the attestation key the MPP approval check verifies against.
 ///
-/// A coordinate in the owner key namespace is refused before the read, and a
-/// key equal to the owner public key of `profile` selected as `profile_name`
-/// after decoding. The caller renders every failure as the uniform approval
-/// refusal, so an owner refusal is logged here with its code.
+/// A coordinate that names a policy pin, an owner key or the installation's
+/// key is refused before the read, and a key equal to the owner public key of
+/// `profile` selected as `profile_name` after decoding. The caller renders
+/// every failure as the uniform approval refusal, so these refusals are logged
+/// here with their code.
 fn load_mpp_attestation_key(
     profile: &stellar_agent_core::profile::schema::Profile,
     profile_name: &str,
 ) -> Result<zeroize::Zeroizing<[u8; 32]>, WalletError> {
     use stellar_agent_core::approval::attest::ATTESTATION_KEY_FIELD;
     use stellar_agent_core::profile::owner_key;
-    let log_owner_refusal = |e: WalletError| {
-        if matches!(
-            e,
-            WalletError::Validation(
-                stellar_agent_core::error::ValidationError::KeyMatchesOwnerPublicKey { .. }
-            )
-        ) {
+    let log_refusal = |e: WalletError| {
+        if matches!(e, WalletError::Validation(_)) {
             tracing::warn!(
                 profile = %profile_name,
                 code = %e.code(),
-                "mpp: attestation key refused: it is or may be the owner public key"
+                "mpp: attestation key refused: it names a reserved keyring place or is the owner public key"
             );
         }
         e
     };
-    owner_key::refuse_owner_key_coordinate(&profile.attestation_key_id, ATTESTATION_KEY_FIELD)
-        .map_err(log_owner_refusal)?;
+    owner_key::refuse_reserved_key_coordinate(&profile.attestation_key_id, ATTESTATION_KEY_FIELD)
+        .map_err(log_refusal)?;
     let key = load_hmac_key_32(&profile.attestation_key_id)?;
     owner_key::refuse_owner_public_key(
         key.as_ref(),
         &owner_key::OwnerKeyContext::for_profile(profile_name, profile),
         ATTESTATION_KEY_FIELD,
     )
-    .map_err(log_owner_refusal)?;
+    .map_err(log_refusal)?;
     Ok(key)
 }
 

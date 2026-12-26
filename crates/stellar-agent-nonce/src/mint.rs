@@ -863,6 +863,7 @@ impl NonceMint {
     /// # Errors
     ///
     /// - [`NonceError::KeyringError`] if the keyring cannot be read.
+    /// - [`NonceError::ReservedKeyCoordinate`] if the coordinate is reserved.
     /// - [`NonceError::SerialiseFailed`], [`NonceError::KeyTooShort`],
     ///   [`NonceError::KeyTooLong`] or
     ///   [`NonceError::KeyMatchesOwnerPublicKey`] if the entry is no usable
@@ -897,17 +898,18 @@ impl NonceMint {
     /// - [`NonceError::SerialiseFailed`] if the stored value is not valid base64.
     /// - [`NonceError::KeyTooShort`] if fewer than 32 bytes decode.
     /// - [`NonceError::KeyTooLong`] if more than 32 bytes decode.
-    /// - [`NonceError::KeyMatchesOwnerPublicKey`] if the coordinate sits in
-    ///   the owner key namespace, checked before any keyring read, or the key
-    ///   equals the profile's owner public key.
+    /// - [`NonceError::ReservedKeyCoordinate`] if the coordinate names a policy
+    ///   pin, an owner key or the installation's key, checked before any
+    ///   keyring read.
+    /// - [`NonceError::KeyMatchesOwnerPublicKey`] if the key equals the
+    ///   profile's owner public key.
     ///
     /// # Panics
     ///
     /// Never panics.
     fn load_key(&self) -> Result<Zeroizing<[u8; HMAC_KEY_LEN]>, NonceError> {
-        // An owner-namespace coordinate refuses before any keyring read.
-        owner_key::refuse_owner_key_coordinate(&self.entry_ref, NONCE_KEY_FIELD)
-            .map_err(|_| NonceError::KeyMatchesOwnerPublicKey)?;
+        owner_key::refuse_reserved_key_coordinate(&self.entry_ref, NONCE_KEY_FIELD)
+            .map_err(NonceError::ReservedKeyCoordinate)?;
 
         // Open the keyring entry (cheap: one Arc clone). Failures classify
         // through the shared keyring mapping so environmental causes (a
@@ -969,46 +971,10 @@ impl NonceMint {
         let mut key_z = Zeroizing::new([0u8; HMAC_KEY_LEN]);
         key_z.copy_from_slice(&decoded);
 
-        // Panic-injection hook (only compiled when `test-hooks` is enabled),
-        // placed after the `Zeroizing<T>` wrappers are live on the stack so
-        // unwinding drops and zeroises them.
-        #[cfg(feature = "test-hooks")]
-        #[allow(
-            clippy::panic,
-            reason = "test-only panic injection hook gated on test-hooks feature"
-        )]
-        if PANIC_AFTER_LOAD.load(std::sync::atomic::Ordering::SeqCst) {
-            DROP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            panic!("panic-injection test — PANIC_AFTER_LOAD triggered in nonce::load_key");
-        }
-
         // raw and decoded are dropped here; their Zeroizing wrappers fire.
         Ok(key_z)
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Test-only hooks (panic-injection for zeroisation panic-safety)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Toggle set to `true` by the panic-injection integration test before calling
-/// `NonceMint::mint` (which calls `load_key`).  When armed, `load_key` panics
-/// after opening the keyring entry but before returning the key, proving that
-/// `Zeroizing::Drop` fires during stack unwind.
-///
-/// Only compiled when the `test-hooks` Cargo feature is enabled.
-#[cfg(feature = "test-hooks")]
-#[doc(hidden)]
-pub static PANIC_AFTER_LOAD: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Counter incremented by the panic-injection hook and by the `DropSentinel`
-/// in the panic-injection integration test.
-///
-/// Only compiled when the `test-hooks` Cargo feature is enabled.
-#[cfg(feature = "test-hooks")]
-#[doc(hidden)]
-pub static DROP_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Internal helpers

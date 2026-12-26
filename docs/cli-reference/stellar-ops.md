@@ -769,7 +769,7 @@ Subcommands: `list`, `refresh`, `evict`, `warm-up`, `rotate-hmac-key`.
 
 ### `stellar-agent counterparty list [flags]`
 
-Lists live cached bindings for a profile: home domain plus fetched and expiry timestamps. Listing reads the local cache and keyring without fetching. An HMAC mismatch logs a warning and skips the file without deleting it. An entry stored under another domain's filename is skipped. A missing cache directory yields an empty listing before the keyring is opened. A keyring that cannot open is refused with its `auth.*` code. Missing keys, errors reading the key, invalid base64, keys that do not decode to 32 bytes, and owner-key read errors yield an empty listing. A cache key reference using a reserved policy-owner service prefix, or a cache key equal to the owner's public key, is refused. Use `counterparty refresh <domain>` to replace an entry after resolving a key problem.
+Lists live cached bindings for a profile: home domain plus fetched and expiry timestamps. Listing reads the local cache and keyring without fetching. An HMAC mismatch logs a warning and skips the file without deleting it. An entry stored under another domain's filename is skipped. A missing cache directory yields an empty listing before the keyring is opened. The reserved places below refuse first, with or without that directory. A keyring that cannot open is refused with its `auth.*` code. Missing keys, errors reading the key, invalid base64, keys that do not decode to 32 bytes, and owner-key read errors yield an empty listing. A `counterparty_cache_key_id` that names a policy pin refuses with `validation.policy_pin_coordinate`. The reserved policy-owner service prefix, or a cache key equal to an owner public key of the profile, refuses with `validation.key_matches_owner_public_key`. The service of the installation refuses with `validation.installation_key_coordinate`. `counterparty refresh` and `counterparty warm-up` refuse the same places before they create the cache directory or open the keyring. Use `counterparty refresh <domain>` to replace an entry after resolving a key problem.
 
 On success, `data` holds `profile`, the listed profile, and `entries`, one object per live binding in no fixed order. Each entry has `home_domain`, `fetched_at` and `expires_at`, both timestamps in RFC 3339 UTC, such as `2026-04-30T12:34:56Z`. An empty listing has an empty `entries` array.
 
@@ -790,8 +790,8 @@ On success, `data` holds `profile`, `home_domain`, the new binding's `fetched_at
 
 The home domain uses lowercase ASCII letters, digits and hyphens (LDH), with dots separating labels: 1 to 255 bytes overall and 1 to 63 bytes per label. Each label starts and ends with a letter or digit. Unicode domain input is rejected.
 
-`counterparty.writer_locked` refuses before fetching if another refresh holds the lock or the lock file is nonempty.
-Wait for competing refreshes to finish, then retry; never remove a lock file while a refresh is running.
+`counterparty.writer_locked` refuses before fetching if another refresh or a rotation of the cache key holds the lock, or if the lock file is nonempty.
+Wait for the other command to finish, then retry; never remove a lock file while a refresh or a rotation is running.
 If refusal persists, stop cache writers and investigate the nonempty lock file before repairing it.
 
 | Flag / arg | Meaning | Required | Default |
@@ -841,6 +841,8 @@ for each domain more often than hourly.
 
 Rotates the key selected by `counterparty_cache_key_id`, the profile's keyring service and account reference for cache authentication.
 `stellar-agent profile rotate-counterparty-key <NAME>` writes the same entry (see [profile and governance](profile-and-governance.md)). A different key invalidates existing tags, so listing skips those files. Refresh affected domains with `counterparty refresh <domain>`; `counterparty warm-up` covers the policy candidates described above.
+
+Both commands create the cache directory if it is missing and hold the cache lock while they replace the key. During a refresh they refuse with `counterparty.writer_locked` and keep the key; retry after the refresh. They refuse the reserved places that `counterparty list` refuses, with the same codes.
 
 Key coordinates are configured in [profiles](../profiles.md#migrate-first).
 

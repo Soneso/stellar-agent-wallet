@@ -14,7 +14,7 @@ use stellar_agent_core::audit_log::AuditWriter;
 use stellar_agent_core::audit_log::schema::{
     PreviousState, WipedAccrualRecord, WipedBucket, bound_window_reset_reason,
 };
-use stellar_agent_core::error::WalletError;
+use stellar_agent_core::error::{AuthError, InternalError, ValidationError, WalletError};
 use stellar_agent_core::policy::DenyReason;
 use stellar_agent_core::policy::pin::{self, PinError, PinScope, PinState};
 use stellar_agent_core::policy::v1::criteria::state_store::{
@@ -35,6 +35,7 @@ use stellar_agent_core::redact::describe_json_error;
 use subtle::ConstantTimeEq as _;
 
 use crate::checked::AuthorizationId;
+use crate::keyring::KeyringOperation;
 use crate::policy_state::ledger::{self, WireAuthorization, WireAuthorizationHold};
 use crate::policy_state::lock::WindowStoreLock;
 use crate::policy_state::operations::{
@@ -1944,16 +1945,9 @@ fn defect_of(error: &WindowStoreError, file_missing: bool) -> Option<StateDefect
 /// The defect a key load failure names, when it names one: an absent key or
 /// a stored value that is not 32 bytes of base64.
 fn key_defect_of(error: &stellar_agent_core::error::WalletError) -> Option<StateDefect> {
-    use stellar_agent_core::error::{AuthError, InternalError, WalletError};
     match error {
         WalletError::Auth(AuthError::KeyringNotFound { .. }) => Some(StateDefect::MissingKey),
-        WalletError::Internal(InternalError::UnexpectedState { detail })
-            if detail.starts_with("audit.key_length_error:")
-                || detail.starts_with("audit.key_decode_failed:") =>
-        {
-            Some(StateDefect::BadKey)
-        }
-        _ => None,
+        _ => crate::keyring::malformed_secret_of(error).map(|_| StateDefect::BadKey),
     }
 }
 
@@ -2246,12 +2240,6 @@ impl PersistedWindowStore {
     }
 
     /// Returns `true` if the store file exists on disk.
-    ///
-    /// Used before a pre-rotation integrity check: a file that exists but was
-    /// signed by a key the keyring never minted (the keyring entry for
-    /// `policy_window_state_key_id` is absent) cannot be verified against any
-    /// legitimate prior key, and must be treated as suspicious rather than
-    /// silently re-signed.
     #[must_use]
     pub fn exists(&self) -> bool {
         self.path.exists()
@@ -2510,7 +2498,7 @@ impl PersistedWindowStore {
     ) -> Result<Option<WireFile>, WindowStoreError> {
         ChainScope::for_profile(profile)?;
         let entry_ref = &profile.policy_window_state_key_id;
-        refuse_owner_coordinate(profile)?;
+        refuse_reserved_coordinate(entry_ref)?;
         let gen_entry = generation_entry_ref(profile);
 
         // An absent file and counter establish fresh state before loading
@@ -2784,7 +2772,7 @@ impl PersistedWindowStore {
         // refuses later spends instead of reading a total without it.
         write_generation(&gen_entry, &wire)?;
         #[cfg(feature = "test-helpers")]
-        commit_faults::settled_fault(commit_faults::COMMIT_FAULT_SETTLED_AFTER_COUNTER)?;
+        commit_faults::unobserved_fault(commit_faults::COMMIT_FAULT_SETTLED_AFTER_COUNTER)?;
         self.write_atomic(&key, &wire)?;
         Ok(mint_outcome)
     }
@@ -4062,7 +4050,7 @@ impl PersistedWindowStore {
     ) -> Result<ResetSnapshot, WindowStoreError> {
         #[cfg(test)]
         tests::before_reset_snapshot_read();
-        refuse_owner_coordinate(profile)?;
+        refuse_reserved_coordinate(&profile.policy_window_state_key_id)?;
         let gen_entry = generation_entry_ref(profile);
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => Some(bytes),
@@ -4242,8 +4230,7 @@ impl PersistedWindowStore {
     }
 
     /// Verifies the store file's HMAC tag under `key` without parsing the body
-    /// or checking the generation counter. Call this before rotation replaces
-    /// the old key. A missing file returns `Ok(())`.
+    /// or checking the generation counter. A missing file returns `Ok(())`.
     ///
     /// # Errors
     ///
@@ -4254,60 +4241,136 @@ impl PersistedWindowStore {
     /// - [`WindowStoreError::Io`]: the file could not be read for a reason
     ///   other than not existing.
     pub fn verify_tag(&self, key: &[u8; 32]) -> Result<(), WindowStoreError> {
-        let bytes = match fs::read(&self.path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(WindowStoreError::Io { kind: e.kind() }),
-        };
+        match self.verify_existing_tag(key) {
+            Err(WindowStoreError::Io {
+                kind: std::io::ErrorKind::NotFound,
+            }) => Ok(()),
+            result => result,
+        }
+    }
+
+    /// [`Self::verify_tag`] for a file that must exist.
+    fn verify_existing_tag(&self, key: &[u8; 32]) -> Result<(), WindowStoreError> {
+        #[cfg(any(test, feature = "test-helpers"))]
+        commit_faults::tag_read_fault()?;
+        let bytes = fs::read(&self.path).map_err(|e| WindowStoreError::Io { kind: e.kind() })?;
         verify_tag_bytes(key, &bytes).map(|_| ())
     }
 
-    /// Re-signs the existing body under `new_key`, preserving its bytes,
-    /// version and generation commitment. It parses the body and checks scope
-    /// and committed generation before writing the new tag.
+    /// Replaces the window-state key and re-tags the store file under the new
+    /// key, both under one hold of the write lock.
     ///
-    /// Callers must verify the old tag through [`Self::verify_tag`] before
-    /// rotating the key. This method does not verify that tag.
+    /// The file verifies under the old key before anything changes, first its
+    /// tag and then its network and generation, so a rotation never signs a
+    /// tampered body. The body and the generation commitment stay as they are.
+    /// Without a store file only the key changes. A profile without a key and
+    /// without a committed generation gets its first key.
     ///
-    /// A missing store file returns `Ok(())` without re-signing.
+    /// After a failed file write the function reads the file again and puts the
+    /// old key back only when the file does not carry the new tag. A file that
+    /// cannot be read may carry it, so the new key stays. After a failed key
+    /// write the file is untouched and the store may still have kept the new
+    /// key, so the old key is put back without that read.
+    ///
+    /// A process that dies between the key write and the rename of the file
+    /// leaves the new key beside the old tag. No later run can verify that file
+    /// and no command recovers from it. A backup of the old key entry does.
     ///
     /// # Errors
     ///
-    /// [`WindowStoreError::Io`] / [`WindowStoreError::Invalid`] if the
-    /// existing file cannot be read, is shorter than the tag prefix, or has invalid JSON.
-    /// [`WindowStoreError::ChainMismatch`] refuses a different network.
-    /// [`WindowStoreError::ChainUnverifiable`] refuses incomplete authenticated scope.
-    /// Generation, version, and keyring errors also refuse before writing.
-    pub fn resign(&self, profile: &Profile, new_key: &[u8; 32]) -> Result<(), WindowStoreError> {
-        ChainScope::for_profile(profile)?;
-        self.ensure_parent_dir()?;
-        let _lock = WindowStoreLock::acquire_for_with_retry(
-            &self.path,
-            &profile.policy_window_state_key_id,
-        )?;
+    /// Each variant of [`RotateKeyError`] says which key is stored. Every
+    /// variant before [`RotateKeyError::KeyWrite`] leaves key and file
+    /// unchanged.
+    pub fn rotate_key(&self, profile: &Profile) -> Result<(), RotateKeyError> {
+        let entry_ref = &profile.policy_window_state_key_id;
+        owner_key::refuse_reserved_key_coordinate(entry_ref, POLICY_STATE_KEY_FIELD)?;
+        self.ensure_parent_dir().map_err(RotateKeyError::Lock)?;
+        let _lock = WindowStoreLock::acquire_for_with_retry(&self.path, entry_ref)
+            .map_err(|error| RotateKeyError::Lock(error.into()))?;
 
-        let bytes = match fs::read(&self.path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(WindowStoreError::Io { kind: e.kind() }),
+        let old_key = match crate::keyring::load_hmac_key_32(entry_ref) {
+            Ok(key) => {
+                owner_key::refuse_owner_public_key(
+                    key.as_ref(),
+                    &OwnerKeyContext::for_loaded_profile(profile),
+                    POLICY_STATE_KEY_FIELD,
+                )?;
+                Ok(key)
+            }
+            // What a missing or malformed key means depends on the file.
+            Err(error) if key_defect_of(&error).is_some() => Err(error),
+            Err(error) => return Err(error.into()),
         };
-        if bytes.len() < HMAC_TAG_LEN {
-            return Err(WindowStoreError::Invalid {
-                detail: "store file is shorter than the HMAC tag prefix".to_owned(),
-            });
-        }
-        let body = &bytes[HMAC_TAG_LEN..];
-        let wire: WireFile =
-            serde_json::from_slice(body).map_err(|_| WindowStoreError::Invalid {
-                detail: "store body is not valid JSON".to_owned(),
-            })?;
-        self.select_scoped_generation(
-            profile,
-            wire,
-            load_counter(&generation_entry_ref(profile))?,
-        )?;
-        let tag = compute_tag(new_key, body)?;
-        self.write_atomic_raw(&tag, body)
+        let gen_entry = generation_entry_ref(profile);
+        let new_key = crate::keyring::random_secret_32();
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ChainScope::for_profile(profile)
+                    .and_then(|_| self.first_state(profile, &gen_entry))
+                    .map_err(RotateKeyError::State)?;
+                if let Err(error) = old_key
+                    && key_defect_of(&error) == Some(StateDefect::BadKey)
+                {
+                    return Err(malformed_key_refusal(error).into());
+                }
+                return crate::keyring::write_secret_32(entry_ref, &new_key)
+                    .map_err(RotateKeyError::KeyWrite);
+            }
+            Err(e) => {
+                return Err(RotateKeyError::State(WindowStoreError::Io {
+                    kind: e.kind(),
+                }));
+            }
+        };
+        let old_key = old_key.map_err(|error| match key_defect_of(&error) {
+            Some(StateDefect::MissingKey) => RotateKeyError::State(key_load_error(profile, &error)),
+            _ => RotateKeyError::Key(error),
+        })?;
+        let body = verify_tag_bytes(&old_key, &bytes).map_err(RotateKeyError::OldTag)?;
+        load_counter(&gen_entry)
+            .and_then(|counter| self.select_held(profile, read_body(body), counter))
+            .map_err(RotateKeyError::State)?;
+        let new_tag = compute_tag(new_key.as_ref(), body).map_err(RotateKeyError::State)?;
+
+        let write_key = |key: &[u8; 32]| {
+            crate::keyring::write_secret_32(entry_ref, key).map_err(|error| {
+                WindowStoreError::Keyring {
+                    detail: error.to_string(),
+                }
+            })
+        };
+        let cause = match write_key(&new_key) {
+            Err(cause) => cause,
+            Ok(()) => {
+                let Err(cause) = self.write_atomic_raw(&new_tag, body) else {
+                    return Ok(());
+                };
+                match self.verify_existing_tag(&new_key) {
+                    Ok(()) => return Err(RotateKeyError::NewKeyStored { cause }),
+                    Err(WindowStoreError::HmacMismatch) => cause,
+                    Err(unread) => {
+                        return Err(RotateKeyError::RestoreFailed {
+                            stored: StoredKey::New,
+                            restore: Box::new(unread),
+                            cause,
+                        });
+                    }
+                }
+            }
+        };
+        let (stored, restore) = match write_key(&old_key) {
+            Err(error) => (StoredKey::OldOrNew, error),
+            Ok(()) => match self.verify_existing_tag(&old_key) {
+                Ok(()) => return Err(RotateKeyError::OldKeyStored { cause }),
+                Err(error) => (StoredKey::Old, error),
+            },
+        };
+        Err(RotateKeyError::RestoreFailed {
+            stored,
+            restore: Box::new(restore),
+            cause,
+        })
     }
 
     // ── internals ────────────────────────────────────────────────────────
@@ -5149,7 +5212,8 @@ impl PersistedWindowStore {
         #[cfg(test)]
         tests::note_inspect_once();
         ChainScope::for_profile(profile).map_err(InspectionMiss::Refused)?;
-        refuse_owner_coordinate(profile).map_err(InspectionMiss::Refused)?;
+        refuse_reserved_coordinate(&profile.policy_window_state_key_id)
+            .map_err(InspectionMiss::Refused)?;
         let gen_entry = generation_entry_ref(profile);
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
@@ -5186,54 +5250,55 @@ impl PersistedWindowStore {
         profile: &Profile,
     ) -> Result<(zeroize::Zeroizing<[u8; 32]>, MintOutcome), WindowStoreError> {
         let entry_ref = &profile.policy_window_state_key_id;
-        // Reserved coordinates refuse before a keyring read or mint.
-        refuse_owner_coordinate(profile)?;
-        owner_key::refuse_installation_key_coordinate(entry_ref, POLICY_STATE_KEY_FIELD)
-            .map_err(|_| WindowStoreError::InstallationKeyCoordinate)?;
-        let loaded = crate::keyring::load_hmac_key_32(entry_ref);
-        // A fresh key requires both an absent file and absent protected history.
-        // Changing the profile network cannot make an existing authority new.
-        if let Err(error) = &loaded {
-            if self.path.exists() {
-                return Err(key_load_error(profile, error));
-            }
-            if load_generation(&generation_entry_ref(profile))?.is_some() {
-                return Err(protected_loading_error(
-                    profile,
-                    WindowStoreError::GenerationMismatch,
-                    Some(StateDefect::MissingFileWithGeneration),
-                ));
-            }
-        }
-        match loaded {
+        refuse_reserved_coordinate(entry_ref)?;
+        let error = match crate::keyring::load_hmac_key_32(entry_ref) {
             Ok(key) => {
                 refuse_owner_public_key(
                     key.as_ref(),
                     &OwnerKeyContext::for_loaded_profile(profile),
                 )?;
-                Ok((
+                return Ok((
                     key,
                     MintOutcome {
                         newly_minted: false,
                     },
-                ))
+                ));
             }
-            Err(_) => {
-                // Load failure is treated as "not yet minted" — mint a fresh
-                // key. A genuinely different failure (backend unavailable)
-                // surfaces again on the mint attempt below and is reported.
-                crate::keyring::rotate_keyring_secret_32(&entry_ref.service, &entry_ref.account)
-                    .map_err(|e| WindowStoreError::Keyring {
-                        detail: format!("mint failed: {e}"),
-                    })?;
-                let key = crate::keyring::load_hmac_key_32(entry_ref).map_err(|e| {
-                    WindowStoreError::Keyring {
-                        detail: format!("load-after-mint failed: {e}"),
-                    }
-                })?;
-                Ok((key, MintOutcome { newly_minted: true }))
-            }
+            Err(error) => error,
+        };
+        // A fresh key requires both an absent file and absent protected history.
+        // Changing the profile network cannot make an existing authority new.
+        if self.path.exists() {
+            return Err(key_load_error(profile, &error));
         }
+        if load_generation(&generation_entry_ref(profile))?.is_some() {
+            return Err(protected_loading_error(
+                profile,
+                WindowStoreError::GenerationMismatch,
+                Some(StateDefect::MissingFileWithGeneration),
+            ));
+        }
+        match key_defect_of(&error) {
+            Some(StateDefect::MissingKey) => {}
+            // The entry may hold a value that belongs elsewhere, so only the
+            // operator replaces it.
+            Some(_) => {
+                return Err(WindowStoreError::Keyring {
+                    detail: malformed_key_refusal(error).to_string(),
+                });
+            }
+            None => return Err(key_load_error(profile, &error)),
+        }
+        crate::keyring::rotate_keyring_secret_32(&entry_ref.service, &entry_ref.account).map_err(
+            |e| WindowStoreError::Keyring {
+                detail: format!("mint failed: {e}"),
+            },
+        )?;
+        let key =
+            crate::keyring::load_hmac_key_32(entry_ref).map_err(|e| WindowStoreError::Keyring {
+                detail: format!("load-after-mint failed: {e}"),
+            })?;
+        Ok((key, MintOutcome { newly_minted: true }))
     }
 
     /// Reads and fully verifies (HMAC, then anti-rollback generation) the
@@ -5258,71 +5323,56 @@ impl PersistedWindowStore {
         match fs::read(&self.path) {
             Ok(bytes) => {
                 let counter = load_counter(gen_entry)?;
-                self.verify_with_key(key, &bytes)
-                    .and_then(|wire| self.select_scoped_generation(profile, wire, counter))
-                    .map_err(|e| {
-                        let defect = defect_of(&e, false);
-                        protected_loading_error(profile, e, defect)
-                    })
+                self.select_held(profile, self.verify_with_key(key, &bytes), counter)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match load_generation(gen_entry)?
-            {
-                None => Ok(WireFile {
-                    version: WIRE_VERSION_TOTAL_EPOCH,
-                    chain_scope: Some(ChainScope::for_chain(profile.chain_id)),
-                    ..WireFile::default()
-                }),
-                Some(_) => Err(protected_loading_error(
-                    profile,
-                    WindowStoreError::GenerationMismatch,
-                    Some(StateDefect::MissingFileWithGeneration),
-                )),
-            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.first_state(profile, gen_entry)
+            }
             Err(e) => Err(WindowStoreError::Io { kind: e.kind() }),
+        }
+    }
+
+    /// Selects the committed state of `wire`, the store file read under the
+    /// caller's lock. A protected profile gets the refusal that names the
+    /// defect, also for a file that did not verify.
+    fn select_held(
+        &self,
+        profile: &Profile,
+        wire: Result<WireFile, WindowStoreError>,
+        counter: Option<GenerationState>,
+    ) -> Result<WireFile, WindowStoreError> {
+        wire.and_then(|wire| self.select_scoped_generation(profile, wire, counter))
+            .map_err(|e| {
+                let defect = defect_of(&e, false);
+                protected_loading_error(profile, e, defect)
+            })
+    }
+
+    /// The empty state of a store without a file, which a committed generation
+    /// refuses as a deletion.
+    fn first_state(
+        &self,
+        profile: &Profile,
+        gen_entry: &KeyringEntryRef,
+    ) -> Result<WireFile, WindowStoreError> {
+        match load_generation(gen_entry)? {
+            None => Ok(WireFile {
+                version: WIRE_VERSION_TOTAL_EPOCH,
+                chain_scope: Some(ChainScope::for_chain(profile.chain_id)),
+                ..WireFile::default()
+            }),
+            Some(_) => Err(protected_loading_error(
+                profile,
+                WindowStoreError::GenerationMismatch,
+                Some(StateDefect::MissingFileWithGeneration),
+            )),
         }
     }
 
     fn verify_with_key(&self, key: &[u8; 32], bytes: &[u8]) -> Result<WireFile, WindowStoreError> {
         #[cfg(test)]
         tests::VERIFY_CALLS.set(tests::VERIFY_CALLS.get() + 1);
-        let body = verify_tag_bytes(key, bytes)?;
-        #[derive(serde::Deserialize)]
-        struct Version {
-            version: u32,
-        }
-        let version: Version =
-            serde_json::from_slice(body).map_err(|error| WindowStoreError::Invalid {
-                detail: format!(
-                    "store body has no readable version: the body {}",
-                    describe_json_error(&error)
-                ),
-            })?;
-        let max_version = WIRE_VERSION_MAX;
-        #[cfg(test)]
-        let max_version = READER_VERSION_CAP.get().unwrap_or(max_version);
-        if version.version > max_version {
-            return Err(WindowStoreError::UnsupportedVersion);
-        }
-        let value: serde_json::Value =
-            serde_json::from_slice(body).map_err(|error| WindowStoreError::Invalid {
-                detail: format!(
-                    "store body is not valid JSON: the body {}",
-                    describe_json_error(&error)
-                ),
-            })?;
-        check_intent_json(&value)?;
-        let wire: WireFile =
-            serde_json::from_slice(body).map_err(|e| WindowStoreError::Invalid {
-                detail: format!(
-                    "store body is not valid JSON: the body {}",
-                    describe_json_error(&e)
-                ),
-            })?;
-        check_snapshot(&wire)?;
-        if let Some(prepared) = &wire.prepared {
-            check_snapshot(prepared)?;
-        }
-        Ok(wire)
+        read_body(verify_tag_bytes(key, bytes)?)
     }
 
     fn write_atomic(&self, key: &[u8; 32], wire: &WireFile) -> Result<(), WindowStoreError> {
@@ -5368,6 +5418,8 @@ impl PersistedWindowStore {
                 .map_err(|e| WindowStoreError::Io { kind: e.kind() })?;
         }
         fs::rename(&tmp, &self.path).map_err(|e| WindowStoreError::Io { kind: e.kind() })?;
+        #[cfg(any(test, feature = "test-helpers"))]
+        commit_faults::unobserved_fault(commit_faults::WRITE_FAULT_AFTER_RENAME)?;
         stellar_agent_core::audit_log::outbox::sync_parent_dir(&self.path)
             .map_err(|e| WindowStoreError::Io { kind: e.kind() })?;
         Ok(())
@@ -5392,30 +5444,133 @@ pub(super) fn generation_entry_ref(profile: &Profile) -> KeyringEntryRef {
 // Owner key refusals
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The profile field a window-state key owner refusal names.
+/// The profile field a window-state key refusal names.
 pub const POLICY_STATE_KEY_FIELD: &str = "policy_window_state_key_id";
 
-/// Refuses a window-state key coordinate in the owner key namespace, before
-/// any keyring read.
-fn refuse_owner_coordinate(profile: &Profile) -> Result<(), WindowStoreError> {
-    owner_key::refuse_owner_key_coordinate(
-        &profile.policy_window_state_key_id,
-        POLICY_STATE_KEY_FIELD,
-    )
-    .map_err(|_| WindowStoreError::KeyMatchesOwnerPublicKey)
+/// The way out of a malformed key while no state exists that it could verify.
+/// `PersistedWindowStore::reset` replaces such a key; every other call keeps it.
+const MALFORMED_KEY_REMEDY: &str = "Restore the key from a backup, or run `stellar-agent \
+     profile reset-window-state <NAME> --reason <REASON>` to create a new one";
+
+/// Adds the kept key and [`MALFORMED_KEY_REMEDY`] to the error of a malformed
+/// key.
+fn malformed_key_refusal(error: WalletError) -> WalletError {
+    match error {
+        WalletError::Internal(InternalError::UnexpectedState { detail }) => {
+            WalletError::Internal(InternalError::UnexpectedState {
+                detail: format!(
+                    "{detail}; the key for `{POLICY_STATE_KEY_FIELD}` stays as it is. {MALFORMED_KEY_REMEDY}"
+                ),
+            })
+        }
+        other => other,
+    }
+}
+
+/// Refuses a window-state coordinate that names a policy pin, an owner key or
+/// the installation's key, before any keyring access.
+fn refuse_reserved_coordinate(entry_ref: &KeyringEntryRef) -> Result<(), WindowStoreError> {
+    owner_key::refuse_reserved_key_coordinate(entry_ref, POLICY_STATE_KEY_FIELD).map_err(|error| {
+        match error {
+            WalletError::Validation(ValidationError::PolicyPinCoordinate { .. }) => {
+                WindowStoreError::PolicyPinCoordinate
+            }
+            WalletError::Validation(ValidationError::InstallationKeyCoordinate { .. }) => {
+                WindowStoreError::InstallationKeyCoordinate
+            }
+            _ => WindowStoreError::KeyMatchesOwnerPublicKey,
+        }
+    })
 }
 
 /// Refuses a loaded window-state key equal to the profile's owner public key.
 /// An owner entry that cannot be read refuses with its keyring error.
 fn refuse_owner_public_key(key: &[u8], owner: &OwnerKeyContext) -> Result<(), WindowStoreError> {
     owner_key::refuse_owner_public_key(key, owner, POLICY_STATE_KEY_FIELD).map_err(|e| match e {
-        stellar_agent_core::error::WalletError::Validation(
-            stellar_agent_core::error::ValidationError::KeyMatchesOwnerPublicKey { .. },
-        ) => WindowStoreError::KeyMatchesOwnerPublicKey,
+        WalletError::Validation(ValidationError::KeyMatchesOwnerPublicKey { .. }) => {
+            WindowStoreError::KeyMatchesOwnerPublicKey
+        }
         other => WindowStoreError::Keyring {
             detail: format!("owner key read failed: {other}"),
         },
     })
+}
+
+/// The window-state key that the key store holds after a rotation whose
+/// recovery failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredKey {
+    /// The file could not be read after the new key was written, and it may
+    /// carry the new tag.
+    New,
+    /// The old key was put back, and the file does not verify under it or
+    /// could not be read.
+    Old,
+    /// The write that puts the old key back failed.
+    OldOrNew,
+}
+
+impl std::fmt::Display for StoredKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::New => "the new key is stored",
+            Self::Old => "the old key is stored",
+            Self::OldOrNew => "the old or the new key is stored",
+        })
+    }
+}
+
+/// Why [`PersistedWindowStore::rotate_key`] failed, and which key is stored.
+#[derive(Debug, thiserror::Error)]
+pub enum RotateKeyError {
+    /// The place of the key is reserved, or the stored key cannot be read, is
+    /// malformed or is the owner public key. Key and file are unchanged.
+    #[error(transparent)]
+    Key(#[from] WalletError),
+    /// The write lock could not be taken. Key and file are unchanged.
+    #[error(transparent)]
+    Lock(WindowStoreError),
+    /// The file does not verify under the old key. Key and file are unchanged.
+    #[error(transparent)]
+    OldTag(WindowStoreError),
+    /// The state behind a verified tag, or a missing key or file, refuses. Key
+    /// and file are unchanged.
+    #[error(transparent)]
+    State(WindowStoreError),
+    /// The write of the new key failed and no store file exists. The key store
+    /// may still have kept the new key.
+    #[error(transparent)]
+    KeyWrite(WalletError),
+    /// The file carries the new tag and the key store holds the new key.
+    #[error(
+        "policy_window_state.resign_failed: {cause}; the new key is stored and verifies the state"
+    )]
+    NewKeyStored {
+        /// The failure after the rename.
+        cause: WindowStoreError,
+    },
+    /// The file carries the old tag and the key store holds the old key again.
+    #[error(
+        "policy_window_state.resign_failed: {cause}; the old key is stored; retry the rotation"
+    )]
+    OldKeyStored {
+        /// The failed key or file write.
+        cause: WindowStoreError,
+    },
+    /// The old key could not be put back, or the file could not be read to
+    /// learn which key it carries.
+    #[error(
+        "policy_window_state.restore_failed: {restore}, after {cause}; {stored}; the state may not verify; retry the rotation once, and create a profile under a new name if it refuses"
+    )]
+    RestoreFailed {
+        /// Which key the key store holds.
+        stored: StoredKey,
+        /// The failed read of the file or write of the old key. Boxed, because
+        /// two inline store errors exceed the size limit for an error.
+        restore: Box<WindowStoreError>,
+        /// The failed key or file write.
+        cause: WindowStoreError,
+    },
 }
 
 /// The trusted commit binds one generation to exactly one canonical body.
@@ -5457,11 +5612,22 @@ impl InspectionMiss {
     }
 }
 
+/// Describes a failed operation on the generation entry with its classified
+/// text, which carries no raw text of the key store.
+fn generation_entry_error(
+    error: &keyring_core::Error,
+    operation: KeyringOperation,
+    entry_ref: &KeyringEntryRef,
+) -> String {
+    let error = crate::keyring::map_keyring_operation_error(error, operation, &entry_ref.service);
+    format!("generation entry failed: {error}")
+}
+
 /// Numeric entries retain compatibility with files written under versions 1 and 2.
 fn load_counter(entry_ref: &KeyringEntryRef) -> Result<Option<GenerationState>, WindowStoreError> {
     let entry = keyring_core::Entry::new(&entry_ref.service, &entry_ref.account).map_err(|e| {
         WindowStoreError::Keyring {
-            detail: format!("generation entry open failed: {e}"),
+            detail: generation_entry_error(&e, KeyringOperation::Construct, entry_ref),
         }
     })?;
     match entry.get_password() {
@@ -5488,7 +5654,7 @@ fn load_counter(entry_ref: &KeyringEntryRef) -> Result<Option<GenerationState>, 
         }
         Err(keyring_core::Error::NoEntry) => Ok(None),
         Err(e) => Err(WindowStoreError::Keyring {
-            detail: format!("generation entry read failed: {e}"),
+            detail: generation_entry_error(&e, KeyringOperation::Read, entry_ref),
         }),
     }
 }
@@ -5522,8 +5688,7 @@ fn body_digest(wire: &WireFile) -> Result<String, WindowStoreError> {
 
 /// The window lock serialises callers; one keyring write commits both fields.
 fn write_generation(entry_ref: &KeyringEntryRef, wire: &WireFile) -> Result<(), WindowStoreError> {
-    owner_key::refuse_installation_key_coordinate(entry_ref, POLICY_STATE_KEY_FIELD)
-        .map_err(|_| WindowStoreError::InstallationKeyCoordinate)?;
+    refuse_reserved_coordinate(entry_ref)?;
     let committed = GenerationCommitment {
         generation: wire.generation,
         body_sha256: body_digest(wire)?,
@@ -5533,13 +5698,13 @@ fn write_generation(entry_ref: &KeyringEntryRef, wire: &WireFile) -> Result<(), 
     })?;
     let entry = keyring_core::Entry::new(&entry_ref.service, &entry_ref.account).map_err(|e| {
         WindowStoreError::Keyring {
-            detail: format!("generation entry open failed: {e}"),
+            detail: generation_entry_error(&e, KeyringOperation::Construct, entry_ref),
         }
     })?;
     entry
         .set_password(&value)
         .map_err(|e| WindowStoreError::Keyring {
-            detail: format!("generation entry write failed: {e}"),
+            detail: generation_entry_error(&e, KeyringOperation::Write, entry_ref),
         })
 }
 
@@ -5549,7 +5714,7 @@ fn bump_generation(entry_ref: &KeyringEntryRef) -> Result<u64, WindowStoreError>
     keyring_core::Entry::new(&entry_ref.service, &entry_ref.account)
         .and_then(|entry| entry.set_password(&next.to_string()))
         .map_err(|e| WindowStoreError::Keyring {
-            detail: format!("generation entry write failed: {e}"),
+            detail: generation_entry_error(&e, KeyringOperation::Write, entry_ref),
         })?;
     Ok(next)
 }
@@ -5578,6 +5743,46 @@ fn verify_tag_bytes<'a>(key: &[u8; 32], bytes: &'a [u8]) -> Result<&'a [u8], Win
         return Err(WindowStoreError::HmacMismatch);
     }
     Ok(body)
+}
+
+/// Reads and checks a store body whose tag the caller verified.
+fn read_body(body: &[u8]) -> Result<WireFile, WindowStoreError> {
+    #[derive(serde::Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    let version: Version =
+        serde_json::from_slice(body).map_err(|error| WindowStoreError::Invalid {
+            detail: format!(
+                "store body has no readable version: the body {}",
+                describe_json_error(&error)
+            ),
+        })?;
+    let max_version = WIRE_VERSION_MAX;
+    #[cfg(test)]
+    let max_version = READER_VERSION_CAP.get().unwrap_or(max_version);
+    if version.version > max_version {
+        return Err(WindowStoreError::UnsupportedVersion);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|error| WindowStoreError::Invalid {
+            detail: format!(
+                "store body is not valid JSON: the body {}",
+                describe_json_error(&error)
+            ),
+        })?;
+    check_intent_json(&value)?;
+    let wire: WireFile = serde_json::from_slice(body).map_err(|e| WindowStoreError::Invalid {
+        detail: format!(
+            "store body is not valid JSON: the body {}",
+            describe_json_error(&e)
+        ),
+    })?;
+    check_snapshot(&wire)?;
+    if let Some(prepared) = &wire.prepared {
+        check_snapshot(prepared)?;
+    }
+    Ok(wire)
 }
 
 /// The store's clock: the shared clock every authorization transition reads,
@@ -8478,11 +8683,12 @@ pub(crate) use tests::{
     COMMIT_STEP_OBSERVER, arm_accounting_fault,
 };
 
-/// Crash seams of a generation commit, for tests of the store's callers.
+/// Crash seams of a generation commit and of a file write, for tests of the
+/// store's callers.
 ///
-/// A test arms one seam on its thread. The next commit on that thread that
+/// A test arms one seam on its thread. The next operation on that thread that
 /// reaches the seam stops there with an interrupted I/O error, as a crash at
-/// that point would. One seam is armed at a time.
+/// that point would. One such seam is armed at a time.
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod commit_faults {
     use super::WindowStoreError;
@@ -8496,6 +8702,7 @@ pub mod commit_faults {
 
     thread_local! {
         static ACCOUNTING_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        static TAG_READ_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static OBSERVER: std::cell::RefCell<Option<CommitObserver>> =
             const { std::cell::RefCell::new(None) };
     }
@@ -8519,12 +8726,13 @@ pub mod commit_faults {
         Ok(())
     }
 
-    /// Disarms the seam or the observer on this thread when dropped.
+    /// Disarms every seam and the observer on this thread when dropped.
     #[must_use = "the seam disarms when the guard drops"]
     pub struct ArmedFault;
     impl Drop for ArmedFault {
         fn drop(&mut self) {
             ACCOUNTING_FAULT.set(0);
+            TAG_READ_FAULT.set(false);
             OBSERVER.with_borrow_mut(|observer| *observer = None);
         }
     }
@@ -8534,9 +8742,12 @@ pub mod commit_faults {
     #[cfg(feature = "test-helpers")]
     pub const COMMIT_FAULT_SETTLED_AFTER_COUNTER: u8 = 7;
 
-    /// Stops a settled batch at `point` once when a test armed that point.
-    #[cfg(feature = "test-helpers")]
-    pub(crate) fn settled_fault(point: u8) -> Result<(), WindowStoreError> {
+    /// The seam of every store file write after the rename, before the
+    /// directory sync. Commit observers do not see it.
+    pub const WRITE_FAULT_AFTER_RENAME: u8 = 8;
+
+    /// Stops the operation at `point` once when a test armed that point.
+    pub(crate) fn unobserved_fault(point: u8) -> Result<(), WindowStoreError> {
         if ACCOUNTING_FAULT.get() == point {
             ACCOUNTING_FAULT.set(0);
             return Err(WindowStoreError::Io {
@@ -8550,6 +8761,24 @@ pub mod commit_faults {
     pub fn arm_accounting_fault(point: u8) -> ArmedFault {
         ACCOUNTING_FAULT.set(point);
         ArmedFault
+    }
+
+    /// Fails the next read of a store file for a tag check on this thread, as a
+    /// file that cannot be opened does. Combines with a seam that
+    /// [`arm_accounting_fault`] arms.
+    pub fn fail_next_tag_read() -> ArmedFault {
+        TAG_READ_FAULT.set(true);
+        ArmedFault
+    }
+
+    /// Refuses once when a test armed [`fail_next_tag_read`].
+    pub(crate) fn tag_read_fault() -> Result<(), WindowStoreError> {
+        if TAG_READ_FAULT.replace(false) {
+            return Err(WindowStoreError::Io {
+                kind: std::io::ErrorKind::PermissionDenied,
+            });
+        }
+        Ok(())
     }
 
     /// Runs `observer` at every seam a commit on this thread reaches, inside
@@ -12826,43 +13055,327 @@ mod tests {
         assert_eq!((sum, count), (0, 0), "reset must clear all history");
     }
 
-    // ── resign ───────────────────────────────────────────────────────────
+    // ── rotate_key ───────────────────────────────────────────────────────
 
+    /// A store with one record under the key the installed mock store holds.
+    fn rotation_store(dir: &Path) -> (Profile, PersistedWindowStore) {
+        let profile = test_profile(dir, "rotate-key");
+        let store = PersistedWindowStore::at_path(dir.join("rotate-key.window"));
+        store
+            .record_and_persist(
+                &profile,
+                &[entry(
+                    key("rotate-key", "native", 86_400),
+                    now_ms().unwrap(),
+                    777,
+                )],
+            )
+            .unwrap();
+        (profile, store)
+    }
+
+    fn stored_key(profile: &Profile) -> zeroize::Zeroizing<[u8; 32]> {
+        crate::keyring::load_hmac_key_32(&profile.policy_window_state_key_id).unwrap()
+    }
+
+    fn store_unavailable() -> keyring_core::Error {
+        keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::other("raw-store-text")))
+    }
+
+    /// The first rotation needs neither key nor file, and a failed key write
+    /// without a file returns the code of the key store.
     #[test]
     #[serial]
-    fn resign_then_load_with_new_key_reads_green() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    fn a_rotation_without_a_file_writes_only_the_key() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let dir = TempDir::new().unwrap();
+        let profile = test_profile(dir.path(), "rotate-key");
+        let place = &profile.policy_window_state_key_id;
+        let store = PersistedWindowStore::at_path(dir.path().join("rotate-key.window"));
+        keyring_mock::install_with_write_error(
+            &place.service,
+            &place.account,
+            None,
+            store_unavailable(),
+        )
+        .unwrap();
+
+        let error = store.rotate_key(&profile).unwrap_err();
+        assert!(
+            matches!(&error, RotateKeyError::KeyWrite(e) if e.code() == "auth.keyring_platform_error"),
+            "{error:?}"
+        );
+        store.rotate_key(&profile).unwrap();
+        let first = stored_key(&profile);
+        store.rotate_key(&profile).unwrap();
+        assert!(*stored_key(&profile) != *first);
+        assert!(!store.exists());
+    }
+
+    /// The history behind the file reads back under the new key.
+    #[test]
+    #[serial]
+    fn a_rotation_keeps_the_history() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         keyring_mock::install().unwrap();
         let dir = TempDir::new().unwrap();
-        let mut profile = test_profile(dir.path(), "resign");
-        let path = dir.path().join("resign.window");
-        let store = PersistedWindowStore::at_path(path);
-        let k = key("resign", "native", 86_400);
-        let now = now_ms().unwrap();
-        store
-            .record_and_persist(&profile, &[entry(k.clone(), now, 777)])
-            .unwrap();
+        let (profile, store) = rotation_store(dir.path());
+        let old = stored_key(&profile);
+        store.rotate_key(&profile).unwrap();
+        assert!(*stored_key(&profile) != *old);
 
-        // Rotate: mint a NEW key at the same keyring coordinate, then re-sign.
-        let entry_ref = &profile.policy_window_state_key_id;
-        crate::keyring::rotate_keyring_secret_32(&entry_ref.service, &entry_ref.account).unwrap();
-        let new_key = crate::keyring::load_hmac_key_32(entry_ref).unwrap();
-        store.resign(&profile, &new_key).unwrap();
-
-        // load_into re-reads the (now-current) keyring key internally.
         let dest = PolicyStateStore::new();
-        store.load_into("resign", &profile, &dest).unwrap();
-        let (sum, _) = dest.query_window(&k, now + 1_000).unwrap();
+        store.load_into("rotate-key", &profile, &dest).unwrap();
+        let (sum, _) = dest
+            .query_window(
+                &key("rotate-key", "native", 86_400),
+                now_ms().unwrap() + 1_000,
+            )
+            .unwrap();
+        assert_eq!(sum, 777);
+    }
+
+    /// Each failure after the checks names the stored key, and the file
+    /// verifies under that key or the text says that it may not.
+    #[test]
+    #[serial]
+    fn a_failed_rotation_names_the_stored_key() {
+        use commit_faults::{WRITE_FAULT_AFTER_RENAME, arm_accounting_fault, fail_next_tag_read};
+        const OLD: &str = "; the old key is stored; retry the rotation";
+        const NEW: &str = "; the new key is stored and verifies the state";
+        const LOST: &str = "; the state may not verify; retry the rotation once, and create a profile under a new name if it refuses";
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let dir = TempDir::new().unwrap();
+        let place = test_profile(dir.path(), "rotate-key").policy_window_state_key_id;
+
+        // The key write fails.
+        use base64::Engine as _;
+        let initial = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x31; 32]);
+        keyring_mock::install_with_write_error(
+            &place.service,
+            &place.account,
+            Some(&initial),
+            store_unavailable(),
+        )
+        .unwrap();
+        let (profile, store) = rotation_store(dir.path());
+        let old = stored_key(&profile);
+        let text = store.rotate_key(&profile).unwrap_err().to_string();
+        assert!(
+            text.starts_with("policy_window_state.resign_failed: "),
+            "{text}"
+        );
+        assert!(text.ends_with(OLD), "{text}");
+        assert!(!text.contains("raw-store-text"), "{text}");
+        assert!(*stored_key(&profile) == *old);
+        store.verify_tag(&old).unwrap();
+
+        // The file write fails before the rename.
+        let failing = fail_store_writes();
         assert_eq!(
-            sum, 777,
-            "re-signed store must read green under the new key"
+            store.rotate_key(&profile).unwrap_err().to_string(),
+            format!(
+                "policy_window_state.resign_failed: policy window-state store I/O error: StorageFull{OLD}"
+            )
+        );
+        drop(failing);
+        assert!(*stored_key(&profile) == *old);
+        store.verify_tag(&old).unwrap();
+
+        // The file write fails after the rename.
+        let armed = arm_accounting_fault(WRITE_FAULT_AFTER_RENAME);
+        assert_eq!(
+            store.rotate_key(&profile).unwrap_err().to_string(),
+            format!(
+                "policy_window_state.resign_failed: policy window-state store I/O error: Interrupted{NEW}"
+            )
+        );
+        drop(armed);
+        let new = stored_key(&profile);
+        assert!(*new != *old);
+        store.verify_tag(&new).unwrap();
+
+        // The file write fails after the rename, and the file cannot be read
+        // once. The file carries the new tag, so the new key has to stay.
+        let armed = arm_accounting_fault(WRITE_FAULT_AFTER_RENAME);
+        let unreadable = fail_next_tag_read();
+        assert_eq!(
+            store.rotate_key(&profile).unwrap_err().to_string(),
+            format!(
+                "policy_window_state.restore_failed: policy window-state store I/O error: PermissionDenied, after policy window-state store I/O error: Interrupted; the new key is stored{LOST}"
+            )
+        );
+        drop((armed, unreadable));
+        assert!(*stored_key(&profile) != *new);
+        store.verify_tag(&stored_key(&profile)).unwrap();
+
+        // The key write fails, the old key is put back, and then the file
+        // cannot be read once. It still carries the old tag.
+        fs::remove_file(store.path()).unwrap();
+        keyring_mock::install_with_write_error(
+            &place.service,
+            &place.account,
+            Some(&initial),
+            store_unavailable(),
+        )
+        .unwrap();
+        let (profile, store) = rotation_store(dir.path());
+        let old = stored_key(&profile);
+        let unreadable = fail_next_tag_read();
+        let text = store.rotate_key(&profile).unwrap_err().to_string();
+        drop(unreadable);
+        assert!(
+            text.starts_with(
+                "policy_window_state.restore_failed: policy window-state store I/O error: PermissionDenied, after "
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(&format!("; the old key is stored{LOST}")),
+            "{text}"
+        );
+        assert!(*stored_key(&profile) == *old);
+        store.verify_tag(&old).unwrap();
+
+        // The file write fails, and so does the write that puts the key back.
+        let failing_keys =
+            keyring_mock::install_with_write_failure_switch(&place.service, &place.account)
+                .unwrap();
+        fs::remove_file(store.path()).unwrap();
+        let (profile, store) = rotation_store(dir.path());
+        let old = stored_key(&profile);
+        STORE_WRITE_HOOK.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move || {
+                failing_keys.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(WindowStoreError::Io {
+                    kind: std::io::ErrorKind::StorageFull,
+                })
+            }));
+        });
+        let armed = ArmedWrite;
+        let text = store.rotate_key(&profile).unwrap_err().to_string();
+        drop(armed);
+        assert!(
+            text.starts_with("policy_window_state.restore_failed: "),
+            "{text}"
+        );
+        assert!(text.contains("StorageFull"), "{text}");
+        assert!(
+            text.ends_with(&format!("; the old or the new key is stored{LOST}")),
+            "{text}"
+        );
+        assert!(store.verify_tag(&stored_key(&profile)).is_err());
+        store.verify_tag(&old).unwrap();
+    }
+
+    /// Every refusal before the key write keeps the key and the file: a held
+    /// lock, a key that is malformed or unreadable, and an owner key.
+    #[test]
+    #[serial]
+    fn a_refused_rotation_changes_neither_key_nor_file() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = TempDir::new().unwrap();
+        let (profile, store) = rotation_store(dir.path());
+        let place = &profile.policy_window_state_key_id;
+        let entry = keyring_core::Entry::new(&place.service, &place.account).unwrap();
+        let file = fs::read(store.path()).unwrap();
+        let key = stored_key(&profile);
+
+        let lock = WindowStoreLock::acquire_for(store.path(), place).unwrap();
+        let error = store.rotate_key(&profile).unwrap_err();
+        assert!(
+            matches!(error, RotateKeyError::Lock(WindowStoreError::WriterLocked)),
+            "{error:?}"
+        );
+        drop(lock);
+
+        keyring_mock::inject_error(&place.service, &place.account, store_unavailable()).unwrap();
+        let error = store.rotate_key(&profile).unwrap_err();
+        assert!(
+            matches!(&error, RotateKeyError::Key(e) if e.code() == "auth.keyring_platform_error"),
+            "{error:?}"
         );
 
-        // Silence an unused-mut warning if the profile is never mutated
-        // beyond construction in this test.
-        let _ = &mut profile;
+        let generation = generation_entry_ref(&profile);
+        keyring_mock::inject_error(
+            &generation.service,
+            &generation.account,
+            store_unavailable(),
+        )
+        .unwrap();
+        let error = store.rotate_key(&profile).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RotateKeyError::State(WindowStoreError::Keyring { .. })
+            ),
+            "{error:?}"
+        );
+        assert!(!error.to_string().contains("raw-store-text"), "{error}");
+
+        let owner = KeyringEntryRef::default_owner_key(
+            &stellar_agent_core::profile::name::profile_name_for_approval(&profile),
+        );
+        keyring_core::Entry::new(&owner.service, &owner.account)
+            .unwrap()
+            .set_password(&owner_key::encode_owner_public_key(&stored_key(&profile)))
+            .unwrap();
+        let error = store.rotate_key(&profile).unwrap_err();
+        assert!(
+            matches!(&error, RotateKeyError::Key(e)
+                if e.code() == "validation.key_matches_owner_public_key"),
+            "{error:?}"
+        );
+        assert!(*stored_key(&profile) == *key);
+
+        entry.set_password("not base64!").unwrap();
+        let error = store.rotate_key(&profile).unwrap_err();
+        assert!(
+            error.to_string().contains("keyring.key_decode_failed"),
+            "{error}"
+        );
+        assert!(entry.get_password().unwrap() == "not base64!");
+        assert_eq!(fs::read(store.path()).unwrap(), file);
+    }
+
+    /// A reserved key place refuses before the lock and the store read: nothing
+    /// exists at the store path afterwards.
+    #[test]
+    #[serial]
+    fn a_reserved_key_place_refuses_the_rotation_first() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = TempDir::new().unwrap();
+        let store = PersistedWindowStore::at_path(dir.path().join("policy/rotate-key.window"));
+        for (place, code) in [
+            (
+                KeyringEntryRef::new("custom", "default-policy-pin"),
+                "validation.policy_pin_coordinate",
+            ),
+            (
+                KeyringEntryRef::default_owner_key("rotate-key"),
+                "validation.key_matches_owner_public_key",
+            ),
+            (
+                KeyringEntryRef::toolset_pin_key(),
+                "validation.installation_key_coordinate",
+            ),
+        ] {
+            let mut profile = test_profile(dir.path(), "rotate-key");
+            profile.policy_window_state_key_id = place;
+            let error = store.rotate_key(&profile).unwrap_err();
+            assert!(
+                matches!(&error, RotateKeyError::Key(e) if e.code() == code),
+                "{error:?}"
+            );
+            assert!(!store.path().parent().unwrap().exists());
+        }
     }
 
     // ── anti-rollback generation counter ────────────────────────────────
@@ -14717,43 +15230,106 @@ mod tests {
         }
     }
 
-    /// An owner-namespace window-key coordinate refuses before any keyring
-    /// read, on every loader, and mints nothing there.
+    /// A window-key coordinate that names a policy pin, an owner key or the
+    /// installation's key refuses on every loader, and what it holds stays.
     #[test]
     #[serial]
-    fn an_owner_namespace_window_key_coordinate_is_refused() {
+    fn a_reserved_window_key_coordinate_is_refused() {
+        use base64::Engine as _;
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        keyring_mock::install().unwrap();
         let dir = TempDir::new().unwrap();
-        let mut profile = owner_profile(dir.path(), "owner-window-coord");
-        profile.policy_window_state_key_id =
-            KeyringEntryRef::new("stellar-agent-owner-B", "default");
-        let store = PersistedWindowStore::at_path(dir.path().join("coord.window"));
-        assert!(matches!(
-            store.record_and_persist(
-                &profile,
-                &[entry(
-                    key("owner-window-coord", "native", 86_400),
-                    now_ms().unwrap(),
-                    1
-                )]
+        let name = "reserved-window";
+        let mut profile = owner_profile(dir.path(), name);
+        let store = PersistedWindowStore::at_path(dir.path().join("reserved.window"));
+        let existing = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x5a; 32]);
+        for (service, account, code) in [
+            (
+                "stellar-agent-policy-window-b",
+                "default-policy-pin",
+                "validation.policy_pin_coordinate",
             ),
-            Err(WindowStoreError::KeyMatchesOwnerPublicKey)
-        ));
-        assert!(matches!(
-            store.pending_reservations(&profile),
-            Err(WindowStoreError::KeyMatchesOwnerPublicKey)
-        ));
-        assert!(matches!(
-            store.load_into("owner-window-coord", &profile, &PolicyStateStore::new()),
-            Err(WindowStoreError::KeyMatchesOwnerPublicKey)
-        ));
-        assert!(
-            get_raw(&profile.policy_window_state_key_id).is_none(),
-            "nothing is minted at the owner coordinate"
-        );
+            (
+                "stellar-agent-owner-B",
+                "default",
+                "validation.key_matches_owner_public_key",
+            ),
+            (
+                "b",
+                "default.stellar-agent-owner-a",
+                "validation.key_matches_owner_public_key",
+            ),
+            (
+                "StElLaR-AgEnT-ToOlSeTs",
+                "pin-key",
+                "validation.installation_key_coordinate",
+            ),
+        ] {
+            profile.policy_window_state_key_id = KeyringEntryRef::new(service, account);
+            for initial in [None, Some(existing.as_str())] {
+                keyring_mock::install().unwrap();
+                if let Some(value) = initial {
+                    put_raw(&profile.policy_window_state_key_id, value);
+                }
+                let refusals = [
+                    store.load_or_mint_key(&profile).map(drop),
+                    store.read_verified_unlocked(name, &profile).map(drop),
+                    store.pending_reservations(&profile).map(drop),
+                ];
+                for refusal in refusals {
+                    let text = refusal.unwrap_err().to_string();
+                    assert!(text.contains(code), "{text}");
+                }
+                assert_eq!(
+                    get_raw(&profile.policy_window_state_key_id).as_deref(),
+                    initial
+                );
+            }
+        }
+    }
+
+    /// Without a window file a malformed key stays, and so does a key that the
+    /// key store cannot read. A write and a rotation refuse the malformed one,
+    /// and a reset replaces it, as both refusals say.
+    #[test]
+    #[serial]
+    fn an_unusable_key_without_state_is_never_overwritten() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let dir = TempDir::new().unwrap();
+        let name = "unusable-window-key";
+        let profile = owner_profile(dir.path(), name);
+        let place = &profile.policy_window_state_key_id;
+        let store = PersistedWindowStore::at_path(dir.path().join("unusable.window"));
+        let now = now_ms().unwrap();
+        let record =
+            || store.record_and_persist(&profile, &[entry(key(name, "native", 86_400), now, 1)]);
+
+        keyring_mock::install().unwrap();
+        keyring_mock::inject_error(&place.service, &place.account, store_unavailable()).unwrap();
+        record().unwrap_err();
+        assert!(get_raw(place).is_none(), "an unread place gets no new key");
+
+        for malformed in ["not base64!", "AA"] {
+            keyring_mock::install().unwrap();
+            put_raw(place, malformed);
+            for text in [
+                record().unwrap_err().to_string(),
+                store.rotate_key(&profile).unwrap_err().to_string(),
+            ] {
+                assert!(text.contains("policy_window_state_key_id"), "{text}");
+                assert!(text.contains("profile reset-window-state"), "{text}");
+            }
+            assert_eq!(get_raw(place).as_deref(), Some(malformed));
+            assert!(!store.exists());
+
+            let reset = reset_unsigned(&store, &profile, now, |_| Ok::<(), ()>(())).unwrap();
+            assert!(reset.mint.newly_minted);
+            record().unwrap();
+            fs::remove_file(store.path()).unwrap();
+        }
     }
 
     /// The helper names the `policy_window_state_key_id` label and the shared
@@ -22657,35 +23233,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn lazy_mint_refuses_installation_coordinate() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use base64::Engine as _;
-        let dir = TempDir::new().unwrap();
-        let mut profile = owner_profile(dir.path(), "installation-window");
-        profile.policy_window_state_key_id =
-            KeyringEntryRef::new("StElLaR-AgEnT-ToOlSeTs", "pin-key");
-        let store = PersistedWindowStore::at_path(dir.path().join("state"));
-        let existing = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x5a; 32]);
-        for initial in [None, Some(existing.as_str())] {
-            keyring_mock::install().unwrap();
-            if let Some(value) = initial {
-                put_raw(&profile.policy_window_state_key_id, value);
-            }
-            assert!(matches!(
-                store.load_or_mint_key(&profile),
-                Err(WindowStoreError::InstallationKeyCoordinate)
-            ));
-            assert_eq!(
-                get_raw(&profile.policy_window_state_key_id).as_deref(),
-                initial
-            );
-        }
-    }
-
-    #[test]
-    #[serial]
     fn generation_write_refuses_installation_coordinate() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -28362,7 +28909,6 @@ mod tests {
             "release_unsent",
             "apply_accounting_decision",
             "reset",
-            "resign",
             "rewrite_records",
         ];
 
@@ -28476,18 +29022,6 @@ mod tests {
                             "{case} existing={existing_store}: {err:?}"
                         );
                         assert!(!auth_called && !rec_called);
-                    }
-                    "resign" => {
-                        let result = store.resign(&invalid, &[0xaa; 32]);
-                        assert!(
-                            result.is_err(),
-                            "{case} existing={existing_store}: must refuse"
-                        );
-                        let err = result.unwrap_err();
-                        assert!(
-                            matches!(err, WindowStoreError::ChainMismatch),
-                            "{case} existing={existing_store}: {err:?}"
-                        );
                     }
                     "rewrite_records" => {
                         let err = store

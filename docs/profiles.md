@@ -189,10 +189,11 @@ A protected profile's `policy_window_state_key_id` must name its default entry,
 `stellar-agent-policy-window-<name>` with account `default`, even when the file
 sets it explicitly. The policy pin and enablement continuity entries sit beside
 that entry, so another entry would start from an empty pin and nonce.
-Profile commands report [`validation.installation_key_coordinate`](toolsets.md)
-with the field and reserved service for an installation key write, or
-`validation.policy_pin_coordinate` with the field for a reserved policy pin
-write.
+A key reference that names the installation's key refuses with
+[`validation.installation_key_coordinate`](toolsets.md), one that names a policy
+pin with `validation.policy_pin_coordinate`, and one that names an owner key with
+`validation.key_matches_owner_public_key`. The message names the field. The check
+ignores case and covers a store that joins account and service with a dot.
 
 A copied profile file, including a backup in that directory, counts as a sibling.
 If this profile names a sibling's entry, give this profile its own entry.
@@ -1111,7 +1112,7 @@ on error.
 | `stellar-agent profile rotate-audit-key <name>` | `audit_log_hash_chain_key_id` | Fresh 32-byte HMAC key. Rotation re-signs every existing per-file chain-root sidecar with the new key, so the whole log verifies under it; the old key stops verifying. |
 | `stellar-agent profile rotate-counterparty-key <name>` | `counterparty_cache_key_id` | Fresh 32-byte HMAC key. See [cache key rotation and recovery](cli-reference/stellar-ops.md#stellar-agent-counterparty-rotate-hmac-key-flags). |
 | `stellar-agent profile rotate-nonce-key <name>` | `mcp_nonce_key_alias` | Fresh 32-byte HMAC key. Outstanding nonces minted with the old key are invalidated. |
-| `stellar-agent profile rotate-policy-state-key <name>` | `policy_window_state_key_id` | Fresh 32-byte HMAC key. Unlike the other rotations, the accumulated window-state store is re-signed under the new key, so `per_period_cap` / `rate_limit` history and unlisted and total-budget usage are preserved. |
+| `stellar-agent profile rotate-policy-state-key <name>` | `policy_window_state_key_id` | Fresh 32-byte HMAC key. Unlike the other rotations, the accumulated window-state store is re-signed under the new key, so `per_period_cap` / `rate_limit` history and unlisted and total-budget usage are preserved. A failed rotation names the stored key. |
 | `stellar-agent profile reset-window-state <name> --reason <reason>` | `policy_window_state_key_id` (mints if absent) | Clears verified rolling-window history while preserving total-budget usage and unreleased obligations. See the [reset command contract](cli-reference/profile-and-governance.md#profile-reset-window-state-name---reason-reason) for owner authorization, audit requirements and refusal conditions. |
 
 ### Enroll the MCP signer

@@ -467,7 +467,7 @@ pub(super) fn load_attestation_key_bytes(
     entry_ref: &KeyringEntryRef,
     owner: &crate::profile::owner_key::OwnerKeyContext,
 ) -> Result<Zeroizing<[u8; ATTESTATION_KEY_BYTES]>, WalletError> {
-    crate::profile::owner_key::refuse_owner_key_coordinate(entry_ref, ATTESTATION_KEY_FIELD)?;
+    crate::profile::owner_key::refuse_reserved_key_coordinate(entry_ref, ATTESTATION_KEY_FIELD)?;
     let entry = KeyringEntry::new(&entry_ref.service, &entry_ref.account).map_err(|e| {
         tracing::debug!(
             service = %entry_ref.service,
@@ -509,17 +509,17 @@ pub(super) fn load_attestation_key_bytes(
 /// the caller, since it is a process-wide, one-time registration rather than
 /// part of the per-approval attest path.
 ///
-/// A coordinate in the owner key namespace is refused before any keyring read,
-/// and a loaded key equal to the owner public key at a coordinate of `owner`
-/// is refused after decoding. Both refusals are
-/// [`crate::error::ValidationError::KeyMatchesOwnerPublicKey`] for
+/// A reserved coordinate is refused before any keyring read
+/// ([`crate::profile::owner_key::refuse_reserved_key_coordinate`]), and a
+/// loaded key equal to the owner public key at a coordinate of `owner` after
+/// decoding ([`crate::profile::owner_key::refuse_owner_public_key`]). Both name
 /// `attestation_key_id`.
 ///
 /// # Errors
 ///
 /// Returns a [`WalletError`] when the keyring entry is missing or contains
-/// invalid base64/wrong-length data, when the key is or may be the owner
-/// public key, or when an owner entry cannot be read.
+/// invalid base64/wrong-length data, when the coordinate is reserved, when the
+/// key is the owner public key, or when an owner entry cannot be read.
 pub fn load_attestation_key(
     entry_ref: &KeyringEntryRef,
     owner: &crate::profile::owner_key::OwnerKeyContext,

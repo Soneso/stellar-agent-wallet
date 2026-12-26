@@ -235,7 +235,7 @@ use stellar_agent_core::policy::v1::validate_unsigned_policy_document;
 use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
 use stellar_agent_core::profile::loader::{self, ProfileSaveError};
 use stellar_agent_core::profile::name::shell_word;
-use stellar_agent_core::profile::owner_key::OwnerKeyContext;
+use stellar_agent_core::profile::owner_key::{OwnerKeyContext, refuse_reserved_key_coordinate};
 use stellar_agent_core::profile::protections::{ProtectionRequirements, ProtectionSetting};
 use stellar_agent_core::profile::schema::{
     KeyringEntryRef, PolicyEngineKind, Profile, default_policy_dir,
@@ -253,7 +253,6 @@ use super::enroll_signer::{
     CheckedSigner, ENTRY_EXISTS, EnrollmentTarget, IDENTITY_BOUND_ELSEWHERE, IDENTITY_INCOMPLETE,
     check_signer_secret, enroll, signer_from_secret_env, stored_signer_ref,
 };
-use super::key_ops::refuse_reserved_coordinate;
 use super::rotate_attestation_key::write_attestation_key;
 use super::rotate_audit_key::{
     LOST_AUDIT_KEY_RUNBOOK, RotateRefusal, existing_audit_key, refusal_envelope, write_audit_key,
@@ -1026,7 +1025,7 @@ fn create_missing_keys(
         (&profile.mcp_nonce_key_alias, NONCE_KEY_FIELD),
         (&profile.attestation_key_id, ATTESTATION_KEY_FIELD),
     ] {
-        refuse_reserved_coordinate(coordinate, field).map_err(final_refusal)?;
+        refuse_reserved_key_coordinate(coordinate, field).map_err(final_refusal)?;
     }
     init_keyring().map_err(retry)?;
 

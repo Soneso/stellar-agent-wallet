@@ -1,8 +1,8 @@
 //! Shared counterparty CLI error-envelope mapping.
 //!
 //! Converts [`stellar_agent_network::CounterpartyError`] values into the
-//! `counterparty.*` wire-code namespace used by `counterparty list` and
-//! `counterparty refresh`.
+//! `counterparty.*` wire-code namespace used by the `counterparty` commands and
+//! `profile rotate-counterparty-key`.
 
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_network::{CounterpartyError, CounterpartyKindParseError};
@@ -19,7 +19,7 @@ use stellar_agent_network::{CounterpartyError, CounterpartyKindParseError};
 /// # Panics
 ///
 /// Only if `Uuid::new_v4` fails to obtain OS entropy (extremely rare).
-pub(super) fn to_counterparty_envelope(err: &CounterpartyError) -> Envelope<()> {
+pub(in crate::commands) fn to_counterparty_envelope(err: &CounterpartyError) -> Envelope<()> {
     let code = match err {
         CounterpartyError::WriterLocked => "counterparty.writer_locked",
         CounterpartyError::CacheInvalid { .. } => "counterparty.cache_invalid",
@@ -39,7 +39,9 @@ pub(super) fn to_counterparty_envelope(err: &CounterpartyError) -> Envelope<()> 
         CounterpartyError::KeyringUnavailable { .. } => "counterparty.keyring_unavailable",
         CounterpartyError::KeyMatchesOwnerPublicKey => "validation.key_matches_owner_public_key",
         CounterpartyError::InstallationKeyCoordinate => "validation.installation_key_coordinate",
+        CounterpartyError::PolicyPinCoordinate => "validation.policy_pin_coordinate",
         CounterpartyError::Io { .. } => "counterparty.io",
+        CounterpartyError::Internal(error) => error.code(),
         // Non-exhaustive match; unlisted variants map to the generic code.
         _ => "counterparty.unknown",
     };

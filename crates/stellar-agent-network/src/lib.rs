@@ -38,6 +38,7 @@ const _: () = assert!(
 
 pub mod account;
 pub mod audit_acquisition;
+mod blocking_task;
 pub mod builder;
 pub mod checked;
 pub mod client;

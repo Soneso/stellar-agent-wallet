@@ -10065,7 +10065,15 @@ pub(crate) mod tests {
                     }
                 }),
             ),
-            ("resign", Box::new(|| second.resign(profile, &[9; 32]))),
+            (
+                "rotate_key",
+                Box::new(|| {
+                    second.rotate_key(profile).map_err(|error| match error {
+                        crate::policy_state::RotateKeyError::Lock(error) => error,
+                        other => panic!("{other}"),
+                    })
+                }),
+            ),
             (
                 "mint_authorization",
                 Box::new(|| second.mint_authorization(profile, &next).map(drop)),

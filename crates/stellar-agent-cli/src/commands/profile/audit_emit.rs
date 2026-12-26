@@ -170,31 +170,33 @@ pub(super) fn emit_keyring_key_written_with_writer(
 /// keyring-coordinate discipline and secret-safe error mapping as
 /// [`stellar_agent_network::keyring::keyed_audit_access`]). Its callers are
 /// `profile rotate-audit-key`, which reads the freshly rotated key back to
-/// re-sign the per-file chain-root sidecars, `pool init`, `audit reanchor`,
-/// and `audit acknowledge-outbox-loss`.
+/// re-sign the per-file chain-root sidecars, `pool init`, `audit verify`,
+/// `audit reanchor`, and `audit acknowledge-outbox-loss`.
 ///
-/// A coordinate in the owner key namespace is refused before the read, and a
-/// key equal to the owner public key of `profile` selected as `profile_name`
-/// is refused after decoding.
+/// A coordinate that names a policy pin, an owner key or the installation's
+/// key is refused before the read, and a key equal to the owner public key of
+/// `profile` selected as `profile_name` is refused after decoding.
 ///
 /// # Errors
 ///
 /// - [`WalletError::Auth`] if the keyring entry is unavailable.
-/// - [`WalletError::Internal`] if the stored value is not valid base64 or not
+/// - [`WalletError::Internal`] with `audit.key_decode_failed` or
+///   `audit.key_length_error` if the stored value is not valid base64 or not
 ///   exactly 32 bytes.
-/// - [`WalletError::Validation`] with `validation.key_matches_owner_public_key`
-///   when the key is or may be the owner public key.
+/// - [`WalletError::Validation`] when the coordinate is reserved or the key is
+///   the owner public key.
 pub(in crate::commands) fn load_audit_hmac_key(
     profile: &Profile,
     profile_name: &str,
 ) -> Result<Zeroizing<[u8; 32]>, WalletError> {
     use stellar_agent_core::profile::owner_key;
     let entry_ref = &profile.audit_log_hash_chain_key_id;
-    owner_key::refuse_owner_key_coordinate(
+    owner_key::refuse_reserved_key_coordinate(
         entry_ref,
         stellar_agent_network::keyring::AUDIT_KEY_FIELD,
     )?;
-    let key = stellar_agent_network::keyring::load_hmac_key_32(entry_ref)?;
+    let key = stellar_agent_network::keyring::load_hmac_key_32(entry_ref)
+        .map_err(stellar_agent_network::keyring::audit_key_error)?;
     owner_key::refuse_owner_public_key(
         key.as_ref(),
         &owner_key::OwnerKeyContext::for_profile(profile_name, profile),
@@ -375,10 +377,25 @@ mod tests {
 
         profile.audit_log_hash_chain_key_id =
             KeyringEntryRef::new("stellar-agent-owner-B", "default");
+        keyring_mock::inject_error(
+            "stellar-agent-owner-B",
+            "default",
+            keyring_core::Error::PlatformFailure(Box::new(std::io::Error::other("planted"))),
+        )
+        .unwrap();
         let Err(err) = load_audit_hmac_key(&profile, name) else {
             panic!("the load refuses");
         };
         assert_eq!(err.code(), "validation.key_matches_owner_public_key");
+        assert!(
+            matches!(
+                keyring_core::Entry::new("stellar-agent-owner-B", "default")
+                    .unwrap()
+                    .get_password(),
+                Err(keyring_core::Error::PlatformFailure(_))
+            ),
+            "the refusal comes before any read"
+        );
     }
 
     #[test]

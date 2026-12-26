@@ -2232,14 +2232,14 @@ pub enum ValidationError {
     ///
     /// `"validation.key_matches_owner_public_key"`.
     #[error(
-        "the key for `{field}` is an owner public key or sits in the owner key namespace, so it cannot serve as a symmetric key. Point `{field}` at its own keyring coordinate and mint that key with its rotate verb"
+        "the key for `{field}` is an owner public key or sits in the owner key namespace, so no other key can use it. Point `{field}` at its own keyring coordinate and create that key with its rotate or enroll command"
     )]
     KeyMatchesOwnerPublicKey {
         /// The profile field whose key was refused.
         field: &'static str,
     },
 
-    /// A profile key operation targets the reserved installation namespace.
+    /// A keyring reference of the wallet names the reserved installation service.
     ///
     /// # Wire code
     ///
@@ -2252,7 +2252,7 @@ pub enum ValidationError {
         field: &'static str,
     },
 
-    /// A keyring writer targets a policy pin coordinate.
+    /// A keyring reference of the wallet names a policy pin.
     ///
     /// # Wire code
     ///

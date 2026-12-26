@@ -1,0 +1,8 @@
+- A request to a Ledger device ends with `wallet_state.hardware_timeout` when the device does not answer in time. The wallet previously waited until the device answered. The request can stay open on the device: reject it there before you try again.
+- `profile rotate-policy-state-key` replaces the key and re-signs the spending-limit state under one lock, so another wallet process cannot write between the two steps. When a step fails, the command puts the old key back or keeps the new one, and the message says which key is stored.
+- The audit log records a key write of `profile rotate-policy-state-key` whenever the new key is or may be the stored one, also when the command fails.
+- A malformed key of the spending-limit state is kept, also while no state exists yet. The wallet previously replaced it without a word. The refusal names the key and `profile reset-window-state`, which creates a new one.
+- `profile rotate-policy-state-key` refuses when the stored key is malformed or the key store cannot read it, and changes nothing.
+- `profile rotate-counterparty-key` and `counterparty rotate-hmac-key` refuse with `counterparty.writer_locked` during a refresh and keep the key. A refresh could previously store an entry under the replaced key.
+- A malformed stored key is reported as an audit key only if it is the audit key. Other keys report `keyring.key_decode_failed` or `keyring.key_length_error` in the message.
+- The MCP server continues with other requests while the system asks for the password of the key store to sign or to list counterparties.

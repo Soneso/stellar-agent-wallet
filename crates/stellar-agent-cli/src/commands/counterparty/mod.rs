@@ -36,12 +36,18 @@ use std::path::Path;
 
 use clap::{Args, Subcommand};
 use stellar_agent_core::envelope::Envelope;
+use stellar_agent_core::profile::owner_key::OwnerKeyContext;
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::StellarTomlResolver;
-use stellar_agent_network::counterparty::cache::DEFAULT_TTL;
+use stellar_agent_network::counterparty::cache::{
+    DEFAULT_TTL, create_cache_dir, refuse_reserved_cache_key,
+};
 
 use crate::commands::smart_account::common::ensure_keyring_store;
 use crate::common::help;
+
+pub(in crate::commands) use envelope::to_counterparty_envelope;
+pub(in crate::commands) use list::counterparty_cache_dir;
 
 /// Arguments for the `counterparty` subcommand group.
 #[derive(Debug, Args)]
@@ -119,44 +125,37 @@ fn build_resolver(
     StellarTomlResolver::new(
         profile_name,
         profile.counterparty_cache_key_id.clone(),
+        OwnerKeyContext::for_profile(profile_name, profile),
         cache_dir,
         DEFAULT_TTL,
     )
-    .map_err(|e| envelope::to_counterparty_envelope(&e))
+    .map_err(|e| to_counterparty_envelope(&e))
 }
 
 /// Resolves and creates the per-profile cache directory, then constructs a
-/// [`StellarTomlResolver`].
+/// [`StellarTomlResolver`]. A reserved place of the cache key refuses before
+/// the directory is created and the keyring store opens.
 ///
-/// With `harden` set, it also sets the directory's mode to `0o700` on Unix as
-/// best effort. This function logs nothing itself: it passes a failed
-/// directory creation to `log_create_error` and a failed mode change to
-/// `harden`. Each caller supplies those functions, so their `tracing` events
-/// keep the caller's module as their target.
+/// [`create_cache_dir`] describes `harden`. This function logs nothing itself:
+/// it passes a failed directory creation to `log_create_error` and a failed
+/// mode change to `harden`. Each caller supplies those functions, so their
+/// `tracing` events keep the caller's module as their target.
 fn prepare_resolver(
     profile_name: &str,
     profile: &Profile,
     log_create_error: fn(&std::io::Error),
     harden: Option<fn(&std::io::Error)>,
 ) -> Result<StellarTomlResolver, Envelope<()>> {
-    let cache_dir = list::counterparty_cache_dir(profile_name).map_err(|e| Envelope::err(&e))?;
-    if let Err(e) = std::fs::create_dir_all(&cache_dir) {
+    refuse_reserved_cache_key(&profile.counterparty_cache_key_id)
+        .map_err(|e| to_counterparty_envelope(&e))?;
+    let cache_dir = counterparty_cache_dir(profile_name).map_err(|e| Envelope::err(&e))?;
+    if let Err(e) = create_cache_dir(&cache_dir, harden) {
         log_create_error(&e);
         return Err(Envelope::err_raw(
             "counterparty.io",
             "could not create cache directory".to_owned(),
         ));
     }
-    #[cfg(unix)]
-    if let Some(log_harden_error) = harden {
-        use std::os::unix::fs::PermissionsExt as _;
-        if let Err(e) = std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700))
-        {
-            log_harden_error(&e);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = harden;
     build_resolver(profile_name, profile, &cache_dir)
 }
 

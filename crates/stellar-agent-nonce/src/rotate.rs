@@ -54,6 +54,8 @@ use stellar_agent_network::keyring::rotate_keyring_secret_32;
 ///   is unreachable from a non-interactive session, and
 ///   `KeyringPlatformError { detail }` for construction or write failures.
 ///   The detail names the operation, store, and safe cause.
+/// - [`WalletError::Validation`] when `mcp_nonce_key_alias` names the place of
+///   a policy pin, an owner key or the installation's key.
 ///
 /// # Panics
 ///

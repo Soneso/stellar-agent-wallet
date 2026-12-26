@@ -2678,14 +2678,15 @@ pub(super) struct AttestationKeyUnavailable;
 /// (as established by [`stellar_agent_core::profile::schema::KeyringEntryRef::default_attestation_key`]).
 /// The stored value is URL-safe base64 no-pad-encoded 32 bytes.
 ///
-/// A coordinate in the owner key namespace is refused before the read, and a
-/// key equal to the profile's owner public key is refused after decoding.
-/// Both refusals log `validation.key_matches_owner_public_key` at `warn`.
+/// A coordinate that names a policy pin, an owner key or the installation's
+/// key is refused before the read, and a key equal to the profile's owner
+/// public key is refused after decoding. Both refusals log their code at
+/// `warn`.
 ///
 /// # Errors
 ///
-/// [`AttestationKeyUnavailable`] on any keyring or decode failure and on an
-/// owner-key refusal.
+/// [`AttestationKeyUnavailable`] on any keyring or decode failure and on a
+/// refused coordinate or key.
 ///
 /// # Security
 ///
@@ -2699,21 +2700,21 @@ pub(super) fn load_attestation_key(
 
     let profile_name = stellar_agent_core::profile::name::profile_name_for_approval(profile);
     let entry_ref = &profile.attestation_key_id;
-    // The classified cause goes to the debug log only. An owner-key refusal is
-    // the operator's to fix, so its code is logged at warn.
-    let owner_refusal = |e: &stellar_agent_core::error::WalletError| {
+    // The classified cause goes to the debug log only. A refused coordinate or
+    // key is the operator's to fix, so its code is logged at warn.
+    let key_refusal = |e: &stellar_agent_core::error::WalletError| {
         tracing::warn!(
             profile = %profile_name,
             code = %e.code(),
-            "attestation key refused: it is or may be the owner public key"
+            "attestation key refused: it names a reserved keyring place or is the owner public key"
         );
         AttestationKeyUnavailable
     };
-    stellar_agent_core::profile::owner_key::refuse_owner_key_coordinate(
+    stellar_agent_core::profile::owner_key::refuse_reserved_key_coordinate(
         entry_ref,
         stellar_agent_core::approval::attest::ATTESTATION_KEY_FIELD,
     )
-    .map_err(|e| owner_refusal(&e))?;
+    .map_err(|e| key_refusal(&e))?;
     let entry = KeyringEntry::new(&entry_ref.service, &entry_ref.account).map_err(|e| {
         tracing::debug!(
             cause = ?classify_keyring_operation_error(&e, KeyringOperation::Construct, &entry_ref.service),
@@ -2759,7 +2760,7 @@ pub(super) fn load_attestation_key(
                 stellar_agent_core::error::ValidationError::KeyMatchesOwnerPublicKey { .. }
             )
         ) {
-            owner_refusal(&e)
+            key_refusal(&e)
         } else {
             tracing::debug!(error = %e, "owner key read failed for the attestation key check");
             AttestationKeyUnavailable
@@ -6391,6 +6392,7 @@ pub(crate) mod tests {
 
     struct CacheAssertingPolicyEngine {
         observed: Arc<AtomicBool>,
+        got_snapshot: Arc<AtomicBool>,
     }
 
     impl PolicyEngine for CacheAssertingPolicyEngine {
@@ -6406,6 +6408,8 @@ pub(crate) mod tests {
             _sep45_sessions: Option<&dyn Sep45SessionView>,
             _now_ms: u64,
         ) -> Result<Decision, PolicyError> {
+            self.got_snapshot
+                .store(counterparty_cache.is_some(), Ordering::Release);
             if counterparty_cache
                 .map(|cache| cache.has_resolved("circle.com"))
                 .unwrap_or(false)
@@ -8317,8 +8321,10 @@ pub(crate) mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().ok();
         let observed = Arc::new(AtomicBool::new(false));
+        let got_snapshot = Arc::new(AtomicBool::new(false));
         let engine = CacheAssertingPolicyEngine {
             observed: Arc::clone(&observed),
+            got_snapshot: Arc::clone(&got_snapshot),
         };
         let mut server = make_server_with_engine(engine);
         server.counterparty_resolver = Arc::new(StubCounterpartyResolver);
@@ -8335,6 +8341,30 @@ pub(crate) mod tests {
             observed.load(Ordering::Acquire),
             "policy engine must observe live counterparty cache snapshot"
         );
+        assert!(got_snapshot.load(Ordering::Acquire));
+
+        // A cache key at a reserved place refuses the listing, so the policy
+        // evaluation gets no snapshot.
+        let mut profile = stellar_agent_core::profile::Profile::builder_testnet_named(
+            "reserved-cache-key",
+            "s",
+            "a",
+            "n",
+            "a",
+        )
+        .build();
+        profile.counterparty_cache_key_id =
+            stellar_agent_core::profile::schema::KeyringEntryRef::toolset_pin_key();
+        server.counterparty_resolver =
+            stellar_agent_network::counterparty::resolver_for_profile(&profile);
+        let result = server
+            .dispatch_gate("stellar_balances", &star_tool_value(), "stellar:testnet")
+            .await;
+        assert!(
+            !matches!(result, Ok(DispatchOutcome::Allow(_))),
+            "{result:?}"
+        );
+        assert!(!got_snapshot.load(Ordering::Acquire));
     }
 
     // ── dispatch_gate: Decision::Deny(PerTxCapExceeded) → policy.deny.per_tx_cap_exceeded ──

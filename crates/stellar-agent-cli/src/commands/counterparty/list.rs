@@ -8,9 +8,11 @@
 //! # Errors
 //!
 //! Returns exit code `1` when the profile cannot be loaded, the cache
-//! directory cannot be determined or enumerated, the keyring store cannot open
-//! (its `auth.*` code), or the cache key is refused as an owner key. A missing
-//! or unreadable key yields a successful empty list.
+//! directory cannot be determined or enumerated, or the keyring store cannot
+//! open (its `auth.*` code). It also returns `1` when the profile names a cache
+//! key that belongs to a policy pin, the owner or the installation, and when the
+//! cache key is the owner public key. A missing or unreadable key yields a
+//! successful empty list.
 //!
 //! Provides the CLI list surface for the counterparty cache, backing the
 //! counterparty allowlist policy.
@@ -23,6 +25,7 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{InternalError, WalletError};
 use stellar_agent_core::timefmt::format_rfc3339_utc;
 use stellar_agent_network::counterparty::CounterpartyResolver as _;
+use stellar_agent_network::counterparty::cache::refuse_reserved_cache_key;
 
 use crate::commands::counterparty::envelope::to_counterparty_envelope;
 use crate::common::help;
@@ -71,7 +74,9 @@ struct ListData {
 ///
 /// Returns a [`WalletError`] when the OS-conventional state directory cannot
 /// be determined.
-pub(super) fn counterparty_cache_dir(profile_name: &str) -> Result<PathBuf, WalletError> {
+pub(in crate::commands) fn counterparty_cache_dir(
+    profile_name: &str,
+) -> Result<PathBuf, WalletError> {
     stellar_agent_core::profile::schema::default_counterparty_cache_dir(profile_name).map_err(
         |_| {
             WalletError::Internal(InternalError::UnexpectedState {
@@ -114,8 +119,16 @@ pub(super) async fn run(args: &ListArgs) -> i32 {
         }
     };
 
-    // ── Step 3: if the cache dir does not exist yet, return an empty list
-    // rather than an error, because no binding has been refreshed yet.
+    // ── Step 3: refuse a reserved key place. The listing below checks it too,
+    // but the keyring store opens before that.
+    if let Err(e) = refuse_reserved_cache_key(&profile.counterparty_cache_key_id) {
+        render::render_json(&to_counterparty_envelope(&e));
+        return 1;
+    }
+
+    // ── Step 4: if the cache dir does not exist yet, return an empty list
+    // rather than an error, because no binding has been refreshed yet. The
+    // keyring store stays closed.
     if matches!(cache_dir.try_exists(), Ok(false)) {
         render::render_json(&Envelope::ok(ListData {
             profile: profile_name.clone(),
@@ -124,7 +137,7 @@ pub(super) async fn run(args: &ListArgs) -> i32 {
         return 0;
     }
 
-    // ── Step 4: construct the resolver.
+    // ── Step 5: construct the resolver.
     let resolver = match super::build_resolver(&profile_name, &profile, &cache_dir) {
         Ok(r) => r,
         Err(envelope) => {
@@ -133,7 +146,7 @@ pub(super) async fn run(args: &ListArgs) -> i32 {
         }
     };
 
-    // ── Step 5: list cached bindings.
+    // ── Step 6: list cached bindings.
     match resolver.list_cached().await {
         Ok(bindings) => {
             let entries: Vec<CachedEntryView> = bindings

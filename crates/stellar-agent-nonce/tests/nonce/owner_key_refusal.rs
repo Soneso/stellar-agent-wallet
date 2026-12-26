@@ -1,5 +1,5 @@
-//! The nonce key loader refuses a key that is, or may be, an owner public key,
-//! and accepts exactly 32 decoded bytes.
+//! The nonce key loader refuses a reserved keyring coordinate and a key that is
+//! an owner public key, and accepts exactly 32 decoded bytes.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -106,34 +106,54 @@ fn a_key_equal_to_the_older_form_owner_key_is_refused() {
     mint_with(&profile, "nonce-owner").expect("a key that is not the owner key mints");
 }
 
-/// A nonce coordinate in the owner key namespace refuses before any keyring
-/// read: an error planted there is still pending afterwards.
+/// A nonce coordinate that names an owner key, a policy pin or the
+/// installation's key refuses before any keyring read: an error planted there
+/// is still pending afterwards.
 #[test]
 #[serial]
-fn an_owner_namespace_coordinate_is_refused_without_a_read() {
+fn a_reserved_coordinate_is_refused_without_a_read() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    init_mock();
-    let mut profile = make_profile("nonce-coord");
-    profile.mcp_nonce_key_alias = KeyringEntryRef::new("stellar-agent-owner-other", "default");
-    stellar_agent_test_support::keyring_mock::inject_error(
-        "stellar-agent-owner-other",
-        "default",
-        keyring_core::Error::PlatformFailure(Box::new(std::io::Error::other("planted"))),
-    )
-    .unwrap();
-    let err = mint_with(&profile, "nonce-coord").expect_err("the coordinate must refuse");
-    assert!(
-        matches!(err, NonceError::KeyMatchesOwnerPublicKey),
-        "{err:?}"
-    );
-    let pending = KeyringEntry::new("stellar-agent-owner-other", "default")
-        .unwrap()
-        .get_password()
-        .unwrap_err();
-    assert!(
-        matches!(pending, keyring_core::Error::PlatformFailure(_)),
-        "{pending:?}"
-    );
+    for (service, account, code) in [
+        (
+            "stellar-agent-owner-other",
+            "default",
+            "validation.key_matches_owner_public_key",
+        ),
+        (
+            "stellar-agent-policy-window-other",
+            "default-policy-pin",
+            "validation.policy_pin_coordinate",
+        ),
+        (
+            "stellar-agent-toolsets",
+            "pin-key",
+            "validation.installation_key_coordinate",
+        ),
+    ] {
+        init_mock();
+        let mut profile = make_profile("nonce-coord");
+        profile.mcp_nonce_key_alias = KeyringEntryRef::new(service, account);
+        stellar_agent_test_support::keyring_mock::inject_error(
+            service,
+            account,
+            keyring_core::Error::PlatformFailure(Box::new(std::io::Error::other("planted"))),
+        )
+        .unwrap();
+        let err = mint_with(&profile, "nonce-coord").expect_err("the coordinate must refuse");
+        assert!(
+            matches!(err, NonceError::ReservedKeyCoordinate(_)),
+            "{err:?}"
+        );
+        assert_eq!(err.wire_code(), code);
+        let pending = KeyringEntry::new(service, account)
+            .unwrap()
+            .get_password()
+            .unwrap_err();
+        assert!(
+            matches!(pending, keyring_core::Error::PlatformFailure(_)),
+            "{pending:?}"
+        );
+    }
 }

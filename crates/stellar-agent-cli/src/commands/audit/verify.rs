@@ -64,10 +64,7 @@
 use crate::common::help;
 use std::path::PathBuf;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::Args;
-use keyring_core::Entry as KeyringEntry;
 use serde::{Deserialize, Serialize};
 use stellar_agent_core::{
     audit_log::{
@@ -81,15 +78,15 @@ use stellar_agent_core::{
         },
     },
     envelope::{Envelope, OutputFormat},
-    error::{InternalError, WalletError},
+    error::WalletError,
     profile::schema::Profile,
 };
 use stellar_agent_network::keyring::{
-    KeyringOperation, KeyringTipAnchorStore, check_audit_binding, init_platform_keyring_store,
-    map_keyring_operation_error,
+    KeyringTipAnchorStore, check_audit_binding, init_platform_keyring_store,
 };
 use zeroize::Zeroizing;
 
+use crate::commands::profile::audit_emit::load_audit_hmac_key;
 use crate::common::render::{print_error, print_success, render_field_lines};
 
 #[cfg(unix)]
@@ -544,62 +541,6 @@ fn resolve_profile_inputs_with_profile(
     }
 }
 
-/// Loads and decodes the profile's audit-log HMAC key from keyring.
-///
-/// Secret residency follows the CLI key-loading pattern used by approval
-/// attestation: keyring text and decoded bytes live in `Zeroizing` wrappers,
-/// and errors report only non-secret keyring coordinates or fixed labels.
-///
-/// A coordinate in the owner key namespace is refused before the read, and a
-/// key equal to the owner public key of `profile` selected as `profile_name`
-/// is refused after decoding, both with
-/// `validation.key_matches_owner_public_key`.
-fn load_audit_hmac_key(
-    profile: &Profile,
-    profile_name: &str,
-) -> Result<Zeroizing<[u8; 32]>, WalletError> {
-    use stellar_agent_core::profile::owner_key;
-    let entry_ref = &profile.audit_log_hash_chain_key_id;
-    owner_key::refuse_owner_key_coordinate(
-        entry_ref,
-        stellar_agent_network::keyring::AUDIT_KEY_FIELD,
-    )?;
-    let entry = KeyringEntry::new(&entry_ref.service, &entry_ref.account).map_err(|e| {
-        tracing::debug!("keyring Entry::new failed for audit verify HMAC key");
-        map_keyring_operation_error(&e, KeyringOperation::Construct, &entry_ref.service)
-    })?;
-
-    let secret_b64 = Zeroizing::new(entry.get_password().map_err(|e| {
-        tracing::debug!("get_password failed for audit verify HMAC key");
-        map_keyring_operation_error(&e, KeyringOperation::Read, &entry_ref.service)
-    })?);
-
-    let decoded = Zeroizing::new(URL_SAFE_NO_PAD.decode(secret_b64.as_bytes()).map_err(|_| {
-        tracing::debug!("audit verify HMAC key base64 decode failed");
-        WalletError::Internal(InternalError::UnexpectedState {
-            detail: "audit.key_decode_failed: audit HMAC key is not valid base64".to_owned(),
-        })
-    })?);
-
-    if decoded.len() != 32 {
-        return Err(WalletError::Internal(InternalError::UnexpectedState {
-            detail: format!(
-                "audit.key_length_error: audit HMAC key must be 32 bytes, got {}",
-                decoded.len()
-            ),
-        }));
-    }
-
-    owner_key::refuse_owner_public_key(
-        decoded.as_slice(),
-        &owner_key::OwnerKeyContext::for_profile(profile_name, profile),
-        stellar_agent_network::keyring::AUDIT_KEY_FIELD,
-    )?;
-    let mut key = Zeroizing::new([0u8; 32]);
-    key.copy_from_slice(decoded.as_slice());
-    Ok(key)
-}
-
 /// Checks that the parent directory of `path` is owned by the invoking user.
 ///
 /// Used on Unix to reject audit log paths whose parent directory is owned by
@@ -679,6 +620,7 @@ mod tests {
         reason = "test-only"
     )]
     use super::*;
+    use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use keyring_core::Entry as KeyringEntry;
     use serial_test::serial;
@@ -806,7 +748,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn load_audit_hmac_key_rejects_wrong_length_key() {
+    fn a_wrong_length_audit_key_refuses_with_the_audit_text() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -826,78 +768,16 @@ mod tests {
             .set_password(&URL_SAFE_NO_PAD.encode([0x42u8; 31]))
             .unwrap();
 
-        let Err(err) = load_audit_hmac_key(&profile, "test-profile") else {
+        let Err(err) =
+            resolve_profile_inputs_with_profile(&profile, "test-profile", &profile.audit_log_path)
+        else {
             panic!("the load refuses");
         };
-        assert!(
-            matches!(
-                err,
-                WalletError::Internal(InternalError::UnexpectedState { .. })
-            ),
-            "expected UnexpectedState for wrong-length key, got {err:?}"
+        assert_eq!(
+            err.to_string(),
+            "unexpected internal state: audit.key_length_error: audit HMAC key must be 32 bytes, \
+             got 31"
         );
-    }
-
-    /// An audit key equal to the owner public key in the older form refuses
-    /// with the owner code naming the field. A G-strkey owner value is refused
-    /// by the length rule, and an owner-namespace coordinate refuses before
-    /// any read.
-    #[test]
-    #[serial]
-    fn load_audit_hmac_key_refuses_owner_key_forms() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use stellar_agent_core::profile::schema::KeyringEntryRef;
-        stellar_agent_test_support::keyring_mock::install().ok();
-        let name = "audit-verify-owner";
-        let mut profile = Profile::builder_testnet_named(name, "s", "a", "n", "a").build();
-        let put = |entry_ref: &KeyringEntryRef, value: &str| {
-            KeyringEntry::new(&entry_ref.service, &entry_ref.account)
-                .unwrap()
-                .set_password(value)
-                .unwrap();
-        };
-        let older_form = URL_SAFE_NO_PAD.encode([0x3d_u8; 32]);
-        put(&profile.audit_log_hash_chain_key_id, &older_form);
-        assert!(load_audit_hmac_key(&profile, name).is_ok());
-        put(&KeyringEntryRef::default_owner_key(name), &older_form);
-        let Err(err) = load_audit_hmac_key(&profile, name) else {
-            panic!("the load refuses");
-        };
-        assert_eq!(err.code(), "validation.key_matches_owner_public_key");
-        assert!(
-            err.to_string().contains("audit_log_hash_chain_key_id"),
-            "{err}"
-        );
-
-        put(
-            &profile.audit_log_hash_chain_key_id,
-            &stellar_agent_core::profile::owner_key::encode_owner_public_key(&[0x3d; 32]),
-        );
-        let Err(err) = load_audit_hmac_key(&profile, name) else {
-            panic!("the load refuses");
-        };
-        assert!(err.to_string().contains("got 42"), "{err}");
-
-        profile.audit_log_hash_chain_key_id =
-            KeyringEntryRef::new("stellar-agent-owner-B", "default");
-        stellar_agent_test_support::keyring_mock::inject_error(
-            "stellar-agent-owner-B",
-            "default",
-            keyring_core::Error::PlatformFailure(Box::new(std::io::Error::other("planted"))),
-        )
-        .unwrap();
-        let Err(err) = load_audit_hmac_key(&profile, name) else {
-            panic!("the load refuses");
-        };
-        assert_eq!(err.code(), "validation.key_matches_owner_public_key");
-        assert!(matches!(
-            KeyringEntry::new("stellar-agent-owner-B", "default")
-                .unwrap()
-                .get_password(),
-            Err(keyring_core::Error::PlatformFailure(_))
-        ));
     }
 
     /// A non-interactive Windows session (the `ERROR_NO_SUCH_LOGON_SESSION`
@@ -947,8 +827,8 @@ mod tests {
         profile
     }
 
-    /// A failed entry construction emits its event without the keyring
-    /// service, and the refusal holds no service.
+    /// A failed entry construction leaves the keyring service out of the log
+    /// and out of the refusal.
     #[test]
     #[serial]
     fn entry_construction_failure_holds_no_service() {
@@ -963,10 +843,6 @@ mod tests {
         });
         stellar_agent_test_support::keyring_mock::install().ok();
 
-        assert!(
-            logs.contains("keyring Entry::new failed for audit verify HMAC key"),
-            "{logs}"
-        );
         assert!(!logs.contains("credmarker7"), "{logs}");
         let Some(Err(err)) = result else {
             panic!("the load refuses");
@@ -996,7 +872,7 @@ mod tests {
         });
 
         assert!(
-            logs.contains("audit verify HMAC key base64 decode failed"),
+            logs.contains("stored 32-byte secret base64 decode failed"),
             "{logs}"
         );
         assert!(!logs.contains("Invalid symbol"), "{logs}");

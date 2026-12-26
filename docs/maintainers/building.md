@@ -1052,7 +1052,7 @@ declared on individual crates (and on `stellar-agent-test-support`), are:
 - `test-helpers`: exposes test-only helpers and fixtures. Must not be enabled in
   production builds.
 - `test-hooks`: test-only observation and fault-injection hooks in
-  `stellar-agent-network`, `stellar-agent-nonce`, `stellar-agent-pool`, and
+  `stellar-agent-network`, `stellar-agent-pool`, and
   `stellar-agent-smart-account`.
 - `test-loopback`: loopback test surface in `stellar-agent-network`
   (`friendbot::fund_with_friendbot_allowing_loopback`,

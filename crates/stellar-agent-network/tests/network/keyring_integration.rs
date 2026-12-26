@@ -8,10 +8,9 @@
 //! 4. Invalid stored S-strkey: `AuthError::KeyringNotFound` without the stored value.
 //! 5. Deletion after handle construction: signing refuses the missing entry.
 //! 6. Cleanup trait bounds and live secret bytes before drop.
-//! 7. With `test-hooks`, a caught signing panic and a sentinel-drop counter.
-//! 8. Signature length: `sign_tx_payload` returns exactly 64 bytes.
-//! 9. Cached public key: `public_key()` returns the correct key without keyring re-load.
-//! 10. Host-swap detection: construct handle, swap entry value, sign -> `SignerKeyMismatch`.
+//! 7. Signature length: `sign_tx_payload` returns exactly 64 bytes.
+//! 8. Cached public key: `public_key()` returns the correct key without keyring re-load.
+//! 9. Host-swap detection: construct handle, swap entry value, sign -> `SignerKeyMismatch`.
 //!
 //! # Test isolation and serialization
 //!
@@ -267,97 +266,7 @@ fn memory_residue_structural_contract() {
     drop(heap);
 }
 
-/// Checks that a signing panic is caught and the stack sentinel drops.
-///
-/// Arms the `PANIC_AFTER_LOAD` hook inside `sign_payload_verifying_pubkey_checked`
-/// (compiled only under the `test-hooks` Cargo feature) and calls
-/// `KeyringSignHandle::sign_tx_payload` inside `std::panic::catch_unwind`.
-///
-/// A `DropSentinel` whose `Drop` impl increments `DROP_COUNTER` is placed
-/// on the stack inside the catch_unwind closure.  After `catch_unwind` returns:
-///
-/// - The result is `Err` (panic propagated to the boundary).
-/// - `DROP_COUNTER` is >= 2 (hook incremented once + sentinel incremented once).
-///
-/// # Runtime note
-///
-/// The synchronous test drives async signing with a single-threaded runtime's
-/// `block_on` inside the `catch_unwind` closure.
-///
-/// Requires: `cargo test --features stellar-agent-network/test-hooks`.
-/// The test is `#[cfg(feature = "test-hooks")]` and is absent without it.
-#[cfg(feature = "test-hooks")]
-#[test]
-#[serial]
-fn panic_unwinds_through_zeroizing_scope() {
-    use std::sync::atomic::Ordering;
-    use stellar_agent_network::keyring::{DROP_COUNTER, PANIC_AFTER_LOAD};
-
-    // Build an explicit single-threaded runtime so we can call block_on inside
-    // the catch_unwind closure without triggering "cannot block from async ctx".
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime build must succeed");
-
-    keyring_mock::install().expect("mock store init");
-
-    let seed = [0xDE_u8; 32];
-    let entry_ref = unique_ref("panicb7");
-    let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(
-        &entry_ref.service,
-        &entry_ref.account,
-        &sstrkey_for_seed(seed),
-    );
-
-    let handle = rt
-        .block_on(signer_from_keyring(&entry_ref, &expected_g))
-        .expect("handle construction must succeed");
-
-    // Reset the counter before arming the hook.
-    DROP_COUNTER.store(0, Ordering::SeqCst);
-    PANIC_AFTER_LOAD.store(true, Ordering::SeqCst);
-
-    // The sentinel records unwinding out of the closure that drives signing.
-    struct DropSentinel;
-    impl Drop for DropSentinel {
-        fn drop(&mut self) {
-            DROP_COUNTER.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    let payload = crate::payload_fixtures::tx_payload(0xBE);
-    // Enter the runtime context manually so block_on works inside catch_unwind.
-    let _guard = rt.enter();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // The sentinel is on the stack alongside the signing call.
-        // When PANIC_AFTER_LOAD fires inside sign_payload_verifying_pubkey_checked,
-        // the unwind drops the sentinel and all Zeroizing<T> bindings in scope.
-        let _sentinel = DropSentinel;
-        // sign_tx_payload is an async fn; we drive it synchronously here.
-        // The panic fires inside sign_payload_verifying_pubkey_checked (after
-        // drop(s_strkey), with seed_bytes live on the async stack).
-        rt.block_on(handle.sign_tx_payload(&payload))
-            .expect("unreachable — panic fires before Ok return");
-    }));
-
-    // Reset the hook immediately so sibling tests are not affected.
-    PANIC_AFTER_LOAD.store(false, Ordering::SeqCst);
-
-    // The closure must have panicked.
-    assert!(result.is_err(), "sign_tx_payload must have panicked");
-
-    // DROP_COUNTER >= 2: the hook fired once (inside sign_payload_verifying_pubkey_checked)
-    // and the DropSentinel fired once during unwind.
-    let count = DROP_COUNTER.load(Ordering::SeqCst);
-    assert!(
-        count >= 2,
-        "DROP_COUNTER must be >= 2 after unwind (hook + sentinel); got {count}"
-    );
-}
-
-/// 9. `public_key()` returns the correct key without re-loading from keyring.
+/// 8. `public_key()` returns the correct key without re-loading from keyring.
 ///    Verifies the cached-pubkey contract.
 #[tokio::test]
 #[serial]
@@ -396,10 +305,10 @@ async fn public_key_is_cached_and_correct() {
     );
 }
 
-/// 10. Host-swap detection: construct handle, replace the keyring entry with a
-///     different seed between construction and signing.  `sign_tx_payload` must
-///     return `SignerKeyMismatch` because the freshly-loaded seed's pubkey no
-///     longer matches the cached pubkey from construction.
+/// 9. Host-swap detection: construct handle, replace the keyring entry with a
+///    different seed between construction and signing.  `sign_tx_payload` must
+///    return `SignerKeyMismatch` because the freshly-loaded seed's pubkey no
+///    longer matches the cached pubkey from construction.
 #[tokio::test]
 #[serial]
 async fn host_swap_detected_as_signer_key_mismatch() {

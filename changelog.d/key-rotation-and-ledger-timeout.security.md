@@ -1,0 +1,5 @@
+- The wallet compares the key of the counterparty cache with the owner public key at the place that `policy_owner_key_id` names, and refuses an equal key. It previously looked only at the default place of the profile name.
+- `counterparty list` refuses a `counterparty_cache_key_id` that names a policy pin, an owner key, or the key of the installation, also before the first refresh. `counterparty refresh` and `counterparty warm-up` refuse the same places with the same codes before they open the keyring, and report a policy pin with `validation.policy_pin_coordinate`.
+- No key rotation or other key write replaces an owner public key, a policy pin or the key of the installation, and no symmetric key loads from their places. The check ignores upper and lower case and covers key stores that join account and service with a dot.
+- Errors and logs of the counterparty cache no longer contain the raw text of the system's key store. Errors of the spending-limit state no longer contain it either.
+- The warning about unexpected content in the lock file of the counterparty cache names only the file, not its directory.

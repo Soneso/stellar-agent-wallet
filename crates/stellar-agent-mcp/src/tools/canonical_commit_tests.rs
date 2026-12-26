@@ -3377,7 +3377,7 @@ async fn mcp_canonical_rebuild_ready_last_observation_unready_counterexample() {
 async fn mcp_classic_late_readiness_failure_blocks_signing() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
+    use stellar_agent_test_support::timing::{ClockHold, Probe, drive_call, wait_until};
     let _hold = ClockHold::new();
 
     // 1. Both envelope and canonical commit routes fail final pre-sign readiness.
@@ -3525,7 +3525,9 @@ async fn mcp_classic_late_readiness_failure_blocks_signing() {
     // isolating the oracle bound from unrelated debug-build commit overhead.
     // Both instants are read on the held Tokio clock of this runtime, which
     // the driver moves in 10 ms steps only once the stalled read has arrived
-    // and the commit waits, so the span is the time the bound let pass.
+    // and the commit waits, so the span is the time the bound let pass. The
+    // seed read runs on a blocking thread while the clock still moves, so its
+    // instant is the last wake of the commit before it.
     let runtime = tokio::runtime::Handle::current();
     for (ttl_secs, max_oracle_ms) in [(60_u64, 3_500_u128), (2_u64, 1_800_u128)] {
         let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
@@ -3552,7 +3554,9 @@ async fn mcp_classic_late_readiness_failure_blocks_signing() {
         let seed_hook = Arc::clone(&seed_zero_at_oracle);
         let started_hook = Arc::clone(&oracle_started);
         let finished_hook = Arc::clone(&oracle_finished);
-        let (started_runtime, finished_runtime) = (runtime.clone(), runtime.clone());
+        let commit_probe = Arc::new(std::sync::Mutex::new(None::<Probe>));
+        let (probe_hook, probe_slot) = (Arc::clone(&commit_probe), commit_probe);
+        let started_runtime = runtime.clone();
         let state_path = run.f.server.window_store.path().to_path_buf();
         let seed_reads = Arc::clone(&run.f.seed_reads);
         run.oracle_control
@@ -3576,12 +3580,15 @@ async fn mcp_classic_late_readiness_failure_blocks_signing() {
             }
         });
         super::common::tests::mainnet::observe(&run.f.on_seed_read, move || {
-            let _runtime = finished_runtime.enter();
-            *finished_hook.lock().unwrap() = Some(tokio::time::Instant::now());
+            let probe = probe_hook.lock().unwrap();
+            let woken = probe.as_ref().and_then(|probe| probe.wakes().pop());
+            let mut finished = finished_hook.lock().unwrap();
+            *finished = finished.or(woken);
         });
 
         let (arrived_at, signed_at) = (Arc::clone(&oracle_started), Arc::clone(&oracle_finished));
         let result = drive_call(run.commit_with(nonce_free(&run)), |probe| async move {
+            *probe_slot.lock().unwrap() = Some(probe.clone());
             let signed = || signed_at.lock().unwrap().is_some();
             wait_until("the stalled oracle read arrives", || {
                 arrived_at.lock().unwrap().is_some()

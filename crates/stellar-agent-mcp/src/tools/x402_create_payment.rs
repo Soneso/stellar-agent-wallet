@@ -1661,26 +1661,13 @@ impl stellar_agent_network::signing::Signer for X402CheckedSigner<'_> {
             return self.inner.sign_soroban_address_auth_payload(payload).await;
         };
         // Approval preparation precedes both enrollment and signing key reads.
-        let name = self.server.profile_name_for_approval();
-        let profile = self.server.profile.clone();
-        let payer = self.inner.public_key().to_string().to_string();
-        let owner = self.server.established_owner();
-        let signer = tokio::task::spawn_blocking(move || {
-            tokio::runtime::Handle::current().block_on(
-                stellar_agent_network::keyring::enrolled_keyring_signer(
-                    &name,
-                    &profile,
-                    &payer,
-                    owner.as_ref(),
-                ),
-            )
-        })
-        .await
-        .map_err(
-            |_| stellar_agent_core::error::InternalError::UnexpectedState {
-                detail: "the x402 signer load does not complete".into(),
-            },
-        )??;
+        let signer = stellar_agent_network::keyring::enrolled_keyring_signer(
+            &self.server.profile_name_for_approval(),
+            &self.server.profile,
+            self.inner.public_key().to_string().as_str(),
+            self.server.established_owner().as_ref(),
+        )
+        .await?;
         signer
             .sign_soroban_address_auth_payload_checked(payload, || {
                 x402_pre_sign_guard(self.server, proof).map_err(|result| {
