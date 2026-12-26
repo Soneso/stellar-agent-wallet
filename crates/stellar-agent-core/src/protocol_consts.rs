@@ -15,15 +15,16 @@ pub use crate::amount::STROOPS_PER_XLM;
 /// The Stellar protocol base reserve in stroops (0.5 XLM per reserve unit).
 ///
 /// Per [CAP-0033](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0033.md)
-/// the base reserve governs the minimum XLM an account must hold for each
-/// subentry it owns (signers, trustlines, offers, data entries).  The value
-/// is currently fixed at 0.5 XLM = 5_000_000 stroops; the Stellar Foundation
-/// can adjust it via a ledger upgrade (Protocol 19+).
+/// the minimum XLM of an account grows by this amount for each signer, credit
+/// trustline, offer and data entry whose reserve it pays, its own or one it
+/// sponsors. The constants below give the entries that take more. The
+/// validators can change the value with a ledger upgrade. No ledger read
+/// confirms this constant, so after such an upgrade the wallet counts with the
+/// value of its build.
 ///
 /// The minimum reserve is
 /// `(ACCOUNT_BASE_RESERVE_ENTRIES + subentry_count + num_sponsoring - num_sponsored) * BASE_RESERVE_STROOPS`.
 /// Spendable XLM excludes this reserve and selling liabilities.
-///
 pub const BASE_RESERVE_STROOPS: i64 = 5_000_000;
 
 /// The entries an account counts toward its own reserve before any subentry.
@@ -36,6 +37,12 @@ pub const ACCOUNT_BASE_RESERVE_ENTRIES: i64 = 2;
 /// account's reserve under
 /// [CAP-0038](https://github.com/stellar/stellar-protocol/blob/master/core/cap-0038.md).
 pub const POOL_SHARE_TRUSTLINE_SUBENTRIES: i64 = 2;
+
+/// Maximum claimants of a claimable balance, from Stellar-transaction.x `CreateClaimableBalanceOp.claimants<10>`.
+///
+/// The payer of a claimable balance holds one base reserve for each claimant,
+/// so this is also the most base reserves one claimable balance takes.
+pub const MAX_CLAIMABLE_BALANCE_CLAIMANTS: i64 = 10;
 
 /// Default classic-operation fee in stroops (100 stroops = 0.00001 XLM).
 ///

@@ -1112,10 +1112,14 @@ returns `submission.record_unavailable` and withholds the signature. Its
 | Manage data, bump sequence, inflation, allow trust, trustline flags, claimable balance clawback, end sponsoring, revoke sponsorship, pool withdraw, footprint extension and restoration | No effect |
 | Fee bump | Outer fee only; inner operations carry no effect |
 
-A native asset contract transfer keeps its contract address, so reserve
-criteria count no debit for it and known-issuer checks fail closed. A fee paid
-by another account has no cap and no reserve debit in this gate. Address
+A native asset contract transfer keeps its contract address. Reserve criteria
+count it as a native debit, and known-issuer checks fail closed. A fee paid by
+another account has no cap and no reserve debit in this gate. Address
 credentials carry their own signatures and add no effect.
+
+The table lists value effects. `TransactionEffects::reserve_entries` separately
+counts the base reserves that the operations of every source add to the wallet,
+those of excluded sources included, and `minimum_reserve` adds them to every leg.
 
 Source attribution: `transaction_source_candidates` runs the structural and
 negative-amount checks over the whole envelope, then lists the distinct base

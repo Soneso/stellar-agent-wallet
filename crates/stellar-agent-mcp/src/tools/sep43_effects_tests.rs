@@ -22,7 +22,9 @@ use stellar_agent_core::policy::v1::{AccountReservesView, PolicyEngineV1};
 use stellar_agent_core::policy::{Decision, PolicyEngine};
 use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
 use stellar_agent_core::profile::schema::Profile;
-use stellar_agent_core::protocol_consts::MAX_TRANSACTION_SIGNATURES;
+use stellar_agent_core::protocol_consts::{
+    DEFAULT_CLASSIC_FEE_STROOPS, MAX_TRANSACTION_SIGNATURES,
+};
 use stellar_agent_network::policy_state::PersistedWindowStore;
 use stellar_xdr::{
     AccountEntry, AccountEntryExt, AccountId, Asset, ContractId, Hash, HostFunction,
@@ -2483,6 +2485,135 @@ async fn another_sources_pool_share_trustline_adds_no_reserve() {
     sent(&fx, before, &submit);
 }
 
+/// The entries a transaction makes the wallet pay for raise the reserve of
+/// its payment, before and after it: at the exact balance it signs, and one
+/// stroop under it refuses. That holds also when only the payment rule has
+/// `minimum_reserve`. A removal frees nothing, and the wallet pays nothing
+/// for a trustline another account sponsors.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial]
+async fn a_payment_needs_the_reserve_of_every_entry_the_wallet_pays_for() {
+    let mut only_payments = reserve_rules();
+    only_payments.push(rule("stellar_trustline_commit", vec![], false));
+    for mut rules in [trustline_reserve_rules(), only_payments] {
+        // A sponsorship by the wallet needs the opt-in of the tool rule.
+        rules.splice(..tools(false).len(), tools(true));
+        let fx = Fixture::new(rules).await;
+        for stranger in [B, STRANGER] {
+            fx.source(stranger, false);
+        }
+        let account = |key| AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(key)));
+        let data = |name: &str| {
+            op(OperationBody::ManageData(stellar_xdr::ManageDataOp {
+                data_name: stellar_xdr::String64(name.try_into().unwrap()),
+                data_value: Some(stellar_xdr::DataValue(vec![1].try_into().unwrap())),
+            }))
+        };
+        let begin = |sponsor, sponsored| {
+            from(
+                sponsor,
+                None,
+                OperationBody::BeginSponsoringFutureReserves(
+                    stellar_xdr::BeginSponsoringFutureReservesOp {
+                        sponsored_id: account(sponsored),
+                    },
+                ),
+            )
+        };
+        let end = |sponsored| from(sponsored, None, OperationBody::EndSponsoringFutureReserves);
+        let create = OperationBody::CreateAccount(stellar_xdr::CreateAccountOp {
+            destination: account(B),
+            starting_balance: 0,
+        });
+        let pay = || op(payment(muxed(A, None), XLM));
+        let line = |limit| op(trustline_on(*b"USDC", limit));
+        for (case, trustlines, operations, entries) in [
+            (
+                "data entries around the payment",
+                vec![],
+                vec![data("a"), pay(), data("b")],
+                2,
+            ),
+            (
+                "a foreign account the wallet sponsors",
+                vec![],
+                vec![
+                    pay(),
+                    begin(fx.key, B),
+                    from(STRANGER, None, create),
+                    end(B),
+                ],
+                2,
+            ),
+            (
+                "a trustline another account sponsors",
+                vec![],
+                vec![begin(STRANGER, fx.key), line(100 * XLM), end(fx.key), pay()],
+                0,
+            ),
+            (
+                "a removal and a data entry",
+                vec![*b"USDC"],
+                vec![line(0), data("a"), pay()],
+                1,
+            ),
+            (
+                "a trustline after the payment",
+                vec![],
+                vec![pay(), line(100 * XLM)],
+                1,
+            ),
+            (
+                "two changes of one new trustline",
+                vec![],
+                vec![pay(), line(100 * XLM), line(200 * XLM)],
+                1,
+            ),
+            (
+                "a held trustline removed and opened again",
+                vec![*b"USDC"],
+                vec![pay(), line(0), line(100 * XLM)],
+                1,
+            ),
+            (
+                "a pool share trustline another account sponsors",
+                vec![],
+                vec![
+                    pay(),
+                    begin(STRANGER, fx.key),
+                    op(pool_share_trustline()),
+                    end(fx.key),
+                ],
+                0,
+            ),
+        ] {
+            let fee =
+                i64::from(DEFAULT_CLASSIC_FEE_STROOPS) * i64::try_from(operations.len()).unwrap();
+            let exact = RESERVE + entries * stellar_agent_core::BASE_RESERVE_STROOPS + fee + XLM;
+            let xdr = fx.ops(operations);
+            let serve = |balance| {
+                fx.serve(
+                    fx.key,
+                    Account {
+                        balance,
+                        trustlines: trustlines.clone(),
+                        ..Default::default()
+                    },
+                );
+            };
+            serve(exact);
+            signed(&fx.sign(xdr.clone()).await);
+            serve(exact - 1);
+            assert_eq!(
+                refused(&fx.sign(xdr).await).0,
+                "policy.deny.minimum_reserve_breached",
+                "{case}"
+            );
+        }
+    }
+}
+
 /// The wallet fee reduces the reserve balance exactly once.
 #[tokio::test]
 #[serial_test::serial(keyring)]
@@ -2626,9 +2757,9 @@ impl AccountReservesView for BrokenView {
 /// The spent view subtracts exactly, also below zero, propagates the errors
 /// of the balance and the reserve, and delegates reserves, observation,
 /// reservations and trustlines. A difference outside `i64` is an error.
-/// The subentries earlier operations open raise its reserve, and a sum above
-/// the largest amount is an error. Their trustlines and another source's
-/// trustline answer held.
+/// The base reserves the transaction adds raise its reserve, and a sum above
+/// the largest amount is an error. The trustlines it opens and one that costs
+/// the wallet no reserve answer held.
 #[test]
 fn spent_view_delegates_and_propagates_errors() {
     use super::SpentAccountView;
@@ -2641,7 +2772,7 @@ fn spent_view_delegates_and_propagates_errors() {
         spent_stroops,
         opened_subentries: 0,
         opened_trustlines: &[],
-        other_source: false,
+        trustline_costs_no_reserve: false,
     };
     assert_eq!(view(30).balance_stroops().unwrap(), 70);
     assert_eq!(view(101).balance_stroops().unwrap(), -1);
@@ -2659,12 +2790,12 @@ fn spent_view_delegates_and_propagates_errors() {
         view(0).holds_trustline("USDC:G", TESTNET_PASSPHRASE),
         Some(false)
     );
-    let after = |other_source| SpentAccountView {
+    let after = |trustline_costs_no_reserve| SpentAccountView {
         inner: &inner,
         spent_stroops: 0,
         opened_subentries: 2,
         opened_trustlines: &opened,
-        other_source,
+        trustline_costs_no_reserve,
     };
     assert_eq!(after(false).unspendable_native_stroops(5).unwrap(), 25);
     assert_eq!(
@@ -2689,7 +2820,7 @@ fn spent_view_delegates_and_propagates_errors() {
         spent_stroops: 0,
         opened_subentries,
         opened_trustlines: &[],
-        other_source: false,
+        trustline_costs_no_reserve: false,
     };
     assert_eq!(opening(0).unspendable_native_stroops(5).unwrap(), i128::MAX);
     assert_eq!(
@@ -2701,7 +2832,7 @@ fn spent_view_delegates_and_propagates_errors() {
         spent_stroops: 0,
         opened_subentries: 0,
         opened_trustlines: &[],
-        other_source: false,
+        trustline_costs_no_reserve: false,
     };
     assert_eq!(
         broken.balance_stroops().unwrap_err().detail,

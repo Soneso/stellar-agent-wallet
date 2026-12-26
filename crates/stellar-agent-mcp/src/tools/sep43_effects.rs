@@ -47,13 +47,11 @@ use stellar_agent_core::policy::transaction_effects::{
     authorized_invocation_effects, transaction_effects_for_sources, transaction_source_candidates,
 };
 use stellar_agent_core::policy::v1::asset_equivalence::assets_equivalent;
-use stellar_agent_core::policy::v1::criteria::minimum_reserve::opened_subentries;
-use stellar_agent_core::policy::v1::value::{ActionKind, ValueLeg, derive_value_class};
+use stellar_agent_core::policy::v1::value::{ValueLeg, derive_value_class};
 use stellar_agent_core::policy::v1::{
     AccountObservation, AccountReserveLookupError, AccountReservesView, ValueClass, ValueEffects,
 };
 use stellar_agent_core::policy::{ApprovalRequest, Decision, DenyReason, ToolDescriptor};
-use stellar_agent_core::protocol_consts::POOL_SHARE_TRUSTLINE_SUBENTRIES;
 use stellar_agent_network::{AccountView, Asset, StellarRpcClient};
 use stellar_agent_sep43::Sep43Error;
 use stellar_agent_sep43::module::ModuleAdapter as _;
@@ -297,7 +295,7 @@ fn is_pool_share(operation: &ValuedOperation) -> bool {
 }
 
 /// The account view after the wallet's fee, earlier native debits, and the
-/// subentries earlier operations open.
+/// base reserves the transaction adds.
 ///
 /// The `balance_floor` and `minimum_reserve` criteria read the fee from
 /// their own arguments too, so each evaluation copy carries a zero fee and
@@ -305,13 +303,18 @@ fn is_pool_share(operation: &ValuedOperation) -> bool {
 struct SpentAccountView<'a> {
     inner: &'a dyn AccountReservesView,
     spent_stroops: i128,
-    /// The subentries earlier operations and pool share trustlines open.
+    /// The base reserves of the transaction's [`TransactionEffects::reserve_entries`]
+    /// and of `opened_trustlines`. For a pool share operation it is one less,
+    /// since the criterion adds one for its leg without an asset.
     opened_subentries: i64,
-    /// The assets of the trustlines earlier operations open.
+    /// The assets of the trustlines the transaction opens at the wallet's
+    /// expense. `opened_subentries` counts them, so the view answers that the
+    /// account holds them.
     opened_trustlines: &'a [String],
-    /// The operation changes a trustline of another account, so it opens
-    /// none on the wallet and the view answers that the trustline is held.
-    other_source: bool,
+    /// The operation changes a trustline of another account, or one of the
+    /// wallet that another account sponsors. The wallet pays no reserve for
+    /// it, so the view answers that the account holds it.
+    trustline_costs_no_reserve: bool,
 }
 
 impl AccountReservesView for SpentAccountView<'_> {
@@ -354,7 +357,7 @@ impl AccountReservesView for SpentAccountView<'_> {
             .opened_trustlines
             .iter()
             .any(|opened| assets_equivalent(opened, asset, network_passphrase));
-        if self.other_source || opened {
+        if self.trustline_costs_no_reserve || opened {
             return Some(true);
         }
         self.inner.holds_trustline(asset, network_passphrase)
@@ -582,7 +585,8 @@ impl WalletServer {
                 effects.payment_legs(),
                 chain_id,
                 spent_stroops,
-                effects.pool_share_trustlines,
+                effects.reserve_entries,
+                &effects.sponsored_trustlines,
                 shape.as_ref(),
                 snapshot,
                 primary,
@@ -715,6 +719,7 @@ impl WalletServer {
             chain_id,
             0,
             0,
+            &[],
             None,
             snapshot,
             primary,
@@ -807,15 +812,15 @@ impl WalletServer {
     /// stages the returned effects of every allowed leg in `gated`.
     ///
     /// `spent_stroops` is the native amount the wallet already pays, such as
-    /// the fee. Each native debit reduces the balance later legs see, and
-    /// each trustline an allowed leg opens on the wallet raises the reserve
-    /// later legs see. Each of the `pool_share_trustlines` the wallet opens
-    /// adds [`POOL_SHARE_TRUSTLINE_SUBENTRIES`] to that count for every leg.
-    /// A pool share operation is decided like any trustline operation; its
-    /// own leg adds nothing more, since the count holds its subentries. A
-    /// wallet account the profile names is read once, with the trustlines
-    /// its own operations name; each recipient base account at most once.
-    /// Without a leg, nothing is read.
+    /// the fee. Each native debit reduces the balance later legs see. The
+    /// `reserve_entries` of the transaction and each credit trustline the
+    /// wallet opens and pays for raise the reserve of every leg, since the
+    /// rule of a payment would not see an entry that comes after it. The leg
+    /// of such a trustline or of a pool share operation adds nothing more, and
+    /// neither does the leg of an operation in `sponsored_trustlines`. A
+    /// wallet account the profile names is read once, with the credit
+    /// trustlines it pays for in its own operations; each recipient base
+    /// account at most once. Without a leg, nothing is read.
     ///
     /// An approval requirement of a leg is returned with the `approvable`
     /// shape; without one it refuses with
@@ -830,7 +835,8 @@ impl WalletServer {
         payment_legs: Vec<&ValuedOperation>,
         chain_id: &str,
         mut spent_stroops: i128,
-        pool_share_trustlines: u32,
+        reserve_entries: u32,
+        sponsored_trustlines: &[u32],
         approvable: Option<&'shape Approvable>,
         snapshot: &GateSnapshot,
         primary: &mut LazyPrimaryClient<impl FnOnce() -> Result<StellarRpcClient, WalletError>>,
@@ -839,8 +845,6 @@ impl WalletServer {
     ) -> Result<Option<OperationRequirement<'shape>>, ToolError> {
         let mut operation_requirement = None;
         let account = &self.profile.mcp_signer_default.account;
-        let mut opened =
-            i64::from(pool_share_trustlines).saturating_mul(POOL_SHARE_TRUSTLINE_SUBENTRIES);
         if payment_legs.is_empty() {
             return Ok(operation_requirement);
         }
@@ -850,17 +854,29 @@ impl WalletServer {
         } else {
             self.sep43_probed_client(primary).await?
         };
+        let trustline_costs_no_reserve = |operation: &ValuedOperation| {
+            other_source_trustline(operation, account)
+                || sponsored_trustlines.contains(&operation.operation_index)
+        };
         let mut requested: Vec<Asset> = Vec::new();
+        let mut opened_trustlines: Vec<String> = Vec::new();
         for operation in &payment_legs {
             let args = &operation.policy_args;
             if operation.route == PaymentRoute::Trustline
-                && !other_source_trustline(operation, account)
+                && !trustline_costs_no_reserve(operation)
                 && let (Some(code), Some(issuer)) =
                     (args["asset_code"].as_str(), args["asset_issuer"].as_str())
-                && let Ok(asset) = Asset::from_code_and_issuer(code, issuer)
-                && !requested.contains(&asset)
             {
-                requested.push(asset);
+                let line = format!("{code}:{issuer}");
+                // A limit of 0 removes the line.
+                if args["limit_stroops"] != "0" && !opened_trustlines.contains(&line) {
+                    opened_trustlines.push(line);
+                }
+                if let Ok(asset) = Asset::from_code_and_issuer(code, issuer)
+                    && !requested.contains(&asset)
+                {
+                    requested.push(asset);
+                }
             }
         }
         let source = match wallet {
@@ -874,7 +890,11 @@ impl WalletServer {
         let source = source.as_ref().map(AccountViewAdapter::new);
         let mut recipients: HashMap<String, Option<AccountView>> = HashMap::new();
         let passphrase = self.context.network_passphrase();
-        let mut opened_trustlines: Vec<String> = Vec::new();
+        if let Some(view) = &source {
+            opened_trustlines.retain(|line| view.holds_trustline(line, passphrase) != Some(true));
+        }
+        // A transaction holds at most `MAX_TRANSACTION_OPERATIONS`.
+        let opened = i64::from(reserve_entries) + opened_trustlines.len() as i64;
 
         for operation in payment_legs {
             let route_tool = operation.route.commit_tool();
@@ -910,15 +930,12 @@ impl WalletServer {
                 None => None,
             };
             let identity = recipient.map(AccountViewAdapter::new);
-            // The criterion counts one subentry for the asset-less leg of a
-            // pool share operation; `opened` already holds its subentries.
-            let pool_share = is_pool_share(operation);
             let spent = source.as_ref().map(|inner| SpentAccountView {
                 inner,
                 spent_stroops,
-                opened_subentries: opened.saturating_sub(i64::from(pool_share)),
+                opened_subentries: opened - i64::from(is_pool_share(operation)),
                 opened_trustlines: &opened_trustlines,
-                other_source: other_source_trustline(operation, account),
+                trustline_costs_no_reserve: trustline_costs_no_reserve(operation),
             });
             let evaluation = self
                 .evaluate_policy_in_snapshot(
@@ -960,20 +977,6 @@ impl WalletServer {
             let Some(value) = evaluation.value_effects else {
                 continue;
             };
-            // The trustlines this leg opens count toward the reserve of later
-            // legs; a pool share trustline is counted for every leg already.
-            if let Some(view) = spent.filter(|_| !pool_share) {
-                let holds = |asset: &str| view.holds_trustline(asset, passphrase) == Some(true);
-                let assets: Vec<String> = value
-                    .legs()
-                    .iter()
-                    .filter(|leg| leg.kind == ActionKind::Trustline)
-                    .filter_map(|leg| leg.asset.clone())
-                    .filter(|asset| !holds(asset))
-                    .collect();
-                opened = opened.saturating_add(opened_subentries(&value, &view, passphrase));
-                opened_trustlines.extend(assets);
-            }
             for leg in value.legs() {
                 gated.legs.push(ValueLegRecord::from(leg));
                 if let Some(amount) = leg.amount.filter(|_| leg.is_native_debit(passphrase)) {
