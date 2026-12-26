@@ -1,281 +1,215 @@
-//! Typed error enum for the `stellar-agent-x402` crate.
-//!
-//! All display messages are safe to emit in logs and MCP tool output: they
-//! never include signing-key material, raw signature bytes, or seed phrases.
+//! The error type of this crate.
 
 use thiserror::Error;
 
 use stellar_agent_core::error::WalletError;
 use stellar_agent_sep43::Sep43Error;
 
-/// All errors produced by the x402 payment scheme implementation.
+/// Why a payment was refused or failed.
 ///
-/// `#[non_exhaustive]` ensures callers pattern-match with `_` wildcards so
-/// new variants can be added in future minor-version bumps without breaking
-/// downstream code.
-///
-/// # Redaction
-///
-/// Every variant's `Display` output is safe to log.  Signing keys, seed
-/// phrases, and raw signature bytes are never included.  Strkeys are included
-/// only where necessary for operator diagnostics and are limited to the
-/// non-secret G-/C-strkey forms.
+/// The messages carry no seed, no private key and no signature. Text of the
+/// endpoint appears only after `stellar-agent-network` has scrubbed it.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum X402Error {
-    /// A typed resolver or consumption refusal, with operator-only proof details.
+    /// The authorization of the payment was refused. The message names no
+    /// details; they are in the `Debug` output, which is for the operator only.
     #[error("payment authorization refused")]
     CheckedAuthorization(#[from] stellar_agent_network::checked::CheckedAuthorizationError),
-    /// An authorization refusal already logged by the SEP-43 signing boundary.
+    /// The signing step refused the authorization of the payment. This error does
+    /// not carry the reason.
     #[error("payment authorization refused")]
     ProtectedAuthorizationRefused,
-    /// The payment-required object could not be decoded.
-    ///
-    /// Emitted when `decode_payment_required` receives malformed base64 or
-    /// JSON that does not match the `PaymentRequirements` shape.
+    /// The payment requirements do not decode, or `maxTimeoutSeconds` is zero.
     #[error("invalid payment-required: {detail}")]
     InvalidPaymentRequired {
-        /// Human-readable reason for the decode failure.
+        /// The reason, without the refused value.
         detail: String,
     },
 
-    /// The `scheme` field was not `"exact"`.
-    ///
-    /// Only the `exact` scheme is supported by this crate.
+    /// The scheme is not `exact`.
     #[error("unsupported x402 scheme; only \"exact\" is supported")]
     UnsupportedScheme,
 
-    /// The `network` field is not one of the two supported x402 Stellar networks.
-    ///
-    /// Only `"stellar:pubnet"` and `"stellar:testnet"` are valid x402 Stellar
-    /// network identifiers.
+    /// The network is not one of the two x402 names of Stellar networks.
     #[error(
         "unsupported x402 network; accepted values are \"stellar:pubnet\" and \"stellar:testnet\""
     )]
     UnsupportedNetwork,
 
-    /// The x402 wire `network` does not match the caller-supplied profile
-    /// passphrase.
+    /// The network of the requirements is not the network of the profile.
     ///
-    /// Prevents a payment intended for one network from being signed with a
-    /// signer bound to a different network.
+    /// Signing would produce an authorization for a network that the profile does
+    /// not allow.
     #[error("the x402 network must match the profile passphrase")]
     NetworkPassphraseMismatch,
 
-    /// A payment-signing request targeted mainnet.
+    /// Signing for mainnet was refused.
     ///
-    /// A signed payment authorization is submitted by another party, not by the
-    /// wallet, so no submit-layer mainnet gate stands between it and mainnet.
-    /// [`crate::exact::create_payment`] raises this variant for a mainnet
-    /// passphrase or a mainnet-pattern RPC URL, before any key access and any
-    /// request. A mainnet refusal of the SEP-43 signer keeps this variant.
-    /// MCP payment tools require verified authority for mainnet.
-    /// The `detail` carries the canonical `network.mainnet_write_forbidden`
-    /// wire code, so this refusal correlates with the CLI, submit-layer, and
-    /// SEP-43 signing guards.
+    /// Another party submits the signed payment, so no check at submission could
+    /// stop it later. The testnet functions refuse a mainnet passphrase or a URL
+    /// that looks like mainnet before any key access and any request. A mainnet
+    /// refusal of the SEP-43 signer comes later and has this variant too.
     #[error("mainnet signing forbidden: {detail}")]
     MainnetSigningForbidden {
-        /// Non-secret description of the refusal, carrying the canonical
-        /// `network.mainnet_write_forbidden` wire code.
+        /// The refusal text with the code `network.mainnet_write_forbidden`.
         detail: String,
     },
 
-    /// The signer could not be loaded from the platform keyring.
+    /// The host could not load the payer's key from the keyring.
     ///
-    /// An infrastructure fault distinct from a malformed payment request: the
-    /// keyring entry for the profile's `mcp_signer_default` is missing, locked,
-    /// or otherwise unreadable, so no signer is available. Kept separate from
-    /// [`X402Error::InvalidPaymentRequired`] so the wire code reflects an
-    /// infrastructure/keyring failure rather than a client-supplied input error.
+    /// The host raises this error; this crate does not. It is separate from
+    /// [`X402Error::InvalidPaymentRequired`], because the request is not at fault.
     #[error("keyring load failed: {detail}")]
     KeyringLoadFailed {
-        /// Non-secret description of the keyring failure.
+        /// The reason, without a secret.
         detail: String,
     },
 
-    /// The `asset` field is not a valid C-strkey SAC contract address.
+    /// The asset is not a C-strkey.
     #[error("invalid SAC asset address: {detail}")]
     InvalidAssetAddress {
-        /// Human-readable reason for the validation failure.
+        /// The accepted form.
         detail: String,
     },
 
-    /// The `pay_to` recipient is not a valid G-, C-, M-, or W-strkey address.
+    /// The recipient is not a G-, C-, M- or W-strkey.
     #[error("invalid recipient address: {detail}")]
     InvalidRecipientAddress {
-        /// Human-readable reason for the validation failure.
+        /// The accepted forms.
         detail: String,
     },
 
-    /// The checked endpoint does not support a muxed contract payee.
+    /// The recipient is a W address, and the network does not support it yet.
     #[error(
         "a W (muxed contract) payee requires Stellar protocol 30 or later; the network reports protocol {protocol_version}"
     )]
     MuxedContractProtocolUnsupported {
-        /// The protocol version reported by the checked endpoint.
+        /// The protocol version that the endpoint reported.
         protocol_version: u32,
     },
 
-    /// The payer (`from`) is not a valid G-strkey account address.
+    /// The payer is not a G-strkey.
     #[error("invalid payer address: {detail}")]
     InvalidPayerAddress {
-        /// Human-readable reason for the validation failure.
+        /// The accepted form.
         detail: String,
     },
 
-    /// `extra.areFeesSponsored` was not `true`.
+    /// `extra.areFeesSponsored` is not the JSON boolean `true`.
     ///
-    /// The `exact` scheme mandates fee sponsorship for the payer.
+    /// The payer signs only the transfer, so the facilitator must pay the fees.
     #[error(
         "x402 exact scheme requires extra.areFeesSponsored == true; \
          payment-required either omits the field or sets it to false"
     )]
     FeesNotSponsored,
 
-    /// The wire `amount` could not be parsed, overflows `i128`, or is not a
-    /// positive integer.
-    ///
-    /// The x402 wire `amount` is already an atomic-units string; this error
-    /// covers parse failure, `i128` overflow, and non-positive amounts (zero and
-    /// negative values are rejected).
+    /// The amount is not an integer above zero that fits `i128`.
     #[error("amount conversion failed: {detail}")]
     AmountConversion {
-        /// Human-readable reason for the conversion failure.
+        /// The accepted form.
         detail: String,
     },
 
-    /// The auth-entry signing step failed.
+    /// The signer gave no public key, or signing the authorization entry failed.
     ///
-    /// Wraps [`Sep43Error`] from `stellar-agent-sep43`.
+    /// Mainnet refusals and authorization refusals of the signer keep their own
+    /// variants.
     #[error("auth-entry signing failed: {source}")]
     AuthEntrySignFailed {
-        /// The underlying SEP-43 signing error.
+        /// The error of the SEP-43 crate.
         source: Sep43Error,
     },
 
-    /// The Soroban RPC `simulateTransaction` call failed.
+    /// The transaction to simulate did not encode, the simulation failed, or its
+    /// answer broke a check.
     #[error("RPC simulate failed: {detail}")]
     RpcSimulateFailed {
-        /// Human-readable reason for the simulate failure.
+        /// The failed step or check. It can hold scrubbed text of the endpoint.
         detail: String,
     },
 
-    /// A `SettleResponse` could not be decoded from base64+JSON.
+    /// The settlement result of the server does not decode.
     #[error("receipt parse failed: {detail}")]
     ReceiptParseFailed {
-        /// Human-readable reason for the parse failure.
+        /// The reason, without the refused value.
         detail: String,
     },
 
-    /// Internal XDR encoding or transaction-builder failure.
+    /// A transaction or its XDR could not be built.
     #[error("transaction build failed: {detail}")]
     TransactionBuildFailed {
-        /// Human-readable reason for the build failure.
+        /// The failed step.
         detail: String,
     },
 
-    /// A simulation answer carries authorization entries the payment flow does
-    /// not sign or accept.
+    /// A simulation returned authorization entries other than expected.
     ///
-    /// Before anything is signed, the first simulation of
-    /// [`crate::exact::create_payment`] must return exactly one entry for a G-key
-    /// payer's SAC `transfer`. This error fires when that entry:
-    /// - is missing, or other entries accompany it;
-    /// - has credentials other than legacy `SorobanCredentials::Address`, or
-    ///   credentials for an account other than the payer;
-    /// - has a non-zero `signature_expiration_ledger` or a signature;
-    /// - has a root invocation other than the `transfer` the wallet built, or
-    ///   one with nested calls.
-    ///
-    /// It also fires when the signed re-simulation returns authorization
-    /// entries that are neither empty nor equal to the signed entries. The
-    /// `detail` names the failed check and carries no value from the answer.
+    /// Before signing, this stops an endpoint that asks the payer to authorize
+    /// anything but the transfer that the wallet built. After signing, the answer
+    /// must return the signed entry or none.
     #[error("unexpected auth entries in simulate response: {detail}")]
     UnexpectedAuthEntries {
-        /// Human-readable description of the violation.
+        /// The failed check, without a value from the answer.
         detail: String,
     },
 
-    /// The configured RPC endpoint failed the endpoint identity check that
-    /// [`crate::exact::create_payment`] runs before its first simulation.
+    /// The endpoint failed the identity check before the first simulation.
     ///
-    /// The endpoint reports another network than the profile's, reports
-    /// mainnet, runs a protocol the release refuses, or could not be
-    /// identified before the caller's deadline. Nothing was simulated or
-    /// signed. The inner error is the check's own, unchanged; its URL is
-    /// authority-only.
+    /// The client could not be built, the endpoint could not be reached or
+    /// identified, it serves another network, or it runs a protocol that an
+    /// authorized payment does not support. Nothing was simulated or signed.
     #[error("RPC endpoint identity check failed: {0}")]
     EndpointIdentity(WalletError),
 
-    /// The cross-check witness of [`crate::exact::create_payment`] refused
-    /// before anything was signed.
-    ///
-    /// The oracle's simulation disagrees with the primary's, the witness could
-    /// not be obtained, or the oracle refused the credential. The inner error
-    /// is the witness's own, unchanged, and so are its code and its text.
+    /// The comparison with the second endpoint refused before anything was
+    /// signed. A local check of the authorization entry or the network failed, the
+    /// answers differ, or a required second endpoint is missing or gave no usable
+    /// answer.
     #[error(transparent)]
     CrossCheck(WalletError),
 
-    /// The transmit gate of [`crate::exact::create_payment`] refused, so the
-    /// signed authorization was never sent.
+    /// The caller's `before_transmit` refused, so the signed authorization was
+    /// not sent.
     ///
-    /// A host whose gate refuses for its own reason keeps that reason beside
-    /// the gate and reports it with its own code. This variant's code reaches a
-    /// caller only from a gate that keeps no such reason.
+    /// A host that refuses for its own reason should keep that reason and report
+    /// its own code instead of this one.
     #[error("transmit gate refused: {detail}")]
     TransmitGateRefused {
-        /// Non-secret description of the refusal.
+        /// The reason, without a secret.
         detail: String,
     },
 
-    /// The primary RPC endpoint failed operational readiness or a host clock
-    /// read failed during payment preparation or headroom verification.
+    /// The endpoint is not healthy and current, or the host clock cannot be read.
     ///
-    /// Preserves the shared operational check's own `WalletError` unchanged:
-    /// `network.endpoint_not_ready` for unhealthy, lagging, future, invalid,
-    /// unreachable, or timed-out readiness/headroom reads, and
-    /// `wallet.clock_error` when the host clock is unavailable.
+    /// This can happen before or after signing.
     #[error(transparent)]
     Readiness(WalletError),
 
-    /// A preparation budget, signed-phase transmission timeout, or fixed
-    /// wall-clock send-by bound elapsed before the next step could complete.
+    /// A deadline passed, or the host clock moved backwards.
     ///
-    /// Maps to the canonical `network.protected_authorization_refused` wire code
-    /// without leaking operator-only details.
+    /// This can happen before or after signing. The wire code is the general
+    /// refusal of an authorization.
     #[error("payment deadline elapsed")]
     Deadline,
 
-    /// The payment signature expiration ledger does not leave the required
-    /// ledger headroom margin (at least six ledgers on protected/mainnet
-    /// paths, or at least one ledger on standard testnet, with non-reversed
-    /// non-overflowing arithmetic).
+    /// Too few ledgers remain before the signed authorization would expire.
     ///
-    /// Maps to the canonical `network.protected_authorization_refused` wire code
-    /// without leaking operator-only details.
+    /// An authorized payment needs at least six and any other payment at least
+    /// one, counted from the highest ledger observed. The wire code is the
+    /// general refusal of an authorization.
     #[error("payment signature expiration does not leave the required send margin")]
     Margin,
 }
 
 impl X402Error {
-    /// Returns the stable wire code for this error.
+    /// Returns the stable wire code.
     ///
-    /// The x402 tools surface errors through the documented result envelope
-    /// (`{ ok: false, error: { code, message }, request_id }`); this method
-    /// supplies the `error.code`. Codes follow the `x402.<snake_variant>`
-    /// taxonomy so an agent can branch on the specific failure, with these
-    /// deliberate exceptions. [`X402Error::MainnetSigningForbidden`] returns the
-    /// canonical `network.mainnet_write_forbidden` code so the refusal correlates
-    /// with the CLI, submit-layer, and SEP-43/SEP-53 signing guards across every
-    /// surface. [`X402Error::EndpointIdentity`], [`X402Error::CrossCheck`],
-    /// and [`X402Error::Readiness`] return the code of the wallet error they
-    /// carry, such as `network.endpoint_network_mismatch`,
-    /// `simulation.divergence`, `network.endpoint_not_ready`, or
-    /// `wallet.clock_error`, the code every other signing path answers for the
-    /// same refusal. [`X402Error::Deadline`] and [`X402Error::Margin`] map to
-    /// `network.protected_authorization_refused`, matching the classic
-    /// deadline-within-margin wire code. A total-budget epoch refusal
-    /// keeps its `policy.total_epoch_*` code.
+    /// Refusals that every signing path shares keep their shared code instead of
+    /// an `x402.*` code: mainnet refusals, authorization refusals, deadlines, and
+    /// the wallet errors of the identity check, the second endpoint and the
+    /// readiness check.
     #[must_use]
     pub fn wire_code(&self) -> &'static str {
         match self {

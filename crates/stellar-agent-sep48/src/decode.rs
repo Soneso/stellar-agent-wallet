@@ -1,30 +1,8 @@
-//! SEP-48-owned `InvokeHostFunction` decode.
+//! Finds and decodes the contract call in a transaction, for display.
 //!
-//! # Design
-//!
-//! `stellar-agent-sep48` owns its own `InvokeHostFunction` decode. It does NOT
-//! call or extend `stellar_agent_core::envelope_decode::decode_authoritative_args`
-//! (that function covers classic-op-only paths and has a two-tool allowlist that
-//! must not be broadened). Both this module and `envelope_decode` use the same
-//! `stellar-xdr` version, so `ScVal` / `ScSpecEntry` types interoperate with no
-//! conversion shim.
-//!
-//! # Scope
-//!
-//! Given a base64-encoded `TransactionEnvelope`, this module extracts the
-//! `(contract_id, function_name, args: Vec<ScVal>)` triple from the first
-//! `InvokeHostFunction` operation it finds. Multi-operation transactions are
-//! supported: only the first `InvokeHostFunction` with an `InvokeContract`
-//! sub-function is decoded.
-//!
-//! # XDR byte-layout
-//!
-//! - `TransactionEnvelope` variants: `Tx(TransactionV1Envelope)`,
-//!   `TxV0(TransactionV0Envelope)`, `TxFeeBump(FeeBumpTransactionEnvelope)`.
-//! - `InvokeHostFunctionOp::host_function`:
-//!   `HostFunction::InvokeContract(InvokeContractArgs)`.
-//! - `InvokeContractArgs`: `contract_address: ScAddress`, `function_name: ScSymbol`,
-//!   `args: VecM<ScVal>`.
+//! Policy decisions use
+//! [`decode_authoritative_args`](stellar_agent_core::envelope_decode::decode_authoritative_args).
+//! Its list of allowed tools must not grow to serve previews.
 
 use stellar_xdr::{
     ContractId, FeeBumpTransactionInnerTx, Hash, HostFunction, InvokeContractArgs, OperationBody,
@@ -36,39 +14,28 @@ use stellar_agent_xdr_limits::untrusted_decode_limits;
 
 use crate::error::Sep48Error;
 
-/// The decoded parts of an `InvokeHostFunction` / `InvokeContract` operation.
+/// The contract call that a transaction makes.
 #[derive(Debug, Clone)]
 pub struct DecodedInvocation {
     /// The C-strkey of the invoked contract.
     pub contract_strkey: String,
-    /// The name of the invoked function (from `ScSymbol`).
+    /// The name of the invoked function.
     pub function_name: String,
-    /// The positional arguments passed to the function.
+    /// The arguments, in the order of the call.
     pub args: Vec<stellar_xdr::ScVal>,
 }
 
-/// Decodes the first `InvokeHostFunction` / `InvokeContract` operation from a
-/// base64-encoded `TransactionEnvelope`.
+/// Returns the first contract call in a base64 `TransactionEnvelope`.
 ///
-/// # Arguments
-///
-/// * `tx_xdr_base64`: base64-encoded XDR of a `TransactionEnvelope`.
-///
-/// # Returns
-///
-/// The `(contract_id_strkey, function_name, args)` triple extracted from the
-/// first `InvokeHostFunction` operation whose `host_function` is
-/// `HostFunction::InvokeContract(InvokeContractArgs { .. })`.
+/// The transaction can hold other operations, and the result does not mention them.
+/// A caller must not present the call as the whole transaction.
 ///
 /// # Errors
 ///
-/// - [`Sep48Error::InvokeDecodeFailed`]: XDR parse failed or the transaction
-///   contains no `InvokeHostFunction`/`InvokeContract` operation.
+/// [`Sep48Error::InvokeDecodeFailed`] when the envelope does not decode, holds no
+/// contract call, or its first contract call has a target that is no contract address
+/// or a function name that is not UTF-8.
 pub fn decode_invoke_host_function(tx_xdr_base64: &str) -> Result<DecodedInvocation, Sep48Error> {
-    // `tx_xdr_base64` is caller-supplied (attacker-influenced) input; bounded
-    // depth + len limits guard against stack exhaustion and oversized allocations.
-    // Passing the base64 string length is safe: the decoded byte count is
-    // strictly smaller, so valid input is never rejected.
     let limits = untrusted_decode_limits(tx_xdr_base64.len());
     let envelope = TransactionEnvelope::from_xdr_base64(tx_xdr_base64, limits).map_err(|_| {
         Sep48Error::InvokeDecodeFailed {
@@ -82,7 +49,7 @@ pub fn decode_invoke_host_function(tx_xdr_base64: &str) -> Result<DecodedInvocat
         TransactionEnvelope::Tx(TransactionV1Envelope { tx, .. }) => tx.operations,
         TransactionEnvelope::TxV0(v0) => v0.tx.operations,
         TransactionEnvelope::TxFeeBump(fb) => {
-            // Fee-bump wraps an inner TransactionV1; extract operations.
+            // The operations of the inner transaction are the ones that run.
             match fb.tx.inner_tx {
                 FeeBumpTransactionInnerTx::Tx(inner) => inner.tx.operations,
             }
@@ -117,20 +84,10 @@ pub fn decode_invoke_host_function(tx_xdr_base64: &str) -> Result<DecodedInvocat
     })
 }
 
-/// Converts an `ScAddress` to its C-strkey string representation.
-///
-/// Only `ScAddress::Contract` is supported; `ScAddress::Account` returns an
-/// error because an account address cannot be the target of `InvokeContract`.
-///
-/// # Errors
-///
-/// Returns [`Sep48Error::InvokeDecodeFailed`] for non-contract address variants.
 fn sc_address_to_contract_strkey(addr: &stellar_xdr::ScAddress) -> Result<String, Sep48Error> {
     use stellar_xdr::ScAddress;
     match addr {
         ScAddress::Contract(ContractId(Hash(bytes))) => {
-            // stellar_strkey::Contract.to_string() returns heapless::String<56>;
-            // use .as_str() to convert to &str then build a std::String.
             let hs = stellar_strkey::Contract(*bytes).to_string();
             Ok(hs.as_str().to_owned())
         }

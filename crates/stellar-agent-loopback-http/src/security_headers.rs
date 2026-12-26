@@ -1,41 +1,4 @@
-//! Security response headers middleware.
-//!
-//! Injects hardened HTTP response headers on every response from the
-//! listener, regardless of status code (200, 4xx, 5xx, or upstream-produced
-//! errors all receive the headers).
-//!
-//! # Headers injected
-//!
-//! | Header | Value | Defense |
-//! |---|---|---|
-//! | `Cache-Control` | `no-store` | Prevents browser/proxy caching of credential pages |
-//! | `X-Content-Type-Options` | `nosniff` | Prevents MIME sniffing |
-//! | `X-Frame-Options` | `DENY` | Blocks iframe-based clickjacking |
-//! | `Referrer-Policy` | `no-referrer` | Prevents URL (with CSRF token) leaking via Referer |
-//! | `Content-Security-Policy` | (see constant) | Restricts executable content sources |
-//!
-//! # CSP policy
-//!
-//! The `Content-Security-Policy` value is the most security-critical header.
-//! It restricts executable content to `'self'` (the listener's own origin)
-//! only:
-//!
-//! - `default-src 'none'`: deny-by-default for all resource types.
-//! - `script-src 'self'`: only the listener's own same-origin script may
-//!   execute.
-//! - `style-src 'self' 'unsafe-inline'`: inline `<style>` blocks permitted
-//!   for the minimal UI (no external stylesheet dependencies).
-//! - `connect-src 'self'`: only same-origin XHR/fetch.
-//! - `img-src 'self'`: only same-origin images.
-//! - `base-uri 'none'`: `<base>` tag attacks disabled.
-//! - `form-action 'none'`: `<form>` submissions disabled (callers use XHR).
-//! - `frame-ancestors 'none'`: supersedes `X-Frame-Options: DENY` per
-//!   CSP3 §6.3.1 in modern browsers; pairs with the XFO header for legacy
-//!   fallback (clickjacking defense in depth).
-//!
-//! `'unsafe-eval'` and remote origins are intentionally absent.
-//!
-//! Key types: [`SecurityHeadersLayer`], [`SecurityHeadersService`].
+//! The hardening headers of every listener's responses.
 
 use std::{
     future::Future,
@@ -49,21 +12,19 @@ use axum::{
 };
 use tower::{Layer, Service};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CSP constant
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Content Security Policy for all pages served by a loopback listener using
-/// this middleware.
+/// The policy that keeps a page to its own listener.
 ///
-/// Hardening properties:
-/// - No `'unsafe-eval'`, no remote origins, no wildcard.
-/// - `'unsafe-inline'` only on `style-src` (inline `<style>` blocks needed
-///   by the minimal UI; NO inline scripts).
-///
-/// This constant is a single `'static` `&str` to ensure byte-for-byte
-/// consistency across all response headers. Tests validate against this
-/// exact constant.
+/// - `default-src 'none'` refuses every resource type not listed.
+/// - `script-src 'self'` runs only script files the listener serves, so
+///   injected inline script does not run. `'unsafe-inline'` and
+///   `'unsafe-eval'` must never be added to it.
+/// - `style-src` allows inline styles, because the pages embed their stylesheet.
+/// - `connect-src 'self'` limits `fetch` to the listener.
+/// - `base-uri 'none'` stops an injected `<base>` from redirecting relative
+///   URLs.
+/// - `form-action 'none'` blocks form submission; pages post with `fetch`.
+/// - `frame-ancestors 'none'` stops another site from framing the page to
+///   steal clicks. `X-Frame-Options` does the same in older browsers.
 const CSP_VALUE: &str = "default-src 'none'; \
     script-src 'self'; \
     style-src 'self' 'unsafe-inline'; \
@@ -73,27 +34,16 @@ const CSP_VALUE: &str = "default-src 'none'; \
     form-action 'none'; \
     frame-ancestors 'none'";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Layer
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Tower `Layer` that injects hardened security response headers.
+/// Tower `Layer` that sets the hardening headers on each response of the
+/// service it wraps, whatever its status.
 ///
-/// Applied unconditionally on every response; status code does not affect
-/// header injection.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_loopback_http::security_headers::SecurityHeadersLayer;
-///
-/// let _layer = SecurityHeadersLayer::new();
-/// ```
+/// A layer outside this one answers without them. Apply it last to cover the
+/// refusals of the other layers too.
 #[derive(Clone, Debug, Default)]
 pub struct SecurityHeadersLayer;
 
 impl SecurityHeadersLayer {
-    /// Create a new `SecurityHeadersLayer`.
+    /// Creates the layer.
     #[must_use]
     pub fn new() -> Self {
         Self
@@ -108,15 +58,7 @@ impl<S> Layer<S> for SecurityHeadersLayer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Service
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Tower `Service` that injects hardened security response headers.
-///
-/// Injects five headers on every response regardless of status code or whether
-/// the response was produced by a handler, a middleware rejection, or a body-
-/// limit error.
+/// Tower `Service` of [`SecurityHeadersLayer`].
 #[derive(Clone, Debug)]
 pub struct SecurityHeadersService<S> {
     inner: S,
@@ -145,15 +87,13 @@ where
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Header injection
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Inject the five hardened security response headers into `headers`.
+/// Sets the headers, replacing values a handler set, so that no handler can
+/// weaken them.
 ///
-/// Existing values for these headers are overwritten to prevent a handler
-/// from accidentally weakening the policy. All header values are `'static`
-/// ASCII strings, so construction via `HeaderValue::from_static` is infallible.
+/// - `no-store` keeps pages with tokens out of the browser cache.
+/// - `nosniff` stops the browser from guessing another content type and running a
+///   response as a script.
+/// - `no-referrer` keeps a nonce or token in the page's URL out of `Referer`.
 fn inject_security_headers(headers: &mut axum::http::HeaderMap) {
     headers.insert(
         header::CACHE_CONTROL,
@@ -171,7 +111,6 @@ fn inject_security_headers(headers: &mut axum::http::HeaderMap) {
         header::REFERRER_POLICY,
         axum::http::HeaderValue::from_static("no-referrer"),
     );
-    // CSP is the most security-critical header; use the single-source constant.
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         axum::http::HeaderValue::from_static(CSP_VALUE),
@@ -208,10 +147,6 @@ pub fn assert_security_headers(headers: &axum::http::HeaderMap) {
         );
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

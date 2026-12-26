@@ -1,146 +1,46 @@
-//! Typed error enum for SEP-53 message sign/verify operations.
-//!
-//! All error variants are fail-closed: they represent failures that MUST cause
-//! the SEP-53 operation to return an error to the caller. None of the variants
-//! echo secret material.
-//!
-//! `Sep53Error` is `#[non_exhaustive]`: external crates matching on it must
-//! include a wildcard arm. No `test_helpers` module is needed here because every
-//! variant is constructible via struct syntax outside the crate.
+//! The error type of SEP-53 signing and verification.
 
-/// Errors produced by SEP-53 message sign/verify operations.
+/// Why a message was not signed, or a signature was not accepted.
 ///
-/// The enum is `#[non_exhaustive]`; downstream crates must match with a
-/// wildcard arm. Display messages MUST NOT expose raw signature bytes, private
-/// key material, or other secret information.
-///
-/// # Display discipline
-///
-/// - `VerificationFailed` does NOT include the invalid signature bytes or the
-///   message content to avoid amplifying potential secret material.
-/// - `SigningFailed { reason }` MUST NOT be populated with raw key bytes or
-///   signature bytes by callers.
-/// - `MessageTooLarge` includes only the length values, which are not secret.
-/// - `InvalidPublicKey` includes only a parse-error description, not the raw
-///   bytes.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_sep53::Sep53Error;
-///
-/// let err = Sep53Error::VerificationFailed;
-/// assert!(err.to_string().contains("verification failed"));
-///
-/// let err = Sep53Error::MessageTooLarge { len: 70000, max: 65536 };
-/// assert!(err.to_string().contains("70000"));
-/// ```
+/// No variant may carry private keys, signature bytes or the message. `detail` and
+/// `reason` are displayed as they are, so the code that fills them keeps such
+/// content out.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Sep53Error {
-    /// The supplied public key bytes are not a valid ed25519 public key.
-    ///
-    /// Returned when `VerifyingKey::from_bytes` fails during point
-    /// decompression in [`super::verify_message`].
-    ///
-    /// # Errors
-    ///
-    /// Returned from [`super::verify_message`].
-    ///
-    /// # Redaction invariant
-    ///
-    /// `detail` MUST NOT contain raw key bytes or secret material. It is
-    /// surfaced verbatim at Display sites.
+    /// The public key bytes are not a point on the ed25519 curve.
     #[error("invalid public key: {detail}")]
     InvalidPublicKey {
-        /// Non-secret description of the key parse failure.
-        ///
-        /// Redaction invariant: this field MUST NOT contain raw key/seed/signature
-        /// bytes; it is surfaced verbatim at Display sites.
+        /// The error text of the key decoder.
         detail: String,
     },
 
-    /// The signature did not verify against the given message and public key.
+    /// The signature does not authenticate the message under the public key.
     ///
-    /// The signature is structurally valid but does not authenticate the
-    /// message under the supplied public key. This is the canonical failure
-    /// mode for tampered messages, wrong keys, or non-SEP-53 signatures.
-    ///
-    /// # Errors
-    ///
-    /// Returned from [`super::verify_message`].
-    ///
-    /// # Redaction invariant
-    ///
-    /// Display does NOT include the signature bytes or message content. The
-    /// caller can log the message separately if needed; the error carries no
-    /// potentially-secret payload.
+    /// This also covers a malformed signature and a public key of small order.
     #[error("SEP-53 signature verification failed")]
     VerificationFailed,
 
-    /// The signing operation failed.
-    ///
-    /// Returned when [`super::sign_message`] calls `Signer::sign_message`
-    /// and the signer returns an error (hardware timeout, keyring unavailable,
-    /// etc.).
-    ///
-    /// # Errors
-    ///
-    /// Returned from [`super::sign_message`].
-    ///
-    /// # Redaction invariant
-    ///
-    /// `reason` MUST NOT contain raw signature bytes, private key bytes, or
-    /// seed phrases. It is surfaced verbatim at Display sites and MUST be a
-    /// non-secret description of the signer error.
+    /// The signer returned an error, for example because the keyring is locked.
     #[error("signing failed: {reason}")]
     SigningFailed {
-        /// Non-secret description of the signing failure.
-        ///
-        /// Redaction invariant: this field MUST NOT contain raw key/seed/signature
-        /// bytes; it is surfaced verbatim at Display sites.
+        /// The error text of the signer.
         reason: String,
     },
 
-    /// The message exceeds the maximum allowed length.
-    ///
-    /// Returned when `message.len()` exceeds [`super::MAX_MESSAGE_BYTES`] in
-    /// either [`super::sign_message`] or [`super::verify_message`].
-    ///
-    /// # Errors
-    ///
-    /// Returned from [`super::sign_message`] and [`super::verify_message`].
+    /// The message is longer than [`super::MAX_MESSAGE_BYTES`].
     #[error("message too large: got {len} bytes, maximum is {max} bytes")]
     MessageTooLarge {
-        /// Actual message length in bytes.
+        /// Length of the message in bytes.
         len: usize,
-        /// Maximum allowed message length in bytes ([`super::MAX_MESSAGE_BYTES`]).
+        /// The limit in bytes.
         max: usize,
     },
 
-    /// A message-signing request targeted a mainnet profile.
-    ///
-    /// A SEP-53 message signature is used outside the wallet; on a mainnet
-    /// profile signing is refused structurally before any key access, so no
-    /// signature is produced. This is a client-invalid request: the operation
-    /// is not serviceable on the active network.
-    ///
-    /// # Errors
-    ///
-    /// Returned by [`super::sign_message`] for the mainnet passphrase, and
-    /// constructed by the MCP consumer layer at tool entry. Never returned by
-    /// [`super::verify_message`].
-    ///
-    /// # Redaction invariant
-    ///
-    /// `detail` MUST NOT contain raw key/seed/signature bytes; it is surfaced
-    /// verbatim at Display sites. It carries the canonical
-    /// `network.mainnet_write_forbidden` wire code so this refusal correlates with
-    /// the CLI, submit-layer, SEP-43, and x402 signing guards.
+    /// Signing was requested for mainnet and refused before any key access.
     #[error("mainnet signing forbidden: {detail}")]
     MainnetSigningForbidden {
-        /// Non-secret description of the refusal, carrying the canonical
-        /// `network.mainnet_write_forbidden` wire code.
+        /// The refusal, with the wire code `network.mainnet_write_forbidden`.
         detail: String,
     },
 }

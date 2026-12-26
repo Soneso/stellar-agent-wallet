@@ -1,93 +1,18 @@
-//! WebAuthn browser-handoff bridge for the Stellar agent wallet.
+//! The loopback web server that carries a WebAuthn ceremony between the
+//! operator's browser and the wallet.
 //!
-//! This crate implements the localhost HTTP listener that ferries WebAuthn
-//! ceremony bytes from the operator's browser into the wallet-owned approval
-//! spine ([`stellar_agent_core::approval::PendingApprovalStore`]).
+//! The wallet creates an entry in a [`PendingApprovalStore`] and shows the
+//! operator the URL of its page. The page runs the ceremony and posts the
+//! response. The bridge verifies the response and records it in the entry,
+//! where the wallet picks it up.
 //!
-//! # Architecture
+//! The bridge holds no signing key and signs nothing. It listens on loopback
+//! addresses only and applies the checks of [`stellar_agent_loopback_http`].
+//! Whoever has an entry's nonce can open its page, so the URL is a secret until
+//! the entry expires or is used.
 //!
-//! The bridge:
-//!
-//! - Binds exclusively to loopback: `127.0.0.1` and `[::1]` on one port
-//!   (OS-assigned per session by default, preventing port-scan guessing),
-//!   both held before the bridge serves anything and closed together. The
-//!   browser opens the bridge at `http://localhost:<port>`, which may reach
-//!   either address, so a family the bridge left free could serve another
-//!   account's page under the bridge's origin; the bridge does not start
-//!   when it cannot hold both.
-//! - Enforces a layered defence stack (see below).
-//! - Exposes two public entry points: [`start_bridge_register_only`] for
-//!   registration-only sessions (no signing-time pubkey lookup wired) and
-//!   [`start_bridge_with_pubkey_lookup`] for signing sessions (caller injects
-//!   an [`ApprovalPubkeyLookup`] so `/approve/<nonce>/assertion` can resolve
-//!   the registered credential pubkey before running `pre_verify_assertion`).
-//!   Both return a [`BridgeHandle`] for querying the bound port and
-//!   requesting graceful shutdown.
-//!
-//! # Defence stack
-//!
-//! Layers 1-3 are the shared `stellar-agent-loopback-http` middleware also
-//! applied by `stellar-agent-approval-ui`; the two loopback listeners share
-//! one implementation of the Host/Origin/security-header defences. The
-//! middleware layers, listed outermost first:
-//!
-//! 1. **`SecurityHeadersLayer`** — injects hardened response headers
-//!    (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
-//!    `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
-//!    `Content-Security-Policy`) on every response regardless of status code.
-//!    Outermost so the refusals of the layers below carry them too.
-//! 2. **`HostHeaderAllowlistLayer`** — DNS-rebinding defence; rejects any
-//!    `Host:` header that is not `127.0.0.1:<port>`, `localhost:<port>`, or
-//!    `[::1]:<port>`. A rejected Host short-circuits before any body
-//!    buffering runs.
-//! 3. **`OriginHeaderAllowlistLayer`** — enforces `Origin:` header on
-//!    state-changing methods (POST/PUT/PATCH/DELETE); rejects requests
-//!    whose `Origin:` is not `http://127.0.0.1:<port>` or
-//!    `http://localhost:<port>`.
-//! 4. **`RequestBodyLimitLayer(16 KiB)`** — `tower-http` body cap; defence-in-
-//!    depth over axum's `DefaultBodyLimit::max(16 KiB)`. The 16 KiB cap is
-//!    tighter than the 64 KiB default; authentic WebAuthn payloads are well
-//!    under 4 KiB.
-//! 5. **`DefaultBodyLimit::max(16 KiB)`** — axum-level body cap applied via
-//!    the router layer (same constant as above).
-//! 6. **`TraceLayer`**: structured logging of the matched route template
-//!    (`/register/{nonce}`), never the request path, its query string or
-//!    body bytes. Innermost wrapper so the recorded span reflects
-//!    only the surface area that survives the prior layers' admission
-//!    decisions.
-//!
-//! Global concurrency and request-rate limiting are intentionally not applied.
-//! tower's `ConcurrencyLimit` and `RateLimit` produce non-`Clone` services,
-//! which cannot be applied at the `Router::layer` level; the only available
-//! application point (wrapping `IntoMakeService`) would scope the gate to
-//! TCP-connection creation rather than inbound HTTP requests
-//! (`MakeService::call(IncomingStream)` runs once per TCP connection, not once
-//! per HTTP request — axum 0.8.9 `serve/mod.rs`). For a loopback-bound,
-//! single-operator listener the per-request body-size limits plus per-request
-//! validation are the operative controls.
-//!
-//! # Non-goals
-//!
-//! - This crate does NOT touch signing keys, private key material, or
-//!   Soroban auth entries. It is plumbing only and preserves the self-custodial
-//!   invariant: keys never pass through the bridge.
-//!
-//! # Sibling crates
-//!
-//! - `stellar-agent-core` provides [`PendingApprovalStore`], the `ApprovalKind`
-//!   enum, and the off-chain WebAuthn verification pipeline consumed by the
-//!   bridge POST handlers and the passkey signer.
-//! - `stellar-agent-smart-account` provides `CredentialsManager` for the
-//!   bridge's credential lookup.
-//! - `stellar-agent-loopback-http` — provides the Host/Origin allowlist and
-//!   security-headers middleware re-exported below.
-//!
-//! # HTTP framework choice
-//!
-//! axum is used as a thin wrapper over hyper. Migrating to hyper directly would
-//! re-implement routing and middleware at meaningful additional cost; actix-web
-//! carries a heavier, different middleware model. axum's `Router::layer` model
-//! maps cleanly onto the layered defence stack above.
+//! [`start_bridge_register_only`] starts it for registrations, and
+//! [`start_bridge_with_pubkey_lookup`] for approvals too.
 
 #![forbid(unsafe_code)]
 
@@ -107,22 +32,13 @@ use tracing::instrument;
 mod csrf;
 pub mod error;
 pub(crate) mod templates;
-// `wire` carries the @simplewebauthn/browser 13.x JSON shapes. All struct
-// fields are credential / signature / attestation material; the module
-// deliberately omits `Debug` derives to prevent the tracing layer from
-// echoing those bytes. Keep the module crate-private so the no-Debug
-// invariant is not re-exported across the crate boundary.
+// Crate-private because its types carry ceremony bytes and have no `Debug`.
 pub(crate) mod wire;
 
 mod handlers;
 mod routes;
-// `web` holds the vendored `@simplewebauthn/browser` bundle bytes and the
-// wallet-authored DOM/fetch glue.
-// Crate-private: only `routes` consumes the `include_bytes!` constants for the
-// two `/static/*.js` handlers.
 pub(crate) mod web;
 
-// Re-export public API surface.
 pub use error::{BridgeShutdownError, BridgeStartError};
 pub use stellar_agent_loopback_http::brand::PageIdentity;
 pub use stellar_agent_loopback_http::host_header::HostHeaderAllowlistLayer;
@@ -130,33 +46,14 @@ pub use stellar_agent_loopback_http::origin_header::OriginHeaderAllowlistLayer;
 pub use stellar_agent_loopback_http::security_headers::SecurityHeadersLayer;
 pub use stellar_agent_loopback_http::{LoopbackFamily, PairBindError};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Maximum request body size accepted by the bridge, in bytes.
-///
-/// Set to 16 KiB, tighter than the 64 KiB default. Authentic WebAuthn
-/// assertion JSON payloads are well under 4 KiB; the additional headroom serves
-/// no legitimate request shape.
-///
-/// Applied at two independent enforcement points:
-/// - `tower_http::limit::RequestBodyLimitLayer::new(BRIDGE_BODY_LIMIT_BYTES)`
-/// - `axum::extract::DefaultBodyLimit::max(BRIDGE_BODY_LIMIT_BYTES)`
+/// The largest request body, 16 KiB. A WebAuthn response is far smaller.
 const BRIDGE_BODY_LIMIT_BYTES: usize = 16 * 1024;
 
-/// Shutdown deadline for `BridgeHandle::shutdown`.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Pubkey lookup
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Opaque error returned by an approval-time passkey public-key lookup.
+/// A passkey public key could not be read.
 ///
-/// The bridge deliberately does not surface backend details to HTTP clients or
-/// logs; lookup failure collapses to the same generic assertion-invalid response
-/// as malformed WebAuthn bytes.
+/// It carries no detail, so none can reach a log or the browser.
 #[derive(Debug, Clone, Copy)]
 pub struct ApprovalPubkeyLookupError;
 
@@ -168,18 +65,22 @@ impl std::fmt::Display for ApprovalPubkeyLookupError {
 
 impl std::error::Error for ApprovalPubkeyLookupError {}
 
-/// Resolves the registered SEC1 public key for an approval credential ID.
+/// Resolves the registered public key of a passkey for the assertion check.
 ///
-/// Implementations must perform a fresh registry/keyring lookup for each call;
-/// the bridge must not cache passkey public keys across approval requests.
+/// Read the registry on each call and do not cache, so that a removed passkey
+/// stops working at once. The bridge calls it on the async runtime, so it must
+/// not block for long.
 pub trait ApprovalPubkeyLookup: Send + Sync + 'static {
-    /// Return the 65-byte uncompressed SEC1 P-256 public key for
-    /// `credential_id`, or `None` when no matching credential record exists.
+    /// Returns the 65-byte uncompressed SEC1 P-256 key of `credential_id`, or
+    /// `None` when no such passkey is registered.
+    ///
+    /// The bridge refuses the assertion for `None` and for an error, with the
+    /// same answer.
     ///
     /// # Errors
     ///
-    /// Returns [`ApprovalPubkeyLookupError`] when the backing store cannot be
-    /// read or the matched credential record carries malformed public-key data.
+    /// [`ApprovalPubkeyLookupError`] when the registry cannot be read or the
+    /// stored key is malformed.
     fn public_key_sec1_for_credential_id(
         &self,
         credential_id: &[u8],
@@ -235,39 +136,21 @@ impl ApprovalPubkeyLookup for PasskeysRegistryPubkeyLookup {
     }
 }
 
-/// Shared axum state for all bridge handlers.
 #[derive(Clone)]
 pub(crate) struct BridgeState {
     pub(crate) approval_store: Arc<Mutex<PendingApprovalStore>>,
     pub(crate) pubkey_lookup: Arc<dyn ApprovalPubkeyLookup>,
-    /// The identity the two ceremony pages render, neutral unless the
-    /// deployment configured one.
     pub(crate) identity: Arc<PageIdentity>,
-    /// The origin the registration page is served from,
-    /// `http://localhost:<bound port>`: the origin of the URL the credentials
-    /// manager hands the browser. A registration response's client data must
-    /// name exactly this origin.
+    /// `http://localhost:<bound port>`, the origin a registration response must
+    /// name. The wallet emits URLs with this name because a WebAuthn relying
+    /// party ID is a domain.
     pub(crate) expected_origin: Arc<str>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// BridgeHandle
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Handle to a running bridge HTTP server.
+/// A running bridge.
 ///
-/// Returned by [`start_bridge_register_only`] and
-/// [`start_bridge_with_pubkey_lookup`].  Provides the actual bound address
-/// (useful when the caller requested port `0`) and a graceful-shutdown
-/// mechanism.
-///
-/// # Drop behaviour
-///
-/// Dropping the handle without calling [`BridgeHandle::shutdown`] drops its
-/// [`PairServer`], whose drop aborts both listener tasks at once: both
-/// addresses stop accepting without waiting for open connections. Call
-/// `shutdown` to let open connections finish and to wait for both
-/// listeners.
+/// Dropping it aborts both listeners without waiting until they are closed. Call
+/// [`shutdown`](Self::shutdown) to wait for them and for open requests.
 pub struct BridgeHandle {
     local_addr: SocketAddr,
     server: PairServer,
@@ -289,30 +172,28 @@ impl BridgeHandle {
         self.server.listener_tasks()
     }
 
-    /// Return the IPv4 address of the listener pair, `127.0.0.1:<port>`.
+    /// Returns `127.0.0.1:<port>` with the bound port.
     ///
-    /// When `bind_addr` named port `0`, this carries the OS-assigned port;
-    /// `[::1]` is bound on the same port. Consumers call this to assemble
-    /// the `http://localhost:<port>` URL emitted to the agent.
+    /// Build the browser's URL from the port and the name `localhost`. A
+    /// registration page opened at the address is refused, because its origin
+    /// differs.
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
-    /// Trigger graceful shutdown and wait for both listeners to stop.
+    /// Stops accepting and waits up to 5 seconds for open requests.
     ///
-    /// Sends a shutdown signal, then waits up to 5 seconds for both listener
-    /// tasks to finish.  Returns [`BridgeShutdownError::Timeout`] if they do
-    /// not stop within the deadline, in which case both are aborted before it
-    /// returns, or [`BridgeShutdownError::JoinFailed`] if a task panicked or
-    /// ended with an I/O error.
+    /// Both listeners are closed when it returns, also after an error. After an
+    /// error, however, an accepted request may still run and change the approval
+    /// store.
     ///
     /// # Errors
     ///
-    /// - [`BridgeShutdownError::Timeout`]: the listeners did not stop within
+    /// - [`BridgeShutdownError::Timeout`]: the listener tasks did not finish within
     ///   5 seconds.
-    /// - [`BridgeShutdownError::JoinFailed`]: a listener task panicked or
-    ///   ended with an I/O error.
+    /// - [`BridgeShutdownError::JoinFailed`]: a listener task panicked or ended
+    ///   with an I/O error.
     pub async fn shutdown(self) -> Result<(), BridgeShutdownError> {
         self.server.shutdown();
         match self.server.join_with_timeout(SHUTDOWN_DEADLINE).await {
@@ -325,36 +206,15 @@ impl BridgeHandle {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// start_bridge
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Start the WebAuthn browser-handoff bridge HTTP server.
+/// Starts a bridge for registrations.
 ///
-/// Uses only the port of `bind_addr` (typically `127.0.0.1:0` for a random
-/// loopback port) and binds `127.0.0.1` and `[::1]` on it, builds the axum
-/// router with the full middleware stack, and serves it on both listeners.
-/// Wallet-emitted browser URLs use `localhost` to preserve WebAuthn RP-ID
-/// binding, and a browser may reach either loopback address for that name,
-/// so both are held for the life of the bridge. Returns a [`BridgeHandle`]
-/// giving the IPv4 address and a graceful-shutdown handle.
-///
-/// # State ownership
-///
-/// `approval_store` is an `Arc<tokio::sync::Mutex<PendingApprovalStore>>` so
-/// that the bridge POST handlers can acquire mutable access without blocking
-/// the async runtime (blocking I/O inside async tasks would require
-/// `spawn_blocking` or an async-aware primitive). The `Mutex` guarantees that
-/// at most one handler mutates the store at a time.
+/// It serves the approval routes too, but it has no public-key lookup, so it never
+/// records an assertion. For approvals use [`start_bridge_with_pubkey_lookup`],
+/// which also states the obligations of this function.
 ///
 /// # Errors
 ///
-/// - [`BridgeStartError::NonLoopbackBind`]: `bind_addr.ip()` is not a
-///   loopback address.  The bridge enforces loopback-only at runtime as a
-///   defence-in-depth measure on top of the loopback-only bind invariant.
-/// - [`BridgeStartError::LoopbackPair`]: `127.0.0.1` and `[::1]` could not
-///   both be held on the port (port already in use on either family, a host
-///   without IPv6 loopback, etc.).
+/// Those of [`start_bridge_with_pubkey_lookup`].
 ///
 /// # Examples
 ///
@@ -370,21 +230,11 @@ impl BridgeHandle {
 /// )?));
 /// let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 /// let handle = start_bridge_register_only(store, addr, PageIdentity::neutral()).await?;
-/// println!("bridge listening on {}", handle.local_addr());
+/// println!("http://localhost:{}", handle.local_addr().port());
 /// handle.shutdown().await?;
 /// # Ok(())
 /// # }
 /// ```
-///
-/// # Use-case constraint
-///
-/// This entry point wires a no-op `MissingApprovalPubkeyLookup` so any
-/// signing-flow assertion POST will silently 4xx with
-/// `webauthn_assertion_invalid`. **Use
-/// this only for registration-only sessions.** Signing sessions MUST go
-/// through [`start_bridge_with_pubkey_lookup`] with an injected
-/// [`ApprovalPubkeyLookup`].
-/// The function name encodes the constraint to make the misuse hard to reach.
 #[instrument(skip(approval_store), fields(bind_addr = %bind_addr))]
 pub async fn start_bridge_register_only(
     approval_store: Arc<Mutex<PendingApprovalStore>>,
@@ -400,20 +250,24 @@ pub async fn start_bridge_register_only(
     .await
 }
 
-/// Start the bridge with an injected passkey public-key lookup.
+/// Starts a bridge for registrations and approvals.
 ///
-/// Use this entry point for passkey-signing sessions so the
-/// `/approve/<nonce>/assertion` handler can resolve the registered credential
-/// public key before running `pre_verify_assertion`.
+/// `bind_addr` must be a loopback address, and its port is the one used; `0` lets
+/// the operating system choose. The bridge holds both `127.0.0.1` and `[::1]` on
+/// that port, as [`LoopbackPair`] explains.
 ///
-/// Uses only the port of `bind_addr` and binds `127.0.0.1` and `[::1]` on
-/// it, as [`start_bridge_register_only`] describes.
+/// Watch the entry through the same `approval_store`. A store holds its file's
+/// lock, so another process cannot open the file meanwhile. Do not hold the
+/// mutex while waiting, because the ceremony requests need it.
 ///
 /// # Errors
 ///
-/// Returns [`BridgeStartError::NonLoopbackBind`] when `bind_addr` is not
-/// loopback and [`BridgeStartError::LoopbackPair`] when both loopback
-/// addresses cannot be held on its port.
+/// Nothing is bound after an error.
+///
+/// - [`BridgeStartError::NonLoopbackBind`]: `bind_addr` is not a loopback
+///   address.
+/// - [`BridgeStartError::LoopbackPair`]: the two addresses could not both be
+///   held.
 #[instrument(skip(approval_store, pubkey_lookup), fields(bind_addr = %bind_addr))]
 pub async fn start_bridge_with_pubkey_lookup(
     approval_store: Arc<Mutex<PendingApprovalStore>>,
@@ -421,24 +275,16 @@ pub async fn start_bridge_with_pubkey_lookup(
     pubkey_lookup: Arc<dyn ApprovalPubkeyLookup>,
     page_identity: PageIdentity,
 ) -> Result<BridgeHandle, BridgeStartError> {
-    // Runtime loopback enforcement: reject any non-loopback bind address.
     if !bind_addr.ip().is_loopback() {
         return Err(BridgeStartError::NonLoopbackBind { addr: bind_addr });
     }
 
-    // Hold both loopback families on the port before serving anything, so
-    // bind errors surface immediately to the caller.
     let pair = LoopbackPair::bind(bind_addr.port())
         .await
         .map_err(BridgeStartError::LoopbackPair)?;
     let local_addr = pair.v4_addr();
 
-    // Build the router with all Clone-capable middleware layers applied.
     let router = build_router(approval_store, pubkey_lookup, local_addr, page_identity);
-
-    // Global concurrency / request-rate limiting is intentionally not applied
-    // here: tower's `ConcurrencyLimit` / `RateLimit` services are not `Clone`
-    // and cannot be applied at `Router::layer`; see the crate-level docs.
 
     let server = pair.serve(router);
 
@@ -450,39 +296,21 @@ pub async fn start_bridge_with_pubkey_lookup(
     Ok(BridgeHandle { local_addr, server })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Router builder
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Build the axum `Router` with approval-store state and the full Clone-compatible
-/// middleware stack.
+/// Wraps the routes in the bridge's checks.
 ///
-/// # Middleware stack
+/// [`stellar_agent_loopback_http::guard_layers`] is outermost, so a request it
+/// refuses reaches no other layer, and the `413` of the body limit carries the
+/// security headers too.
 ///
-/// `ConcurrencyLimitLayer` / `RateLimitLayer` are intentionally not applied:
-/// tower's produced services are not `Clone`, so they cannot be applied at
-/// `Router::layer`, and wrapping the `IntoMakeService` would scope the gate to
-/// TCP-connection creation instead of inbound HTTP requests.
-///
-/// Inbound processing order at the router level (the last `.layer()` call
-/// wraps outermost):
-///
-/// ```text
-/// guard_layers (outermost): security headers → Host → Origin
-///   → RequestBodyLimitLayer
-///   → DefaultBodyLimit
-///   → TraceLayer (innermost)
-///   → handler
-/// ```
+/// There is no rate limit. The bridge serves one operator, and the body limit
+/// bounds each request.
 fn build_router(
     approval_store: Arc<Mutex<PendingApprovalStore>>,
     pubkey_lookup: Arc<dyn ApprovalPubkeyLookup>,
     local_addr: SocketAddr,
     page_identity: PageIdentity,
 ) -> Router {
-    // TraceLayer: records the matched route template, never the request path
-    // (which carries the registration or approval nonce), the query string or
-    // body bytes.
+    // The path carries the approval nonce, so the span records the route.
     let trace_layer = TraceLayer::new_for_http().make_span_with(
         |request: &axum::http::Request<axum::body::Body>| {
             tracing::info_span!(
@@ -503,14 +331,12 @@ fn build_router(
     let limited = routes::build_router()
         .with_state(state)
         .layer(trace_layer)
+        // Both limits are needed: axum's own would stay at 2 MB, and the outer one
+        // refuses a larger declared length before a handler runs.
         .layer(DefaultBodyLimit::max(BRIDGE_BODY_LIMIT_BYTES))
         .layer(RequestBodyLimitLayer::new(BRIDGE_BODY_LIMIT_BYTES));
     stellar_agent_loopback_http::guard_layers(limited, local_addr)
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

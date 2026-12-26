@@ -1,28 +1,19 @@
-//! The route label every listener's request span records.
-//!
-//! A request path on these listeners can carry a bearer secret: a bootstrap
-//! token (`/bootstrap/{token}`), a registration or approval nonce
-//! (`/register/{nonce}`, `/approval/{nonce}/approve`). A span that recorded
-//! the raw path would copy that secret into every log sink the operator
-//! enables. [`route_label`] records the matched route template instead, the
-//! path with its placeholders unfilled, and a fixed label for a request that
-//! matched no route.
-//!
-//! The template comes from axum's [`MatchedPath`], which routing inserts into
-//! the request extensions before it calls the matched route. A span made
-//! inside a layer applied with `Router::layer` therefore sees it; a layer
-//! wrapped around the whole router, which runs before routing, does not, and
-//! records the fixed label.
+//! The path label of a listener's request span.
 
 use axum::extract::MatchedPath;
 use axum::http::Request;
 
-/// The label recorded for a request that matched no route.
+/// The label of a request that matched no route.
 pub const UNMATCHED_ROUTE_LABEL: &str = "[unmatched]";
 
-/// The route template `request` matched, or [`UNMATCHED_ROUTE_LABEL`].
+/// The matched route template, such as `/register/{nonce}`, or
+/// [`UNMATCHED_ROUTE_LABEL`].
 ///
-/// Never returns any part of the request's own path.
+/// Record this in a span, never the path. The path can carry a bootstrap token
+/// or an approval nonce, and a log would keep it.
+///
+/// Call it in a layer applied with `Router::layer`. A layer around the whole
+/// router runs before routing and always gets the unmatched label.
 #[must_use]
 pub fn route_label<B>(request: &Request<B>) -> &str {
     request

@@ -1,76 +1,30 @@
-//! Active address resolution and strkey validation for SEP-43 methods.
-//!
-//! Provides the address-kind discriminant [`ActiveAddressType`], the profile-
-//! driven resolver [`resolve_active_address`], and the input-validation helper
-//! [`validate_strkey`].
-//!
-//! # Address kinds
-//!
-//! Per SEP-43 `getAddress`:
-//! - `ClassicG`: standard ed25519 public key (`G...`, 56 chars)
-//! - `SmartAccountC`: contract account (`C...`, 56 chars)
-//! - `MuxedM`: muxed account (`M...`, longer)
-//!
-//! The active address is the strkey from `profile.mcp_signer_default.account`
-//! and may be a `G`, `C`, or `M` strkey. The signing paths require a G-key; the
-//! smart-account (`C...`) signing flow is not handled here.
+//! The address that the wallet reports, and the check of an address from a caller.
 
 use stellar_agent_core::profile::schema::Profile;
 use stellar_strkey::Strkey;
 
 use crate::error::Sep43Error;
 
-/// Discriminated union of Stellar active-address kinds.
-///
-/// Used by [`resolve_active_address`] and [`validate_strkey`] to convey
-/// the kind of the resolved or validated address.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_sep43::ActiveAddressType;
-///
-/// let kind = ActiveAddressType::ClassicG;
-/// assert_eq!(kind, ActiveAddressType::ClassicG);
-/// ```
+/// The kind of an address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveAddressType {
-    /// Classic Stellar account: ed25519 public key, `G...` 56-char strkey.
+    /// An ed25519 account (`G...`).
     ClassicG,
-    /// Smart account: contract account, `C...` 56-char strkey.
+    /// A contract account (`C...`).
     SmartAccountC,
-    /// Muxed account: `M...` strkey with embedded account ID.
+    /// A muxed account (`M...`).
     MuxedM,
 }
 
-/// Resolves the active wallet address and its kind from the active profile.
+/// Returns the address of the profile's default signer, and its kind.
 ///
-/// Uses `profile.mcp_signer_default.account` as the active `G...` key.
-/// Smart-account C-key routing is not handled by this path.
+/// The address is `mcp_signer_default.account` and can be a G, C or M strkey. This
+/// function does not compare it with the signing key.
 ///
 /// # Errors
 ///
-/// - [`Sep43Error::MissingAddress`]: `mcp_signer_default.account` is empty.
-/// - [`Sep43Error::InvalidAddress`]: `mcp_signer_default.account` is not a
-///   valid `G...`, `C...`, or `M...` strkey.
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_core::profile::schema::Profile;
-/// use stellar_agent_sep43::{resolve_active_address, ActiveAddressType};
-///
-/// # fn example(profile: &Profile) -> Result<(), stellar_agent_sep43::Sep43Error> {
-/// let (address, kind) = resolve_active_address(profile)?;
-/// assert_eq!(kind, ActiveAddressType::ClassicG);
-/// assert!(address.starts_with('G'));
-/// # Ok(())
-/// # }
-/// ```
+/// - [`Sep43Error::MissingAddress`]: the account is empty.
+/// - [`Sep43Error::InvalidAddress`]: the account is not a G, C or M strkey.
 pub fn resolve_active_address(
     profile: &Profile,
 ) -> Result<(String, ActiveAddressType), Sep43Error> {
@@ -82,34 +36,12 @@ pub fn resolve_active_address(
     Ok((account.to_owned(), kind))
 }
 
-/// Validates a strkey string and returns its [`ActiveAddressType`].
-///
-/// Accepts `G...` (ed25519 public key), `C...` (contract), and `M...`
-/// (muxed) strkeys. Rejects all other forms (secret keys `S...`, pre-auth
-/// `T...`, hash-x `X...`, etc.) with [`Sep43Error::InvalidAddress`].
+/// Returns the kind of a G, C or M strkey.
 ///
 /// # Errors
 ///
-/// - [`Sep43Error::InvalidAddress`]: the string is not a valid Stellar strkey,
-///   or is a strkey variant not appropriate as a signing address (e.g. `S...`
-///   secret key).
-///
-/// # Panics
-///
-/// Never panics.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_sep43::{validate_strkey, ActiveAddressType};
-///
-/// // Valid G-strkey (testnet fixture, not mainnet)
-/// let result = validate_strkey("GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI");
-/// assert!(matches!(result, Ok(ActiveAddressType::ClassicG)));
-///
-/// // Invalid
-/// assert!(validate_strkey("not-a-strkey").is_err());
-/// ```
+/// [`Sep43Error::InvalidAddress`] for any other input, such as a secret key or a
+/// muxed contract address (`W...`). The error does not repeat the input.
 pub fn validate_strkey(addr: &str) -> Result<ActiveAddressType, Sep43Error> {
     match Strkey::from_string(addr) {
         Ok(Strkey::PublicKeyEd25519(_)) => Ok(ActiveAddressType::ClassicG),

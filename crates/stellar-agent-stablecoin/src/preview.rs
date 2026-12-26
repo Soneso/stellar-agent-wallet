@@ -1,24 +1,4 @@
-//! Typed trustline preview (TrustlinePreview).
-//!
-//! `TrustlinePreview` is the typed, JSON-serializable preview surface for a
-//! proposed `ChangeTrust` operation.  It is produced before any on-chain
-//! submission and presented to the operator for confirmation.
-//!
-//! # Content
-//!
-//! - Asset: code + issuer (full issuer in machine-readable fields; display-layer
-//!   rendering should redact to first-5-last-5).
-//! - Issuer flags: `AccountFlagsView` projection for clawback gate state and
-//!   `auth_revocable` informational line.
-//! - Clawback gate decision: one of `Proceed` / `RefuseWithWarning` /
-//!   `Refuse` (see `clawback_gate`).
-//!
-//! # No raw XDR
-//!
-//! `TrustlinePreview` does NOT include raw XDR bytes.  The bridge / verb
-//! handler builds the `ChangeTrust` envelope separately via `ClassicOpBuilder`
-//! after the preview is accepted.
-//!
+//! The record of a proposed trustline change, with the decision of the clawback gate.
 
 use serde::{Deserialize, Serialize};
 use stellar_agent_network::account::AccountFlagsView;
@@ -27,37 +7,26 @@ use crate::change::TrustlineChange;
 use crate::flags::{GateDecision, clawback_gate};
 use crate::resolve::ResolvedAsset;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// TrustlinePreview
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A typed, JSON-serializable preview of a proposed `ChangeTrust` operation.
+/// A proposed `ChangeTrust` operation, for the operator and for JSON output.
 ///
-/// Produced by [`TrustlinePreview::build`] from a `ResolvedAsset` and the live
-/// `AccountFlagsView`.  Carried to the operator for final confirmation before
-/// the `stellar_trustline_commit` path submits the envelope.
+/// It holds no XDR. The caller builds the envelope separately, so the preview does
+/// not prove what is signed.
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustlinePreview {
-    /// The asset code of the line, in its exact case.
+    /// The asset code, in its exact case.
     pub code: String,
 
-    /// The canonical issuer G-strkey.
+    /// The full G-strkey of the issuer.
     ///
-    /// Full G-strkey (not redacted) for machine-readable consumers.
-    /// Display-layer rendering SHOULD redact to first-5-last-5.
+    /// Text for people should shorten it to its first and last five characters.
     pub issuer: String,
 
-    /// The trustline limit in stroops.
+    /// The explicit limit in stroops. `None` means `i64::MAX`, and `0` removes the
+    /// line.
     ///
-    /// `None` indicates the default maximum limit (`i64::MAX`, per Stellar
-    /// convention when no explicit limit is supplied).
-    ///
-    /// Encoded as a decimal string on the wire (`serde(with =
-    /// "stellar_agent_core::wire_stroops::i64_opt")`): a JSON number backed
-    /// by `f64` cannot represent an `i64` stroop limit exactly once it
-    /// exceeds `2^53`. The field's Rust type stays `Option<i64>` for
-    /// internal use.
+    /// It is written as a decimal string, because a consumer that reads numbers as
+    /// binary64 cannot represent every integer above `2^53`. A number is still read.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -65,41 +34,33 @@ pub struct TrustlinePreview {
     )]
     pub limit_stroops: Option<i64>,
 
-    /// Whether this asset was resolved through the pin table.
+    /// Whether the issuer is the one that the wallet pins for the code.
     pub is_pinned: bool,
 
-    /// Live issuer flag disclosure.
-    ///
-    /// `None` when the issuer account is absent (the `gate_decision` is
-    /// `Refuse`, or `Proceed` for a removal). The caller refuses every other
-    /// issuer read error with its own code before building the preview.
+    /// The issuer's live flags. `None` when the issuer account is absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issuer_flags: Option<AccountFlagsView>,
 
-    /// The clawback gate decision for this trustline.
+    /// The decision of the clawback gate.
     ///
-    /// Derived from the change, `issuer_flags` and the wallet opt-in state.
-    /// Callers MUST check this field before proceeding to submission.
+    /// The caller submits the operation only on [`GateDecisionView::Proceed`].
     pub gate_decision: GateDecisionView,
 }
 
-/// A serializable view of [`GateDecision`] for JSON output.
-///
-/// Bridges the non-serializable `GateDecision` enum (which references static
-/// str fields) to a JSON-compatible form.
+/// The serializable form of [`GateDecision`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GateDecisionView {
-    /// The trustline change can proceed.
+    /// See [`GateDecision::Proceed`].
     Proceed,
-    /// Trustline refused with the named clawback warning.
+    /// See [`GateDecision::RefuseWithWarning`].
     RefuseWithWarning {
         /// The warning text.
         warning: String,
     },
-    /// Trustline refused unconditionally because the issuer account is absent.
+    /// See [`GateDecision::Refuse`].
     Refuse {
-        /// Human-readable reason.
+        /// Why the trustline is refused.
         reason: String,
     },
 }
@@ -119,24 +80,12 @@ impl From<GateDecision> for GateDecisionView {
 }
 
 impl TrustlinePreview {
-    /// Builds a `TrustlinePreview` from a resolved asset, live flags, and opt-in state.
+    /// Builds the preview, with the decision of [`clawback_gate`] in it.
     ///
-    /// # Parameters
-    ///
-    /// - `asset`: denomination-resolved asset from [`crate::resolve::resolve_denomination`].
-    /// - `change`: whether the line opens or is removed, with its explicit limit in
-    ///   stroops.  No limit means the wallet will use `i64::MAX` (the Stellar
-    ///   default unlimited trustline).
-    /// - `flags`: live issuer flag projection from `AccountView.account_flags: Option<AccountFlagsView>`.
-    ///   `None` means the issuer account is absent; the caller refuses every
-    ///   other issuer read error with its own code before calling this. An
-    ///   absent issuer yields a `Refuse` gate decision for a line that opens.
-    /// - `opt_in_present`: whether a wallet-controlled
-    ///   `ApprovalKind::TrustlineClawbackOptIn` record exists.
-    ///
-    /// # Panics
-    ///
-    /// Never panics.
+    /// Take `asset` from [`crate::resolve::resolve_denomination`], called with the
+    /// same `change`. It refuses USDT, lookalikes and pin mismatches for a line that
+    /// opens, and this function repeats none of these checks. `flags` and
+    /// `opt_in_present` carry the obligations of [`clawback_gate`].
     ///
     /// # Examples
     ///

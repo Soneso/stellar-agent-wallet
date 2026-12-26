@@ -1,100 +1,33 @@
-//! Shared visual design for the wallet's server-rendered operator pages, and
-//! the per-deployment identity rendered inside it.
+//! The design of the wallet's operator pages and the name a deployment gives
+//! them.
 //!
-//! [`BRAND_STYLE`] is the stylesheet fragment carrying the design tokens and
-//! the components every page shares; [`BUDDY_MARK_SVG`] is the inline project
-//! mark; [`TRUST_LINE_LOOPBACK`] and [`TRUST_LINE_SELF_HOSTED`] are the markup
-//! fragments the single-card pages repeat. Each serving crate emits them into
-//! its own page markup, so the WebAuthn bridge, the loopback approval inbox,
-//! the operator-enrollment page, and the remote-approval surface render the
-//! same constants.
+//! The design is fixed and the identity is configurable. A deployment can set a
+//! name and show the project mark, but it cannot restyle what the operator
+//! consents to.
 //!
-//! # Design is shared; identity is per-deployment
-//!
-//! The design ([`BRAND_STYLE`]) is the same on every deployment and is not
-//! configurable. It carries the security value of the decision surface
-//! (amount-first hierarchy, an untruncated destination, an approve control that
-//! cannot be mistaken for the reject control), so a deployment cannot restyle
-//! what an operator is consenting to.
-//!
-//! The IDENTITY (the name a page announces and whether the project mark is
-//! shown) is [`PageIdentity`], and it defaults to
-//! [`neutral`](PageIdentity::neutral): a page whose deployment configured
-//! nothing carries a plain title, no mark, and no wordmark. This wallet is a
-//! self-hosted runtime that third parties deploy, so an identity default would
-//! put the project's identity inside somebody else's deployment.
-//!
-//! # Why this lives here
-//!
-//! Every operator-facing listener already depends on this crate for the
-//! middleware that guards it, this crate is internal-tier with no API-stability
-//! promise, and presentation constants follow the same single-definition rule
-//! the security headers do.
-//!
-//! # Why constants and not files
-//!
-//! The pages must render with no network fetch of any kind: the
-//! [`security_headers`](crate::security_headers) CSP includes
-//! `default-src 'none'`, `script-src 'self'`,
-//! `style-src 'self' 'unsafe-inline'`, and `img-src 'self'` (see
-//! [`security_headers`](crate::security_headers) for the full value), and a
-//! self-hosted wallet has no CDN to fall back to. Inline `<style>` and inline
-//! SVG markup satisfy that policy without adding a served asset per page.
-//! Nothing here emits a `<script>`, an event-handler attribute, or an external
-//! URL, so embedding these constants cannot widen a page's script surface.
-//!
-//! # Face states
-//!
-//! [`BUDDY_MARK_SVG`] carries every face variant at once; [`BRAND_STYLE`]
-//! shows exactly one of them based on the nearest ancestor's `data-state`
-//! attribute (`ok`, `error`, or absent for the neutral face). A page sets that
-//! attribute from the flow it is in. The server renders the initial value, and
-//! the page's own script updates `document.documentElement.dataset.state` when
-//! the ceremony resolves. The face is never drawn or animated from script.
+//! Everything is embedded in the page. The policy of
+//! [`security_headers`](crate::security_headers) refuses resources from other
+//! hosts. Nothing here contains a script, an event handler or an external URL.
 
 use crate::escape::html_escape;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Stylesheet
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Design tokens and shared page components, as a `<style>` body.
+/// The stylesheet the pages share, for a `<style>` element in `<head>`.
 ///
-/// Emit this once per page, inside a `<style>` element in `<head>`, before any
-/// page-specific rules (which override by source order). Page-specific layout
-/// (inbox rows, the decision card's amount treatment, the empty state) stays
-/// with the page that owns it; this constant carries only what more than one
-/// page needs.
+/// Emit it before a page's own rules, so that those can override it. It must
+/// not contain `</style`.
 ///
-/// # What it defines
+/// Three rules protect the decision and must stay:
 ///
-/// - The color tokens as `:root` custom properties, plus the UI and monospace
-///   font stacks. Both stacks are system fonts: no webfont is fetched, so the
-///   pages render identically with `default-src 'none'`.
-/// - `.buddy`: sizing and the `data-state` face switch for [`BUDDY_MARK_SVG`],
-///   plus `.buddy-face`, a wrapper for a mark whose state is local to it rather
-///   than taken from the page.
-/// - `.page` / `.card`: the centered single-card layout (bridge, sign-in,
-///   enrollment, message pages).
-/// - `.topbar` / `.content`: the header bar and column used by the list and
-///   detail pages.
-/// - `.status`: the status pill, with `busy` / `ok` / `error` variants
-///   selected through its own `data-state` attribute. The `busy` spinner is a
-///   `::before` pseudo-element, so a page updating the pill through
-///   `textContent` cannot erase it.
-/// - `.kind`: the approval-kind pill, with a `.warn` variant.
-/// - `.addr` / `.facts`: the never-truncated address block and the label/value
-///   grid used for the remaining approval fields.
-/// - `.actions` / `.btn`: the decision buttons. `.approve` is ink-navy;
-///   `.reject` is an outlined red, so the destructive affordance never reads as
-///   the branded primary action.
-/// - `.help` / `.foot` / `.caution` / `.notice` / `.warning`: the supporting
-///   text treatments, including the callouts the rule-proposal renderer emits.
+/// - `.addr` wraps a long address and never truncates it, so the operator can
+///   compare all of it.
+/// - `.reject` is an outlined red and `.approve` is solid navy, so neither
+///   button passes for the other.
+/// - `.result.refused` has its own look, so a refusal does not read as success.
 ///
-/// # Motion
-///
-/// The only animation is the status spinner, and it is disabled under
-/// `prefers-reduced-motion: reduce`.
+/// `data-state` on an ancestor, `ok` or `error`, selects the face of
+/// [`BUDDY_MARK_SVG`]. On `.status` it selects the color, and `busy` adds a
+/// spinner. The spinner is a pseudo-element, so writing `textContent` does not
+/// remove it.
 pub const BRAND_STYLE: &str = r##"
 :root {
   --field: #e8f1fb;
@@ -423,112 +356,49 @@ body {
 }
 "##;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Brand mark
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The Buddy brand mark as inline SVG, carrying every face variant.
+/// The project mark as inline SVG.
 ///
-/// Geometry, stroke widths, and colors come from the repository's canonical
-/// asset at `docs/assets/mark.svg`, which is the source of truth: the head,
-/// antenna, eye, and neutral-mouth coordinates here are that file's. The
-/// canonical asset animates a wink on a timer; these pages do not, because the
-/// face reports the state of a ceremony rather than the passage of time.
+/// It holds every face, and [`BRAND_STYLE`] shows one of them; without that
+/// stylesheet all of them show. The neutral geometry is copied from
+/// `docs/assets/mark.svg`.
 ///
-/// Emit the string as-is wherever the mark belongs. Show a non-neutral face by
-/// setting `data-state="ok"` or `data-state="error"` on any ancestor (the
-/// `<html>` element for a page-wide ceremony state, or a wrapper element for a
-/// single mark on an otherwise neutral page). [`BRAND_STYLE`] must be present on
-/// the same page or every variant renders at once.
-///
-/// The mark is `aria-hidden`: on every surface that uses it, adjacent text
-/// carries the meaning, so announcing it would only add noise.
+/// Screen readers skip it, so text beside it must carry the state.
 pub const BUDDY_MARK_SVG: &str = r##"<svg class="buddy" viewBox="0 0 120 138" aria-hidden="true" focusable="false"><line x1="60" y1="14" x2="60" y2="30" stroke="#5b8cc9" stroke-width="7" stroke-linecap="round"/><circle cx="60" cy="10" r="9" fill="#ffb35c"/><rect x="12" y="30" width="96" height="78" rx="24" fill="#ffffff" stroke="#5b8cc9" stroke-width="7"/><circle cx="44" cy="64" r="9" fill="#2f5382"/><circle class="buddy-eye-right" cx="76" cy="64" r="9" fill="#2f5382"/><ellipse class="buddy-wink" cx="76" cy="64" rx="9" ry="0.8" fill="#2f5382"/><path class="buddy-mouth" d="M40 84 Q60 100 80 84" fill="none" stroke="#2f5382" stroke-width="7" stroke-linecap="round"/><path class="buddy-mouth-ok" d="M40 84 Q60 99 80 82" fill="none" stroke="#2f5382" stroke-width="7" stroke-linecap="round"/><path class="buddy-mouth-error" d="M42 90 Q60 80 78 90" fill="none" stroke="#2f5382" stroke-width="7" stroke-linecap="round"/></svg>"##;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Trust lines
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The trust line for a page served by a listener bound to the loopback
-/// interface.
+/// The trust line of a page on a loopback listener.
 ///
-/// States the interface rather than a literal address: the bind guard on these
-/// listeners is `SocketAddr::ip().is_loopback()`, which admits `::1` as well as
-/// `127.0.0.1`, so naming one address would be false on the other.
+/// It names the interface, not an address, because a listener may be bound to
+/// `::1` as well as to `127.0.0.1`.
 pub const TRUST_LINE_LOOPBACK: &str = r#"      <div class="foot">Served locally by your wallet on this machine's loopback interface &mdash; nothing on this page leaves your machine.</div>"#;
 
-/// The trust line for a page served by a listener reachable over a private
-/// network.
-///
-/// A remote listener cannot claim that nothing leaves the machine, so the claim
-/// it does make is self-hosting: the operator's own wallet serves the page and
-/// no third party sits in the path.
+/// The trust line of a page served over a network, where the claim that nothing
+/// leaves the machine would be false.
 pub const TRUST_LINE_SELF_HOSTED: &str = r#"      <div class="foot">Served by your own wallet &mdash; self-hosted, no third-party service.</div>"#;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Per-deployment identity
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Maximum number of characters a [`PageIdentity`] display name renders.
-///
-/// A name longer than this is truncated at construction. The bound exists so
-/// no configured value can grow a page without limit or push the page's own
-/// headings out of view; 64 characters is longer than any deployment name that
-/// still reads as one.
+/// Longest display name in characters. [`PageIdentity::new`] cuts a longer one,
+/// so that a configured name cannot push the page's headings out of view.
 pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
 
-/// The identity a served page announces: an optional display name and whether
-/// the project mark is shown.
+/// The name and mark a deployment gives its pages.
 ///
-/// [`PageIdentity::neutral`] is the default and renders neither. A deployment
-/// opts into a name, into the mark, or into both.
+/// The default shows neither. Third parties run this wallet, and their pages
+/// must not claim to be the project's.
 ///
-/// # What this can and cannot reach
+/// It fills only the title, the card header and the header bar, and it takes a
+/// name and a flag, never markup, styles or a URL. Someone who can only write
+/// the configuration therefore cannot change how a page shows the transaction.
 ///
-/// This type renders the identity block only: the page title suffix, the card
-/// header above a page's `<h1>`, and the header bar's left-hand cell. It can
-/// reach no part of the transaction-detail block. The amount, destination,
-/// facts grid, decision controls, and caution line come from the approval entry.
-/// Its deadline and the bounded execution window take no configured input.
-///
-/// That boundary is the point. The decision page is a consent surface: its
-/// purpose is the faithful display of what is about to be signed. Configured
-/// styling that could reach it would let anything able to write the
-/// configuration make the page lie about the transaction without touching a
-/// signing key. So the configurable surface is a name and a boolean, never
-/// CSS, never markup, never an asset URL.
-///
-/// # Escaping
-///
-/// The display name is escaped with [`html_escape`] at every render, inside
-/// this type. No caller supplies pre-escaped text, so no call site can route a
-/// name around the escaper. The name reaches element text only; it never
-/// reaches an unquoted attribute, a script, or a style context.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_loopback_http::brand::PageIdentity;
-///
-/// let neutral = PageIdentity::neutral();
-/// assert_eq!(neutral.page_title("Approvals"), "Approvals");
-/// assert!(!neutral.card_header_html().contains("wordmark"));
-///
-/// let named = PageIdentity::new(Some("Acme Ops"), false);
-/// assert_eq!(named.page_title("Approvals"), "Approvals — Acme Ops");
-/// assert!(named.card_header_html().contains("Acme Ops"));
-/// ```
+/// The name is stored raw and escaped each time it is rendered. Callers pass it
+/// unescaped.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PageIdentity {
-    /// The display name, already truncated to [`MAX_DISPLAY_NAME_CHARS`] and
-    /// never empty. `None` means the pages carry no name.
+    /// Never empty and at most [`MAX_DISPLAY_NAME_CHARS`] long.
     display_name: Option<String>,
-    /// Whether the project mark ([`BUDDY_MARK_SVG`]) is rendered.
     show_project_mark: bool,
 }
 
 impl PageIdentity {
-    /// The identity every unconfigured deployment serves: no name, no mark.
+    /// The identity without a name or mark.
     #[must_use]
     pub const fn neutral() -> Self {
         Self {
@@ -537,12 +407,10 @@ impl PageIdentity {
         }
     }
 
-    /// Constructs an identity from a deployment's configuration.
+    /// Creates an identity from configured values.
     ///
-    /// A `display_name` that is `None`, empty, or whitespace-only yields no
-    /// name. Absent configuration never falls back to a built-in name.
-    /// Surrounding whitespace is trimmed and the remainder is truncated to
-    /// [`MAX_DISPLAY_NAME_CHARS`] characters.
+    /// The name is trimmed and cut to [`MAX_DISPLAY_NAME_CHARS`]. A blank name
+    /// counts as none and never falls back to a built-in one.
     #[must_use]
     pub fn new(display_name: Option<&str>, show_project_mark: bool) -> Self {
         let display_name = display_name
@@ -555,11 +423,8 @@ impl PageIdentity {
         }
     }
 
-    /// The contents of a page's `<title>` element.
-    ///
-    /// `page` names the page itself ("Approvals", "Approve a transaction") and
-    /// is what an unconfigured deployment shows on its own. A configured name
-    /// is appended after an em dash.
+    /// Returns the escaped content of a `<title>` element: `page`, then the name
+    /// when there is one.
     #[must_use]
     pub fn page_title(&self, page: &str) -> String {
         match &self.display_name {
@@ -568,12 +433,8 @@ impl PageIdentity {
         }
     }
 
-    /// The identity block for a single-card page, emitted as the first child
-    /// of the `.card` element, above the page's `<h1>`.
-    ///
-    /// Renders the mark when enabled, the display name as the wordmark when
-    /// set, and always the accent bar. The bar is design, not identity, and
-    /// carries the card's vertical rhythm on every deployment.
+    /// Returns what a page's `.card` element starts with: the mark and the name when
+    /// configured, then the accent bar.
     #[must_use]
     pub fn card_header_html(&self) -> String {
         let mut out = String::new();
@@ -592,12 +453,7 @@ impl PageIdentity {
         out
     }
 
-    /// The header bar carried by the list and detail pages.
-    ///
-    /// `right_label` is the page's own right-hand caption and is escaped like
-    /// every other dynamic value. A neutral identity renders the bar with an
-    /// empty left-hand cell rather than announcing a name the deployment did
-    /// not configure.
+    /// Returns the header bar, with `right_label` escaped at its right end.
     #[must_use]
     pub fn topbar_html(&self, right_label: &str) -> String {
         let mut identity = String::new();
@@ -618,10 +474,8 @@ impl PageIdentity {
         )
     }
 
-    /// The mark shown beside an inbox's "nothing pending" message, in its own
-    /// `ok` face state.
-    ///
-    /// Empty unless the deployment enabled the mark.
+    /// Returns the mark with its `ok` face for an empty inbox, or an empty string
+    /// when the mark is off.
     #[must_use]
     pub fn empty_state_mark_html(&self) -> String {
         if self.show_project_mark {
@@ -631,10 +485,6 @@ impl PageIdentity {
         }
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

@@ -16,6 +16,8 @@ pub struct NegativeLimit;
 /// a line that opens. A removal needs neither: the network deletes a line only
 /// at a balance of zero, sends nothing to anyone, and does not load the issuer.
 ///
+/// A positive limit, or none, counts as opening, also when the line exists.
+///
 /// # Examples
 ///
 /// ```

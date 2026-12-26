@@ -1,111 +1,59 @@
-//! Clawback gate decision for a trustline change.
-//!
-//! `clawback_gate` is a pure function that maps the change, issuer flag state and
-//! wallet-controlled opt-in to a `GateDecision`.  The flag projection itself is
-//! `stellar_agent_network::account::AccountFlagsView`, which is produced by
-//! `fetch_account` from `AccountEntry.flags` at trustline-creation time.
-//!
-//! # Fail-closed invariant
-//!
-//! `flags = None` means the issuer account is absent; the caller refuses
-//! every other issuer read error with its own code before calling the gate.
-//! An absent issuer yields `Refuse` for a line that opens, because the wallet
-//! cannot confirm that the issuer is clawback-safe. No outcome of the issuer
-//! read downgrades a trustline to "assumed safe."
-//!
-//! # Disclosure policy
-//!
-//! - A removal → `Proceed`. The network deletes the line without the issuer, and
-//!   the removal ends the clawback risk.
-//! - `auth_clawback_enabled = true` WITHOUT wallet opt-in → `RefuseWithWarning`
-//!   (the named clawback warning).
-//! - `auth_clawback_enabled = true` WITH wallet opt-in → `Proceed`.
-//! - `auth_clawback_enabled = false` → `Proceed` (flag absent).
-//! - `auth_revocable = true` → informational disclosure only, does NOT gate.
-//!   Gating on revocability would friction-wall the Circle happy path: both
-//!   mainnet USDC and EURC issuers are `revocable = true, clawback = false`
-//!   as of 2026-06-11.
+//! The clawback gate: whether an issuer's live flags allow a trustline change.
 
 use stellar_agent_network::account::AccountFlagsView;
 
 use crate::change::TrustlineChange;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Named clawback warning
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Named clawback warning displayed when a trustline would be created with an
-/// issuer that has `AUTH_CLAWBACK_ENABLED_FLAG` set.
-///
-/// Shown in the typed trustline refusal when no wallet opt-in is present.
+/// Warning that the issuer of a trustline can take the tokens back.
 pub const CLAWBACK_WARNING: &str =
     "issuer-clawback-enabled — this issuer can recover tokens from your trustline";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GateDecision
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The outcome of the clawback gate decision function.
+/// What the clawback gate decided for a trustline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateDecision {
-    /// Proceed with the trustline change.  No clawback concern.
+    /// The change removes the line, the clawback flag is off, or an opt-in covers
+    /// the line.
     Proceed,
 
-    /// Refuse the trustline with the named clawback warning.
+    /// The issuer can claw tokens back, and no opt-in covers the trustline.
     ///
-    /// The wallet caller must surface `CLAWBACK_WARNING` to the user.
-    /// The gate can be cleared by recording a `TrustlineClawbackOptIn` in the
-    /// approval store and re-attempting (`opt_in_present = true`).
+    /// A verified `ApprovalKind::TrustlineClawbackOptIn` record clears the refusal,
+    /// so the caller can request one and show the warning.
     RefuseWithWarning {
-        /// The warning text (always [`CLAWBACK_WARNING`]).
+        /// Always [`CLAWBACK_WARNING`].
         warning: &'static str,
     },
 
-    /// Refuse unconditionally because the issuer account is absent.
-    ///
-    /// The caller refuses every other issuer read error with its own code
-    /// before calling the gate.
+    /// The issuer account is absent. No opt-in clears this refusal.
     Refuse {
-        /// Human-readable reason for the unconditional refusal.
+        /// Why the trustline is refused.
         reason: &'static str,
     },
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Clawback gate
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Decides whether a trustline change proceeds, based on issuer flags.
+/// Decides whether a trustline change may proceed under the issuer's live flags.
 ///
-/// # Parameters
+/// | `change` | `flags` | `opt_in_present` | Decision |
+/// |---|---|---|---|
+/// | removes | any | any | [`GateDecision::Proceed`] |
+/// | opens | `None` | any | [`GateDecision::Refuse`] |
+/// | opens | clawback off | any | [`GateDecision::Proceed`] |
+/// | opens | clawback on | `false` | [`GateDecision::RefuseWithWarning`] |
+/// | opens | clawback on | `true` | [`GateDecision::Proceed`] |
 ///
-/// - `change`: whether the line opens or is removed. A removal always proceeds.
-/// - `flags`: the issuer's live flag projection from `AccountView.account_flags`.
-///   `None` means the issuer account is absent; the caller refuses every
-///   other issuer read error with its own code before calling the gate. An
-///   absent issuer yields `Refuse` for a line that opens.
-/// - `opt_in_present`: whether a current, verified
-///   `ApprovalKind::TrustlineClawbackOptIn` record covers this trustline.
-///   The verb handler verifies its attestation in the approval store.
-///   The agent cannot supply this bool.
+/// `auth_revocable` does not gate. Both Circle issuers on mainnet had it set on
+/// 2026-06-11, so gating on it would refuse the pinned assets.
 ///
-/// # Decision table
+/// # Obligations of the caller
 ///
-/// | change | flags | opt_in_present | decision |
-/// |--------|-------|---------------|----------|
-/// | removes | any | any | `Proceed` |
-/// | opens | `None` (issuer absent) | any | `Refuse { reason: … }` (fail-closed) |
-/// | opens | `auth_clawback_enabled = false` | any | `Proceed` |
-/// | opens | `auth_clawback_enabled = true` | `false` | `RefuseWithWarning { CLAWBACK_WARNING }` |
-/// | opens | `auth_clawback_enabled = true` | `true` | `Proceed` |
+/// - Pass `None` for `flags` only when the issuer account is absent. Refuse every
+///   other read error before the call, because this refusal names an absent
+///   account as its reason.
+/// - For a line that opens, set `opt_in_present` only when
+///   [`verified_trustline_clawback_opt_in`] accepts its network, code and issuer now,
+///   under the protections and policy of the active profile.
 ///
-/// `auth_revocable` is disclosed via `AccountFlagsView` in the trustline preview
-/// but does NOT influence this gate (both Circle issuers are
-/// `revocable = true, clawback = false` live).
-///
-/// # Panics
-///
-/// Never panics.
+/// [`verified_trustline_clawback_opt_in`]: stellar_agent_core::approval::PendingApprovalStore::verified_trustline_clawback_opt_in
 ///
 /// # Examples
 ///
@@ -158,7 +106,6 @@ pub fn clawback_gate(
                     }
                 }
             } else {
-                // Clawback not enabled, so proceed regardless of revocable/required/immutable.
                 GateDecision::Proceed
             }
         }

@@ -1,70 +1,49 @@
-//! Claimable-balance error type.
-//!
-//! All public-facing errors from this crate are expressed as [`ClaimError`]
-//! variants. Underlying network, XDR-decode, and address/asset validation
-//! failures propagate from [`stellar_agent_core::error::WalletError`] via the
-//! [`ClaimError::Wallet`] variant.
+//! The error type of this crate.
 
 use thiserror::Error;
 
-/// Errors produced while normalizing, fetching, or evaluating claimable
-/// balances.
+/// Why a claimable balance cannot be read, evaluated or claimed.
 ///
-/// `#[non_exhaustive]` because new error cases may be added as the claim
-/// verb's guard surface evolves.
+/// The messages of the `claim.*` variants carry only public ledger data and
+/// reasons, so a caller may show them unchanged.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ClaimError {
-    /// The supplied balance-id string could not be normalized to a 32-byte
-    /// claimable-balance hash.
-    ///
-    /// Returned by [`crate::id::BalanceId::parse`] when the input is not a
-    /// valid `B...` strkey, canonical 72-hex id (with the `00000000` V0
-    /// discriminant prefix), or bare 64-hex hash.
+    /// The input is none of the forms that [`crate::id::BalanceId::parse`] accepts.
     #[error("claim.invalid_balance_id: {detail}")]
     InvalidBalanceId {
-        /// Human-readable reason. Never echoes secret material. The
-        /// balance id is public information, but the message describes the
-        /// rejection reason abstractly rather than echoing the raw input.
+        /// The reason, without the rejected input. A caller can paste a
+        /// credential by mistake, and the message must not repeat it.
         detail: String,
     },
 
-    /// No `ClaimableBalanceEntry` exists on-ledger for the given id.
+    /// The ledger holds no claimable balance with this id.
     #[error(
         "claim.balance_not_found: no claimable balance exists for this id; \
          it may already have been claimed, or the id may be incorrect"
     )]
     BalanceNotFound,
 
-    /// The queried account does not appear as a claimant on the entry.
+    /// The source account is not a claimant of the balance.
     #[error("claim.not_claimant: the source account must appear as a claimant on this balance")]
     NotClaimant,
 
-    /// The matched claimant's predicate does not currently evaluate to
-    /// satisfied.
+    /// The predicate of the matched claimant is not satisfied at the evaluated time.
     #[error("claim.predicate_not_satisfied: {hint}")]
     PredicateNotSatisfied {
-        /// Human-readable description of the claimability window, e.g.
-        /// `"not claimable before unix time 1750000000"`
-        /// or `"this balance is not currently claimable"` when no window
-        /// bound is exactly derivable.
+        /// What the known time bounds require, or a general sentence when there are
+        /// none.
         hint: String,
     },
 
-    /// The matched claimant's predicate uses a form the evaluator refuses to
-    /// evaluate: `BeforeRelativeTime` (out-of-protocol-contract for a stored
-    /// entry, because stellar-core normalizes relative predicates to absolute ones
-    /// at entry-creation time per CAP-23), `Not` with no inner predicate,
-    /// an `And`/`Or` with fewer than 2 sub-predicates, or nesting beyond the
-    /// evaluator's explicit recursion bound.
+    /// The predicate has a form that [`crate::predicate`] refuses to evaluate.
     #[error("claim.predicate_unsupported: {detail}")]
     PredicateUnsupported {
-        /// Human-readable reason the predicate was refused.
+        /// The reason for the refusal.
         detail: String,
     },
 
-    /// The claiming account has no trustline for the balance's non-native
-    /// asset.
+    /// The claiming account has no trustline for the issued asset.
     #[error(
         "claim.trustline_missing: no trustline for {code}:{issuer}; run the trustline verb first"
     )]
@@ -75,9 +54,8 @@ pub enum ClaimError {
         issuer: String,
     },
 
-    /// A trustline exists but the issuer has not authorized it (covers
-    /// `AUTH_REQUIRED` assets whose trustline is unauthorized or
-    /// authorized-to-maintain-liabilities-only).
+    /// The trustline lacks full authorization. One that is authorized only to
+    /// maintain liabilities cannot receive the asset either.
     #[error(
         "claim.trustline_not_authorized: the issuer has not authorized this account to hold {code}:{issuer}"
     )]
@@ -88,7 +66,7 @@ pub enum ClaimError {
         issuer: String,
     },
 
-    /// Claiming the balance would exceed the trustline's limit.
+    /// The amount does not fit in the room left on the trustline.
     #[error(
         "claim.trustline_limit: claiming {amount_stroops} stroops of {code}:{issuer} would exceed \
          the trustline limit ({headroom_stroops} stroops of headroom remain)"
@@ -98,37 +76,21 @@ pub enum ClaimError {
         code: String,
         /// The asset issuer G-strkey.
         issuer: String,
-        /// The amount that would be claimed, in stroops.
+        /// The amount of the balance, in stroops.
         amount_stroops: i64,
-        /// The remaining headroom (`limit - balance - buying liabilities`) on the trustline, in
-        /// stroops. May be negative if the existing balance already exceeds
-        /// the limit (should not occur on a valid trustline, but reported
-        /// as-is for diagnostics).
+        /// `limit - balance - buying liabilities` of the trustline, in stroops.
+        /// Negative when the endpoint reports a trustline above its limit.
         headroom_stroops: i64,
     },
 
-    /// An underlying network, XDR-decode, or address/asset validation error
-    /// propagated from `stellar-agent-network` / `stellar-agent-core`.
+    /// A network, decoding or validation error of the wallet crates.
     #[error("claim.wallet_error: {0}")]
     Wallet(#[from] stellar_agent_core::error::WalletError),
 }
 
 impl ClaimError {
-    /// Returns the stable wire error code for this error.
-    ///
-    /// Codes follow the `claim.*` family. The [`ClaimError::Wallet`]
-    /// passthrough variant delegates to the wrapped
-    /// [`stellar_agent_core::error::WalletError::code`], preserving that
-    /// error's own `network.*` / `protocol.*` / `validation.*` code.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use stellar_agent_claimable::error::ClaimError;
-    ///
-    /// let err = ClaimError::BalanceNotFound;
-    /// assert_eq!(err.code(), "claim.balance_not_found");
-    /// ```
+    /// Returns the stable wire code. [`ClaimError::Wallet`] keeps the code of
+    /// the error it wraps.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {

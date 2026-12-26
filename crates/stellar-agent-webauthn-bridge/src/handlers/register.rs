@@ -1,31 +1,4 @@
-//! Passkey-registration callback handlers.
-//!
-//! Implements the two-step browser-handoff registration ceremony:
-//!
-//! 1. `GET /register/<nonce>`: serves the registration HTML page, which
-//!    carries the entry's registration challenge.
-//! 2. `POST /register/<nonce>/credential`: verifies the browser's
-//!    registration response against that challenge, this bridge's origin and
-//!    the entry's relying-party ID, and records the verified credential into
-//!    the approval store.
-//!
-//! # State type
-//!
-//! Both handlers accept `State<Arc<tokio::sync::Mutex<PendingApprovalStore>>>`.
-//! The GET handler holds the lock only for the duration of the lookup; the POST
-//! handler holds the lock through the atomic persist step. The `tokio::sync::Mutex`
-//! is async-aware and will not block the runtime.
-//!
-//! # Error indistinguishability
-//!
-//! POST handlers return GENERIC error codes only (`approval_not_found`,
-//! `webauthn_registration_invalid`). The bridge never echoes typed
-//! `ApprovalError` discriminators, validator-failure reasons, or specific
-//! failure modes to the client. Distinction is for operator tracing only.
-//!
-//! # Tracing posture
-//!
-//! Handlers MUST NOT log request bodies, CSRF tokens, or credential bytes.
+//! The registration of a new passkey.
 
 use axum::{
     extract::{Path, State},
@@ -46,34 +19,14 @@ use stellar_agent_core::approval::{ApprovalKind, RegistrationInput};
 use super::{JsonBody, csrf_invalid, json_error, json_recorded, parse_csrf_header, verify_csrf};
 use crate::{BridgeState, templates, wire::RegistrationResponseJSON};
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GET /register/<nonce>
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Serve the passkey-registration HTML page for the given approval nonce.
+/// Serves the registration page of an entry.
 ///
-/// Looks up `nonce` in the approval store. If found, not expired, of kind
-/// `RegisterPasskey` and carrying a registration challenge, renders and
-/// returns the HTML registration page with that challenge.
+/// Refusals:
 ///
-/// # Error-shape contract (GET path)
-///
-/// - `404 Not Found` + `{"error":"approval_not_found"}`: nonce absent,
-///   expired, or the entry carries no registration challenge (the three
-///   indistinguishable from the caller's view).
-/// - `400 Bad Request` + `{"error":"approval_kind_mismatch"}`: entry
-///   present but not `RegisterPasskey`. This deliberately distinguishes
-///   wrong-kind from not-found because the caller (operator's MCP client
-///   or browser) already knows the nonce via the URL path; the same-
-///   information principle that drives the POST-path collapse to a single
-///   `approval_not_found` does not apply here. POST handlers DO collapse
-///   wrong-kind into the 400 + `approval_not_found` response (see
-///   `register_post`).
-///
-/// # Errors
-///
-/// - `404 Not Found`: nonce absent or expired, or no registration challenge.
-/// - `400 Bad Request`: entry is present but not a `RegisterPasskey` entry.
+/// - `404` `approval_not_found`: no such entry, it has expired, or it carries
+///   no challenge.
+/// - `400` `approval_kind_mismatch`: the entry is of another kind. This tells
+///   the sender that the nonce exists, which whoever has the URL already knows.
 pub(crate) async fn register_get(
     Path(nonce): Path<String>,
     State(state): State<BridgeState>,
@@ -85,17 +38,12 @@ pub(crate) async fn register_get(
         None => return json_error(StatusCode::NOT_FOUND, "approval_not_found"),
     };
 
-    // Check expiry against current system time.
     let now_ms = current_unix_ms();
     if entry.is_expired(now_ms) {
         tracing::debug!(path = "/register", "approval entry expired");
         return json_error(StatusCode::NOT_FOUND, "approval_not_found");
     }
 
-    // Kind check: must be RegisterPasskey. Mismatch returns 400
-    // with a distinct code (not 404) so the client knows the nonce exists but
-    // is the wrong kind, which is acceptable because the nonce is already known to
-    // the caller (they navigated to this URL).
     let (csrf_bytes, rp_id, user_handle, challenge) = match &entry.kind {
         ApprovalKind::RegisterPasskey {
             csrf_token,
@@ -115,11 +63,9 @@ pub(crate) async fn register_get(
         }
     };
 
-    // Release lock before rendering.
     drop(guard);
 
-    // An entry without a challenge has no response the POST could verify,
-    // so it is served like an unknown nonce.
+    // The POST could not verify a response without a challenge.
     let Some(challenge) = challenge else {
         tracing::debug!(
             path = "/register",
@@ -143,66 +89,30 @@ pub(crate) async fn register_get(
     Html(html).into_response()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// POST /register/<nonce>/credential
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Verify and record the browser's WebAuthn registration response.
+/// Verifies a registration response and records the new passkey.
 ///
-/// Validates the CSRF token, verifies the `RegistrationResponseJSON` payload
-/// against the entry's registration challenge, and records the verified
-/// credential in the approval store.
+/// [`verify_registration_response`] states the checks. The expected origin is
+/// `http://localhost:<port>`, so a page opened at `127.0.0.1` cannot register.
 ///
-/// # CSRF validation
+/// Refusals:
 ///
-/// The `X-Stellar-Approval-CSRF` header must carry the hex-encoded token that
-/// was embedded in the registration page served by `register_get`. Validation
-/// uses `subtle::ConstantTimeEq` for a constant-time comparison.
-///
-/// # Verification
-///
-/// `id` must equal `rawId` and decode as canonical unpadded base64url of
-/// 16 to 64 bytes; the page's `publicKeySec1B64` is standard base64 of the
-/// uncompressed SEC1 key; `clientDataJSON` and `attestationObject` are
-/// canonical unpadded base64url within their caps, and an empty
-/// `attestationObject` refuses. The decoded response then passes
-/// [`verify_registration_response`] with the entry's challenge, this
-/// bridge's origin `http://localhost:<port>` and the entry's `rp_id`: the
-/// client data names the challenge, the origin and `webauthn.create`; the
-/// `none` attestation's authenticator data names the RP ID hash, user
-/// presence and user verification; and the attested credential ID and key
-/// are the posted ones. Only the verified ID and key are recorded.
-///
-/// # Error indistinguishability
-///
-/// `NotFound`, `Expired`, `WrongKind`, `AlreadyAttested` and a missing
-/// registration challenge all collapse to the single code
-/// `approval_not_found`. Every decode or verification failure collapses to
-/// `webauthn_registration_invalid`.
-///
-/// # Errors
-///
-/// - `{"error":"invalid_body"}` with the status of the JSON extractor's refusal:
-///   the body is not the expected JSON.
-/// - `403 Forbidden`: CSRF header absent, non-hex, or mismatch.
-/// - `400 Bad Request`: nonce not found / expired / wrong kind / no
-///   registration challenge; or the response failed decoding or
-///   verification.
-/// - `200 OK`: `{"status":"recorded"}` on success.
+/// - `invalid_body`, with the status of the JSON parser.
+/// - `403` `csrf_invalid`: the token is absent, malformed or wrong.
+/// - `400` `approval_not_found`: no such entry, it has expired, is of another
+///   kind, carries no challenge or is already used, or the store could not be
+///   written. After a failed write the entry in memory holds the passkey.
+/// - `400` `webauthn_registration_invalid`: the response does not decode or
+///   verify. The answer does not say which check failed.
 pub(crate) async fn register_post(
     Path(nonce): Path<String>,
     State(state): State<BridgeState>,
     headers: HeaderMap,
     JsonBody(payload): JsonBody<RegistrationResponseJSON>,
 ) -> impl IntoResponse {
-    // ── CSRF header read + decode ─────────────────────────────────────────
     let Some(submitted_csrf) = parse_csrf_header(&headers) else {
         return csrf_invalid();
     };
 
-    // ── Lookup + kind check ───────────────────────────────────────────────
-    // All of: not-found, expired, wrong-kind, no challenge collapse to the
-    // same 400 error (error indistinguishability).
     let (expected_csrf_bytes, registration_challenge, rp_id) = {
         let guard = state.approval_store.lock().await;
         let entry = match guard.get(&nonce) {
@@ -224,7 +134,6 @@ pub(crate) async fn register_post(
         }
     };
 
-    // ── Constant-time CSRF compare ────────────────────────────────────────
     if !verify_csrf(&submitted_csrf, expected_csrf_bytes) {
         return csrf_invalid();
     }
@@ -233,18 +142,17 @@ pub(crate) async fn register_post(
         return json_error(StatusCode::BAD_REQUEST, "approval_not_found");
     };
 
-    // ── Decode and verify the registration response ───────────────────────
     let Some(registration_input) = verified_registration_input(
         &payload,
         &registration_challenge,
         &state.expected_origin,
         &rp_id,
     ) else {
-        // Error indistinguishability: never echo which rule refused.
         return json_error(StatusCode::BAD_REQUEST, "webauthn_registration_invalid");
     };
 
-    // ── Record in store ───────────────────────────────────────────────────
+    // The lock was released during verification, so the store checks the entry
+    // again.
     let result = {
         let mut guard = state.approval_store.lock().await;
         guard.record_passkey_registration(&nonce, registration_input)
@@ -252,21 +160,12 @@ pub(crate) async fn register_post(
 
     match result {
         Ok(()) => json_recorded(),
-        // Error indistinguishability: collapse all store errors to a single code.
         Err(_) => json_error(StatusCode::BAD_REQUEST, "approval_not_found"),
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Decodes `payload`, verifies it against `challenge`, `origin` and `rp_id`,
-/// and returns the [`RegistrationInput`] of the verified credential, or
-/// `None` for any refusal.
-///
-/// The recorded ID and key are the ones the verified authenticator data
-/// names; the attestation object is kept in standard base64.
+/// Verifies `payload` and returns what the store records. The posted ID and key are
+/// used only when they equal those in the authenticator data.
 fn verified_registration_input(
     payload: &RegistrationResponseJSON,
     challenge: &[u8; 32],
@@ -277,7 +176,6 @@ fn verified_registration_input(
         return None;
     }
     let credential_id = decode_b64url_capped(&payload.id, CREDENTIAL_ID_MAX_BYTES)?;
-    // The page posts the SEC1 key in standard base64.
     let public_key_sec1 = STANDARD
         .decode(&payload.response.public_key_sec1_b64)
         .ok()?;
@@ -314,13 +212,8 @@ fn verified_registration_input(
     .ok()
 }
 
-/// Current Unix epoch time in milliseconds, or `u64::MAX` if the system clock
-/// fails.
-///
-/// The `u64::MAX` fallback is fail-closed: it is compared against an entry's
-/// `expires_at_unix_ms` via `is_expired`, so on a clock failure every entry is
-/// treated as expired and the handler returns the not-found response rather
-/// than serving a possibly-stale approval.
+/// The Unix time in milliseconds. A clock before 1970 gives `u64::MAX`, so each
+/// entry counts as expired.
 pub(super) fn current_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

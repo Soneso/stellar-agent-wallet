@@ -1,34 +1,8 @@
-//! Origin-header validation middleware (cross-origin POST hardening).
+//! The `Origin` check of a loopback listener, against requests that another
+//! site's page sends.
 //!
-//! State-changing HTTP methods (POST, PUT, PATCH, DELETE) must carry an
-//! `Origin:` header whose value is exactly `http://127.0.0.1:<port>` or
-//! `http://localhost:<port>`. Requests missing or mismatching that header on
-//! those methods are rejected with `403 Forbidden` and a JSON body
-//! `{"error":"origin_header_rejected"}`.
-//!
-//! `GET` and `HEAD` requests are allowed through unconditionally: browsers do
-//! not reliably send `Origin` on same-origin GET requests, and these methods
-//! cause no state change.
-//!
-//! `[::1]` is intentionally NOT accepted here: wallet-emitted URLs use
-//! `127.0.0.1`/`localhost`, so the browser's `Origin` for a page loaded from
-//! the bootstrap URL is always one of those two.
-//!
-//! # RFC 9110 §7.2 case-insensitivity
-//!
-//! The host part of the `Origin:` header is compared ASCII-case-insensitively
-//! per RFC 9110 §7.2. The scheme is compared in lowercase (browsers always
-//! normalize the scheme to lowercase in `Origin:`).
-//!
-//! # DNS rebinding
-//!
-//! Unlike the `Host:` header check, the `Origin:` header is set by the
-//! browser and cannot be forged by a DNS-rebinding attack: the browser's
-//! Origin-reflection rules constrain the value to the page's actual origin.
-//! A page from `attacker.example` whose DNS is rebounded to `127.0.0.1` still
-//! sends `Origin: http://attacker.example:<port>`, which fails this check.
-//!
-//! Key types: [`OriginHeaderAllowlistLayer`], [`OriginHeaderAllowlistService`].
+//! A browser sets `Origin` itself, so a page cannot forge it. A page whose name
+//! was rebound to `127.0.0.1` still sends its own name.
 
 use std::{
     future::Future,
@@ -45,36 +19,26 @@ use tower::{Layer, Service};
 
 use crate::signed_origin::rejection;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Layer
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Tower `Layer` that enforces the `Origin`-header allowlist on
-/// state-changing HTTP methods.
+/// Tower `Layer` that admits a request other than `GET` and `HEAD` only when
+/// `Origin` is `http://127.0.0.1:<port>` or `http://localhost:<port>`.
 ///
-/// Constructed with the listener's actual bound [`SocketAddr`]; the service
-/// accepts only `Origin: http://127.0.0.1:<port>` and
-/// `Origin: http://localhost:<port>` on POST/PUT/PATCH/DELETE.
+/// Any other value, and a missing header, gets `403 Forbidden` with
+/// `{"error":"origin_header_rejected"}`, and the inner service does not run.
 ///
-/// GET and HEAD requests are passed through regardless of `Origin`.
+/// `GET` and `HEAD` pass whatever `Origin` says, because browsers do not
+/// reliably send it on same-origin reads. A handler for them must not change
+/// state.
 ///
-/// # Examples
-///
-/// ```no_run
-/// use std::net::SocketAddr;
-/// use stellar_agent_loopback_http::origin_header::OriginHeaderAllowlistLayer;
-///
-/// let bound: SocketAddr = "127.0.0.1:8443".parse().unwrap();
-/// let _layer = OriginHeaderAllowlistLayer::new(bound);
-/// ```
+/// `[::1]` is not admitted, because no URL the wallet emits uses it.
 #[derive(Clone, Debug)]
 pub struct OriginHeaderAllowlistLayer {
     bound_addr: SocketAddr,
 }
 
 impl OriginHeaderAllowlistLayer {
-    /// Create a new layer that allows only the two canonical `Origin` forms for
-    /// `bound_addr` on state-changing HTTP methods.
+    /// Creates the layer for the port of `bound_addr`; the address is not read.
+    ///
+    /// Pass the bound address, not a requested port `0`.
     #[must_use]
     pub fn new(bound_addr: SocketAddr) -> Self {
         Self { bound_addr }
@@ -92,15 +56,7 @@ impl<S> Layer<S> for OriginHeaderAllowlistLayer {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Service
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Tower `Service` that enforces the `Origin`-header allowlist.
-///
-/// Rejects state-changing requests whose `Origin:` header is absent or not
-/// `http://127.0.0.1:<port>` or `http://localhost:<port>` with
-/// `403 Forbidden`.
+/// Tower `Service` of [`OriginHeaderAllowlistLayer`].
 #[derive(Clone, Debug)]
 pub struct OriginHeaderAllowlistService<S> {
     inner: S,
@@ -124,13 +80,10 @@ where
         let method = req.method().clone();
         let port = self.bound_addr.port();
 
-        // GET and HEAD: allow through without Origin check.
-        // Browsers do not reliably send Origin on same-origin GET requests.
         if method == Method::GET || method == Method::HEAD {
             return Box::pin(self.inner.call(req));
         }
 
-        // For state-changing methods: require a valid Origin header.
         let allowed = origin_is_allowed(req.headers(), port);
         if !allowed {
             let resp = rejection(StatusCode::FORBIDDEN, "origin_header_rejected");
@@ -141,26 +94,7 @@ where
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Allow-list logic
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Returns `true` iff the `Origin` header value matches
-/// `http://127.0.0.1:<port>` or `http://localhost:<port>`.
-///
-/// The scheme is always lowercase (`http://`), because browsers normalize it.
-/// The host component is compared ASCII-case-insensitively per RFC 9110 §7.2
-/// so that `LOCALHOST` and `LocalHost` are accepted alongside `localhost`.
-/// The numeric port is compared verbatim.
-///
-/// A missing `Origin` header returns `false` (caller maps to rejection).
-///
-/// Rejects:
-/// - Missing header.
-/// - `https://` scheme (wrong scheme for the HTTP-only listener).
-/// - Wrong port.
-/// - Foreign origin (e.g. `http://attacker.example:<port>`).
-/// - DNS-rebind subdomain (e.g. `http://rebound.attacker.example:<port>`).
+/// The scheme must be lowercase, as browsers send it.
 fn origin_is_allowed(headers: &axum::http::HeaderMap, port: u16) -> bool {
     let Some(origin_value) = headers.get(axum::http::header::ORIGIN) else {
         return false;
@@ -170,16 +104,11 @@ fn origin_is_allowed(headers: &axum::http::HeaderMap, port: u16) -> bool {
     };
     let v4_form = format!("http://127.0.0.1:{port}");
 
-    // Compare v4 form case-sensitively (IP addresses are not hostname components).
     if origin_str == v4_form {
         return true;
     }
 
-    // Compare localhost form case-insensitively on the host component per RFC 9110 §7.2.
-    // The scheme prefix `http://` is lowercase-fixed (browsers normalize it); only
-    // the host varies. Split at the `http://` boundary to compare host independently.
     if let Some(rest) = origin_str.strip_prefix("http://") {
-        // rest is "<host>:<port>"
         let localhost_rest = format!("localhost:{port}");
         if rest.eq_ignore_ascii_case(&localhost_rest) {
             return true;
@@ -188,10 +117,6 @@ fn origin_is_allowed(headers: &axum::http::HeaderMap, port: u16) -> bool {
 
     false
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

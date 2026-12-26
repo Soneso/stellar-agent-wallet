@@ -1,104 +1,86 @@
-//! Typed error enum for the `stellar-agent-anchor` crate.
-//!
-//! # What this module does
-//!
-//! Provides [`AnchorError`], the single typed error for all anchor discovery
-//! and SEP-24 / SEP-6 client failures.  Every variant carries enough context
-//! for the operator to diagnose the problem without leaking sensitive material.
-//! URLs are redacted to authority-only (`scheme://host[:port]`) in all Display
-//! output; JWTs never appear in any error variant.
+//! The error type of the crate.
 
 use thiserror::Error;
 
-/// All errors produced by the `stellar-agent-anchor` crate.
+/// Failure to reach an anchor or to use its answer.
 ///
-/// This enum is `#[non_exhaustive]` so future variants do not break callers
-/// that match on it.  Every variant produces a non-leaking `Display` string:
-/// URL fields show only `scheme://host[:port]`; JWTs are never included.
+/// The client puts neither the token nor the request URL into an error. An
+/// authority hint is `scheme://host[:port]`. Text of the anchor, which can echo
+/// either, appears only in
+/// [`Sep24UnexpectedResponseType`](Self::Sep24UnexpectedResponseType).
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum AnchorError {
-    /// The supplied anchor domain is syntactically invalid.
-    ///
-    /// Requires ≥2 DNS labels (FQDN), lowercase LDH, no IP addresses.
+    /// The anchor domain is not a lowercase domain name with at least two labels.
     #[error("invalid anchor domain: {detail}")]
     InvalidAnchorDomain {
-        /// Description of the syntax failure.  Must not echo the raw value.
+        /// The violated rule. It must not repeat the refused value.
         detail: String,
     },
 
-    /// The resolved `TRANSFER_SERVER*` host does not match the operator-supplied
-    /// anchor domain or any subdomain of it.
+    /// The transfer server is on neither the anchor domain nor a subdomain of it.
     ///
-    /// This is the same-domain SSRF bind: a malicious anchor `stellar.toml`
-    /// advertising a `TRANSFER_SERVER*` that points to an unrelated host is
-    /// rejected before any fetch to that host is attempted.
-    ///
-    /// The error carries neither the rejected host nor the domain.
+    /// No request was sent. The error names neither host, because the refused one
+    /// comes from the anchor's `stellar.toml`.
     #[error("transfer server host does not match anchor domain (same-domain SSRF bind rejected)")]
     TransferServerHostMismatch,
 
-    /// An HTTP request to the anchor endpoint failed.
+    /// The request failed, or the answer broke off.
     ///
-    /// The full URL is redacted to authority-only.
+    /// The anchor may have processed the request, unless the detail begins with
+    /// `request not sent`.
     #[error("anchor fetch failed at {authority_hint}: {detail}")]
     AnchorFetchFailed {
-        /// Authority-only hint for the endpoint that was unreachable.
+        /// Authority of the endpoint.
         authority_hint: String,
-        /// Non-leaking description of the transport failure.
+        /// The reason, without the URL.
         detail: String,
     },
 
-    /// The anchor returned a response body that could not be decoded.
-    ///
-    /// The URL is redacted to authority-only.
+    /// The answer is over the size limit, is not UTF-8, or is not the expected JSON.
     #[error("anchor response decode failed at {authority_hint}: {detail}")]
     AnchorResponseDecodeFailed {
-        /// Authority-only hint for the endpoint.
+        /// Authority of the endpoint.
         authority_hint: String,
-        /// Description of the decode failure.
+        /// The reason, without text of the anchor.
         detail: String,
     },
 
-    /// The anchor returned a non-200 HTTP status code.
+    /// The anchor answered with a status outside 200-299.
     #[error("anchor returned HTTP {status} at {authority_hint}")]
     HttpStatusError {
-        /// Authority-only hint for the endpoint.
+        /// Authority of the endpoint.
         authority_hint: String,
-        /// The HTTP status code returned.
+        /// The HTTP status code.
         status: u16,
     },
 
-    /// The SEP-24 interactive endpoint returned a response whose `type` field
-    /// was not `"interactive_customer_info_needed"`.
-    ///
-    /// Per SEP-24 §5.4: the only valid response type for the interactive
-    /// deposit/withdraw endpoints is `"interactive_customer_info_needed"`.
+    /// The SEP-24 answer has another `type` than `interactive_customer_info_needed`,
+    /// the only one that carries a URL to open.
     #[error(
         "SEP-24 unexpected response type: expected \
          'interactive_customer_info_needed', got {response_type}"
     )]
     Sep24UnexpectedResponseType {
-        /// The `type` of the anchor, quoted, escaped and bounded by
+        /// The `type` of the anchor, escaped and cut by
         /// [`stellar_agent_network::redact::quote_server_text`].
         response_type: String,
     },
 
-    /// The address of the SEP-24 interactive page is not one a person can
-    /// open safely: it does not parse, is not HTTPS, has no host, or carries a
-    /// user name or password.
+    /// The address of the interactive page does not parse, is not HTTPS, has no
+    /// host, or contains a username or password.
     #[error("the anchor returned an unusable address for the SEP-24 interactive page: it {detail}")]
     Sep24InvalidInteractiveUrl {
         /// The reason, without the address.
         detail: String,
     },
 
-    /// An anchor URL supplied directly (without an anchor domain) uses a
-    /// non-HTTPS scheme or is not a valid URL; or an anchor URL contains a
-    /// username or password, with or without an anchor domain.
+    /// The transfer server URL is malformed, is not HTTPS, or contains a username
+    /// or password; or it was given without an anchor domain and its host is not a
+    /// public domain name.
     #[error("direct transfer server URL is invalid or non-HTTPS: {detail}")]
     InvalidDirectUrl {
-        /// Description of the validation failure.
+        /// The violated rule.
         detail: String,
     },
 }

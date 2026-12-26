@@ -1,113 +1,40 @@
-//! Protocol constants for the x402 Exact Stellar payment scheme.
-//!
-//! USDC SAC addresses and network-passphrase mappings are the single
-//! source of truth for this crate.  They are verified against the
-//! @x402/stellar reference implementation.
-//!
-//! # Network string translation
-//!
-//! The x402 wire protocol uses `"stellar:pubnet"` for the Stellar mainnet.
-//! The in-tree `stellar-agent-core` [`Caip2`] enum uses `"stellar:mainnet"` and
-//! does not recognise `"stellar:pubnet"`.  This module owns the translation:
-//! [`x402_network_to_passphrase`] and [`x402_network_to_caip2`] map x402 wire
-//! strings to the internal representation AFTER which `Caip2::network_passphrase`
-//! is safe to call.
+//! Asset addresses and network names of x402 on Stellar.
 
 use stellar_agent_core::profile::caip2::Caip2;
 
 use crate::X402Error;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// USDC SAC contract addresses
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// USDC SAC contract address on Stellar pubnet.
-///
-/// Verified against the @x402/stellar reference implementation and Circle's
-/// canonical issuer documentation.
+/// The contract address of Circle's USDC on mainnet, as in `@x402/stellar`.
 pub const USDC_PUBNET_SAC: &str = "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75";
 
-/// USDC SAC contract address on Stellar testnet.
-///
-/// Verified against the @x402/stellar reference implementation.
+/// The contract address of Circle's USDC on testnet, as in `@x402/stellar`.
 pub const USDC_TESTNET_SAC: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// x402 wire network strings
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// x402 wire network identifier for Stellar pubnet.
+/// The x402 name of mainnet.
 ///
-/// Verified against the @x402/stellar reference implementation.
-///
-/// NOTE: This differs from the `stellar-agent-core` `Caip2::Mainnet` string
-/// (`"stellar:mainnet"`).  Always go through [`x402_network_to_caip2`] when
-/// mapping to internal representation.
+/// The wallet's own [`Caip2`] says `stellar:mainnet`. Convert with
+/// [`x402_network_to_caip2`]; it refuses the wallet's name.
 pub const X402_STELLAR_PUBNET: &str = "stellar:pubnet";
 
-/// x402 wire network identifier for Stellar testnet.
-///
-/// Verified against the @x402/stellar reference implementation.
+/// The x402 name of testnet.
 pub const X402_STELLAR_TESTNET: &str = "stellar:testnet";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Network translation functions
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Maps an x402 wire network string to a Stellar network passphrase.
-///
-/// Accepts only the two supported x402 Stellar network identifiers:
-/// - `"stellar:pubnet"` → `"Public Global Stellar Network ; September 2015"`
-/// - `"stellar:testnet"` → `"Test SDF Network ; September 2015"`
-///
-/// All other strings return [`X402Error::UnsupportedNetwork`].
+/// Returns the network passphrase of an x402 network name.
 ///
 /// # Errors
 ///
-/// - [`X402Error::UnsupportedNetwork`]: if `network` is not one of the two
-///   accepted x402 Stellar network identifiers.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_x402::constants::x402_network_to_passphrase;
-///
-/// let p = x402_network_to_passphrase("stellar:pubnet").unwrap();
-/// assert_eq!(p, "Public Global Stellar Network ; September 2015");
-///
-/// let p = x402_network_to_passphrase("stellar:testnet").unwrap();
-/// assert_eq!(p, "Test SDF Network ; September 2015");
-///
-/// assert!(x402_network_to_passphrase("evm:1").is_err());
-/// ```
+/// Returns [`X402Error::UnsupportedNetwork`] for every name but the two x402
+/// names of Stellar networks.
 pub fn x402_network_to_passphrase(network: &str) -> Result<&'static str, X402Error> {
     x402_network_to_caip2(network).map(Caip2::network_passphrase)
 }
 
-/// Maps an x402 wire network string to the internal [`Caip2`] enum.
-///
-/// Accepts only the two supported x402 Stellar network identifiers:
-/// - `"stellar:pubnet"` → [`Caip2::Mainnet`]
-/// - `"stellar:testnet"` → [`Caip2::Testnet`]
-///
-/// This is the ONLY authorised translation point between x402 wire strings and
-/// the internal `Caip2` representation.
+/// Returns the wallet's chain of an x402 network name.
 ///
 /// # Errors
 ///
-/// - [`X402Error::UnsupportedNetwork`]: if `network` is not one of the two
-///   accepted x402 Stellar network identifiers.
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::profile::caip2::Caip2;
-/// use stellar_agent_x402::constants::x402_network_to_caip2;
-///
-/// assert_eq!(x402_network_to_caip2("stellar:pubnet").unwrap(), Caip2::Mainnet);
-/// assert_eq!(x402_network_to_caip2("stellar:testnet").unwrap(), Caip2::Testnet);
-/// assert!(x402_network_to_caip2("evm:1").is_err());
-/// ```
+/// Returns [`X402Error::UnsupportedNetwork`] for every name but the two x402
+/// names of Stellar networks.
 pub fn x402_network_to_caip2(network: &str) -> Result<Caip2, X402Error> {
     match network {
         X402_STELLAR_PUBNET => Ok(Caip2::Mainnet),

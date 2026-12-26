@@ -1,30 +1,8 @@
-//! `Host` and `Origin` checks for a listener served at one HTTPS origin.
+//! The `Host` and `Origin` checks of a listener served at one HTTPS origin.
 //!
-//! These layers serve every listener with one HTTPS origin: one the owner
-//! names in a signed policy, and the standard-testnet listener whose origin
-//! follows from its configured host and bound port. The origin is
-//! `https://<host>[:<port>]`, lowercase with the default port 443 omitted.
-//! The two layers here admit that origin and nothing else:
-//!
-//! - [`SignedHostLayer`] admits a request only when its `Host` header is
-//!   exactly the origin's authority, the origin without `https://`, so a
-//!   nondefault port is part of it. Every other request, a missing header
-//!   among them, gets `421 Misdirected Request` with
-//!   `{"error":"host_header_rejected"}`, as
-//!   [`crate::host_header`] answers.
-//! - [`SignedOriginLayer`] admits a request whose `Origin` header is exactly
-//!   the origin, on every method. A state-changing request without `Origin`
-//!   gets `403 Forbidden` with `{"error":"origin_header_rejected"}`, as
-//!   [`crate::origin_header`] answers; `GET` and `HEAD` pass without one,
-//!   because browsers do not reliably send it on same-origin reads.
-//!
-//! Both compare bytes exactly. The origin is lowercase and has one spelling,
-//! so no case folding or port normalization applies.
-//! The layers take the origin as a string and read nothing else, so this
-//! crate needs no policy type. An origin that does not start with
-//! `https://` admits no request.
-//!
-//! Key types: [`SignedHostLayer`], [`SignedOriginLayer`].
+//! The origin is `https://<host>[:<port>]`, lowercase, without the default port
+//! 443. The caller must pass that form. Both layers compare exact bytes, and
+//! browsers send this spelling.
 
 use std::{
     future::Future,
@@ -41,49 +19,38 @@ use axum::{
 use serde_json::json;
 use tower::{Layer, Service};
 
-/// The only scheme an admitted origin has, with its separator.
 const SCHEME: &str = "https://";
 
-/// A JSON rejection with `status` and `{"error": error}`.
+/// The answer of every `Host` and `Origin` refusal in this crate:
+/// `{"error": error}` with `status`.
 pub(crate) fn rejection(status: StatusCode, error: &str) -> Response<Body> {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
         .body(Body::from(json!({ "error": error }).to_string()))
         .unwrap_or_else(|_| {
-            // Builder failure is a logic error: the status and header are
-            // fixed. Fall back to an empty response with the same status.
+            // Unreachable: the header is fixed and `status` is valid.
             (status, "").into_response()
         })
 }
 
-/// The value of header `name` as text, or `None` when it is absent or not
-/// visible ASCII.
 fn header_text<'a>(headers: &'a HeaderMap, name: &header::HeaderName) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Host
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Tower `Layer` that admits only the `Host` of one HTTPS origin.
+/// Tower `Layer` that admits a request only when `Host` is the authority of one
+/// HTTPS origin, its port included.
 ///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_loopback_http::signed_origin::SignedHostLayer;
-///
-/// let _layer = SignedHostLayer::new("https://approve.example.invalid:8443");
-/// ```
+/// Any other value, and a missing header, gets the refusal of
+/// [`crate::host_header::HostHeaderAllowlistLayer`].
 #[derive(Clone, Debug)]
 pub struct SignedHostLayer {
     authority: Option<Arc<str>>,
 }
 
 impl SignedHostLayer {
-    /// A layer that admits only `Host: <authority>` of `origin`, the origin
-    /// without `https://`. An `origin` without that scheme admits nothing.
+    /// Creates the layer for `origin`. An `origin` without `https://` admits no
+    /// request.
     #[must_use]
     pub fn new(origin: &str) -> Self {
         Self {
@@ -136,28 +103,20 @@ where
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Origin
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Tower `Layer` that admits only the `Origin` of one HTTPS origin.
 ///
-/// # Examples
-///
-/// ```no_run
-/// use stellar_agent_loopback_http::signed_origin::SignedOriginLayer;
-///
-/// let _layer = SignedOriginLayer::new("https://approve.example.invalid");
-/// ```
+/// `GET` and `HEAD` pass without the header, because browsers do not reliably
+/// send it on same-origin reads. With another origin they are refused, unlike
+/// in [`crate::origin_header::OriginHeaderAllowlistLayer`]. A refusal has the
+/// same form as there.
 #[derive(Clone, Debug)]
 pub struct SignedOriginLayer {
     origin: Option<Arc<str>>,
 }
 
 impl SignedOriginLayer {
-    /// A layer that admits only `Origin: <origin>` on every method and
-    /// requires it on state-changing ones. An `origin` without `https://`
-    /// admits nothing.
+    /// Creates the layer for `origin`. An `origin` without `https://` admits no
+    /// request.
     #[must_use]
     pub fn new(origin: &str) -> Self {
         Self {
@@ -211,10 +170,6 @@ where
         Box::pin(self.inner.call(req))
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

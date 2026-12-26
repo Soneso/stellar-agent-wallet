@@ -1,18 +1,11 @@
-//! HTTP route handlers for the WebAuthn browser-handoff bridge.
+//! The request handlers.
 //!
-//! This module is a directory with three sub-modules:
+//! A handler must not log a nonce, a CSRF token, a query string or anything from a
+//! request body. It may log at `debug` which step refused, but never the reason
+//! that the WebAuthn verification gives.
 //!
-//! - [`healthz`]: `GET /healthz` readiness probe.
-//! - [`register`]: `GET /register/{nonce}` and `POST /register/{nonce}/credential`.
-//! - [`approve`]: `GET /approve/{nonce}`, `POST /approve/{nonce}/assertion`,
-//!   and `POST /approve/{nonce}/cancel`.
-//!
-//! # Tracing posture
-//!
-//! Handlers MUST NOT log request bodies, query strings, CSRF tokens, or
-//! assertion bytes. The `TraceLayer`
-//! is configured in [`crate::start_bridge_register_only`] to log only the request path,
-//! not the full URI.
+//! A JSON body is parsed before the CSRF token is checked, so a malformed one is
+//! reported to a sender without a token.
 
 pub(crate) mod approve;
 pub(crate) mod healthz;
@@ -33,7 +26,6 @@ pub(crate) use approve::{approve_assertion_post, approve_cancel_post, approve_ge
 pub(crate) use healthz::healthz;
 pub(crate) use register::{register_get, register_post};
 
-/// A JSON refusal: `status` with `{"error": code}`.
 pub(crate) fn json_error(status: StatusCode, code: &'static str) -> Response {
     (
         status,
@@ -43,7 +35,6 @@ pub(crate) fn json_error(status: StatusCode, code: &'static str) -> Response {
         .into_response()
 }
 
-/// `200 OK` with `{"status":"recorded"}`.
 pub(crate) fn json_recorded() -> Response {
     (
         StatusCode::OK,
@@ -53,8 +44,8 @@ pub(crate) fn json_recorded() -> Response {
         .into_response()
 }
 
-/// The token in the `X-Stellar-Approval-CSRF` header, or `None` when the
-/// header is absent, not visible ASCII, or not 64 hex characters.
+/// The token in the `X-Stellar-Approval-CSRF` header, or `None` when it is
+/// absent or malformed. The caller must refuse for `None`.
 pub(crate) fn parse_csrf_header(headers: &HeaderMap) -> Option<CsrfToken> {
     headers
         .get("x-stellar-approval-csrf")
@@ -62,22 +53,18 @@ pub(crate) fn parse_csrf_header(headers: &HeaderMap) -> Option<CsrfToken> {
         .and_then(|text| CsrfToken::from_hex(text).ok())
 }
 
-/// Whether `submitted` equals the entry's stored token, compared in
-/// constant time.
 pub(crate) fn verify_csrf(submitted: &CsrfToken, expected: [u8; CSRF_TOKEN_BYTES]) -> bool {
     submitted.ct_eq(&CsrfToken::from_bytes(expected)).into()
 }
 
-/// The `403 Forbidden` refusal `{"error":"csrf_invalid"}`.
 pub(crate) fn csrf_invalid() -> Response {
     json_error(StatusCode::FORBIDDEN, "csrf_invalid")
 }
 
-/// A JSON request body whose refusal holds none of the body.
+/// A JSON body whose refusal quotes nothing from it.
 ///
-/// The rejection of [`axum::Json`] renders the `serde_json` message, which
-/// quotes the posted value. This extractor keeps its status and answers
-/// `{"error":"invalid_body"}`.
+/// The refusal of [`axum::Json`] can quote the posted value. This one keeps the
+/// status and answers `{"error":"invalid_body"}`.
 pub(crate) struct JsonBody<T>(T);
 
 impl<S, T> FromRequest<S> for JsonBody<T>

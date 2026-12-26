@@ -1,20 +1,12 @@
-//! [`HeadlessStore`] (`CredentialStoreApi`) and `HeadlessCredential`
-//! (`CredentialApi`): the file-backed keyring store `keyring_core::Entry`
-//! transparently routes to once [`crate::init_headless_store`] registers it
-//! as the process default.
+//! The file that holds the sealed values.
 //!
-//! One JSON file for the host, holding every `(service, account)` entry: the
-//! coordinate space is already profile-scoped by the wallet's naming
-//! convention, mirroring how the platform keyring is one shared store. Every
-//! mutation re-reads, modifies, and atomically re-writes the WHOLE file
-//! (temp-file + `sync_data` + rename + parent-directory fsync on Unix, as the
-//! `PersistedWindowStore` / `stellar_agent_core::audit_log` sidecar writes
-//! do). Mutations are serialised ACROSS PROCESSES by an exclusive OS
-//! lock on a sidecar file (see `acquire_store_lock`), so a long-lived MCP
-//! server writing (e.g. an HMAC-key rotation) cannot silently discard a
-//! concurrent CLI enrollment's write, or vice versa. A read takes no lock,
-//! except the one that rewrites an unbound DPAPI entry: the atomic rename
-//! guarantees a reader sees a complete former or current file.
+//! One JSON file holds every entry. A write replaces the whole file by a rename,
+//! so a reader sees the old or the new file and never a part. A read takes no lock,
+//! except to seal an unbound DPAPI value again.
+//!
+//! Writers of all processes take a lock on the `.lock` file beside the store and
+//! read the store again under it. Without the lock, two writers could start from
+//! the same content, and the later rename would drop the other's entry.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -38,20 +30,14 @@ thread_local! {
     static FAIL_REBIND_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Wire format
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct WireFile {
     version: u32,
-    /// Protection-mode label the file was last written under
-    /// (`"headless-env"` / `"headless-dpapi"`), for operator diagnostics
-    /// only, never used to select the decrypt path (the LIVE
-    /// [`ProtectionMode`] the store was constructed with is always what
-    /// decrypts; a file written under one mode read back under the other
-    /// simply fails to decrypt, which is the correct fail-closed outcome for
-    /// a misconfigured backend switch).
+    /// The mode of the last `set_secret`, for a person who reads the file. It never
+    /// selects how an entry is opened, because the file is not trusted.
+    ///
+    /// Entries sealed under another mode or key stay in the file. They open again
+    /// only when the operator returns to that mode and key.
     #[serde(default)]
     backend: String,
     entries: BTreeMap<String, WireEntry>,
@@ -59,16 +45,14 @@ struct WireFile {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct WireEntry {
-    /// Base64 (URL-safe, no padding); absent (`None`) for DPAPI-sealed
-    /// entries, present for env-key-sealed entries.
+    /// Absent for DPAPI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nonce_b64: Option<String>,
     ciphertext_b64: String,
 }
 
-/// Coordinate key within [`WireFile::entries`]: `service`, then a NUL byte,
-/// then `account`. [`HeadlessStore`]'s `build` rejects every ASCII control
-/// byte, NUL included, in either component, so this cannot collide.
+/// The key of an entry. The NUL byte keeps two pairs of names apart, because
+/// [`HeadlessStore`]'s `build` refuses control bytes inside a name.
 fn coord_key(service: &str, account: &str) -> String {
     format!("{service}\0{account}")
 }
@@ -77,17 +61,8 @@ fn aad_bytes(service: &str, account: &str) -> Vec<u8> {
     coord_key(service, account).into_bytes()
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// HeadlessStore: CredentialStoreApi
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The opt-in file-backed keyring store.
-///
-/// Implements `CredentialStoreApi::build` so `keyring_core::Entry::new`
-/// (used unchanged at every existing `KeyringEntryRef`-coordinate call site
-/// across the wallet) transparently routes here once this store is
-/// registered as the process default via
-/// [`crate::init_headless_store`].
+/// The file-backed keyring store. [`crate::init_headless_store`] registers it
+/// for the process.
 #[derive(Debug, Clone)]
 pub struct HeadlessStore {
     path: PathBuf,
@@ -95,14 +70,12 @@ pub struct HeadlessStore {
 }
 
 impl HeadlessStore {
-    /// Constructs a store writing to `path` under `mode`.
+    /// Creates a store for the file `path`. The file is not opened here.
     #[must_use]
     pub fn new(path: PathBuf, mode: ProtectionMode) -> Self {
         Self { path, mode }
     }
 
-    /// The protection mode's backend label: `"headless-env"` or
-    /// `"headless-dpapi"`.
     #[must_use]
     pub(super) fn backend_label(&self) -> &'static str {
         self.mode.label()
@@ -130,10 +103,6 @@ impl CredentialStoreApi for HeadlessStore {
                 "service and account must both be non-empty".to_owned(),
             ));
         }
-        // The coordinate key and the AEAD AAD are both NUL-delimited
-        // `service\0account`; a control byte inside either component could
-        // alias two distinct coordinates onto one key. Enforce the invariant
-        // the delimiter relies on instead of assuming it.
         if service.bytes().any(|b| b.is_ascii_control())
             || user.bytes().any(|b| b.is_ascii_control())
         {
@@ -159,10 +128,6 @@ impl CredentialStoreApi for HeadlessStore {
         CredentialPersistence::UntilDelete
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// HeadlessCredential: CredentialApi
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
 struct HeadlessCredential {
@@ -192,12 +157,11 @@ impl HeadlessCredential {
         Ok(opened.plaintext.to_vec())
     }
 
-    /// Rewrites the unbound entry at `key`, which held `opened`, sealed bound
-    /// to its coordinate.
+    /// Seals the unbound value at `key` again, bound to its entry.
     ///
-    /// Runs under the store lock and re-reads the file first: the entry is
-    /// rewritten only while it still holds the value that was opened, so a
-    /// concurrent write or delete is never overwritten.
+    /// Another process may have written or deleted the entry since it was read. The
+    /// entry is replaced only while it still equals `opened`; otherwise the file
+    /// stays as it is and the result is `Ok`.
     fn rebind_entry(
         &self,
         key: &str,
@@ -253,9 +217,13 @@ impl CredentialApi for HeadlessCredential {
         Ok(())
     }
 
-    /// Reads and opens the entry. An entry sealed with no coordinate binding
-    /// is rewritten bound before its value is returned; a failed rewrite fails
-    /// the read.
+    /// Reads the value, and attempts to seal an unbound one again before it returns.
+    /// The read fails when that fails.
+    ///
+    /// If the entry changes in between, the file is left alone and the value read
+    /// before the change is returned.
+    ///
+    /// The returned bytes are not wiped on drop, so the caller must wrap them.
     fn get_secret(&self) -> KcResult<Vec<u8>> {
         self.read_secret(true)
     }
@@ -279,9 +247,8 @@ impl CredentialApi for HeadlessCredential {
     }
 
     fn get_credential(&self) -> KcResult<Option<Arc<Credential>>> {
-        // Existence probe only, matching the platform-store pattern (see
-        // apple-native-keyring-store's `Cred::get_credential`): every
-        // specifier is also a wrapper here, so `None` hands `self` back.
+        // `None` means that this value is itself the credential. The read proves that
+        // the entry exists and opens.
         drop(zeroize::Zeroizing::new(self.get_secret()?));
         Ok(None)
     }
@@ -321,11 +288,7 @@ fn sealed_from_wire_entry(entry: &WireEntry) -> KcResult<Sealed> {
     Ok(Sealed { nonce, ciphertext })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Atomic file I/O
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Owns the sidecar lock and explicitly releases it on drop.
+/// The lock on the `.lock` file, released on drop.
 #[must_use]
 struct StoreLock {
     file: fs::File,
@@ -343,17 +306,19 @@ impl std::fmt::Debug for StoreLock {
     }
 }
 
-/// Another process held the store lock for the whole time a write waited for
-/// it. Carried in `keyring_core::Error::PlatformFailure`, so a caller can tell
-/// it from a damaged store by downcast.
+/// Each attempt to take the store's lock found it held. This operation did not
+/// change the store file, and a retry can succeed.
+///
+/// `keyring_core::Error::PlatformFailure` carries it. A caller tells it from a
+/// damaged store by a downcast.
 #[derive(Debug, thiserror::Error)]
 #[error("another process holds the headless keyring store; try again when it has finished")]
 pub struct StoreBusy;
 
-/// The system refused to open the store directory or to close it to other
-/// accounts: it belongs to another account, or its owner lacks the read
-/// permission. The I/O error, kept as the source, is the same for both.
-/// Carried like [`StoreBusy`].
+/// A Unix system denied permission to inspect, open or narrow the existing store
+/// directory, for example because it belongs to another account.
+///
+/// It is carried like [`StoreBusy`].
 #[derive(Debug, thiserror::Error)]
 #[error(
     "the system denies this account access to the folder `headless-keyring` in the wallet's data \
@@ -362,32 +327,23 @@ pub struct StoreBusy;
 )]
 pub struct StoreDirDenied(#[source] pub io::Error);
 
-/// Bound on lock-acquisition retries in `acquire_store_lock` (40 x 50ms =
-/// a nominal 2s), sized for the store's write pattern: enrollments and
-/// rotations are one-shot operator actions, so genuine contention is brief.
+/// With [`STORE_LOCK_RETRY_DELAY`] a writer waits about two seconds before it
+/// reports [`StoreBusy`].
 const STORE_LOCK_RETRY_ATTEMPTS: u32 = 40;
 
-/// Delay between lock-acquisition retries.
 const STORE_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Serialises every read-modify-write of the store file across processes by
-/// holding an exclusive OS lock on a SIDECAR file (`<store>.lock`), never on
-/// the store file itself, where a Windows exclusive lock would block other
-/// handles' reads and collide with the atomic rename. Two concurrent writers
-/// (a long-lived MCP server rotating a key while an operator runs a CLI
-/// enrollment) would otherwise both read the same base file and silently
-/// discard one write on the last rename.
+/// Takes the writers' lock.
 ///
-/// The returned guard explicitly unlocks on drop; process death also releases
-/// the lock. A leftover `.lock` file is inert (the lock lives on the
-/// open handle, not on the file's existence).
+/// It is on a file of its own, because on Windows a lock on the store would block
+/// readers and the rename. The system releases it when the process ends, so a
+/// `.lock` file left behind blocks nobody.
 ///
 /// # Errors
 ///
-/// `PlatformFailure` with [`StoreBusy`] when the lock stays held, with
-/// [`StoreDirDenied`] when the system denies access to an existing directory,
-/// or with the I/O error when the directory or the lock file cannot be created,
-/// opened, or narrowed to the owner for another reason.
+/// `PlatformFailure` with [`StoreBusy`] when each attempt finds the lock held, with
+/// [`StoreDirDenied`] as for [`ensure_store_dir`], or with the I/O error of the
+/// directory, the lock file or the lock.
 fn acquire_store_lock(path: &Path) -> KcResult<StoreLock> {
     ensure_store_dir(path)?;
     let file = open_lock_file(&sidecar_path(path, "lock"))
@@ -407,8 +363,7 @@ fn acquire_store_lock(path: &Path) -> KcResult<StoreLock> {
     Err(KcError::PlatformFailure(Box::new(StoreBusy)))
 }
 
-/// The sidecar `<name>.<suffix>` beside the store file at `path`, with
-/// `headless.keyring` as `<name>` when `path` has no UTF-8 file name.
+/// The file `<name>.<suffix>` beside the store.
 fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     let name = path
         .file_name()
@@ -417,30 +372,29 @@ fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(format!("{name}.{suffix}"))
 }
 
-/// Unix mode of the store file and its sidecars: read and write for the owner
-/// only (POSIX `S_IRUSR | S_IWUSR`). The store holds sealed secrets, and an
-/// account that can open the lock file can hold the lock.
+/// The mode of the store, temporary and lock files. The lock file needs it too,
+/// because an account that can open it can hold the lock and block each write.
 #[cfg(unix)]
 const STORE_FILE_MODE: u32 = 0o600;
 
-/// Unix mode of the directory of the store file: access for the owner only
-/// (POSIX `S_IRWXU`), so no other account reaches the store or its lock.
+/// The mode of the store directory, which keeps other accounts from the files in
+/// it.
 #[cfg(unix)]
 const STORE_DIR_MODE: u32 = 0o700;
 
-/// The permission bits of a Unix mode, including set-user-ID, set-group-ID and
-/// sticky. `st_mode` holds the file type above them.
+/// The permission bits of `st_mode`, which also holds the file type.
 #[cfg(unix)]
 const PERMISSION_BITS: u32 = 0o7777;
 
-/// Creates the directory of the store file at `path`. On Unix only the owner
-/// can enter it, and `narrow_store_dir` treats an existing one. Its parents
-/// get the default mode when they are missing and stay as they are otherwise.
+/// Creates the directory of the store file `path`, or narrows an existing one with
+/// `narrow_store_dir`. Missing parents get the default mode, because other programs
+/// use them too.
 ///
 /// # Errors
 ///
-/// `PlatformFailure` with [`StoreDirDenied`] when the system denies access to
-/// an existing directory, or with the I/O error.
+/// `PlatformFailure` with [`StoreDirDenied`] when a Unix system denies permission to
+/// inspect, open or narrow an existing directory. Any other failure carries the I/O
+/// error.
 fn ensure_store_dir(path: &Path) -> KcResult<()> {
     let Some(dir) = path.parent() else {
         return Ok(());
@@ -462,9 +416,10 @@ fn ensure_store_dir(path: &Path) -> KcResult<()> {
     fs::create_dir_all(dir).map_err(|e| KcError::PlatformFailure(Box::new(e)))
 }
 
-/// Narrows the existing store directory `dir` to [`STORE_DIR_MODE`]. A link
-/// stays as it is: the user chose its target and may share it with other
-/// programs, which would lose their access.
+/// Narrows an existing store directory to at most [`STORE_DIR_MODE`].
+///
+/// A link and its target stay as they are. The user chose the target and may share
+/// it with other programs, which would lose their access.
 #[cfg(unix)]
 fn narrow_store_dir(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -479,8 +434,6 @@ fn narrow_store_dir(dir: &Path) -> io::Result<()> {
     narrow_mode(&dir, STORE_DIR_MODE)
 }
 
-/// The error of an existing store directory that cannot be opened or narrowed:
-/// [`StoreDirDenied`] for a refused permission, else the I/O error itself.
 #[cfg(unix)]
 fn store_dir_error(error: io::Error) -> KcError {
     KcError::PlatformFailure(if error.kind() == io::ErrorKind::PermissionDenied {
@@ -490,9 +443,10 @@ fn store_dir_error(error: io::Error) -> KcError {
     })
 }
 
-/// Opens the lock file at `path` for writing, creating it when it is missing.
-/// On Unix an existing one that is a link is refused, and a mode wider than
-/// [`STORE_FILE_MODE`] is narrowed.
+/// Opens or creates the lock file.
+///
+/// On Unix a link is refused, so that nobody can redirect the lock or the change of
+/// mode. An existing file is narrowed to at most [`STORE_FILE_MODE`].
 fn open_lock_file(path: &Path) -> io::Result<fs::File> {
     match create_store_file(path) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -511,8 +465,8 @@ fn open_lock_file(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-/// Creates the file at `path` for writing, with [`STORE_FILE_MODE`] on Unix.
-/// An existing file or link at `path` is an error.
+/// Creates a file for writing. An existing file is an error, and so is a link, so
+/// that nobody can plant one to redirect the write.
 fn create_store_file(path: &Path) -> io::Result<fs::File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -524,8 +478,8 @@ fn create_store_file(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
-/// Removes every permission outside `allowed` from the open `file`. It works
-/// on the handle, so a path swapped for a link cannot redirect the change.
+/// Removes the permissions outside `allowed`, and adds none. It works on the open
+/// file, so a path swapped for a link cannot redirect the change.
 #[cfg(unix)]
 fn narrow_mode(file: &fs::File, allowed: u32) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -537,6 +491,10 @@ fn narrow_mode(file: &fs::File, allowed: u32) -> io::Result<()> {
     file.set_permissions(fs::Permissions::from_mode(narrowed))
 }
 
+/// Reads the store. A missing or empty file is a store without entries.
+///
+/// Any other content that does not parse is an error, never an empty store.
+/// Otherwise the next write would delete each entry.
 fn read_wire_file(path: &Path) -> KcResult<WireFile> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
@@ -558,11 +516,17 @@ fn read_wire_file(path: &Path) -> KcResult<WireFile> {
     Ok(file)
 }
 
+/// Replaces the store file. The caller must hold the lock.
+///
+/// An error leaves the old file in place, with one exception. When only the final
+/// sync of the directory fails, the new file is already in place.
 fn write_wire_file(path: &Path, file: &WireFile) -> KcResult<()> {
     ensure_store_dir(path)?;
     let body =
         serde_json::to_vec_pretty(file).map_err(|e| KcError::PlatformFailure(Box::new(e)))?;
 
+    // An interrupted write can leave this file, and `create_store_file` refuses an
+    // existing one.
     let tmp = sidecar_path(path, "tmp");
     match fs::remove_file(&tmp) {
         Ok(()) => {}
@@ -583,10 +547,8 @@ fn write_wire_file(path: &Path, file: &WireFile) -> KcResult<()> {
             .and_then(|d| d.sync_all())
             .map_err(|e| KcError::PlatformFailure(Box::new(e)))?;
     }
-    // Best-effort on Windows: `set_permissions` restricting to the owning
-    // user is not applied here (NTFS ACLs, not POSIX mode bits, govern
-    // access; the file already inherits the user profile directory's
-    // default ACL, which restricts to the owning user and Administrators).
+    // Windows has no mode bits. The file inherits the access list of the directory
+    // that contains it.
     Ok(())
 }
 
@@ -594,19 +556,23 @@ fn corrupt_store_error(detail: &str) -> KcError {
     KcError::BadStoreFormat(detail.to_owned())
 }
 
+/// The error of a value that does not open.
+///
+/// It carries neither the rejected bytes nor a decryption reason or code. A failed
+/// seal is a `PlatformFailure` instead and keeps its Windows code.
 fn map_crypto_error(e: CryptoError) -> KcError {
     KcError::BadDataFormat(Vec::new(), Box::new(e))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Reads a credential without upgrading a legacy Windows entry during inspection.
-/// Other backends use their ordinary read operation.
+/// Reads a secret without changing the store, for inspection commands.
+///
+/// `get_secret` writes when it finds a DPAPI value that is not bound to its entry,
+/// and this function does not. Entries of another store are read as usual. The
+/// returned bytes are not wiped on drop, so the caller must wrap them.
 ///
 /// # Errors
-/// Returns the backend read error unchanged, including `NoEntry`.
+///
+/// The error of the read, `NoEntry` when the entry does not exist.
 pub fn read_secret_without_rebind(entry: &Entry) -> KcResult<Vec<u8>> {
     match entry.as_any().downcast_ref::<HeadlessCredential>() {
         Some(credential) => credential.read_secret(false),
@@ -614,7 +580,8 @@ pub fn read_secret_without_rebind(entry: &Entry) -> KcResult<Vec<u8>> {
     }
 }
 
-/// The directory of the registered headless store, when selected.
+/// Returns the directory of the store file, or `None` when the process uses
+/// another keyring store.
 #[must_use]
 pub fn registered_storage_directory() -> Option<PathBuf> {
     let store = keyring_core::get_default_store()?;
