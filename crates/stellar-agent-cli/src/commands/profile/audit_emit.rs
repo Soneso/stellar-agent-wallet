@@ -5,7 +5,7 @@
 //! is non-fatal: the key write has already committed, so a row-write failure
 //! logs a warning and never changes the command's outcome or exit code. The row
 //! records only WHICH key slot was written, its keyring coordinates, and, for
-//! the signer and owner-key enroll commands, a redacted public address. It
+//! an enrolled signer or owner key, a redacted public address. It
 //! NEVER carries a key value, seed, base64 key material, an RPC credential, or
 //! any derived secret.
 
@@ -24,14 +24,13 @@ use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile};
 ///
 /// Non-fatal: any failure to load the audit chain key, open the writer, or
 /// append the row logs a `tracing::warn!` and returns without disturbing the
-/// command result. `public_address` is `Some` only for the signer and
-/// owner-key enroll commands (redacted at the call site); the RPC credential
-/// enrollment and the HMAC-key rotations pass `None`.
+/// command result. `public_address` is `Some` only for an enrolled signer or
+/// owner key (redacted at the call site); the RPC credential enrollment and the
+/// writes of HMAC keys pass `None`.
 ///
-/// For `rotate-audit-key` this MUST be called AFTER the audit chain key has been
-/// rotated AND the per-file chain-root sidecars re-signed: the helper opens the
-/// writer with the CURRENT keyring key, so calling it before the re-sign would
-/// append a row the freshly rotated key cannot verify.
+/// The write of the audit key itself uses
+/// [`emit_keyring_key_written_with_writer`], because it holds the writer this
+/// function would acquire.
 pub(super) fn emit_keyring_key_written(
     profile: &Profile,
     profile_name: &str,
@@ -130,7 +129,7 @@ fn with_profile_writer(
 
 /// Emits the `KeyringKeyWritten` row through a writer the caller already holds.
 ///
-/// `rotate-audit-key` holds the audit writer across its whole sequence so no
+/// The write of an audit key holds the audit writer across its whole sequence so no
 /// other process can append or rotate while the per-file chain-root sidecars are
 /// being re-signed. It appends the row through this function rather than through
 /// [`emit_keyring_key_written`], which would try to acquire the same writer and
@@ -284,7 +283,7 @@ mod tests {
     /// through the real acquisition path (keyring loader → writer registry →
     /// append), recording the key purpose and keyring coordinates and NO public
     /// address for an HMAC-key rotation. Guards the #34 emission plumbing shared
-    /// by the six key-writing profile commands in push CI.
+    /// by the key-writing profile commands in push CI.
     #[test]
     #[serial]
     fn emit_keyring_key_written_writes_a_key_written_row() {

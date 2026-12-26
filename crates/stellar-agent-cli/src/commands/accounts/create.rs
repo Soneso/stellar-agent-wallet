@@ -111,8 +111,7 @@
 //! [`stellar_agent_network::audit_acquisition::for_origin`].
 //! For a persisted `<name>.toml` profile this fails closed with
 //! `audit.chain_key_unavailable` if the profile's audit chain-root HMAC key
-//! is not acquirable; an init-minted profile has no audit key until
-//! `stellar-agent profile rotate-audit-key <name>` mints one. For the
+//! is not acquirable. `stellar-agent profile init` creates the key. For the
 //! synthesized zero-config profile the pre-flight stays fail-open (warn-only,
 //! no refusal). Friendbot mode signs nothing and emits no audit row, so it is
 //! exempt (same rationale as the policy gate above). Where a writer was

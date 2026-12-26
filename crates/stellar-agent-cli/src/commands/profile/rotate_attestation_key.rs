@@ -137,20 +137,13 @@ where
             return 1;
         }
     };
-    let entry_ref = &profile.attestation_key_id;
 
-    match rotate_hmac_like_key(entry_ref, "rotate_attestation_key") {
+    match write_attestation_key(
+        &profile,
+        args.profile_name(),
+        "profile_rotate_attestation_key",
+    ) {
         Ok(()) => {
-            let request_id = Uuid::new_v4().to_string();
-            emit_keyring_key_written(
-                &profile,
-                args.profile_name(),
-                "profile_rotate_attestation_key",
-                KeyPurpose::AttestationHmac,
-                entry_ref,
-                None,
-                &request_id,
-            );
             // Info-level log omits the keyring service name to avoid leaking it.
             tracing::info!(
                 "attestation key rotated; attestations minted under the old key fail verification at commit"
@@ -167,6 +160,29 @@ where
             1
         }
     }
+}
+
+/// Writes a new attestation key at the coordinate of `profile` and records it
+/// in the audit log under `tool`.
+///
+/// Attestations minted under a key it replaces no longer verify.
+pub(super) fn write_attestation_key(
+    profile: &Profile,
+    profile_name: &str,
+    tool: &str,
+) -> Result<(), WalletError> {
+    let entry_ref = &profile.attestation_key_id;
+    rotate_hmac_like_key(entry_ref, tool)?;
+    emit_keyring_key_written(
+        profile,
+        profile_name,
+        tool,
+        KeyPurpose::AttestationHmac,
+        entry_ref,
+        None,
+        &Uuid::new_v4().to_string(),
+    );
+    Ok(())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

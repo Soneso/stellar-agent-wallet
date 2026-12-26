@@ -1128,8 +1128,7 @@ value or signs (`stellar_pay_commit`, `stellar_claim_commit`,
 `stellar_defindex_vault_deposit`,
 `stellar_defindex_vault_withdraw`) proves the active profile's audit
 chain-root key is acquirable before the signer is loaded or anything is
-submitted. `profile init` mints the audit-log keyring coordinate only, no key
-material, so a freshly-initialized profile refuses with
+submitted. `profile init` creates that key. A profile without one refuses with
 `audit.chain_key_unavailable` until the operator runs
 `stellar-agent profile rotate-audit-key <name>`.
 `stellar_sep43_sign_transaction`, `stellar_sep43_sign_auth_entry`,

@@ -22,6 +22,10 @@
 #   profile sign-policy                              P, Y, S
 #   profile enable-mainnet                           P, N
 #
+# profile init creates the wallet's own keys. At a terminal it asks for the
+# signer's secret key without echo, and an empty answer leaves the signer to
+# profile enroll-signer. The rotate forms replace a key that exists.
+#
 # profile init runs with a fixed --unlisted-budget no: it writes the policy
 # body of the default spending preset without an unlisted budget. An edited
 # body installed with policy-install and signed with profile sign-policy

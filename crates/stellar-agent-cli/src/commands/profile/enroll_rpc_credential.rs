@@ -76,6 +76,7 @@ use uuid::Uuid;
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
+use crate::common::tty::{HiddenLine, read_hidden_line};
 use crate::common::{render, resolve_profile_name};
 
 use super::audit_emit::emit_keyring_key_written;
@@ -85,6 +86,9 @@ use super::audit_emit::emit_keyring_key_written;
 /// a buffer of `MAX_INPUT_BYTES + 1` bytes so any longer input is detected as
 /// overlong without decoding it.
 const MAX_INPUT_BYTES: usize = MAX_RPC_CREDENTIAL_BYTES + 3;
+
+/// The prompt written to standard error before the hidden read.
+const CREDENTIAL_PROMPT: &str = "RPC credential: ";
 
 /// The RPC role whose provider record and credential the command sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -187,8 +191,9 @@ enum ValueSource<'a> {
     Terminal {
         /// Whether standard input is a terminal.
         is_terminal: bool,
-        /// Reads one line from the terminal without echo.
-        read_hidden: &'a dyn Fn() -> std::io::Result<String>,
+        /// Writes the prompt to the stream and reads one line from the
+        /// terminal without echo.
+        read_hidden: &'a dyn Fn(&str, &mut dyn std::io::Write) -> HiddenLine,
     },
 }
 
@@ -216,17 +221,6 @@ pub(super) fn run(args: &EnrollRpcCredentialArgs) -> i32 {
         source,
         &mut std::io::stdout(),
     )
-}
-
-/// Writes the prompt to standard error and reads one terminal line without
-/// echo.
-#[allow(
-    clippy::print_stderr,
-    reason = "the prompt belongs on standard error so standard output stays the JSON envelope"
-)]
-fn read_hidden_line() -> std::io::Result<String> {
-    eprint!("RPC credential: ");
-    rpassword::read_password()
 }
 
 /// The command with profile access, the write check, the record patch, the
@@ -364,7 +358,7 @@ where
         Err(ReadFailure::Refused(error)) => {
             return render::write_envelope(out, &Envelope::<()>::err(&error), 1);
         }
-        Err(ReadFailure::Raw { code, message }) => return refuse(out, code, message.to_owned()),
+        Err(ReadFailure::Raw { code, message }) => return refuse(out, code, message),
     };
 
     // 7. The record gains the reference before the keyring write.
@@ -425,10 +419,7 @@ enum ReadFailure {
     /// The value breaks a value rule.
     Refused(WalletError),
     /// The input could not be read.
-    Raw {
-        code: &'static str,
-        message: &'static str,
-    },
+    Raw { code: &'static str, message: String },
 }
 
 /// Reads the credential value from `source` and applies the value rules,
@@ -443,7 +434,7 @@ fn read_value(
             reason,
         }))
     };
-    let unreadable = |message| ReadFailure::Raw {
+    let unreadable = |message: String| ReadFailure::Raw {
         code: "enroll_rpc_credential.input_unreadable",
         message,
     };
@@ -456,7 +447,9 @@ fn read_value(
                     Ok(0) => break,
                     Ok(read) => filled += read,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => return Err(unreadable("standard input could not be read")),
+                    Err(e) => {
+                        return Err(unreadable(format!("standard input could not be read: {e}")));
+                    }
                 }
             }
             if filled > MAX_INPUT_BYTES {
@@ -469,8 +462,9 @@ fn read_value(
             if bytes.len() > MAX_RPC_CREDENTIAL_BYTES {
                 return Err(refused(RpcCredentialDefect::TooLong));
             }
-            let text = std::str::from_utf8(bytes)
-                .map_err(|_| unreadable("the credential on standard input is not UTF-8 text"))?;
+            let text = std::str::from_utf8(bytes).map_err(|_| {
+                unreadable("the credential on standard input is not UTF-8 text".to_owned())
+            })?;
             let mut value = Zeroizing::new(String::with_capacity(MAX_INPUT_BYTES));
             value.push_str(text);
             value
@@ -483,12 +477,15 @@ fn read_value(
                 return Err(ReadFailure::Raw {
                     code: "enroll_rpc_credential.terminal_required",
                     message: "standard input is not a terminal; pass --stdin to read the \
-                              credential from standard input",
+                              credential from standard input"
+                        .to_owned(),
                 });
             }
-            Zeroizing::new(
-                read_hidden().map_err(|_| unreadable("the terminal input could not be read"))?,
-            )
+            // The prompt goes to standard error, so standard output holds only
+            // the JSON envelope.
+            read_hidden(CREDENTIAL_PROMPT, &mut std::io::stderr())
+                .map_err(|e| unreadable(format!("the terminal input could not be read: {e}")))?
+                .ok_or_else(|| unreadable("the terminal input ended".to_owned()))?
         }
     };
     check_rpc_credential_value(&value).map_err(refused)?;
@@ -809,7 +806,9 @@ mod tests {
         let before = profile_text(dir.path());
         let mut prompt_args = args(RoleArg::Primary, Some(header("X-Key")));
         prompt_args.stdin = false;
-        let never = || -> std::io::Result<String> { panic!("no prompt without a terminal") };
+        let never = |_: &str, _: &mut dyn std::io::Write| -> HiddenLine {
+            panic!("no prompt without a terminal")
+        };
         let (code, output) = run_in(
             dir.path(),
             &prompt_args,
@@ -826,7 +825,8 @@ mod tests {
         assert_eq!(profile_text(dir.path()), before);
         assert_eq!(stored(), None);
 
-        let typed = || Ok(SENTINEL.to_owned());
+        let typed =
+            |_: &str, _: &mut dyn std::io::Write| Ok(Some(Zeroizing::new(SENTINEL.to_owned())));
         let (code, output) = run_in(
             dir.path(),
             &prompt_args,

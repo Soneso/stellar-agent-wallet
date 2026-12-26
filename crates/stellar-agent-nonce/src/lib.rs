@@ -7,8 +7,8 @@
 //! - [`Nonce`] — a 48-byte (16-byte random salt + 32-byte HMAC-SHA256 tag)
 //!   opaque value transmitted as base64.  The tag covers the salt.
 //! - [`NonceMint`] — a per-profile minter.  Holds no key bytes; the HMAC key
-//!   is lazy-loaded from the platform keyring on every [`NonceMint::mint`] or
-//!   [`NonceMint::verify`] call and zeroised immediately after.
+//!   is lazy-loaded from the platform keyring on every call that needs it and
+//!   zeroised immediately after.
 //! - [`ReplayWindow`] — an in-memory `HashMap`-backed single-use nonce tracker
 //!   with TTL eviction.  Fail-closed on process restart (see `boot_nonce` design
 //!   below).
@@ -22,7 +22,7 @@
 //!
 //! - `stellar-agent-mcp`: creates a `NonceMint` from the loaded profile, uses
 //!   `mint` at simulation time, and `verify` at commit time via `ReplayWindow`.
-//! - `stellar-agent-cli`: the `profile rotate-nonce-key` subcommand.
+//! - `stellar-agent-cli`: `profile init` and `profile rotate-nonce-key`.
 //!
 //! # What this crate does NOT do
 //!
@@ -98,8 +98,8 @@
 //! # Self-custodial key residency
 //!
 //! The HMAC nonce key never leaves the user's host.  Every `load_key` call goes
-//! directly to the platform keyring and the resulting bytes exist only within a
-//! single stack frame before being zeroised by `Zeroizing<T>` drop semantics.
+//! directly to the platform keyring and the resulting bytes exist only for one
+//! operation before being zeroised by `Zeroizing<T>` drop semantics.
 //! No key bytes are returned via any public API, transmitted over a network, or
 //! written to a file.
 //!
@@ -111,10 +111,10 @@
 //!
 //! 1. `get_password()` result wrapped in `Zeroizing<String>`.
 //! 2. Base64-decode into `Zeroizing<Vec<u8>>`.
-//! 3. Copy first 32 bytes into `Zeroizing<[u8; 32]>`.
+//! 3. Refuse any length but 32 bytes, then copy into `Zeroizing<[u8; 32]>`.
 //! 4. Drop the `Zeroizing<String>` and `Zeroizing<Vec<u8>>` immediately.
-//! 5. Use the `Zeroizing<[u8; 32]>` only within the HMAC call; it is dropped
-//!    before the function returns.
+//! 5. Use the `Zeroizing<[u8; 32]>` only within one operation; it is dropped
+//!    before the public method returns.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]

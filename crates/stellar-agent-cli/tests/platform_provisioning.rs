@@ -1262,37 +1262,39 @@ fn initialized(
 ) {
     let home = StateSandbox::temporary().unwrap();
     let guard = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-    let output = stellar_agent_test_support::cli_child::cli_command(binary(), home.path())
-        .unwrap()
-        .args([
-            "profile",
-            "init",
-            "--profile",
-            name,
-            "--network",
-            "testnet",
-            "--protections",
-            "mainnet-equivalent",
-            "--engine",
-            "v1",
-            "--rpc-url",
-            &inputs.providers.primary.url,
-            "--preset",
-            "api-day",
-            "--asset",
-            "XLM",
-            "--tolerated-loss",
-            "2",
-            "--typical-payment",
-            "0.01",
-            "--unlisted-budget",
-            "yes",
-            "--total-budget",
-            "yes",
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "real init refused");
+    let args = [
+        "profile",
+        "init",
+        "--profile",
+        name,
+        "--network",
+        "testnet",
+        "--protections",
+        "mainnet-equivalent",
+        "--engine",
+        "v1",
+        "--rpc-url",
+        &inputs.providers.primary.url,
+        "--preset",
+        "api-day",
+        "--asset",
+        "XLM",
+        "--tolerated-loss",
+        "2",
+        "--typical-payment",
+        "0.01",
+        "--unlisted-budget",
+        "yes",
+        "--total-budget",
+        "yes",
+    ]
+    .map(str::to_owned);
+    let context = ChildContext {
+        binary: &binary(),
+        home: home.path(),
+        session: "offline-bus",
+    };
+    platform::execute_offline_stage(&context, "init", &args, None).unwrap();
     let path = home.path().join("profiles").join(format!("{name}.toml"));
     let mut bytes = std::fs::read_to_string(&path).unwrap();
     bytes.insert_str(
@@ -2613,17 +2615,7 @@ async fn platform_worker_composes_cleanup_and_offline_evidence() {
                 if stage == "init" {
                     self.names.borrow_mut().push(args[3].clone());
                 }
-                let mut command =
-                    stellar_agent_test_support::cli_child::cli_command(binary(), context.home)
-                        .unwrap();
-                command.args(args);
-                platform::execute_owned(
-                    &mut command,
-                    stage,
-                    || false,
-                    std::time::Duration::from_secs(30),
-                    input,
-                )?;
+                platform::execute_offline_stage(context, stage, args, input)?;
             }
             if stage == "audit_key" {
                 let name = self.names.borrow().last().unwrap().clone();

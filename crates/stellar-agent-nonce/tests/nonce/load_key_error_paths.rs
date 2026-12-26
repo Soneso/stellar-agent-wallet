@@ -1,4 +1,5 @@
-//! Tests for error paths in `NonceMint::load_key` and `rotate_nonce_key`.
+//! Tests for error paths in `NonceMint::load_key` and `rotate_nonce_key`, and
+//! for what `NonceMint::has_usable_key` makes of them.
 //!
 //! Covered paths:
 //!
@@ -232,6 +233,44 @@ fn load_key_returns_serialise_failed_on_invalid_base64() {
         matches!(err, NonceError::SerialiseFailed { .. }),
         "expected SerialiseFailed, got: {err:?}"
     );
+}
+
+// ─── has_usable_key ──────────────────────────────────────────────────────────
+
+/// Only an absent entry answers `false`: a caller that creates a missing key
+/// must never take a damaged key or a refused read for one.
+#[test]
+#[serial]
+fn has_usable_key_answers_false_only_for_an_absent_entry() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    init_mock();
+
+    let profile = make_profile("has-usable-key");
+    let mint = NonceMint::from_profile(&profile, "nonce-test").expect("from_profile");
+    assert!(!mint.has_usable_key().unwrap());
+
+    seed_key(&profile, &[7; 32]);
+    assert!(mint.has_usable_key().unwrap());
+
+    let entry_ref = &profile.mcp_nonce_key_alias;
+    let entry = keyring_core::Entry::new(&entry_ref.service, &entry_ref.account).unwrap();
+    entry.set_password("c2hvcnQ").unwrap();
+    assert!(matches!(
+        mint.has_usable_key(),
+        Err(NonceError::KeyTooShort { actual: 5 })
+    ));
+
+    entry
+        .as_any()
+        .downcast_ref::<mock::Cred>()
+        .unwrap()
+        .set_error(keyring_core::Error::NoDefaultStore);
+    assert!(matches!(
+        mint.has_usable_key(),
+        Err(NonceError::KeyringError(AuthError::KeyringNotFound { .. }))
+    ));
 }
 
 // ─── rotate_nonce_key: set_password failure ───────────────────────────────────

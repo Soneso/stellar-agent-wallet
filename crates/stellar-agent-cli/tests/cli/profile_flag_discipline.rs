@@ -533,7 +533,7 @@ fn every_seed_and_ledger_resolver_checks_enrollment() {
     let expected = [
         (
             "commands/profile/enroll_signer.rs",
-            "run_with_dependencies",
+            "check_signer_secret",
             [1, 0, 0, 0, 0],
         ),
         (

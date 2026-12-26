@@ -80,6 +80,7 @@ use super::schema::{
 };
 pub use super::schema::{default_approval_dir, default_policy_dir, default_profile_dir};
 use crate::profile::caip2::Caip2;
+use crate::regular_file::{FinalLink, read_regular_file};
 use crate::{asset_id::CanonicalAsset, cross_check::CrossCheckThresholds};
 
 /// A safe reference to the part of `[cross_check_thresholds]` a refusal
@@ -1306,11 +1307,16 @@ fn prepare_profile_save(
     std::fs::create_dir_all(dir).map_err(ProfileSaveError::Io)?;
     let dest = dir.join(format!("{name}.toml"));
 
-    let toml_str = toml::to_string_pretty(profile).map_err(ProfileSaveError::Serialize)?;
+    let toml_str = profile_file_text(profile)?;
 
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(ProfileSaveError::Io)?;
     std::io::Write::write_all(&mut tmp, toml_str.as_bytes()).map_err(ProfileSaveError::Io)?;
     Ok((dest, tmp))
+}
+
+/// The text of the file that a save of `profile` writes.
+fn profile_file_text(profile: &Profile) -> Result<String, ProfileSaveError> {
+    toml::to_string_pretty(profile).map_err(ProfileSaveError::Serialize)
 }
 
 /// Saves a profile to an explicit directory.
@@ -1356,6 +1362,76 @@ pub fn save_new_to_dir(
     })?;
 
     Ok(dest)
+}
+
+/// Saves a new profile as [`save_new_to_dir`] does, or keeps the file that is
+/// already there when it equals the one this save would write.
+///
+/// The write never replaces a file, so one that appears between
+/// [`check_new_or_equal_in_dir`] and this call gets the same comparison.
+///
+/// # Errors
+///
+/// - [`ProfileSaveError::AlreadyExists`] when `<name>.toml` exists in `dir`
+///   with other content or is no regular file.
+/// - Any other error of [`save_new_to_dir`].
+pub fn save_new_or_equal_to_dir(
+    name: &str,
+    profile: &Profile,
+    dir: &Path,
+) -> Result<PathBuf, ProfileSaveError> {
+    match save_new_to_dir(name, profile, dir) {
+        Err(ProfileSaveError::AlreadyExists { path })
+            if holds_exactly(&path, profile_file_text(profile)?.as_bytes()) =>
+        {
+            Ok(path)
+        }
+        saved => saved,
+    }
+}
+
+/// Checks, without writing, that [`save_new_or_equal_to_dir`] finds no file
+/// for `name` in `dir`, or an equal one.
+///
+/// # Errors
+///
+/// - [`ProfileSaveError::InvalidName`] when `name` is not safe as a path
+///   component; refused before the destination path is built.
+/// - [`ProfileSaveError::AlreadyExists`] when something else stands at the
+///   destination, or when the destination cannot be inspected.
+/// - [`ProfileSaveError::Serialize`] when `profile` cannot be serialized.
+pub fn check_new_or_equal_in_dir(
+    name: &str,
+    profile: &Profile,
+    dir: &Path,
+) -> Result<(), ProfileSaveError> {
+    guard_name_for_save(name)?;
+    let path = dir.join(format!("{name}.toml"));
+    let absent = std::fs::symlink_metadata(&path).is_err_and(|error| means_absent(&error));
+    if absent || holds_exactly(&path, profile_file_text(profile)?.as_bytes()) {
+        Ok(())
+    } else {
+        Err(ProfileSaveError::AlreadyExists { path })
+    }
+}
+
+/// Whether an inspection of a path failed because nothing stands there.
+fn means_absent(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// Whether `path` is a regular file that holds exactly `expected`.
+///
+/// A file that cannot be opened or read counts as different, because nothing
+/// then shows that it is equal. At most one byte more than `expected` is read.
+fn holds_exactly(path: &Path, expected: &[u8]) -> bool {
+    read_regular_file(path, FinalLink::Refuse, expected.len() as u64)
+        .ok()
+        .flatten()
+        .is_some_and(|found| found == expected)
 }
 
 /// Canonical-directory wrapper for [`read_signer_ref_on_disk`].
@@ -2102,8 +2178,10 @@ pub enum ProfileSaveError {
     Io(std::io::Error),
     /// The destination profile file already exists.
     ///
-    /// Produced only by [`save_new_to_dir`], whose no-clobber persist makes
-    /// creation refusals atomic (no check-then-write window).
+    /// Produced by [`save_new_to_dir`], whose no-clobber persist makes the
+    /// refusal atomic (no check-then-write window). [`save_new_or_equal_to_dir`]
+    /// and [`check_new_or_equal_in_dir`] return it only for a destination that
+    /// differs from the file the save would write.
     #[error("profile file already exists at '{path}'")]
     AlreadyExists {
         /// The destination path that already exists.
@@ -2793,14 +2871,7 @@ pub fn ensure_no_deletion_record(name: &str, dir: &Path) -> Result<(), ProfileLo
     guard_name_for_load(name)?;
     let record = format!("{name}.delete.json");
     match std::fs::symlink_metadata(dir.join(&record)) {
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(())
-        }
+        Err(error) if means_absent(&error) => Ok(()),
         Ok(_) => Err(ProfileLoadError::DeletionPending { record }),
         Err(_) => Err(ProfileLoadError::Extraction {
             class: "the deletion record cannot be inspected",
@@ -5970,6 +6041,61 @@ mod tests {
             original,
             "the existing file must be byte-identical after the refusal"
         );
+    }
+
+    /// A second save of the same profile keeps the file, and the check before
+    /// the write agrees. A changed field, a longer file, and a path that is no
+    /// regular file are other content: both refuse and leave it as it is.
+    #[test]
+    fn save_new_or_equal_accepts_only_the_bytes_it_would_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+            .with_profile_name("again")
+            .audit_log_path(dir.path().join("audit.log"))
+            .build();
+        let refuses = |what: &str| {
+            for result in [
+                check_new_or_equal_in_dir("again", &profile, dir.path()),
+                save_new_or_equal_to_dir("again", &profile, dir.path()).map(drop),
+            ] {
+                assert!(
+                    matches!(result, Err(ProfileSaveError::AlreadyExists { .. })),
+                    "{what}: {result:?}"
+                );
+            }
+        };
+
+        check_new_or_equal_in_dir("again", &profile, dir.path()).unwrap();
+        let dest = save_new_or_equal_to_dir("again", &profile, dir.path()).unwrap();
+        let written = std::fs::read_to_string(&dest).unwrap();
+        check_new_or_equal_in_dir("again", &profile, dir.path()).unwrap();
+        assert_eq!(
+            save_new_or_equal_to_dir("again", &profile, dir.path()).unwrap(),
+            dest
+        );
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), written);
+
+        for (what, content) in [
+            ("a changed byte", written.replacen("svc", "svd", 1)),
+            ("a longer file", format!("{written}\n")),
+        ] {
+            std::fs::write(&dest, &content).unwrap();
+            refuses(what);
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), content, "{what}");
+        }
+
+        std::fs::remove_file(&dest).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        refuses("a directory");
+        assert!(dest.is_dir());
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target.toml");
+            std::fs::write(&target, &written).unwrap();
+            std::fs::remove_dir(&dest).unwrap();
+            std::os::unix::fs::symlink(&target, &dest).unwrap();
+            refuses("a link to an equal file");
+        }
     }
 
     /// `read_signer_ref_on_disk` returns the stored service/account verbatim.

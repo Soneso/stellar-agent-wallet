@@ -1150,8 +1150,7 @@ establish why the log or the profile changed before accepting it.
 
 ### Fail-closed on an unminted audit key
 
-`profile init` mints the audit chain-root key's keyring coordinate only, no key
-material. MCP value-signing and commit/submit tools require the audit writer for persisted and synthesized profiles before signing-key access or submission.
+`profile init` creates the audit chain-root key. MCP value-signing and commit/submit tools require the audit writer for persisted and synthesized profiles before signing-key access or submission.
 CLI value-moving signing verbs require it for persisted profiles.
 If the key was never minted (run
 `stellar-agent profile rotate-audit-key <name>`), the verb refuses

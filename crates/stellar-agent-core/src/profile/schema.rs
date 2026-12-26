@@ -810,11 +810,9 @@ pub struct Profile {
     /// hash without per-entry signature.  Operator rotates via
     /// `stellar-agent profile rotate-audit-key <profile>`.
     ///
-    /// Lazy-mint semantics: migration populates this field with a
-    /// default-derived name (`stellar-agent-audit-<profile>`).  No key
-    /// material is minted at migration time: key material is minted on the
-    /// first `rotate-audit-key` call (or on first write to the audit log if
-    /// no rotation has occurred).
+    /// The default name is `stellar-agent-audit-<profile>`. `profile init`
+    /// creates the key. Migration sets only the name, and `rotate-audit-key`
+    /// then creates the key. No other command creates it.
     pub audit_log_hash_chain_key_id: KeyringEntryRef,
 
     /// Keyring entry for the enrolled policy-file owner ed25519 public key.
@@ -838,9 +836,9 @@ pub struct Profile {
     /// See [`crate::approval::compute_attestation`] for the canonical byte layout.
     /// Rotating the key invalidates existing attestation blobs.
     ///
-    /// Lazy-mint semantics: populated at migration time with
-    /// `stellar-agent-attestation-<profile>`; key material minted by
-    /// `rotate-attestation-key`.
+    /// The default name is `stellar-agent-attestation-<profile>`. `profile
+    /// init` creates the key. Migration sets only the name, and
+    /// `rotate-attestation-key` then creates the key.
     pub attestation_key_id: KeyringEntryRef,
 
     /// Keyring entry for the `stellar.toml` cache-integrity HMAC key.
@@ -3299,9 +3297,8 @@ impl ProfileBuilder {
     /// Use this when:
     ///
     /// - (a) An operator explicitly chooses the `Noop` engine for a
-    ///   freshly-built profile that has not yet completed the
-    ///   `enroll-owner-key`, `rotate-attestation-key`, and `rotate-audit-key`
-    ///   ceremony.
+    ///   freshly-built profile, so that it needs no owner key and no signed
+    ///   policy file.
     /// - (b) The loader fallback synthesises a first-run testnet profile that
     ///   must run without an owner-key keyring entry.  Since
     ///   `PolicyEngineKind::default()` is `V1`, `WalletServer::new` would

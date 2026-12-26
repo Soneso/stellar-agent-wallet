@@ -1,8 +1,8 @@
 //! Testnet acceptance: `stellar-agent profile init` -> `profile enroll-signer`
 //! -> a real signing operation.
 //!
-//! This is the live, on-chain proof that the round trip issue #80 requires is
-//! actually completable: a profile minted by `init` (whose
+//! This is the live, on-chain proof that the round trip is completable: a
+//! profile written by `init` (whose
 //! `mcp_signer_default.account` starts as the placeholder `"default"`, not a
 //! G-strkey) can enroll a signer via `enroll-signer` and then sign and submit
 //! a real transaction — driven as a subprocess against the real
@@ -22,60 +22,37 @@
 //!    operation used as the proof-of-signing step requires one).
 //! 2. `stellar-agent profile init --profile <name> --network testnet --engine
 //!    noop` is spawned. `noop` is used so the round trip does not also need
-//!    the unrelated V1 owner-key/attestation-key ceremony —
-//!    `enroll-signer` (the command under test) is engine-agnostic. The audit
-//!    chain-root key IS required on every engine, so this test exercises
-//!    `rotate-audit-key` regardless of the `noop` choice.
+//!    the unrelated V1 owner-key and policy ceremony; `enroll-signer` (the
+//!    command under test) is engine-agnostic. The run creates the audit,
+//!    nonce and attestation keys and has no terminal, so it enrolls no signer.
 //! 3. The written profile TOML is asserted to hold the placeholder
-//!    `mcp_signer_default.account = "default"` — the exact value an
-//!    `init`-minted profile carries before any signer is enrolled. The
-//!    TOML's `audit_log_path` field is then rewritten in place to a path
-//!    inside this test's own tempdir (see "Audit-log isolation" below).
+//!    `mcp_signer_default.account = "default"`, the value a profile carries
+//!    before any signer is enrolled.
 //! 4. `stellar-agent profile enroll-signer --profile <name> --secret-env
 //!    <VAR>` is spawned with the signer's `S...` seed set only on that
-//!    subprocess's environment. The production write path (`enroll_signer.rs`)
-//!    writes the seed to the selected store and rewrites the profile TOML's
-//!    `mcp_signer_default.account` from the placeholder to the derived
-//!    G-strkey — the completeness fix under test.
-//! 5. Negative proof of the fail-closed audit-pre-flight gate: `stellar-agent
-//!    trustline` is spawned against a never-funded, freshly-generated issuer
-//!    — BEFORE `rotate-audit-key` runs, the profile's audit chain-root key is
-//!    still unminted. The command must refuse `audit.chain_key_unavailable`.
-//!    Because the pre-flight fires before any RPC call in `trustline.rs`, an
-//!    issuer that could never resolve on-chain proves no RPC round-trip was
-//!    needed to reach this refusal (a real fetch against it would surface a
-//!    different, RPC-shaped error instead).
-//! 6. `stellar-agent profile rotate-audit-key <name>` is spawned to mint the
-//!    audit chain-root key. The audit key's keyring entry is added to the
-//!    cleanup guard once its coordinate is known (deterministic from the
-//!    profile name, so it is known up front).
-//! 7. `stellar-agent trustline --profile <name> --from <signer_g> --asset
-//!    <code>:<issuer_g>` is spawned with NO secret-env flag, this time
-//!    against a real Friendbot-funded issuer: it resolves the signer purely
-//!    through the profile and store coordinate `enroll-signer` populated,
-//!    and now proceeds past the audit pre-flight. A cheap classic
+//!    subprocess's environment. It writes the seed to the selected store and
+//!    replaces the placeholder in the profile TOML by the derived G-strkey.
+//! 5. `stellar-agent trustline --profile <name> --from <signer_g> --asset
+//!    <code>:<issuer_g>` is spawned with NO secret-env flag against a
+//!    Friendbot-funded issuer. It resolves the signer purely through the
+//!    profile and the store coordinate `enroll-signer` populated, and passes
+//!    the audit pre-flight with the key `init` created. A cheap classic
 //!    `ChangeTrust` is used as the "tiny funded testnet signing operation".
-//! 8. The profile's (tempdir-scoped) audit log file is read back and asserted
-//!    to contain a `value_action_pending` row for this trustline's redacted
-//!    transaction hash. The row proves that the pending audit row the
-//!    fail-closed pre-flight guards was written before the send.
+//! 6. The profile's audit log is read back and asserted to contain a
+//!    `value_action_pending` row for this trustline's redacted transaction
+//!    hash. The row proves that the pending audit row the fail-closed
+//!    pre-flight guards was written before the send.
 //!
-//! # Audit-log isolation
-//!
-//! An unset `audit_log_path` resolves to the per-profile
-//! `default_audit_log_path_for(name)` under the shared marked home. Step 3
-//! rewrites the persisted `audit_log_path` field to pin the exact file read
-//! by the final row assertion. The fixture owns that home until every child
-//! and in-process store operation has finished.
+//! The refusal of a profile without an audit key is offline coverage of the
+//! `cli` test binary.
 //!
 //! # Cleanup
 //!
-//! The enrolled signer keyring entry AND the rotated audit-key keyring entry
-//! are deleted by an RAII guard that runs on every exit path (success,
-//! assertion failure, or early return) so a panicking assertion never leaks a
-//! keyring entry — belt-and-suspenders on top of the per-run unique profile
-//! name. The profile TOML and the redirected audit log both live inside the
-//! test's own `StateSandbox`, which removes its directory on drop.
+//! The keyring entries `init` and `enroll-signer` write are deleted by an RAII
+//! guard that runs on every exit path (success, assertion failure, or early
+//! return), so a panicking assertion never leaks an entry. The profile name is
+//! unique per run in addition. The profile TOML and the audit log both live
+//! inside the test's own `StateSandbox`, which removes its directory on drop.
 //!
 //! # Storage route
 //!
@@ -107,8 +84,11 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use rand_core::OsRng;
+use stellar_agent_core::audit_log::log_path_sha256;
 use stellar_agent_core::audit_log::schema::EventKind;
 use stellar_agent_core::audit_log::test_helpers::verified_audit_entries_from_path;
+use stellar_agent_core::audit_log::tip_anchor::AuditKeyringEntries;
+use stellar_agent_core::profile::schema::{KeyringEntryRef, Profile, signer_identity_entry_ref};
 use stellar_agent_network::{Asset, StellarRpcClient, fetch_account};
 use zeroize::Zeroizing;
 
@@ -183,36 +163,59 @@ async fn wait_until_account_queryable(client: &StellarRpcClient, g_strkey: &str)
 // Signer keyring cleanup guard
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// RAII guard that deletes every keyring entry this test mints, on drop
+/// RAII guard that deletes every keyring entry this test writes, on drop
 /// (success, assertion panic, or early return alike), so a failed test run
 /// never leaves an entry in the selected store, in addition to
 /// [`unique_profile_name`]'s per-run namespacing.
 ///
-/// Holds the signer coordinate `enroll-signer` writes AND the audit
-/// chain-root coordinate `rotate-audit-key` writes. Both are deterministic
-/// from the profile name (`KeyringEntryRef::default_audit_key`), so both are
-/// known up front and the guard can be constructed once, before either
-/// subprocess has actually minted anything — deleting a not-yet-existing
-/// entry is a harmless no-op.
-struct KeyringCleanupGuard {
-    signer_service: String,
-    signer_account: String,
-    audit_service: String,
-    audit_account: String,
+/// Every coordinate follows from the profile name and the signer address, so
+/// the guard is built before `init` runs and also covers a failed `init`. The
+/// audit coordinates depend on the active `STELLAR_AGENT_HOME`. Deleting an
+/// entry that does not exist is a harmless no-op.
+struct KeyringCleanupGuard(Vec<KeyringEntryRef>);
+
+impl KeyringCleanupGuard {
+    fn new(name: &str, signer_g: &str) -> Self {
+        let mut signer = KeyringEntryRef::default_signer(name);
+        let nonce = KeyringEntryRef::default_nonce(name);
+        let profile = Profile::builder_testnet_named(
+            name,
+            &signer.service,
+            &signer.account,
+            &nonce.service,
+            &nonce.account,
+        )
+        .build();
+        signer.account = signer_g.to_owned();
+        let audit = AuditKeyringEntries::for_path_digest(
+            &profile.audit_log_hash_chain_key_id,
+            &log_path_sha256(&profile.audit_log_path),
+        );
+        Self(vec![
+            signer_identity_entry_ref(&signer),
+            signer,
+            profile.audit_log_hash_chain_key_id,
+            KeyringEntryRef::default_audit_binding(name),
+            audit.tip_anchor,
+            audit.reanchor_counter,
+            audit.outbox_state,
+            audit.carrier_record,
+            nonce,
+            profile.attestation_key_id,
+        ])
+    }
 }
 
 impl Drop for KeyringCleanupGuard {
     fn drop(&mut self) {
         // Best-effort: a delete failure here must not mask the test's own
         // pass/fail outcome (Drop cannot propagate an error), and a leftover
-        // entry from a rare delete failure is harmless — the per-run unique
-        // profile name means it will never collide with a future run's own
-        // coordinate.
-        if let Ok(entry) = keyring_core::Entry::new(&self.signer_service, &self.signer_account) {
-            let _ = entry.delete_credential();
-        }
-        if let Ok(entry) = keyring_core::Entry::new(&self.audit_service, &self.audit_account) {
-            let _ = entry.delete_credential();
+        // entry from a rare delete failure is harmless: the per-run unique
+        // profile name means it never collides with another run's coordinate.
+        for coordinate in &self.0 {
+            if let Ok(entry) = keyring_core::Entry::new(&coordinate.service, &coordinate.account) {
+                let _ = entry.delete_credential();
+            }
         }
     }
 }
@@ -289,31 +292,6 @@ fn run_enroll_signer(home: &Path, profile: &str, s_strkey: &str) -> serde_json::
     })
 }
 
-/// Spawns `stellar-agent profile rotate-audit-key <profile>` and returns the
-/// parsed JSON envelope.
-fn run_rotate_audit_key(home: &Path, profile: &str) -> serde_json::Value {
-    let bin_path = env!("CARGO_BIN_EXE_stellar-agent");
-    stellar_agent_test_support::sandbox::mark_sandbox(home).expect("mark fixture directory");
-    let output = acceptance_storage::command(bin_path, home, None)
-        .args(["profile", "rotate-audit-key", profile])
-        .env("STELLAR_AGENT_HOME", home)
-        .output()
-        .expect("stellar-agent profile rotate-audit-key subprocess must spawn");
-
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let exit_code = output.status.code().unwrap_or_else(|| {
-        panic!("profile rotate-audit-key must exit with a status code; stderr={stderr}")
-    });
-    assert_eq!(
-        exit_code, 0,
-        "rotate-audit-key must succeed; stdout={stdout} stderr={stderr}"
-    );
-    serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
-        panic!("profile rotate-audit-key stdout must be valid JSON ({e}): {stdout}")
-    })
-}
-
 /// Spawns `stellar-agent trustline` with NO secret-env flag — it must resolve
 /// its signer purely through the profile's (just-enrolled) keyring
 /// coordinate — and returns `(exit_code, stdout_json_envelope)`.
@@ -369,7 +347,7 @@ fn run_trustline(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `profile init` -> `profile enroll-signer` -> a real signing operation: the
-/// full round trip an `init`-minted profile must support end to end.
+/// full round trip a profile written by `init` must support end to end.
 #[tokio::test]
 #[serial_test::serial]
 async fn profile_init_then_enroll_signer_enables_a_real_signing_operation() {
@@ -409,6 +387,7 @@ async fn profile_init_then_enroll_signer_enables_a_real_signing_operation() {
             .to_owned();
 
     // ── Step 1: `profile init` via the production binary ─────────────────────
+    let _keyring_cleanup_guard = KeyringCleanupGuard::new(&profile_name, &signer_g);
     let init_envelope = run_profile_init(home.path(), &profile_name);
     assert_eq!(
         init_envelope["ok"].as_bool(),
@@ -430,35 +409,13 @@ async fn profile_init_then_enroll_signer_enables_a_real_signing_operation() {
         "profile init must write the profile file under STELLAR_AGENT_HOME"
     );
     let raw_before_enroll = std::fs::read_to_string(&profile_path).unwrap();
-    let mut doc_before: toml::Value =
-        toml::from_str(&raw_before_enroll).expect("the init-minted profile must be parseable TOML");
+    let profile: Profile =
+        toml::from_str(&raw_before_enroll).expect("the profile `init` writes must parse");
     assert_eq!(
-        doc_before["mcp_signer_default"]["account"].as_str(),
-        Some("default"),
-        "an init-minted profile's mcp_signer_default.account must start as the \
-         placeholder \"default\": {raw_before_enroll}"
+        profile.mcp_signer_default.account, "default",
+        "mcp_signer_default.account must start as the placeholder \"default\": \
+         {raw_before_enroll}"
     );
-
-    // Redirect `audit_log_path` to a path inside this test's own tempdir
-    // before any subprocess reads the profile — see the module doc's
-    // "Audit-log isolation" section for why: the unset default is a SINGLE
-    // file shared by every profile on the host, not a per-profile path.
-    let audit_log_path = home.path().join(format!("{profile_name}-audit.jsonl"));
-    doc_before["audit_log_path"] = toml::Value::String(audit_log_path.display().to_string());
-    std::fs::write(
-        &profile_path,
-        toml::to_string_pretty(&doc_before).expect("re-serialise the patched profile TOML"),
-    )
-    .expect("write the patched profile TOML back");
-
-    let signer_service = format!("stellar-agent-signer-{profile_name}");
-    let audit_service = format!("stellar-agent-audit-{profile_name}");
-    let _keyring_cleanup_guard = KeyringCleanupGuard {
-        signer_service: signer_service.clone(),
-        signer_account: signer_g.clone(),
-        audit_service,
-        audit_account: "default".to_owned(),
-    };
 
     // ── Step 2: `profile enroll-signer` via the production binary ────────────
     let enroll_envelope = run_enroll_signer(home.path(), &profile_name, &signer_s_strkey);
@@ -478,8 +435,8 @@ async fn profile_init_then_enroll_signer_enables_a_real_signing_operation() {
         "enroll-signer must report the derived signer address: {enroll_envelope}"
     );
 
-    // The completeness fix under test: enroll-signer rewrote the profile TOML
-    // from the placeholder to the derived G-strkey.
+    // enroll-signer replaced the placeholder in the profile TOML by the
+    // derived G-strkey.
     let raw_after_enroll = std::fs::read_to_string(&profile_path).unwrap();
     assert!(
         raw_after_enroll.contains(&format!("account = \"{signer_g}\"")),
@@ -487,46 +444,7 @@ async fn profile_init_then_enroll_signer_enables_a_real_signing_operation() {
          {raw_after_enroll}"
     );
 
-    // ── Step 3 (negative proof): refuse BEFORE the audit key is minted ───────
-    // The signer is enrolled but `rotate-audit-key` has not run yet, so the
-    // profile's audit chain-root key is still unminted. A never-funded
-    // issuer proves this refuses before any RPC round-trip: reaching the
-    // issuer-flags fetch with an issuer that cannot resolve on-chain would
-    // surface a different, RPC-shaped error, not `audit.chain_key_unavailable`.
-    let (never_funded_issuer_g, _unused_seed) = fresh_keypair();
-    let unminted_asset_arg = format!("{PROOF_ASSET_CODE}:{never_funded_issuer_g}");
-    let (preflight_exit_code, preflight_envelope) =
-        run_trustline(home.path(), &profile_name, &signer_g, &unminted_asset_arg);
-    assert_eq!(
-        preflight_exit_code, 1,
-        "trustline must refuse before the audit key is minted: {preflight_envelope}"
-    );
-    assert_eq!(
-        preflight_envelope["ok"].as_bool(),
-        Some(false),
-        "the pre-flight refusal envelope must be ok=false: {preflight_envelope}"
-    );
-    assert_eq!(
-        preflight_envelope["error"]["code"].as_str(),
-        Some("audit.chain_key_unavailable"),
-        "trustline must refuse audit.chain_key_unavailable before the audit key is \
-         minted: {preflight_envelope}"
-    );
-
-    // ── Step 4: `profile rotate-audit-key` mints the audit chain-root key ────
-    let rotate_envelope = run_rotate_audit_key(home.path(), &profile_name);
-    assert_eq!(
-        rotate_envelope["ok"].as_bool(),
-        Some(true),
-        "rotate-audit-key envelope must be ok=true: {rotate_envelope}"
-    );
-    assert_eq!(
-        rotate_envelope["data"]["rotated"].as_bool(),
-        Some(true),
-        "rotate-audit-key must report rotated=true: {rotate_envelope}"
-    );
-
-    // ── Step 5: prove the enrolled signer resolves — a real signing operation ─
+    // ── Step 3: prove the enrolled signer resolves — a real signing operation ─
     // The issuer account must exist on-chain: the trustline command's
     // fail-closed clawback gate fetches the issuer's account flags and
     // refuses when the fetch fails, so an unfunded issuer cannot be used.
@@ -539,8 +457,7 @@ async fn profile_init_then_enroll_signer_enables_a_real_signing_operation() {
         run_trustline(home.path(), &profile_name, &signer_g, &asset_arg);
     assert_eq!(
         exit_code, 0,
-        "trustline must succeed once the signer is enrolled and the audit key is \
-         minted: {trustline_envelope}"
+        "trustline must succeed once the signer is enrolled: {trustline_envelope}"
     );
     assert_eq!(
         trustline_envelope["ok"].as_bool(),
@@ -573,9 +490,9 @@ async fn profile_init_then_enroll_signer_enables_a_real_signing_operation() {
         account_after.balances
     );
 
-    // The pending row retains the submission identity.
-    // row (the fail-closed pre-flight guards exactly this row) ───────────────
-    let audit_entries = verified_audit_entries_from_path(&audit_log_path);
+    // The pending row retains the submission identity. The fail-closed
+    // pre-flight guards exactly this row.
+    let audit_entries = verified_audit_entries_from_path(&profile.audit_log_path);
     assert!(
         audit_entries
             .iter()
@@ -596,6 +513,6 @@ async fn profile_init_then_enroll_signer_enables_a_real_signing_operation() {
         found_row,
         "the audit log at {} must contain a value_action_pending row for \
          stellar_trustline with transaction_hash_redacted {redacted_tx_hash}: {audit_entries:?}",
-        audit_log_path.display()
+        profile.audit_log_path.display()
     );
 }

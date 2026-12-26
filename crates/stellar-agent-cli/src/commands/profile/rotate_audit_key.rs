@@ -23,8 +23,9 @@
 //! happens to open a new file, the verb's own or a drained consent row, has its
 //! chain root brought onto the new key by the same pass.  The writer appends
 //! nothing after it.  The re-sign pass reads the replacement key from the
-//! keyring after persistence.  If re-signing fails partway (some sidecars carry
-//! the new key, some the old), re-running the command converges: the re-sign
+//! keyring after persistence.  If that read or the re-sign fails, some or all
+//! sidecars still carry the old key.  Both refuse with
+//! `audit.resign_incomplete`, and re-running the command converges: the re-sign
 //! step recomputes every sidecar deterministically.
 //!
 //! The lock acquisition also runs the audit log's tip-anchor check, before the
@@ -67,7 +68,8 @@
 //!   "data": {
 //!     "profile": "default",
 //!     "rotated": true,
-//!     "key_kind": "hmac_32_bytes"
+//!     "key_kind": "hmac_32_bytes",
+//!     "sidecars_resigned": 1
 //!   },
 //!   "request_id": "..."
 //! }
@@ -81,8 +83,8 @@
 use clap::{ArgGroup, Args};
 use serde::Serialize;
 use stellar_agent_core::audit_log::{
-    AuditWriter, BindingCheck, BindingHistory, KeyPurpose, SidecarResignError, WriterError,
-    audit_writer_refusal, resign_chain_root_sidecars, verify::VerifyError, verify_entry_tags,
+    AuditWriter, BindingCheck, BindingHistory, KeyPurpose, WriterError, audit_writer_refusal,
+    resign_chain_root_sidecars, verify::VerifyError, verify_entry_tags,
 };
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::{
@@ -126,7 +128,7 @@ fn open_locked_audit_writer(
 /// Every key-read failure other than an absent entry, through
 /// [`unusable_stored_key`]. The caller reads the key before any binding, key
 /// or log write, so such a failure leaves all three unchanged.
-fn existing_audit_key(
+pub(super) fn existing_audit_key(
     profile: &Profile,
     profile_name: &str,
 ) -> Result<Option<Zeroizing<[u8; 32]>>, WalletError> {
@@ -147,9 +149,9 @@ fn existing_audit_key(
 /// Opened directly rather than through `AuditWriterRegistry` because the
 /// registry pins one `(path, key)` pair per profile name for the process
 /// lifetime: rotation changes the key mid-process, and a cached registration
-/// made under the old key would refuse every later acquisition.  This verb is
-/// the sole audit-writer user in its own process, so there is nothing for a
-/// registry entry to share with.
+/// made under the old key would refuse every later acquisition.  The rotation
+/// is therefore the first audit-writer user of its process; `profile init`
+/// opens the registry's writer only after it, under the new key.
 ///
 /// A missing chain-root key (`hmac_key` is `None`) opens unkeyed and passes
 /// `NotRecorded` to the anchor check, allowing the first key to be minted. A
@@ -224,6 +226,11 @@ fn key_not_rotated(profile_name: &str) -> String {
     )
 }
 
+/// Where a refusal points an operator who has no copy of the audit key: the
+/// section moves the log aside and starts a new one.
+pub(super) const LOST_AUDIT_KEY_RUNBOOK: &str =
+    "see docs/maintainers/audit-log-recovery.md section 10";
+
 /// The refusal for a stored audit key this verb cannot read or decode.
 ///
 /// Rotation never writes over a key it cannot read: the entry may hold the key
@@ -242,8 +249,8 @@ fn unusable_stored_key(error: WalletError, profile_name: &str) -> WalletError {
         "investigate; if the stored audit key is corrupt, restore it from a copy of its keyring \
          entry: a log under entry tags takes rows only under its own key, and \
          `stellar-agent profile rotate-audit-key {profile_name}` mints a key only for a log \
-         without entry tags, once the entry is removed; without a copy, see \
-         docs/maintainers/audit-log-recovery.md section 10"
+         without entry tags, once the entry is removed; without a copy, \
+         {LOST_AUDIT_KEY_RUNBOOK}"
     );
     match error {
         WalletError::Internal(InternalError::UnexpectedState { detail }) => {
@@ -312,12 +319,12 @@ struct RotateAuditKeyData {
     sidecars_resigned: usize,
 }
 
-/// Maps a re-sign failure to an operator-actionable error stating that the key
-/// rotated but the log is not yet verifiable under it, and a re-run converges.
-fn resign_failure_error(e: &SidecarResignError) -> WalletError {
+/// The refusal of a `step` that failed after the key write: the new key is
+/// stored, the log does not yet verify under it, and a re-run converges.
+fn resign_failure_error(step: &str, cause: &dyn std::fmt::Display) -> WalletError {
     WalletError::Internal(InternalError::UnexpectedState {
         detail: format!(
-            "audit.resign_incomplete: audit key rotated but chain-root re-sign failed ({e}); \
+            "audit.resign_incomplete: audit key rotated but {step} failed ({cause}); \
              re-run rotate-audit-key to converge"
         ),
     })
@@ -363,8 +370,8 @@ where
     }
 }
 
-/// The envelope the verb prints for `refusal`.
-fn refusal_envelope(refusal: &RotateRefusal) -> Envelope<()> {
+/// The envelope a command prints for `refusal`.
+pub(super) fn refusal_envelope(refusal: &RotateRefusal) -> Envelope<()> {
     match refusal {
         RotateRefusal::ProfileAccess(e) => {
             tracing::debug!(error = %e, "profile access refused");
@@ -391,7 +398,7 @@ fn refusal_envelope(refusal: &RotateRefusal) -> Envelope<()> {
 /// The profile-access refusal carries its own envelope shape, so the two cannot
 /// be folded into one error type. Returning the refusal rather than an exit code
 /// is what lets a test assert the code an operator would read.
-enum RotateRefusal {
+pub(super) enum RotateRefusal {
     /// The profile could not be loaded or did not reconcile against the name.
     ProfileAccess(ProfileAccessError),
     /// The log's entry tags failed under the key being replaced. Rendered
@@ -416,7 +423,8 @@ impl From<WalletError> for RotateRefusal {
     }
 }
 
-/// Performs the rotation and returns what the verb renders.
+/// Loads the profile, replaces its audit key and returns what the verb
+/// renders.
 fn rotate<LoadProfile, InitKeyring>(
     args: &RotateAuditKeyArgs,
     load_profile: LoadProfile,
@@ -439,6 +447,36 @@ where
         RotationPreludeError::Wallet(e) => RotateRefusal::Wallet(e),
     })?;
 
+    let sidecars_resigned =
+        write_audit_key(&profile, args.profile_name(), "profile_rotate_audit_key")?;
+
+    // Info-level log omits the keyring service name to avoid leaking it.
+    tracing::info!("audit-log chain-root key rotated; chain-root sidecars re-signed under new key");
+    Ok(RotateAuditKeyData {
+        profile: args.profile_name().to_owned(),
+        rotated: true,
+        key_kind: "hmac_32_bytes",
+        sidecars_resigned,
+    })
+}
+
+/// Writes a new audit key at the coordinate of `profile`, brings its log onto
+/// the key and records the write under `tool`. Returns the number of re-signed
+/// chain-root sidecars.
+///
+/// The keyring store must be initialized, and no audit writer of the profile
+/// may be open in this process.
+///
+/// # Errors
+///
+/// Every refusal before the key write leaves the stored key as it is, and
+/// every [`WalletError::Auth`] is one of them. A failure after the key write is
+/// [`resign_failure_error`].
+pub(super) fn write_audit_key(
+    profile: &Profile,
+    profile_name: &str,
+    tool: &str,
+) -> Result<usize, RotateRefusal> {
     let entry_ref = &profile.audit_log_hash_chain_key_id;
 
     // ── Binding: checked before the writer opens, because opening creates the
@@ -448,7 +486,7 @@ where
     // profile names. An absent binding is recorded once the writer has opened,
     // so a refused open records none. The key rotates in place at the same
     // coordinate, so an equal binding stays as it is.
-    let binding = check_audit_binding(&profile, args.profile_name(), BindingCheck::CheckOnly)?;
+    let binding = check_audit_binding(profile, profile_name, BindingCheck::CheckOnly)?;
 
     // ── Step 0: take the audit writer's sidecar lock and hold it for the whole
     // rotation.  Re-signing walks the file chain and rewrites every `.root_hmac`
@@ -462,14 +500,14 @@ where
     // that was rolled back or truncated is refused here, leaving the profile's
     // key untouched and the operator free to investigate and run
     // `audit reanchor`.
-    let old_key = existing_audit_key(&profile, args.profile_name())?;
+    let old_key = existing_audit_key(profile, profile_name)?;
     let mut writer =
-        open_locked_audit_writer_with_key(&profile, args.profile_name(), binding, old_key.clone())
+        open_locked_audit_writer_with_key(profile, profile_name, binding, old_key.clone())
             .map_err(|e| {
                 tracing::warn!(error = %e, "rotate-audit-key: audit writer unavailable");
                 e
             })?;
-    check_audit_binding(&profile, args.profile_name(), BindingCheck::Enforce)?;
+    check_audit_binding(profile, profile_name, BindingCheck::Enforce)?;
 
     // ── Step 1: under the held lock, check the log's entry tags under the key
     // being replaced, BEFORE any key write.  The rekey row written below
@@ -488,7 +526,7 @@ where
     // no key would be left to authenticate it.  The refusal writes nothing.
     writer
         .require_anchor_current()
-        .map_err(|e| anchor_not_current(args.profile_name(), &e))?;
+        .map_err(|e| anchor_not_current(profile_name, &e))?;
 
     // ── Fence: before the key write, publish a generation line that no key
     // verifies in place of the drained queue.  Until step 4 publishes the
@@ -496,31 +534,28 @@ where
     // holds the old key is never told a row is queued that the new key's
     // drain would refuse.  A refused fence leaves the key unchanged.
     writer.fence_outbox_for_key_change().map_err(|e| {
-        crate::commands::audit::audit_writer_error(
-            &e,
-            "audit.writer_unavailable",
-            args.profile_name(),
-        )
+        crate::commands::audit::audit_writer_error(&e, "audit.writer_unavailable", profile_name)
     })?;
 
     // ── Step 3: persist the new chain-root key (destroys the old key).
-    rotate_hmac_like_key(entry_ref, "rotate_audit_key")?;
+    rotate_hmac_like_key(entry_ref, tool)?;
 
     // ── Step 4: switch the held writer to the new key.  Rotation does not
     // surface the generated bytes, so read the new key back from the keyring.
+    // A failed read leaves the state of a failed re-sign and refuses like one.
     // With tags in force the writer appends `audit_entry_tags_rekeyed
-    // { cause: rotation }`, tagged under the new key.  Non-fatal: the key is
-    // switched either way. The next keyed open appends
+    // { cause: rotation }`, tagged under the new key.  A failed append is
+    // non-fatal: the key is switched either way. The next keyed open appends
     // `audit_entry_tags_rekeyed { cause: open_repair }` and refuses with
     // `audit.history_unverified` until a rerun of `rotate-audit-key` re-signs
     // every root.
-    let new_key = load_audit_hmac_key(&profile, args.profile_name()).map_err(|e| {
+    let new_key = load_audit_hmac_key(profile, profile_name).map_err(|e| {
         tracing::error!(
             error = %e,
             "audit key rotated but could not be reloaded to re-sign sidecars; \
              re-run rotate-audit-key to converge"
         );
-        e
+        resign_failure_error("reading the new key back", &e)
     })?;
     let request_id = Uuid::new_v4().to_string();
     if let Err(e) = writer.switch_entry_tag_key(new_key.clone(), &request_id) {
@@ -537,8 +572,8 @@ where
     // onto the new key in one pass.
     emit_keyring_key_written_with_writer(
         &mut writer,
-        args.profile_name(),
-        "profile_rotate_audit_key",
+        profile_name,
+        tool,
         KeyPurpose::AuditHashChainHmac,
         entry_ref,
         None,
@@ -570,18 +605,9 @@ where
                 "audit key rotated but chain-root re-sign failed; \
                  re-run rotate-audit-key to converge"
             );
-            resign_failure_error(&e)
+            resign_failure_error("chain-root re-sign", &e)
         })?;
-    drop(writer);
-
-    // Info-level log omits the keyring service name to avoid leaking it.
-    tracing::info!("audit-log chain-root key rotated; chain-root sidecars re-signed under new key");
-    Ok(RotateAuditKeyData {
-        profile: args.profile_name().to_owned(),
-        rotated: true,
-        key_kind: "hmac_32_bytes",
-        sidecars_resigned,
-    })
+    Ok(sidecars_resigned)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2288,6 +2314,91 @@ mod tests {
         let key = load_audit_hmac_key(&profile, name).expect("load the key");
         let verified = verify_log(&profile.audit_log_path, Some(&key)).expect("the log verifies");
         assert!(verified.entry_tags_verified, "{verified:?}");
+    }
+
+    /// A new key that cannot be read back refuses as a failed re-sign does. The
+    /// key is written, and the rerun that the message names repairs the log.
+    #[test]
+    #[serial]
+    fn a_key_that_cannot_be_read_back_is_repaired_by_the_rerun() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        use std::sync::{Arc, Mutex};
+
+        use stellar_agent_core::audit_log::verify_log;
+        use stellar_agent_core::profile::schema::KeyringEntryRef;
+        use stellar_agent_network::keyring::read_keyring_string;
+        use stellar_agent_test_support::keyring_mock::{
+            ReadHook, inject_error, install_with_read_hooks,
+        };
+
+        let name = "rotate-read-back";
+        let entry = KeyringEntryRef::default_audit_key(name);
+        // While this holds the old key, the first read that finds another one fails.
+        let replaced: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let hook = {
+            let replaced = Arc::clone(&replaced);
+            let entry = entry.clone();
+            move || {
+                // The read below runs this hook again, which finds the lock held.
+                let Ok(mut old) = replaced.try_lock() else {
+                    return;
+                };
+                if old.is_none() {
+                    return;
+                }
+                let current = read_keyring_string(&entry).unwrap();
+                if old.take_if(|old| current.as_ref() != Some(old)).is_some() {
+                    inject_error(
+                        &entry.service,
+                        &entry.account,
+                        keyring_core::Error::PlatformFailure("read back refused".into()),
+                    )
+                    .unwrap();
+                }
+            }
+        };
+        install_with_read_hooks(vec![ReadHook::new(
+            &entry.service,
+            &entry.account,
+            Arc::new(hook),
+        )])
+        .expect("mock keyring store");
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let profile = tagged_profile(name, dir.path());
+        let old_key = read_keyring_string(&entry).expect("read the old key");
+        replaced.lock().unwrap().clone_from(&old_key);
+
+        let args = RotateAuditKeyArgs::for_profile(name);
+        let cloned_profile = profile.clone();
+        let Err(RotateRefusal::Wallet(error)) =
+            rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(()))
+        else {
+            panic!("a failed read back must refuse");
+        };
+        assert_eq!(error.code(), "internal.unexpected_state");
+        let message = error.message();
+        assert!(
+            message.contains(
+                "audit.resign_incomplete: audit key rotated but reading the new key back failed \
+                 (keyring operation failed: "
+            ) && message.ends_with("; re-run rotate-audit-key to converge"),
+            "{message}"
+        );
+        let new_key = read_keyring_string(&entry).expect("read the new key");
+        assert!(
+            new_key.is_some() && new_key != old_key,
+            "the key is written"
+        );
+
+        rotate_succeeds(&profile, name);
+        let key = load_audit_hmac_key(&profile, name).expect("load the key");
+        let verified = verify_log(&profile.audit_log_path, Some(&key)).expect("the log verifies");
+        assert!(
+            verified.hmac_verified && verified.entry_tags_verified,
+            "{verified:?}"
+        );
     }
 
     /// A log under entry tags takes no first mint: with its key entry

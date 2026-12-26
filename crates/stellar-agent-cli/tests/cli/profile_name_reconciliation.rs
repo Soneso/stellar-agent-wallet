@@ -1005,9 +1005,10 @@ fn a_malformed_profile_reports_a_validation_code_and_keeps_its_cause() {
     assert!(!run.stderr.contains("i109-malformed"));
 }
 
-/// Both engines mint the audit key before signer enrollment, then the nonce key.
+/// On both engines the signer that was not enrolled is the first step left, and
+/// no step creates a key of the wallet.
 #[test]
-fn init_next_steps_put_audit_key_before_signer_enrollment_on_both_engines() {
+fn init_next_steps_start_with_signer_enrollment_on_both_engines() {
     for engine in ["v1", "noop"] {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let run = run_cli(
@@ -1024,15 +1025,16 @@ fn init_next_steps_put_audit_key_before_signer_enrollment_on_both_engines() {
         assert_eq!(run.code, 0, "{} {}", run.stdout, run.stderr);
         let envelope = run.json();
         let steps = envelope["data"]["next_steps"].as_array().unwrap();
-        for (index, verb) in ["rotate-audit-key", "enroll-signer", "rotate-nonce-key"]
-            .iter()
-            .enumerate()
-        {
-            assert!(
-                steps[index].as_str().unwrap().contains(verb),
-                "{engine} requires {verb} at position {index}: {steps:?}"
-            );
-        }
+        assert!(
+            steps[0].as_str().unwrap().contains("enroll-signer"),
+            "{engine}: {steps:?}"
+        );
+        assert!(
+            steps
+                .iter()
+                .all(|step| !step.as_str().unwrap().contains("rotate-")),
+            "{engine}: {steps:?}"
+        );
     }
 }
 

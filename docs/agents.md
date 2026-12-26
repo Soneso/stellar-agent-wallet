@@ -477,7 +477,7 @@ also blocks in every mode.
   keep data: a value-moving row records each leg's amount, asset, and redacted
   destination.
 - A commit/submit tool refuses `audit.chain_key_unavailable` if the profile's audit
-  chain-root key was never minted (an `init`-minted profile, before the operator runs
+  chain-root key was never minted (such as a migrated profile, before the operator runs
   `rotate-audit-key`). This is an operator setup gap, not agent misuse: report the
   error back and stop retrying until the operator has minted the key.
 

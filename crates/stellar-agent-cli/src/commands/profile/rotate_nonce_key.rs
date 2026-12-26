@@ -118,19 +118,8 @@ where
         }
     };
 
-    // Rotate the nonce key.
-    match stellar_agent_nonce::rotate_nonce_key(&profile) {
+    match write_nonce_key(&profile, args.profile_name(), "profile_rotate_nonce_key") {
         Ok(()) => {
-            let request_id = Uuid::new_v4().to_string();
-            emit_keyring_key_written(
-                &profile,
-                args.profile_name(),
-                "profile_rotate_nonce_key",
-                KeyPurpose::NonceHmac,
-                &profile.mcp_nonce_key_alias,
-                None,
-                &request_id,
-            );
             render::render_json(&Envelope::ok(RotateNonceKeyData {
                 profile: args.profile_name().to_owned(),
                 rotated: true,
@@ -142,6 +131,28 @@ where
             1
         }
     }
+}
+
+/// Writes a new nonce key at the coordinate of `profile` and records it in
+/// the audit log under `tool`.
+///
+/// Nonces minted under a key it replaces no longer verify.
+pub(super) fn write_nonce_key(
+    profile: &Profile,
+    profile_name: &str,
+    tool: &str,
+) -> Result<(), WalletError> {
+    stellar_agent_nonce::rotate_nonce_key(profile)?;
+    emit_keyring_key_written(
+        profile,
+        profile_name,
+        tool,
+        KeyPurpose::NonceHmac,
+        &profile.mcp_nonce_key_alias,
+        None,
+        &Uuid::new_v4().to_string(),
+    );
+    Ok(())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -232,7 +232,7 @@ fn every_signer_building_file_checks_the_halt_marker() {
         }
         let enrollment: Option<&[&str]> = match name.as_str() {
             "commands/profile/enroll_signer.rs" => {
-                Some(&["run_with_dependencies", "keyring_seed_public_key"])
+                Some(&["check_signer_secret", "keyring_seed_public_key"])
             }
             "commands/profile/enroll_owner_key.rs" => Some(&["run_with_dependencies"]),
             _ => None,
@@ -248,7 +248,7 @@ fn every_signer_building_file_checks_the_halt_marker() {
                 .collect();
             assert_eq!(
                 authors, expected,
-                "only the enrollment entry and its stored-seed check derive a key: {name}"
+                "only the check of an enrolled secret and the stored-seed check derive a key: {name}"
             );
             continue;
         }

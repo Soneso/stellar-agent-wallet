@@ -2,7 +2,8 @@
 //!
 //! Parent module for all profile-management subcommands.  Provides:
 //!
-//! - [`init`]: create and persist a new profile TOML.
+//! - [`init`]: create a profile file, the audit, commit-nonce and attestation
+//!   keys, and, with a secret key at hand, enroll the signer.
 //! - [`list`]: list known profile names from the OS-conventional profile directory.
 //! - [`show`]: print a profile's resolved configuration (excluding keyring
 //!   secrets, which are never stored in the TOML).
@@ -108,14 +109,14 @@ pub(crate) enum ProfileSubcommand {
     /// Bind a named protected profile to this installation and signed policy.
     #[command(visible_alias = "enable-mainnet")]
     EnableProtections(enable_protections::EnableProtectionsArgs),
-    /// Create and persist a new profile TOML.
+    /// Create a profile with its wallet keys and, optionally, its signer.
     ///
-    /// Mints a profile with per-profile-derived keyring entry
-    /// references and writes it to `<profile_dir>/<name>.toml`. Mints no key
-    /// material and emits no audit row; the key-writing commands
-    /// (`enroll-signer`, `enroll-owner-key`, `enroll-rpc-credential`, the
-    /// `rotate-*` subcommands) do that. Refuses if the named profile already
-    /// exists, or if `--network mainnet` is selected without an explicit
+    /// Writes `<profile_dir>/<name>.toml` with per-profile keyring entry
+    /// references, then creates the audit, commit-nonce and attestation keys the
+    /// keyring does not hold yet. `--secret-env`, or the hidden prompt at a
+    /// terminal, also enrolls the signer. The same command finishes an
+    /// interrupted run. Refuses if the named profile already exists with other
+    /// content, or if `--network mainnet` is selected without an explicit
     /// `--rpc-url`. Protected testnet uses schema 3; other profiles use schema 2.
     /// For protected V1 profiles it also writes the
     /// policy body of a spending preset and previews its bounds on stderr

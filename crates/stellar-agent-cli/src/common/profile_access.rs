@@ -355,8 +355,8 @@ pub(crate) fn profile_access_envelope(err: &ProfileAccessError) -> Envelope<()> 
 ///
 /// A `ProfileOrigin::Persisted` profile fails closed on the first three
 /// conditions instead. An operator who authored a profile file, under either
-/// policy engine, is expected to have a working platform keyring and to have
-/// run `stellar-agent profile rotate-audit-key <name>`.
+/// policy engine, is expected to have a working platform keyring and an audit
+/// key, which `stellar-agent profile init` creates.
 pub(crate) use stellar_agent_core::profile::loader::ProfileOrigin;
 
 /// A persisted profile needs the platform keyring for audit and owner reads.

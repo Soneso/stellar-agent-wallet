@@ -111,8 +111,8 @@
 //! [`stellar_agent_network::audit_acquisition::for_origin`]
 //! BEFORE that signing/submission. For a persisted `<name>.toml` profile this
 //! fails closed with `audit.chain_key_unavailable` if the profile's audit
-//! chain-root HMAC key is not acquirable; an init-minted profile has no
-//! audit key until `stellar-agent profile rotate-audit-key <name>` mints one.
+//! chain-root HMAC key is not acquirable. `stellar-agent profile init` creates
+//! the key.
 //! For the synthesized zero-config profile the pre-flight stays fail-open
 //! (warn-only, no refusal), so an unauthored profile never blocks signing on a
 //! key-rotation step the operator never opted into. `--build-only` is exempt:

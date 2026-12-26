@@ -5906,7 +5906,6 @@ mod tests {
             profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
             stellar_agent_core::approval::protected_fixtures::set_fixture_oracle(&mut profile);
             loader::save_to_dir(name, &profile, &directory).unwrap();
-            command(&["profile", "rotate-audit-key", name]).await;
             command(&[
                 "profile",
                 "enroll-signer",
@@ -5934,8 +5933,6 @@ mod tests {
                 "PROVISION_OWNER_SEED",
             ])
             .await;
-            command(&["profile", "rotate-attestation-key", name]).await;
-            command(&["profile", "rotate-nonce-key", name]).await;
             let mut profile =
                 loader::load_from_dir_without_overlays(name, &directory, None).unwrap();
             let exported = crate::commands::approve::credential::tests::enroll_profile(

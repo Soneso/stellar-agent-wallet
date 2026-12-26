@@ -3622,6 +3622,7 @@ pub(crate) async fn run_attempt(
             return Err(refused("local_enrollment", "invalid"));
         }
         let local_inputs = inputs.local_control_copy(local_enrolled.credential.clone())?;
+        owned.register_before_init(&local_name, secrets.signer_public())?;
         call(
             "local_init",
             local_inputs.init_args(&local_name),
@@ -3644,11 +3645,7 @@ pub(crate) async fn run_attempt(
             &local_name,
             &local_inputs,
         )?;
-        for coordinate in
-            platform::coordinates(&local_profile, &local_name, secrets.signer_public())
-        {
-            owned.register(coordinate)?;
-        }
+        owned.register_profile(&local_profile, &local_name, secrets.signer_public())?;
         let policy_dir =
             loader::default_policy_dir().map_err(|_| refused("policy", "directory"))?;
         let local_policy_path = policy_dir.join(format!("{local_name}.toml"));
@@ -3738,6 +3735,7 @@ pub(crate) async fn run_attempt(
         }
 
         // Stage 2: signed-origin profile initialization + runner-local TLS configuration.
+        owned.register_before_init(&signed_name, secrets.signer_public())?;
         call("init", inputs.init_args(&signed_name), None, None)?;
         let signed_fragment = inputs.oracle_fragment();
         call(
@@ -3757,11 +3755,7 @@ pub(crate) async fn run_attempt(
         std::fs::write(&signed_profile_path, signed_raw)
             .map_err(|_| refused("profile", "write_failed"))?;
         let signed_profile = platform::load_configured(&signed_name, &inputs, false)?;
-        for coordinate in
-            platform::coordinates(&signed_profile, &signed_name, secrets.signer_public())
-        {
-            owned.register(coordinate)?;
-        }
+        owned.register_profile(&signed_profile, &signed_name, secrets.signer_public())?;
 
         // Stage 3: trust/admission controls & enrollment failures before signing.
         let trust_report = driver

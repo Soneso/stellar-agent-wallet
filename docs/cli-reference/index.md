@@ -303,9 +303,9 @@ Every signature must pass, and each signature set must have at least one: on a f
 
 `pay`, `claim`, sponsored `accounts create`, `trustline`, `trade`, `vault`, and
 `pool init` require the active profile's audit chain-root key before accessing signing keys
-or submitting transactions. A profile from `profile init` has the audit-log
-keyring coordinate but no key material. `profile rotate-audit-key <name>` mints
-the key. Until it runs, these verbs refuse with `audit.chain_key_unavailable`.
+or submitting transactions. `profile init` creates the key. On a profile without
+one, these verbs refuse with `audit.chain_key_unavailable` until
+`profile rotate-audit-key <name>` creates it.
 Build-only and simulate stages never reach this pre-flight because they neither
 sign nor submit.
 

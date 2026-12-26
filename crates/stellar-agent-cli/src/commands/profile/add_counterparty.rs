@@ -79,7 +79,7 @@ use crate::common::profile_access::{
 };
 use crate::common::render;
 use crate::common::spending_preview::{SpendingPreview, with_shown_preview};
-use crate::common::tty::stdin_and_stderr_are_terminals;
+use crate::common::tty::{HiddenLine, read_hidden_line, stdin_and_stderr_are_terminals};
 
 /// The code of a policy file or pin that changed after the preview.
 const CHANGED_DURING_EDIT: &str = "profile.policy_changed_during_edit";
@@ -203,18 +203,13 @@ pub(super) async fn run(args: &AddCounterpartyArgs) -> i32 {
             init_keyring: stellar_agent_network::keyring::init_platform_keyring_store,
             is_terminal: stdin_and_stderr_are_terminals,
             read_policy: |path: &Path| std::fs::read_to_string(path),
-            read_seed: read_owner_seed,
+            read_seed: read_hidden_line,
             sign: sign_with_seed_text,
             write_policy: atomic_write_string,
             stderr: &mut stderr,
         },
     )
     .await
-}
-
-/// Reads the owner seed from the terminal without echo.
-fn read_owner_seed() -> io::Result<Zeroizing<String>> {
-    rpassword::read_password().map(Zeroizing::new)
 }
 
 /// Renders a refusal, with the preview once one is shown, and returns `1`.
@@ -401,7 +396,7 @@ where
     InitKeyring: Fn() -> Result<(), WalletError>,
     IsTerminal: Fn() -> bool,
     ReadPolicy: FnMut(&Path) -> io::Result<String>,
-    ReadSeed: FnMut() -> io::Result<Zeroizing<String>>,
+    ReadSeed: FnMut(&str, &mut dyn Write) -> HiddenLine,
     Sign: AsyncFnOnce(
         Zeroizing<String>,
         MlockRequired,
@@ -429,7 +424,7 @@ where
     InitKeyring: Fn() -> Result<(), WalletError>,
     IsTerminal: Fn() -> bool,
     ReadPolicy: FnMut(&Path) -> io::Result<String>,
-    ReadSeed: FnMut() -> io::Result<Zeroizing<String>>,
+    ReadSeed: FnMut(&str, &mut dyn Write) -> HiddenLine,
     Sign: AsyncFnOnce(
         Zeroizing<String>,
         MlockRequired,
@@ -539,25 +534,20 @@ where
         if let Err(refusal) = recheck.revalidate(&load_profile, &mut read_policy) {
             return render_refusal(refusal, shown);
         }
-        if write!(stderr, "{SEED_PROMPT}")
-            .and_then(|()| stderr.flush())
-            .is_err()
-        {
-            return refuse(
+        let unread = |cause: &str| {
+            refuse(
                 PROMPT_REQUIRED,
-                "the owner seed prompt could not be written to stderr. The policy file is unchanged.",
+                format!(
+                    "the owner seed could not be read from the terminal: {cause}. The policy file \
+                     is unchanged."
+                ),
                 shown,
-            );
-        }
-        let seed = match read_seed() {
-            Ok(seed) => seed,
-            Err(_) => {
-                return refuse(
-                    PROMPT_REQUIRED,
-                    "the owner seed could not be read from the terminal. The policy file is unchanged.",
-                    shown,
-                );
-            }
+            )
+        };
+        let seed = match read_seed(SEED_PROMPT, stderr) {
+            Ok(Some(seed)) => seed,
+            Ok(None) => return unread("the input ended"),
+            Err(error) => return unread(&error.to_string()),
         };
         // The prompt can wait for minutes, so the state is checked again
         // before the seed is used.
@@ -1454,7 +1444,7 @@ mod tests {
             load,
             terminal,
             read_policy,
-            read_seed,
+            mut read_seed,
             before_sign,
             after_sign,
             write_policy,
@@ -1479,7 +1469,11 @@ mod tests {
                 init_keyring: || Ok::<(), WalletError>(()),
                 is_terminal: move || terminal,
                 read_policy,
-                read_seed,
+                read_seed: move |prompt: &str, out: &mut dyn Write| {
+                    crate::common::tty::read_hidden_line_with(prompt, out, || {
+                        read_seed().map(|seed| seed.to_string())
+                    })
+                },
                 sign: async move |seed: Zeroizing<String>,
                                   mlock: MlockRequired,
                                   ttl: u32,
@@ -2995,6 +2989,11 @@ mod tests {
         seams.read_seed = Box::new(|| Err(io::Error::other("no terminal")));
         let outcome = drive(&args(&account(7)), seams).await;
         outcome.refused(PROMPT_REQUIRED);
+        assert_eq!(
+            outcome.message(),
+            "the owner seed could not be read from the terminal: no terminal. The policy file is \
+             unchanged."
+        );
         assert_eq!(fixture.contents(), before);
     }
 

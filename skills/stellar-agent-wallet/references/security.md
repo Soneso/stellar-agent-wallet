@@ -493,8 +493,8 @@ authorization during mandatory re-simulation.
 MCP value-signing and commit/submit tools require the audit writer for persisted and synthesized profiles before signing-key access or submission.
 CLI value-moving signing verbs require it for persisted profiles. A verb that requires the writer
 refuses with `audit.chain_key_unavailable` if the profile's audit chain-root
-key was never minted. `profile init` mints the keyring coordinate only; run
-`profile rotate-audit-key <name>` to mint the key. `pay`, `claim`, and
+key was never minted. `profile init` creates the key; for a profile without
+one, `profile rotate-audit-key <name>` creates it. `pay`, `claim`, and
 `accounts create` fall back to a synthesized profile when no profile is named
 and no `default.toml` exists. That profile attempts keyed audit acquisition and tolerates an unavailable key or writer.
 A changed audit binding still refuses with `audit.log_binding_changed`. A

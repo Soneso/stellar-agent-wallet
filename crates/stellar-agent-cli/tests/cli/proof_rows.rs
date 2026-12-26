@@ -540,10 +540,7 @@ async fn approval_home(
     let home = IsolatedHome::new();
     let owner = Keypair::from_seed(OWNER_SEED);
     home.init_profile(PROFILE, &["--rpc-url", &rpc.uri()]);
-    home.rotate_audit_key(PROFILE);
-    home.rotate_nonce_key(PROFILE);
     home.enroll_owner_key(PROFILE, &owner);
-    home.rotate_attestation_key(PROFILE);
     let fields = if decision == "require_approval" {
         "ttl_secs = 600\nreason = \"operator review\"\n"
     } else {

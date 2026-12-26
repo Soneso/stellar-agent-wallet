@@ -1612,20 +1612,26 @@ pub enum ValidationError {
         source: crate::profile::schema::ProviderAttestationError,
     },
 
-    /// A profile-creation command refuses to overwrite an occupied destination.
+    /// A profile-creation command refuses a destination that is occupied or
+    /// cannot be inspected.
     ///
-    /// `stellar-agent profile init` never clobbers an existing `<name>.toml`:
-    /// the existence check happens before any write, and the write itself
-    /// uses `stellar_agent_core::profile::loader::save_new_to_dir`, whose
-    /// no-clobber persist repeats the refusal atomically. The operator must
-    /// choose a different `--profile` name or remove the existing file
-    /// explicitly.
+    /// `stellar-agent profile init` never replaces an existing `<name>.toml`.
+    /// It keeps a file whose bytes equal the one it would write, so the same
+    /// command can finish an interrupted setup, and refuses any other content.
+    /// A file or place that cannot be read counts as different, so this error
+    /// proves neither that a file exists nor that its content differs. The
+    /// comparison runs before any write, and again when the no-clobber write of
+    /// `stellar_agent_core::profile::loader::save_new_or_equal_to_dir` finds a
+    /// file. An enrollment that stopped after it pinned the signer's
+    /// address leaves such content: `stellar-agent profile enroll-signer`
+    /// finishes it. Otherwise the operator chooses a different `--profile` name,
+    /// or checks the file before removing it.
     ///
     /// # Wire code
     ///
     /// `"validation.profile_already_exists"`.
     #[error(
-        "the profile destination already exists; choose a different --profile name or remove the existing entry"
+        "a file for this profile already exists with other content, or the place of the file cannot be read; if only its signer is missing, run `stellar-agent profile enroll-signer --profile <NAME> --secret-env <VAR>`, otherwise choose a different --profile name, or check the file before you remove it"
     )]
     ProfileAlreadyExists,
 
@@ -1944,15 +1950,14 @@ pub enum ValidationError {
     /// A verb that writes audit rows refused because the profile's audit
     /// chain-root HMAC key could not be loaded from the platform keyring.
     ///
-    /// `stellar-agent profile init` mints the audit-log keyring-coordinate
-    /// REFERENCE only (no key material), so an init-minted profile has no
-    /// audit chain-root key until `stellar-agent profile rotate-audit-key`
-    /// mints one. That first mint applies only to a log without entry tags:
-    /// a log under entry tags takes rows only under its own key, so the
-    /// message sends a missing key on such a log to restoring it. A
-    /// stored key that cannot be read or decoded is refused by that verb too.
-    /// This is the fail-closed
-    /// pre-flight: the verb proves the audit writer is acquirable BEFORE any
+    /// `stellar-agent profile init` creates this key. It is missing when that
+    /// step failed, when the entry was removed, or when the profile file was
+    /// written by other means; `stellar-agent profile rotate-audit-key` then
+    /// mints one. That mint applies only to a log without entry tags: a log
+    /// under entry tags takes rows only under its own key, so the message sends
+    /// a missing key on such a log to restoring it. A stored key that cannot be
+    /// read or decoded is refused by `rotate-audit-key` too. This is the
+    /// fail-closed pre-flight: the verb proves the audit writer is acquirable BEFORE any
     /// signing key is touched or transaction submitted, refusing here instead
     /// of proceeding unaudited.
     ///

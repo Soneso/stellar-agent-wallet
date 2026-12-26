@@ -1952,7 +1952,7 @@ fn list_rules_refuses_a_mainnet_profile_named_by_the_environment() {
     }
 }
 
-/// On a V1 profile whose audit key is unminted, `--secondary-rpc-url`
+/// On a V1 profile without an audit key, `--secondary-rpc-url`
 /// reaches the audit pre-flight, which refuses before any endpoint is
 /// contacted. The profile's endpoint and the secondary flag name the same
 /// mock, so the zero-request assertion observes both.
@@ -1961,7 +1961,12 @@ async fn multicall_secondary_flag_reaches_writer_without_rpc_contact() {
     let rpc = wiremock::MockServer::start().await;
     let endpoint = rpc.uri();
     let home = crate::v1_ceremony::IsolatedHome::new();
-    home.init_profile("testnet", &["--rpc-url", &endpoint]);
+    crate::v1_ceremony::write_keyless_profile(
+        home.path(),
+        "testnet",
+        stellar_agent_core::profile::schema::PolicyEngineKind::V1,
+        &endpoint,
+    );
     home.write_multicall_registry(ACCOUNT_C);
     let mut args = multicall_base();
     args.extend(["--profile", "testnet", "--secondary-rpc-url", &endpoint]);

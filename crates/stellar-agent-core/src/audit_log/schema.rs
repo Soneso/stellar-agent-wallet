@@ -941,15 +941,17 @@ impl From<&crate::policy::v1::value::ValueLeg> for ValueLegRecord {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum KeyPurpose {
-    /// The MCP signer ed25519 seed (`profile enroll-signer`).
+    /// The MCP signer ed25519 seed (`profile init` and `profile enroll-signer`).
     McpSignerSeed,
     /// The policy-owner ed25519 public key (`profile enroll-owner-key`).
     OwnerPublicKey,
-    /// The nonce HMAC key (`profile rotate-nonce-key`).
+    /// The nonce HMAC key (`profile init` and `profile rotate-nonce-key`).
     NonceHmac,
-    /// The attestation HMAC key (`profile rotate-attestation-key`).
+    /// The attestation HMAC key (`profile init` and `profile
+    /// rotate-attestation-key`).
     AttestationHmac,
-    /// The audit-log hash-chain HMAC key (`profile rotate-audit-key`).
+    /// The audit-log hash-chain HMAC key (`profile init` and `profile
+    /// rotate-audit-key`).
     AuditHashChainHmac,
     /// The counterparty-cache HMAC key (`profile rotate-counterparty-key`).
     CounterpartyCacheHmac,

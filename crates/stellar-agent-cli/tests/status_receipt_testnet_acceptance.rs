@@ -164,7 +164,6 @@ async fn status_and_clear_select_a_real_testnet_payment() {
 
     let home = IsolatedHome::new();
     home.init_profile(LIVE_PROFILE, &["--rpc-url", TESTNET_RPC_URL]);
-    home.rotate_audit_key(LIVE_PROFILE);
     home.enroll_owner_key(LIVE_PROFILE, &owner);
     home.write_policy(
         LIVE_PROFILE,

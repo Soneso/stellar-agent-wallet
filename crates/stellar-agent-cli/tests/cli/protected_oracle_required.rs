@@ -296,6 +296,9 @@ fn protected_oracle_required_refuses_a_payment_of_an_enabled_installation_withou
     // The ceremony: the profile with its oracle, every key, the policy
     // bound to the nonce and signed by the owner, its pin, and the nonce.
     write_profile(home.path(), &endpoint.https_uri(), true);
+    home.rotate_audit_key(PROFILE);
+    home.rotate_nonce_key(PROFILE);
+    home.rotate_attestation_key(PROFILE);
     home.enroll_keys(PROFILE, &signer, &owner);
     let profile = home.load_profile(PROFILE);
     home.write_policy(

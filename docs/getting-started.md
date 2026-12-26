@@ -270,12 +270,12 @@ Flags:
 
 ## Pass a secret seed
 
-Signing commands read a secret seed from the environment variable that
-`--secret-env` names. Read the seed without echo, export it only for the
-commands that need it, and unset it afterward. A seed typed into a command line
-lands in the shell history file. `profile policy add-counterparty` prompts for
-the owner seed on the terminal without echo. It does not read the owner seed
-from an environment variable.
+Signing commands, and `profile init` with `--secret-env`, read a secret seed from
+the environment variable that `--secret-env` names. Read the seed without echo,
+export it only for the commands that need it, and unset it afterward. A seed
+typed into a command line lands in the shell history file. `profile policy
+add-counterparty` prompts for the owner seed on the terminal without echo. It
+does not read the owner seed from an environment variable.
 
 In bash or zsh, run this line on its own, paste the seed when prompted, and
 press Enter. It prints nothing while you paste:
@@ -433,18 +433,22 @@ To create a persistent profile, run `profile init`:
 stellar-agent profile init
 ```
 
-This writes `<profile_dir>/default.toml` with `engine = "v1"` (the default)
-and placeholder signer/nonce keyring coordinates. The full setup flow is:
+This writes `<profile_dir>/default.toml` with `engine = "v1"` (the default).
+It also creates the keys that only the wallet uses: the audit key, the nonce
+key, and the attestation key. At a terminal it asks for the secret key of the
+account that signs payments and does not show what you type. Enter the key to
+enroll the signer, or press Enter to enroll it later. `--secret-env <VAR>` reads
+the key from an environment variable instead.
 
-1. `profile init`: create the profile file (this step).
-2. `profile rotate-audit-key`: mint the audit chain-root key, required on every
-   engine. The key must exist before signer enrollment so its audit row is written.
-   Every signing verb refuses `audit.chain_key_unavailable` until this runs.
-3. [Create or select a testnet account](#create-and-fund-a-testnet-account), [set its seed](#pass-a-secret-seed), then [enroll the MCP signer](#enroll-the-mcp-signer).
-4. `stellar-agent profile rotate-nonce-key default`: mint the nonce key before
-   MCP payment simulation. Without it, simulation fails with `nonce.mint_failed`.
-5. For `v1`, run `profile enroll-owner-key`, then `profile rotate-attestation-key`.
-6. [Create the V1 policy file](#create-the-v1-policy-file), then run
+If the command stops after it wrote the profile, its message says what to do.
+The same command keeps the profile file and every key that exists, and creates
+the missing keys.
+
+These steps are left:
+
+1. If you skipped the signer, [create or select a testnet account](#create-and-fund-a-testnet-account), [set its seed](#pass-a-secret-seed), then [enroll the MCP signer](#enroll-the-mcp-signer).
+2. For `v1`, run `profile enroll-owner-key`.
+3. For `v1`, [create the V1 policy file](#create-the-v1-policy-file), then run
    `profile sign-policy`. See [Opt in to V1](profiles.md#opt-in-to-v1).
 
 Pass `--profile <NAME>` for a non-default profile, `--rpc-url <URL>` to
@@ -468,11 +472,9 @@ restoring it under a different file name does not create a second profile. Run
 
 On a `v1` profile, the MCP server starts once the owner key is enrolled and
 the owner-signed policy loads; until then it refuses and names what is
-missing. An approval also requires `profile rotate-attestation-key`. A testnet
-profile created with `--engine noop` supports server startup and read access at
-once. Mint the audit key with `profile rotate-audit-key` before `profile enroll-signer`
-so enrollment writes its audit row. Then run `profile rotate-nonce-key` before
-MCP payment simulation.
+missing. A testnet profile created with `--engine noop` supports server
+startup, read access, and payment simulation at once. It signs once its signer
+is enrolled.
 
 For reference, here is the shape a testnet profile takes after enrolling a
 signer (a minimal version-2 profile). It is shown here with `engine = "noop"` for a
@@ -514,17 +516,16 @@ engine = "noop"
 In `[mcp_signer_default]`, `account` is the signer's identity: it must be the
 G-strkey (public address) that the enrolled signer seed derives to. The MCP tools
 and the keyring-signing CLI verbs verify the loaded seed against this value, so a
-placeholder such as `"default"` never signs. A profile minted by `profile init`
-starts with that placeholder; running
-[`profile enroll-signer`](#enroll-the-mcp-signer) populates it automatically
-with the enrolled seed's derived address.
+placeholder such as `"default"` never signs. A profile without an enrolled
+signer holds that placeholder. `profile init` and
+[`profile enroll-signer`](#enroll-the-mcp-signer) replace it with the derived
+address of the seed they enroll.
 [Enroll the MCP signer](#enroll-the-mcp-signer) shows how to pin the signer
 identity to an address in advance. The `account` field on the other entries is
 only a keyring coordinate label and may stay `"default"`.
 
-The `[policy] engine` value is `noop` or `v1`. Both engines require
-`profile rotate-audit-key` before any signing verb proceeds. That
-requirement is independent of the policy engine.
+The `[policy] engine` value is `noop` or `v1`. On both engines every signing
+verb requires the audit key that `profile init` creates.
 
 - `noop`: on a standard testnet profile, the Noop engine allows every tool except
   `smart-account multicall`, which requires `v1` and refuses with `policy.engine_required`.
@@ -532,10 +533,10 @@ requirement is independent of the policy engine.
   Destructive tools refuse there with `policy.engine_required`.
   On mainnet, multicall refuses earlier with `network.mainnet_write_forbidden`.
 - `v1`: the V1 engine: a signature-verified, typed-criteria, first-match
-  default-deny engine. Beyond the audit key, the V1 engine requires the owner
-  public key enrolled (`profile enroll-owner-key`), the attestation keyring key
-  (`profile rotate-attestation-key`), and a policy file signed with
-  `profile sign-policy`. Enable it only after that setup.
+  default-deny engine. Beyond the keys that `profile init` creates, the V1
+  engine requires the owner public key enrolled (`profile enroll-owner-key`) and
+  a policy file signed with `profile sign-policy`. Enable it only after that
+  setup.
 
 A version 2 or version 3 profile must declare a `[policy]` block explicitly.
 There is no silent default: the loader refuses a file without one. The example
@@ -674,9 +675,13 @@ missing file with `sign_policy.policy_file_unreadable`.
 
 Use a build whose version marker is `STELLAR_AGENT_BUILD_MAINNET_WRITE=on`.
 Create a dedicated mainnet profile with its HTTPS endpoint stored in the file.
-Initialize the audit, nonce, attestation, and policy-owner keys, then enroll the
-signer with `profile enroll-signer --secret-env` and unset the variable
-afterward. Protected profiles refuse runtime environment seeds. Mainnet `pay`,
+`profile init` creates its audit, nonce, and attestation keys. It enrolls the
+signer from the secret key that you enter at its prompt, or from the variable
+that `--secret-env` names; unset that variable afterward. If you skip the signer,
+enroll it later with `profile enroll-signer --secret-env`. Then enroll the policy
+owner key with `profile enroll-owner-key`.
+
+Protected profiles refuse runtime environment seeds. Mainnet `pay`,
 `claim`, and `accounts create` take no signer flag, which signs with the enrolled
 seed in the keyring, or `--sign-with-ledger`. Mainnet `pay`, `claim`, `trustline`,
 and sponsored
@@ -741,19 +746,18 @@ configuration file. These versions are independent.
 
 The MCP fund-movement tools and the keyring-signing CLI verbs (`trustline`,
 `trade`, `vault`, `pool init`) resolve their signer from the profile's
-`mcp_signer_default` keyring entry. On a fresh install those paths fail until
-you enroll a seed. The enrolled-signer loader reports
+`mcp_signer_default` keyring entry. Those paths fail until you enroll a seed.
+Skip this section if `profile init` enrolled the signer. The enrolled-signer loader reports
 `auth.enrolled_identity_unusable` (`missing`) when the identity record is
 absent. After the record passes validation, a missing seed reports
 `auth.keyring_not_found`. Enrollment
 reads the `S...` secret from a named environment variable, derives its public
 address, and stores it in the platform keyring. The secret is never printed.
-These same verbs also require the profile's audit chain-root key to be
-minted (`profile rotate-audit-key <name>`, step 2 of the flow in
-[Set up a profile](#set-up-a-profile)); before that they refuse
-`audit.chain_key_unavailable`.
+These same verbs also require the profile's audit chain-root key, which
+`profile init` creates. On a profile without one they refuse
+`audit.chain_key_unavailable`; `profile rotate-audit-key <name>` creates it.
 
-On a profile fresh from `profile init`, `mcp_signer_default.account` is still
+On a profile without an enrolled signer, `mcp_signer_default.account` is
 the placeholder `"default"`; enrollment populates it automatically with the
 enrolled seed's derived address. It writes the profile file before the
 keyring entry, and that write sorts the file's keys and drops its comments. If

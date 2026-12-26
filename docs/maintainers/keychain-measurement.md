@@ -44,26 +44,22 @@ profile is a testnet profile throughout. The setup follows
 1. Create the source account: `stellar-agent accounts create --generate --fund-with-friendbot`.
 2. Create the destination account with the same command.
 3. Create the policy owner's keypair with the same command.
-4. Initialize the profile: `stellar-agent profile init --profile default --network testnet`.
-5. Mint the audit key: `stellar-agent profile rotate-audit-key default`.
-6. Enroll the source as the signer: `stellar-agent profile enroll-signer --profile default --secret-env WALLET_SK`.
-7. Mint the nonce key: `stellar-agent profile rotate-nonce-key default`.
-8. Enroll the owner key: `stellar-agent profile enroll-owner-key --profile default --secret-env WALLET_OWNER_SK`.
-9. Mint the attestation key: `stellar-agent profile rotate-attestation-key default`.
-10. Write the policy file of [Create the V1 policy file](../getting-started.md#create-the-v1-policy-file), with an `approval_above` threshold of 50 XLM in place of the period cap on both payment rules, as [the policy engine](../concepts.md#the-policy-engine) shows.
-11. Sign the policy: `stellar-agent profile sign-policy --profile default --secret-env WALLET_OWNER_SK`.
-12. Configure the MCP client to launch `stellar-agent-mcp --profile default`, as [Configuring an MCP client](../mcp.md#configuring-an-mcp-client) describes.
-13. Start the server from the client.
-14. Read through the server: a `stellar_balances` call for the source.
-15. Simulate a 60 XLM payment through the server: a `stellar_pay` call whose response carries an `approval_nonce`.
-16. Approve with the CLI: `stellar-agent approve --id <approval_nonce> --profile default`.
-17. Commit through the server: the `stellar_pay_commit` call of the approved payment.
+4. Initialize the profile and enroll the source as its signer: `stellar-agent profile init --profile default --network testnet --secret-env WALLET_SK`.
+5. Enroll the owner key: `stellar-agent profile enroll-owner-key --profile default --secret-env WALLET_OWNER_SK`.
+6. Write the policy file of [Create the V1 policy file](../getting-started.md#create-the-v1-policy-file), with an `approval_above` threshold of 50 XLM in place of the period cap on both payment rules, as [the policy engine](../concepts.md#the-policy-engine) shows.
+7. Sign the policy: `stellar-agent profile sign-policy --profile default --secret-env WALLET_OWNER_SK`.
+8. Configure the MCP client to launch `stellar-agent-mcp --profile default`, as [Configuring an MCP client](../mcp.md#configuring-an-mcp-client) describes.
+9. Start the server from the client.
+10. Read through the server: a `stellar_balances` call for the source.
+11. Simulate a 60 XLM payment through the server: a `stellar_pay` call whose response carries an `approval_nonce`.
+12. Approve with the CLI: `stellar-agent approve --id <approval_nonce> --profile default`.
+13. Commit through the server: the `stellar_pay_commit` call of the approved payment.
+14. Stop the server, and wait until no `stellar-agent-mcp` process remains.
+15. Pay with the CLI: `stellar-agent pay <destination> "10 XLM" --source <source> --secret-env WALLET_SK --profile default`.
+16. Start the server from the client.
+17. Read and commit through the server: a `stellar_balances` call, then a 10 XLM `stellar_pay` and its `stellar_pay_commit`.
 18. Stop the server, and wait until no `stellar-agent-mcp` process remains.
-19. Pay with the CLI: `stellar-agent pay <destination> "10 XLM" --source <source> --secret-env WALLET_SK --profile default`.
-20. Start the server from the client.
-21. Read and commit through the server: a `stellar_balances` call, then a 10 XLM `stellar_pay` and its `stellar_pay_commit`.
-22. Stop the server, and wait until no `stellar-agent-mcp` process remains.
-23. Pay with the CLI again, as in step 19.
+19. Pay with the CLI again, as in step 15.
 
 A CLI `pay` needs the audit writer, which a running server holds, so the
 server is stopped before each CLI payment. The CLI `approve` runs beside the

@@ -172,6 +172,8 @@ enum Commands {
     ///
     /// Provides:
     /// - `profile list` — list known profile names.
+    /// - `profile init` — write a profile, create the keys only the wallet
+    ///   uses, and enroll the signer.
     /// - `profile show <name>` — print a profile's resolved configuration.
     /// - `profile migrate <name>` — migrate a profile schema to the current
     ///   version.
@@ -187,7 +189,7 @@ enum Commands {
     ///   chain-root HMAC key.
     /// - `profile rotate-counterparty-key <name>` — rotate the stellar.toml
     ///   cache-integrity HMAC key.
-    /// - `profile init`, `policy`, `policy-check`, `apply-fragment`,
+    /// - `profile policy`, `policy-check`, `apply-fragment`,
     ///   `bind-signer`, `enable-mainnet`, `enroll-rpc-credential`,
     ///   `add-counterparty`, `rotate-policy-state-key`, `reset-window-state`,
     ///   `reset-mpp-state`, `halt`, and `resume`.
