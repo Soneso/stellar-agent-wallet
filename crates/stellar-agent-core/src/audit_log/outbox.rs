@@ -2179,13 +2179,20 @@ fn create_new_0600(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+/// Creates `dir` and its missing parents, with mode `0700` on Unix.
+///
+/// An existing directory keeps its mode.
+///
+/// # Errors
+///
+/// Returns the error of the directory creation.
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
         fs::DirBuilder::new()
             .recursive(true)
-            .mode(0o700)
+            .mode(crate::constants::PRIVATE_DIR_MODE)
             .create(dir)
     }
     #[cfg(not(unix))]

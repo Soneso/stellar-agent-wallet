@@ -2359,7 +2359,7 @@ fn resigned_receipt_refuses_on_the_stored_bounds() {
     }
 }
 
-// ── The attester's mainnet path ─────────────────────────────────────────────
+// ── The attester's protected path ───────────────────────────────────────────
 
 fn consent_rows(path: &std::path::Path) -> Vec<serde_json::Value> {
     std::fs::read_to_string(path)
@@ -2846,7 +2846,7 @@ fn wrapper_outbox_keyed_markers_and_readers() {
                 .unwrap();
             }
             WrapperMode::Standard => {
-                let binding = AttestationBinding::new(PROFILE, "stellar:testnet");
+                let binding = crate::approval::fixtures::standard_binding(PROFILE);
                 attest_and_persist(
                     &mut store,
                     &entry,
@@ -2918,7 +2918,7 @@ fn wrapper_outbox_keyed_markers_and_readers() {
             )
             .unwrap(),
             WrapperMode::Standard => {
-                let binding = AttestationBinding::new(PROFILE, "stellar:testnet");
+                let binding = crate::approval::fixtures::standard_binding(PROFILE);
                 attest_and_persist_with_row(
                     &mut strict_store,
                     &entry,
@@ -3027,7 +3027,7 @@ fn a_standard_consent_succeeds_with_an_unkeyed_outbox() {
         &mut store,
         &entry,
         &ATTESTATION_KEY,
-        &AttestationBinding::new(PROFILE, "stellar:testnet"),
+        &crate::approval::fixtures::standard_binding(PROFILE),
         Surface::Cli,
         ConsentAudit::Outbox(&outbox),
         ConsentAuthorization::Standard(&AttestedApprover::Local),
@@ -5642,7 +5642,7 @@ fn receipt_version_2_requires_both_identity_fields() {
 
 // ── The remote surface at a signed origin ───────────────────────────────────
 
-/// The remote surface records a mainnet consent only for a receipt of a
+/// The remote surface records a protected consent only for a receipt of a
 /// signed-origin ceremony. Such consent is a version 5 attestation with
 /// the mainnet passkey approver and a `serve-remote` row. A loopback
 /// receipt refuses as unsupported with no row.

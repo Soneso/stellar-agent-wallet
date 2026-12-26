@@ -1,7 +1,7 @@
-//! The authenticated sink handoff of a strict mainnet consent.
+//! The authenticated sink handoff of a strict protected consent.
 //!
 //! The inbox file is editable, so a stored attestation cannot vouch for an
-//! edited sink. The strict mainnet attester therefore seals the successful
+//! edited sink. The strict protected attester therefore seals the successful
 //! sink, and for a queued row its full reference, under the attestation key
 //! with its own domain. It stores the seal in the same inbox replacement as
 //! the blob and the receipt. Recovery reads the sink only through

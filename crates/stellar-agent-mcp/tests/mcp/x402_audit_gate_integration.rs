@@ -868,7 +868,7 @@ pub(crate) fn attest_pending(
 ) -> String {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use stellar_agent_core::approval::{
-        AttestationBinding, AttestedApprover, ConsentAuthorization, PendingApprovalStore,
+        AttestedApprover, ConsentAuthorization, PendingApprovalStore,
         attest::{ConsentAudit, Surface, attest_and_persist},
     };
     let name = stellar_agent_core::profile::name::profile_name_for_approval(&fixture.profile);
@@ -905,7 +905,7 @@ pub(crate) fn attest_pending(
         &mut store,
         &entry,
         &key,
-        &AttestationBinding::new(&name, "stellar:testnet"),
+        &stellar_agent_core::approval::fixtures::standard_binding(&name),
         Surface::Cli,
         ConsentAudit::Outbox(&outbox),
         ConsentAuthorization::Standard(&AttestedApprover::Local),

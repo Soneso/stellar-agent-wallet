@@ -4522,6 +4522,7 @@ mod tests {
         .unwrap();
         let now = now_unix_ms().unwrap();
         let grant = stellar_agent_core::approval::build_attested_grant(
+            stellar_agent_core::approval::fixtures::approval_nonce(),
             "rule-race".into(),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
             "1.0.0".into(),
@@ -6144,9 +6145,8 @@ mod tests {
             &mut store,
             &entry,
             &RULE_ATTESTATION_KEY,
-            &stellar_agent_core::approval::AttestationBinding::new(
+            &stellar_agent_core::approval::fixtures::standard_binding(
                 &server.profile_name_for_approval(),
-                "stellar:testnet",
             ),
             Surface::Cli,
             ConsentAudit::Writer(&mut audit),

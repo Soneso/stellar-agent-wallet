@@ -1404,6 +1404,7 @@ async fn public_refreshed_toolset_deadline_clips_to_grant_end() {
                 stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(now);
             let key = super::common::load_attestation_key(run.f.server.security_profile()).unwrap();
             let grant = build_attested_grant(
+                stellar_agent_core::approval::fixtures::approval_nonce(),
                 TOOLSET.into(),
                 INSTALL.into(),
                 "1.0.0".into(),
@@ -2143,6 +2144,7 @@ impl Run {
         let key = super::common::load_attestation_key(self.f.server.security_profile()).unwrap();
         record_first_invoke_grant(
             "operator",
+            &stellar_agent_core::approval::fixtures::approval_nonce(),
             TOOLSET,
             INSTALL,
             "1.0.0",

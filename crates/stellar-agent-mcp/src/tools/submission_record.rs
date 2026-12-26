@@ -2207,6 +2207,7 @@ mod tests {
             server.set_grant_store_path_for_test(grants.clone());
             record_first_invoke_grant(
                 name,
+                &stellar_agent_core::approval::fixtures::approval_nonce(),
                 TOOLSET,
                 INSTALL,
                 "1.0.0",

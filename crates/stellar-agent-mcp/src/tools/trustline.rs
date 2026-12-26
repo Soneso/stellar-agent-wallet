@@ -1297,8 +1297,8 @@ pub(crate) mod tests {
         use crate::tools::x402_create_payment::approval_tests::value;
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         use stellar_agent_core::approval::{
-            AttestationBinding, AttestedApprover, ConsentAudit, ConsentAuthorization, Surface,
-            attest_and_persist, store::PendingApprovalStore,
+            AttestedApprover, ConsentAudit, ConsentAuthorization, Surface, attest_and_persist,
+            store::PendingApprovalStore,
         };
         use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _, WriteXdr as _};
 
@@ -1438,7 +1438,7 @@ pub(crate) mod tests {
             &mut store,
             &opt_in,
             &key,
-            &AttestationBinding::new(&name, "stellar:testnet"),
+            &stellar_agent_core::approval::fixtures::standard_binding(&name),
             Surface::Cli,
             ConsentAudit::Writer(&mut audit),
             ConsentAuthorization::Standard(&AttestedApprover::Local),

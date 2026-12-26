@@ -444,6 +444,41 @@ mod tests {
         );
     }
 
+    /// A registry the wallet may not read is unavailable. It does not look
+    /// empty, which would report an enrolled credential as revoked.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_registry_in_an_unsearchable_directory_is_unavailable() {
+        use crate::approval::ApprovalError;
+        use std::os::unix::fs::PermissionsExt as _;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let f = fixture();
+        f.allow(&[credential_id(1)]);
+        f.enroll(1);
+        let path = f.credentials_path();
+        let set_mode = |mode| {
+            std::fs::set_permissions(
+                path.parent().unwrap(),
+                std::fs::Permissions::from_mode(mode),
+            )
+            .unwrap();
+        };
+        set_mode(0o600);
+        let listed = OperatorApprovalCredentialStore::new(path.clone()).list();
+        let refused =
+            f.authority
+                .require_credential(&credential_id(1), Caip2::Testnet, Some(RP_ID));
+        set_mode(0o700);
+        assert!(
+            matches!(listed, Err(ApprovalError::Io { .. })),
+            "{listed:?}"
+        );
+        assert_eq!(code(refused), "approval.remote_authorization_unavailable");
+    }
+
     /// Every read failure and every configuration change refuses after a
     /// successful read; none returns the earlier authorization.
     #[test]

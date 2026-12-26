@@ -3057,7 +3057,9 @@ pub(crate) mod tests {
                         &mut ordinary,
                         &plain,
                         &stellar_agent_core::approval::protected_fixtures::ATTESTATION_KEY,
-                        &fx.fixture.binding(),
+                        &stellar_agent_core::approval::fixtures::standard_binding(
+                            fx.fixture.name(),
+                        ),
                         surface,
                         stellar_agent_core::approval::attest::ConsentAudit::Writer(
                             &mut fx.writer.lock().unwrap(),

@@ -2351,9 +2351,7 @@ pub(in crate::commands) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn cli_commit_drains_a_queued_consent_row_before_the_signed_resimulation() {
-        use stellar_agent_core::approval::{
-            AttestationBinding, ConsentAudit, Surface, attest_and_persist,
-        };
+        use stellar_agent_core::approval::{ConsentAudit, Surface, attest_and_persist};
         use stellar_agent_core::audit_log::{AuditOutbox, AuditWriterRegistry};
 
         const NAME: &str = "cli-consent-drain";
@@ -2422,7 +2420,7 @@ pub(in crate::commands) mod tests {
             &mut approvals,
             &entry,
             &attestation_key,
-            &AttestationBinding::new(NAME, "stellar:testnet"),
+            &stellar_agent_core::approval::fixtures::standard_binding(NAME),
             Surface::Cli,
             ConsentAudit::Outbox(&outbox),
             stellar_agent_core::approval::ConsentAuthorization::Standard(

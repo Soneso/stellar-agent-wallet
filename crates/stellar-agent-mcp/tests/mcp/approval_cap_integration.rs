@@ -418,6 +418,7 @@ decision = "allow"
         .unwrap();
         let now = now_unix_ms().unwrap();
         let grant = build_attested_grant(
+            stellar_agent_core::approval::fixtures::approval_nonce(),
             "payment-toolset".to_owned(),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             "1.0.0".to_owned(),
@@ -1215,6 +1216,7 @@ async fn toolset_policy_consent_keeps_effects_and_reservation() {
         let grant_path = tools.path().join("grants.toml");
         let now = now_unix_ms().unwrap();
         let grant = build_attested_grant(
+            stellar_agent_core::approval::fixtures::approval_nonce(),
             "payment-toolset".to_owned(),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             "1.0.0".to_owned(),
@@ -1432,6 +1434,7 @@ async fn every_payment_recorder_hashes_the_complete_destination() {
             let grant_path = tools.path().join("grants.toml");
             let now = now_unix_ms().unwrap();
             let grant = build_attested_grant(
+                stellar_agent_core::approval::fixtures::approval_nonce(),
                 "payment-toolset".to_owned(),
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
                 "1.0.0".to_owned(),
@@ -2281,6 +2284,7 @@ async fn rule_ttl_bounds_toolset_queued_approval_at_commit() {
         let grant_path = tools.path().join("grants.toml");
         let now = now_unix_ms().unwrap();
         let grant = build_attested_grant(
+            stellar_agent_core::approval::fixtures::approval_nonce(),
             "payment-toolset".to_owned(),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             "1.0.0".to_owned(),

@@ -506,6 +506,7 @@ fn grant(
 ) -> Result<(), ToolsetRuntimeError> {
     record_first_invoke_grant(
         name,
+        &stellar_agent_core::approval::fixtures::approval_nonce(),
         TOOLSET,
         INSTALL_ID,
         "1.0.0",

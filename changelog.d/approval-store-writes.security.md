@@ -1,0 +1,5 @@
+- The operator-credential file and its folder are synced after each write. A crash could bring back an older passkey counter, which a cloned passkey then passed.
+- An operator-credential file that the wallet cannot read refuses with `approval.remote_authorization_unavailable`. It counted as an empty list before.
+- Consent without a passkey refuses with `approval.presence_required` for a protected testnet profile, before the key, the audit log and the inbox are touched. The attester recorded it before, and the commit refused it later.
+- Consent without a passkey to a request that binds an intent digest refuses before the audit row. It left a row and a record that no commit accepts.
+- A stored SHA-256 digest with a sign in place of a hexadecimal digit refuses with `approval.sha256_hex_error`.

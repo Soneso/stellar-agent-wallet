@@ -2791,7 +2791,7 @@ pub(crate) mod approval_tests {
         )
         .unwrap();
         use stellar_agent_core::approval::{
-            AttestationBinding, AttestedApprover, ConsentAuthorization,
+            AttestedApprover, ConsentAuthorization,
             attest::{ConsentAudit, Surface, attest_and_persist},
         };
         let key = [0x5a; 32];
@@ -2813,7 +2813,9 @@ pub(crate) mod approval_tests {
             &mut store,
             &entry,
             &key,
-            &AttestationBinding::new(&server.profile_name_for_approval(), "stellar:testnet"),
+            &stellar_agent_core::approval::fixtures::standard_binding(
+                &server.profile_name_for_approval(),
+            ),
             Surface::Cli,
             ConsentAudit::Outbox(&outbox),
             ConsentAuthorization::Standard(&AttestedApprover::Local),

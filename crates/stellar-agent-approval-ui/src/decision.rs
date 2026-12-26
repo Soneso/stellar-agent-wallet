@@ -1828,6 +1828,7 @@ fn apply_approve(
         |req: &stellar_agent_core::approval::ToolsetGrantRequest<'_>, grant_key: &[u8; 32]| {
             stellar_agent_toolsets_runtime::record_first_invoke_grant(
                 profile_name,
+                req.grant_id,
                 req.toolset_name,
                 req.install_id,
                 req.package_version,
@@ -3013,15 +3014,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    #[serial]
-    fn approve_toolset_gate_consumes_entry_and_answers_the_grant() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        stellar_agent_test_support::keyring_mock::install().unwrap();
-        let fx = fixture("toolset");
-        let entry = PendingApproval::new_toolset_first_invoke_gate_pending(
+    fn toolset_gate_entry() -> PendingApproval {
+        PendingApproval::new_toolset_first_invoke_gate_pending(
             "my-toolset".to_owned(),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             "1.0.0".to_owned(),
@@ -3034,8 +3028,18 @@ mod tests {
             uid(),
             DEFAULT_TTL_MS,
         )
-        .unwrap();
-        let nonce = insert(&fx.ctx, entry);
+        .unwrap()
+    }
+
+    #[test]
+    #[serial]
+    fn approve_toolset_gate_consumes_entry_and_answers_the_grant() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fx = fixture("toolset");
+        let nonce = insert(&fx.ctx, toolset_gate_entry());
         let outcome = apply_decision(
             &fx.ctx,
             approve_shown(&fx.ctx, nonce.clone()),
@@ -3044,6 +3048,109 @@ mod tests {
         assert_eq!(outcome, Outcome::GrantActive);
         let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
         assert!(store.get(&nonce).is_none(), "gate entry must be consumed");
+    }
+
+    /// When the entry cannot be removed after the grant is stored, the owner can
+    /// approve again. The second grant replaces the first under the entry's
+    /// nonce. An older grant with a random ID stands beside it until one
+    /// revocation of the toolset removes both.
+    #[test]
+    #[serial]
+    fn a_repeated_toolset_approval_leaves_one_grant() {
+        use stellar_agent_core::approval::store::persist_test_seam::{PersistCall, fail_call};
+        use stellar_agent_core::approval::{GrantQuery, ToolsetGrantStore};
+        use stellar_agent_core::timefmt::{MockClock, now_unix_ms, test_clock};
+        const APPROVAL_STEP_MS: u64 = 1_000;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fx = fixture("toolset-twice");
+        let nonce = insert(&fx.ctx, toolset_gate_entry());
+        fail_call(
+            &fx.ctx.store_path,
+            PersistCall::Rename,
+            std::io::ErrorKind::PermissionDenied,
+        );
+        let ApprovalKind::ToolsetFirstInvokeGate {
+            toolset_name,
+            install_id,
+            package_version,
+            package_shasum,
+            capability,
+            destination,
+            asset,
+            amount_min_stroops,
+            amount_max_stroops,
+        } = toolset_gate_entry().kind
+        else {
+            panic!("a toolset request");
+        };
+        let start = now_unix_ms().unwrap();
+        let path = fx.ctx.grant_store_path_override.clone().unwrap();
+        let binding = fx.ctx.context.binding();
+        let older = stellar_agent_toolsets_runtime::record_first_invoke_grant(
+            binding.profile_name,
+            &fixtures::approval_nonce(),
+            &toolset_name,
+            &install_id,
+            &package_version,
+            &package_shasum,
+            &capability,
+            SOURCE_G,
+            &asset,
+            amount_min_stroops,
+            amount_max_stroops,
+            &uid(),
+            start,
+            &fx.raw_key,
+            &binding,
+            Some(path.clone()),
+        )
+        .unwrap();
+        for (approval, entry_left) in [(1, true), (2, false)] {
+            let now = start + approval * APPROVAL_STEP_MS;
+            let _clock = test_clock::install(Arc::new(MockClock::new(move || Ok(now))));
+            let outcome = apply_decision(
+                &fx.ctx,
+                approve_shown(&fx.ctx, nonce.clone()),
+                RequestIdentity::Local,
+            );
+            assert_eq!(outcome, Outcome::GrantActive);
+            let store = PendingApprovalStore::open(fx.ctx.store_path.clone()).unwrap();
+            assert_eq!(store.get(&nonce).is_some(), entry_left);
+        }
+        let second = start + 2 * APPROVAL_STEP_MS;
+        let mut grants = ToolsetGrantStore::open(path, second).unwrap();
+        assert_eq!(grants.len(), 2);
+        let query = |destination| GrantQuery {
+            toolset_name: &toolset_name,
+            install_id: &install_id,
+            package_version: &package_version,
+            package_shasum: &package_shasum,
+            capability: &capability,
+            destination,
+            asset: &asset,
+            amount_stroops: amount_max_stroops,
+            now_unix_ms: second,
+            not_before_unix_ms: start,
+        };
+        let authorizing = |grants: &ToolsetGrantStore, destination| {
+            grants
+                .find_matching(&query(destination), &fx.raw_key, &binding)
+                .cloned()
+        };
+        assert_eq!(authorizing(&grants, SOURCE_G).as_ref(), Some(&older));
+        let renewed = authorizing(&grants, &destination).unwrap();
+        assert_eq!(renewed.grant_id, nonce);
+        assert_eq!(
+            renewed.expires_at_unix_ms,
+            older.expires_at_unix_ms + 2 * APPROVAL_STEP_MS,
+            "the lifetime of the second approval"
+        );
+        assert_eq!(grants.revoke_toolset(&toolset_name).unwrap(), 2);
+        assert_eq!(authorizing(&grants, SOURCE_G), None);
+        assert_eq!(authorizing(&grants, &destination), None);
     }
 
     #[test]
@@ -4196,6 +4303,38 @@ mod tests {
             still_pending(&fx, &nonce),
             "the approval did not take effect"
         );
+    }
+
+    /// An approve that cannot confirm its write in the store it opened again
+    /// after the key wait is not answered as approved. The next approve reads
+    /// the stored attestation from the file.
+    #[test]
+    #[serial]
+    fn an_unconfirmed_write_after_the_key_wait_refuses_the_approve() {
+        use stellar_agent_core::approval::store::persist_test_seam::{PersistCall, fail_call};
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let fx = fixture("approve-unconfirmed");
+        let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
+        let path = fx.ctx.store_path.clone();
+        wait_hook::install(wait_hook::Wait::Key, move || {
+            fail_call(
+                &path,
+                PersistCall::OpenParentDir,
+                std::io::ErrorKind::PermissionDenied,
+            );
+        });
+        let approve = || {
+            apply_decision(
+                &fx.ctx,
+                approve_shown(&fx.ctx, nonce.clone()),
+                RequestIdentity::Local,
+            )
+        };
+        assert_eq!(approve(), Outcome::Unavailable);
+        assert!(matches!(approve(), Outcome::AlreadyResolved { .. }));
     }
 
     #[test]

@@ -1,0 +1,6 @@
+- When the wallet replaces the pending-approval, toolset-grant or operator-credential file but cannot confirm the write, the commands of `stellar-agent approve` say "the store was written but not confirmed; run the command again". They showed only the kind of the disk error before. The approval pages of `approve serve`, with and without `--remote`, answer HTTP 503.
+- A write to the pending-approval or toolset-grant file that fails before the file is replaced changes nothing in the running process. The memory held the change before.
+- A toolset request that the owner approves twice, because the first approval could not remove it from the inbox, leaves one grant. It left two before.
+- A passkey whose signature counter stays zero no longer rewrites the operator-credential file at each approval.
+- The error for a credential ID of a wrong length names the limit of the wallet, 16 to 64 bytes, and the length it got. The three texts named a passkey standard as the source of the limit.
+- The log line for a protected approval without a confirmed audit row names the chain. It said "mainnet" on every chain.

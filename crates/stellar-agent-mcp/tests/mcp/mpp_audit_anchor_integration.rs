@@ -1438,8 +1438,7 @@ fn approve(
     approval_id: &str,
 ) {
     use stellar_agent_core::approval::{
-        AttestationBinding, AttestedApprover, ConsentAudit, ConsentAuthorization, Surface,
-        attest_and_persist,
+        AttestedApprover, ConsentAudit, ConsentAuthorization, Surface, attest_and_persist,
     };
     let entry = store.get(approval_id).expect("pending entry").clone();
     let outbox = stellar_agent_core::audit_log::AuditOutbox::for_log(
@@ -1453,7 +1452,7 @@ fn approve(
         store,
         &entry,
         &ATTESTATION_KEY,
-        &AttestationBinding::new(name, "stellar:testnet"),
+        &stellar_agent_core::approval::fixtures::standard_binding(name),
         Surface::Cli,
         ConsentAudit::Outbox(&outbox),
         ConsentAuthorization::Standard(&AttestedApprover::Local),

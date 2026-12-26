@@ -77,10 +77,11 @@ impl ApprovalContext {
         Ok(())
     }
 
-    /// Borrows the profile and chain used by the attestation preimage.
+    /// The binding of the attestation preimage, with the chain of the
+    /// requirements rather than the displayed one.
     #[must_use]
     pub fn binding(&self) -> AttestationBinding<'_> {
-        AttestationBinding::new(&self.profile_name, &self.chain_id)
+        AttestationBinding::for_requirements(&self.profile_name, self.requirements)
     }
 }
 

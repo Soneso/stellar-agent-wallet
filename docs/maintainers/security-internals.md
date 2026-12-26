@@ -1657,8 +1657,8 @@ intent, with a mainnet passkey approver and a WebAuthn presence receipt. The
 attester takes a `ConsentAuthorization`. A protected binding admits only an
 authorization carrying a `VerifiedPresence` from
 `verify_presence` and the current owner-signed policy. `Standard`
-refuses on a mainnet binding with `approval.presence_required` before any key
-read, row, or store write.
+refuses on a protected binding, and on one without protection requirements, with
+`approval.presence_required` before any key read, row, or store write.
 
 A same-user process holding the attestation HMAC key can wrap a version 5 or version 6 record
 around a user-verified assertion that its own localhost page obtains. A

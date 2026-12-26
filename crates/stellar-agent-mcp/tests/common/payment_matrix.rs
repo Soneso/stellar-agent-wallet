@@ -416,6 +416,7 @@ pub async fn run(route: Route, evidence_test: &str, local: bool) {
     let process_uid = process_uid_for_attestation().expect("process uid");
     let now_ms = now_unix_ms().expect("now_unix_ms");
     let grant = build_attested_grant(
+        stellar_agent_core::approval::fixtures::approval_nonce(),
         TOOLSET_NAME.to_owned(),
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
         "1.0.0".to_owned(),
@@ -460,6 +461,7 @@ pub async fn run(route: Route, evidence_test: &str, local: bool) {
     }
 
     let issued_grant = build_attested_grant(
+        stellar_agent_core::approval::fixtures::approval_nonce(),
         TOOLSET_NAME.to_owned(),
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
         "1.0.0".to_owned(),

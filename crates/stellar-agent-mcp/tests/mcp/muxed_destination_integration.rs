@@ -669,6 +669,7 @@ fn gated_server(
 fn insert_grant(fixture: &Fixture, grants: &std::path::Path, destination: &str) {
     let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
     let grant = build_attested_grant(
+        stellar_agent_core::approval::fixtures::approval_nonce(),
         TOOLSET.to_owned(),
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
         "1.0.0".to_owned(),
@@ -2159,6 +2160,7 @@ fn public_payment_server(
     .unwrap();
     let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
     let grant = build_attested_grant(
+        stellar_agent_core::approval::fixtures::approval_nonce(),
         TOOLSET.into(),
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
         "1.0.0".into(),

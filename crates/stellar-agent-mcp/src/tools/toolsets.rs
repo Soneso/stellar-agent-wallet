@@ -2252,6 +2252,7 @@ mod tests {
             ),
         ] {
             let grant = build_attested_grant(
+                stellar_agent_core::approval::fixtures::approval_nonce(),
                 "marker-tools".to_owned(),
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
                 "1.0.0".to_owned(),
@@ -2631,6 +2632,7 @@ mod tests {
 
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let grant = build_attested_grant(
+            stellar_agent_core::approval::fixtures::approval_nonce(),
             "pay-tools".to_owned(),
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
             "1.0.0".to_owned(),

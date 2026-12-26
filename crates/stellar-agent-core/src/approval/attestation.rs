@@ -102,6 +102,9 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::error::{ApprovalFailure, WalletError};
+use crate::profile::ProtectionRequirements;
+
 use super::presence::PresenceReceipt;
 use super::subject::SubjectKind;
 
@@ -116,15 +119,65 @@ pub struct AttestationBinding<'a> {
     pub profile_name: &'a str,
     /// CAIP-2 chain id of the environment-merged profile.
     pub chain_id: &'a str,
+    /// The profile's protection requirements, present only on a binding of
+    /// [`Self::for_requirements`]. No attestation covers them.
+    requirements: Option<ProtectionRequirements>,
 }
 
 impl<'a> AttestationBinding<'a> {
     /// Constructs the profile and chain binding.
+    ///
+    /// It carries no protection requirements, so it verifies records and
+    /// admits protected consent, but refuses
+    /// [`ConsentAuthorization::Standard`](super::ConsentAuthorization::Standard).
     #[must_use]
     pub fn new(profile_name: &'a str, chain_id: &'a str) -> Self {
         Self {
             profile_name,
             chain_id,
+            requirements: None,
+        }
+    }
+
+    /// Constructs the binding of a profile with `requirements`, on their
+    /// chain. Standard consent needs such a binding.
+    #[must_use]
+    pub fn for_requirements(profile_name: &'a str, requirements: ProtectionRequirements) -> Self {
+        Self {
+            profile_name,
+            chain_id: requirements.chain().caip2_str(),
+            requirements: Some(requirements),
+        }
+    }
+
+    /// Refuses a binding whose public chain was changed after
+    /// [`Self::for_requirements`] took it from the requirements.
+    ///
+    /// # Errors
+    ///
+    /// Returns `approval.binding_mismatch`.
+    pub(super) fn check_chain(&self) -> Result<(), WalletError> {
+        match self.requirements {
+            Some(requirements) if requirements.chain().caip2_str() != self.chain_id => {
+                Err(super::presence::binding_mismatch())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses standard consent unless the profile is known to carry standard
+    /// protections.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of [`Self::check_chain`], or
+    /// `approval.presence_required` for a protected profile and for a binding
+    /// without requirements.
+    pub(super) fn check_standard_consent(&self) -> Result<(), WalletError> {
+        self.check_chain()?;
+        match self.requirements {
+            Some(requirements) if !requirements.is_protected() => Ok(()),
+            _ => Err(WalletError::Approval(ApprovalFailure::PresenceRequired)),
         }
     }
 }

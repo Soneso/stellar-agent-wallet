@@ -895,6 +895,7 @@ fn record_consent(
     let persist_grant = |req: &ToolsetGrantRequest<'_>, key: &[u8; 32]| {
         stellar_agent_toolsets_runtime::record_first_invoke_grant(
             profile_name,
+            req.grant_id,
             req.toolset_name,
             req.install_id,
             req.package_version,

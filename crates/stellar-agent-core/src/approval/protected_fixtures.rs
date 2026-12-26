@@ -424,7 +424,7 @@ impl ProtectedConsentFixture {
     /// The binding of the fixture profile on its actual chain.
     #[must_use]
     pub fn binding(&self) -> AttestationBinding<'_> {
-        AttestationBinding::new(&self.name, self.profile.chain_id.caip2_str())
+        AttestationBinding::for_requirements(&self.name, self.profile.protection_requirements())
     }
 
     /// The expected origin of the fixture's ceremonies.
@@ -956,9 +956,13 @@ impl ProtectedConsentFixture {
     /// `surface`, and returns the store and the recorded attestation. The
     /// consent carries no presence.
     ///
+    /// The binding is that of an unprotected testnet profile with the fixture's
+    /// name, because the attester refuses standard consent for the fixture's
+    /// own binding.
+    ///
     /// # Panics
     ///
-    /// Panics when any step refuses, as it does on a mainnet fixture.
+    /// Panics when any step refuses.
     #[must_use]
     pub fn standard_consent(
         &self,
@@ -966,7 +970,13 @@ impl ProtectedConsentFixture {
         approver: &AttestedApprover,
         surface: Surface,
     ) -> (PendingApprovalStore, Option<String>) {
-        self.attest(entry, surface, ConsentAuthorization::Standard(approver))
+        let binding = super::fixtures::standard_binding(&self.name);
+        self.attest(
+            entry,
+            &binding,
+            surface,
+            ConsentAuthorization::Standard(approver),
+        )
     }
 
     /// Consents to `entry` with the presence that `presence_for` verifies
@@ -982,7 +992,7 @@ impl ProtectedConsentFixture {
             presence,
             policy: &policy,
         };
-        self.attest(entry, Surface::Cli, authorization)
+        self.attest(entry, &self.binding(), Surface::Cli, authorization)
     }
 
     /// Inserts `entry` into the fixture store and consents to it through the
@@ -990,6 +1000,7 @@ impl ProtectedConsentFixture {
     fn attest(
         &self,
         entry: &PendingApproval,
+        binding: &AttestationBinding<'_>,
         surface: Surface,
         authorization: ConsentAuthorization<'_>,
     ) -> (PendingApprovalStore, Option<String>) {
@@ -1002,7 +1013,7 @@ impl ProtectedConsentFixture {
             &mut store,
             entry,
             &ATTESTATION_KEY,
-            &self.binding(),
+            binding,
             surface,
             ConsentAudit::Writer(&mut writer),
             authorization,

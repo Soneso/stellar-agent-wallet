@@ -25,6 +25,20 @@ pub enum ApprovalError {
         source: std::io::Error,
     },
 
+    /// A store file was replaced, but the sync of the file or of its directory
+    /// failed, so a crash can still bring the earlier file back.
+    ///
+    /// The write that fails returns this error. The open pending-approval or
+    /// toolset-grant store then answers every later write with it; opening the
+    /// store again reads what the disk holds.
+    #[error("the store was written but not confirmed; run the command again")]
+    UnconfirmedWrite {
+        /// The sync failure, not shown in Display; `None` for a later write on
+        /// a store that an earlier write left unconfirmed.
+        #[source]
+        source: Option<std::io::Error>,
+    },
+
     /// A TOML parse or serialise error occurred.
     ///
     /// Parse diagnostics name only the position of the error.
@@ -157,7 +171,7 @@ pub enum ApprovalError {
     /// `reason` is a non-secret human-readable diagnostic string.
     ///
     /// Raised for:
-    /// - Empty or oversized `credential_id` (CTAP2 range: 16–64 bytes).
+    /// - Empty or oversized `credential_id` (this wallet accepts 16 to 64 bytes).
     /// - Empty or oversized `rule_ids` (max 8 entries per OZ context-rule limits).
     /// - `smart_account_redacted` that does not match the
     ///   `^C[A-Z2-7]{4}\.\.\.[A-Z2-7]{5}$` first-5-last-5 redaction shape.

@@ -96,7 +96,7 @@ fn rejected_input_sha256() {
         assert_eq!(error.code(), "approval.sha256_hex_error");
         assert_refusal_text(
             &error,
-            "SHA-256 must be hexadecimal; invalid byte pair at offset 2",
+            "the SHA-256 digest does not decode: invalid hex digit at offset 3",
         );
         assert!(stellar_agent_core::approval::attest::decode_sha256_hex(&"aF".repeat(32)).is_ok());
     });

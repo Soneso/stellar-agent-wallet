@@ -75,6 +75,7 @@ pub mod assertion_input;
 pub mod attest;
 pub mod attestation;
 mod context;
+mod durable_write;
 pub mod error;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod fixtures;
