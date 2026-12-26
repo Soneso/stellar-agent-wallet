@@ -3447,7 +3447,16 @@ async fn mcp_canonical_rebuild_ready_last_observation_unready_counterexample() {
 async fn mcp_classic_late_readiness_failure_blocks_signing() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use stellar_agent_test_support::timing::{ClockHold, Probe, drive_call, wait_until};
+    use std::time::Duration;
+    use stellar_agent_test_support::timing::{
+        ClockHold, HANG_LIMIT, Probe, drive_call, wait_until,
+    };
+
+    /// How far the driver moves the clock at once. The measured end of the
+    /// oracle read can lie this much past its limit, so the step is small beside
+    /// the limits of 1 and 2 seconds.
+    const DRIVER_STEP: Duration = Duration::from_millis(10);
+
     let _hold = ClockHold::new();
 
     // 1. Both envelope and canonical commit routes fail final pre-sign readiness.
@@ -3587,19 +3596,25 @@ async fn mcp_classic_late_readiness_failure_blocks_signing() {
         }
     }
 
-    // 2. Stalled MCP oracle during submission_observation is bounded to <= 2s
-    // (and half remaining authority lifetime), follows mint and precedes signing,
-    // and keeps absent optional provenance without failing the commit.
+    // 2. Stalled MCP oracle during submission_observation ends at its limit: the
+    // fixed cap of 2 s at a lifetime of 60 s, and half of the remaining lifetime at
+    // one of 2 s. It follows mint and precedes signing, and keeps absent optional
+    // provenance without failing the commit.
     // Measure the observation span directly (from oracle `getLatestLedger` arrival
     // to signing seed read, which immediately follows `submission_observation`),
     // isolating the oracle bound from unrelated debug-build commit overhead.
     // Both instants are read on the held Tokio clock of this runtime, which
-    // the driver moves in 10 ms steps only once the stalled read has arrived
+    // the driver moves by `DRIVER_STEP` only once the stalled read has arrived
     // and the commit waits, so the span is the time the bound let pass. The
     // seed read runs on a blocking thread while the clock still moves, so its
     // instant is the last wake of the commit before it.
+    // The oracle's answer comes `HANG_LIMIT` of real time after the request, later
+    // than the commit may run.
     let runtime = tokio::runtime::Handle::current();
-    for (ttl_secs, max_oracle_ms) in [(60_u64, 3_500_u128), (2_u64, 1_800_u128)] {
+    for (ttl_secs, oracle_limit) in [
+        (60_u64, Duration::from_secs(2)),
+        (2_u64, Duration::from_secs(1)),
+    ] {
         let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let _wall = frozen_wallet_clock(now_ms);
         let run = ClassicRun::with(
@@ -3629,9 +3644,10 @@ async fn mcp_classic_late_readiness_failure_blocks_signing() {
         let started_runtime = runtime.clone();
         let state_path = run.f.server.window_store.path().to_path_buf();
         let seed_reads = Arc::clone(&run.f.seed_reads);
-        run.oracle_control
-            .latest_ledger_delay_ms
-            .store(5_000, Ordering::SeqCst);
+        run.oracle_control.latest_ledger_delay_ms.store(
+            u64::try_from(HANG_LIMIT.as_millis()).unwrap(),
+            Ordering::SeqCst,
+        );
         run.oracle_control.on_request(move |method| {
             if method == "getLatestLedger" {
                 // The responder thread reads the test runtime's held clock.
@@ -3670,7 +3686,7 @@ async fn mcp_classic_late_readiness_failure_blocks_signing() {
                 })
                 .await;
                 if !signed() && !probe.finished() {
-                    tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                    tokio::time::advance(DRIVER_STEP).await;
                 }
             }
         })
@@ -3689,8 +3705,8 @@ async fn mcp_classic_late_readiness_failure_blocks_signing() {
             .expect("signing seed read ran after observation");
         let oracle_elapsed = finished.duration_since(started);
         assert!(
-            oracle_elapsed.as_millis() <= max_oracle_ms,
-            "stalled oracle observation ttl={ttl_secs}s took {oracle_elapsed:?} > {max_oracle_ms}ms"
+            (oracle_limit..=oracle_limit + DRIVER_STEP).contains(&oracle_elapsed),
+            "stalled oracle observation ttl={ttl_secs}s took {oracle_elapsed:?}, limit {oracle_limit:?}"
         );
         assert!(
             saw_auth_at_oracle.load(Ordering::SeqCst),

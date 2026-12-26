@@ -700,6 +700,10 @@ pub enum ReceiptStoreError {
 /// Reported as `from` when no receipt exists. No [`ReceiptStatus::label`] has this value.
 const ABSENT_RECEIPT: &str = "absent";
 
+/// Reported as `from` when the stored receipt contradicts the identity or the destinations
+/// of the request. It is a reason of a refusal and no stored status.
+const CONFLICTING_IDENTITY: &str = "conflicting identity";
+
 /// Reported as `to` when a receipt refuses the submitted mark. The mark is no
 /// [`ReceiptStatus`], so no label names it.
 const SUBMITTED_MARK: &str = "submitted";
@@ -1236,7 +1240,7 @@ impl ReceiptStore {
                 || existing.recorded_at_ledger != recorded_at_ledger
             {
                 return Err(ReceiptStoreError::InvalidTransition {
-                    from: "conflicting identity",
+                    from: CONFLICTING_IDENTITY,
                     to: "recovered",
                 });
             }
@@ -1668,7 +1672,7 @@ impl ReceiptStore {
                 && merged.destinations != existing.destinations
             {
                 return Err(ReceiptStoreError::InvalidTransition {
-                    from: "conflicting identity",
+                    from: CONFLICTING_IDENTITY,
                     to: "checked",
                 });
             }
@@ -2521,6 +2525,42 @@ mod tests {
             Err(ReceiptStoreError::InvalidTransition {
                 from: "conflicting identity",
                 ..
+            })
+        ));
+        assert_eq!(std::fs::read(store.file_path().unwrap()).unwrap(), bytes);
+    }
+
+    /// A recovery that names the stored envelope hash with another transaction
+    /// hash refuses as a conflicting identity and writes nothing.
+    #[test]
+    fn recover_from_reservation_refuses_another_transaction_hash() {
+        const MAX_TIME: u64 = 1_700;
+        const RECORDED_AT_LEDGER: u32 = 90;
+        let (_dir, store) = open_temp_store();
+        store
+            .try_begin(
+                HASH_A,
+                TX_HASH_A,
+                SOURCE_A,
+                SEQ_A,
+                MAX_TIME,
+                RECORDED_AT_LEDGER,
+            )
+            .unwrap();
+        let bytes = std::fs::read(store.file_path().unwrap()).unwrap();
+        assert!(matches!(
+            store.recover_from_reservation(
+                HASH_A,
+                TX_HASH_B,
+                SOURCE_A,
+                SEQ_A,
+                MAX_TIME,
+                RECORDED_AT_LEDGER,
+                &PaymentDestinations::None,
+            ),
+            Err(ReceiptStoreError::InvalidTransition {
+                from: "conflicting identity",
+                to: "recovered",
             })
         ));
         assert_eq!(std::fs::read(store.file_path().unwrap()).unwrap(), bytes);

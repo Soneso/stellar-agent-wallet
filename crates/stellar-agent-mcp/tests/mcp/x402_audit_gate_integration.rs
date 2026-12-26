@@ -2999,16 +2999,24 @@ async fn mcp_x402_tools_share_the_primary_client() {
 }
 
 /// An endpoint that fails the identity check answers its own network code
-/// through both tools under the fixed readiness budget (never shortened by a
-/// 1-second `submit_timeout_seconds`): an error result, no payload, no
-/// simulation, no admitted window spend, and no x402 audit row. The
-/// authenticated tool does not collapse it into `x402.payment_build_failed`.
+/// through both tools: an error result, no payload, no simulation, no admitted
+/// window spend, and no x402 audit row. The authenticated tool does not
+/// collapse it into `x402.payment_build_failed`.
+///
+/// The deadline of the check is the fixed readiness budget, also under a
+/// 1-second `submit_timeout_seconds`. The check retries an error answer within
+/// that budget.
 #[tokio::test]
 #[serial]
 async fn mcp_x402_identity_errors_keep_network_codes() {
     use std::time::Duration;
     use stellar_agent_network::client::take_identity_deadlines_for_test;
-    use stellar_agent_test_support::timing::ClockHold;
+    use stellar_agent_test_support::timing::{ClockHold, RpcAnswers, drive_call, wait_until};
+
+    /// Moves the clock past any retry delay of the identity check: with five
+    /// attempts the longest is 4 seconds. The four retries then take 20 of the
+    /// 30 seconds of the readiness budget.
+    const RETRY_STEP: Duration = Duration::from_secs(5);
 
     tokio::time::pause();
     let cases = [
@@ -3045,30 +3053,33 @@ async fn mcp_x402_identity_errors_keep_network_codes() {
             let started = tokio::time::Instant::now();
             let mut deadlines = Vec::new();
             let result = if matches!(network, NetworkAnswer::ErrorObject) {
-                stellar_agent_test_support::timing::drive_call(
-                    call(&fixture, tool),
-                    async |probe| {
-                        // The call also parks while a blocking thread reads the
-                        // keyring, so the clock stays until the check starts.
-                        stellar_agent_test_support::timing::wait_until("identity check", || {
-                            deadlines.extend(take_identity_deadlines_for_test());
-                            !deadlines.is_empty() || probe.finished()
+                let (answers, _count) = RpcAnswers::count();
+                drive_call(call(&fixture, tool), async |probe| {
+                    // The call also parks while a blocking thread reads the
+                    // keyring, so the clock stays until the check starts.
+                    wait_until("identity check", || {
+                        deadlines.extend(take_identity_deadlines_for_test());
+                        !deadlines.is_empty() || probe.finished()
+                    })
+                    .await;
+                    // The call also parks while an answer is outstanding, so each
+                    // answer allows one step.
+                    let mut stepped = 0;
+                    while !probe.finished() {
+                        wait_until("the next error answer", || {
+                            answers.read() > stepped || probe.finished()
                         })
                         .await;
-                        // Advance past the 1s submit_timeout: retries must still be active under
-                        // the 30s readiness cap.
-                        while !probe.finished() {
-                            stellar_agent_test_support::timing::wait_until("retry sleep", || {
-                                probe.parked() || probe.finished()
-                            })
-                            .await;
-                            if probe.finished() {
-                                break;
-                            }
-                            tokio::time::advance(Duration::from_secs(2)).await;
+                        wait_until("the retry sleep or the end of the call", || {
+                            probe.parked() || probe.finished()
+                        })
+                        .await;
+                        if probe.parked() {
+                            tokio::time::advance(RETRY_STEP).await;
                         }
-                    },
-                )
+                        stepped += 1;
+                    }
+                })
                 .await
             } else {
                 let _clock = ClockHold::new();
@@ -3094,6 +3105,13 @@ async fn mcp_x402_identity_errors_keep_network_codes() {
                 "{tool:?}: {:?}",
                 observed.methods
             );
+            if matches!(network, NetworkAnswer::ErrorObject) {
+                assert!(
+                    observed.methods.len() > 1,
+                    "{tool:?}: an error answer is retried: {:?}",
+                    observed.methods
+                );
+            }
             drop(observed);
             assert_eq!(
                 window_state(&fixture.profile, &profile_name),
