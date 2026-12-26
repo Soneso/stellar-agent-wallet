@@ -118,9 +118,10 @@
 //! the rejected value. After the arguments parse, `init` refuses in this
 //! order: an unsafe profile name, a pending deletion record,
 //! `--network mainnet --protections standard`,
-//! mainnet without `--rpc-url`, a destination that holds anything but the file
-//! this run would write, a new name whose state files another profile uses, and
-//! an endpoint that breaks the endpoint rule. Then
+//! mainnet without `--rpc-url`, a name whose keys would sit at the place of an
+//! owner key, a destination that holds anything but the file this run would
+//! write, a new name whose state files another profile uses, and an endpoint
+//! that breaks the endpoint rule. Then
 //! come a spending flag outside protected V1, the variable of `--secret-env`, a
 //! refused preset input, a generated body that does not load, the answer to the
 //! signer prompt, and an unwritable preview. Nothing is written before these.
@@ -179,6 +180,9 @@
 //!   `--protections standard`.
 //! - `validation.mainnet_rpc_url_required` when `--network mainnet` is
 //!   selected without `--rpc-url`.
+//! - `validation.key_matches_owner_public_key` when a later part of the name
+//!   starts with `stellar-agent-owner-`, as in `a.stellar-agent-owner-b`: the
+//!   keys of such a profile would sit at the place of an owner key.
 //! - `validation.profile_already_exists` when the file of `--profile <NAME>`
 //!   exists with other content or is no regular file.
 //! - `validation.profile_state_name_taken` when the profile is new and another
@@ -287,6 +291,12 @@ const SIGNER_PROMPT: &str = "Secret key of the account that signs payments (S...
 /// keeps the equal profile file and the keys that exist.
 const MISSING_KEYS_REMEDY: &str =
     "The profile is written. Run the same command again to create the missing keys.";
+
+/// The remedy for a profile name that puts the derived keys at the place of an
+/// owner key. `init` takes every coordinate from the name, so the operator
+/// cannot point the field elsewhere, as the refusal itself suggests.
+const RESERVED_NAME_REMEDY: &str =
+    "`profile init` derives that entry from the profile name, so choose another name.";
 
 /// The sub-code that leads the detail of a log that shows entry tags or other
 /// keyed history while the store holds no audit key. The unusable-log error has
@@ -557,6 +567,8 @@ fn validate_init<'a>(
 ///
 /// The refusals of [`validate_init`], then:
 ///
+/// - The refusal of [`refuse_reserved_key_coordinate`] when the name puts a key
+///   that [`create_missing_keys`] creates at a reserved place.
 /// - `validation.profile_already_exists` when the destination holds anything
 ///   but the file this run would write.
 /// - `validation.profile_state_name_taken` when the profile is new and another
@@ -573,6 +585,13 @@ fn prepare_profile(
 ) -> Result<Profile, WalletError> {
     let network = validate_init(args, profile_name, profile_dir)?;
     let profile = build_profile(args, network, profile_name);
+    for (coordinate, field) in [
+        (&profile.audit_log_hash_chain_key_id, AUDIT_KEY_FIELD),
+        (&profile.mcp_nonce_key_alias, NONCE_KEY_FIELD),
+        (&profile.attestation_key_id, ATTESTATION_KEY_FIELD),
+    ] {
+        refuse_reserved_key_coordinate(coordinate, field)?;
+    }
     loader::check_new_or_equal_in_dir(profile_name, &profile, profile_dir)
         .and_then(|()| loader::check_state_name_in_dir(profile_name, profile_dir))
         .map_err(|error| save_refusal(&error))?;
@@ -1018,7 +1037,8 @@ fn audit_key_refusal(refusal: &RotateRefusal) -> Envelope<()> {
 ///
 /// The audit key comes first: its write must open the first audit writer of the
 /// process, and the rows of the other two keys are written under it. A key that
-/// exists stays, because a replacement would void what it signed.
+/// exists stays, because a replacement would void what it signed. `profile`
+/// comes from [`prepare_profile`], which refuses the reserved key places.
 ///
 /// # Errors
 ///
@@ -1035,13 +1055,6 @@ fn create_missing_keys(
     let final_refusal = |error: WalletError| Envelope::<()>::err(&error);
     let retry = |error: WalletError| with_remedy(Envelope::err(&error), MISSING_KEYS_REMEDY);
 
-    for (coordinate, field) in [
-        (&profile.audit_log_hash_chain_key_id, AUDIT_KEY_FIELD),
-        (&profile.mcp_nonce_key_alias, NONCE_KEY_FIELD),
-        (&profile.attestation_key_id, ATTESTATION_KEY_FIELD),
-    ] {
-        refuse_reserved_key_coordinate(coordinate, field).map_err(final_refusal)?;
-    }
     init_keyring().map_err(retry)?;
 
     check_audit_binding(profile, profile_name, BindingCheck::CheckOnly).map_err(
@@ -1201,8 +1214,15 @@ where
     } = dependencies;
     // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let profile_name = resolve_profile_name(args.profile.as_deref()).name;
-    let profile = prepare_profile(args, &profile_name, profile_dir)
-        .map_err(|error| Envelope::<()>::err(&error))?;
+    let profile = prepare_profile(args, &profile_name, profile_dir).map_err(|error| {
+        let refusal = Envelope::<()>::err(&error);
+        match error {
+            WalletError::Validation(ValidationError::KeyMatchesOwnerPublicKey { .. }) => {
+                with_remedy(refusal, RESERVED_NAME_REMEDY)
+            }
+            _ => refusal,
+        }
+    })?;
 
     let requirements = profile.protection_requirements();
     let protected_v1 = requirements.is_protected() && args.engine == PolicyEngineKind::V1;
@@ -2458,6 +2478,13 @@ mod tests {
         presets::policy_body(name, Caip2::Mainnet, &derived)
     }
 
+    /// Writes the profile file that `init` builds, without its checks and keys.
+    fn save_built_profile(a: &InitArgs, name: &str, profiles: &Path) {
+        let network = validate_init(a, name, profiles).unwrap();
+        let profile = build_profile(a, network, name);
+        loader::save_to_dir(name, &profile, profiles).unwrap();
+    }
+
     /// Asserts that a refused run wrote neither the policy file nor the
     /// profile.
     fn assert_nothing_written(dir: &Path, name: &str) {
@@ -3102,13 +3129,7 @@ mod tests {
         let _wallet = TestWallet::new();
         let dir = tempfile::tempdir().unwrap();
         let profiles = dir.path().join("profiles");
-        let save = |name: &str| {
-            let input = args(name);
-            let network = validate_init(&input, name, &profiles).unwrap();
-            let profile = build_profile(&input, network, name);
-            loader::save_to_dir(name, &profile, &profiles).unwrap();
-        };
-        save("a.b");
+        save_built_profile(&args("a.b"), "a.b", &profiles);
         let no_prompt = || -> std::future::Ready<io::Result<Option<String>>> {
             panic!("the refusal comes before the prompt")
         };
@@ -3122,9 +3143,41 @@ mod tests {
         assert!(out.stderr.is_empty(), "{}", out.stderr);
         assert_nothing_written(dir.path(), "a_b");
 
-        save("a_b");
+        save_built_profile(&args("a_b"), "a_b", &profiles);
         let out = init_at(&args("a_b"), dir.path(), false, queue(&[])).await;
         assert_eq!(out.code, 0, "{}", out.envelope);
+    }
+
+    /// A name that puts the keys at the place of an owner key is refused before
+    /// a prompt and before any write, also when the same file is already there.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_name_in_the_owner_key_namespace_is_refused_before_a_prompt() {
+        let _wallet = TestWallet::new();
+        let name = "a.stellar-agent-owner-b";
+        let dir = tempfile::tempdir().unwrap();
+        let refuse = async || {
+            let no_prompt = || -> std::future::Ready<io::Result<Option<String>>> {
+                panic!("the refusal comes before the prompt")
+            };
+            let out = init_at(&mainnet(name), dir.path(), true, no_prompt).await;
+            assert_eq!(
+                (out.code, out.error_code()),
+                (1, "validation.key_matches_owner_public_key")
+            );
+            assert!(
+                out.message().ends_with(RESERVED_NAME_REMEDY),
+                "{}",
+                out.message()
+            );
+            assert!(out.stderr.is_empty(), "{}", out.stderr);
+        };
+        refuse().await;
+        assert_nothing_written(dir.path(), name);
+
+        save_built_profile(&mainnet(name), name, &dir.path().join("profiles"));
+        refuse().await;
+        assert!(!policy_path(dir.path(), name).exists());
     }
 
     /// Where no profile file can be found or read, the refusal says so and

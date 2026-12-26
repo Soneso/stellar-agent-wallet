@@ -40,7 +40,7 @@ use stellar_agent_core::audit_log::schema::ValueLegRecord;
 use stellar_agent_core::envelope_decode::{
     ClassicOperation, ClassicSummary, ClassicTransactionKind, classic_summary,
 };
-use stellar_agent_core::error::{FeeSource, ValidationError, WalletError};
+use stellar_agent_core::error::{FeeSource, WalletError};
 use stellar_agent_core::payment_accounts::PaymentAccount;
 use stellar_agent_core::policy::transaction_effects::{
     FeeEffect, POOL_SHARE_ARG, PaymentRoute, RefusedEffect, SourceCandidates, SourceMembership,
@@ -1264,33 +1264,9 @@ impl WalletServer {
             self.signed_classic_fee_cap(),
         )
         .map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
-        if let Some(cap) = cap
-            && per_op > u64::from(cap)
-        {
-            match u32::try_from(per_op) {
-                Ok(per_op) => {
-                    return Err(ToolError::Business(ledger_err_result(
-                        &WalletError::Validation(ValidationError::FeeAboveCap {
-                            per_op: stellar_agent_core::error::DerivedFee::new(
-                                per_op,
-                                &FeeSource::Envelope,
-                            ),
-                            cap,
-                            fee_source: FeeSource::Envelope,
-                        }),
-                    )));
-                }
-                Err(_) => {
-                    return Err(ToolError::Business(business_error_result(
-                        "fees.percentile_exceeds_cap",
-                        format!(
-                            "the envelope's per-operation fee {per_op} stroops exceeds the \
-                             profile cap of {cap} stroops; prepare the transaction again with \
-                             a fee within the cap"
-                        ),
-                    )));
-                }
-            }
+        if let Some(cap) = cap {
+            stellar_agent_network::check_fee_within(per_op, cap, FeeSource::Envelope)
+                .map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
         }
         if fee.resource_fee_stroops.is_some() {
             let cap = stellar_agent_network::contract_transfer_fee_cap_for_requirements(

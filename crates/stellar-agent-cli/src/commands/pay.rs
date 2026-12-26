@@ -9748,9 +9748,9 @@ pub(crate) mod tests {
             assert_refused_before_confirmation(&fixture, &run, "fees.percentile_exceeds_cap").await;
             assert_eq!(
                 run.message(),
-                "--fee must be a per-operation stroop amount within \
-                 classic_max_fee_per_op_stroops; lower --fee or raise \
-                 classic_max_fee_per_op_stroops."
+                "--fee must be a per-operation stroop amount within the signed policy's \
+                 cap of 200 stroops; lower --fee or have the owner sign a policy with a \
+                 higher classic_max_fee_per_op_stroops."
             );
         }
 

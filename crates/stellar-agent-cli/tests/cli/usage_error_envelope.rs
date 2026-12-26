@@ -245,12 +245,12 @@ fn profile_migration_refusal_omits_the_requested_name() {
     .expect("binary runs");
     assert_eq!(output.status.code(), Some(1));
     let envelope: Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
-    assert_eq!(envelope["error"]["code"], "internal.unexpected_state");
+    assert_eq!(envelope["error"]["code"], "validation.config_invalid");
     assert!(
         envelope["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("migration failed:")
+            .contains("this wallet reads profile versions 2 and 3")
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains("CREDMARKER7"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("CREDMARKER7"));

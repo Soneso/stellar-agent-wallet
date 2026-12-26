@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 
 use serde_json::{Value, json};
 use stellar_agent_core::approval::subject::SubjectKind;
-use stellar_agent_core::error::{DerivedFee, FeeSource, ValidationError};
+use stellar_agent_core::error::{DerivedFee, FeeBound, FeeSource, ValidationError};
 use stellar_agent_network::policy_state::{
     ApprovalStatus, BusinessId, OperationStatus, OperationView, PersistedWindowStore, SlotKind,
 };
@@ -425,12 +425,13 @@ async fn cli_four_classics_rebuild_after_consent() {
 /// cap of 500 stroops per operation.
 const FEE_ABOVE_CAP: u32 = 600;
 
-/// The text of the fee-cap refusal of `per_op` stroops above `cap` from
-/// `fee_source`.
+/// The text of the fee-cap refusal of `per_op` stroops from `fee_source` above
+/// the signed policy's `cap`, which lies below the fixture's profile cap.
 fn cap_text(per_op: u32, cap: u32, fee_source: FeeSource) -> String {
     ValidationError::FeeAboveCap {
-        per_op: DerivedFee::new(per_op, &fee_source),
+        per_op: DerivedFee::new(per_op.into(), &fee_source),
         cap,
+        bound: FeeBound::SignedPolicy,
         fee_source,
     }
     .to_string()

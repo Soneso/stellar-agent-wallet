@@ -4,9 +4,11 @@
 //! resolution for transaction construction.
 //! Selects verified contract total fee bounds and checks full transaction totals.
 
+use std::cmp::Ordering;
+
 use serde::{Deserialize, Serialize};
 use stellar_agent_core::error::{
-    DerivedFee, FeeSource, NetworkError, ValidationError, WalletError,
+    DerivedFee, FeeBound, FeeSource, NetworkError, ValidationError, WalletError,
 };
 use stellar_agent_core::profile::schema::{Profile, ProviderRole};
 use stellar_agent_core::{
@@ -499,13 +501,30 @@ pub fn check_classic_fee_cap(
         None if profile.protection_requirements().is_protected() => Err(WalletError::Validation(
             ValidationError::ClassicFeeCapRequired,
         )),
-        Some(cap) if per_op > cap => Err(WalletError::Validation(ValidationError::FeeAboveCap {
+        Some(cap) => check_fee_within(per_op.into(), (cap, FeeBound::Profile), fee_source),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a per-operation fee above `cap`, given with the bound that sets it.
+///
+/// # Errors
+///
+/// [`ValidationError::FeeAboveCap`]; its text names `fee_source` and the bound.
+pub fn check_fee_within(
+    per_op: u64,
+    (cap, bound): (u32, FeeBound),
+    fee_source: FeeSource,
+) -> Result<(), WalletError> {
+    if per_op > u64::from(cap) {
+        return Err(WalletError::Validation(ValidationError::FeeAboveCap {
             per_op: DerivedFee::new(per_op, &fee_source),
             cap,
+            bound,
             fee_source,
-        })),
-        _ => Ok(()),
+        }));
     }
+    Ok(())
 }
 
 /// Returns the tighter stored and signed classic fee cap.
@@ -519,8 +538,9 @@ pub fn effective_classic_fee_cap(profile: &Profile, signed: u32) -> u32 {
 /// Selects the effective classic per-operation fee cap for signed write enforcement.
 ///
 /// Protected profiles require a signed cap even when `classic_max_fee_per_op_stroops`
-/// is set; when both exist, the smaller bound governs. Standard profiles accept
-/// either cap or none.
+/// is set; when both exist, the smaller cap governs. Standard profiles accept
+/// either cap or none. The [`FeeBound`] names the profile, the signed policy, or
+/// both when their caps are equal.
 ///
 /// # Errors
 /// Returns [`ValidationError::ClassicFeeCapRequired`] on a protected profile
@@ -528,21 +548,26 @@ pub fn effective_classic_fee_cap(profile: &Profile, signed: u32) -> u32 {
 pub fn select_signed_classic_fee_cap(
     profile: &Profile,
     signed: Option<u32>,
-) -> Result<Option<u32>, WalletError> {
+) -> Result<Option<(u32, FeeBound)>, WalletError> {
     if profile.protection_requirements().is_protected() && signed.is_none() {
         return Err(WalletError::Validation(
             ValidationError::ClassicFeeCapRequired,
         ));
     }
-    if let (Some(profile_cap), Some(signed_cap)) = (profile.classic_max_fee_per_op_stroops, signed)
-        && profile_cap > signed_cap
-    {
-        tracing::warn!("profile classic fee cap exceeds signed cap; using signed cap");
-    }
-    Ok(match signed {
-        Some(signed) => Some(effective_classic_fee_cap(profile, signed)),
-        None => profile.classic_max_fee_per_op_stroops,
-    })
+    let stored = profile.classic_max_fee_per_op_stroops;
+    let Some(signed) = signed else {
+        return Ok(stored.map(|cap| (cap, FeeBound::Profile)));
+    };
+    let bound = match stored.map(|cap| cap.cmp(&signed)) {
+        Some(Ordering::Less) => FeeBound::Profile,
+        Some(Ordering::Equal) => FeeBound::Both,
+        Some(Ordering::Greater) => {
+            tracing::warn!("profile classic fee cap exceeds signed cap; using signed cap");
+            FeeBound::SignedPolicy
+        }
+        None => FeeBound::SignedPolicy,
+    };
+    Ok(Some((effective_classic_fee_cap(profile, signed), bound)))
 }
 
 /// Checks the tighter of the signed and profile classic fee caps.
@@ -558,12 +583,8 @@ pub fn check_classic_fee_cap_signed(
     signed: Option<u32>,
 ) -> Result<(), WalletError> {
     match select_signed_classic_fee_cap(profile, signed)? {
-        Some(cap) if per_op > cap => Err(WalletError::Validation(ValidationError::FeeAboveCap {
-            per_op: DerivedFee::new(per_op, &fee_source),
-            cap,
-            fee_source,
-        })),
-        _ => Ok(()),
+        Some(cap) => check_fee_within(per_op.into(), cap, fee_source),
+        None => Ok(()),
     }
 }
 
@@ -1139,12 +1160,13 @@ mod tests {
             assert!(check_classic_fee_cap(u32::MAX, FeeSource::Envelope, &max_cap).is_ok());
 
             // Signed helper: signed-only passes; both uses min; missing or stored-only refuses.
-            for (stored, signed, effective) in [
-                (None, Some(300), 300),
-                (Some(500), Some(300), 300),
-                (Some(300), Some(500), 300),
-                (Some(300), Some(300), 300),
-                (None, Some(u32::MAX), u32::MAX),
+            // The refusal names the bound that decided.
+            for (stored, signed, effective, decided) in [
+                (None, Some(300), 300, FeeBound::SignedPolicy),
+                (Some(500), Some(300), 300, FeeBound::SignedPolicy),
+                (Some(300), Some(500), 300, FeeBound::Profile),
+                (Some(300), Some(300), 300, FeeBound::Both),
+                (None, Some(u32::MAX), u32::MAX, FeeBound::SignedPolicy),
             ] {
                 let profile = build_profile(stored);
                 for source in &sources {
@@ -1157,6 +1179,17 @@ mod tests {
                             check_classic_fee_cap_signed(over, source.clone(), &profile, signed)
                                 .unwrap_err();
                         assert_eq!(err.code(), "fees.percentile_exceeds_cap");
+                        assert!(
+                            matches!(
+                                err,
+                                WalletError::Validation(ValidationError::FeeAboveCap {
+                                    cap,
+                                    bound,
+                                    ..
+                                }) if (cap, bound) == (effective, decided)
+                            ),
+                            "{stored:?} {signed:?}: {err:?}"
+                        );
                     }
                 }
             }
@@ -1170,12 +1203,10 @@ mod tests {
         );
         let std_stored = testnet(Some(200));
         assert!(check_classic_fee_cap_signed(200, FeeSource::Envelope, &std_stored, None).is_ok());
-        assert_eq!(
-            check_classic_fee_cap_signed(201, FeeSource::Envelope, &std_stored, None)
-                .unwrap_err()
-                .code(),
-            "fees.percentile_exceeds_cap"
-        );
+        let err =
+            check_classic_fee_cap_signed(201, FeeSource::Envelope, &std_stored, None).unwrap_err();
+        assert_eq!(err.code(), "fees.percentile_exceeds_cap");
+        assert!(err.to_string().contains("the profile cap of 200 stroops"));
     }
 
     #[test]

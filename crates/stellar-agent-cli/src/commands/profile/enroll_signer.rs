@@ -3249,19 +3249,25 @@ mod tests {
         assert!(!log.contains(&seed));
     }
 
-    /// Both signer enrollment forms refuse a raw policy pin before keyring access.
+    /// Both signer enrollment forms refuse a policy pin and an owner key before
+    /// keyring access.
     #[tokio::test]
     #[serial]
-    async fn policy_pin_coordinate_refuses_without_writing() {
+    async fn policy_pin_or_owner_coordinate_refuses_without_writing() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (_, public_key) = seed_material([0x35; 32]);
-        for coordinate in [
-            KeyringEntryRef::new("custom", "default-PoLiCy-PiN"),
-            KeyringEntryRef::new("custom-policy-pin.alias", &public_key),
-            KeyringEntryRef::new("stellar-agent-toolsets", "default-policy-pin"),
+        const PIN: &str = "validation.policy_pin_coordinate";
+        const OWNER: &str = "validation.key_matches_owner_public_key";
+        for (service, account, refusal) in [
+            ("custom", "default-PoLiCy-PiN", PIN),
+            ("custom-policy-pin.alias", public_key.as_str(), PIN),
+            ("stellar-agent-toolsets", "default-policy-pin", PIN),
+            ("Stellar-Agent-Owner-x", public_key.as_str(), OWNER),
+            ("v1", "default.stellar-agent-owner-prod", OWNER),
         ] {
+            let coordinate = KeyringEntryRef::new(service, account);
             for repair in [false, true] {
                 for initial in [None, Some("untouched")] {
                     keyring_mock::install().unwrap();
@@ -3281,15 +3287,15 @@ mod tests {
                         |_| Ok(profile.clone()),
                         |_| Ok(coordinate.clone()),
                         pin_signer_must_not_be_called,
-                        || panic!("a policy pin refuses before keyring initialization"),
-                        |_| panic!("a policy pin refuses before seed access"),
+                        || panic!("a reserved place refuses before keyring initialization"),
+                        |_| panic!("a reserved place refuses before seed access"),
                         write_identity_must_not_be_called,
                         &mut output,
                     )
                     .await;
                     assert_eq!(code, 1);
                     let output: serde_json::Value = serde_json::from_slice(&output).unwrap();
-                    assert_eq!(output["error"]["code"], "validation.policy_pin_coordinate");
+                    assert_eq!(output["error"]["code"], refusal);
                     assert!(
                         output["error"]["message"]
                             .as_str()

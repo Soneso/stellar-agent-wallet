@@ -69,7 +69,7 @@ The MCP server acquires its audit writer when an operation needs it, such as a c
 Recovery takes all three audit carriers with immediate try-locks and refuses
 with `audit.carriers_busy` when any is held. Stop a server holding that
 profile's writer, repair, and start it again. `profile rotate-audit-key`
-refuses a held writer with `internal.unexpected_state`, whose detail begins
+refuses a held writer with `audit.chain_key_unavailable`, whose message names
 `audit.writer_locked`.
 
 **Queued operator rows.** After its `audit_tip_anchored` rows, the acknowledging repair drains the audit outbox (section 8), so rows `stellar-agent approve`, `approve revoke`, `profile halt`, and `profile resume` queued while the log was refused follow the repair rows. If the drain refuses, the repair still stands: the verb exits 0, omits `outbox_drained`, and lists the refusal under `warnings` (`audit.outbox_unusable`, `audit.outbox_busy`, `audit.outbox_rows_missing`, or the condition an append refused on, such as `audit.io_error`). Every queued row stays queued for the next drain, which appends again any row the refused drain had appended. The reporting form leaves the log, the anchor, and the outbox unchanged.

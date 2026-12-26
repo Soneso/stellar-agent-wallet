@@ -1691,6 +1691,43 @@ mod tests {
         assert!(*key_before == *key_after, "the key is not rotated");
     }
 
+    /// A writer that holds the log's lock refuses the rotation under the code of
+    /// every other audited verb, and the key stays.
+    #[test]
+    #[serial]
+    fn rotate_audit_key_refuses_a_held_writer_lock_with_the_audit_code() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring store");
+        let dir = tempfile::tempdir().expect("tmp dir");
+        let name = "rotate-writer-locked";
+        let mut profile = Profile::builder_testnet(name, "acct", "n-svc", "n-acct")
+            .with_profile_name(name)
+            .build();
+        profile.audit_log_path = dir.path().join("audit.jsonl");
+        rotate_hmac_like_key(&profile.audit_log_hash_chain_key_id, "test_seed")
+            .expect("seed the chain-root key");
+        let key_before = load_audit_hmac_key(&profile, name).expect("load the seeded key");
+        let _held = AuditWriter::open(profile.audit_log_path.clone(), None).expect("hold the lock");
+
+        let args = RotateAuditKeyArgs::for_profile(name);
+        let cloned_profile = profile.clone();
+        let error = match rotate(&args, move |_name| Ok(cloned_profile.clone()), || Ok(())) {
+            Err(RotateRefusal::Wallet(error)) => error,
+            Err(_) => panic!("a held lock is a wallet refusal"),
+            Ok(_) => panic!("a held lock must refuse the rotation"),
+        };
+        assert_eq!(error.code(), "audit.chain_key_unavailable");
+        let text = error.to_string();
+        assert!(
+            text.contains("audit.writer_locked") && text.contains("retry the command"),
+            "{text}"
+        );
+        let key_after = load_audit_hmac_key(&profile, name).expect("load the key");
+        assert!(*key_before == *key_after, "the key is not rotated");
+    }
+
     /// An audit-key coordinate in the owner key namespace refuses before the
     /// keyring opens: the owner entry is not overwritten and no binding is
     /// recorded.

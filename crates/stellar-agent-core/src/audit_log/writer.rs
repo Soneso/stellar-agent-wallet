@@ -7996,13 +7996,13 @@ pub fn audit_writer_refusal(profile: &str, e: &WriterError) -> crate::error::Wal
 
 /// Returns the basename (file-name component) of `path` as a `String`.
 ///
-/// Used by recovery-hint formatting to avoid leaking full filesystem paths into
-/// operator-visible error messages.  Structured fields in
+/// Used by recovery hints and halt-marker errors to avoid leaking full
+/// filesystem paths into operator-visible messages.  Structured fields in
 /// [`super::verify::PartialRotationState`] retain the full `PathBuf` for
 /// programmatic recovery.
 ///
 /// Falls back to `"<non-utf8>"` when the basename contains non-UTF-8 bytes.
-pub(super) fn basename_lossy_path(path: &Path) -> String {
+pub(crate) fn basename_lossy_path(path: &Path) -> String {
     path.file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("<non-utf8>")

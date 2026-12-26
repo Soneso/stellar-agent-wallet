@@ -180,6 +180,10 @@ pub fn check_explicit_selection(
 /// 2. `STELLAR_AGENT_PROFILE`.
 /// 3. `"default"`.
 ///
+/// A value of the variable that is not valid UTF-8 keeps its place in this
+/// order: each invalid part becomes U+FFFD, which no valid profile name holds,
+/// so it refuses instead of selecting `"default"`.
+///
 /// The returned name is **not** validated as a path component; callers that
 /// join it into a path either call [`validate_path_component_ascii_safe`]
 /// themselves to refuse before doing work, or rely on the profile loader, which
@@ -194,7 +198,11 @@ pub fn check_explicit_selection(
 /// ```
 #[must_use]
 pub fn resolve_profile_name(arg: Option<&str>) -> ResolvedProfileName {
-    resolve_from_parts(arg, std::env::var(PROFILE_ENV_VAR).ok())
+    let env_value = std::env::var_os(PROFILE_ENV_VAR);
+    resolve_from_parts(
+        arg,
+        env_value.map(|value| value.to_string_lossy().into_owned()),
+    )
 }
 
 /// The environment variable naming the profile when no explicit argument is

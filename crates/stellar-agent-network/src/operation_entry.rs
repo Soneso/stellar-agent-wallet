@@ -28,7 +28,7 @@ use stellar_agent_core::audit_log::{
 };
 use stellar_agent_core::envelope_decode::read_envelope;
 use stellar_agent_core::error::{
-    ApprovalFailure, InternalError, SubmissionError, ValidationError, WalletError,
+    ApprovalFailure, FeeBound, InternalError, SubmissionError, ValidationError, WalletError,
 };
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_core::profile::receipt::{DestinationFields, PaymentDestinations};
@@ -929,13 +929,13 @@ async fn provisional_fee<C: crate::CheckedChain>(
     request: &CanonicalRebuildRequest<'_>,
     intent: &ClassicIntent,
 ) -> Result<u32, WalletError> {
-    use stellar_agent_core::error::DerivedFee;
     let signed = request
         .policy
         .protections()
         .map(|body| body.classic_max_fee_per_op_stroops);
-    let signed_cap = crate::fees::select_signed_classic_fee_cap(context.profile(), signed)?
-        .ok_or(ValidationError::ClassicFeeCapRequired)?;
+    let (signed_cap, signed_bound) =
+        crate::fees::select_signed_classic_fee_cap(context.profile(), signed)?
+            .ok_or(ValidationError::ClassicFeeCapRequired)?;
     let fee = crate::fees::resolve_classic_fee_selection(
         request.client,
         (
@@ -946,20 +946,26 @@ async fn provisional_fee<C: crate::CheckedChain>(
     )
     .await?
     .per_op_stroops;
-    let cap = intent
-        .base()
-        .fee_bound_stroops()
-        .min(request.fee_cap_stroops)
-        .min(signed_cap);
-    if fee > cap {
-        let fee_source =
-            crate::fees::classic_fee_source(request.fee_choice, request.default_fee_source.clone());
-        return Err(WalletError::Validation(ValidationError::FeeAboveCap {
-            per_op: DerivedFee::new(fee, &fee_source),
-            cap,
-            fee_source,
-        }));
-    }
+    // `request.fee_cap_stroops` is the cap the caller passes, bounded by the
+    // profile. Only protected profiles reach this function, and no environment
+    // override changes their cap, so only a direct caller of the library can
+    // pass a tighter one than the cap selected here.
+    let current = if request.fee_cap_stroops < signed_cap {
+        (request.fee_cap_stroops, FeeBound::Profile)
+    } else {
+        (signed_cap, signed_bound)
+    };
+    // A new request gets a bound within the current cap, so the approved one
+    // decides only when it lies strictly below that cap.
+    let approved = intent.base().fee_bound_stroops();
+    let cap = if approved < current.0 {
+        (approved, FeeBound::ApprovedRequest)
+    } else {
+        current
+    };
+    let fee_source =
+        crate::fees::classic_fee_source(request.fee_choice, request.default_fee_source.clone());
+    crate::fees::check_fee_within(fee.into(), cap, fee_source)?;
     Ok(fee)
 }
 
@@ -5944,14 +5950,15 @@ pub(crate) mod tests {
                         let WalletError::Validation(ValidationError::FeeAboveCap {
                             per_op,
                             cap,
+                            bound,
                             fee_source,
                         }) = error
                         else {
                             panic!("expected a fee-cap refusal")
                         };
                         assert_eq!(fee_source, expected_source);
-                        assert_eq!(per_op.stroops(), derived);
-                        assert_eq!(cap, 500);
+                        assert_eq!(per_op.stroops(), derived.map(u64::from));
+                        assert_eq!((cap, bound), (500, FeeBound::SignedPolicy));
                         assert!(methods(&oracle).await.is_empty());
                     }
                 }
@@ -5959,6 +5966,140 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(cases_run, 8);
+    }
+
+    /// The bound of the approved request decides only when it lies strictly
+    /// below the current cap. Otherwise the profile, the signed policy, or both
+    /// decide, and the text names the one that did. A direct caller of the library
+    /// can pass a tighter cap than the stored profile holds.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn a_rebuilt_fee_names_the_bound_that_refused_it() {
+        use crate::cross_check::{
+            AccountObservation, DestinationObservation, MemoObservation, PayWitnessInputs,
+        };
+        use stellar_agent_core::error::FeeSource;
+
+        /// The cap of the policy that the fixture signs.
+        const SIGNED_CAP: u32 = 500;
+        let fixture = checked_rebuild_fixture("fee-bounds", SOURCE);
+        let policy = fixture.current_policy();
+        let client = crate::StellarRpcClient::new("http://127.0.0.1:1").unwrap();
+        let thresholds =
+            stellar_agent_core::cross_check::ThresholdSet::from_profile(fixture.profile());
+        let path = fixture
+            .home()
+            .join("profiles")
+            .join(format!("{}.toml", fixture.name()));
+        let document = std::fs::read_to_string(&path).unwrap();
+        for (stored, tighter, approved, cap, name) in [
+            (Some(400), None, 400, 400, "the profile cap of 400 stroops"),
+            (None, Some(400), 400, 400, "the profile cap of 400 stroops"),
+            (
+                None,
+                None,
+                SIGNED_CAP,
+                500,
+                "the signed policy's cap of 500 stroops",
+            ),
+            (
+                Some(900),
+                None,
+                500,
+                500,
+                "the signed policy's cap of 500 stroops",
+            ),
+            (
+                Some(SIGNED_CAP),
+                None,
+                900,
+                500,
+                "the cap of 500 stroops in the profile and in the signed policy",
+            ),
+            (
+                Some(400),
+                None,
+                399,
+                399,
+                "the 399 stroops of the approved request",
+            ),
+        ] {
+            let line = stored.map(|cap| format!("classic_max_fee_per_op_stroops = {cap}\n"));
+            std::fs::write(&path, line.unwrap_or_default() + &document).unwrap();
+            let passed = tighter.or(stored);
+            let context = crate::NetworkContext::testnet_write(
+                fixture.profile(),
+                &stellar_agent_core::profile::name::ResolvedProfileName::from_flag(fixture.name()),
+                &fixture.home().join("profiles"),
+                crate::CheckedEndpointFlags::default(),
+            )
+            .unwrap();
+            let intent = ClassicIntent::new(
+                stellar_agent_core::approval::IntentBase::new(
+                    "stellar:testnet".into(),
+                    SOURCE.into(),
+                    policy.digest(),
+                    approved,
+                    MemoFact::None,
+                )
+                .unwrap(),
+                IntentPayload::Pay {
+                    destination: DESTINATION.into(),
+                    asset: IntentAsset::Native,
+                    amount_stroops: 10,
+                },
+            )
+            .unwrap();
+            let slot = IntentSlot::Canonical {
+                intent_digest: *intent.digest().as_bytes(),
+                intent: serde_json::to_value(&intent).unwrap(),
+            };
+            let request = |fee| CanonicalRebuildRequest {
+                policy: &policy,
+                client: &client,
+                deadline: crate::operational::readiness_deadline(),
+                intent: &slot,
+                fee_choice: ClassicFeeChoice::ProfileDefault,
+                default_fee_per_op_stroops: fee,
+                default_fee_source: FeeSource::Envelope,
+                fee_cap_stroops: passed.map_or(SIGNED_CAP, |cap| cap.min(SIGNED_CAP)),
+                witness_inputs: PayWitnessInputs {
+                    source: AccountObservation {
+                        account_id: SOURCE.into(),
+                        sequence: 1,
+                        native_balance: 0,
+                        subentry_count: 0,
+                        net_sponsoring: 0,
+                        selling_liabilities: 0,
+                        flags: None,
+                    },
+                    destination: DestinationObservation::from_view(DESTINATION, None),
+                    memo: MemoObservation::Read(false),
+                    trustline: None,
+                }
+                .into(),
+                thresholds: &thresholds,
+                tool: "stellar_pay",
+                authority_end_ms: u64::MAX,
+                retained_envelope: None,
+            };
+            assert_eq!(
+                provisional_fee(&context, &request(cap), &intent)
+                    .await
+                    .unwrap(),
+                cap
+            );
+            let error = provisional_fee(&context, &request(cap + 1), &intent)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "fees.percentile_exceeds_cap");
+            let text = error.to_string();
+            assert!(
+                text.contains(&format!("{} stroops exceeds {name};", cap + 1)),
+                "stored {stored:?}, tighter {tighter:?}, approved {approved}: {text}"
+            );
+        }
     }
 
     #[test]

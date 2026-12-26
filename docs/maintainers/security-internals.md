@@ -2131,7 +2131,9 @@ effects gate.
 The checked fee is the resolved auto-selected, explicit, profile, or
 built-in default fee, or the fee decoded from a presented or staged envelope.
 A fee equal to the cap passes. A fee above it refuses with
-`fees.percentile_exceeds_cap`, whose text names the fee's source.
+`fees.percentile_exceeds_cap`, whose text names the fee's source and the cap that
+decided. That cap is the profile's, the signed policy's, both when they are
+equal, or the fee of the approved request when it is below them.
 On a protected profile, `check_classic_fee_cap` requires a stored cap,
 refusing with `validation.classic_fee_cap_required` when unset;
 `profile init --network mainnet` writes `10000`. The fee is not witnessed: the

@@ -364,6 +364,10 @@ async fn unsigned_envelope_refuses_envelope_unsigned() {
         .expect_err("an unsigned envelope must be refused");
 
     assert_eq!(err.code(), "network.envelope_unsigned", "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "the envelope carries no signatures; sign it before submitting"
+    );
     assert!(
         !received_methods(&server)
             .await
@@ -751,34 +755,59 @@ async fn created_operation_source_signed_for_mainnet_still_refuses() {
     assert_eq!(err.code(), "network.envelope_signed_for_mainnet", "{err:?}");
 }
 
-/// A fee-bump whose outer transaction is signed and whose inner transaction is
-/// not is refused as unsigned.
+/// A fee-bump that lacks the signatures of its outer transaction, its inner
+/// transaction, or both is refused as unsigned, and the text names what lacks
+/// them.
 ///
-/// The discriminating assertion is the code: counting signatures across the
-/// whole envelope rather than per signature set would let the outer signature
-/// stand in for the missing inner one and pass this envelope through to the
-/// network.
+/// Counting signatures across the whole envelope rather than per signature set
+/// would let the signature of one transaction stand in for the missing one of
+/// the other and pass the envelope through to the network.
 #[tokio::test]
-async fn fee_bump_with_unsigned_inner_refuses_envelope_unsigned() {
-    let envelope = SignedTestEnvelope::builder(SOURCE_SEED)
-        .fee_bump(FEE_SOURCE_SEED)
-        .unsigned()
-        .sign_outer(FEE_SOURCE_SEED, TESTNET_PASSPHRASE)
-        .build();
-    let server = MockServer::start().await;
-    mount_full_surface(&server, &envelope, TESTNET_PASSPHRASE).await;
+async fn fee_bump_without_a_signature_set_refuses_envelope_unsigned() {
+    for (outer, inner, missing) in [
+        (
+            false,
+            true,
+            "the fee-bump transaction carries no signatures",
+        ),
+        (
+            true,
+            false,
+            "the inner transaction of the fee bump carries no signatures",
+        ),
+        (
+            false,
+            false,
+            "neither the fee-bump transaction nor its inner transaction carries a signature",
+        ),
+    ] {
+        let mut builder = SignedTestEnvelope::builder(SOURCE_SEED).fee_bump(FEE_SOURCE_SEED);
+        if !inner {
+            builder = builder.unsigned();
+        }
+        if !outer {
+            builder = builder.unsigned_outer();
+        }
+        let envelope = builder.build();
+        let server = MockServer::start().await;
+        mount_full_surface(&server, &envelope, TESTNET_PASSPHRASE).await;
 
-    let err = submit(&server, &envelope)
-        .await
-        .expect_err("an unsigned inner transaction must be refused");
-
-    assert_eq!(err.code(), "network.envelope_unsigned", "{err:?}");
-    assert!(
-        !received_methods(&server)
+        let err = submit(&server, &envelope)
             .await
-            .contains(&"sendTransaction".to_owned()),
-        "the refusal must precede the send"
-    );
+            .expect_err("a missing signature set must be refused");
+
+        assert_eq!(err.code(), "network.envelope_unsigned", "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            format!("{missing}; sign it before submitting")
+        );
+        assert!(
+            !received_methods(&server)
+                .await
+                .contains(&"sendTransaction".to_owned()),
+            "the refusal must precede the send"
+        );
+    }
 }
 
 /// An operation source created only by a LATER operation of the same

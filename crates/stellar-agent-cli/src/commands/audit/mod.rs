@@ -69,14 +69,6 @@ fn starts_with_audit_wire_code(text: &str) -> bool {
 /// Operator-actionable conditions carry their documented `audit.*` codes rather
 /// than being flattened into the caller's generic failure code:
 ///
-/// - A held writer lock is `audit.writer_locked`. The audit writer is
-///   process-exclusive. While an MCP server holds that profile's writer,
-///   commands that need exclusive writer access refuse. The operator stops
-///   the server and retries.
-///   `approve --id` holds it only to write one consent row, and beside a
-///   draining server it queues that row in the audit outbox instead. The
-///   skill's troubleshooting table keys on codes, so an agent can only
-///   recognize this if the code reaches the envelope.
 /// - A tip-anchor mismatch is `audit.tip_anchor_mismatch`, and an absent anchor
 ///   with prior anchoring evidence is `audit.tip_anchor_missing`. Both name
 ///   `audit reanchor` as the remedy.
@@ -85,8 +77,10 @@ fn starts_with_audit_wire_code(text: &str) -> bool {
 ///   `audit.carrier_replaced`, `audit.carriers_unbound`,
 ///   `audit.carrier_identity_unavailable`, `audit.carriers_busy`, and
 ///   `audit.carrier_binding_incomplete`.
-/// - A keyed log opened without its audit key is `audit.chain_key_unavailable`,
-///   and unusable consent evidence is `audit.outbox_evidence_unusable`, via
+/// - A held writer lock and a keyed log opened without its audit key are
+///   `audit.chain_key_unavailable`, with the condition's own `audit.*` sub-code
+///   in the message (`audit.writer_locked` for the lock), and unusable consent
+///   evidence is `audit.outbox_evidence_unusable`, via
 ///   [`stellar_agent_core::audit_log::audit_writer_refusal`].
 /// - A tip-anchor store error that carries a classified keyring
 ///   [`AuthError`](stellar_agent_core::error::AuthError) reports that `auth.*`
@@ -108,11 +102,6 @@ pub(super) fn audit_writer_error(
     profile_name: &str,
 ) -> WalletError {
     match e {
-        WriterError::FileLocked => WalletError::Internal(InternalError::UnexpectedState {
-            detail: "audit.writer_locked: the audit log's writer lock is held by another \
-                     process; stop the running stellar-agent-mcp server and retry"
-                .to_owned(),
-        }),
         WriterError::TipAnchorMismatch { reason, .. } => {
             WalletError::Validation(ValidationError::AuditTipAnchorMismatch {
                 profile: profile_name.to_owned(),
@@ -158,10 +147,12 @@ pub(super) fn audit_writer_error(
                 detail: e.to_string(),
             })
         }
-        // A keyed log opened without its key is the condition every other
-        // audited verb reports as an unusable log; one condition, one code.
+        // Every other audited verb reports a held writer lock and a keyed log
+        // opened without its key as an unusable log; one condition, one code.
         // An evidence refusal keeps its own code the same way.
-        WriterError::KeyedLogNeedsKey { .. } | WriterError::OutboxEvidenceUnusable { .. } => {
+        WriterError::FileLocked
+        | WriterError::KeyedLogNeedsKey { .. }
+        | WriterError::OutboxEvidenceUnusable { .. } => {
             stellar_agent_core::audit_log::audit_writer_refusal(profile_name, e)
         }
         WriterError::RevocationFailed(error) => approval_store_open_error(error),
@@ -300,6 +291,7 @@ mod tests {
     #[test]
     fn a_held_writer_lock_carries_the_documented_code() {
         let err = audit_writer_error(&WriterError::FileLocked, "audit.reanchor_failed", "default");
+        assert_eq!(err.code(), "audit.chain_key_unavailable");
         assert!(
             err.message().contains("audit.writer_locked"),
             "a held lock must name the code the docs and the skill key on: {}",

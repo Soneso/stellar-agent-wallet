@@ -308,7 +308,8 @@ pub const PROFILE_STORAGE_DIRECTORIES: &[(&str, &str)] = &[
 /// The caller supplies the canonical root and its configured spelling for display.
 ///
 /// # Errors
-/// Refuses invalid profile names and paths whose parents cannot be resolved.
+/// Refuses invalid profile names, a document that lists fewer key
+/// references than a wallet profile has, and paths whose parents cannot be resolved.
 /// Unreadable directory inventories are retained as undetermined.
 /// `Some(default_audit)` inventories code-built deletion paths, including absent targets.
 /// `None` normalizes sibling references; `Some(false)` skips audit discovery.
@@ -321,9 +322,16 @@ pub fn profile_inventory(
     let name = &document.name;
     super::validate_path_component_ascii_safe(name)
         .map_err(|_| OwnershipError("invalid profile name"))?;
+    let root_entries = document
+        .entries
+        .get(..WALLET_KEY_REFERENCE_FIELDS.len())
+        .ok_or(OwnershipError(
+            "the ownership document lacks key references",
+        ))?
+        .to_vec();
     let mut inventory = ProfileInventory {
         entries: document.entries.clone(),
-        root_entries: document.entries[..WALLET_KEY_REFERENCE_FIELDS.len()].to_vec(),
+        root_entries,
         audit_binding: Some(KeyringEntryRef::default_audit_binding(name)),
         audit_path: match default_audit {
             Some(true) => Some(profile_state_path(root, "audit", name, "jsonl")),
@@ -970,6 +978,17 @@ mod tests {
                 .join("a.b-cert.pem"),
         );
         let configured_root = other.path().join(".");
+        let mut short = document.clone();
+        short
+            .entries
+            .truncate(WALLET_KEY_REFERENCE_FIELDS.len() - 1);
+        assert_eq!(
+            profile_inventory(&short, &canonical_root, &configured_root, None)
+                .err()
+                .unwrap()
+                .to_string(),
+            "profile ownership is undetermined: the ownership document lacks key references"
+        );
         let inventory =
             profile_inventory(&document, &canonical_root, &configured_root, None).unwrap();
         assert_eq!(

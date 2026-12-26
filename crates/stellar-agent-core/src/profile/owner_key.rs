@@ -1,5 +1,5 @@
 //! The stored form of a profile's owner public key, and the checks that keep
-//! it from serving as a symmetric key.
+//! every other key of the wallet apart from it.
 //!
 //! `profile enroll-owner-key` stores the owner public key at
 //! [`KeyringEntryRef::default_owner_key`] as its G-strkey. A G-strkey decodes
@@ -8,9 +8,10 @@
 //! until the owner public key is enrolled again. Symmetric-key loaders compare
 //! both forms.
 //!
-//! Every symmetric-key loader refuses a coordinate in the owner namespace
-//! before any keyring read ([`refuse_owner_key_coordinate`]) and a loaded key
-//! equal to the profile's own owner public key
+//! Symmetric-key loaders, and the writers of every wallet key that is not an
+//! owner key, refuse a coordinate in the owner namespace before any keyring
+//! access ([`refuse_owner_key_coordinate`]). Symmetric-key loaders also refuse a
+//! loaded key equal to the profile's own owner public key
 //! ([`refuse_owner_public_key`]).
 
 use base64::Engine as _;
@@ -22,7 +23,7 @@ use subtle::ConstantTimeEq as _;
 use crate::error::{ValidationError, WalletError};
 use crate::keyring_errors::{KeyringOperation, map_keyring_operation_error};
 use crate::profile::name::OWNER_KEY_SERVICE_PREFIX;
-use crate::profile::schema::{KeyringEntryRef, Profile};
+use crate::profile::schema::{KeyringEntryRef, Profile, keyring_entry_alias};
 
 /// Why an owner entry cannot supply a public key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -142,12 +143,12 @@ pub fn encode_owner_public_key(key: &[u8; 32]) -> String {
         .to_owned()
 }
 
-/// The lowercase parts of a coordinate that a reserved name can occupy.
+/// The lowercase parts of a coordinate that a policy pin can occupy.
 ///
 /// Some stores ignore case and name an entry `account.service`, so each dot of
 /// that name can be the border between the two. A service in the wallet
 /// namespace stays one part: it ends in a profile name, which may hold dots
-/// and repeat a reserved name.
+/// and repeat the pin suffix.
 fn coordinate_parts(entry_ref: &KeyringEntryRef) -> Vec<String> {
     let account = entry_ref.account.to_ascii_lowercase();
     let service = entry_ref.service.to_ascii_lowercase();
@@ -160,12 +161,16 @@ fn coordinate_parts(entry_ref: &KeyringEntryRef) -> Vec<String> {
     parts
 }
 
-/// Refuses a symmetric-key coordinate in the owner key namespace.
+/// Refuses the coordinate of a key that is not an owner key when it lies in the
+/// owner key namespace.
 ///
-/// Runs before any keyring read: every real owner entry lives under
-/// [`OWNER_KEY_SERVICE_PREFIX`], so a symmetric key never does. The check
-/// ignores ASCII case and covers the other spellings of an owner entry in a
-/// store that joins account and service with a dot.
+/// Runs before any keyring access: every owner entry lives under
+/// [`OWNER_KEY_SERVICE_PREFIX`], so no other key of the wallet does, be it a
+/// symmetric key, a signer, the pool master key or a provider credential. The
+/// check ignores ASCII case and covers the other spellings of an owner entry in
+/// a store that joins account and service with a dot. A profile name that holds
+/// a part of this namespace, such as `a.stellar-agent-owner-b`, puts its keys
+/// there, so they are refused too.
 ///
 /// # Errors
 ///
@@ -174,8 +179,8 @@ pub fn refuse_owner_key_coordinate(
     entry_ref: &KeyringEntryRef,
     field: &'static str,
 ) -> Result<(), WalletError> {
-    if coordinate_parts(entry_ref)
-        .iter()
+    if keyring_entry_alias(entry_ref)
+        .split('.')
         .any(|part| part.starts_with(OWNER_KEY_SERVICE_PREFIX))
     {
         return Err(WalletError::Validation(
@@ -435,6 +440,7 @@ mod tests {
             "default.stellar-agent-owner-a.b",
             "my.default.stellar-agent-owner-a.b",
             "default.StElLaR-AgEnT-OwNeR-a.b",
+            "default.stellar-agent-attestation-a.stellar-agent-owner-b",
         ] {
             for (split, _) in alias.match_indices('.') {
                 let entry = KeyringEntryRef::new(&alias[split + 1..], &alias[..split]);
@@ -445,7 +451,6 @@ mod tests {
         }
         for entry in [
             KeyringEntryRef::default_attestation_key("b"),
-            KeyringEntryRef::default_attestation_key("a.stellar-agent-owner-b"),
             KeyringEntryRef::new("custom", "default-stellar-agent-owner-b"),
         ] {
             refuse_owner_key_coordinate(&entry, "attestation_key_id").unwrap();

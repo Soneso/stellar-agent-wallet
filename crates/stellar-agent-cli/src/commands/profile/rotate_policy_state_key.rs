@@ -323,6 +323,41 @@ mod tests {
         .await;
     }
 
+    /// An owner coordinate in another spelling refuses before the keyring opens.
+    #[test]
+    #[serial]
+    fn an_owner_coordinate_refuses_before_the_keyring_opens() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        for (service, account) in [
+            ("Stellar-Agent-Owner-x", "default"),
+            ("v1", "default.stellar-agent-owner-prod"),
+        ] {
+            let (dir, mut profile, _) = rotation_fixture("owner-spelling");
+            let place = stellar_agent_core::profile::schema::KeyringEntryRef::new(service, account);
+            put_raw(&place, "untouched");
+            profile.policy_window_state_key_id = place.clone();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+            let args = RotatePolicyStateKeyArgs {
+                name: Some("owner-spelling".to_owned()),
+                profile: None,
+            };
+            render::take_rendered_for_test();
+            let code = run_with_dependencies(
+                &args,
+                |_| Ok(profile.clone()),
+                || panic!("the refusal precedes the keyring"),
+            );
+            assert_eq!(code, 1);
+            assert_eq!(
+                render::take_rendered_for_test()[0]["error"]["code"],
+                "validation.key_matches_owner_public_key"
+            );
+            assert_eq!(stored(&place).as_deref(), Some("untouched"));
+        }
+    }
+
     /// A profile named `name` with a window-state file and an audit key. The audit
     /// writer registry of the process goes by profile name, so each test uses its own.
     fn rotation_fixture(

@@ -13,6 +13,12 @@
 //! file in place, because the rename comes after the migration function
 //! completes.
 //!
+//! # Unknown keys
+//!
+//! A version 1 file that holds a key version 1 does not have is refused, because
+//! the migration would drop the key. The refusal comes before anything is
+//! written and shows no key from the file.
+//!
 //! # Concurrent commands
 //!
 //! [`migrate`] holds the profile lock from the read of the file to its write,
@@ -42,6 +48,33 @@ use super::schema::{KeyringEntryRef, PolicyConfig, PolicyEngineKind, Profile};
 // extraction are intentionally private to this module.
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The schema version this module migrates from.
+const V1_SCHEMA_VERSION: u32 = 1;
+
+/// The top-level keys of a version 1 file: `version` and the fields of
+/// [`PartialV1Profile`].
+const V1_KEYS: [&str; 8] = [
+    "version",
+    "chain_id",
+    "rpc_url",
+    V1_SIGNER_TABLE,
+    V1_NONCE_TABLE,
+    "usd_threshold",
+    "audit_log_path",
+    "mcp_disabled",
+];
+
+/// The table of a version 1 file that names the signer entry.
+const V1_SIGNER_TABLE: &str = "mcp_signer_default";
+
+/// The table of a version 1 file that names the nonce key entry.
+const V1_NONCE_TABLE: &str = "mcp_nonce_key_alias";
+
+/// The keys of [`V1_SIGNER_TABLE`] and [`V1_NONCE_TABLE`]: the fields of
+/// [`KeyringEntryRef`].
+const V1_ENTRY_KEYS: [&str; 2] = ["service", "account"];
+
+/// The fields of a version 1 file. [`V1_KEYS`] names them all.
 #[derive(serde::Deserialize)]
 struct PartialV1Profile {
     chain_id: super::caip2::Caip2,
@@ -114,15 +147,31 @@ pub enum MigrateError {
     ///
     /// Returned directly after reading the file's `version` field when no
     /// migration step matches it (for example, version `0` or version `4`).
-    /// The rendered message states `supported` and never the version found in
-    /// the file.
+    /// The text never states the version found in the file.
     #[error(
-        "the profile version has no migration path in this wallet version \
-         (supports up to {supported})"
+        "this wallet reads profile versions {STANDARD_SCHEMA_VERSION} and \
+         {PROTECTED_SCHEMA_VERSION} and migrates version {V1_SCHEMA_VERSION}"
     )]
-    UnknownVersion {
-        /// The migration target version (`2`), reported in the error message.
-        supported: u32,
+    UnknownVersion,
+
+    /// A version 1 file holds keys that version 1 does not have. Nothing is
+    /// written.
+    ///
+    /// The text shows no unknown key and no value: a misplaced key can be
+    /// secret text.
+    #[error(
+        "the profile file holds {count} unknown key(s) {}; version 1 has {} there. Correct or \
+         remove the unknown keys, then run the command again",
+        table.map_or_else(|| "at the top level".to_owned(), |table| format!("in [{table}]")),
+        known.join(", ")
+    )]
+    UnknownKeys {
+        /// The table that holds them, or `None` for the top level.
+        table: Option<&'static str>,
+        /// How many keys of that table are unknown.
+        count: usize,
+        /// The keys version 1 has in that table.
+        known: &'static [&'static str],
     },
 }
 
@@ -176,6 +225,8 @@ const CURRENT_VERSION: u32 = STANDARD_SCHEMA_VERSION;
 ///   file stays as it was.
 /// - [`MigrateError::Save`]: another command holds the profile lock
 ///   ([`ProfileSaveError::Busy`]), or the migrated profile could not be saved.
+/// - [`MigrateError::UnknownKeys`]: a version 1 file holds a key that version 1
+///   does not have.
 /// - [`MigrateError::UnknownVersion`]: no migration path exists from the
 ///   profile's current version (can only happen when the profile is at a
 ///   version the wallet does not know how to migrate from).
@@ -253,14 +304,53 @@ fn peek_version(body: &str) -> Result<u32, MigrateError> {
 /// [`CURRENT_VERSION`], taking the v1 fields from the profile `body`.
 fn apply_migrations(name: &str, body: &str, from_version: u32) -> Result<Profile, MigrateError> {
     match from_version {
-        1 => {
+        V1_SCHEMA_VERSION => {
+            refuse_unknown_v1_keys(body)?;
             let v1 = load_v1(body).map_err(load_refusal)?;
             migrate_v1_to_v2(name, v1)
         }
-        _ => Err(MigrateError::UnknownVersion {
-            supported: CURRENT_VERSION,
-        }),
+        _ => Err(MigrateError::UnknownVersion),
     }
+}
+
+/// Refuses the first table of a version 1 `body` that holds keys version 1 does
+/// not have, the top level first.
+///
+/// A missing keyring table, or a value in its place that is no table, passes:
+/// [`load_v1`] names it.
+fn refuse_unknown_v1_keys(body: &str) -> Result<(), MigrateError> {
+    use figment::{
+        Figment,
+        providers::{Format, Toml},
+        value::{Dict, Value},
+    };
+
+    let check = |table, keys: &Dict, known: &'static [&'static str]| {
+        let count = keys
+            .keys()
+            .filter(|key| !known.contains(&key.as_str()))
+            .count();
+        if count == 0 {
+            Ok(())
+        } else {
+            Err(MigrateError::UnknownKeys {
+                table,
+                count,
+                known,
+            })
+        }
+    };
+    let document: Dict = Figment::new()
+        .merge(Toml::string(body))
+        .extract()
+        .map_err(|e| load_refusal(super::loader::extraction_error(e)))?;
+    check(None, &document, &V1_KEYS)?;
+    for table in [V1_SIGNER_TABLE, V1_NONCE_TABLE] {
+        if let Some(Value::Dict(_, keys)) = document.get(table) {
+            check(Some(table), keys, &V1_ENTRY_KEYS)?;
+        }
+    }
+    Ok(())
 }
 
 /// Migrates a v1 profile to v2.
@@ -684,7 +774,7 @@ account = "{name}"
         .unwrap();
         let err = migrate(&seed, dir.path()).unwrap_err();
         assert!(
-            matches!(err, MigrateError::UnknownVersion { supported: 2 }),
+            matches!(err, MigrateError::UnknownVersion),
             "expected UnknownVersion, got {err:?}"
         );
         stellar_agent_test_support::rejected_value::assert_no_marker(&err, &seed);
@@ -808,9 +898,114 @@ account = "a"
         std::fs::write(dir.path().join("future.toml"), toml).unwrap();
         let err = migrate("future", dir.path()).unwrap_err();
         assert!(
-            matches!(err, MigrateError::UnknownVersion { supported: 2 }),
+            matches!(err, MigrateError::UnknownVersion),
             "expected UnknownVersion, got {err:?}"
         );
+        assert_eq!(
+            err.to_string(),
+            "this wallet reads profile versions 2 and 3 and migrates version 1"
+        );
+    }
+
+    // ── Unknown keys ──────────────────────────────────────────────────────────
+
+    /// A version 1 file with every key that version 1 has.
+    const EVERY_V1_KEY: &str = r#"version = 1
+chain_id = "stellar:testnet"
+rpc_url = "https://rpc.example.invalid"
+usd_threshold = 7
+audit_log_path = "/data/audit.jsonl"
+mcp_disabled = true
+
+[mcp_signer_default]
+service = "s"
+account = "a"
+
+[mcp_nonce_key_alias]
+service = "n"
+account = "a"
+"#;
+
+    #[test]
+    fn a_file_with_every_version_1_key_migrates() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("every.toml"), EVERY_V1_KEY).unwrap();
+        migrate("every", dir.path()).unwrap();
+        let loaded = load_from_dir("every", dir.path(), None).unwrap();
+        assert_eq!(loaded.rpc_url, "https://rpc.example.invalid");
+        assert_eq!(loaded.cross_check_threshold_stroops, 7);
+        assert_eq!(loaded.audit_log_path, Path::new("/data/audit.jsonl"));
+        assert!(loaded.mcp_disabled);
+    }
+
+    /// An unknown key refuses before any write. The text counts the keys of the
+    /// table and names those of version 1, never the key or its value.
+    #[test]
+    fn an_unknown_version_1_key_refuses_without_naming_it() {
+        const SECRET_WORD: &str = "correcthorsebatterystaple";
+        let planted = format!("{SECRET_WORD} = \"{CREDENTIAL_MARKER}\"\n");
+        let top_keys = "version, chain_id, rpc_url, mcp_signer_default, mcp_nonce_key_alias, \
+                        usd_threshold, audit_log_path, mcp_disabled";
+        let after = |header: &str| EVERY_V1_KEY.replace(header, &format!("{header}{planted}"));
+        for (body, count, place, known) in [
+            (after("version = 1\n"), 1, "at the top level", top_keys),
+            (
+                after("version = 1\n").replace("rpc_url", "rpc_uri"),
+                2,
+                "at the top level",
+                top_keys,
+            ),
+            (
+                after("[mcp_signer_default]\n"),
+                1,
+                "in [mcp_signer_default]",
+                "service, account",
+            ),
+            (
+                after("[mcp_nonce_key_alias]\n"),
+                1,
+                "in [mcp_nonce_key_alias]",
+                "service, account",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("extra.toml");
+            std::fs::write(&path, &body).unwrap();
+            let err = migrate("extra", dir.path()).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "the profile file holds {count} unknown key(s) {place}; version 1 has {known} \
+                     there. Correct or remove the unknown keys, then run the command again"
+                )
+            );
+            assert_no_marker(&err, SECRET_WORD);
+            assert_no_marker(&err, CREDENTIAL_MARKER);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        }
+    }
+
+    /// A keyring table that is missing or no table is named by the loader.
+    #[test]
+    fn a_missing_version_1_table_is_named_by_the_loader() {
+        for (signer, class) in [
+            ("", "a required field is missing"),
+            ("mcp_signer_default = 1\n", "a value has the wrong type"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let body = format!(
+                "version = 1\nchain_id = \"stellar:testnet\"\n{signer}\
+                 [mcp_nonce_key_alias]\nservice = \"n\"\naccount = \"a\"\n"
+            );
+            std::fs::write(dir.path().join("table.toml"), body).unwrap();
+            let err = migrate("table", dir.path()).unwrap_err();
+            assert!(matches!(err, MigrateError::Load { .. }), "{err:?}");
+            let text = err.to_string();
+            assert!(
+                text.contains(class) && text.contains("mcp_signer_default"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

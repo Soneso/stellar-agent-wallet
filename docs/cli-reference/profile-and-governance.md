@@ -221,19 +221,20 @@ The flag parser refuses a malformed `--rpc-url`, or one that carries credentials
 2. `profile.deletion_pending` if a deletion record exists; resume with `profile delete`.
 3. `validation.config_invalid` if `--network mainnet` is combined with `--protections standard`.
 4. `validation.mainnet_rpc_url_required` if `--network mainnet` is selected without `--rpc-url`.
-5. `validation.profile_already_exists` if the profile file exists with other content or is not a regular file, or if the place of the file cannot be read.
-6. `validation.profile_state_name_taken` if the name is new and another profile uses the state files of the name, as `a.b` and `a_b` do (see [Profile names](../profiles.md#profile-names)). `profile.deletion_pending` if an interrupted deletion still holds those files; finish it with `profile delete` and the name in the message. `validation.config_invalid` if the `profiles` directory cannot be read.
-7. `validation.config_invalid` if the resolved `rpc_url` breaks the endpoint rule: it must use `http` or `https`, and on protected profiles `https` with no username or password (see [Loader source order](../profiles.md#loader-source-order)).
-8. `validation.usage_error` if a preset flag or `--output` is given outside protected V1 initialization.
-9. `validation.secret_env_not_set` or `validation.secret_env_invalid` for the variable of `--secret-env`.
-10. `profile.preset_invalid` for an unknown preset, a malformed amount, or an amount flag on a USDC preset. It also covers `--unlisted-budget yes` on a preset other than api, a derived limit of zero, and an answer outside the accepted set.
-11. `profile.preset_input_required` for a missing XLM amount or api answer that no terminal can supply.
-12. `internal.unexpected_state` if the generated policy body does not load.
-13. `profile.signer_prompt_unreadable` if the terminal cannot be written or read, and `profile.signer_secret_invalid` for an answer that is not a secret key.
-14. `profile.spending_preview_unwritable` if the preview cannot be written to stderr.
-15. `profile.policy_already_exists` if the policy file holds other content, and `profile.preset_write_failed` if it cannot be written.
+5. `validation.key_matches_owner_public_key` if a later part of the name starts with `stellar-agent-owner-`, as in `a.stellar-agent-owner-b`. The keys of such a profile would sit at the place of an owner key; choose another name.
+6. `validation.profile_already_exists` if the profile file exists with other content or is not a regular file, or if the place of the file cannot be read.
+7. `validation.profile_state_name_taken` if the name is new and another profile uses the state files of the name, as `a.b` and `a_b` do (see [Profile names](../profiles.md#profile-names)). `profile.deletion_pending` if an interrupted deletion still holds those files; finish it with `profile delete` and the name in the message. `validation.config_invalid` if the `profiles` directory cannot be read.
+8. `validation.config_invalid` if the resolved `rpc_url` breaks the endpoint rule: it must use `http` or `https`, and on protected profiles `https` with no username or password (see [Loader source order](../profiles.md#loader-source-order)).
+9. `validation.usage_error` if a preset flag or `--output` is given outside protected V1 initialization.
+10. `validation.secret_env_not_set` or `validation.secret_env_invalid` for the variable of `--secret-env`.
+11. `profile.preset_invalid` for an unknown preset, a malformed amount, or an amount flag on a USDC preset. It also covers `--unlisted-budget yes` on a preset other than api, a derived limit of zero, and an answer outside the accepted set.
+12. `profile.preset_input_required` for a missing XLM amount or api answer that no terminal can supply.
+13. `internal.unexpected_state` if the generated policy body does not load.
+14. `profile.signer_prompt_unreadable` if the terminal cannot be written or read, and `profile.signer_secret_invalid` for an answer that is not a secret key.
+15. `profile.spending_preview_unwritable` if the preview cannot be written to stderr.
+16. `profile.policy_already_exists` if the policy file holds other content, and `profile.preset_write_failed` if it cannot be written.
 
-Each exits `1`. Refusals 1 to 14 write nothing, and refusal 15 writes no profile. A failed profile write (I/O error, unwritable directory) exits `1` with an internal error, after the policy file is written. `profile.busy` at that point means that another command holds the lock of the profile file; run the command again.
+Each exits `1`. Refusals 1 to 15 write nothing, and refusal 16 writes no profile. A failed profile write (I/O error, unwritable directory) exits `1` with an internal error, after the policy file is written. `profile.busy` at that point means that another command holds the lock of the profile file; run the command again.
 
 A key write or an enrollment that fails afterwards keeps the codes of `rotate-audit-key`, `rotate-nonce-key`, `rotate-attestation-key`, and `enroll-signer`. An existing nonce or attestation key that cannot be used refuses with a `nonce.*` or `approval.*` code. The message says what exists and what to run next, unless the refusal names its own remedy or the same command would meet it again.
 
@@ -299,6 +300,8 @@ A refused migration exits `1`, writes nothing, and leaves the v1 file unchanged:
 - `validation.profile_not_found` if the profile file does not exist.
 - `validation.mainnet_rpc_url_required` for a v1 mainnet file without `rpc_url`, because mainnet has no default endpoint. Add `rpc_url` to the v1 file and run the command again.
 - `validation.config_invalid` for an endpoint URL that breaks the endpoint rule (see [Loader source order](../profiles.md#loader-source-order)), or for a file that cannot be read.
+- `validation.config_invalid` for a schema version other than 1, 2, or 3, and for a v1 file with a key that version 1 does not have. The message names the table and the number of unknown keys, then the keys version 1 has there. It never shows an unknown key. Correct or remove the key and run the command again.
+- `io.profile_save` if the new file cannot be written or no profile directory can be determined. The message names the kind of the I/O error.
 - `profile.busy` while another command changes the profile file. Run the command again.
 
 ### `profile enroll-signer`
@@ -1400,7 +1403,7 @@ The CLI verbs that only record or reconcile local state, `mpp receipt record`, `
 profile "default" is halted since 2026-10-31T12:00:00Z: agent sent unexpected payments; run "stellar-agent profile resume --profile default" to lift it
 ```
 
-Read-only commands, `profile show`, `audit verify`, the operator ceremonies (`profile sign-policy`, `profile policy add-counterparty`, and the `enroll-*` and `rotate-*` subcommands), and the approval surfaces (`approve`, `approve serve`, and the remote approver) keep working, so the operator can inspect the profile and replace its keys while it is halted. A marker that exists but cannot be read, such as a directory at its path, a file without read permission, or malformed or oversized content, refuses the same verbs and tools with `profile.halt_unreadable` until it is readable again. `profile resume` refuses it too, so the operator repairs the file or removes the marker path by hand. On protected testnet, staged `pay` and `claim` modes, including `--build-only`, refuse with `profile.protected_writes_unavailable` before endpoint flags and halt.
+Read-only commands, `profile show`, `audit verify`, the operator ceremonies (`profile sign-policy`, `profile policy add-counterparty`, and the `enroll-*` and `rotate-*` subcommands), and the approval surfaces (`approve`, `approve serve`, and the remote approver) keep working, so the operator can inspect the profile and replace its keys while it is halted. A marker that exists but cannot be read, such as a directory, a link or a special file at its path, a file without read permission, or malformed or oversized content, refuses the same verbs and tools with `profile.halt_unreadable` until it is readable again. `profile resume` refuses it too, so the operator repairs the file or removes a directory by hand. `profile halt` replaces a link, a special file, or a damaged file, and `profile resume` then lifts the halt. On protected testnet, staged `pay` and `claim` modes, including `--build-only`, refuse with `profile.protected_writes_unavailable` before endpoint flags and halt.
 
 The `profile_halted` audit row records the profile, `halted_at`, and the reason. The marker is written first, so the halt is in effect even when the row cannot be written. The result's `audit_row` field reports where the row went: `written`, `queued` when a running MCP server holds the audit writer and the row waits in the audit outbox, or `not_written` with the cause in the log.
 
@@ -1425,7 +1428,7 @@ State-changing (removes the halt marker and writes one audit row; no network). O
 
 The command loads the profile first, like `profile halt`. On a halted profile it then runs three steps in order:
 
-1. It reads the marker. A marker that cannot be read, such as a directory at the marker path, refuses with `profile.halt_unreadable` and writes no row.
+1. It reads the marker. A marker that cannot be read, such as a directory, a link, or a special file at the marker path, refuses with `profile.halt_unreadable` and writes no row.
 2. It appends the `profile_resumed` row through the audit writer or the outbox. A row that cannot be appended refuses with its audit code and leaves the marker in place.
 3. It removes the marker. A removal failure refuses with `io.halt_marker`; the marker stays, the profile stays halted, and the message tells the operator to fix the file and run `profile resume` again.
 

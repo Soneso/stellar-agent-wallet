@@ -1488,11 +1488,58 @@ fn an_unreadable_marker_refuses_with_halt_unreadable() {
         "{}",
         shown.describe()
     );
-    assert!(
-        shown.envelope["data"]["halt_marker_error"].is_string(),
-        "{}",
-        shown.describe()
-    );
+    let shown_error = shown.envelope["data"]["halt_marker_error"]
+        .as_str()
+        .unwrap_or_default();
+    let refusal = run.envelope["error"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    let folder = f.home.path().to_str().unwrap();
+    for text in [shown_error, refusal] {
+        assert!(
+            text.contains(&format!("halt marker {PROFILE}.halt is not a regular file")),
+            "{text}"
+        );
+        assert!(!text.contains(folder), "{text}");
+    }
+}
+
+/// A FIFO and a link at the marker path refuse a verb and a resume without a
+/// wait. `profile halt` replaces each, and `profile resume` then lifts the halt.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn a_halt_replaces_a_planted_fifo_or_link_and_a_resume_lifts_it() {
+    let f = Fixture::new();
+    let marker = f.marker();
+    let run = |verb: &str| f.run(&["profile", verb, "--profile", PROFILE]);
+    let target = f.home.path().join("planted-target");
+    let valid = "halted_at = \"2026-10-31T12:00:00Z\"\n";
+    let plant_fifo = || stellar_agent_test_support::fifo::make_fifo(&marker);
+    let plant_link = || std::os::unix::fs::symlink(&target, &marker).unwrap();
+    let plant_valid_link = || {
+        std::fs::write(&target, valid).unwrap();
+        plant_link();
+    };
+    let plants: [&dyn Fn(); 3] = [&plant_fifo, &plant_link, &plant_valid_link];
+    for plant in plants {
+        plant();
+        for refused in [f.run_halted_verb(), run("resume")] {
+            assert_eq!(
+                refused.error_code(),
+                Some("profile.halt_unreadable"),
+                "{}",
+                refused.describe()
+            );
+        }
+        let halt = run("halt");
+        assert_eq!(halt.code, 0, "{}", halt.describe());
+        assert!(marker.symlink_metadata().unwrap().is_file());
+        let resume = run("resume");
+        assert_eq!(resume.code, 0, "{}", resume.describe());
+        assert!(!marker.exists());
+    }
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), valid);
 }
 
 #[test]

@@ -562,9 +562,8 @@ fn open_repair_writer(profile: &Profile, profile_name: &str) -> Result<AuditWrit
 /// Maps a writer failure into the CLI envelope model.
 ///
 /// Delegates to [`super::audit_writer_error`], which keeps the `audit.*` and
-/// `auth.*` codes it documents, such as `audit.writer_locked`,
-/// `audit.tip_anchor_mismatch` and `audit.carriers_busy`; every other failure
-/// carries `audit.reanchor_failed`.
+/// `auth.*` codes it documents, such as `audit.tip_anchor_mismatch` and
+/// `audit.carriers_busy`; every other failure carries `audit.reanchor_failed`.
 fn writer_error(e: &WriterError, profile_name: &str) -> WalletError {
     super::audit_writer_error(e, "audit.reanchor_failed", profile_name)
 }
