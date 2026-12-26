@@ -229,6 +229,28 @@ pub fn check_shown_terms(
     }
 }
 
+/// Returns the entry `nonce` while it awaits a decision of `identity`.
+///
+/// The end of the entry comes first, so a rejected or consumed entry never
+/// passes as open or answers that it is already attested.
+///
+/// # Errors
+///
+/// `approval.rejected` or `approval.consumed` for a closed entry, and the errors
+/// of [`load_and_validate_entry`].
+pub fn load_open_entry(
+    store: &PendingApprovalStore,
+    nonce: &str,
+    identity: &ApproverIdentity,
+    allowed_credentials: &[String],
+) -> Result<PendingApproval, WalletError> {
+    match store.get(nonce).map(|entry| &entry.kind) {
+        Some(ApprovalKind::Rejected { .. }) => Err(rejected_error()),
+        Some(ApprovalKind::Consumed { .. }) => Err(consumed_error()),
+        _ => load_and_validate_entry(store, nonce, identity, allowed_credentials),
+    }
+}
+
 /// Loads the entry `nonce` from a store that was opened again after a wait,
 /// and refuses unless it is still the pending entry whose terms were `shown`.
 ///
@@ -239,9 +261,8 @@ pub fn check_shown_terms(
 ///
 /// # Errors
 ///
-/// `approval.rejected` or `approval.consumed` for an entry that was decided or
-/// spent during the wait, the errors of [`load_and_validate_entry`], and those
-/// of [`check_shown_terms`].
+/// The errors of [`load_open_entry`], also for an entry that was rejected or
+/// spent during the wait, and those of [`check_shown_terms`].
 pub fn reload_shown_entry(
     store: &PendingApprovalStore,
     nonce: &str,
@@ -250,14 +271,7 @@ pub fn reload_shown_entry(
     binding: &super::AttestationBinding<'_>,
     shown: Option<[u8; 32]>,
 ) -> Result<PendingApproval, WalletError> {
-    // Without a recovery binding, the validation below can accept a rejection or
-    // report a consumption as already approved.
-    match store.get(nonce).map(|entry| &entry.kind) {
-        Some(ApprovalKind::Rejected { .. }) => return Err(rejected_error()),
-        Some(ApprovalKind::Consumed { .. }) => return Err(consumed_error()),
-        _ => {}
-    }
-    let entry = load_and_validate_entry(store, nonce, identity, allowed_credentials)?;
+    let entry = load_open_entry(store, nonce, identity, allowed_credentials)?;
     check_shown_terms(&entry, binding, shown)?;
     Ok(entry)
 }

@@ -61,7 +61,8 @@ use super::protected_minimum::{
 };
 use super::value::asset_normalise;
 pub use crate::amount::format_amount;
-use crate::amount::{STELLAR_DECIMALS, STROOPS_PER_XLM};
+use crate::amount::{STELLAR_DECIMALS, STROOPS_PER_XLM, amount_with_code};
+use crate::asset_id::asset_code;
 use crate::build_info::MAINNET_WRITE;
 use crate::policy::toml_syntax_detail;
 use crate::profile::caip2::Caip2;
@@ -2057,14 +2058,6 @@ fn min_present<T: Ord + Copy>(values: impl IntoIterator<Item = Option<T>>) -> Op
     values.into_iter().flatten().min()
 }
 
-fn asset_code(asset: &str) -> &str {
-    if asset == "native" {
-        "XLM"
-    } else {
-        asset.split_once(':').map_or(asset, |(code, _)| code)
-    }
-}
-
 /// The effects of all counterparty criteria on one recipient. They combine:
 /// a denial wins, and approval and budget apply together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -3012,11 +3005,10 @@ fn x402_approval_notes(views: &[ToolView], asset: &str, mainnet: bool) -> Vec<St
         .into_iter()
         .map(|(threshold, tools)| {
             format!(
-                "{} {} approval above {} {}: {above}.",
+                "{} {} approval above {}: {above}.",
                 tools.join(" and "),
                 verb(&tools),
-                format_amount(threshold),
-                asset_code(asset)
+                amount_with_code(threshold, asset)
             )
         })
         .collect();

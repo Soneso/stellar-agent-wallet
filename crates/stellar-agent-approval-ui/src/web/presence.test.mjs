@@ -7,7 +7,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { LOST_REPLIES, NO_ANSWER, b64url, bareReply, brokenReply, browser, jsonReply, lostAnswer, until } from "./browser_harness.mjs";
+import {
+  APPROVED_MESSAGE, BLOCKED_MESSAGE, FINAL_ANSWERS, LATE_ANSWERS, LOST_REPLIES, NO_ANSWER, OPEN_REQUEST_ELEMENTS, b64url, bareReply,
+  blockedReply, brokenReply, browser, deferred, jsonReply, lostAnswer, openElements, settle, until,
+} from "./browser_harness.mjs";
 
 const PRESENCE_ENROLL_PROOF_KEY = "stellar-agent-mainnet-approval-enroll-session-proof";
 const OPERATOR_PROOF_KEY = "stellar-agent-operator-enroll-session-proof";
@@ -158,8 +161,13 @@ for (const [originName, rpId] of [
     assert.equal(btn.disabled, true);
     const statusAfterSuccess = page.byId.status.textContent;
     assert.equal(page.byId["confirmation-code"].textContent, PRESENCE_CODE);
-    assert.match(statusAfterSuccess, /Awaiting confirmation/);
-    assert.match(statusAfterSuccess, /at the terminal/);
+    assert.equal(statusAfterSuccess,
+      `Type the code ${PRESENCE_CODE} at the terminal that started this enrollment. ` +
+      "The terminal shows the result; this page does not change. If it reports an error, run the command again. " +
+      "The terminal prints the policy entry only after it accepts the code. The credential approves protected " +
+      "writes only after the owner adds it to [protections].approval_credentials (legacy " +
+      "[mainnet].approval_credentials is also accepted) and signs the policy.");
+    assert.equal(page.documentElement.attributes["data-state"], "ok");
 
     btn.listeners.click[0]();
     assert.equal(page.fetches.length, 2);
@@ -231,17 +239,18 @@ const CHALLENGE_REPLY = {
 };
 // The consent page of `mode`: the ceremony of one command ("one_shot", with
 // Cancel) or the inbox ("inbox", with Reject), served at a signed approval
-// origin when `signedOrigin` is set. `replies` maps the action a POST names to
-// its reply.
-function consentPage({ webauthn = true, failure, mode = "one_shot", replies = {}, signedOrigin = false, allButtons = false } = {}) {
+// origin when `signedOrigin` is set. With `allElements` it holds every button and
+// note, and /static/revoke.js can run on it. `replies` maps the action a POST
+// names to its reply.
+function consentPage({ webauthn = true, failure, mode = "one_shot", replies = {}, signedOrigin = false, allElements = false } = {}) {
   const raw = Uint8Array.of(1, 2, 3).buffer;
   const storageKey = mode === "inbox" ? INBOX_KEY : CONSENT_KEY;
   const island = { nonce: "nonce", csrf: "csrf", consent_view_digest: "digest", storageKey, mode };
   if (signedOrigin) island.signed_origin = true;
   const page = browser({
     webauthn,
-    islands: { "presence-data": island },
-    elements: allButtons ? ["presence-approve", "presence-reject", "presence-cancel", "presence-result"]
+    islands: { "presence-data": island, "revoke-data": island },
+    elements: allElements ? [...OPEN_REQUEST_ELEMENTS, "presence-result", "revoke-result"]
       : ["presence-approve", mode === "inbox" ? "presence-reject" : "presence-cancel", "presence-result"],
     storage: { [storageKey]: PROOF },
     reply: (url) => {
@@ -310,19 +319,18 @@ test("the explicit consent cancel button sends operator_cancel", async () => {
   assert.equal(JSON.parse(page.fetches[0].init.body).reason, "operator_cancel");
   assert.equal(page.credentialCalls.length, 0);
 });
-const APPROVED_MESSAGE = "Approved. Repeat the request, or tell your agent to go on.";
 test("an inbox approval renders the recorded attestation with the shared renderer", async () => {
-  const page = consentPage({ mode: "inbox", replies: { assertion: () => jsonReply(200, { status: "attested", attestation: "BLOB", expires_at_unix_ms: 7 }) } });
+  const page = consentPage({ mode: "inbox", replies: { assertion: () => jsonReply(200, { status: "attested", message: "Approved.", attestation: "BLOB", expires_at_unix_ms: 7 }) } });
   page.run("./presence.js");
   assert.equal(page.byId["presence-reject"].listeners.click.length, 1);
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
   const result = page.byId["presence-result"];
   assert.equal(result.className, "result");
-  assert.equal(result.children[0].textContent, "Status: attested");
+  assert.equal(result.children[0].textContent, "Approved.");
   const area = result.children.find((child) => child.name === "textarea");
   assert.equal(area.value, "BLOB");
   assert.ok(result.children.some((child) => child.textContent === "Copy attestation"));
-  assert.equal(page.byId["presence-approve"].disabled, true);
+  assert.equal("presence-approve" in page.byId, false);
 });
 test("an inbox approval without an attestation shows the next step alone", async () => {
   const page = consentPage({ mode: "inbox", replies: { assertion: () => jsonReply(200, { status: "attested", message: APPROVED_MESSAGE, expires_at_unix_ms: 7 }) } });
@@ -330,7 +338,7 @@ test("an inbox approval without an attestation shows the next step alone", async
   await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
   const result = page.byId["presence-result"];
   assert.deepEqual(result.children.map((child) => child.textContent), [APPROVED_MESSAGE]);
-  assert.equal(page.byId["presence-approve"].disabled, true);
+  assert.equal("presence-approve" in page.byId, false);
 });
 test("a ceremony approval keeps its fixed text and names the command", async () => {
   const page = consentPage({ replies: { assertion: () => jsonReply(200, { status: "presence_verified", request_id: "request" }) } });
@@ -392,8 +400,9 @@ test("a cancel reply without a JSON body shows the ended session", async () => {
   await page.byId["presence-cancel"].listeners.click[0]({ isTrusted: true });
   assert.equal(page.byId["presence-result"].textContent, SESSION_ENDED);
 });
+const REJECTED_MESSAGE = "Rejected. The wallet does not carry out this request.";
 test("the inbox Reject posts the guarded rejection and renders its result", async () => {
-  const page = consentPage({ mode: "inbox", replies: { reject: () => jsonReply(200, { status: "rejected" }) } });
+  const page = consentPage({ mode: "inbox", replies: { reject: () => jsonReply(200, { status: "rejected", message: REJECTED_MESSAGE }) } });
   page.run("./presence.js");
   await page.byId["presence-reject"].listeners.click[0]({ isTrusted: false });
   assert.equal(page.fetches.length, 0);
@@ -406,8 +415,8 @@ test("the inbox Reject posts the guarded rejection and renders its result", asyn
   assert.equal(page.credentialCalls.length, 0);
   const result = page.byId["presence-result"];
   assert.equal(result.className, "result");
-  assert.equal(result.children[0].textContent, "Status: rejected");
-  assert.equal(page.byId["presence-approve"].disabled, true);
+  assert.equal(result.children[0].textContent, REJECTED_MESSAGE);
+  assert.equal("presence-approve" in page.byId, false);
 });
 test("a refused inbox rejection renders the server code", async () => {
   const page = consentPage({ mode: "inbox", replies: { reject: () => jsonReply(409, { error: "approval.presence_changed", message: "changed" }) } });
@@ -417,16 +426,9 @@ test("a refused inbox rejection renders the server code", async () => {
   assert.equal(page.byId["presence-result"].children[0].textContent, "Not recorded: approval.presence_changed");
   assert.notEqual(page.byId["presence-approve"].disabled, true);
 });
-test("a challenge reply that carries an entry outcome is rendered as not recorded", async () => {
-  const page = consentPage({ mode: "inbox", replies: { challenge: () => jsonReply(200, { status: "expired" }) } });
-  page.run("./presence.js");
-  await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
-  assert.equal(page.credentialCalls.length, 0);
-  assert.equal(page.byId["presence-result"].children[0].textContent, "Not recorded: expired");
-});
 test("a signed-origin Reject runs the ceremony and posts its assertion with the rejection", async () => {
   const signed = { ...CHALLENGE_REPLY, rp_id: "approve.example.invalid" };
-  const page = consentPage({ mode: "inbox", signedOrigin: true, replies: { challenge: () => jsonReply(200, signed), reject: () => jsonReply(200, { status: "rejected" }) } });
+  const page = consentPage({ mode: "inbox", signedOrigin: true, replies: { challenge: () => jsonReply(200, signed), reject: () => jsonReply(200, { status: "rejected", message: REJECTED_MESSAGE }) } });
   page.run("./presence.js");
   await page.byId["presence-reject"].listeners.click[0]({ isTrusted: false });
   assert.equal(page.fetches.length, 0);
@@ -442,8 +444,8 @@ test("a signed-origin Reject runs the ceremony and posts its assertion with the 
   assert.equal(posted.init.headers["X-Session-Proof"], PROOF);
   const result = page.byId["presence-result"];
   assert.equal(result.className, "result");
-  assert.equal(result.children[0].textContent, "Status: rejected");
-  assert.equal(page.byId["presence-approve"].disabled, true);
+  assert.equal(result.children[0].textContent, REJECTED_MESSAGE);
+  assert.equal("presence-approve" in page.byId, false);
 });
 test("a signed-origin Reject whose ceremony is canceled posts no rejection", async () => {
   const page = consentPage({ mode: "inbox", signedOrigin: true, failure: "NotAllowedError" });
@@ -494,18 +496,20 @@ test("a failed cancel re-enables Cancel and allows a retry", async () => {
 });
 
 for (const action of ["challenge", "assertion"]) {
-  for (const status of ["expired", "already_resolved", "not_found", "rejected"]) {
-    test(`a final ${status} ${action} reply disables both inbox decisions`, async () => {
-      const page = consentPage({ mode: "inbox", replies: { [action]: () => jsonReply(200, { status }) } });
-      page.run("./presence.js");
-      await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
-      assert.equal(page.byId["presence-approve"].disabled, true);
-      assert.equal(page.byId["presence-reject"].disabled, true);
-      const requests = page.fetches.length;
-      await page.byId["presence-approve"].listeners.click[0]({ isTrusted: true });
-      await page.byId["presence-reject"].listeners.click[0]({ isTrusted: true });
-      assert.equal(page.fetches.length, requests);
-    });
+  for (const [mode, button] of [["inbox", "approve"], ["one_shot", "approve"], ...(action === "challenge" ? [["inbox", "reject"]] : [])]) {
+    for (const [status, message] of FINAL_ANSWERS) {
+      test(`a final ${status} ${action} reply to ${button} ends the ${mode} page with its sentence`, async () => {
+        const page = consentPage({ mode, signedOrigin: button === "reject", allElements: true, replies: { [action]: () => jsonReply(200, { status, message }) } });
+        page.run("./presence.js");
+        await page.byId[`presence-${button}`].listeners.click[0]({ isTrusted: true });
+        assert.deepEqual(openElements(page), []);
+        const result = page.byId["presence-result"];
+        assert.equal(result.className, "result");
+        assert.deepEqual(result.children.map((line) => line.textContent), [message]);
+        assert.equal(page.credentialCalls.length, action === "challenge" ? 0 : 1);
+        assert.equal(page.fetches.length, action === "challenge" ? 1 : 2);
+      });
+    }
   }
   for (const [name, reply] of [
     ["unknown status", () => jsonReply(200, { status: "unknown" })],
@@ -533,23 +537,78 @@ for (const [outcome, setup, clicked] of [
   ["authenticator_canceled", { failure: "NotAllowedError" }, "approve"],
   ["rejected", { mode: "inbox", replies: { reject: () => jsonReply(200, { status: "rejected" }) } }, "reject"],
 ]) {
-  test(`all decision buttons are disabled after ${outcome}`, async () => {
-    const page = consentPage({ ...setup, allButtons: true });
+  test(`every button and note is gone after ${outcome}`, async () => {
+    const page = consentPage({ ...setup, allElements: true });
     page.run("./presence.js");
     await page.byId[`presence-${clicked}`].listeners.click[0]({ isTrusted: true });
-    for (const action of ["approve", "cancel", "reject"]) {
-      assert.equal(page.byId[`presence-${action}`].disabled, true, action);
-    }
-    const requests = page.fetches.length;
-    for (const action of ["approve", "cancel", "reject"]) {
-      await page.byId[`presence-${action}`].listeners.click[0]({ isTrusted: true });
-    }
-    assert.equal(page.fetches.length, requests, "a final outcome sends no further decisions");
+    assert.deepEqual(openElements(page), []);
+  });
+}
+
+// The inbox page with its block button. The answer of `step` waits; `replies`
+// answers the other steps.
+function racingInboxPage(step, replies = {}) {
+  const waiting = deferred();
+  const page = consentPage({ mode: "inbox", allElements: true, replies: {
+    revoke: blockedReply, ...replies, [step]: () => waiting.promise,
+  } });
+  if (step === "prompt") page.context.navigator.credentials.get = () => waiting.promise;
+  if (step === "cancel") page.context.navigator.credentials.get = () => Promise.reject({ name: "NotAllowedError" });
+  page.run("./presence.js");
+  page.run("./revoke.js");
+  return { page, waiting };
+}
+
+const press = (page, id) => page.byId[id].listeners.click[0]({ isTrusted: true });
+
+const DISMISSED = ["is dismissed", (waiting) => waiting.reject({ name: "NotAllowedError" })];
+const SIGNED = ["is signed", (waiting) => {
+  const raw = Uint8Array.of(1).buffer;
+  waiting.resolve({ rawId: raw, response: { authenticatorData: raw, clientDataJSON: raw, signature: raw } });
+}];
+for (const [clicked, step, answers] of [
+  ["approve", "challenge", LATE_ANSWERS],
+  ["approve", "prompt", [DISMISSED, SIGNED]],
+  ["approve", "assertion", LATE_ANSWERS],
+  ["approve", "cancel", LATE_ANSWERS],
+  ["reject", "reject", LATE_ANSWERS],
+]) {
+  for (const [late, reply] of answers) {
+    test(`an inbox ${clicked} whose ${step} ${late} after a block changes nothing`, async () => {
+      const { page, waiting } = racingInboxPage(step);
+      const decision = press(page, `presence-${clicked}`);
+      await settle();
+      await press(page, "revoke-btn");
+      const requests = page.fetches.length;
+      reply(waiting);
+      await decision;
+      assert.equal(page.byId["revoke-result"].textContent, BLOCKED_MESSAGE);
+      assert.equal(page.byId["presence-result"].textContent, "");
+      assert.deepEqual(page.byId["presence-result"].children, []);
+      assert.equal(page.fetches.length, requests, "nothing more is sent");
+      assert.deepEqual(openElements(page), []);
+    });
+  }
+}
+
+for (const [late, reply] of LATE_ANSWERS) {
+  test(`a block that ${late} after an inbox approval changes nothing`, async () => {
+    const { page, waiting } = racingInboxPage("revoke", {
+      assertion: () => jsonReply(200, { status: "attested", message: APPROVED_MESSAGE }),
+    });
+    const block = press(page, "revoke-btn");
+    await press(page, "presence-approve");
+    reply(waiting);
+    await block;
+    const { children } = page.byId["presence-result"];
+    assert.deepEqual(children.map((child) => child.textContent), [APPROVED_MESSAGE]);
+    assert.equal(page.byId["revoke-result"].textContent, "");
+    assert.deepEqual(openElements(page), []);
   });
 }
 
 test("a retryable approval failure re-enables Approve", async () => {
-  const page = consentPage({ allButtons: true, replies: {
+  const page = consentPage({ allElements: true, replies: {
     assertion: () => jsonReply(503, { message: "Try again." }),
   } });
   page.run("./presence.js");
@@ -563,7 +622,7 @@ test("a retryable approval failure re-enables Approve", async () => {
 });
 
 test("an unrecognized inbox assertion response leaves Approve available", async () => {
-  const page = consentPage({ mode: "inbox", allButtons: true, replies: {
+  const page = consentPage({ mode: "inbox", allElements: true, replies: {
     assertion: () => jsonReply(200, {}),
   } });
   page.run("./presence.js");

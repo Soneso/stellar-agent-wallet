@@ -41,10 +41,13 @@ use stellar_agent_loopback_http::brand::TRUST_LINE_LOOPBACK;
 
 use crate::ServeState;
 use crate::auth::{CSRF_HEADER_NAME, SessionState, require_session_proof, verify_csrf};
-use crate::decision::{Decision, Outcome, RequestIdentity, apply_decision, shown_view_digest};
+use crate::decision::{
+    Decision, Outcome, RequestIdentity, RevocationControl, apply_decision, shown_view_digest,
+};
 use crate::presence::session_asset;
 use crate::templates::{
-    ConsentState, pending_json_value, render_detail_page, render_inbox_page, render_not_found_page,
+    BLOCKED_MESSAGE, ConsentState, DetailSurface, pending_json_value, render_blocked_page,
+    render_detail_page_with, render_inbox_page, render_not_found_page, with_revocation_control,
 };
 use crate::web;
 
@@ -387,20 +390,29 @@ async fn approval_detail_get(
 
     let csrf = crate::auth::compute_csrf(&session.csrf_key, &nonce);
     let activity_csrf = crate::auth::compute_csrf(&session.csrf_key, SESSION_ACTIVITY_NONCE);
-    let page = render_detail_page(
+    let revocation = if revocation_identity && view.awaits_decision() {
+        state.ctx.revocation_control(&nonce)
+    } else {
+        RevocationControl::Absent
+    };
+    if revocation == RevocationControl::Revoked {
+        return Html(render_blocked_page(&state.identity, TRUST_LINE_LOOPBACK)).into_response();
+    }
+    let page = render_detail_page_with(
         &view,
         &state.ctx.context,
         &csrf,
-        &activity_csrf,
         &consent,
         view_digest.as_deref(),
         &state.identity,
+        DetailSurface::Loopback {
+            activity_csrf_hex: &activity_csrf,
+            decisions: true,
+        },
     );
-    let page = if revocation_identity && view.awaits_decision() {
-        crate::templates::with_revocation_control(
-            page,
-            &state.ctx,
-            &nonce,
+    let page = if revocation == RevocationControl::Offered {
+        with_revocation_control(
+            &page,
             &json!({
                 "nonce": nonce, "csrf": csrf,
                 "storageKey": crate::auth::SessionPurpose::Inbox.proof_storage_key(),
@@ -535,29 +547,43 @@ async fn app_js(State(state): State<ServeState>, headers: HeaderMap) -> Response
     )
 }
 
-/// The answer `status` with what the owner does next, or with the attestation of
-/// a rule proposal.
+/// What the owner reads when a decision or a block finds nothing left to decide.
+const CLOSED_MESSAGE: &str = "This request is no longer open.";
+
+/// The answer `status` with its sentence for the owner, and with the attestation
+/// of a rule proposal.
+///
+/// The page shows the attestation with its own instruction, so that sentence only
+/// confirms the approval.
 fn consent_body(status: &str, consent: ConsentState) -> serde_json::Value {
     match consent {
-        ConsentState::NotSettled => json!({ "status": status }),
+        ConsentState::NotSettled => json!({ "status": status, "message": CLOSED_MESSAGE }),
         ConsentState::Settled => json!({ "status": status, "message": APPROVED_MESSAGE }),
         ConsentState::SettledWithAttestation(attestation) => {
-            json!({ "status": status, "attestation": attestation })
+            json!({ "status": status, "message": "Approved.", "attestation": attestation })
         }
     }
 }
 
 /// The JSON response of an [`Outcome`], shared by both approval listeners.
 ///
-/// Status `200` does not mean that the decision took effect: an expired, absent
-/// or already resolved entry also answers it. The caller reads `status` in the
-/// body.
+/// Every `200` answer carries a `message`, which the page shows to the owner.
+/// Status `200` does not mean that the decision took effect: an expired, absent,
+/// blocked or already resolved entry also answers it. The caller reads `status`
+/// in the body.
 pub fn outcome_to_response(outcome: Outcome) -> Response {
     let (status, body) = match outcome {
-        Outcome::Revocation(view) => (
-            StatusCode::OK,
-            json!({"status": "revocation", "view": view}),
-        ),
+        Outcome::Revocation(view) => {
+            let message = if view.is_revoked() {
+                BLOCKED_MESSAGE
+            } else {
+                CLOSED_MESSAGE
+            };
+            (
+                StatusCode::OK,
+                json!({"status": "revocation", "message": message, "view": view}),
+            )
+        }
         Outcome::RevocationRefused(error) => (
             StatusCode::CONFLICT,
             json!({"error": error.code, "message": error.message}),
@@ -570,12 +596,27 @@ pub fn outcome_to_response(outcome: Outcome) -> Response {
             body["expires_at_unix_ms"] = expires_at_unix_ms.into();
             (StatusCode::OK, body)
         }
-        Outcome::GrantActive => (StatusCode::OK, json!({ "status": "grant_active" })),
-        Outcome::Rejected => (StatusCode::OK, json!({ "status": "rejected" })),
+        Outcome::GrantActive => (
+            StatusCode::OK,
+            consent_body("grant_active", ConsentState::Settled),
+        ),
+        Outcome::Rejected => (
+            StatusCode::OK,
+            json!({
+                "status": "rejected",
+                "message": "Rejected. The wallet does not carry out this request.",
+            }),
+        ),
         Outcome::AlreadyResolved { consent } => {
             (StatusCode::OK, consent_body("already_resolved", consent))
         }
-        Outcome::Expired => (StatusCode::OK, json!({ "status": "expired" })),
+        Outcome::Expired => (
+            StatusCode::OK,
+            json!({
+                "status": "expired",
+                "message": "This request has expired. Ask your agent to make it again.",
+            }),
+        ),
         Outcome::BindingMismatch => (
             StatusCode::OK,
             json!({"status": "binding_mismatch", "message": "this request belongs to another profile or network"}),
@@ -589,7 +630,14 @@ pub fn outcome_to_response(outcome: Outcome) -> Response {
                             wallet's MCP server process",
             }),
         ),
-        Outcome::NotFound => (StatusCode::OK, json!({ "status": "not_found" })),
+        Outcome::NotFound => (
+            StatusCode::OK,
+            consent_body("not_found", ConsentState::NotSettled),
+        ),
+        Outcome::Revoked => (
+            StatusCode::OK,
+            json!({"status": "revoked", "message": BLOCKED_MESSAGE}),
+        ),
         Outcome::WrongKind => (
             StatusCode::CONFLICT,
             json!({"status": "wrong_kind", "error": "approval.wrong_kind"}),
@@ -651,11 +699,77 @@ mod tests {
             assert_eq!(value["status"], status);
             assert_eq!(value["error"], code);
         }
-        assert_eq!(
-            super::outcome_to_response(Outcome::NotFound).status(),
-            axum::http::StatusCode::OK
-        );
     }
+
+    /// Each answer keeps its status and adds the sentence that the page shows.
+    #[tokio::test]
+    async fn every_answer_to_a_decision_carries_its_sentence() {
+        use crate::ConsentState;
+        use crate::decision::{Outcome, RevocationView};
+        const APPROVED: &str =
+            "Approved. Tell your agent to go on. If you ran a command yourself, run it again.";
+        const CLOSED: &str = "This request is no longer open.";
+        const BLOCKED: &str = "Blocked. This request can no longer be approved.";
+        let attested = |attestation: Option<&str>| Outcome::Attested {
+            attestation: attestation.map(str::to_owned),
+            expires_at_unix_ms: 7,
+        };
+        let resolved = |consent| Outcome::AlreadyResolved { consent };
+        let recorded = |state: &str| {
+            Outcome::Revocation(RevocationView {
+                state: state.to_owned(),
+                expired: false,
+                waiting_expires_at_ms: 7,
+                execution_expires_at_ms: None,
+                consent_at_ms: None,
+                revoked_at_ms: None,
+                closed_at_ms: None,
+                audit_row: None,
+            })
+        };
+        for (outcome, status, message) in [
+            (attested(None), "attested", APPROVED),
+            (attested(Some("BLOB")), "attested", "Approved."),
+            (Outcome::GrantActive, "grant_active", APPROVED),
+            (
+                Outcome::Rejected,
+                "rejected",
+                "Rejected. The wallet does not carry out this request.",
+            ),
+            (
+                resolved(ConsentState::NotSettled),
+                "already_resolved",
+                CLOSED,
+            ),
+            (
+                resolved(ConsentState::Settled),
+                "already_resolved",
+                APPROVED,
+            ),
+            (
+                resolved(ConsentState::SettledWithAttestation("BLOB".to_owned())),
+                "already_resolved",
+                "Approved.",
+            ),
+            (
+                Outcome::Expired,
+                "expired",
+                "This request has expired. Ask your agent to make it again.",
+            ),
+            (Outcome::NotFound, "not_found", CLOSED),
+            (Outcome::Revoked, "revoked", BLOCKED),
+            (recorded("revoked"), "revocation", BLOCKED),
+            (recorded("expired"), "revocation", CLOSED),
+        ] {
+            let response = super::outcome_to_response(outcome);
+            assert_eq!(response.status(), StatusCode::OK, "{status}");
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["status"], status);
+            assert_eq!(body["message"], message, "{status}");
+        }
+    }
+
     use axum::{
         body::to_bytes,
         http::{Request, StatusCode, header},

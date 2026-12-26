@@ -187,7 +187,9 @@ proptest! {
                 Decision::RequireApproval(crate::policy::ApprovalRequest::new(
                     String::new(), crate::policy::v1::loader::DEFAULT_APPROVAL_TTL_SECONDS,
                 ).with_reason(format!(
-                    "approval_above: {amount} stroops of native exceeds threshold {threshold} stroops"
+                    "{} XLM is above your approval limit of {} XLM",
+                    crate::amount::format_amount(amount),
+                    crate::amount::format_amount(threshold),
                 )))
             } else {
                 Decision::Allow

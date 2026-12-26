@@ -426,7 +426,7 @@ async fn muxed_unlisted_budget_pays_unattended_and_requests_approval_beyond_it()
         );
         assert_eq!(
             queued["data"]["approval"]["reason"],
-            "counterparty_allowlist: an unlisted recipient requires approval",
+            "The recipient or the asset issuer is not on your list",
             "{queued}"
         );
         assert_eq!(run.control.count("simulateTransaction"), simulations);

@@ -86,7 +86,7 @@ pub use stellar_agent_loopback_http::{LoopbackFamily, PairBindError};
 pub use templates::{
     ConsentState, DETAIL_STYLE, DetailSurface, INBOX_STYLE, INCONSISTENT_MESSAGE,
     INCONSISTENT_NOTICE, INCONSISTENT_RECORDED_NOTICE, SIMULATED_FEE_NOTE, approve_button_label,
-    asset_code, escape_value, html_escape, kind_is_approvable, kind_pill, pending_json_value,
+    escape_value, html_escape, kind_is_approvable, kind_pill, pending_json_value,
     render_context_header_html, render_detail_page_with, render_expiry_html, render_inbox_shell,
     render_not_found_page, render_rule_proposal_definition_html, render_summary_html,
 };

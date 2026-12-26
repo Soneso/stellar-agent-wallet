@@ -26,15 +26,6 @@
   var reject = document.getElementById('presence-reject');
   var result = document.getElementById('presence-result');
   var busy = false;
-  var done = false;
-  // Ends the decisions of this page after a final outcome or a canceled one-shot
-  // ceremony. The revoke button is not among them; /static/revoke.js owns it.
-  function finish() {
-    done = true;
-    [approve, cancel, reject].forEach(function (button) {
-      if (button) { button.disabled = true; }
-    });
-  }
   shared.refreshTimestamps();
   setInterval(shared.refreshTimestamps, shared.TIMESTAMP_REFRESH_MS);
   var decode = shared.b64urlDecode;
@@ -43,8 +34,10 @@
   // Rejects with SessionEnded for a complete body that is not JSON, because an
   // ended session answers with a bare 404. An inbox decision rejects with
   // NO_ANSWER when its answer is lost or a success is not JSON. The page of a
-  // command does not, because the command reports the outcome.
+  // command does not, because the command reports the outcome. On a finished page
+  // it sends nothing and drops the answer.
   async function send(action, body) {
+    shared.requireOpen();
     var request = {
       method: 'POST', credentials: 'same-origin', headers: {
         'Content-Type': 'application/json', 'X-Stellar-Approval-CSRF': data.csrf,
@@ -61,6 +54,7 @@
       }
       throw error.name === 'SyntaxError' ? new SessionEnded() : error;
     }
+    shared.requireOpen();
     if (!reply.data) { throw new SessionEnded(); }
     return reply;
   }
@@ -69,18 +63,17 @@
     if (!reply.ok) {
       throw new Error(typeof reply.data.message === 'string' ? reply.data.message : UNAVAILABLE);
     }
-    if (['expired', 'already_resolved', 'not_found', 'rejected'].indexOf(reply.data.status) !== -1) {
-      finish();
-    }
+    if (shared.isFinal(reply.data)) { shared.finish(); }
     return reply.data;
   }
   function failed(error) {
+    if (shared.isFinished()) { return; }
     result.className = 'result refused';
     result.textContent = error instanceof SessionEnded ? SESSION_ENDED : error.message;
   }
   async function end(reason) {
     await post('cancel', { reason: reason });
-    if (!inbox) { finish(); }
+    if (!inbox) { shared.finish(); }
     result.className = 'result refused';
     result.textContent = reason === 'browser_unavailable'
       ? 'Protected consent requires a browser with WebAuthn user verification; no approval is recorded.'
@@ -94,6 +87,7 @@
       await end('browser_unavailable'); return null;
     }
     var options = await post('challenge', { consent_view_digest: data.consent_view_digest });
+    if (shared.isFinal(options)) { shared.renderResult(result, options); return null; }
     if (typeof options.challenge !== 'string' || typeof options.rp_id !== 'string') {
       shared.renderRefusal(result, options, UNAVAILABLE); return null;
     }
@@ -117,22 +111,21 @@
     };
   }
   approve.addEventListener('click', async function (event) {
-    if (!event.isTrusted || busy || done) { return; }
+    if (!event.isTrusted || busy) { return; }
     busy = true;
     approve.disabled = true;
     try {
       var signed = await ceremony();
       if (!signed) { return; }
       var response = await post('assertion', signed);
-      if (inbox) {
+      if (inbox || shared.isFinal(response)) {
         shared.renderResult(result, response);
-        if (response.status === 'attested' || response.status === 'grant_active') { finish(); }
       } else if (response.status === 'presence_verified') {
         result.className = 'result';
         result.textContent = signedOrigin
           ? 'Presence verified. You can close this page.'
           : 'Presence verified. Check the command result.';
-        finish();
+        shared.finish();
       } else {
         shared.renderRefusal(result, response, UNAVAILABLE);
       }
@@ -140,24 +133,24 @@
       failed(error);
     } finally {
       busy = false;
-      approve.disabled = done;
+      approve.disabled = false;
     }
   });
   if (cancel) {
     cancel.addEventListener('click', async function (event) {
-      if (!event.isTrusted || busy || done) { return; }
+      if (!event.isTrusted || busy) { return; }
       busy = true;
       cancel.disabled = true;
       try { await end('operator_cancel'); } catch (error) { failed(error); }
       finally {
         busy = false;
-        cancel.disabled = done;
+        cancel.disabled = false;
       }
     });
   }
   if (reject) {
     reject.addEventListener('click', async function (event) {
-      if (!event.isTrusted || busy || done) { return; }
+      if (!event.isTrusted || busy) { return; }
       busy = true;
       try {
         var body = {};
@@ -168,7 +161,7 @@
         var reply = await send('reject', body);
         if (reply.ok) {
           shared.renderResult(result, reply.data);
-          finish();
+          if (shared.isFinal(reply.data)) { shared.finish(); }
         } else {
           shared.renderRefusal(result, reply.data, 'HTTP ' + reply.status);
         }

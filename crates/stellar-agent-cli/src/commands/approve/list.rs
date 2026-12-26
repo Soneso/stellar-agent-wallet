@@ -6,6 +6,7 @@
 use clap::Args;
 use serde::Serialize;
 
+use stellar_agent_core::amount::amount_with_stroops;
 use stellar_agent_core::approval::view::format_trustline_limit;
 use stellar_agent_core::approval::{ApprovalSummaryView, PendingApprovalView};
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
@@ -185,9 +186,10 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             memo,
             ..
         } => format!(
-            "pay up to {amount_stroops} stroops {asset} to {to}{}, who receives at least \
-             {dest_amount} stroops {dest_asset}, memo {}",
+            "pay up to {} of {asset} to {to}{}, who receives at least {} of {dest_asset}, memo {}",
+            amount_with_stroops(i128::from(*amount_stroops), asset),
             base_account_note(to_base.as_deref()),
+            amount_with_stroops(i128::from(*dest_amount), dest_asset),
             memo.display()
         ),
         ApprovalSummaryView::Payment {
@@ -198,7 +200,8 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             memo,
             ..
         } => format!(
-            "pay {amount_stroops} stroops {asset} to {to}{}, memo {}",
+            "pay {} of {asset} to {to}{}, memo {}",
+            amount_with_stroops(i128::from(*amount_stroops), asset),
             base_account_note(to_base.as_deref()),
             memo.display()
         ),
@@ -211,7 +214,7 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             ..
         } => {
             let issuer = stellar_agent_core::approval::store::redact_g_strkey(asset_issuer);
-            let limit = format_trustline_limit(*limit_stroops);
+            let limit = format_trustline_limit(*limit_stroops, asset_code);
             format!(
                 "trustline {asset_code}:{issuer} limit {limit} for {holder}, memo {}",
                 memo.display()
@@ -633,7 +636,7 @@ mod tests {
             (
                 true,
                 format!(
-                    "{pending_nonce}  {:<24}  pay 1000000 stroops XLM to {DEST_G}, memo text \"hi\"  (expired)\n\nResolved\n{rejected_nonce}  {:<24}  rejected (PaymentSimulated)  (expired)",
+                    "{pending_nonce}  {:<24}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expired)\n\nResolved\n{rejected_nonce}  {:<24}  rejected (PaymentSimulated)  (expired)",
                     "PaymentSimulated", "Rejected"
                 ),
             ),
@@ -825,11 +828,11 @@ mod tests {
         assert!(expired_rejected.expired);
 
         let expected_live_pending = format!(
-            "{}  {:<KIND_COLUMN_WIDTH$}  pay 1000000 stroops XLM to {DEST_G}, memo text \"hi\"  (expires in 1m00s)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expires in 1m00s)",
             live_pending.approval_nonce, "PaymentSimulated"
         );
         let expected_expired_pending = format!(
-            "{}  {:<KIND_COLUMN_WIDTH$}  pay 1000000 stroops XLM to {DEST_G}, memo text \"hi\"  (expired)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expired)",
             expired_pending.approval_nonce, "PaymentSimulated"
         );
         let expected_live_consumed = format!(
@@ -1015,7 +1018,7 @@ mod tests {
         for (limit, shown) in [
             (None, "unlimited"),
             (Some(0), "0 stroops (removes the trustline)"),
-            (Some(123456789), "123456789 stroops"),
+            (Some(123456789), "12.3456789 USDC (123456789 stroops)"),
         ] {
             let dir = TempDir::new().unwrap();
             let mut store = PendingApprovalStore::open(dir.path().join("trustline.toml")).unwrap();
@@ -1050,10 +1053,29 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut store = PendingApprovalStore::open(dir.path().join("default.toml")).unwrap();
         store.insert(make_payment_entry(DEFAULT_TTL_MS), 0).unwrap();
-        let view = store.snapshot(0).into_iter().next().unwrap();
+        let mut view = store.snapshot(0).into_iter().next().unwrap();
         assert_eq!(
             render_summary_line(&view),
-            format!("pay 1000000 stroops XLM to {DEST_G}, memo text \"hi\"")
+            format!("pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"")
+        );
+
+        // Path payment
+        let received = format!("USDC:{USDC_ISSUER_G}");
+        if let ApprovalSummaryView::Payment {
+            dest_asset,
+            dest_amount_stroops,
+            ..
+        } = &mut view.summary
+        {
+            *dest_asset = Some(received.clone());
+            *dest_amount_stroops = Some(2_500_000);
+        }
+        assert_eq!(
+            render_summary_line(&view),
+            format!(
+                "pay up to 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, who receives at least \
+                 0.25 USDC (2500000 stroops) of {received}, memo text \"hi\""
+            )
         );
 
         // Rejected tombstone
@@ -1366,10 +1388,10 @@ mod tests {
 
     /// The digests of [`rendered_list_outputs`] as the base tree renders them.
     const BASE_LIST_OUTPUTS: &[&str] = &[
-        "187b3d08ab53185bbff73e3a0a7efd228db1acd34e48dbfceb787558b46b5778",
-        "e1be7985f1ecc8301ee9de9a756558519304e597c3e484e2cac0926fa0d94919",
-        "84709417b1bc89d97f0644226f85ad0b64b72fc6ad24735451468e0c0a24f36d",
-        "5c369cfacd99f2d6e5757faed755e35a931e9d00858bd2a2eb5328687bd7b042",
+        "d478e438e02bc230cddb4098a03441e4b29535ba173ea233f0ac16a11363a942",
+        "981c0a6fb81527d3d8f8367cd0d169843dd32957e57ac557ed950b96196f6a77",
+        "143a626ceff7975f1a460ef4a7b0f073e02f385235b039afc80fc9f18f59e004",
+        "72c3fd5db150991a6340f8ea833424d63e7777a30d9f821c69310606667d9fed",
     ];
 
     #[test]

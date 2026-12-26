@@ -634,6 +634,14 @@ pub enum ApprovalFailure {
 }
 
 impl ApprovalFailure {
+    /// The refusal of a durable approval that the owner revoked.
+    #[must_use]
+    pub fn revoked() -> Self {
+        Self::Revoked {
+            detail: "this approval has been revoked".to_owned(),
+        }
+    }
+
     /// Returns the stable code of this failure.
     #[must_use]
     pub const fn code(&self) -> &'static str {
@@ -1956,8 +1964,8 @@ impl FeeBound {
                 "have the owner sign a policy with a higher classic_max_fee_per_op_stroops"
             }
             Self::Both => {
-                "raise classic_max_fee_per_op_stroops in the profile file and in a newly signed \
-                 policy"
+                "have the owner raise classic_max_fee_per_op_stroops in the profile file and in a \
+                 newly signed policy"
             }
             Self::ApprovedRequest => "prepare the request again and have the owner approve it",
         }
@@ -4409,8 +4417,8 @@ mod tests {
             (
                 FeeBound::Both,
                 "the cap of 400 stroops in the profile and in the signed policy",
-                "raise classic_max_fee_per_op_stroops in the profile file and in a newly signed \
-                 policy",
+                "have the owner raise classic_max_fee_per_op_stroops in the profile file and in a \
+                 newly signed policy",
             ),
             (
                 FeeBound::ApprovedRequest,
@@ -6036,9 +6044,7 @@ mod tests {
     #[test]
     #[allow(clippy::expect_used, reason = "test assertion")]
     fn approval_failure_wire_codes_and_messages() {
-        let revoked = WalletError::Approval(ApprovalFailure::Revoked {
-            detail: "this approval has been revoked".to_owned(),
-        });
+        let revoked = WalletError::Approval(ApprovalFailure::revoked());
         let envelope = serde_json::to_value(crate::envelope::Envelope::<()>::err(&revoked))
             .expect("error envelope");
         assert_eq!(envelope["ok"], false);

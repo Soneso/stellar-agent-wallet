@@ -757,7 +757,7 @@ decision = "allow"
     };
     assert!(unsigned.signatures.is_empty());
     let nonce = sim["data"]["approval"]["approval_nonce"].as_str().unwrap();
-    let reason = "approval_above: 150 stroops of native exceeds threshold 100 stroops";
+    let reason = "0.000015 XLM is above your approval limit of 0.00001 XLM";
     assert_eq!(sim["data"]["approval"]["reason"], reason);
     {
         let store =

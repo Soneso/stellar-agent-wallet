@@ -1853,7 +1853,8 @@ The report names `profile` only when the name resolves to a saved profile.
 
 Trustline table rows read
 `trustline CODE:ISSUER_REDACTED limit LIMIT for HOLDER, memo MEMO`.
-`LIMIT` is `unlimited`, `n stroops`, or `0 stroops (removes the trustline)`.
+`LIMIT` is `unlimited`, `0 stroops (removes the trustline)`, or an amount such as
+`12.3456789 USDC (123456789 stroops)`.
 JSON uses `summary.kind: "trustline"` with the full holder and issuer.
 Its `limit_stroops` is a decimal string, or `null` for unlimited.
 

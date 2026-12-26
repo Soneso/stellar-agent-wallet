@@ -2342,9 +2342,7 @@ pub fn commit_consent(
                 })
             });
         if revoked {
-            WalletError::Approval(ApprovalFailure::Revoked {
-                detail: "this approval has been revoked".to_owned(),
-            })
+            WalletError::Approval(ApprovalFailure::revoked())
         } else if matches!(error, WindowStoreError::WriterLocked) {
             WalletError::Approval(ApprovalFailure::PresencePolicyBusy)
         } else {

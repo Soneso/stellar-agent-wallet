@@ -660,20 +660,22 @@ async fn checked_case(
         if approved {
             let terms = match op {
                 Pay => {
-                    format!("Pay\nDestination: {DESTINATION}\nAsset: XLM\nAmount: 10000000 stroops")
+                    format!(
+                        "Pay\nAmount: 1 XLM (10000000 stroops)\nAsset: XLM\nDestination: {DESTINATION}"
+                    )
                 }
                 Claim => format!(
-                    "Claim\nBalance ID (ledger entry): {CLAIM_ADDRESS}\nAsset (ledger entry): XLM\nAmount (ledger entry): 100000000 stroops\nClaimant (selected source in ledger entry): {source}"
+                    "Claim\nAmount (ledger entry): 10 XLM (100000000 stroops)\nAsset (ledger entry): XLM\nBalance ID (ledger entry): {CLAIM_ADDRESS}\nClaimant (selected source in ledger entry): {source}"
                 ),
                 Create => format!(
-                    "Create account\nDestination: {NEW_ACCOUNT}\nAsset: XLM\nStarting balance: 10010000000 stroops"
+                    "Create account\nStarting balance: 1001 XLM (10010000000 stroops)\nAsset: XLM\nDestination: {NEW_ACCOUNT}"
                 ),
-                Trustline => format!("Trustline\nIssuer: {issuer}\nCode: USDC\nLimit: unlimited"),
+                Trustline => format!("Trustline\nLimit: unlimited\nCode: USDC\nIssuer: {issuer}"),
             };
             let digest = body["authorizations"][0]["policy_digest"].as_str().unwrap();
             let short = format!("{}...{}", &digest[..8], &digest[56..]);
             let expected = format!(
-                "Chain: {}\nSource: {source}\nPolicy: {short}\nMemo: none\nFee at most: 500 stroops\nAction: {terms}\nReview this transaction in the local browser and approve with a pinned passkey.\n",
+                "Action: {terms}\nMemo: none\nChain: {}\nSource: {source}\nPolicy: {short}\nFee at most: 500 stroops\nReview this transaction in the local browser and approve with a pinned passkey.\n",
                 chain.caip2_str()
             );
             assert_eq!(summaries[0], expected, "{name} owner terms");

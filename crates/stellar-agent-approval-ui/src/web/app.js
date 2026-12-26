@@ -72,8 +72,9 @@
 
   // Posts a decision and renders the answer. A refusal has its own style, so
   // the operator cannot read it as a success. A decision whose answer is lost
-  // may be recorded, and its text says so. Without the session proof nothing is
-  // sent, because the server would refuse the decision.
+  // may be recorded, and its text says so. Only a final answer ends the page, so
+  // the operator can try again after any other. Without the session proof nothing
+  // is sent, because the server would refuse the decision.
   //
   // An approve sends the view digest of the page in `body`, so the server
   // attests only the request that the page shows.
@@ -105,15 +106,22 @@
     fetch(url, init)
       .then(shared.readReply)
       .then(function (res) {
+        shared.requireOpen();
         if (res.ok) {
           shared.renderResult(result, res.data);
           shared.setPageState("ok");
+          if (shared.isFinal(res.data)) {
+            shared.finish();
+          }
           return;
         }
         shared.renderRefusal(result, res.data, "HTTP " + res.status);
         shared.setPageState("error");
       })
       .catch(function (e) {
+        if (shared.isFinished()) {
+          return;
+        }
         console.error("stellar-agent approval: decision request failed", e);
         result.className = "result refused";
         result.textContent = shared.NO_ANSWER;

@@ -2,7 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import renderers from "./app_shared.js";
-import { LOST_REPLIES, NO_ANSWER, b64url, bareReply, browser, jsonReply, lostAnswer, until } from "./browser_harness.mjs";
+import {
+  APPROVED_MESSAGE, BLOCKED_MESSAGE, FINAL_ANSWERS, LATE_ANSWERS, LOST_REPLIES, NO_ANSWER, b64url, bareReply, blockedReply, browser,
+  deferred, jsonReply, lostAnswer, openElements, settle, until,
+} from "./browser_harness.mjs";
 
 for (const [lifetime, deadline] of [[86_400_000, "tomorrow 12:00 (in 1 day)"], [600_000, "12:10 (in 10 minutes)"]]) {
   test(`pending detail renders the approval deadline after ${lifetime} ms`, () => {
@@ -934,9 +937,12 @@ test("enrollment registers over the server challenge and posts the authenticator
 
   assert.equal(page.byId["confirmation-code"].textContent, VECTOR_CODE);
   assert.equal(page.byId["confirmation-code"].hidden, false);
-  assert.match(page.byId.status.textContent, /Awaiting confirmation/);
-  assert.match(page.byId.status.textContent, new RegExp(VECTOR_CODE));
-  assert.match(page.byId.status.textContent, /at the terminal/);
+  assert.equal(page.byId.status.textContent,
+    `Type the code ${VECTOR_CODE} at the terminal that started this enrollment. ` +
+    "The terminal shows the result; this page does not change. If it reports an error, run the command again. " +
+    "The credential is enrolled only after the terminal accepts the code, and it must still be added to this " +
+    "profile's [remote_approval] allowed_credentials list before it can approve anything.");
+  assert.equal(page.documentElement.attributes["data-state"], "ok");
   assert.doesNotMatch(page.byId.status.textContent, /Enrolled/);
   assert.equal(page.byId["enroll-btn"].disabled, true);
 });
@@ -1079,8 +1085,7 @@ test("enrollment disables Create passkey while pending and keeps it disabled aft
   assert.equal(btn.disabled, true, "stays disabled after credential is staged");
   const statusAfterSuccess = page.byId.status.textContent;
   assert.equal(page.byId["confirmation-code"].textContent, VECTOR_CODE);
-  assert.match(statusAfterSuccess, /Awaiting confirmation/);
-  assert.match(statusAfterSuccess, /at the terminal/);
+  assert.match(statusAfterSuccess, /^Type the code/);
 
   // A click after success starts no new request and preserves the code and status.
   btn.listeners.click[0]();
@@ -1166,7 +1171,7 @@ for (const [name, setup, expectedStatus] of [
     await until(() => page.byId["confirmation-code"].textContent !== "", "the retry confirmation code");
     assert.equal(btn.disabled, true, "stays disabled after retry succeeds");
     assert.equal(page.byId["confirmation-code"].textContent, VECTOR_CODE);
-    assert.match(page.byId.status.textContent, /Awaiting confirmation/);
+    assert.match(page.byId.status.textContent, /^Type the code/);
   });
 }
 
@@ -1176,6 +1181,10 @@ const CHANGED = {
   message: "The consent details have changed; reload the approval page and review them again.",
 };
 
+const STANDARD_PAGE_ELEMENTS = [
+  "approve-btn", "reject-btn", "approve-note", "revoke-btn", "revoke-note", "revoke-result", "result",
+];
+
 function digestDetailPage(reply) {
   const page = browser({
     islands: {
@@ -1183,8 +1192,9 @@ function digestDetailPage(reply) {
         nonce: "NONCE", csrf: "c".repeat(64), activity_csrf: "d".repeat(64),
         approvable: true, view_digest: VIEW_DIGEST,
       },
+      "revoke-data": { nonce: "NONCE", csrf: "c".repeat(64), storageKey: INBOX_PROOF_KEY },
     },
-    elements: ["approve-btn", "reject-btn", "result"],
+    elements: STANDARD_PAGE_ELEMENTS,
     storage: { [INBOX_PROOF_KEY]: PROOF },
     reply,
   });
@@ -1198,7 +1208,7 @@ function remoteDetailPage(reply, credential = () => { throw new Error("no passke
     islands: {
       "approval-data": { nonce: "NONCE", csrf: "c".repeat(64), approvable: true, view_digest: VIEW_DIGEST },
     },
-    elements: ["approve-btn", "reject-btn", "result"],
+    elements: STANDARD_PAGE_ELEMENTS,
     reply,
     credential,
   });
@@ -1218,24 +1228,129 @@ test("the loopback approve posts the island digest", () => {
 });
 
 test("an approved rule proposal hands the attestation over for the agent", async () => {
-  const page = digestDetailPage(() => jsonReply(200, { status: "attested", attestation: "BLOB" }));
+  const page = digestDetailPage(() => jsonReply(200, { status: "attested", message: "Approved.", attestation: "BLOB" }));
   page.byId["approve-btn"].listeners.click[0]();
   const result = page.byId.result;
   await until(() => result.children.length > 1, "the attestation");
+  assert.equal(result.children[0].textContent, "Approved.");
   assert.equal(result.children[1].textContent,
     "Give this attestation to your agent, which needs it to finish the request:");
   assert.equal(result.children[2].value, "BLOB");
 });
 
-test("an approve without an attestation shows the next step alone", async () => {
-  const message = "Approved. Repeat the request, or tell your agent to go on.";
-  const page = digestDetailPage(() =>
-    jsonReply(200, { status: "attested", message, expires_at_unix_ms: 7 }));
-  page.byId["approve-btn"].listeners.click[0]();
-  const result = page.byId.result;
-  await until(() => result.children.length > 0, "the next step");
-  assert.deepEqual(result.children.map((child) => child.textContent), [message]);
-});
+const RAW = Uint8Array.of(1).buffer;
+const ASSERTION = { id: "credential", response: { authenticatorData: RAW, clientDataJSON: RAW, signature: RAW } };
+// The two detail pages, each with `reply` as the answer to its decision.
+const DECIDING_PAGES = [
+  ["loopback", (reply) => digestDetailPage(reply)],
+  ["remote", (reply) => remoteDetailPage(
+    (url) => (url.endsWith("/challenge") ? jsonReply(200, { challenge: "AQ" }) : reply()), () => ASSERTION)],
+];
+
+for (const [server, open] of DECIDING_PAGES) {
+  for (const [status, message] of FINAL_ANSWERS) {
+    test(`the ${server} page shows the sentence of ${status} alone and ends the page`, async () => {
+      const page = open(() => jsonReply(200, { status, message }));
+      page.byId["approve-btn"].listeners.click[0]();
+      const { result } = page.byId;
+      await until(() => page.documentElement.attributes["data-state"] === "ok", "the answer");
+      assert.deepEqual(result.children.map((child) => child.textContent), [message]);
+      assert.deepEqual(openElements(page), []);
+    });
+  }
+
+  test(`the ${server} page keeps both buttons after an answer that decides nothing`, async () => {
+    const page = open(() => jsonReply(200, { status: "user_mismatch" }));
+    page.byId["approve-btn"].listeners.click[0]();
+    await until(() => page.documentElement.attributes["data-state"] === "ok", "the answer");
+    assert.equal(page.byId.result.children[0].textContent, "Status: user_mismatch");
+    assert.notEqual(page.byId["approve-btn"].disabled, true);
+    assert.notEqual(page.byId["reject-btn"].disabled, true);
+    assert.ok(openElements(page).includes("revoke-note"));
+  });
+}
+
+// A decision and a block that wait at the same time on the standard page.
+function racingStandardPage(action) {
+  const decision = deferred();
+  const block = deferred();
+  const page = digestDetailPage((url) => (url.endsWith("/revoke") ? block : decision).promise);
+  page.run("./revoke.js");
+  page.byId[`${action}-btn`].listeners.click[0]();
+  page.byId["revoke-btn"].listeners.click[0]({ isTrusted: true });
+  assert.equal(page.byId.result.textContent, "Working…");
+  return { page, decision, block };
+}
+
+for (const action of ["approve", "reject"]) {
+  for (const [late, reply] of LATE_ANSWERS) {
+    test(`a standard ${action} that ${late} after a block changes nothing`, async () => {
+      const { page, decision, block } = racingStandardPage(action);
+      block.resolve(await blockedReply());
+      await settle();
+      reply(decision);
+      await settle();
+      assert.equal(page.byId["revoke-result"].textContent, BLOCKED_MESSAGE);
+      assert.equal(page.byId.result.textContent, "");
+      assert.deepEqual(page.byId.result.children, []);
+      assert.equal(page.documentElement.attributes["data-state"], "ok");
+      assert.deepEqual(openElements(page), []);
+    });
+  }
+}
+
+for (const [late, reply] of LATE_ANSWERS) {
+  test(`a block that ${late} after a standard approval changes nothing`, async () => {
+    const { page, decision, block } = racingStandardPage("approve");
+    decision.resolve(await jsonReply(200, { status: "attested", message: APPROVED_MESSAGE }));
+    await settle();
+    reply(block);
+    await settle();
+    assert.deepEqual(page.byId.result.children.map((child) => child.textContent), [APPROVED_MESSAGE]);
+    assert.equal(page.byId["revoke-result"].textContent, "");
+    assert.deepEqual(openElements(page), []);
+  });
+}
+
+// The remote page can run a second decision while the first one waits.
+for (const [step, answers] of [
+  ["challenge", LATE_ANSWERS],
+  ["passkey prompt", [
+    ["is signed", (waiting) => waiting.resolve(ASSERTION)],
+    ["is dismissed", (waiting) => waiting.reject(new Error("the prompt was dismissed"))],
+  ]],
+  ["decision", LATE_ANSWERS],
+]) {
+  for (const [late, reply] of answers) {
+    test(`a remote rejection whose ${step} ${late} after an approval changes nothing`, async () => {
+      const approval = deferred();
+      const waiting = deferred();
+      let rejecting = false;
+      const answer = (reached, value) => (rejecting && step === reached ? waiting.promise : value);
+      const page = remoteDetailPage(
+        (url) => (url.endsWith("/challenge")
+          ? answer("challenge", jsonReply(200, { challenge: "AQ" }))
+          : answer("decision", approval.promise)),
+        () => answer("passkey prompt", ASSERTION),
+      );
+      page.byId["approve-btn"].listeners.click[0]();
+      await settle();
+      rejecting = true;
+      page.byId["reject-btn"].listeners.click[0]();
+      await settle();
+      approval.resolve(await jsonReply(200, { status: "attested", message: APPROVED_MESSAGE }));
+      await settle();
+      const requests = page.fetches.length;
+      reply(waiting);
+      await settle();
+      assert.deepEqual(page.byId.result.children.map((child) => child.textContent), [APPROVED_MESSAGE]);
+      assert.equal(page.byId.result.textContent, "");
+      assert.equal(page.byId.result.className, "result");
+      assert.equal(page.documentElement.attributes["data-state"], "ok");
+      assert.equal(page.fetches.length, requests, "nothing more is sent");
+    });
+  }
+}
 
 test("the remote approve posts it to the challenge route", () => {
   const page = remoteDetailPage(() => new Promise(() => {}));
@@ -1315,6 +1430,8 @@ for (const action of ["approve", "reject"]) {
       await until(() => page.documentElement.attributes["data-state"] === "error", "the failure");
       assert.equal(result.className, "result refused");
       assert.equal(shownText(result), text);
+      assert.notEqual(page.byId["approve-btn"].disabled, true);
+      assert.notEqual(page.byId["reject-btn"].disabled, true);
     });
   }
 
@@ -1324,12 +1441,11 @@ for (const action of ["approve", "reject"]) {
     ["passkey prompt", "never comes", null, UNSENT],
   ]) {
     test(`a remote ${action} whose ${step} answer ${name} shows "${text}"`, async () => {
-      const raw = Uint8Array.of(1).buffer;
       const page = remoteDetailPage(
         (url) => (url.endsWith(`/${step}`) ? reply() : jsonReply(200, { challenge: "AQ" })),
         () => {
           if (step === "passkey prompt") throw new Error("the prompt was dismissed");
-          return { id: "credential", response: { authenticatorData: raw, clientDataJSON: raw, signature: raw } };
+          return ASSERTION;
         },
       );
       page.byId[`${action}-btn`].listeners.click[0]();
@@ -1337,6 +1453,8 @@ for (const action of ["approve", "reject"]) {
       await until(() => page.documentElement.attributes["data-state"] === "error", "the failure");
       assert.equal(result.className, "result refused");
       assert.equal(shownText(result), text);
+      assert.notEqual(page.byId["approve-btn"].disabled, true);
+      assert.notEqual(page.byId["reject-btn"].disabled, true);
       assert.equal(page.fetches.some(({ url }) => url.endsWith("/decision")), step === "decision");
     });
   }

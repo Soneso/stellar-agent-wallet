@@ -87,8 +87,8 @@ use stellar_agent_core::approval::{
     RemoteApprovalAuthority, Surface, VerifiedConsentPublication,
     attest::attest_and_persist_with_row, attest::record_error, attest_and_persist,
     check_shown_terms, decode_sha256_hex, load_and_validate_entry, load_attestation_key,
-    open_with_retry, process_uid_for_attestation, reload_shown_entry, store_busy_or,
-    verify_consent_publication,
+    load_open_entry, open_with_retry, process_uid_for_attestation, reload_shown_entry,
+    store_busy_or, verify_consent_publication,
 };
 use stellar_agent_core::audit_log::EvidenceReservation;
 use stellar_agent_core::audit_log::entry::AuditEntry;
@@ -217,12 +217,32 @@ impl RevocationView {
             && self.closed_at_ms.is_none()
     }
 
+    /// Whether the record is revoked, so nothing can be approved under it.
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        self.state == "revoked"
+    }
+
     /// Whether the record is already revoked, expired or closed, so the inbox
     /// answers with this view and writes nothing.
     #[must_use]
     pub fn is_noop(&self) -> bool {
-        self.state == "revoked" || self.expired || self.closed_at_ms.is_some()
+        self.is_revoked() || self.expired || self.closed_at_ms.is_some()
     }
+}
+
+/// What the page of a pending entry shows of the revocation of its durable
+/// record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RevocationControl {
+    /// Nothing. The page has no access to durable records, the record cannot be
+    /// read, or the inbox may not revoke it.
+    Absent,
+    /// The button that revokes the record.
+    Offered,
+    /// The record is revoked, so the page of a blocked request is served
+    /// instead.
+    Revoked,
 }
 
 /// A refused or failed revocation, without consent material or storage details.
@@ -333,8 +353,8 @@ pub trait ConsentRecording: Send + Sync {
     /// The check only reads: it reserves no evidence and writes nothing.
     ///
     /// # Errors
-    /// Refuses a revoked record and durable state that is unavailable or
-    /// corrupt.
+    /// Refuses a revoked record with `approval.revoked`, and durable state that
+    /// is unavailable or corrupt.
     fn check_revocation(&self, nonce: &str) -> Result<(), WalletError>;
     /// Checks that a durable record names `entry`.
     ///
@@ -709,8 +729,9 @@ pub fn is_policy_busy(error: &WalletError) -> bool {
 ///
 /// # Errors
 /// Returns `approval.presence_policy_busy` while another request holds the
-/// pending store or the window lock. A missing guard and any other refusal
-/// answer [`Outcome::Unavailable`].
+/// pending store or the window lock, and [`Outcome::Revoked`] for a
+/// revoked record. A missing guard and any other refusal answer
+/// [`Outcome::Unavailable`].
 #[allow(
     clippy::result_large_err,
     reason = "the Err variant is the ready-to-return Outcome"
@@ -738,9 +759,15 @@ fn complete_admitted(
         });
     completed.map_err(|error| {
         tracing::warn!(code = %error.code(), "approve: consent completion failed");
-        presence_refusal(&error)
-            .filter(|_| is_policy_busy(&error))
-            .unwrap_or(Outcome::Unavailable)
+        match &error {
+            WalletError::Approval(stellar_agent_core::ApprovalFailure::Revoked { .. }) => {
+                Outcome::Revoked
+            }
+            error if is_policy_busy(error) => {
+                presence_refusal(error).unwrap_or(Outcome::Unavailable)
+            }
+            _ => Outcome::Unavailable,
+        }
     })
 }
 
@@ -861,15 +888,14 @@ impl DecisionContext {
         self
     }
 
-    /// Whether the durable record of `nonce` lets a page offer its revocation;
-    /// `false` when it cannot be read.
+    /// What the durable record of the pending entry `nonce` lets its page offer.
     #[must_use]
-    pub(crate) fn permits_revocation(&self, nonce: &str) -> bool {
-        self.revocation.as_ref().is_some_and(|access| {
-            access
-                .lookup(nonce)
-                .is_ok_and(|view| view.permits_inbox_revocation())
-        })
+    pub(crate) fn revocation_control(&self, nonce: &str) -> RevocationControl {
+        match self.revocation.as_ref().map(|access| access.lookup(nonce)) {
+            Some(Ok(view)) if view.is_revoked() => RevocationControl::Revoked,
+            Some(Ok(view)) if view.permits_inbox_revocation() => RevocationControl::Offered,
+            _ => RevocationControl::Absent,
+        }
     }
 
     /// Sets the durable consent of protected value approvals. A context without
@@ -1081,7 +1107,8 @@ pub enum Outcome {
     Busy,
     /// The store, keyring, audit log, clock or another dependency failed.
     ///
-    /// A failed durable consent also answers this, and its entry stays attested.
+    /// A failed durable consent also answers this, unless a lock is busy or the
+    /// record is revoked. Its entry stays attested.
     Unavailable,
     /// The entry belongs to another operating-system user, or the credential of a
     /// remote requester is not authorized for it.
@@ -1091,6 +1118,12 @@ pub enum Outcome {
     /// No entry has this nonce. A reject answers [`Self::AlreadyResolved`]
     /// instead.
     NotFound,
+    /// The durable record of the entry is revoked, so nothing can be approved
+    /// under it.
+    ///
+    /// The request attested nothing and wrote no row, unless the revocation came
+    /// between the attestation and its durable consent.
+    Revoked,
     /// An approve cannot attest this kind, for example a passkey request, which
     /// the WebAuthn bridge handles.
     WrongKind,
@@ -1103,8 +1136,8 @@ pub enum Outcome {
     ///
     /// A remote credential is not in the current allowlist and credential store,
     /// or its authorization is disabled or unreadable. A revocation also answers
-    /// this for a requester other than the inbox or the signed origin, and for an
-    /// entry or record that it may not revoke.
+    /// this for a requester other than the inbox or the signed origin, and for a
+    /// record that it may not revoke.
     Unauthorized,
     /// A refusal of protected consent, or an approve whose page showed other
     /// terms than the entry holds ([`consent_changed`]).
@@ -1201,9 +1234,9 @@ pub(crate) fn presence_refusal_failure(code: &str) -> Option<stellar_agent_core:
 
 /// The outcome of an entry check that refused.
 ///
-/// An entry that already holds a consent answers `approval.presence_consumed`,
-/// because it takes no second ceremony. A failure without its own outcome answers
-/// [`Outcome::Unavailable`].
+/// An attested, rejected or spent entry answers [`Outcome::AlreadyResolved`]
+/// without its approval, which only a repeated approve recovers. A failure
+/// without its own outcome answers [`Outcome::Unavailable`].
 #[must_use]
 pub(crate) fn entry_outcome(error: &WalletError) -> Outcome {
     use stellar_agent_core::ApprovalFailure as F;
@@ -1212,16 +1245,17 @@ pub(crate) fn entry_outcome(error: &WalletError) -> Outcome {
     };
     match failure {
         F::NotFound { .. } => Outcome::NotFound,
+        F::Revoked { .. } => Outcome::Revoked,
         F::Expired { .. } => Outcome::Expired,
-        F::Rejected { .. } | F::Consumed { .. } => Outcome::AlreadyResolved {
-            consent: ConsentState::NotSettled,
-        },
+        F::AlreadyAttested { .. } | F::Rejected { .. } | F::Consumed { .. } => {
+            Outcome::AlreadyResolved {
+                consent: ConsentState::NotSettled,
+            }
+        }
         F::UserMismatch { .. } => Outcome::UserMismatch,
         F::BindingMismatch { .. } => Outcome::BindingMismatch,
         F::WrongKind { .. } => Outcome::WrongKind,
         F::EntryInconsistent { .. } => Outcome::Inconsistent,
-        F::AlreadyAttested { .. } => presence_refusal(&WalletError::Approval(F::PresenceConsumed))
-            .unwrap_or(Outcome::Unavailable),
         _ => Outcome::Unavailable,
     }
 }
@@ -1324,15 +1358,8 @@ fn apply_revoke(
     };
     // The pending entry decides who may revoke; the adapter alone selects the
     // durable record.
-    let entry = match load_and_validate_entry(&store, nonce, &resolved.identity, &[]) {
-        Ok(entry) => entry,
-        Err(error) => return entry_outcome(&error),
-    };
-    if matches!(
-        entry.kind,
-        ApprovalKind::Consumed { .. } | ApprovalKind::Rejected { .. }
-    ) {
-        return Outcome::Unauthorized;
+    if let Err(error) = load_open_entry(&store, nonce, &resolved.identity, &[]) {
+        return entry_outcome(&error);
     }
     let attribution = if let RequestIdentity::SignedOrigin(presence) = requester {
         if !ctx.context.requirements().is_protected() || presence.approval_nonce() != nonce {
@@ -2561,17 +2588,7 @@ mod tests {
         let nonce = insert(&f.ctx, entry);
         let before = std::fs::read(&f.ctx.store_path).unwrap();
         let audit = std::fs::read(f._dir.path().join("audit.log")).unwrap();
-        assert!(!f.ctx.permits_revocation(&nonce));
-        let page = "<body>pending</body>".to_owned();
-        assert_eq!(
-            crate::templates::with_revocation_control(
-                page.clone(),
-                &f.ctx,
-                &nonce,
-                &serde_json::json!({})
-            ),
-            page
-        );
+        assert_eq!(f.ctx.revocation_control(&nonce), RevocationControl::Absent);
         assert_eq!(
             apply_decision(&f.ctx, Decision::Revoke { nonce }, RequestIdentity::Local),
             Outcome::Unavailable
@@ -2646,7 +2663,7 @@ mod tests {
         use stellar_agent_core::ApprovalFailure as F;
         type Expected = fn(&Outcome) -> bool;
         let detail = || "plain diagnostic".to_owned();
-        let cases: [(F, Expected); 9] = [
+        let cases: [(F, Expected); 10] = [
             (F::UserMismatch { detail: detail() }, |outcome| {
                 matches!(outcome, Outcome::UserMismatch)
             }),
@@ -2656,8 +2673,16 @@ mod tests {
             (F::NotFound { detail: detail() }, |outcome| {
                 matches!(outcome, Outcome::NotFound)
             }),
+            (F::Revoked { detail: detail() }, |outcome| {
+                matches!(outcome, Outcome::Revoked)
+            }),
             (F::AlreadyAttested { detail: detail() }, |outcome| {
-                matches!(outcome, Outcome::PresenceRefused { .. })
+                matches!(
+                    outcome,
+                    Outcome::AlreadyResolved {
+                        consent: ConsentState::NotSettled
+                    }
+                )
             }),
             (F::BindingMismatch { detail: detail() }, |outcome| {
                 matches!(outcome, Outcome::BindingMismatch)
@@ -2698,6 +2723,7 @@ mod tests {
             "approval.user_mismatch",
             "approval.expired",
             "approval.not_found",
+            "approval.revoked",
             "approval.already_attested",
             "approval.binding_mismatch",
             "approval.wrong_kind",
@@ -5241,10 +5267,7 @@ mod tests {
                 assert_eq!(changed.revocation_calls.load(Ordering::SeqCst), 0);
                 changed.revoked.store(true, Ordering::SeqCst);
             });
-            assert_eq!(
-                presence_approve(&ctx, &fixture, &entry),
-                Outcome::Unavailable
-            );
+            assert_eq!(presence_approve(&ctx, &fixture, &entry), Outcome::Revoked);
             assert_eq!(recording.revocation_calls.load(Ordering::SeqCst), 1);
             assert!(recording.calls().is_empty());
             assert_eq!(rows_of_kind(&fixture.audit_path(), "approval_attested"), 0);

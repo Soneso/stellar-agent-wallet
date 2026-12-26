@@ -31,6 +31,49 @@ export function brokenReply(status) {
   return Promise.resolve({ ok: status >= 200 && status < 300, status, json: lostAnswer });
 }
 
+// The answers that end a request, each with the status and the sentence of the
+// server.
+export const APPROVED_MESSAGE = "Approved. Tell your agent to go on. If you ran a command yourself, run it again.";
+export const CLOSED_MESSAGE = "This request is no longer open.";
+export const BLOCKED_MESSAGE = "Blocked. This request can no longer be approved.";
+export const FINAL_ANSWERS = [
+  ["attested", APPROVED_MESSAGE],
+  ["grant_active", APPROVED_MESSAGE],
+  ["rejected", "Rejected. The wallet does not carry out this request."],
+  ["already_resolved", CLOSED_MESSAGE],
+  ["expired", "This request has expired. Ask your agent to make it again."],
+  ["not_found", CLOSED_MESSAGE],
+  ["revoked", BLOCKED_MESSAGE],
+];
+
+// Every button and note that a page may show only while its request is open.
+export const OPEN_REQUEST_ELEMENTS = [
+  "approve-btn", "reject-btn", "presence-approve", "presence-reject", "presence-cancel",
+  "revoke-btn", "approve-note", "revoke-note",
+];
+export const openElements = (page) => OPEN_REQUEST_ELEMENTS.filter((id) => id in page.byId);
+
+// A reply or a passkey prompt that ends only when the test says so.
+export function deferred() {
+  const pending = {};
+  pending.promise = new Promise((resolve, reject) => Object.assign(pending, { resolve, reject }));
+  return pending;
+}
+
+// Lets every callback of an answer that has arrived run.
+export const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+// How an answer arrives after the page has its final one: as a success, as a
+// refusal, or not at all.
+export const LATE_ANSWERS = [
+  ["succeeds", (waiting) => waiting.resolve(jsonReply(200, { status: "rejected", message: "late" }))],
+  ["is refused", (waiting) => waiting.resolve(jsonReply(503, { status: "unavailable", message: "late" }))],
+  ["is lost", (waiting) => waiting.reject(new TypeError("Failed to fetch"))],
+];
+
+// The answer to a block that takes effect.
+export const blockedReply = () => jsonReply(200, { view: { state: "revoked" }, message: BLOCKED_MESSAGE });
+
 // Every reply that leaves the outcome of a sent decision unknown, and the text
 // each page shows for it.
 export const NO_ANSWER = "No answer from the wallet, so the decision may be recorded. Reload this page to check.";
@@ -89,15 +132,15 @@ export function browser({
   globals = {},
 } = {}) {
   const byId = {};
+  const place = (id) => (byId[id] ||= Object.assign(fakeElement(id), { remove: () => delete byId[id] }));
   for (const [id, value] of Object.entries(islands)) {
-    byId[id] = fakeElement(id);
-    byId[id].textContent = typeof value === "string" ? value : JSON.stringify(value);
+    place(id).textContent = typeof value === "string" ? value : JSON.stringify(value);
   }
   for (const id of elements) {
-    byId[id] ||= fakeElement(id);
+    place(id);
   }
   for (const [id, values] of Object.entries(attributes)) {
-    byId[id] ||= fakeElement(id);
+    place(id);
     for (const [key, value] of Object.entries(values)) {
       byId[id].setAttribute(key, value);
     }
@@ -190,6 +233,7 @@ export function browser({
   Object.assign(context, globals);
   vm.createContext(context);
   return {
+    context,
     document,
     documentElement: document.documentElement,
     byId,

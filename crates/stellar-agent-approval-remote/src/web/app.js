@@ -36,7 +36,8 @@
   // passkey, then posts the decision. A failed challenge request skips the
   // passkey prompt. Both HTTP errors render as refusals, so the operator
   // cannot read them as success. A decision whose answer is lost may be
-  // recorded, and its text says so.
+  // recorded, and its text says so. Only a final answer ends the page, so the
+  // operator can try again after any other.
   function decide(nonce, csrf, decision, viewDigest, result) {
     result.className = "result";
     result.textContent = "Requesting challenge…";
@@ -57,6 +58,7 @@
     return fetch("/approval/" + encodedNonce + "/challenge", mint)
       .then(shared.readReply)
       .then(function (minted) {
+        shared.requireOpen();
         if (!minted.ok) {
           refuse(minted);
           return;
@@ -71,6 +73,7 @@
             },
           })
           .then(function (assertion) {
+            shared.requireOpen();
             result.textContent = "Working…";
             var headers = { "content-type": "application/json" };
             headers[CSRF_HEADER] = csrf;
@@ -87,15 +90,22 @@
           })
           .then(shared.readReply)
           .then(function (res) {
+            shared.requireOpen();
             if (res.ok) {
               shared.renderResult(result, res.data);
               shared.setPageState("ok");
+              if (shared.isFinal(res.data)) {
+                shared.finish();
+              }
               return;
             }
             refuse(res);
           });
       })
       .catch(function (e) {
+        if (shared.isFinished()) {
+          return;
+        }
         console.error("stellar-agent approval: decision ceremony failed", e);
         result.className = "result refused";
         result.textContent = decisionSent

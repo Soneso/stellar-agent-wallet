@@ -9,7 +9,8 @@
 // element. Build nodes with createElement and fill them with textContent.
 //
 // The server renders the terms that the operator consents to. This file formats
-// only the inbox rows, the timestamps and the decision results.
+// only the inbox rows, the timestamps and the decision results, and it ends the
+// buttons of a decided request.
 
 var stellarAgentApproval = (function () {
   "use strict";
@@ -527,8 +528,62 @@ var stellarAgentApproval = (function () {
 
   var TIMESTAMP_REFRESH_MS = 1000;
 
+  // The statuses after which no further decision changes the request.
+  var FINAL_STATUSES = [
+    "attested", "grant_active", "rejected", "already_resolved", "expired", "not_found",
+    "revoked",
+  ];
+
+  function isFinal(data) {
+    return FINAL_STATUSES.indexOf(data.status) !== -1;
+  }
+
+  // What only an open request shows: the buttons of the standard page, of the
+  // protected consent page and of /static/revoke.js, and the notes beside them.
+  var OPEN_REQUEST_ELEMENTS = [
+    "approve-btn", "reject-btn", "presence-approve", "presence-reject", "presence-cancel",
+    "revoke-btn", "approve-note", "revoke-note",
+  ];
+
+  // Whether the page has its final answer. All scripts of the page share it.
+  var finished = false;
+
+  // Ends the page after a final answer, a block or a canceled ceremony. The
+  // buttons go, because nothing is left to decide. The caller shows the final
+  // sentence, and no script writes another one after it.
+  function finish() {
+    finished = true;
+    OPEN_REQUEST_ELEMENTS.forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) {
+        el.remove();
+      }
+    });
+    // A block can end the page while a decision of the standard page waits. The
+    // answer of that decision is dropped, so its progress text goes now.
+    if (document.documentElement.getAttribute("data-state") === "busy") {
+      document.getElementById("result").textContent = "";
+      setPageState("ok");
+    }
+  }
+
+  function isFinished() {
+    return finished;
+  }
+
+  // Throws on a finished page. A handler calls it before it sends and after each
+  // wait, so a late answer changes nothing. Its error handler then shows nothing
+  // either, because isFinished() is true.
+  function requireOpen() {
+    if (finished) {
+      throw new Error("This page has its final answer.");
+    }
+  }
+
   // Renders the answer to a decision that the server did not refuse. A rule
   // proposal also shows its attestation, which the operator gives to the agent.
+  // The remote server answers `user_mismatch` without a message, so the page
+  // shows that status itself.
   function renderResult(result, data) {
     result.textContent = "";
     result.className = "result";
@@ -646,6 +701,10 @@ var stellarAgentApproval = (function () {
     TIMESTAMP_REFRESH_MS: TIMESTAMP_REFRESH_MS,
     renderResult: renderResult,
     renderRefusal: renderRefusal,
+    isFinal: isFinal,
+    finish: finish,
+    isFinished: isFinished,
+    requireOpen: requireOpen,
     NO_ANSWER: NO_ANSWER,
     readReply: readReply,
     setPageState: setPageState,

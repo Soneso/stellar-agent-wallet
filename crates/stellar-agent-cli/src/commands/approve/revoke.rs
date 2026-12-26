@@ -458,7 +458,7 @@ pub(super) mod tests {
         pub(in crate::commands::approve) fn of(kind: ApprovedKind) -> Self {
             Self::from_core_of(ProtectedConsentFixture::new("revocation"), kind)
         }
-        fn from_core(core: ProtectedConsentFixture) -> Self {
+        pub(in crate::commands::approve) fn from_core(core: ProtectedConsentFixture) -> Self {
             Self::from_core_of(core, ApprovedKind::Payment)
         }
         pub(in crate::commands::approve) fn from_core_of(
@@ -1755,6 +1755,14 @@ pub(super) mod tests {
     pub(in crate::commands::approve) fn signed_fixture_of(
         kind: ApprovedKind,
     ) -> (Fixture, tempfile::TempDir) {
+        signed_fixture_with(kind, |_| {})
+    }
+
+    /// [`signed_fixture_of`] whose profile `edit` changes before it is saved.
+    pub(in crate::commands::approve) fn signed_fixture_with(
+        kind: ApprovedKind,
+        edit: impl FnOnce(&mut Profile),
+    ) -> (Fixture, tempfile::TempDir) {
         use stellar_agent_core::approval::protected_fixtures::SIGNED_RP_ID;
         let files = tempfile::tempdir().unwrap();
         let leaf = stellar_agent_approval_remote::signed_origin_test_leaf(SIGNED_RP_ID);
@@ -1772,6 +1780,7 @@ pub(super) mod tests {
         });
         let mut core = ProtectedConsentFixture::with_profile("revocation", |profile| {
             profile.remote_approval = Some(serde_json::from_value(remote).unwrap());
+            edit(profile);
         });
         core.sign_signed_origin_policy(
             &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
@@ -2364,6 +2373,17 @@ pub(super) mod tests {
         }
         async fn assertion(&self, nonce: &str, count: u32, rp: &str) -> (String, Value) {
             let page = island(&self.page(nonce).await, "presence-data");
+            self.assertion_over(&page, nonce, count, rp).await
+        }
+        /// [`Self::assertion`] from the data island of a page that is already open. The page of a
+        /// blocked request has none.
+        async fn assertion_over(
+            &self,
+            page: &Value,
+            nonce: &str,
+            count: u32,
+            rp: &str,
+        ) -> (String, Value) {
             let csrf = page["csrf"].as_str().unwrap().to_owned();
             let response = self
                 .action(
@@ -2383,7 +2403,34 @@ pub(super) mod tests {
             );
             (csrf, self.signed_assertion(&options, count, rp))
         }
-        async fn revoke(&self, nonce: &str) -> reqwest::Response {
+        /// Posts `action` from the data island of an open page, `bare` or with a fresh assertion,
+        /// and returns the HTTP status and the body.
+        pub(in crate::commands::approve) async fn decide(
+            &self,
+            page: &Value,
+            action: &str,
+            bare: bool,
+        ) -> (u16, Value) {
+            let (nonce, csrf) = (
+                page["nonce"].as_str().unwrap(),
+                page["csrf"].as_str().unwrap(),
+            );
+            let body = if bare {
+                json!({})
+            } else {
+                let view = json!({"consent_view_digest": page["consent_view_digest"]});
+                let options = self.action(nonce, csrf, "challenge", &view);
+                let options: Value = options.send().await.unwrap().json().await.unwrap();
+                self.signed_assertion(&options, 0, options["rp_id"].as_str().unwrap())
+            };
+            let response = self.action(nonce, csrf, action, &body);
+            let response = response.send().await.unwrap();
+            (
+                response.status().as_u16(),
+                response.json::<Value>().await.unwrap(),
+            )
+        }
+        pub(in crate::commands::approve) async fn revoke(&self, nonce: &str) -> reqwest::Response {
             let (csrf, body) = if self.proof.is_some() {
                 (
                     island(&self.page(nonce).await, "revoke-data")["csrf"]
@@ -2834,6 +2881,19 @@ pub(super) mod tests {
         listener.shutdown().await;
     }
 
+    pub(in crate::commands::approve) const BLOCKED: &str =
+        "Blocked. This request can no longer be approved.";
+
+    /// The page of a blocked request says so and holds nothing of the request.
+    pub(in crate::commands::approve) fn assert_blocked_page(html: &str, nonce: &str) {
+        for shown in ["<h1>Request blocked</h1>", BLOCKED, "href=\"/inbox\""] {
+            assert!(html.contains(shown), "{shown}: {html}");
+        }
+        for absent in ["<script", "<button", nonce] {
+            assert!(!html.contains(absent), "{absent}: {html}");
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial(clock)]
     #[serial_test::serial]
@@ -2873,15 +2933,35 @@ pub(super) mod tests {
                 assert_eq!(response.status(), 200);
                 assert_eq!(response.text().await.unwrap(), source);
             }
-            let response = browser.revoke(&f.entry.approval_nonce).await;
+            let nonce = &f.entry.approval_nonce;
+            assert!(!html.contains(BLOCKED), "{html}");
+            let open = island(&html, "presence-data");
+            let response = browser.revoke(nonce).await;
             assert_eq!(response.status(), 200);
             assert_eq!(f.view().record.state, ApprovalState::Revoked);
-            assert!(
-                !browser
-                    .page(&f.entry.approval_nonce)
-                    .await
-                    .contains("revoke-data")
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["message"], BLOCKED);
+
+            assert_blocked_page(&browser.page(nonce).await, nonce);
+
+            // A page that was open before the block can still post. The loopback page posts a block
+            // and a rejection alone; every other request carries an assertion.
+            let (status, body) = browser.decide(&open, "revoke", !signed).await;
+            assert_eq!((status, &body["message"]), (200, &json!(BLOCKED)));
+            let (status, body) = browser.decide(&open, "assertion", false).await;
+            assert_eq!(
+                (status, body),
+                (200, json!({"status": "revoked", "message": BLOCKED}))
             );
+            assert!(f.view().record.consent.is_none());
+            let (status, body) = browser.decide(&open, "reject", !signed).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["status"], "rejected");
+            assert_eq!(
+                body["message"],
+                "Rejected. The wallet does not carry out this request."
+            );
+            assert_eq!(f.view().record.state, ApprovalState::Revoked);
             listener.shutdown().await;
         }
     }
@@ -3047,6 +3127,7 @@ pub(super) mod tests {
                 .unwrap()
                 .credentials_path()
                 .to_owned();
+        let open = island(&browser.page(&nonce).await, "presence-data");
         for (count, accepted) in [
             (0, true),
             (0, true),
@@ -3056,7 +3137,9 @@ pub(super) mod tests {
             (0, false),
             (3, true),
         ] {
-            let (csrf, body) = browser.assertion(&nonce, count, SIGNED_RP_ID).await;
+            let (csrf, body) = browser
+                .assertion_over(&open, &nonce, count, SIGNED_RP_ID)
+                .await;
             let bytes = std::fs::read(&credentials).unwrap();
             let response = browser
                 .action(&nonce, &csrf, "revoke", &body)
@@ -3089,7 +3172,7 @@ pub(super) mod tests {
         // Its own durable record makes the removal refusal a policy refusal,
         // not a missing record.
         open_record(&f.store, f.core.profile(), &second, "revocation-second");
-        let (stale_csrf, stale) = browser.assertion(&nonce, 4, SIGNED_RP_ID).await;
+        let (stale_csrf, stale) = browser.assertion_over(&open, &nonce, 4, SIGNED_RP_ID).await;
         let (removed_csrf, removed) = browser
             .assertion(&second.approval_nonce, 5, SIGNED_RP_ID)
             .await;
